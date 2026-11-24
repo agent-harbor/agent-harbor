@@ -2756,11 +2756,12 @@ fn reconcile_session_with_event_summary(
     summary: &LegacySessionEventSummary,
     agent_config_authority: AgentConfigAuthority,
 ) {
+    let recorders = recorder_processes_without_waiting();
     reconcile_session_with_event_summary_and_recorders(
         session,
         summary,
         agent_config_authority,
-        session_has_live_agent_record_process,
+        |session_id| recorders.has_live(session_id),
     );
 }
 
@@ -2954,7 +2955,7 @@ fn session_status_is_terminal(status: &SessionStatus) -> bool {
 
 fn reconcile_session_with_live_recorder_process(session: &mut Session, execution_ended: bool) {
     let live_recorder = session_status_is_terminal(&session.status)
-        && session_has_live_agent_record_process(&session.id);
+        && recorder_processes_without_waiting().has_live(&session.id);
     reconcile_session_with_live_recorder_flag(session, live_recorder, execution_ended);
 }
 
@@ -3006,75 +3007,200 @@ fn note_process_table_read() {
     PROCESS_TABLE_READS.with(|reads| reads.set(reads.get() + 1));
 }
 
-fn session_has_live_agent_record_process(session_id: &str) -> bool {
-    if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
-        return false;
+/// How long one walk of the process table answers which recorders run
+/// (HHP-M2 X2, `milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`).
+const RECORDER_TABLE_MAX_AGE: Duration = Duration::from_secs(2);
+
+/// The `ah agent record` processes running on this host (process id and
+/// argv), from one walk of the process table shared by every reader for up to
+/// [`RECORDER_TABLE_MAX_AGE`] ([`recorder_processes`]).
+///
+/// Before, every reader walked the table itself: each list row, history load,
+/// session read and log read, on the async worker that served it. On Linux a
+/// walk reads `/proc/<pid>/comm` of every process (production read 347,000 of
+/// them a second, on one worker); on macOS it runs `ps` (about 40 ms each).
+#[derive(Debug, Default)]
+pub(crate) struct RecorderProcesses {
+    taken_at: Option<std::time::Instant>,
+    recorders: Vec<(u32, Vec<String>)>,
+}
+
+impl RecorderProcesses {
+    fn is_fresh(&self) -> bool {
+        self.taken_at
+            .is_some_and(|taken_at| taken_at.elapsed() < RECORDER_TABLE_MAX_AGE)
     }
 
-    note_process_table_read();
-    session_has_live_agent_record_process_impl(session_id)
-}
-
-fn live_agent_record_out_file(session_id: &str) -> Option<PathBuf> {
-    if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
-        return None;
+    /// Whether a recorder of `session_id` runs.
+    fn has_live(&self, session_id: &str) -> bool {
+        self.pid_of(session_id).is_some()
     }
 
-    note_process_table_read();
-    live_agent_record_out_file_impl(session_id)
-}
-
-fn live_agent_record_session_ids() -> HashSet<String> {
-    note_process_table_read();
-    live_agent_record_session_ids_impl()
-}
-
-fn live_codex_session_file_for_session(
-    session_id: &str,
-    workspace_path: &FsPath,
-) -> Option<PathBuf> {
-    if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
-        return None;
+    /// The process id of `session_id`'s recorder (0 where the table holds
+    /// no process ids: `ps` lists commands alone).
+    fn pid_of(&self, session_id: &str) -> Option<u32> {
+        if !recorder_lookup_id_is_valid(session_id) {
+            return None;
+        }
+        self.recorders.iter().find_map(|(pid, cmdline)| {
+            agent_record_cmdline_matches_session(cmdline, session_id).then_some(*pid)
+        })
     }
 
-    live_codex_session_file_for_session_impl(session_id, workspace_path)
+    /// The recording `session_id`'s recorder writes (its `--out-file`).
+    fn out_file(&self, session_id: &str) -> Option<PathBuf> {
+        if !recorder_lookup_id_is_valid(session_id) {
+            return None;
+        }
+        self.recorders
+            .iter()
+            .find_map(|(_, cmdline)| agent_record_out_file_for_session(cmdline, session_id))
+    }
+
+    /// The sessions whose recorders run.
+    fn session_ids(&self) -> HashSet<String> {
+        self.recorders
+            .iter()
+            .filter_map(|(_, cmdline)| agent_record_session_id_arg(cmdline))
+            .collect()
+    }
 }
 
-#[cfg(target_os = "linux")]
-fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
-    linux_process_cmdlines()
-        .into_iter()
-        .any(|(_, cmdline)| agent_record_cmdline_matches_session(&cmdline, session_id))
+fn recorder_lookup_id_is_valid(session_id: &str) -> bool {
+    !session_id.trim().is_empty() && !session_id.as_bytes().contains(&0)
 }
 
-#[cfg(target_os = "linux")]
-fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
-    for (_, cmdline) in linux_process_cmdlines() {
-        if let Some(out_file) = agent_record_out_file_for_session(&cmdline, session_id) {
-            return Some(out_file);
+static RECORDER_TABLE: std::sync::LazyLock<std::sync::RwLock<Arc<RecorderProcesses>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Held while the table is walked: the readers that find it stale meanwhile
+/// wait for that one walk instead of starting their own.
+static RECORDER_TABLE_REFRESH: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A background refresh is queued ([`recorder_processes_without_waiting`]).
+static RECORDER_TABLE_REFRESH_QUEUED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn latest_recorder_processes() -> Arc<RecorderProcesses> {
+    Arc::clone(&RECORDER_TABLE.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// The recorders running now, from a table at most
+/// [`RECORDER_TABLE_MAX_AGE`] old. A stale table is walked again on the
+/// blocking pool, once for all the readers that ask meanwhile; no reader
+/// walks the process table on an async worker.
+pub(crate) async fn recorder_processes() -> Arc<RecorderProcesses> {
+    let latest = latest_recorder_processes();
+    if latest.is_fresh() {
+        return latest;
+    }
+    let _walking = RECORDER_TABLE_REFRESH.lock().await;
+    let latest = latest_recorder_processes();
+    if latest.is_fresh() {
+        return latest;
+    }
+    let recorders =
+        match tokio::task::spawn_blocking(walk_recorder_processes_on_blocking_pool).await {
+            Ok(recorders) => recorders,
+            Err(error) => {
+                warn!(%error, "walking the process table for recorders did not finish");
+                latest.recorders.clone()
+            }
+        };
+    let table = Arc::new(RecorderProcesses {
+        taken_at: Some(std::time::Instant::now()),
+        recorders,
+    });
+    *RECORDER_TABLE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&table);
+    table
+}
+
+/// The latest table without waiting, for a synchronous reader. A stale one
+/// is refreshed in the background, for the next reader. The asynchronous
+/// readers that precede a synchronous one (the history loads before a
+/// session is reconciled with its recorder) keep it fresh.
+fn recorder_processes_without_waiting() -> Arc<RecorderProcesses> {
+    let latest = latest_recorder_processes();
+    if latest.is_fresh() {
+        return latest;
+    }
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        if !RECORDER_TABLE_REFRESH_QUEUED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            struct Unqueue;
+            impl Drop for Unqueue {
+                fn drop(&mut self) {
+                    RECORDER_TABLE_REFRESH_QUEUED.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let unqueue = Unqueue;
+            runtime.spawn(async move {
+                let _unqueue = unqueue;
+                recorder_processes().await;
+            });
         }
     }
+    latest
+}
 
-    None
+#[cfg(test)]
+thread_local! {
+    /// This thread walks the table for [`recorder_processes`], on the
+    /// blocking pool.
+    static WALKING_ON_BLOCKING_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Walks of the process table for recorders (tests only): all of them, and
+/// those made anywhere but the blocking pool.
+#[cfg(test)]
+static RECORDER_TABLE_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static RECORDER_TABLE_WALKS_OFF_BLOCKING_POOL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn walk_recorder_processes_on_blocking_pool() -> Vec<(u32, Vec<String>)> {
+    #[cfg(test)]
+    WALKING_ON_BLOCKING_POOL.with(|walking| walking.set(true));
+    let recorders = walk_recorder_processes();
+    #[cfg(test)]
+    WALKING_ON_BLOCKING_POOL.with(|walking| walking.set(false));
+    recorders
+}
+
+fn walk_recorder_processes() -> Vec<(u32, Vec<String>)> {
+    note_process_table_read();
+    #[cfg(test)]
+    {
+        RECORDER_TABLE_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !WALKING_ON_BLOCKING_POOL.with(std::cell::Cell::get) {
+            RECORDER_TABLE_WALKS_OFF_BLOCKING_POOL
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    walk_recorder_processes_impl()
+}
+
+/// Whether `args` runs `agent record` (the recorder's subcommand).
+fn cmdline_runs_agent_record(args: &[String]) -> bool {
+    args.windows(2).any(|pair| pair[0] == "agent" && pair[1] == "record")
 }
 
 #[cfg(target_os = "linux")]
-fn live_agent_record_session_ids_impl() -> HashSet<String> {
+fn walk_recorder_processes_impl() -> Vec<(u32, Vec<String>)> {
     linux_process_cmdlines()
         .into_iter()
-        .filter_map(|(_, cmdline)| agent_record_session_id_arg(&cmdline))
+        .filter(|(_, cmdline)| cmdline_runs_agent_record(cmdline))
         .collect()
 }
 
+/// The Codex session file a live Codex under the recorder `recorder_pid`
+/// writes in `workspace_path`. It walks the recorder's descendants, so it
+/// runs on the blocking pool.
 #[cfg(target_os = "linux")]
-fn live_codex_session_file_for_session_impl(
-    session_id: &str,
+fn live_codex_session_file_for_recorder(
+    recorder_pid: u32,
     workspace_path: &FsPath,
 ) -> Option<PathBuf> {
-    let recorder_pid = linux_process_cmdlines().into_iter().find_map(|(pid, cmdline)| {
-        agent_record_cmdline_matches_session(&cmdline, session_id).then_some(pid)
-    })?;
-
     let candidates =
         linux_descendant_pids_with_depth(recorder_pid)
             .into_iter()
@@ -3167,60 +3293,29 @@ fn agent_record_ps_command() -> std::process::Command {
     command
 }
 
+/// The recorders `ps` lists, without process ids (0): `ps -axo command=`
+/// prints commands alone, and only Linux reads a recorder's descendants.
 #[cfg(not(target_os = "linux"))]
-fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
+fn walk_recorder_processes_impl() -> Vec<(u32, Vec<String>)> {
     use ah_process_output::ReliableOutput;
     let Ok(output) = agent_record_ps_command().reliable_output() else {
-        return false;
+        return Vec::new();
     };
     if !output.status.success() {
-        return false;
-    }
-
-    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-        let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-        agent_record_cmdline_matches_session(&args, session_id)
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
-    use ah_process_output::ReliableOutput;
-    let Ok(output) = agent_record_ps_command().reliable_output() else {
-        return None;
-    };
-    if !output.status.success() {
-        return None;
-    }
-
-    String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
-        let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-        agent_record_out_file_for_session(&args, session_id)
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn live_agent_record_session_ids_impl() -> HashSet<String> {
-    use ah_process_output::ReliableOutput;
-    let Ok(output) = agent_record_ps_command().reliable_output() else {
-        return HashSet::new();
-    };
-    if !output.status.success() {
-        return HashSet::new();
+        return Vec::new();
     }
 
     String::from_utf8_lossy(&output.stdout)
         .lines()
-        .filter_map(|line| {
-            let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-            agent_record_session_id_arg(&args)
-        })
+        .map(|line| line.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        .filter(|args| cmdline_runs_agent_record(args))
+        .map(|args| (0, args))
         .collect()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn live_codex_session_file_for_session_impl(
-    _session_id: &str,
+fn live_codex_session_file_for_recorder(
+    _recorder_pid: u32,
     _workspace_path: &FsPath,
 ) -> Option<PathBuf> {
     None
@@ -3463,11 +3558,12 @@ fn legacy_internal_session_from_summary(
     session_id: &str,
     summary: LegacySessionEventSummary,
 ) -> InternalSession {
+    let recorders = recorder_processes_without_waiting();
     legacy_internal_session_from_summary_and_recorders(
         tenant_ctx,
         session_id,
         summary,
-        session_has_live_agent_record_process,
+        |session_id| recorders.has_live(session_id),
     )
 }
 
@@ -3626,6 +3722,7 @@ pub(crate) async fn load_session_events_batch(
             })?;
     let state = state.clone();
     let session_ids = session_ids.to_vec();
+    let recorders = recorder_processes().await;
     let ahr_events = tokio::task::spawn_blocking(move || -> ServerResult<_> {
         let mut events_by_session = HashMap::with_capacity(session_ids.len());
         for session_id in session_ids {
@@ -3635,7 +3732,7 @@ pub(crate) async fn load_session_events_batch(
                 )));
             }
             let events = match select_ahr_events_path(
-                live_agent_record_out_file(&session_id),
+                recorders.out_file(&session_id),
                 state.config.recordings_dir.as_deref(),
                 &session_id,
             ) {
@@ -3779,7 +3876,7 @@ async fn load_ahr_session_events(
     session_id: &str,
 ) -> LoadedAhrEvents {
     let Some(events_path) = select_ahr_events_path(
-        live_agent_record_out_file(session_id),
+        recorder_processes().await.out_file(session_id),
         recordings_dir,
         session_id,
     ) else {
@@ -4014,10 +4111,9 @@ async fn build_timeline_data(
         // The authorization above already rebuilt the session's history; it is
         // the same merge `load_session_events` would read a second time.
         let mut events = std::mem::take(&mut internal_session.events);
-        events.extend(load_live_native_session_log_events(
-            session_id,
-            &internal_session.session,
-        ));
+        events.extend(
+            load_live_native_session_log_events(session_id, &internal_session.session).await,
+        );
         events.sort_by_key(SessionEvent::timestamp);
 
     let records = session_snapshot_records(state, tenant_ctx, session_id).await?;
@@ -4939,7 +5035,7 @@ pub async fn list_sessions(
     Query(filters): Query<FilterQuery>,
 ) -> ServerResult<Json<SessionListResponse>> {
     crate::session_list_filters::validate(&filters)?;
-    let live_recorder_session_ids = live_agent_record_session_ids();
+    let live_recorder_session_ids = recorder_processes().await.session_ids();
     let org_id = tenant_id_string(&tenant_ctx);
     let team = team_ctx.team().map(|team| team.as_str());
     let allow_unscoped = allow_unscoped_sessions(&state);
@@ -5474,7 +5570,7 @@ pub(crate) async fn recording_only_inbox_sessions(
         .values()
         .any(|summary| summary.status.as_ref().is_none_or(SessionStatus::is_terminal));
     let live = if may_be_revived {
-        tokio::task::spawn_blocking(live_agent_record_session_ids).await?
+        recorder_processes().await.session_ids()
     } else {
         HashSet::new()
     };
@@ -11671,7 +11767,7 @@ pub async fn get_session_logs(
     let mut logs = merge_session_log_sources(stored_logs, event_logs);
     logs = merge_session_log_sources(
         logs,
-        load_live_native_session_log_entries(&session_id, &internal_session.session),
+        load_live_native_session_log_entries(&session_id, &internal_session.session).await,
     );
     if logs.is_empty() {
         logs = load_conversation_export_events(&state, &session_id)
@@ -11741,7 +11837,8 @@ fn direct_session_answer<T: serde::de::DeserializeOwned>(
 /// live recorder writes, else the `recording.ahr` held for it. Empty when
 /// neither holds output; an unreadable recording is logged and skipped.
 async fn load_terminal_log_entries(state: &AppState, session_id: &str) -> Vec<LogEntry> {
-    let mut candidates: Vec<PathBuf> = live_agent_record_out_file(session_id).into_iter().collect();
+    let mut candidates: Vec<PathBuf> =
+        recorder_processes().await.out_file(session_id).into_iter().collect();
     if let Ok(Some(path)) = session_recording_path(state, session_id) {
         if !candidates.contains(&path) {
             candidates.push(path);
@@ -11882,21 +11979,36 @@ fn executor_session_log_to_entry(
     session_event_log_entry(event)
 }
 
-fn load_live_native_session_log_entries(session_id: &str, session: &Session) -> Vec<LogEntry> {
+async fn load_live_native_session_log_entries(
+    session_id: &str,
+    session: &Session,
+) -> Vec<LogEntry> {
     if session.agent.agent.software != AgentSoftware::Codex {
         return Vec::new();
     }
+    let Some(recorder_pid) = recorder_processes().await.pid_of(session_id) else {
+        return Vec::new();
+    };
 
-    let workspace_path = FsPath::new(&session.workspace.mount_path);
-    live_codex_session_file_for_session(session_id, workspace_path)
-        .and_then(|path| codex_native_session_log_entries(&path).ok())
-        .unwrap_or_default()
+    // The recorder's descendants and the session file are read from /proc
+    // and the disk: blocking work, off the async workers.
+    let workspace_path = PathBuf::from(&session.workspace.mount_path);
+    tokio::task::spawn_blocking(move || {
+        live_codex_session_file_for_recorder(recorder_pid, &workspace_path)
+            .and_then(|path| codex_native_session_log_entries(&path).ok())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
-fn load_live_native_session_log_events(session_id: &str, session: &Session) -> Vec<SessionEvent> {
-    live_native_session_log_entries_to_events(load_live_native_session_log_entries(
-        session_id, session,
-    ))
+async fn load_live_native_session_log_events(
+    session_id: &str,
+    session: &Session,
+) -> Vec<SessionEvent> {
+    live_native_session_log_entries_to_events(
+        load_live_native_session_log_entries(session_id, session).await,
+    )
 }
 
 fn live_native_session_log_entries_to_events(logs: Vec<LogEntry>) -> Vec<SessionEvent> {
@@ -22276,6 +22388,147 @@ mod authorization_history_tests {
             history_loads_of(session_id),
             before + 1,
             "require_tenant_session rebuilds the history, which is what the row check avoids"
+        );
+    }
+}
+
+/// HHP-M2 X2 (`milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`):
+/// one table of the running recorders, walked on the blocking pool at most
+/// every [`RECORDER_TABLE_MAX_AGE`], read in memory by every reader.
+#[cfg(test)]
+mod recorder_table_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// The table answers the readers' three questions from the argv it holds.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[test]
+    fn the_recorder_table_answers_from_its_argv() {
+        let table = RecorderProcesses {
+            taken_at: Some(std::time::Instant::now()),
+            recorders: vec![
+                (
+                    41,
+                    args("ah agent record --session-id s-live --out-file /r/s-live.ahr -- claude"),
+                ),
+                (
+                    42,
+                    args("/usr/bin/ah agent record --session-id=s-other -- codex"),
+                ),
+            ],
+        };
+        assert!(table.is_fresh());
+        assert!(table.has_live("s-live"));
+        assert!(!table.has_live("s-gone"));
+        assert!(!table.has_live(""), "an empty id names no recorder");
+        assert_eq!(table.pid_of("s-other"), Some(42));
+        assert_eq!(
+            table.out_file("s-live"),
+            Some(PathBuf::from("/r/s-live.ahr"))
+        );
+        assert_eq!(table.out_file("s-other"), None, "no --out-file");
+        assert_eq!(
+            table.session_ids(),
+            HashSet::from(["s-live".to_string(), "s-other".to_string()])
+        );
+        let stale = RecorderProcesses {
+            taken_at: std::time::Instant::now().checked_sub(RECORDER_TABLE_MAX_AGE * 2),
+            recorders: Vec::new(),
+        };
+        assert!(!stale.is_fresh());
+        assert!(!RecorderProcesses::default().is_fresh(), "never walked");
+        assert!(cmdline_runs_agent_record(&args(
+            "ah agent record --session-id x"
+        )));
+        assert!(!cmdline_runs_agent_record(&args("ah agent list")));
+    }
+
+    /// Get, list and history loads, many at once on a multi-threaded
+    /// runtime, never walk the process table on a Tokio worker: every walk is
+    /// made on the blocking pool, and they share one walk per
+    /// [`RECORDER_TABLE_MAX_AGE`] instead of making one each.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::parallel(env)]
+    async fn no_process_walk_on_async_workers() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let ids: Vec<String> = (0..8).map(|index| format!("hhp-m2-x2-{index}")).collect();
+        for id in &ids {
+            writer
+                .write_event(
+                    id,
+                    &SessionEvent::status(SessionStatus::Completed, 1_786_000_000_000),
+                    0,
+                )
+                .expect("write recording event");
+            writer.flush_session(id);
+        }
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let tenant = TenantContext::default();
+
+        let walks_before = RECORDER_TABLE_WALKS.load(SeqCst);
+        let off_pool_before = RECORDER_TABLE_WALKS_OFF_BLOCKING_POOL.load(SeqCst);
+        let started = std::time::Instant::now();
+        let mut readers = tokio::task::JoinSet::new();
+        for round in 0..5 {
+            for id in &ids {
+                let state = state.clone();
+                let tenant = tenant.clone();
+                let id = id.clone();
+                readers.spawn(async move {
+                    match round % 3 {
+                        // A history load (cache warmth, inbox, budget, SSE).
+                        0 => drop(load_session_events(&state, &id).await),
+                        // GET /sessions/{id}: the history and the sync
+                        // reconcile with the recorder after it.
+                        1 => drop(require_tenant_session(&state, &tenant, &id).await),
+                        // GET /sessions: the live recorders of the page.
+                        _ => drop(recorder_processes().await.session_ids()),
+                    }
+                });
+            }
+        }
+        while let Some(joined) = readers.join_next().await {
+            joined.expect("a reader");
+        }
+        let batch = load_session_events_batch(&state, &ids).await.expect("a batch");
+        assert_eq!(batch.len(), ids.len());
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            RECORDER_TABLE_WALKS_OFF_BLOCKING_POOL.load(SeqCst) - off_pool_before,
+            0,
+            "a walk of the process table ran off the blocking pool"
+        );
+        let walks = RECORDER_TABLE_WALKS.load(SeqCst) - walks_before;
+        // One walk per window at most, process-wide (other tests' readers
+        // share the table), plus the window in progress at either end.
+        let windows = elapsed.as_millis() / RECORDER_TABLE_MAX_AGE.as_millis() + 2;
+        assert!(
+            u128::from(walks) <= windows,
+            "{walks} walks in {elapsed:?} for 41 readers: they must share one per window"
         );
     }
 }
