@@ -169,7 +169,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
               props.category === 'research' ? 'Enter your research brief…' : 'Enter your question…'
             }
             aria-label={props.category === 'research' ? 'Research brief' : 'Question'}
-            class="w-full rounded-lg border border-bdr-interactive bg-surface-input p-4 text-sm text-primary placeholder:text-muted focus:border-brand focus:ring-1 focus:ring-brand focus:outline-none"
+            class="input w-full p-4 text-sm"
             rows={4}
             disabled={props.battle.phase !== 'idle'}
           />

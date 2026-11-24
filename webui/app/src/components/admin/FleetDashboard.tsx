@@ -158,7 +158,7 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
 
           {/* Current task */}
           <Show when={props.host.currentTask}>
-            <div class="text-xs text-cyan-400/70 mt-1 truncate">{props.host.currentTask}</div>
+            <div class="mt-1 truncate text-xs text-secondary">{props.host.currentTask}</div>
           </Show>
 
           {/* Last seen */}
