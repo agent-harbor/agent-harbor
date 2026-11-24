@@ -481,7 +481,7 @@ async fn remote_feedback_session(
     state.executor_session_router.as_ref()?;
     // The router's legacy fallback trusts its caller to have established
     // ownership; a feedback row's session id is agent-supplied, so check it.
-    crate::handlers::sessions::require_tenant_session(state, tenant_ctx, session_id)
+    crate::handlers::sessions::require_tenant_session_row(state, tenant_ctx, session_id)
         .await
         .ok()?;
     match crate::handlers::sessions::route_verified_session(state, tenant_ctx, session_id).await? {

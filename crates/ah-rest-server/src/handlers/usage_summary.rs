@@ -53,7 +53,7 @@ use crate::error::{ServerError, ServerResult};
 use crate::handlers::session_llm_traffic::recording_tail;
 use crate::handlers::sessions::{
     SessionSseStream, history_has_terminal_status, load_session_events_with_ahr,
-    request_extensions_admit_proxy_usage_only, require_tenant_session, session_launcher_in_org,
+    request_extensions_admit_proxy_usage_only, require_tenant_session_row, session_launcher_in_org,
     usage_bound_to_caller, viewer_scope_redacts,
 };
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
@@ -65,7 +65,7 @@ use crate::usage_summary::{SummaryStreamer, UsageSummaryFrame, UsageSummaryState
 const RECORDING_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// What the caller may read of the session's usage records.
-struct UsageAccess {
+pub(crate) struct UsageAccess {
     /// The session has a row on this hub (its history is readable).
     has_row: bool,
     /// The user the remote proxy's records are pinned to: `Some(user)` when
@@ -78,7 +78,7 @@ struct UsageAccess {
 }
 
 /// The caller's access to `session_id`'s usage records, or `404`.
-async fn authorize(
+pub(crate) async fn authorize(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
@@ -103,7 +103,7 @@ async fn authorize(
             announced: true,
         });
     }
-    match require_tenant_session(state, tenant_ctx, session_id).await {
+    match require_tenant_session_row(state, tenant_ctx, session_id).await {
         Ok(_) => {}
         Err(ServerError::SessionNotFound(missing)) => {
             return if usage_bound_to_caller(state, tenant_ctx, extensions, session_id) {
