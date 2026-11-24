@@ -5,6 +5,11 @@
 
 @import 'tailwindcss';
 @source '../../shared/src';
+/* The hosted platform pages (the private `platform/` submodule, when present)
+ * render inside the WebUI with this stylesheet: without its sources their
+ * utilities were generated only when WebUI markup happened to use them, so
+ * spacing such as `mb-8` vanished from the auth and billing pages. */
+@source '../../../platform/src';
 
 @import './styles/tom-select.css';
 /* Global, not imported by the component: the CSR build only links the client
