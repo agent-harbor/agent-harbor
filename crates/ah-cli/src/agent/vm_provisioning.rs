@@ -324,6 +324,7 @@ impl AgentStartArgs {
             session_id: None,
             task_executor: ah_domain_types::TaskExecutorEngine::Native,
             auto_answer: None,
+            auto_answer_timing: None,
             nodejs_interpreter: "auto".to_string(),
             with_desktop: None,
             allow_desktop_sharing: false,

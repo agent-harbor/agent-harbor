@@ -572,6 +572,16 @@ pub struct CommonAgentFlags {
     )]
     pub auto_answer: Option<Vec<AutoAnswerCategory>>,
 
+    /// When the Manager evaluates this session's waiting items: `elapsed`,
+    /// `cache-deadline` or `earliest`, as for `ah task`. Recorded with the
+    /// session's Manager block, so it applies only when `--auto-answer` (or
+    /// `AH_AUTO_ANSWER`, `[manager] auto-answer`) grants something.
+    /// Precedence-participating (no clap default): `--auto-answer-timing` >
+    /// `AH_AUTO_ANSWER_TIMING` > `[manager] auto-answer-timing`; `elapsed` when
+    /// none is set. See `specs/Inbox-Prioritization.md`.
+    #[arg(long = "auto-answer-timing", value_enum, value_name = "MODE")]
+    pub auto_answer_timing: Option<ah_domain_types::AutoAnswerTiming>,
+
     /// Priority of the session this launch creates: urgent, high, normal or
     /// low. Precedence-participating like `--auto-answer` (no clap default):
     /// `--priority` > `AH_PRIORITY` > `[inbox] default-priority`; `normal` when
@@ -1109,6 +1119,7 @@ impl CommonAgentFlags {
             session_id: std::env::var("AH_SESSION_ID").ok(),
             task_executor: self.task_executor,
             auto_answer: self.auto_answer,
+            auto_answer_timing: self.auto_answer_timing,
             priority: self.priority,
             nodejs_interpreter: "auto".to_string(),
             with_desktop: self.desktop,
@@ -2543,6 +2554,7 @@ mod tests {
             starting_point: None,
             task_executor: TaskExecutorEngine::Native,
             auto_answer: None,
+            auto_answer_timing: None,
             with_extras: Vec::new(),
             without_extras: Vec::new(),
             role_with_extras: Vec::new(),

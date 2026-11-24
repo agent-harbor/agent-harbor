@@ -1125,6 +1125,7 @@ mod tests {
             priority: SessionPriority::Low,
             description: None,
             name: None,
+            manager: None,
         })
         .await;
         assert_eq!(

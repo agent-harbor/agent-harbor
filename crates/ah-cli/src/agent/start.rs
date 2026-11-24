@@ -3864,6 +3864,15 @@ pub struct AgentStartArgs {
     )]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
 
+    /// When the Manager evaluates this session's waiting items: `elapsed`,
+    /// `cache-deadline` or `earliest`, as for `ah task`. Sent with the
+    /// session's Manager block, so it applies only when `--auto-answer` grants
+    /// something. Precedence-participating (no clap default):
+    /// `--auto-answer-timing` > `AH_AUTO_ANSWER_TIMING` > `[manager]
+    /// auto-answer-timing`; `elapsed` when none is set.
+    #[arg(long = "auto-answer-timing", value_enum, value_name = "MODE")]
+    pub auto_answer_timing: Option<ah_domain_types::AutoAnswerTiming>,
+
     /// Priority of the session this launch creates: urgent, high, normal or
     /// low. Precedence-participating (no clap default): `--priority` >
     /// `AH_PRIORITY` > `[inbox] default-priority`; `normal` when none is set.
@@ -8309,13 +8318,19 @@ impl AgentStartArgs {
         if self.direct_remote_base_url().is_some() {
             return Ok(crate::session_priority::LaunchAdoption::default());
         }
+        let config =
+            crate::config::load_config(self.cwd.as_ref().and_then(|cwd| cwd.to_str()), None, None)?;
         let resolved = crate::session_priority::resolve_session_priority_with_source_from_config(
             self.priority,
-            &crate::config::load_config(
-                self.cwd.as_ref().and_then(|cwd| cwd.to_str()),
-                None,
-                None,
-            )?,
+            &config,
+        )?;
+        // The session's consent to the Manager (FM-AREQ8), recorded on the
+        // row this launch registers when nothing registered one for it.
+        let manager = crate::auto_answer::resolve_launch_manager_request(
+            self.auto_answer.clone(),
+            self.auto_answer_timing,
+            self.task_executor,
+            &config,
         )?;
         let launch = || crate::detach::LaunchSession {
             unit: "agent start",
@@ -8334,6 +8349,7 @@ impl AgentStartArgs {
             // (`crate::agent_launchers::AgentLaunch`), never through these
             // arguments.
             name: None,
+            manager: manager.clone(),
         };
         crate::session_priority::settle_unrecorded_launch_priority(
             &resolved,
@@ -8520,13 +8536,17 @@ impl AgentStartArgs {
 
         // `--priority` > `AH_PRIORITY` > `[inbox] default-priority` > normal,
         // resolved against the same configuration layers as every other launch.
-        let priority = crate::session_priority::resolve_session_priority_from_config(
-            self.priority,
-            &crate::config::load_config(
-                self.cwd.as_ref().and_then(|cwd| cwd.to_str()),
-                None,
-                None,
-            )?,
+        let config =
+            crate::config::load_config(self.cwd.as_ref().and_then(|cwd| cwd.to_str()), None, None)?;
+        let priority =
+            crate::session_priority::resolve_session_priority_from_config(self.priority, &config)?;
+        // The session's consent to the Manager (FM-AREQ8): none unless
+        // `--auto-answer` or its layers grant something.
+        let manager = crate::auto_answer::resolve_launch_manager_request(
+            self.auto_answer.clone(),
+            self.auto_answer_timing,
+            self.task_executor,
+            &config,
         )?;
 
         Ok(CreateTaskRequest {
@@ -8563,7 +8583,7 @@ impl AgentStartArgs {
             output,
             task_executor,
             extras: None,
-            manager: None,
+            manager,
             // Agentic-UX M9: `--executor <id>` rides the placement label the
             // hosted task path already reads
             // (`handlers::tasks::requested_hosted_executor_id`), so a session
