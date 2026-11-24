@@ -26,6 +26,7 @@ import {
   TaskDetailsSidebarToggleButton,
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { readSidebarSetting, saveSidebarSetting } from '@agent-harbor/webui-shared/lib/ui-settings';
+import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 
 import { AppFrame } from './AppFrame';
@@ -63,9 +64,9 @@ export interface AppShellViewProps {
   children: JSX.Element;
 }
 
-/** A phone-sized window starts with the sidebars hidden: the page alone (as the workspace index). */
-const isNarrow = () =>
-  typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 767px)').matches;
+/** A side panel's name as its full-screen overlay's title ("inspector" → "Inspector"). */
+const overlayName = (label: string | undefined) =>
+  label ? label.charAt(0).toUpperCase() + label.slice(1) : 'Side panel';
 
 /** The left sidebar's tree; built while the shell shows it, so it reads only then. */
 function ShellTree(props: {
@@ -98,7 +99,8 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   createEffect(
     on(shellBar, shown => {
       if (!shown) return;
-      const narrow = isNarrow();
+      // Too narrow for both sidebars beside the centre: the page alone (WUI-SH-12).
+      const narrow = sidebarsStartHidden();
       setLeftOpen(!narrow && readSidebarSetting('left'));
       setRightOpen(!narrow && readSidebarSetting('right'));
     }),
@@ -174,11 +176,13 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
             class="h-full"
             testId="app-shell-layout"
             layout={layout()}
-            taskListAlwaysVisible
-            filesAlwaysVisible
             resizable
             expanded={expanded()}
             onExpandedChange={setExpanded}
+            // The shell closed a sidebar (an overlay's close, only one
+            // fitting): hidden for now, the user's saved choice kept.
+            onSidebarHide={side => (side === 'left' ? setLeftOpen : setRightOpen)(false)}
+            sidebarLabels={{ right: overlayName(panel()?.label) }}
             taskList={
               <Show when={sidebar}>
                 {services => (

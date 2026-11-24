@@ -748,11 +748,12 @@ The operator, 2026-11-24 (verbatim):
     text overflows its box (`scrollWidth > clientWidth`), a tile runs past
     the strip, the shown tiles differ in width by more than 1 px, or the
     gaps between the tiles and before + New differ by more than 1 px.
-- **The row keeps 34 px**, the sidebars' shared header height (LSB-45: the
-  right sidebar's tab bar is exactly as tall, so both sidebars' filter boxes
-  align; the operator, 2026-11-24). The tiles and + New fill it; the row
-  takes `--sidebar-header-height` once the shared token lands, 34 px until
-  then. The header block still ends on the right sidebar's line (LSB-52). The extra room the operator mentions is
+- **The row keeps 34 px**: the sidebars' shared header band
+  (`--spacing-sidebar-header`, 42 px, exactly the right sidebar's tab bar)
+  less the band's 8 px top inset, so both sidebars' filter boxes align
+  (LSB-45, LSB-52; the operator, 2026-11-24). The tiles and + New fill it
+  (`TOP_ROW_HEIGHT`, derived from that token). The header block still ends
+  on the right sidebar's line (LSB-52). The extra room the operator mentions is
   horizontal: the strip spends the width the old full-width button wasted.
 - **The strip's accessible name** (the group's) carries every glance value in words, the
   waiting count included ("Fleet: 12 working sessions; 3 waiting for your input; you answer in 4m (median of

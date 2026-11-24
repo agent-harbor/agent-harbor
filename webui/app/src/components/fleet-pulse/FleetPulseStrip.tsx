@@ -46,12 +46,12 @@ import { STATUS_TEXT_CLASS } from '@agent-harbor/webui-shared/components/common/
 import type { BurnView, DialogView, FleetPulseVM } from './fleet-pulse-vm';
 
 /**
- * The sidebars' header height: the left sidebar's top row (the tiles and
- * + New) is exactly as tall as the right sidebar's tab bar, so both
- * sidebars' filter boxes align (the operator, 2026-11-24; LSB-45). 34 px
- * until the shared `--sidebar-header-height` token is defined.
+ * The left sidebar's top row height (the tiles and + New): the sidebars'
+ * shared header band (`--spacing-sidebar-header`, 42 px, the right sidebar's
+ * tab bar) less the band's top inset (`inset-panel`), so 34 px, and both
+ * sidebars' filter boxes align (the operator, 2026-11-24; LSB-45, LSB-52).
  */
-export const TOP_ROW_HEIGHT = 'h-[var(--sidebar-header-height,34px)]';
+export const TOP_ROW_HEIGHT = 'h-[calc(var(--spacing-sidebar-header)-var(--spacing-inset-panel))]';
 
 /**
  * Every cell is an equal share of the strip (`flex: 1 1 0`), whatever its

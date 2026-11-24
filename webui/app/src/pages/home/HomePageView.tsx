@@ -525,11 +525,11 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         class="min-h-0 flex-1"
         layout={vm.layout()}
         testId="home-page"
-        taskListAlwaysVisible
-        filesAlwaysVisible
         resizable
         expanded={vm.fullWidth()}
         onExpandedChange={vm.setFullWidth}
+        onSidebarHide={vm.hideSidebar}
+        sidebarLabels={{ right: 'Changes' }}
         taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={
           <section

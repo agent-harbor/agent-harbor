@@ -12,6 +12,7 @@
 import { createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
 import { createSidebarPreference } from '@agent-harbor/webui-shared/lib/sidebar-preference';
+import { sidebarStartOverride } from '@agent-harbor/webui-shared/lib/shell-layout';
 
 import type {
   LaunchCodingTaskChoice,
@@ -107,9 +108,14 @@ export function createHomePageVM(
 
   // The task page's layout (TaskDetailsLayoutVM): the sidebar is its task list,
   // the changes sidebar its files column.
-  // Open or closed as the user keeps them on every page (TOP-66, `ui.sidebar.*`).
-  const [treeVisible, setTreeVisible] = createSidebarPreference('left');
-  const [changesVisible, setChangesVisible] = createSidebarPreference('right');
+  // Open or closed as the user keeps them on every page (TOP-66, `ui.sidebar.*`);
+  // a window too narrow for both beside the centre starts with the page alone
+  // (shell-layout.ts, WUI-SH-12).
+  const [treeVisible, setTreeVisible] = createSidebarPreference('left', sidebarStartOverride());
+  const [changesVisible, setChangesVisible] = createSidebarPreference(
+    'right',
+    sidebarStartOverride(),
+  );
   const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(params.expanded ?? null);
   const layout = () =>
     new TaskDetailsLayoutVM({
@@ -627,6 +633,9 @@ export function createHomePageVM(
     layout,
     toggleTree: () => setTreeVisible(v => !v),
     toggleChanges: () => setChangesVisible(v => !v),
+    /** The shell closed a sidebar (an overlay's close, only one fitting). */
+    hideSidebar: (side: 'left' | 'right') =>
+      (side === 'left' ? setTreeVisible : setChangesVisible)(false),
 
     sendTo,
     sendToModel,
