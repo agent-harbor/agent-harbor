@@ -301,7 +301,7 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
       data-testid={props.testId ?? 'top-bar-search'}
       title={props.title}
     >
-      <label class="group flex h-7 w-40 items-center gap-2 rounded-md border border-bdr-subtle bg-surface-input px-2 text-secondary transition-colors focus-within:border-brand/50 hover:border-bdr-interactive has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72">
+      <label class="group flex h-7 w-40 items-center gap-2 rounded-md border border-bdr-interactive bg-surface-input px-2 text-secondary transition-colors focus-within:border-brand-primary has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-brand/60 has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72">
         <svg
           class="h-3.5 w-3.5 flex-none"
           fill="none"

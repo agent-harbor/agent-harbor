@@ -76,7 +76,12 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
   // ambers). Its numeral: dark on the amber in both themes, the inverse text
   // on the brand fill.
   const countClass = () =>
-    `rounded-full font-bold ${hasBlocked() ? 'bg-status-waiting text-on-waiting' : 'bg-brand text-on-brand'}`;
+    `rounded-full font-bold ${
+      hasBlocked()
+        ? // Light: the waiting tint with its text token, not a heavy brown disc.
+          'bg-status-waiting text-on-waiting [:root.light_&]:bg-status-waiting/20 [:root.light_&]:text-status-waiting-text'
+        : 'bg-brand text-on-brand'
+    }`;
 
   return (
     <div class="flex items-center gap-1" data-testid="input-required-indicator">
