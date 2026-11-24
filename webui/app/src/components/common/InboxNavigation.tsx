@@ -310,97 +310,104 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
               <div
                 class={
                   above()
-                    ? 'popup-surface popup-list fixed z-50 overflow-auto'
-                    : 'popup-surface popup-list absolute right-0 top-full z-40 mt-1 max-h-[70vh] w-[28rem] max-w-[calc(100vw-1rem)] overflow-auto'
+                    ? 'popup-surface fixed z-50 flex flex-col overflow-hidden'
+                    : 'popup-surface absolute right-0 top-full z-40 mt-1 flex max-h-[70vh] w-[28rem] max-w-[calc(100vw-1rem)] flex-col overflow-hidden'
                 }
                 style={listStyle()}
                 role="menu"
                 aria-label="Waiting for you"
                 data-testid="inbox-list"
               >
-                {statusLine('list')}
-                {indexingLine('list')}
-                <For each={inbox().degraded()}>
-                  {missing => (
-                    <p
-                      class="px-3 py-2 text-xs text-amber-400"
-                      data-testid="inbox-list-degraded"
-                      title={missing.reason}
-                    >
-                      {missing.server} could not be read: its items are not shown.
-                    </p>
-                  )}
-                </For>
-                <Show
-                  when={inbox().items().length > 0}
-                  fallback={
-                    <Show
-                      when={
-                        inbox().degraded().length === 0 && inbox().loaded() && indexing() === null
-                      }
-                    >
-                      <p class="popup-item-meta px-2.5 py-1.5">Nothing waits for you.</p>
-                    </Show>
-                  }
-                >
-                  <For each={inbox().items()}>
-                    {item => (
-                      <div data-testid="inbox-list-entry" data-kind={item.kind}>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          class="popup-item flex-col items-start gap-0.5"
-                          data-testid="inbox-list-item"
-                          data-session-id={item.session.id}
-                          onClick={() => {
-                            setOpen(false);
-                            inbox().open(item);
-                          }}
-                        >
-                          <span class="flex w-full min-w-0 items-baseline gap-2">
-                            <span class="w-5 shrink-0 text-right tabular-nums text-secondary">
-                              {item.position}.
+                {/* The rows scroll inside the frame, with a fade while more
+                    are below (.popup-scroll). */}
+                <div class="popup-scroll popup-list">
+                  <h3 class="popup-section-label">Waiting for you</h3>
+                  {statusLine('list')}
+                  {indexingLine('list')}
+                  <For each={inbox().degraded()}>
+                    {missing => (
+                      <p
+                        class="px-3 py-2 text-xs text-amber-400"
+                        data-testid="inbox-list-degraded"
+                        title={missing.reason}
+                      >
+                        {missing.server} could not be read: its items are not shown.
+                      </p>
+                    )}
+                  </For>
+                  <Show
+                    when={inbox().items().length > 0}
+                    fallback={
+                      <Show
+                        when={
+                          inbox().degraded().length === 0 && inbox().loaded() && indexing() === null
+                        }
+                      >
+                        <p class="popup-item-meta px-2.5 py-1.5">Nothing waits for you.</p>
+                      </Show>
+                    }
+                  >
+                    <For each={inbox().items()}>
+                      {item => (
+                        <div data-testid="inbox-list-entry" data-kind={item.kind}>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            class="popup-item flex-col items-start gap-0.5"
+                            data-testid="inbox-list-item"
+                            data-session-id={item.session.id}
+                            onClick={() => {
+                              setOpen(false);
+                              inbox().open(item);
+                            }}
+                          >
+                            <span class="flex w-full min-w-0 items-baseline gap-2">
+                              <span class="w-5 shrink-0 text-right tabular-nums text-secondary">
+                                {item.position}.
+                              </span>
+                              <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
+                                {inboxSessionLabel(item.session)}
+                              </span>
+                              <Show when={item.server}>
+                                {server => (
+                                  <span
+                                    class="popup-item-meta shrink-0 font-mono"
+                                    data-testid="inbox-list-item-server"
+                                  >
+                                    on {server()}
+                                  </span>
+                                )}
+                              </Show>
                             </span>
-                            <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
-                              {inboxSessionLabel(item.session)}
+                            <span class="self-stretch pl-7 pr-1 text-xs text-secondary">
+                              {liveExplanation(item, inbox().serverNow())}
                             </span>
-                            <Show when={item.server}>
-                              {server => (
-                                <span
-                                  class="popup-item-meta shrink-0 font-mono"
-                                  data-testid="inbox-list-item-server"
-                                >
-                                  on {server()}
+                            <Show when={item.question}>
+                              {question => (
+                                <span class="popup-item-meta line-clamp-2 self-stretch pl-7 pr-1 [overflow-wrap:anywhere]">
+                                  {question()}
                                 </span>
                               )}
                             </Show>
-                          </span>
-                          <span class="pl-7 text-xs text-secondary">
-                            {liveExplanation(item, inbox().serverNow())}
-                          </span>
-                          <Show when={item.question}>
-                            {question => (
-                              <span class="popup-item-meta line-clamp-2 pl-7">{question()}</span>
-                            )}
-                          </Show>
-                        </button>
-                        {/* A budget pause is approved from the list too: the
+                          </button>
+                          {/* A budget pause is approved from the list too: the
                           one-click top-ups beside its item (the actions are
                           not inside the item's button). */}
-                        <Show when={item.kind === 'budget_approval_required' && item.budget}>
-                          <BudgetPauseCard
-                            compact
-                            sessionId={item.session.id}
-                            item={item}
-                            serverNowMs={inbox().serverNow()}
-                            approve={request => inbox().approveBudget(item.session.id, request)}
-                            onStale={() => inbox().refresh()}
-                          />
-                        </Show>
-                      </div>
-                    )}
-                  </For>
-                </Show>
+                          <Show when={item.kind === 'budget_approval_required' && item.budget}>
+                            <BudgetPauseCard
+                              compact
+                              sessionId={item.session.id}
+                              item={item}
+                              serverNowMs={inbox().serverNow()}
+                              approve={request => inbox().approveBudget(item.session.id, request)}
+                              onStale={() => inbox().refresh()}
+                            />
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                  </Show>
+                </div>
               </div>
             </Show>
           </div>

@@ -36,11 +36,7 @@ function argsFor(entry: Entry) {
 export default {
   title: 'Components/Portal/ConfigureCredentialsWizard',
   component: ConfigureCredentialsWizard,
-  parameters: {
-    backgrounds: {
-      options: { dark: { name: 'dark', value: '#030712' } },
-    },
-  },
+  parameters: {},
   globals: { backgrounds: { value: 'dark' } },
 } satisfies Meta<typeof ConfigureCredentialsWizard>;
 

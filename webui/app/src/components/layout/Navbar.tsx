@@ -116,7 +116,7 @@ export const Navbar = (props: NavbarProps) => {
                   />
                 </svg>
                 <Show when={(props.unreadNotificationCount ?? 0) > 0}>
-                  <span class="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-brand-primary px-1 text-[10px] font-bold text-black">
+                  <span class="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-brand-primary px-1 text-[11px] font-bold tabular-nums text-on-brand">
                     {props.unreadNotificationCount! > 99 ? '99+' : props.unreadNotificationCount}
                   </span>
                 </Show>
