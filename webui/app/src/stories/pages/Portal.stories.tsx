@@ -22,6 +22,7 @@ import { createOrgPlatformPageVM } from '../../pages/portal/org-platform-page-vm
 import { OrgSettingsPageView } from '../../pages/portal/OrgSettingsPageView';
 import { TeamPageView } from '../../pages/portal/TeamPageView';
 import { createTeamPageVM } from '../../pages/portal/team-page-vm';
+import { TeamManagementPageView } from '../../pages/portal/TeamManagementPageView';
 import { PortalApiKeysPageView } from '../../pages/portal/PortalApiKeysPageView';
 import { PortalDashboardPageView } from '../../pages/portal/PortalDashboardPageView';
 import { PortalDocsPageView } from '../../pages/portal/PortalDocsPageView';
@@ -162,6 +163,17 @@ export const Team: Story = {
           currentUserRole: () => 'owner',
           seatLimit: () => 10,
         })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** The organization's teams: Platform (two members) and Mobile (one). */
+export const TeamManagement: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Teams">
+      <TeamManagementPageView
+        vm={createOrgPlatformPageVM(platform().teamManagement, { orgId: () => STAND_IN_ORG_ID })}
       />
     </PortalPageLayout>
   ),

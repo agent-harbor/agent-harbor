@@ -4,7 +4,6 @@
     "routes/portal/credentials.tsx",
     "routes/portal/marketplace.tsx",
     "routes/portal/org-config.tsx",
-    "routes/portal/team-management.tsx",
     "routes/portal/usage.tsx"
   ],
   "view": [],

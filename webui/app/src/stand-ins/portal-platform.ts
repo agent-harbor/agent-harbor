@@ -12,7 +12,7 @@
 import type { BillingApi } from '@agent-harbor/platform-contract/billing';
 import type { ExecutorApi } from '@agent-harbor/platform-contract/executors';
 import type { SubscriptionApi } from '@agent-harbor/platform-contract/subscription';
-import type { TeamApi } from '@agent-harbor/platform-contract/team';
+import type { TeamManagementApi, TeamApi } from '@agent-harbor/platform-contract/team';
 import type { OrgSettingsApi } from '@agent-harbor/platform-contract/settings';
 import type {
   Invoice,
@@ -312,12 +312,84 @@ function createStandInTeamApi(): TeamApi {
   };
 }
 
+function createStandInTeamManagementApi(): TeamManagementApi {
+  type Team = Awaited<ReturnType<TeamManagementApi['listTeams']>>[number];
+  type Member = Awaited<ReturnType<TeamManagementApi['listTeamMembers']>>[number];
+  let teams: Team[] = [
+    { id: 't-1', name: 'Platform', slug: 'platform', status: 'active', memberCount: 2 },
+    { id: 't-2', name: 'Mobile', slug: 'mobile', status: 'active', memberCount: 1 },
+  ];
+  const members = new Map<string, Member[]>([
+    [
+      't-1',
+      [
+        { userId: 'u-1', email: 'ada@acme.test', name: 'Ada Lovelace', role: 'lead' },
+        { userId: 'u-4', email: 'alan@acme.test', name: 'Alan Turing', role: 'member' },
+      ],
+    ],
+    ['t-2', [{ userId: 'u-2', email: 'grace@acme.test', name: 'Grace Hopper', role: 'lead' }]],
+  ]);
+  const roster = (teamId: string) => members.get(teamId) ?? [];
+  const count = (teamId: string) => {
+    teams = teams.map(t => (t.id === teamId ? { ...t, memberCount: roster(teamId).length } : t));
+  };
+  return {
+    listTeams: async () => teams,
+    createTeam: async (_orgId, data) => {
+      const team: Team = {
+        id: `t-${teams.length + 1}`,
+        name: data.name,
+        slug: data.slug ?? data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        status: 'active',
+        memberCount: 0,
+      };
+      teams = [...teams, team];
+      return team;
+    },
+    renameTeam: async (_orgId, teamId, data) => {
+      teams = teams.map(t => (t.id === teamId ? { ...t, name: data.name } : t));
+      return teams.find(t => t.id === teamId)!;
+    },
+    deleteTeam: async (_orgId, teamId) => {
+      teams = teams.filter(t => t.id !== teamId);
+    },
+    listTeamMembers: async (_orgId, teamId) => roster(teamId),
+    addTeamMember: async (_orgId, teamId, data) => {
+      const member: Member = {
+        userId: data.userId,
+        email: `${data.userId}@acme.test`,
+        name: null,
+        role: data.role ?? 'member',
+      };
+      members.set(teamId, [...roster(teamId), member]);
+      count(teamId);
+      return member;
+    },
+    changeTeamMemberRole: async (_orgId, teamId, userId, data) => {
+      members.set(
+        teamId,
+        roster(teamId).map(m => (m.userId === userId ? { ...m, role: data.role } : m)),
+      );
+      return roster(teamId).find(m => m.userId === userId)!;
+    },
+    removeTeamMember: async (_orgId, teamId, userId) => {
+      members.set(
+        teamId,
+        roster(teamId).filter(m => m.userId !== userId),
+      );
+      count(teamId);
+    },
+    moveWorkspace: async () => undefined,
+  };
+}
+
 export function createStandInPortalPlatformServices(): PortalPlatformServices {
   const cards = createCardStore();
   return {
     billing: createStandInBillingApi(cards),
     subscription: createStandInSubscriptionApi(cards),
     executors: createStandInExecutorApi(),
+    teamManagement: createStandInTeamManagementApi(),
     team: createStandInTeamApi(),
     orgSettings: createStandInOrgSettingsApi(),
     stripeLoader: () => undefined,
