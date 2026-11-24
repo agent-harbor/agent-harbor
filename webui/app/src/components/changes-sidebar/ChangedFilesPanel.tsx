@@ -156,7 +156,9 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
   );
 
   const pinnedList = () => (
-    <div class="flex min-h-0 flex-col border-b border-bdr @4xl:w-72 @4xl:flex-none @4xl:border-b-0 @4xl:border-r">
+    // Narrow, the list sits above the diffs at its own height (max-h-72, it
+    // scrolls inside): never shrunk by the scrolling column to a clipped sliver.
+    <div class="flex flex-none flex-col border-b border-bdr @4xl:min-h-0 @4xl:w-72 @4xl:border-b-0 @4xl:border-r">
       <div class="flex items-center justify-between px-3 pt-2">
         <span class="text-[11px] font-semibold uppercase tracking-wide text-muted">
           Changed files
