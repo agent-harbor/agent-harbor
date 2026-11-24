@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), and M8 with this change. Next: M9 (TUI output matcher, typing the initial prompt into the ready TUI) with the TUI rebuilt on nixos-ci-bare-001; M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
+  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), M8 (6130e8ee13), and M9 with this change. Next: M10 (session writer, forking); M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
   :last_updated: 2026-11-24
-  :current_milestone: M9
+  :current_milestone: M10
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard Z.ai's first-party agent ZCode (`zcode`) as a native AgentSoftware::Zcode adapter at tier-1 parity (no ACP; Native TUI path); repair the OpenCode zai-coding-plan mapping alongside.
@@ -273,19 +273,20 @@
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1 M5
    :END:
 
    Required (no ACP).
 
 *** Deliverables
-    - [ ] =output_matchers/zcode.rs= with unit tests on M1 captures
+    - [X] =output_matchers/zcode.rs= with unit tests on a TUI capture (=tests/fixtures/zcode/tui_lines.txt=: Bash, Read, Edit, a failed Read and a markdown reply at 160 columns, sidebar included), wired in =get_matcher_for_agent()=
+    - Deviations: the M5 refusal of an interactive launch carrying a prompt stays; typing the prompt into the ready TUI needs a recorder-side prompt injector, which is not part of the matcher.
 
 *** Verification
     - test_name: test_zcode_is_agent_message
       description: Matcher classifies captured TUI lines (message, tool start/end, tool output)
-      status: pending
+      status: passing
       file: crates/ah-agents/src/output_matchers/zcode.rs
 
 ** M10: Session Writer, Forking and Time Travel

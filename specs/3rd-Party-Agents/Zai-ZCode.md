@@ -113,9 +113,10 @@ _(source: apps/zcode-cli/docs/usage/02-cli-reference.md, 06-sessions.md)_
   sets the working directory.
 - Interactive vs non-interactive: no arguments → TUI; `--prompt` → headless,
   one turn, exits. The TUI accepts **no initial prompt** _(source: run.ts —
-  positionals are subcommands)_; until M9's output matcher can tell when the
-  TUI is ready to have one typed, the adapter refuses an interactive launch
-  that carries a prompt.
+  positionals are subcommands)_. The adapter refuses an interactive launch
+  that carries a prompt: typing one into the ready TUI needs a recorder-side
+  prompt injector that no adapter has yet, which the output matcher (M9) does
+  not provide by itself.
 - Output: `--json`, or `--output-format text|json|stream-json` (overrides
   `--json`); `stream-json` is NDJSON ending in a `type:"result"` line on
   success and at `turn.failed` on failure. The JSON result carries
@@ -435,6 +436,20 @@ responder:
   `TERM=xterm-256color`. The `@zcode/tui` package must be built
   (`pnpm --filter @zcode/tui... build`) for a source build to have a TUI; `pnpm
 bootstrap` builds only the headless bundle.)
+- **The transcript's rows** (the basis of `output_matchers/zcode.rs`, M9;
+  source `packages/tui/src/app-tool-components.tsx` and
+  `app-tool-transcript.ts`, capture `crates/ah-agents/tests/fixtures/zcode/tui_lines.txt`):
+  rows start at column 3. A tool row reads `Tool <Name> pending|running|completed|failed`,
+  except `Read <path>` and `Edit <path>`, which carry the path as their
+  title. Its input details follow at column 5 (`command: ls -la`), restored
+  output under `output:` at column 7, an Edit's diff at column 8 (`1 - old`,
+  `1 + new`), and a failed tool's error at column 3. A blank row separates
+  blocks. A running turn shows a spinner row `⠙ esc to interrupt`. At 120
+  columns and wider a 42-column sidebar shares each row on the right, so a
+  terminal line can hold transcript and sidebar text, at least four blanks
+  apart. The user's prompt is plain text at column 3 on a lighter background
+  (`48;5;237` in the default dark theme), and a Bash tool shows its command
+  but not its output while the session runs.
 - **`AskUserQuestion` renders a structured picker**, so the native-TUI
   recognizer verdict is `StructuredChoice` (§ Agent-Question Automation, no
   longer provisional). The transcript shows `Tool AskUserQuestion pending`,

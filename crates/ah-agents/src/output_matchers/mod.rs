@@ -66,6 +66,8 @@
 //! - **Claude Code**: Messages start with ⏺ (activity indicator) or appear without tool prefixes
 //! - **Codex**: Messages appear between `shell>` prompts
 //! - **Goose**: Messages appear between `developer__*` tool blocks
+//! - **ZCode**: Messages are the transcript rows that are neither a `Tool <name> <state>` /
+//!   `Read <path>` title nor an indented tool detail, with the sidebar cut off
 
 pub mod agy;
 pub mod claude_code;
@@ -73,6 +75,7 @@ pub mod codex;
 pub mod goose;
 pub mod grok;
 pub mod opencode;
+pub mod zcode;
 
 mod text_utils;
 
@@ -83,6 +86,7 @@ pub use goose::GooseOutputMatcher;
 pub use grok::GrokOutputMatcher;
 pub use opencode::OpenCodeOutputMatcher;
 pub use text_utils::{MessageBuffer, strip_ansi_codes};
+pub use zcode::ZcodeOutputMatcher;
 
 use ah_core::observed_events::AgentType;
 use ah_recorder::{LineIndex, TerminalState};
@@ -291,6 +295,7 @@ pub fn get_matcher_for_agent(agent_type: &AgentType) -> Option<Box<dyn AgentOutp
         AgentType::OpenCode => Some(Box::new(OpenCodeOutputMatcher::new())),
         AgentType::Grok => Some(Box::new(GrokOutputMatcher::new())),
         AgentType::AntiGravity => Some(Box::new(AntiGravityOutputMatcher::new())),
+        AgentType::Zcode => Some(Box::new(ZcodeOutputMatcher::new())),
         _ => None,
     }
 }
