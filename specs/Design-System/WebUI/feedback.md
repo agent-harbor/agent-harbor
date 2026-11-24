@@ -87,9 +87,8 @@ questions a header line (11 px) "Questions 7–9 of 12", ‹ › buttons of
   way ([Feedback Request UI](../../WebUI-PRD.md#feedback-request-ui)).
   Built (branch `ux-gaps`, 2026-11-24): `HomePageView` draws the task page's
   strip and form (one component, `OpenQuestions`) over the conversation's
-  questions (`GET /api/v1/manager/conversations/{id}/feedback`, ☐ planned on
-  the server, [API.md](../../REST-Service/API.md); the stories' stand-in serves
-  it). A server without the route gets one line where the strip would be:
+  questions (`GET /api/v1/manager/conversations/{id}/feedback`,
+  [API.md](../../REST-Service/API.md); the stories' stand-in serves it). A server without the route gets one line where the strip would be:
   how many questions wait (`waiting.feedbackRequests`), that they cannot be
   listed here, and to answer from the inbox. Stories:
   `pages-home--conversation-started-by-an-event`,

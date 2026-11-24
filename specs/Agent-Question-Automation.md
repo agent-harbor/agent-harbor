@@ -630,11 +630,14 @@ deliverer }` (appended last to `SessionEvent`, so it is also in the session's hi
   the question is re-parked). The server waits at most 15 s for either; then it answers
   `recorder_timeout` and the question stays open.
 
-☐ Planned (implementation pending, 2026-11-24). The first implementation: the route, the
-routing on the hold, the answer-to-label mapping and the `DeliverQuestionAnswer` frame
-(`TaskController::deliver_question_answer`); the acknowledgement on `SessionResumed` and the
-`question_answer_refused` event follow, and until then `accepted: true` means the recorder took
-the frame.
+Built (2026-11-24, branch `ux-gaps`): the route, the routing on the hold, the answer-to-label
+mapping and the `DeliverQuestionAnswer` frame
+(`crates/ah-rest-server/src/handlers/session_question_answer.rs`,
+`TaskController::deliver_question_answer`, `TaskExecutor::deliver_question_answer`). The
+executor sends the frame as it sends the Manager's `DeliverManagerQuestionAnswer`: on the
+recorder's control connection, else its session socket. ☐ Not built: the acknowledgement on `SessionResumed` and the
+`question_answer_refused` event; the route answers `accepted: true` once the recorder's socket
+took the frame, and `no_recorder` when it could not be reached.
 
 Observed by: `native_question_takes_the_persons_answer_over_rest` in
 `crates/ah-rest-server/tests` (a session parked by an `agent_question` whose request is

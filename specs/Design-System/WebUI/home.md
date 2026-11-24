@@ -151,7 +151,7 @@ fork in mono, the Markdown text; every other row has a faint tint.
   `ConversationSummary.originEvent` (`{kind, title, url?, at?}`,
   [API.md](../../REST-Service/API.md) § Manager Conversations) and falls back
   to `originReason` without a link; a schedule origin gets a clock glyph.
-  ☐ The server does not send `originEvent` yet.
+  The server keeps and sends `originEvent`; ☐ `ah agent conversation start` does not send it yet.
 
 ### 2.5 Page states
 
