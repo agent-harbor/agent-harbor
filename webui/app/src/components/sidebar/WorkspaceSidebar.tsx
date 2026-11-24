@@ -22,7 +22,7 @@
  * (its border included) already shows two. Renders only from its ViewModel.
  */
 
-import { For, Match, Show, Switch, onCleanup, onMount, type JSX } from 'solid-js';
+import { For, Match, Show, Switch, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
 import { StepUpPrompt } from '../data-access/StepUpPrompt';
@@ -242,13 +242,26 @@ function SubSessionCount(props: { count: number; open: boolean; onToggle: () => 
   );
 }
 
+/** A one-line notice at the top of the list (LSB-26/27), in the error or the success tone. */
+const NOTICE =
+  'mx-2 mt-2 flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-xs text-primary';
+const NOTICE_ERROR = 'border-status-error/60 bg-status-error/[0.08]';
+const NOTICE_SUCCESS = 'border-status-success/60 bg-status-success/[0.08]';
+
 /** Placeholder rows while the tree's reads are pending. */
 function LoadingRows() {
   return (
-    <div class="space-y-2 px-3 py-1" data-testid="home-tree-loading" aria-label="Loading">
-      <div class="h-3 w-3/4 animate-pulse rounded bg-surface-hover" />
-      <div class="h-3 w-1/2 animate-pulse rounded bg-surface-hover" />
-      <div class="h-3 w-2/3 animate-pulse rounded bg-surface-hover" />
+    // At the rows' 32 px rhythm, a ring where the pie goes and a bar where the
+    // title goes, so nothing shifts when the rows arrive (LSB-24).
+    <div class="space-y-0.5 px-2" data-testid="home-tree-loading" aria-label="Loading">
+      <For each={['w-3/4', 'w-1/2', 'w-2/3']}>
+        {width => (
+          <div class="flex h-8 items-center gap-2 px-3 motion-safe:animate-pulse">
+            <span class="h-2.5 w-2.5 flex-none rounded-full border-[1.5px] border-bdr-interactive" />
+            <span class={`h-3 rounded bg-surface-hover ${width}`} />
+          </div>
+        )}
+      </For>
     </div>
   );
 }
@@ -410,18 +423,25 @@ function SessionCardBlock(props: { node: SessionNode; vm: WorkspaceSidebarVM }):
         onStop={() => vm.stopSession(props.node.id)}
         onCancel={() => vm.cancelSession(props.node.id)}
         notify={(kind, text) => vm.notify(kind, text)}
+        footer={
+          // The sessions nested under it, inside its frame (LSB-31).
+          props.node.children.length > 0 ? (
+            <>
+              <Show when={count() > 1}>
+                <div class="flex items-center gap-2 px-3 py-0.5 text-[11px] text-secondary">
+                  <SubSessionCount
+                    count={count()}
+                    open={vm.isExpanded(props.node.id)}
+                    onToggle={() => vm.toggleExpanded(props.node.id)}
+                  />
+                  sub-sessions
+                </div>
+              </Show>
+              <Nested expandKey={props.node.id} sessions={props.node.children} depth={0} vm={vm} />
+            </>
+          ) : undefined
+        }
       />
-      <Show when={count() > 1}>
-        <div class="mt-1 flex items-center gap-2 px-3 text-[10px] text-muted">
-          <SubSessionCount
-            count={count()}
-            open={vm.isExpanded(props.node.id)}
-            onToggle={() => vm.toggleExpanded(props.node.id)}
-          />
-          sub-sessions
-        </div>
-      </Show>
-      <Nested expandKey={props.node.id} sessions={props.node.children} depth={1} vm={vm} />
     </div>
   );
 }
@@ -820,8 +840,18 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
   // The sidebar's width decides between rows and cards (the grid's columns
   // follow its container queries).
   let nav: HTMLElement | undefined;
+  // The button that opened the progress popup (a row's pie, or a plan's or
+  // campaign's title): the popup opens under it (LSB-35). Recorded as the
+  // click goes down to it, before its handler opens the popup.
+  const [progressAnchor, setProgressAnchor] = createSignal<HTMLElement>();
+  const recordAnchor = (event: MouseEvent) => {
+    const button = (event.target as Element | null)?.closest?.('button');
+    if (button) setProgressAnchor(button);
+  };
   onMount(() => {
     if (!nav) return;
+    nav.addEventListener('click', recordAnchor, true);
+    onCleanup(() => nav?.removeEventListener('click', recordAnchor, true));
     vm.setWidth(nav.clientWidth);
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
@@ -879,19 +909,16 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
           <Present when={vm.notice()}>
             {notice => (
               <div
-                class={`mx-2 mt-2 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[11px] ${
-                  notice().kind === 'error'
-                    ? 'border-red-500/30 bg-red-500/10 text-red-300'
-                    : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                }`}
+                class={`${NOTICE} ${notice().kind === 'error' ? NOTICE_ERROR : NOTICE_SUCCESS}`}
                 role="status"
                 data-testid="sidebar-notice"
               >
-                <span>{notice().message}</span>
+                <span class="min-w-0 flex-1">{notice().message}</span>
                 <button
                   type="button"
-                  class="rounded px-1 hover:bg-surface-hover"
+                  class="btn btn-ghost btn-sm -my-0.5 w-6 px-0!"
                   aria-label="Dismiss"
+                  title="Dismiss"
                   onClick={() => vm.dismissNotice()}
                 >
                   ×
@@ -899,15 +926,25 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               </div>
             )}
           </Present>
-          <Show when={vm.error()}>
-            <p
-              class="mx-2 mt-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11px] text-red-300"
-              role="alert"
-              data-testid="sidebar-error"
-            >
-              {vm.error()}
-            </p>
-          </Show>
+          {/* A failed read (LSB-26): the last good lists stay below it. */}
+          <Present when={vm.error()}>
+            {error => (
+              <div class={`${NOTICE} ${NOTICE_ERROR}`} role="alert" data-testid="sidebar-error">
+                <div class="min-w-0 flex-1">
+                  <p class="font-medium">Couldn't load the sidebar</p>
+                  <p class="mt-0.5 font-mono text-[11px] break-words text-secondary">{error()}</p>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm -my-0.5"
+                  data-testid="sidebar-retry"
+                  onClick={() => void vm.refresh()}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+          </Present>
 
           <section data-group="conversations">
             <GroupHeading title="Conversations" />
@@ -915,7 +952,9 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               <LoadingRows />
             </Show>
             <Show when={vm.loaded() && conversationCount() === 0}>
-              <p class="px-4 text-xs text-muted">No conversations yet.</p>
+              <p class="px-4 text-xs text-muted">
+                {vm.error() ? 'Unavailable.' : 'No conversations yet.'}
+              </p>
             </Show>
             <div class={GRID}>
               <For each={[...vm.tree().conversations.active, ...vm.tree().conversations.settled]}>
@@ -935,7 +974,11 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               fallback={
                 <Show
                   when={!vm.loaded()}
-                  fallback={<p class="px-4 text-xs text-muted">No active branches.</p>}
+                  fallback={
+                    <p class="px-4 text-xs text-muted">
+                      {vm.error() ? 'Unavailable.' : 'No active branches.'}
+                    </p>
+                  }
                 >
                   <LoadingRows />
                 </Show>
@@ -1011,6 +1054,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
         </div>
 
         <TaskProgressViewer
+          anchor={progressAnchor()}
           isOpen={vm.progress() !== null}
           onClose={() => vm.closeProgress()}
           taskName={vm.progress()?.title ?? ''}

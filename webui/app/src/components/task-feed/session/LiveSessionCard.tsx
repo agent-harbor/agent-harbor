@@ -12,7 +12,7 @@
  * renders it as its session cards when it is widened (WHOME-AREQ3).
  */
 
-import { Show, createMemo, createResource, createSignal } from 'solid-js';
+import { Show, createMemo, createResource, createSignal, type JSX } from 'solid-js';
 
 import { type Session } from '../../../lib/api.js';
 import { useSessionCardServices } from '../../../contexts/SessionCardServicesContext';
@@ -30,6 +30,8 @@ export interface LiveSessionCardProps {
   onCancel: () => void;
   /** A notice for the person (the dashboard's toasts); absent: none. */
   notify?: (kind: 'success' | 'error', message: string) => void;
+  /** Rows shown inside the card, under its actions (the left sidebar's sub-sessions). */
+  footer?: JSX.Element;
 }
 
 type ShareScope = 'branch' | 'snapshot';
@@ -252,6 +254,7 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
         {...viewProps()}
         costChip={cardWatch.costChip()}
         rootRef={cardWatch.rootRef}
+        footer={props.footer}
       />
       <Show when={shareDialog()}>
         {dialog => (
