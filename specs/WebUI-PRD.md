@@ -136,9 +136,10 @@ from the sidebar (ux-home design, agreed with the operator, 2026-11-19: "most
 likely it's going to diverge from being a simple session list viewer"). Its old
 links and bookmarks keep working, and a user's setting can make `/dashboard` the
 start page (decided 2026-11-19; ☐ not built yet). The new-conversation page
-was served at `/home` while it was built; it is `/` since 2026-11-24 (the
-operator: "Is the task details page now the default screen of the WebUI and
-the Electron app?"), and `/home` redirects to `/`, its query kept.
+was served at `/home` while it was built; it is `/` since 2026-11-24 (decided
+by the coordinator, prompted by the operator's question "Is the task details
+page now the default screen of the WebUI and the Electron app?"), and `/home`
+redirects to `/`, its query kept.
 
 Operator decision (2026-11-21, Q7): "`/dashboard` uses the new one-line status
 bar (TDP-AREQ21: New Conversation left, contextual shortcuts middle, inbox
@@ -1952,7 +1953,7 @@ allowing users to see and change the active workspace context.
 > that it stays in the account-limits campaign; the rules below hold whoever
 > owns them.
 
-The tasks view (`/`) is the app's home screen, in the browser (a WebUI
+The new-conversation page (`/`, WHOME-AREQ1) is the app's home screen, in the browser (a WebUI
 served by `ah webui`, a daemon or a hub) and in the desktop app
 ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) § Window Management). Its top bar
 **must** reach every portal page (`/portal/*`) that the current deployment
@@ -2370,7 +2371,8 @@ the reserved prefixes that names no WebUI file is answered with the
 application (missing build assets, such as files under `assets/` and the
 manifest and icon files, are a `404` instead), so a path that names no page (a
 guessed `/webui/`, a stale bookmark) reaches the client router. The router
-shows a "Page not found" page with a link to the dashboard (`/`) and, once the
+shows a "Page not found" page with a link to the home page (`/`, "Open Agent
+Harbor"), one to the dashboard (`/dashboard`) and, once the
 server has reported its capabilities, a link to sign-in: `/auth/login` where
 hosted sign-in is on, otherwise the password form `/auth/password`. It is
 never an empty page. The page shows no internal data, so it needs no session.

@@ -291,7 +291,8 @@ controls, nothing is drawn over the WebUI and the mark is never set
 
 ### App Navigation
 
-The window's home screen is the WebUI's tasks view (`/`). Its top bar is the
+The window's home screen is the WebUI's new-conversation page (`/`,
+[WebUI-PRD.md → WHOME-AREQ1](WebUI-PRD.md#whome-areq1-the-app-opens-on-the-new-conversation-page-the-dashboard-is-a-page-of-its-own)). Its top bar is the
 app's main navigation and **must** reach every portal page (`/portal/*`) the
 connected deployment offers: a page appears exactly when the portal's side
 navigation would show it for that deployment's mode and capabilities
