@@ -64,6 +64,11 @@ struct RunningServer {
     reads: Arc<EventReadCounts>,
     /// The server's own cache-warmth tracker, to wait for its estimates.
     cache_warmth: ah_rest_server::cache_warmth::CacheWarmthTracker,
+    /// The server's state, for the measurements a test makes at a chosen
+    /// time (`ah_rest_server::test_harness::measure_workspace_breaker_at`).
+    /// Behind an `Arc`: `AppState` is large, and every test's future holds a
+    /// `RunningServer` on the debug build's 2 MiB test-thread stack.
+    state: Arc<ah_rest_server::state::AppState>,
     handle: JoinHandle<()>,
 }
 
@@ -439,6 +444,18 @@ async fn start_server_with_key(
     start_server_with_keys(temp, api_key, None).await
 }
 
+/// A shared copy of the server's state for [`RunningServer::state`].
+///
+/// A separate, never-inlined function: `AppState` is large, and its clone,
+/// built in the async body of [`start_server_with_keys`], would be laid out on
+/// that future's poll frame, which in a debug build pushed seven `sdk_budget`
+/// tests past their 2 MiB test-thread stack. Here it lives on this call's frame
+/// only while it is moved to the heap.
+#[inline(never)]
+fn shared_state(state: &ah_rest_server::state::AppState) -> Arc<ah_rest_server::state::AppState> {
+    Arc::new(state.clone())
+}
+
 /// [`start_server_with_key`], with per-user API keys too (`api_keys`, key to
 /// account), which authenticate each holder as their account.
 async fn start_server_with_keys(
@@ -471,6 +488,7 @@ async fn start_server_with_keys(
     let sdk_issuer = Arc::clone(&state.sdk_tokens);
     let session_store = Arc::clone(&state.session_store);
     let cache_warmth = state.cache_warmth.clone();
+    let app_state = shared_state(&state);
     let server = Server::with_state(config, state).await?;
     let bound = server.bind().await?;
     let base_url = format!("http://{}", bound.local_addr());
@@ -500,6 +518,7 @@ async fn start_server_with_keys(
         session_store,
         reads,
         cache_warmth,
+        state: app_state,
         handle,
     })
 }
@@ -5181,6 +5200,18 @@ async fn record_priced_turn(
     session_id: &str,
     microdollars: u64,
 ) -> anyhow::Result<()> {
+    let now = chrono::Utc::now().timestamp_millis();
+    record_priced_turn_at(db_path, task_id, session_id, microdollars, now).await
+}
+
+/// [`record_priced_turn`], settled at `recorded_at_ms`.
+async fn record_priced_turn_at(
+    db_path: &Path,
+    task_id: &str,
+    session_id: &str,
+    microdollars: u64,
+    recorded_at_ms: i64,
+) -> anyhow::Result<()> {
     use ah_domain_types::spend::SpendTurnUsage;
     use ah_local_db::{SpendLedgerStore, SpendRecordOutcome, SpendTurn, SpendTurnScopes};
     let db = open_server_db(db_path).await?;
@@ -5202,7 +5233,7 @@ async fn record_priced_turn(
                 ..SpendTurnUsage::default()
             },
             cost_microdollars: Some(microdollars),
-            recorded_at_ms: chrono::Utc::now().timestamp_millis(),
+            recorded_at_ms,
         })
         .await?;
     anyhow::ensure!(
@@ -5445,5 +5476,446 @@ async fn unlimited_workspace_is_admitted(s: &BreakerScenario) -> anyhow::Result<
             .all(|record| record.reading.state == WorkspaceBreakerState::Unlimited),
         "{records:?}"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M7: the circuit-breaker trip escalation page.
+//
+// Mocks: none. The fixtures of M6 (the workspace configuration layer and the
+// ledger turns) are written as their production writers write them; the
+// pages are read from the notification store the server's router writes. The
+// next window epoch is reached by measuring the breaker at a time in the next
+// month (`ah_rest_server::test_harness::measure_workspace_breaker_at`, the
+// measurement a dispatch makes, at a chosen time) over turns dated in it.
+// ---------------------------------------------------------------------------
+
+/// The account of the finance owner, the first person of the
+/// `solo-full-company` template's `spend.approve` chain.
+const FINANCE_OWNER_ACCOUNT: &str = "77777777-7777-4777-8777-777777777777";
+
+/// The `solo-full-company` configuration of M6 with two people: the founder
+/// (`founder_owner`, first in the roster) and the finance owner
+/// (`finance_legal_owner`). The template's `spend.approve` chain is
+/// `finance_legal_owner`, then `founder_owner` (the human of last resort), and
+/// its `default` chain is `founder_owner` alone, so chain order, roster order
+/// and the default chain each give a different list.
+fn m7_workspace_config() -> anyhow::Result<(Value, f64)> {
+    let (mut config, ceiling) = template_workspace_config("solo-full-company")?;
+    config["org"]["people"] = json!([
+        { "id": "zahary", "roles": ["founder_owner"], "ah-user-ids": [FOUNDER_ACCOUNT] },
+        { "id": "fiona", "roles": ["finance_legal_owner"], "ah-user-ids": [FINANCE_OWNER_ACCOUNT] }
+    ]);
+    Ok((config, ceiling))
+}
+
+/// The trip pages the server's router wrote for `account`.
+async fn trip_pages_for(
+    db_path: &Path,
+    account: &str,
+) -> anyhow::Result<Vec<ah_notification_routing::Notification>> {
+    use ah_notification_routing::{
+        ListNotificationsFilters, NotificationKindMatcher, NotificationRecipient, NotificationStore,
+    };
+    use ah_rest_server::workspace_breaker_escalation::{TRIP_EXTRAS_TYPE, TRIP_NOTIFICATION_KIND};
+    let store =
+        NotificationStore::open_at_url(&format!("sqlite:{}", db_path.to_string_lossy())).await?;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let pages = store
+        .list_notifications(
+            &org,
+            &NotificationRecipient::User(account.to_string()),
+            &ListNotificationsFilters {
+                kind: Some(NotificationKindMatcher::AnyOf(vec![TRIP_NOTIFICATION_KIND])),
+                ..ListNotificationsFilters::default()
+            },
+        )
+        .await?;
+    Ok(pages
+        .into_iter()
+        .filter(|page| page.payload.extras["type"] == TRIP_EXTRAS_TYPE)
+        .collect())
+}
+
+/// Every trip page of the organization's two people.
+async fn trip_pages(db_path: &Path) -> anyhow::Result<Vec<ah_notification_routing::Notification>> {
+    let mut pages = trip_pages_for(db_path, FINANCE_OWNER_ACCOUNT).await?;
+    pages.extend(trip_pages_for(db_path, FOUNDER_ACCOUNT).await?);
+    Ok(pages)
+}
+
+/// The trip pages, once there are at least `count` (the page is published
+/// off the dispatch's spend lock, so it lands just after the refusal).
+async fn trip_pages_eventually(
+    db_path: &Path,
+    count: usize,
+) -> anyhow::Result<Vec<ah_notification_routing::Notification>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let pages = trip_pages(db_path).await?;
+        if pages.len() >= count || tokio::time::Instant::now() >= deadline {
+            return Ok(pages);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Assert that the trip pages stay exactly `count` for a while after the
+/// last measurement: a page a measurement started lands within milliseconds,
+/// so a second page for the same trip would show here.
+async fn assert_trip_pages_stay(db_path: &Path, count: usize, when: &str) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1_500);
+    loop {
+        let pages = trip_pages(db_path).await?;
+        assert_eq!(pages.len(), count, "{when}: {pages:#?}");
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The M7 scenario: a server with a `solo-full-company` workspace (two
+/// people) and a task on [`M6_MODEL`] running for it.
+struct TripScenario {
+    temp: tempfile::TempDir,
+    server: RunningServer,
+    db_path: std::path::PathBuf,
+    workspace: String,
+    task_id: String,
+    token: String,
+    ceiling_usd: f64,
+    /// `circuit_breaker_escalation_people()` of the workspace's configuration.
+    escalation_people: Vec<String>,
+}
+
+async fn trip_scenario() -> anyhow::Result<TripScenario> {
+    let temp = tempfile::tempdir()?;
+    let server = Box::pin(start_server(temp.path())).await?;
+    let db_path = temp.path().join("rest.sqlite");
+    let workspace = create_catalog_workspace(&server, "breaker-page").await?;
+    let (config, ceiling_usd) = m7_workspace_config()?;
+    let escalation_people = ah_org_context::OrgContext::from_workspace_config(&config)?
+        .circuit_breaker_escalation_people()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    put_workspace_layer(&db_path, &workspace, config).await?;
+    let task_id = Box::pin(create_workspace_task(
+        &server,
+        &temp.path().join("paged"),
+        &workspace,
+    ))
+    .await?;
+    let token = server.manager_token(&task_id);
+    Ok(TripScenario {
+        temp,
+        server,
+        db_path,
+        workspace,
+        task_id,
+        token,
+        ceiling_usd,
+        escalation_people,
+    })
+}
+
+/// Tripping a template-configured workspace breaker creates exactly one
+/// escalation page, addressed to the `spend.approve` chain's people in chain
+/// order and delivered to the first of them with an account. Three more
+/// turns and dispatches after the trip, and a server restart, create none; a
+/// trip in the next window creates one more. A `zero-human` workspace with no
+/// `spend.approve` or `default` chain is refused when its configuration is
+/// resolved, rather than tripping with nobody to page.
+///
+/// "A further turn" is a settled ledger turn followed by a dispatch: the
+/// breaker is measured at dispatch (M6, Spec Changes D), so a turn alone
+/// measures nothing.
+///
+/// Each phase is its own boxed future, as in M6 (the debug build's 2 MiB
+/// test-thread stack).
+#[tokio::test]
+async fn test_workspace_breaker_trip_pages_the_spend_approve_chain_once_per_window()
+-> anyhow::Result<()> {
+    let mut scenario = Box::pin(trip_scenario()).await?;
+    assert_eq!(
+        scenario.escalation_people,
+        ["fiona", "zahary"],
+        "the chain's people in chain order, not the roster's or the default chain's"
+    );
+    Box::pin(armed_pages_nobody(&scenario)).await?;
+    Box::pin(the_trip_pages_the_chain_once(&scenario)).await?;
+    Box::pin(further_turns_page_nothing(&scenario)).await?;
+    Box::pin(a_workspace_without_a_chain_is_refused_at_configuration(
+        &scenario,
+    ))
+    .await?;
+    Box::pin(a_restart_pages_nothing(&mut scenario)).await?;
+    Box::pin(the_next_window_pages_once_more(&scenario)).await?;
+    stop(scenario.server).await;
+    Ok(())
+}
+
+/// 99% of the ceiling: armed, admitted, and nobody is paged.
+async fn armed_pages_nobody(s: &TripScenario) -> anyhow::Result<()> {
+    for share in [1_000_000_000u64, 1_000_000_000, 475_000_000] {
+        record_priced_turn(&s.db_path, &s.task_id, "ledger-turns", share).await?;
+    }
+    let (status, body) = Box::pin(spawn_implementation(
+        &s.server,
+        &s.token,
+        &s.task_id,
+        "Implement it.",
+    ))
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "armed at 99% admits: {body}");
+    let admitted = body["id"].as_str().unwrap_or_default().to_string();
+    s.server.end_session(&admitted, SessionStatus::Completed).await;
+    assert_trip_pages_stay(&s.db_path, 0, "an armed breaker pages nobody").await
+}
+
+/// The turn that reaches the ceiling: the next dispatch is refused, records
+/// the trip and pages the chain once.
+async fn the_trip_pages_the_chain_once(s: &TripScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState;
+    record_priced_turn(&s.db_path, &s.task_id, "ledger-turns", 25_000_000).await?;
+    let (status, refusal) = Box::pin(spawn_implementation(
+        &s.server,
+        &s.token,
+        &s.task_id,
+        "Implement the next change.",
+    ))
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refusal}");
+    let records = recorded_breaker(&s.db_path, &s.workspace).await?;
+    let tripped = recorded_monthly(&records).expect("the monthly epoch is recorded").clone();
+    assert_eq!(tripped.state, WorkspaceBreakerState::Tripped, "{records:?}");
+
+    let pages = trip_pages_eventually(&s.db_path, 1).await?;
+    assert_eq!(pages.len(), 1, "one page for the trip: {pages:#?}");
+    let page = &pages[0];
+    assert_eq!(
+        page.recipient,
+        ah_notification_routing::NotificationRecipient::User(FINANCE_OWNER_ACCOUNT.to_string()),
+        "the first person of the chain is paged"
+    );
+    let extras = &page.payload.extras;
+    assert_eq!(extras["recipients"], json!(s.escalation_people), "{extras}");
+    assert_eq!(extras["person"], "fiona", "{extras}");
+    assert_eq!(
+        extras["escalationChain"],
+        json!(["finance_legal_owner", "founder_owner"]),
+        "{extras}"
+    );
+    assert_eq!(extras["humanOfLastResort"], "founder_owner", "{extras}");
+    assert_eq!(extras["workspaceId"], s.workspace.as_str(), "{extras}");
+    assert_eq!(extras["template"], "solo-full-company", "{extras}");
+    assert_eq!(extras["window"], "monthly", "{extras}");
+    assert_eq!(extras["windowStartMs"], tripped.window_start_ms, "{extras}");
+    assert_eq!(
+        extras["ceilingMicrodollars"].as_f64(),
+        Some(s.ceiling_usd * 1_000_000.0),
+        "{extras}"
+    );
+    assert_eq!(extras["trippedAtMs"], tripped.measured_at_ms, "{extras}");
+    assert!(!page.expect_response, "the page carries no approval");
+    assert!(
+        trip_pages_for(&s.db_path, FOUNDER_ACCOUNT).await?.is_empty(),
+        "the human of last resort is not paged while an earlier person is reachable"
+    );
+    Ok(())
+}
+
+/// Three more turns after the trip, each followed by a refused dispatch:
+/// the trip is recorded once and paged once.
+async fn further_turns_page_nothing(s: &TripScenario) -> anyhow::Result<()> {
+    let before = recorded_breaker(&s.db_path, &s.workspace).await?;
+    for n in 0..3 {
+        record_priced_turn(&s.db_path, &s.task_id, "ledger-turns", 1_000_000).await?;
+        let (status, body) = Box::pin(spawn_implementation(
+            &s.server,
+            &s.token,
+            &s.task_id,
+            &format!("Try again ({n})."),
+        ))
+        .await?;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    }
+    assert_eq!(
+        recorded_breaker(&s.db_path, &s.workspace).await?,
+        before,
+        "the trip is recorded once"
+    );
+    assert_trip_pages_stay(&s.db_path, 1, "three turns after the trip").await
+}
+
+/// Negative control: a `zero-human` workspace with no `spend.approve` or
+/// `default` chain is refused when its configuration is resolved: its
+/// org-chart answers 422 and a dispatch into it 500, so its breaker, which
+/// the organization's spend has passed, records nothing and pages nobody.
+async fn a_workspace_without_a_chain_is_refused_at_configuration(
+    s: &TripScenario,
+) -> anyhow::Result<()> {
+    let workspace = create_catalog_workspace(&s.server, "nobody-to-page").await?;
+    let (mut config, _) = m7_workspace_config()?;
+    config["workspace_template"]["autonomy_mode"] = json!("zero-human");
+    config["org"]["escalation"] = json!({});
+    assert!(
+        ah_org_context::OrgContext::from_workspace_config(&config).is_err(),
+        "the zero-human rule refuses the configuration"
+    );
+    put_workspace_layer(&s.db_path, &workspace, config).await?;
+    let chart = Client::new()
+        .get(s.server.api_url(&format!("/workspaces/{workspace}/org-chart")))
+        .send()
+        .await?;
+    assert_eq!(chart.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let task_id = Box::pin(create_workspace_task(
+        &s.server,
+        &s.temp.path().join("nobody"),
+        &workspace,
+    ))
+    .await?;
+    let (status, body) = Box::pin(spawn_implementation(
+        &s.server,
+        &s.server.manager_token(&task_id),
+        &task_id,
+        "Implement it.",
+    ))
+    .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        recorded_breaker(&s.db_path, &workspace).await?.is_empty(),
+        "an unresolved configuration measures no breaker"
+    );
+    assert_trip_pages_stay(&s.db_path, 1, "a workspace with nobody to page").await
+}
+
+/// A restart, and a dispatch into the tripped workspace after it: no page.
+async fn a_restart_pages_nothing(s: &mut TripScenario) -> anyhow::Result<()> {
+    let restarted = Box::pin(start_server(s.temp.path())).await?;
+    let previous = std::mem::replace(&mut s.server, restarted);
+    stop(previous).await;
+    s.token = s.server.manager_token(&s.task_id);
+    let (status, body) = Box::pin(spawn_implementation(
+        &s.server,
+        &s.token,
+        &s.task_id,
+        "Implement it after the restart.",
+    ))
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_trip_pages_stay(&s.db_path, 1, "after a restart").await
+}
+
+/// The next month's window trips too: one more page, for that epoch, and a
+/// second measurement of it pages nothing.
+async fn the_next_window_pages_once_more(s: &TripScenario) -> anyhow::Result<()> {
+    use ah_domain_types::spend::SpendWindowKind;
+    use ah_local_db::WorkspaceBreakerState;
+    let now = chrono::Utc::now().timestamp_millis();
+    let this_month = SpendWindowKind::Monthly.window_start_ms(now);
+    let next_month = SpendWindowKind::Monthly.window_start_ms(this_month + 32 * 86_400_000);
+    let ceiling = (s.ceiling_usd * 1_000_000.0) as u64;
+    record_priced_turn_at(
+        &s.db_path,
+        &s.task_id,
+        "next-month",
+        ceiling,
+        next_month + 1_000,
+    )
+    .await?;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    for at in [next_month + 2_000, next_month + 3_000] {
+        let readings = ah_rest_server::test_harness::measure_workspace_breaker_at(
+            &s.server.state,
+            &org,
+            &s.workspace,
+            at,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let monthly = readings
+            .iter()
+            .find(|reading| reading.window_kind == SpendWindowKind::Monthly)
+            .expect("the monthly window is measured");
+        assert_eq!(
+            monthly.state,
+            WorkspaceBreakerState::Tripped,
+            "{readings:?}"
+        );
+        assert_eq!(monthly.window_start_ms, next_month, "{readings:?}");
+    }
+    let pages = trip_pages_eventually(&s.db_path, 2).await?;
+    assert_eq!(pages.len(), 2, "one page per window epoch: {pages:#?}");
+    let epochs: HashSet<i64> = pages
+        .iter()
+        .filter_map(|page| page.payload.extras["windowStartMs"].as_i64())
+        .collect();
+    assert_eq!(epochs, HashSet::from([this_month, next_month]));
+    assert_trip_pages_stay(&s.db_path, 2, "a second measurement of the next window").await
+}
+
+/// A trip recorded by a server that stopped before its page was stored is
+/// paged by the next measurement of that epoch (the next dispatch into the
+/// workspace), once.
+#[tokio::test]
+async fn a_trip_recorded_without_its_page_is_paged_at_the_next_dispatch() -> anyhow::Result<()> {
+    Box::pin(recorded_trip_is_paged_after_a_crash()).await
+}
+
+async fn recorded_trip_is_paged_after_a_crash() -> anyhow::Result<()> {
+    use ah_domain_types::spend::SpendWindowKind;
+    use ah_local_db::{WorkspaceBreakerReading, WorkspaceBreakerState, WorkspaceBreakerStore};
+    let s = Box::pin(trip_scenario()).await?;
+    let ceiling = (s.ceiling_usd * 1_000_000.0) as u64;
+    record_priced_turn(&s.db_path, &s.task_id, "ledger-turns", ceiling).await?;
+    // What the measurement that tripped the breaker recorded before the
+    // server stopped: the monthly epoch tripped at the ceiling, and no page.
+    let now = chrono::Utc::now().timestamp_millis();
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let db = open_server_db(&s.db_path).await?;
+    let store = WorkspaceBreakerStore::new(db.pool());
+    for (kind, state, ceiling) in [
+        (
+            SpendWindowKind::Daily,
+            WorkspaceBreakerState::Unlimited,
+            None,
+        ),
+        (
+            SpendWindowKind::Monthly,
+            WorkspaceBreakerState::Tripped,
+            Some(ceiling),
+        ),
+    ] {
+        assert!(
+            store
+                .record(&WorkspaceBreakerReading {
+                    org_id: org.clone(),
+                    workspace_uid: s.workspace.clone(),
+                    window_kind: kind,
+                    window_start_ms: kind.window_start_ms(now),
+                    state,
+                    ceiling_microdollars: ceiling,
+                    spent_microdollars: ceiling.unwrap_or(0),
+                    measured_at_ms: now,
+                })
+                .await?
+        );
+    }
+    assert_trip_pages_stay(&s.db_path, 0, "the recorded trip has no page yet").await?;
+
+    for prompt in ["Implement it.", "Implement it again."] {
+        let (status, body) = Box::pin(spawn_implementation(
+            &s.server, &s.token, &s.task_id, prompt,
+        ))
+        .await?;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    }
+    let pages = trip_pages_eventually(&s.db_path, 1).await?;
+    assert_eq!(pages.len(), 1, "{pages:#?}");
+    assert_eq!(pages[0].payload.extras["trippedAtMs"], now);
+    assert_trip_pages_stay(&s.db_path, 1, "a second dispatch after the recovery").await?;
+    stop(s.server).await;
     Ok(())
 }

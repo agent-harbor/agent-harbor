@@ -32,6 +32,9 @@
 //! - **The record**: each measurement is offered to
 //!   [`ah_local_db::WorkspaceBreakerStore::record`], which writes only a
 //!   transition of a window epoch (`workspace_breaker_states`).
+//! - **The page** (M7): a window found tripped pages the workspace's
+//!   `spend.approve` escalation chain once per recorded trip
+//!   ([`crate::workspace_breaker_escalation`]).
 //!
 //! Everything fails closed: a workspace that cannot be found, a configuration
 //! that does not resolve and a ledger that cannot be read refuse the dispatch
@@ -51,6 +54,7 @@ use ah_rest_api_contract::BudgetUnit;
 use crate::budget::BudgetRefusal;
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
+use crate::workspace_breaker_escalation::TripEscalation;
 
 /// The two windows a workspace breaker has, in [`BreakerWindow`] order.
 const WINDOWS: [(BreakerWindow, SpendWindowKind); 2] = [
@@ -313,15 +317,28 @@ fn microdollars_of(usd: f64) -> u64 {
     (usd * 1_000_000.0).round() as u64
 }
 
-/// The workspace's configured breaker policy and applied template, from its
-/// database configuration layers. A workspace this organization does not
-/// have, or a configuration that does not resolve, is an error: the dispatch
-/// fails closed.
+/// What a workspace's configuration says about its breaker: the configured
+/// policy, the applied template and who a trip pages.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceGovernance {
+    /// The configured policy (no top-ups applied).
+    pub(crate) policy: CircuitBreakerPolicy,
+    /// The applied template, when the configuration names one.
+    pub(crate) template: Option<String>,
+    /// The `spend.approve` escalation chain a trip pages (M7).
+    pub(crate) escalation: TripEscalation,
+}
+
+/// The workspace's configured breaker policy, applied template and trip
+/// escalation, from its database configuration layers. A workspace this
+/// organization does not have, or a configuration that does not resolve
+/// (a `zero-human` workspace with no `spend.approve` or `default` chain
+/// included), is an error: the dispatch fails closed.
 pub(crate) async fn workspace_policy(
     state: &AppState,
     org_id: &str,
     workspace_uid: &str,
-) -> ServerResult<(CircuitBreakerPolicy, Option<String>)> {
+) -> ServerResult<WorkspaceGovernance> {
     let mut tx = state.db.begin_tenant_tx(org_id).await?;
     let workspace = WorkspaceCatalog::get(tx.as_mut(), org_id, workspace_uid).await?;
     tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
@@ -363,11 +380,11 @@ pub(crate) async fn workspace_policy(
                 "the spend circuit breaker of workspace {uid} is misconfigured: {error}"
             ))
         })?;
-        let template = ctx.governance().and_then(|governance| governance.template.clone());
-        Ok((
-            ctx.circuit_breaker_policy().cloned().unwrap_or_default(),
-            template,
-        ))
+        Ok(WorkspaceGovernance {
+            policy: ctx.circuit_breaker_policy().cloned().unwrap_or_default(),
+            template: ctx.governance().and_then(|governance| governance.template.clone()),
+            escalation: TripEscalation::of(&ctx),
+        })
     })
     .await
     .map_err(|error| {
@@ -421,15 +438,21 @@ pub(crate) fn measure_boxed<'a>(
     Box::pin(measure(state, org_id, workspace_uid, now_ms))
 }
 
-/// Measure the breaker of `workspace_uid` from the ledger at `now_ms` and
-/// record each window's transition, if this measurement is one.
-async fn measure(
+/// Measure the breaker of `workspace_uid` from the ledger at `now_ms`, record
+/// each window's transition, if this measurement is one, and page the
+/// `spend.approve` chain for a tripped window whose recorded trip has no page
+/// yet (`crate::workspace_breaker_escalation`, M7).
+pub(crate) async fn measure(
     state: &AppState,
     org_id: &str,
     workspace_uid: &str,
     now_ms: i64,
 ) -> ServerResult<WorkspaceBreaker> {
-    let (policy, template) = workspace_policy(state, org_id, workspace_uid).await?;
+    let WorkspaceGovernance {
+        policy,
+        template,
+        escalation,
+    } = workspace_policy(state, org_id, workspace_uid).await?;
     let ledger = SpendLedgerStore::new(state.db.pool());
     let daily = window_ledger(&ledger, org_id, SpendWindowKind::Daily, now_ms).await?;
     let monthly = window_ledger(&ledger, org_id, SpendWindowKind::Monthly, now_ms).await?;
@@ -452,6 +475,17 @@ async fn measure(
                 "workspace spend circuit breaker transition recorded"
             );
         }
+        // The trip's page is keyed by the recorded transition, so the
+        // measurement that recorded it pages, and any later one pages only if
+        // that page was never stored (a crash between the two).
+        crate::workspace_breaker_escalation::page_if_unpaged(
+            state,
+            &escalation,
+            breaker.template.as_deref(),
+            &reading,
+            transitioned,
+        )
+        .await;
     }
     Ok(breaker)
 }

@@ -18,3 +18,28 @@
 
 pub mod rest_harness;
 pub mod test_controller;
+
+/// Measure the spend circuit breaker of workspace `workspace_uid` at
+/// `now_ms`, exactly as a dispatch into the workspace measures it
+/// (`crate::workspace_breaker::measure`: record each window's transition and
+/// page a recorded trip that has no page yet), and return the two windows'
+/// readings.
+///
+/// A dispatch measures at the wall clock; this is how a test reaches a later
+/// window epoch (the next day or month) without waiting for it. The ledger
+/// turns it weighs are dated by their own `recorded_at_ms`.
+pub async fn measure_workspace_breaker_at(
+    state: &crate::state::AppState,
+    org_id: &str,
+    workspace_uid: &str,
+    now_ms: i64,
+) -> crate::error::ServerResult<Vec<ah_local_db::WorkspaceBreakerReading>> {
+    let breaker = Box::pin(crate::workspace_breaker::measure(
+        state,
+        org_id,
+        workspace_uid,
+        now_ms,
+    ))
+    .await?;
+    Ok(breaker.readings(org_id, now_ms))
+}

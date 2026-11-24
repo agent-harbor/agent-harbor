@@ -14,7 +14,8 @@ last_updated: 2026-10-22
 > and ✓ M4 (the dispatch gate and soft warnings); ◐ M5 (graceful pause and
 > approval; its Spec Changes await approval); ◐ M6 (the Workspace-Template
 > breaker at dispatch, §"Workspace-Template Circuit Breaker"; branch promotion
-> not frozen); ☐ M7–M8. Milestones M0–M8 in
+> not frozen); ◐ M7 (the trip's escalation page, item 10 of that section; its
+> approval card is still to be built and its Spec Changes await approval); ☐ M8. Milestones M0–M8 in
 > [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
 
 ## Overview
@@ -620,7 +621,9 @@ remainingUsd, remainingTokens }`.
 
 _Added 2026-11-23 during milestone M6, where the sections above and
 [Workspace Templates](Workspace-Templates.md#how-the-zero-human-keys-are-consumed)
-are silent. Pending the operator's review (M6 Spec Changes)._
+are silent. Pending the operator's review (M6 Spec Changes). Item 10 was added
+on 2026-11-24 during milestone M7, pending the operator's review (M7 Spec
+Changes)._
 
 A workspace configured by a Workspace Template has a spend circuit breaker:
 the `CircuitBreakerPolicy` its `daily_spend_cap_usd` and
@@ -715,6 +718,85 @@ gate of its own.
    promotion that agent prepares is its own repository work, not a server
    request. The freeze, and an approval route for a trip that paused no
    session, are open questions for the operator (M6 Outstanding Tasks).
+10. **The trip's escalation page (M7).** A window found `tripped` pages the
+    workspace's `spend.approve` escalation chain, once per recorded trip
+    (`crates/ah-rest-server/src/workspace_breaker_escalation.rs`):
+    - **To whom.** The chain is the workspace's own organization context, the
+      one its policy resolves from (item 2):
+      `OrgContext::circuit_breaker_escalation_chain` (`[org.escalation]`
+      `spend.approve`, else `default`), its roles expanded in chain order to
+      the people who hold them (`circuit_breaker_escalation_people`, each
+      person once, at their first role). Its last role is the human of last
+      resort the template names (`CircuitBreakerPolicy.escalation_target_role`).
+      The page is **one** notification, the escalation item. It names the
+      chain's people in chain order (`extras.recipients`), the roles
+      (`extras.escalationChain`) and the human of last resort
+      (`extras.humanOfLastResort`), and is delivered, as an escalation chain
+      is read ("first reachable wins",
+      [Organizational Context](Organizational-Context.md) §"[escalation]"), to
+      the first of those people bound to an account (`ah-user-ids`), through
+      the server's `NotificationRouter`. Unlike a budget pause (§"Smart Inbox
+      Escalation & Notification Routing" item 2), no envelope filters the
+      chain: a trip suggests no top-up for an envelope to cover.
+    - **What it is.** The routing contract's `QuotaExceeded`, as for a budget
+      pause, with `extras.type = "workspace_breaker_tripped"`, urgency `high`
+      and `extras` naming the workspace, its template, the window, the
+      epoch's start, the ceiling in force, the spend and the time the trip was
+      recorded (microdollars and Unix milliseconds). Its text says which work
+      the breaker refuses and when it admits work again (item 8), and quotes
+      no dollar amount
+      ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)).
+      It carries **no action** yet: a trip pauses no session, so no approval
+      route of §"Resuming via CLI, REST, and WebUI" applies to it. The
+      operator decided on 2026-11-24 (M6 operator question 2) that the item
+      will carry an approval of the breaker's window, raised by a
+      `spend.approve` holder through M5's override store and inbox card; that
+      card is built in a later M7 round and is not in the server yet. Nor is
+      it a Smart Inbox item (`GET /api/v1/inbox`), whose items are waiting
+      sessions: the page is in the recipient's notification inbox
+      (`GET /api/v1/notifications`, the WebUI inbox sink).
+    - **Once per window epoch.** The page is keyed by the recorded transition
+      (item 7), not by any in-memory state: its idempotency key is the
+      workspace, the window, the epoch's start and the ceiling in force of the
+      recorded `tripped` row, and the notification store keeps one
+      notification per key and tenant. Every measurement that finds a window
+      `tripped` reads that row and pages only when no notification of its key
+      exists. The measurement that recorded the trip therefore pages; a retry,
+      a further dispatch, a further settled turn (the breaker is measured at
+      dispatch, so a turn pages nothing until the next dispatch measures it)
+      and a restart page nothing; two concurrent attempts, in one server or
+      two, store one page; the next epoch, and a re-trip of the same epoch at
+      a ceiling an approval raised (item 7), are new rows with new keys and
+      page again. Each window of the breaker is paged for its own trip. No
+      migration is needed: the recorded row and the notification store hold
+      all of it.
+    - **A crash between the record and the page.** The page is published on a
+      task of its own after the transition is recorded (a route's sinks must
+      not hold the organization's spend lock the dispatch holds). A server
+      that stops in between leaves a `tripped` row with no page; the next
+      measurement of the workspace in that epoch (the next dispatch into it)
+      finds no notification of the row's key and pages, once. The guarantee
+      is therefore: at most one page per recorded trip, and at least one as
+      soon as the workspace is measured again in the trip's epoch. A trip
+      whose epoch ends with no further measurement after such a crash is
+      never paged; its window has rolled over and the breaker admits work
+      again (item 8). A page that could not be stored is logged and retried
+      the same way. A page that was stored but reached no sink (no route
+      selected one, or every selected sink failed) is logged and not retried,
+      since its key exists; the publish that lost a race to a concurrent one
+      is refused by the store before any sink runs. The dispatch's answer
+      never depends on the page.
+    - **Nobody to page.** A `zero-human` workspace with no `spend.approve` or
+      `default` chain is refused when its configuration is resolved (the
+      zero-human rule of
+      [Workspace Templates](Workspace-Templates.md#how-the-zero-human-keys-are-consumed)):
+      its org-chart answers `422` and every dispatch into it `500` (item 2),
+      so it never trips with nobody to page. A workspace in another autonomy
+      mode is not held to that rule: with no chain, with nobody holding the
+      chain's roles, or with nobody of the chain bound to an account, its trip
+      pages nobody, and the measurement that recorded the trip logs it with
+      the workspace, the window and the chain. So does a server with no
+      notification store.
 
 ---
 
