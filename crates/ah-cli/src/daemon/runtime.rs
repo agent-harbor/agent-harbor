@@ -1314,6 +1314,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // created on a server through this daemon). The upstream broker starts
     // after the REST server and is installed into this shared handle then.
     let fleet_upstream = ah_rest_server::fleet_upstream::FleetUpstreamSlot::default();
+    // Badge milestone M6: where the periodic merge detector delivers the
+    // user's session-less merge observations (the server this daemon
+    // uploads its sessions' recordings to, under the user's `ah login`
+    // credential). Installed below with the AHR uploader; empty otherwise,
+    // and then the observations reach this daemon's own ledger only.
+    let badge_observation_delivery =
+        ah_rest_server::badge_periodic_merge::BadgeObservationDeliverySlot::default();
 
     // Convert to absolute paths so the PID file always records canonical
     // locations (consumers of `control_sock` should not need to know our cwd).
@@ -2016,6 +2023,21 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 .then(crate::daemon::account_limits_sync::hub_relay_setup),
             breakage_reports: breakage_reports.clone(),
             fleet_upstream: fleet_upstream.clone(),
+            badge_observation_delivery: badge_observation_delivery.clone(),
+            // RSF-M1 stage 4: the `[repository-fetcher]` section of the user's
+            // own configuration (system, managed and user files only), over
+            // the daemon's defaults on a device daemon (5 minutes active,
+            // blob-less mirrors) and a server's for `ah server start`
+            // (`specs/Repository-State-Fetcher.md` § "Configuration"). The
+            // device daemon is the process that runs the account limits
+            // scheduler, as for the breakage-report outbox above.
+            repository_fetcher: crate::repository_fetcher_config::configured_fetcher_config(
+                if account_limits_scheduler {
+                    ah_repository_fetcher::FetcherConfig::daemon()
+                } else {
+                    ah_repository_fetcher::FetcherConfig::server()
+                },
+            ),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -3483,6 +3505,21 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     Some(access)
                         if !env_auth_set && access.method != ah_rest_client::AuthMethod::None =>
                     {
+                        // Badge milestone M6: the same server, under the same
+                        // user credential, receives the periodic detector's
+                        // observations (retried by the detector on failure).
+                        match access.rest_client(ah_rest_client::AuthConfig::default()) {
+                            Ok(client) => badge_observation_delivery.install(Arc::new(
+                                ah_rest_server::badge_periodic_merge::RestObservationDelivery::new(
+                                    client,
+                                ),
+                            )),
+                            Err(err) => warn!(
+                                remote = %url,
+                                error = %err,
+                                "badge observations are not delivered upstream"
+                            ),
+                        }
                         access.rest_client(ah_rest_client::AuthConfig::default()).map(|client| {
                             ah_server::uploader::AhrUploader::with_client(
                                 client,

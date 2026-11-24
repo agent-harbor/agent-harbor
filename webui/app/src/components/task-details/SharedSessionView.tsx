@@ -24,7 +24,7 @@
 
 import { For, Show, createSignal } from 'solid-js';
 
-import { ActivityTimeline, type ActivityTimelineProps } from './ActivityTimeline';
+import { ActivityFeed, type ActivityFeedProps } from './ActivityFeed';
 import { ModifiedFiles } from './ModifiedFiles';
 import { FileDiff } from './FileDiff';
 import { SuggestComposer } from './SuggestComposer';
@@ -62,12 +62,12 @@ export interface SharedSessionViewProps {
   /** The share scope (e.g. "Anyone with the link"), shown in the banner. */
   shareScope?: string;
   /** Durable history to hydrate before/while the live stream tails. */
-  initialEvents?: ActivityTimelineProps['initialEvents'];
+  initialEvents?: ActivityFeedProps['initialEvents'];
   /**
    * SSE subscription seam. Defaults to the shared session SSE manager
    * (replay-from-cursor then live tail); overridden in tests.
    */
-  subscribeToSessionEvents?: ActivityTimelineProps['subscribeToSessionEvents'];
+  subscribeToSessionEvents?: ActivityFeedProps['subscribeToSessionEvents'];
   /** Files changed in the session, rendered with the owner's diff components. */
   modifiedFiles?: ModifiedFile[];
   /** Resolve the unified diff text for a file path. */
@@ -226,7 +226,7 @@ export function SharedSessionView(props: SharedSessionViewProps) {
       <div class="flex min-h-0 flex-1 flex-row">
         {/* Reused owner timeline, mounted read-only (no branch / stop / answer). */}
         <div class="flex min-h-0 flex-1 flex-col">
-          <ActivityTimeline
+          <ActivityFeed
             sessionId={props.sessionId}
             initialEventsOwnerSessionId={props.sessionId}
             readOnly

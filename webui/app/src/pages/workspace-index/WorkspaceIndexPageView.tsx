@@ -8,9 +8,11 @@
  * toggles, the workspace selector and the global search; the left sidebar of
  * running sessions; the centre column listing the issues or AREQs as cards,
  * with the sidebars' filter box; and the right sidebar showing the selected
- * item's contents. With the right sidebar hidden, the selected card's contents
- * open under its row of cards, as an accordion; with both hidden, the cards
- * flow into as many columns as fit. Renders from its ViewModel only.
+ * item's contents. A click on a card (or Enter on the selected one) opens the
+ * right sidebar with its contents when it is hidden (the operator,
+ * 2026-11-24: "This should just open the sidebar"); with both sidebars
+ * hidden, the cards flow into as many columns as fit. Renders from its
+ * ViewModel only.
  */
 
 import { Title } from '@solidjs/meta';
@@ -42,9 +44,9 @@ import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-detail
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
-import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
+import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
-import { Markdown } from '../../components/markdown/Markdown';
+import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { HistorySearch } from '../../components/task-details/HistorySearch';
 import {
@@ -74,8 +76,6 @@ const TONE_CLASS: Record<StatusTone, string> = {
 
 const TAB_TITLES: Record<WorkspaceIndexTab, string> = { issues: 'Issues', areqs: 'AREQs' };
 const NO_FACETS = emptyHistoryFacets();
-/** The sentinel entry of the grid where the accordion's contents go. */
-const ACCORDION = '\u0000accordion';
 
 function StatusPill(props: { status: WorkspaceIssueStatus | WorkspaceAreqStatus }): JSX.Element {
   return (
@@ -174,7 +174,7 @@ function AreqCard(props: { areq: WorkspaceAreq; selected: boolean; onSelect: () 
 }
 
 // -----------------------------------------------------------------------------
-// Contents: the right sidebar's, or the accordion's
+// Contents: the right sidebar's
 // -----------------------------------------------------------------------------
 
 function Field(props: { label: string; children: JSX.Element }): JSX.Element {
@@ -337,6 +337,14 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      // Enter opens the selected card only from the list: elsewhere it is the
+      // focused control's own (a button, a menu item).
+      if (
+        event.key === 'Enter' &&
+        !(event.target instanceof Node && grid?.contains(event.target))
+      ) {
+        return;
+      }
       const outcome = vm.onKey(event.key, isTyping(event.target), columns());
       if (outcome === 'focus-filter') filterInput?.focus();
       if (outcome) event.preventDefault();
@@ -350,27 +358,9 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
     const key = vm.selected();
     // Also once the listing has loaded, so a linked item is brought into view.
     if (!key || !grid || vm.keys().length === 0) return;
-    // In the accordion, the card goes to the top so its contents below it show.
-    grid
-      .querySelector(`#${cardId(key)}`)
-      ?.scrollIntoView?.({ block: vm.accordion() ? 'start' : 'nearest' });
+    grid.querySelector(`#${cardId(key)}`)?.scrollIntoView?.({ block: 'nearest' });
   });
 
-  /**
-   * The grid's entries: the cards' keys, and in the accordion the contents'
-   * sentinel after the last card of the selected card's row.
-   */
-  const entries = createMemo(() => {
-    const keys = vm.keys();
-    const selected = vm.selected();
-    const at = selected === undefined ? -1 : keys.indexOf(selected);
-    if (!vm.accordion() || at < 0) return keys;
-    const rowEnd = Math.min(
-      keys.length - 1,
-      Math.floor(at / columns()) * columns() + columns() - 1,
-    );
-    return [...keys.slice(0, rowEnd + 1), ACCORDION, ...keys.slice(rowEnd + 1)];
-  });
   const issueByName = createMemo(() => new Map(vm.issues().map(i => [i.name, i])));
   const areqById = createMemo(() => new Map(vm.areqs().map(a => [a.id, a])));
   const shown = () => vm.keys().length;
@@ -483,26 +473,15 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           data-testid="workspace-index-list"
           hidden={!!vm.error() || shown() === 0}
         >
-          <For each={entries()}>
+          <For each={vm.keys()}>
             {key => (
               <Switch>
-                <Match when={key === ACCORDION}>
-                  <li
-                    class="col-span-full rounded-md border border-bdr-active bg-surface-card px-4 py-3"
-                    role="presentation"
-                    data-testid="workspace-index-accordion"
-                  >
-                    <Contents vm={vm} />
-                  </li>
-                </Match>
                 <Match when={vm.tab() === 'issues' && issueByName().get(key)}>
                   {issue => (
                     <IssueCard
                       issue={issue()}
                       selected={vm.selected() === key}
-                      onSelect={() =>
-                        vm.select(vm.selected() === key && vm.accordion() ? undefined : key)
-                      }
+                      onSelect={() => vm.open(key)}
                     />
                   )}
                 </Match>
@@ -511,9 +490,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
                     <AreqCard
                       areq={areq()}
                       selected={vm.selected() === key}
-                      onSelect={() =>
-                        vm.select(vm.selected() === key && vm.accordion() ? undefined : key)
-                      }
+                      onSelect={() => vm.open(key)}
                     />
                   )}
                 </Match>
@@ -546,16 +523,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             </Show>
           </>
         }
-        crumbs={
-          <div class="flex min-w-0 items-center gap-2">
-            <div class="flex flex-none items-center gap-1">
-              <PageWorkspaceSwitcher services={vm.workspaceSwitcher} separator />
-            </div>
-            <h1 class="min-w-0 truncate text-sm font-semibold text-heading">
-              {TAB_TITLES[vm.tab()]}
-            </h1>
-          </div>
-        }
+        crumbs={<PageTitleCrumbs services={vm.workspaceSwitcher} title={TAB_TITLES[vm.tab()]} />}
         actions={
           // The task page's global search, its own control and behaviour.
           <TopBarSearch

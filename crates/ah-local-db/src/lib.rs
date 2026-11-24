@@ -111,6 +111,7 @@ pub mod vault_storage;
 pub mod vm_lifecycle;
 pub mod webui_sessions;
 pub mod workflow_runs;
+pub mod workspace_breakers;
 pub mod workspace_catalog;
 pub mod workspace_feed;
 pub mod workspace_references;
@@ -315,6 +316,12 @@ pub use spend_ledger::{
     BudgetApprovalOutcome, BudgetCeilingBase, BudgetRaisedCeiling, SpendApprovalUnit,
     SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
     SpendTurnScopes, SpendWindowRollup, SpendWindowShare, below_hard_threshold, minimum_top_up,
+};
+/// The recorded state of each workspace's spend circuit breaker, one row per
+/// window epoch, written on a transition (specs/Spend-Circuit-Breakers.md
+/// "Workspace-Template Circuit Breaker").
+pub use workspace_breakers::{
+    WorkspaceBreakerReading, WorkspaceBreakerRecord, WorkspaceBreakerState, WorkspaceBreakerStore,
 };
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
@@ -2885,6 +2892,151 @@ mod spend_ledger_tests {
             .await
             .unwrap_or_else(|error| panic!("open and migrate PostgreSQL: {error}"));
         assert_eq!(postgres.backend(), DatabaseBackend::Postgres);
+        exercise(&postgres, "postgres").await;
+    }
+}
+
+#[cfg(test)]
+mod workspace_breaker_tests {
+    use super::*;
+    use ah_domain_types::spend::SpendWindowKind;
+
+    /// 2026-11-01T00:00:00Z and 2026-12-01T00:00:00Z: two monthly epochs.
+    const NOVEMBER_MS: i64 = 1_793_491_200_000;
+    const DECEMBER_MS: i64 = 1_796_083_200_000;
+
+    fn reading(
+        workspace: &str,
+        start_ms: i64,
+        state: WorkspaceBreakerState,
+        spent: u64,
+        at_ms: i64,
+    ) -> WorkspaceBreakerReading {
+        WorkspaceBreakerReading {
+            org_id: "org-breakers".to_string(),
+            workspace_uid: workspace.to_string(),
+            window_kind: SpendWindowKind::Monthly,
+            window_start_ms: start_ms,
+            state,
+            ceiling_microdollars: (state != WorkspaceBreakerState::Unlimited).then_some(10_000_000),
+            spent_microdollars: spent,
+            measured_at_ms: at_ms,
+        }
+    }
+
+    async fn exercise(db: &Database, backend: &str) {
+        let store = WorkspaceBreakerStore::new(db.pool());
+        // Unique per run: the PostgreSQL database may outlive one test run.
+        let run = uuid::Uuid::new_v4();
+        let ws = format!("ws-{backend}-{run}");
+        let armed = WorkspaceBreakerState::Armed;
+        let tripped = WorkspaceBreakerState::Tripped;
+
+        // The epoch's first measurement is a transition; the same state again
+        // is not, and writes nothing (the first reading's figures stay).
+        assert!(store.record(&reading(&ws, NOVEMBER_MS, armed, 1, 100)).await.unwrap());
+        assert!(!store.record(&reading(&ws, NOVEMBER_MS, armed, 5, 200)).await.unwrap());
+        let row = store
+            .get("org-breakers", &ws, SpendWindowKind::Monthly, NOVEMBER_MS)
+            .await
+            .unwrap()
+            .expect("recorded");
+        assert_eq!(row.reading.state, armed, "{backend}");
+        assert_eq!(row.reading.spent_microdollars, 1, "{backend}");
+        assert_eq!(row.reading.measured_at_ms, 100, "{backend}");
+
+        // The trip is recorded once, however many measurements observe it.
+        assert!(
+            store
+                .record(&reading(&ws, NOVEMBER_MS, tripped, 10_000_000, 300))
+                .await
+                .unwrap()
+        );
+        for at in [400, 500, 600] {
+            assert!(
+                !store.record(&reading(&ws, NOVEMBER_MS, tripped, 11_000_000, at)).await.unwrap(),
+                "{backend}: a trip already recorded is not recorded again"
+            );
+        }
+        let row = store
+            .get("org-breakers", &ws, SpendWindowKind::Monthly, NOVEMBER_MS)
+            .await
+            .unwrap()
+            .expect("recorded");
+        assert_eq!(row.reading.state, tripped, "{backend}");
+        assert_eq!(row.reading.spent_microdollars, 10_000_000, "{backend}");
+        assert_eq!(row.reading.measured_at_ms, 300, "{backend}");
+
+        // A raised ceiling re-arms the epoch, and a later trip is new.
+        assert!(store.record(&reading(&ws, NOVEMBER_MS, armed, 11_000_000, 700)).await.unwrap());
+        assert!(
+            store
+                .record(&reading(&ws, NOVEMBER_MS, tripped, 12_000_000, 800))
+                .await
+                .unwrap()
+        );
+
+        // The next epoch has a row of its own, and its trip is a transition.
+        assert!(
+            store
+                .record(&reading(&ws, DECEMBER_MS, tripped, 20_000_000, 900))
+                .await
+                .unwrap()
+        );
+        let rows = store.list("org-breakers", &ws).await.unwrap();
+        assert_eq!(rows.len(), 2, "{backend}: one row per epoch");
+        assert_eq!(rows[0].reading.window_start_ms, NOVEMBER_MS);
+        assert_eq!(rows[1].reading.window_start_ms, DECEMBER_MS);
+
+        // An unlimited window records no ceiling.
+        let other = format!("ws-{backend}-{run}-unlimited");
+        let unlimited = WorkspaceBreakerState::Unlimited;
+        assert!(store.record(&reading(&other, NOVEMBER_MS, unlimited, 99, 10)).await.unwrap());
+        let row = store
+            .get(
+                "org-breakers",
+                &other,
+                SpendWindowKind::Monthly,
+                NOVEMBER_MS,
+            )
+            .await
+            .unwrap()
+            .expect("recorded");
+        assert_eq!(row.reading.state, unlimited);
+        assert_eq!(row.reading.ceiling_microdollars, None);
+
+        // Fail-closed inputs: no lifecycle windows, no empty identities.
+        let mut lifecycle = reading(&ws, 0, armed, 0, 1);
+        lifecycle.window_kind = SpendWindowKind::PerCampaign;
+        assert!(store.record(&lifecycle).await.is_err());
+        assert!(store.record(&reading("", NOVEMBER_MS, armed, 0, 1)).await.is_err());
+    }
+
+    /// A workspace breaker's window epoch records each transition once: the
+    /// first measurement, a trip, a re-arm by a raised ceiling and a re-trip,
+    /// never a repeated state; a new epoch gets its own row. On SQLite and
+    /// on PostgreSQL.
+    ///
+    /// @tag spend-circuit-breakers
+    /// @spec specs/Spend-Circuit-Breakers.md#workspace-template-circuit-breaker
+    #[tokio::test]
+    async fn workspace_breaker_states_record_each_transition_once_per_epoch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sqlite =
+            Database::open_sqlite_path(&dir.path().join("breakers.db"), &PoolConfig::default())
+                .await
+                .expect("open and migrate SQLite");
+        exercise(&sqlite, "sqlite").await;
+
+        let url = std::env::var("DATABASE_URL")
+            .expect("just test-rust-package must provide an ephemeral PostgreSQL DATABASE_URL");
+        assert!(
+            url.starts_with("postgres://") || url.starts_with("postgresql://"),
+            "package test DATABASE_URL must target PostgreSQL"
+        );
+        let postgres = Database::open_postgres(&url, &crate::connection::PostgresConfig::default())
+            .await
+            .unwrap_or_else(|error| panic!("open and migrate PostgreSQL: {error}"));
         exercise(&postgres, "postgres").await;
     }
 }

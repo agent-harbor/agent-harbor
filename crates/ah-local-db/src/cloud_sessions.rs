@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The cloud-session registry's table (`specs/3rd-Party-Agents/Claude-Code-Web.md`
-//! § "Registry (CLD-AREQ1)"). Migration `20261123000100_cloud_sessions`.
+//! § "Registry (CLD-AREQ1)"). Migration `20261124000100_cloud_sessions`.
 //!
 //! One row per `(org_id, session_id)`. The same store serves both copies of
 //! the registry:

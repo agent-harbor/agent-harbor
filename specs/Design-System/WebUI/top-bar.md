@@ -1,4 +1,4 @@
-<!-- cspell:words cardless keycap keycaps Keycaps sessionbreadcrumbs -->
+<!-- cspell:words cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Top bar — design brief (prefix `TOP`)
@@ -58,8 +58,8 @@ conversation and the new-conversation page show only the "every page" slots
   page of the shell, with or without the strip (the edge keeps its height on
   the home and conversation pages). Background `--surface-section`, one
   1 px `--border-subtle` bottom border, no shadow, no blur.
-- **TOP-2** Slots left to right: left toggle, hamburger, workspace switcher,
-  pie†, priority†, title, active agents†, separator†, Share, Open in IDE†,
+- **TOP-2** Slots left to right: left toggle, hamburger, workspace switcher
+  (with its counters, TOP-60), title, pie†, priority†, active agents†, separator†, Share, Open in IDE†,
   search, a 1 px separator, right toggle († branch pages only). No other
   element appears in the row: no progress bar, no "N/M" count, no copy
   button beside the title, no chips (starting point, agent, cost, runway,
@@ -134,6 +134,64 @@ conversation and the new-conversation page show only the "every page" slots
   a template picker, it opens the Workspace Template Picker modal
   ([modals-and-popups.md](modals-and-popups.md)). ↑/↓/Enter/Escape. Entry
   names in the sans font (today: mono 14 px — fails WUI-HF-3).
+
+### 2.4a The workspace item's counters and the title first (TOP-60..TOP-63)
+
+Decided (operator, 2026-11-24, verbatim, typos kept). First, as a variant to
+compare:
+
+> I'd like to see a version where the issue counts and the areqs count are
+> visibile right in the breadcrumps for the selected workspace. We can also
+> move the title before the progress bar circle and the priority setter.
+
+Then, adopting it as the one design (no layout option, no second
+implementation) and taking the chip fill off the counters:
+
+> OK, I see the stories that you are mentioning, but the task details pages
+> are still using the old designs. You really need to reduce the proliferation
+> of duplicated code and alternative implementations. Let's try to drop the
+> black background on the issues and areqs counters in the top bar.
+
+```text
+[AG workspace ◎ 809 ▤ 430 ▾] › title (pie) (priority) … agents | share IDE
+```
+
+- **TOP-60 Counters in the crumb.** The selected workspace's live issues and
+  outstanding AREQs ([Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed))
+  sit between the workspace name and its ▾ on every page whose switcher can
+  load the counts (the shell pages' crumb and the secondary pages' `Navbar`),
+  drawn by the switcher's own `WorkspaceIndexCounters` (glyphs, tabular mono
+  digits, `1.2k` compaction, accessible names and status-breakdown tooltips,
+  as in the popup rows, WSI-48..WSI-53). They are plain glyph and digits on the
+  bar's own background — no chip fill, no border — with a hover fill and the
+  focus ring as their link affordance; the popup rows use the same look. Each is
+  a link to `/workspaces/:id/issues` or `/areqs` and does not open the popup;
+  the name (the one tab stop) and the ▾ (a pointer target the keyboard skips)
+  open it. They belong to the workspace item, before the crumbs' chevron, so
+  they are not "counters back in the row" (§ 8).
+- **TOP-61 Width.** The workspace item never shrinks; its name yields first:
+  at most 120 px (160 px from 1280 px), and below 1024 px only the initials
+  avatar remains beside the counters (the name stays the trigger's tooltip and
+  accessible name), so the title keeps ≥ 120 px at 900 px (TOP-37), the macOS
+  inset included (TOP-57). Below 640 px the counters hide with the name
+  (TOP-40).
+- **TOP-62 States.** Loading: two skeletons of the counters' size
+  (`aria-busy`), no shift when they arrive; unknown (409, a failure): nothing,
+  only the name and its ▾; a known zero: `0`. From 1024 px the counters keep
+  the popup's 44 px minimum width; below it they hug their digits.
+- **TOP-63 Title first.** The title follows the workspace item's chevron, then
+  the pie and the priority chevrons, then the live agents, the separator and
+  the icons (TOP-2). The title is still the only element that truncates; the
+  pie and the priority keep their popups and sizes. Pages without a pie or
+  priority (home, conversation, workspace index) show the workspace item and
+  the page title through one component (`PageTitleCrumbs`).
+
+Stories: every page story shows this bar. The states the regular page
+stories do not reach are `pages-taskdetails--workspace-counters-loading`,
+`--workspace-counters-zero`, `--workspace-counters-unavailable`,
+`--long-names` and `--long-names-900` (a long title and a long workspace
+name, at 900 px). Capture at 900 and 1600, dark and light, and with the
+`windowControls` global on.
 
 ### 2.5 Pie and the progress popup
 
@@ -396,7 +454,8 @@ conversation and the new-conversation page show only the "every page" slots
 ## 8. Anti-patterns that fail the review
 
 - A second row in the bar, at any width; controls overlapping the title.
-- Chips, progress bars, counters or a copy button back in the row.
+- Chips, progress bars, counters or a copy button back in the row (the
+  workspace item's own counters, TOP-60, excepted).
 - The title as a dropdown (a ▾, a hover fill implying it opens something).
 - Icon buttons of the bar with different rest colours, sizes or radii; a
   bespoke focus ring (`ring-cyan-400`, `ring-offset-*`) on one of them.

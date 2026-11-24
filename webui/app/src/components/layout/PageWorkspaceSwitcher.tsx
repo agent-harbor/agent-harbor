@@ -8,6 +8,8 @@
  * chevron. Its data comes from the page's services
  * (`WorkspaceSwitcherServices`); without any it shows the default workspace,
  * named after `fallbackName` when the page knows the workspace's name.
+ * The crumb also shows the current workspace's issue and AREQ counters
+ * (TOP-60).
  */
 
 import { Show, type JSX } from 'solid-js';
@@ -55,5 +57,30 @@ export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.El
         </svg>
       </Show>
     </>
+  );
+}
+
+export interface PageTitleCrumbsProps {
+  services?: WorkspaceSwitcherServices | undefined;
+  /** The page's title, the crumb after the workspace (`h1`). */
+  title: JSX.Element;
+  /** What follows the title (metadata, a link), truncated with it. */
+  children?: JSX.Element;
+}
+
+/**
+ * The crumbs of a page that is not about one branch (the home and
+ * conversation pages, the workspace index): the workspace item, its chevron,
+ * and the page's title. One definition, so these pages' bars cannot drift.
+ */
+export function PageTitleCrumbs(props: PageTitleCrumbsProps): JSX.Element {
+  return (
+    <div class="flex min-w-0 items-center gap-2">
+      <div class="flex flex-none items-center gap-1">
+        <PageWorkspaceSwitcher services={props.services} separator />
+      </div>
+      <h1 class="min-w-0 truncate text-sm font-semibold text-heading">{props.title}</h1>
+      {props.children}
+    </div>
   );
 }

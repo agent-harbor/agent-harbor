@@ -9,7 +9,15 @@
 @import './styles/tom-select.css';
 /* Global, not imported by the component: the CSR build only links the client
  * entry's stylesheet, so CSS imported from a route-level chunk never loads. */
-@import './components/markdown/markdown.css';
+@import '../../shared/src/components/markdown/markdown.css';
+/* The activity feed (activity-feed-gui.md), global for the same reason. */
+@import '../../shared/src/components/activity-feed/tokens.css';
+@import '../../shared/src/components/activity-feed/feed-detail.css';
+@import '../../shared/src/components/activity-feed/code-lines.css';
+@import '../../shared/src/components/activity-feed/stage-panel.css';
+@import '../../shared/src/components/activity-feed/activity-feed.css';
+@import '../../shared/src/components/activity-feed/sticky-message.css';
+@import './components/task-details/gui-style-control.css';
 
 /* =============================================================================
  * Semantic Color Tokens — Dark Theme (default)
@@ -427,7 +435,7 @@
 }
 
 /* =============================================================================
- * Content type scale (feed-styles.md FST-B-45/46)
+ * Content type scale (activity-feed-gui.md FST-B-45/46)
  * =============================================================================
  * One prose size and one code size for every CONTENT area of the task page:
  * the activity feed (prose, code blocks, file and command output), the

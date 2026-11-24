@@ -44,7 +44,10 @@ import { StorybookProviders } from '../MockProviders';
 import { AppFrame } from '../../components/layout/AppFrame';
 import { FakeInboxProvider, storyInboxItems } from '../fixtures/inbox';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
-import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
+import {
+  PageTitleCrumbs,
+  PageWorkspaceSwitcher,
+} from '../../components/layout/PageWorkspaceSwitcher';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 
 const CAPABILITIES: PlatformCapabilities = {
@@ -198,22 +201,7 @@ function TaskPageBar(props: {
           <>
             <PageWorkspaceSwitcher services={workspaces} separator />
             <div class="flex min-w-0 flex-1 items-center gap-1">
-              <button
-                type="button"
-                class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover"
-                aria-label="2 of 5 milestones. Open the milestones and sessions"
-                onClick={() => setLast('Milestones and sessions')}
-              >
-                <ProgressDot tone="running" fraction={0.4} size={10} />
-              </button>
-              <PriorityLight
-                compact
-                priority={priority()}
-                onChange={async level => {
-                  setPriority(level);
-                  return level;
-                }}
-              />
+              {/* Title › pie › priority, as on the task page (TOP-63). */}
               <div class="min-w-0">
                 <SessionBreadcrumbs
                   sessionPath={[
@@ -245,6 +233,22 @@ function TaskPageBar(props: {
                   onNavigate={id => setLast(`Navigate to ${id}`)}
                 />
               </div>
+              <button
+                type="button"
+                class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover"
+                aria-label="2 of 5 milestones. Open the milestones and sessions"
+                onClick={() => setLast('Milestones and sessions')}
+              >
+                <ProgressDot tone="running" fraction={0.4} size={10} />
+              </button>
+              <PriorityLight
+                compact
+                priority={priority()}
+                onChange={async level => {
+                  setPriority(level);
+                  return level;
+                }}
+              />
               <ActiveAgentsPill
                 agents={LIVE_AGENTS.slice(0, props.agents ?? 2)}
                 focusedAgentId={focused()}
@@ -321,12 +325,7 @@ function ConversationBar(): JSX.Element {
       <PageTopBar
         testId="story-top-bar"
         left={<Sides sidebars={sidebars} />}
-        crumbs={
-          <nav class="flex min-w-0 items-center gap-1 text-xs" aria-label="Breadcrumb">
-            <PageWorkspaceSwitcher services={workspaces} separator />
-            <span class="truncate font-medium text-brand">Manager · Plan the Q1 roadmap</span>
-          </nav>
-        }
+        crumbs={<PageTitleCrumbs services={workspaces} title="Plan the Q1 roadmap" />}
         actions={
           <TopBarSearch
             complete={createStandInSearch()}
@@ -469,7 +468,7 @@ export const PriorityMenuOpen: Story = {
 export const WorkspaceSwitcherOpen: Story = {
   render: () => <TaskPageBar />,
   play: openPopup('workspace-switcher-trigger', s =>
-    s.findByRole('listbox', { name: 'Select workspace' }),
+    s.findByRole('dialog', { name: 'Select workspace' }),
   ),
 };
 

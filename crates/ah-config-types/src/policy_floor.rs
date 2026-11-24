@@ -1456,6 +1456,108 @@ security_critical_keys! {
         // trusted value there is nothing to be stricter than.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] enabled` (`specs/Repository-State-Fetcher.md`
+    /// § "Configuration", RSF-M1 stage 4): background fetching of the user's
+    /// repositories with the user's own credentials. Every key of the section
+    /// is honoured only from trusted scopes: a cloned repository must not
+    /// switch the fetcher off for the user, widen what it fetches, or point
+    /// it at other URLs or another mirror location. Neither value of
+    /// `enabled` is "safe" (off hides remote state from every consumer), so
+    /// the rule is not to listen rather than a clamp. The section's own
+    /// reader (`crate::repository_fetcher`) also reads only the system,
+    /// managed and user files, because the daemon is not a per-workspace
+    /// process.
+    RepositoryFetcherEnabled => "repository-fetcher.enabled",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (on) stands.
+        AbsentFloor::LowerScopeStands,
+        // The fetcher is the user's own; a third-party grant adds nothing.
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] interval`: the active remotes' round interval.
+    RepositoryFetcherInterval => "repository-fetcher.interval",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (5m daemon, 1m server) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] dormant-interval`: the dormant remotes' interval.
+    RepositoryFetcherDormantInterval => "repository-fetcher.dormant-interval",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (1h) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] active-window`: which remotes count as active.
+    RepositoryFetcherActiveWindow => "repository-fetcher.active-window",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (7d) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] max-concurrent`: rounds at once.
+    RepositoryFetcherMaxConcurrent => "repository-fetcher.max-concurrent",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (4) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] max-per-host`: rounds at once against one host.
+    RepositoryFetcherMaxPerHost => "repository-fetcher.max-per-host",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (2) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] probe-timeout`: the probe's limit, and the
+    /// longest wait for a Reprobuild pool's lock.
+    RepositoryFetcherProbeTimeout => "repository-fetcher.probe-timeout",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (60s) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] fetch-timeout`: the fetch's limit.
+    RepositoryFetcherFetchTimeout => "repository-fetcher.fetch-timeout",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (10m) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] max-backoff`: the longest wait after failures.
+    RepositoryFetcherMaxBackoff => "repository-fetcher.max-backoff",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (1h) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] filter`: the daemon-owned mirrors' partial-clone
+    /// filter.
+    RepositoryFetcherFilter => "repository-fetcher.filter",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (blob:none daemon, none server).
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] exclude`: remotes and paths never fetched. Not a
+    /// grow-is-tightening list: a repository naming the user's own remotes
+    /// here would switch their fetching off, so it is not listened to at all.
+    RepositoryFetcherExclude => "repository-fetcher.exclude",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (nothing excluded) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] mirror-retention`: when an unused mirror (or the
+    /// fetcher's refs in a Reprobuild pool) is deleted.
+    RepositoryFetcherMirrorRetention => "repository-fetcher.mirror-retention",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (30d) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] mirror-location`: daemon-owned mirrors, or the
+    /// user's Reprobuild clone caches.
+    RepositoryFetcherMirrorLocation => "repository-fetcher.mirror-location",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (daemon) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repository-fetcher] reprobuild-clones-root`: the Reprobuild clones
+    /// directory the fetcher writes its refs into.
+    RepositoryFetcherReprobuildClonesRoot => "repository-fetcher.reprobuild-clones-root",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: Reprobuild's cache-root resolution stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -2890,7 +2992,9 @@ mod tests {
         // keys (storage-path, minting.on-demand-accounts and the three
         // crypto costs — decided 2026-11-16 on the 2026-10-27 issue) and 2
         // passkey keys (passkey-import.enabled and the templated
-        // passkey-unattended.<provider> — Passkey-Credential-Importer PCI-M1).
+        // passkey-unattended.<provider> — Passkey-Credential-Importer PCI-M1)
+        // and 14 repository-fetcher keys (the whole `[repository-fetcher]`
+        // section — Repository-State-Fetcher RSF-M1 stage 4).
         assert_eq!(
             10 + 3
                 + 5
@@ -2913,10 +3017,11 @@ mod tests {
                 + 2
                 + 17
                 + 5
-                + 2,
-            96
+                + 2
+                + 14,
+            110
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 96);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 110);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3656,6 +3761,52 @@ mod tests {
             (
                 K::CredentialsCryptoParallelism,
                 AbsentFloor::SafeValueIsTheDefault,
+            ),
+            // RSF-M1 stage 4: trusted scopes only; every key's built-in
+            // default stands when no trusted scope set it.
+            (K::RepositoryFetcherEnabled, AbsentFloor::LowerScopeStands),
+            (K::RepositoryFetcherInterval, AbsentFloor::LowerScopeStands),
+            (
+                K::RepositoryFetcherDormantInterval,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::RepositoryFetcherActiveWindow,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::RepositoryFetcherMaxConcurrent,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::RepositoryFetcherMaxPerHost,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::RepositoryFetcherProbeTimeout,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::RepositoryFetcherFetchTimeout,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::RepositoryFetcherMaxBackoff,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::RepositoryFetcherFilter, AbsentFloor::LowerScopeStands),
+            (K::RepositoryFetcherExclude, AbsentFloor::LowerScopeStands),
+            (
+                K::RepositoryFetcherMirrorRetention,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::RepositoryFetcherMirrorLocation,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::RepositoryFetcherReprobuildClonesRoot,
+                AbsentFloor::LowerScopeStands,
             ),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());

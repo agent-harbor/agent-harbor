@@ -2203,7 +2203,7 @@ async fn session_account_affinity_roundtrips_on_real_postgres() {
 }
 
 /// CLD-AREQ1: the cloud-session registry (the PostgreSQL half of migration
-/// `20261123000100_cloud_sessions`) behaves on a real PostgreSQL as on SQLite:
+/// `20261124000100_cloud_sessions`) behaves on a real PostgreSQL as on SQLite:
 /// a merge sets launch facts once and clears `shared`, the hub's answer sets
 /// it, a conflicting batch writes nothing, the filters select, and two
 /// concurrent first writes of one session both land through the retry.

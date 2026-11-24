@@ -57,7 +57,11 @@ pub use identity::{
     RepoIdentity, canonical_commit_message, canonicalize_remote, commit_message_digest,
     is_fingerprint, is_object_id, patch_id_digest,
 };
-pub use merge::{MergeCandidate, deciding_commit, merge_evidence, merge_observations};
+pub use merge::{
+    BranchTipSource, MergeCandidate, MergeGit, PatchIdCache, RemoteModelTips, deciding_commit,
+    judge_candidate, merge_evidence, merge_evidence_in, merge_observations,
+    session_less_observation,
+};
 
 /// The blinded identities one repository's events carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
