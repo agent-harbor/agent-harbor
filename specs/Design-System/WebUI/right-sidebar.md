@@ -201,6 +201,12 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   as small chips with their change kind. Wide-blast-radius files sort
   first. Below: the "Changed files" diffs of the scope groups (2.4), with a
   "Wide blast radius" notice band at the top of each affected group.
+  ☐ Amended 2026-11-24
+  ([Specialized-Spec-Renderers.md](../../Specialized-Spec-Renderers.md)
+  SSR-AREQ2, SSR-AREQ4): a card is one **document** (a feature catalog's
+  files are one card), carries its kind as a brand chip when a specialized
+  renderer exists, and opens the document — its renderer, its Diff, its
+  Source — in place of the card list, with "← Specs" back.
 - **RSB-25** **Implementation Details:** one card per milestone: id (mono,
   muted), title, status; the milestone's text as written (pre-wrapped,
   12 px / 1.6, measure 45–75 ch); a "Key source files" sub-heading

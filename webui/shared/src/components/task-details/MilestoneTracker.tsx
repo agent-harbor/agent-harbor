@@ -53,7 +53,28 @@ export interface MilestoneTrackerProps {
    * `milestones` (their statuses and deliverables).
    */
   progress?: PlanProgress | undefined;
+  /**
+   * Per milestone id, a change marker (the Specs tab's milestones renderer:
+   * what the session changed): a chip in its tone and an optional detail line.
+   */
+  annotations?: Readonly<Record<string, MilestoneAnnotation>>;
+  /** Show each milestone's id before its title (a plan file's view, where ids are cited). */
+  showIds?: boolean;
+  /** The status as written, per id, when it is not one of the four (`partially_completed`). */
+  statusText?: Readonly<Record<string, string>>;
 }
+
+export interface MilestoneAnnotation {
+  chip: string;
+  tone: 'success' | 'brand' | 'error';
+  detail?: string;
+}
+
+const ANNOTATION_CHIP: Record<MilestoneAnnotation['tone'], string> = {
+  success: 'chip-success',
+  brand: 'chip-brand',
+  error: 'chip-error',
+};
 
 // =============================================================================
 // Color mapping helpers (View layer responsibility)
@@ -257,18 +278,34 @@ export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
                   }`}
                 >
                   {/* Title row */}
-                  <div class="flex items-center gap-2 mb-1">
+                  <div class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-1">
                     <StatusIcon status={milestone.status} />
-                    <span class="text-sm font-medium text-primary truncate">{milestone.title}</span>
+                    <Show when={props.showIds}>
+                      <span class="font-mono text-xs text-muted">{milestone.id}</span>
+                    </Show>
+                    <span class="min-w-0 text-sm font-medium text-primary">{milestone.title}</span>
                     {/* Status badge */}
                     <span class={`chip ${statusChipClass(color())}`}>
-                      {milestone.status.replace('_', ' ')}
+                      {(props.statusText?.[milestone.id] ?? milestone.status).replace(/_/g, ' ')}
                     </span>
                     {/* Current indicator */}
                     <Show when={isCurrent()}>
                       <span class="chip chip-brand">Current</span>
                     </Show>
+                    <Show when={props.annotations?.[milestone.id]}>
+                      {a => (
+                        <span
+                          class={`chip ${ANNOTATION_CHIP[a().tone]} ml-auto`}
+                          data-testid={`milestone-change-${milestone.id}`}
+                        >
+                          {a().chip}
+                        </span>
+                      )}
+                    </Show>
                   </div>
+                  <Show when={props.annotations?.[milestone.id]?.detail}>
+                    {detail => <div class="mt-0.5 text-[11px] text-brand">{detail()}</div>}
+                  </Show>
 
                   {/* Blocked reason */}
                   <Show when={blockedReason()}>
