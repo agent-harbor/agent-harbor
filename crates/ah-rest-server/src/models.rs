@@ -5163,11 +5163,9 @@ impl SessionStore for DatabaseSessionStore {
         // Check in-memory cache first - this preserves fields not stored in DB
         // (e.g., working_copy_mode which becomes snapshot_provider).
         let cache = self.sessions.read().await;
-        let cache_keys: Vec<_> = cache.keys().collect();
         tracing::debug!(
             session_id = %session_id,
             cache_size = cache.len(),
-            cache_keys = ?cache_keys,
             "get_session: checking cache"
         );
 

@@ -573,7 +573,7 @@ pub(crate) async fn session_team_scope_middleware(
         // addressed session before handing off. The handler repeats this check
         // while deriving its redaction policy, keeping the authorization valid
         // across any intervening state change.
-        if let Err(error) = require_tenant_session(&state, &grant_tenant, &session_id).await {
+        if let Err(error) = require_tenant_session_row(&state, &grant_tenant, &session_id).await {
             return error.into_response();
         }
         return next.run(req).await;
@@ -1200,7 +1200,7 @@ pub(crate) async fn executor_held_snapshot(
     let Some(record) = record else {
         return Ok(None);
     };
-    require_tenant_session(state, tenant_ctx, &record.session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, &record.session_id).await?;
     Ok(parse_timeline_metadata(&record)
         .executor
         .map(|held| (record.session_id, held.snapshot)))
@@ -1238,7 +1238,7 @@ pub(crate) async fn list_executor_held_snapshots(
             Some(may_address) => *may_address,
             None => {
                 let may_address =
-                    match require_tenant_session(state, tenant_ctx, &record.session_id).await {
+                    match require_tenant_session_row(state, tenant_ctx, &record.session_id).await {
                         Ok(_) => true,
                         Err(ServerError::SessionNotFound(_) | ServerError::NotFound(_)) => false,
                         Err(err) => return Err(err),
@@ -2536,7 +2536,7 @@ async fn require_tenant_parent_sessions(
     }
 
     for parent_session_id in unique_parent_ids {
-        require_tenant_session(state, tenant_ctx, parent_session_id).await?;
+        require_tenant_session_row(state, tenant_ctx, parent_session_id).await?;
     }
 
     Ok(())
@@ -3723,7 +3723,7 @@ async fn load_session_events_from(
     recordings_dir: Option<&FsPath>,
     session_id: &str,
 ) -> LoadedSessionEvents {
-    count_history_load();
+    count_history_load(session_id);
     let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
     let loaded_ahr = load_ahr_session_events(recordings_dir, session_id).await;
     let ahr_events = loaded_ahr.events;
@@ -3747,9 +3747,37 @@ pub fn history_loads() -> u64 {
     HISTORY_LOADS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Count one read of a session's whole history ([`HISTORY_LOADS`]).
-pub(crate) fn count_history_load() {
+/// [`HISTORY_LOADS`] per session (tests only): a test that asserts one
+/// session's history was not read is not disturbed by tests running beside it.
+#[cfg(test)]
+static HISTORY_LOADS_BY_SESSION: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How many times `session_id`'s whole history was read so far (tests only).
+#[cfg(test)]
+pub(crate) fn history_loads_of(session_id: &str) -> u64 {
+    HISTORY_LOADS_BY_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(session_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Count one read of `session_id`'s whole history ([`HISTORY_LOADS`]).
+pub(crate) fn count_history_load(session_id: &str) {
     HISTORY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    {
+        *HISTORY_LOADS_BY_SESSION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(session_id.to_string())
+            .or_default() += 1;
+    }
+    #[cfg(not(test))]
+    let _ = session_id;
 }
 
 /// [`load_session_events_from`]'s events alone, for the cache-warmth
@@ -4117,10 +4145,12 @@ async fn build_timeline_data(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<TimelineData> {
-    let internal_session = require_tenant_session(state, tenant_ctx, session_id).await?;
+    let mut internal_session = require_tenant_session(state, tenant_ctx, session_id).await?;
 
+    // The authorization above already rebuilt the session's history; it is
+    // the same merge `load_session_events` would read a second time.
     let events = with_live_native_log(
-        load_session_events(state, session_id).await,
+        std::mem::take(&mut internal_session.events),
         load_live_native_session_log_events(session_id, &internal_session.session),
     );
 
@@ -7244,7 +7274,7 @@ pub async fn list_session_fs_snapshots(
     if let Some(direct) =
         crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
     {
-        require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+        require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
         let answer = state
             .daemon_channels
             .request_fs_snapshots(
@@ -7311,7 +7341,7 @@ pub async fn reclaim_session_fs_snapshots(
     Json(request): Json<ReclaimSessionFsSnapshotsRequest>,
 ) -> ServerResult<Json<ReclaimSessionFsSnapshotsResponse>> {
     // Authorize the session up-front.
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
 
     let before = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
     let snapshots_by_id: HashMap<String, SessionFsSnapshot> = before
@@ -7635,7 +7665,7 @@ pub async fn seek_session(
     Path(session_id): Path<String>,
     Json(request): Json<SessionSeekRequest>,
 ) -> ServerResult<Json<SessionSeekResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let (data, snapshot, seek_time) = resolve_timeline_snapshot(
         &state,
         &tenant_ctx,
@@ -7691,7 +7721,7 @@ pub async fn branch_session_from_moment(
     // Authorize first. A hosted parent's timeline is the registry of the
     // snapshots its executor holds, and its branch is forked there
     // (`create_hosted_session_branch`).
-    require_tenant_session(&state, &tenant_ctx, &parent_session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &parent_session_id).await?;
     let (data, snapshot, branch_from_ts) = resolve_timeline_snapshot(
         &state,
         &tenant_ctx,
@@ -7741,7 +7771,7 @@ pub async fn list_session_branches(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionBranchesResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let sessions = state
         .session_store
         .list_sessions_for_tenant(
@@ -8090,7 +8120,7 @@ async fn get_session_diff_scoped(
     session_id: String,
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
-    require_tenant_session(state, tenant_ctx, &session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, &session_id).await?;
 
     // Self-Hosted-Fleet M20: a direct session's workspace is on the machine
     // that registered it; that machine's daemon answers the diff over its
@@ -8553,7 +8583,7 @@ async fn list_session_files_scoped(
     query: ListSessionFilesQuery,
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
-    require_tenant_session(state, tenant_ctx, &session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, &session_id).await?;
 
     // Self-Hosted-Fleet M20: a direct session's workspace, and the Git launch
     // baseline its changes are measured from, are on the machine that
@@ -9107,7 +9137,7 @@ pub async fn get_session_file_metadata(
     Query(query): Query<SessionFileQuery>,
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
 
     // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
     // list is (`list_session_files_scoped`).
@@ -9300,7 +9330,7 @@ async fn read_session_file_content_scoped(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
-    require_tenant_session(state, tenant_ctx, &session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, &session_id).await?;
 
     // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
     // list is (`list_session_files_scoped`). The bytes cross the JSON reverse
@@ -9516,7 +9546,7 @@ async fn get_session_file_diff_scoped(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
-    require_tenant_session(state, tenant_ctx, &session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, &session_id).await?;
 
     // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
     // list is (`list_session_files_scoped`).
@@ -9673,7 +9703,7 @@ async fn resolve_session_file_context(
     session_id: &str,
     snapshot_id: Option<&str>,
 ) -> ServerResult<SessionFileContext> {
-    require_tenant_session(state, tenant_ctx, session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, session_id).await?;
 
     let snapshots = state
         .agentharborfs_snapshots
@@ -10459,7 +10489,7 @@ pub async fn update_session(
 ) -> ServerResult<Json<SessionView>> {
     // Authorization first: a caller who may not see the session learns
     // nothing about which bodies it would have accepted.
-    let fleet = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+    let fleet = match require_tenant_session_row(&state, &tenant_ctx, &session_id).await {
         Ok(_) => None,
         // Self-Hosted-Fleet M15: a session of one of the daemon's connected
         // servers changes on that server (`specs/Inbox-Prioritization.md`
@@ -11407,7 +11437,7 @@ pub async fn get_session_delivery(
     Path((session_id, operation_id)): Path<(String, String)>,
 ) -> ServerResult<Json<SessionDeliveryOperationResponse>> {
     validate_delivery_operation_id(&operation_id)?;
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let store = state
         .session_store
         .session_delivery_store(tenant_ctx.org_id().as_str())
@@ -11595,7 +11625,7 @@ pub async fn session_participants(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Response> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     if let Some(direct) =
         crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
     {
@@ -11673,7 +11703,7 @@ pub async fn remove_session_participant(
     State(state): State<AppState>,
     Path((session_id, participant_id)): Path<(String, String)>,
 ) -> ServerResult<StatusCode> {
-    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let events = load_session_events(&state, &session_id).await;
     let roster = SessionRoster::from_events(&events);
     let entry = roster
@@ -11710,7 +11740,7 @@ pub async fn downgrade_session_participant(
     body: Option<Json<DowngradeParticipantRequest>>,
 ) -> ServerResult<Json<RosterEntry>> {
     let _req = body.map(|Json(b)| b).unwrap_or_default();
-    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let events = load_session_events(&state, &session_id).await;
     let roster = SessionRoster::from_events(&events);
     let entry = roster
@@ -13715,7 +13745,7 @@ pub async fn stream_session_events(
             _ => Err(ServerError::SessionNotFound(session_id)),
         };
     }
-    match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+    match require_tenant_session_row(&state, &tenant_ctx, &session_id).await {
         Ok(_) => {}
         // Self-Hosted-Fleet M15: a fleet session's status, from the daemon's
         // lifecycle index.
@@ -15967,7 +15997,7 @@ pub async fn get_session_events_history(
     Path(session_id): Path<String>,
     Query(query): Query<EventHistoryQuery>,
 ) -> ServerResult<Json<serde_json::Value>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let limit = query.limit.min(200);
 
     let all_events = load_session_events(&state, &session_id).await;
@@ -22878,5 +22908,125 @@ mod agent_record_ps_tests {
         assert!(ah_core::server_secrets::command_is_scrubbed(
             &agent_record_ps_command()
         ));
+    }
+}
+
+/// HHP-M2 X1 (`milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`):
+/// authorizing a request against a session is a row check, not a rebuild of
+/// the session's history.
+#[cfg(test)]
+mod authorization_history_tests {
+    use super::*;
+    use ah_rest_api_contract::SessionStatus;
+
+    async fn two_org_state() -> (AppState, TenantContext, TenantContext) {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
+        state.config.deployment_mode = DeploymentMode::MultiTenant;
+        let org_a = TenantContext::new(
+            ah_local_db::TenantId::new("11111111-1111-4111-8111-111111111111").unwrap(),
+        );
+        let org_b = TenantContext::new(
+            ah_local_db::TenantId::new("22222222-2222-4222-8222-222222222222").unwrap(),
+        );
+        for (org, slug) in [(&org_a, "org-a"), (&org_b, "org-b")] {
+            sqlx::query(
+                "INSERT INTO orgs (id, name, slug, status) VALUES (?, ?, ?, 'active') \
+                 ON CONFLICT(id) DO NOTHING",
+            )
+            .bind(org.org_id().as_str())
+            .bind(slug)
+            .bind(slug)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        }
+        (state, org_a, org_b)
+    }
+
+    /// The session ids converted callers authorize: [`require_tenant_session_row`]
+    /// itself, and the usage-summary `authorize` that every list row
+    /// (`attach_list_costs`) and every `/watch` card open goes through.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag security
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn authorizing_a_session_request_loads_no_history() {
+        let (state, org_a, org_b) = two_org_state().await;
+        let session_id = "hhp-m2-x1-authorized-session";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            session_id,
+            org_a.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        for at in 1..=3 {
+            state
+                .session_store
+                .add_session_event(session_id, SessionEvent::status(SessionStatus::Running, at))
+                .await
+                .expect("an event");
+        }
+
+        let before = history_loads_of(session_id);
+        require_tenant_session_row(&state, &org_a, session_id)
+            .await
+            .expect("org A's own session is authorized");
+        crate::handlers::usage_summary::authorize(
+            &state,
+            &org_a,
+            session_id,
+            &HashMap::new(),
+            &axum::http::Extensions::new(),
+        )
+        .await
+        .expect("org A may read its session's usage");
+        assert_eq!(
+            history_loads_of(session_id),
+            before,
+            "authorizing read no history of the session"
+        );
+
+        // Still a boundary: another organization does not find the session.
+        let refused = require_tenant_session_row(&state, &org_b, session_id)
+            .await
+            .expect_err("org B must not be authorized for org A's session");
+        assert!(
+            matches!(&refused, ServerError::SessionNotFound(id) if id == session_id),
+            "refused as not found: {refused:?}"
+        );
+        let refused = crate::handlers::usage_summary::authorize(
+            &state,
+            &org_b,
+            session_id,
+            &HashMap::new(),
+            &axum::http::Extensions::new(),
+        )
+        .await
+        .err()
+        .expect("org B may not read org A's usage");
+        assert!(
+            matches!(&refused, ServerError::SessionNotFound(_)),
+            "refused as not found: {refused:?}"
+        );
+        assert_eq!(history_loads_of(session_id), before, "nor did refusing");
+
+        // The counter sees a load: the full reconstruction still reads it.
+        require_tenant_session(&state, &org_a, session_id).await.expect("the session");
+        assert_eq!(
+            history_loads_of(session_id),
+            before + 1,
+            "require_tenant_session rebuilds the history, which is what the row check avoids"
+        );
     }
 }
