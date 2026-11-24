@@ -117,7 +117,7 @@
   --cmd-op: #c084fc;
   --cmd-var: #fb923c;
   --cmd-redir: #f472b6;
-  --cmd-running: #22d3ee;
+  --cmd-running: var(--status-active-text);
   --cmd-ok: var(--status-success);
   --cmd-fail: var(--status-error);
   --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
@@ -250,7 +250,7 @@
   --cmd-op: #7e22ce;
   --cmd-var: #c2410c;
   --cmd-redir: #be185d;
-  --cmd-running: #0e7490;
+  --cmd-running: var(--status-active-text);
   --cmd-ok: #15803d;
   --cmd-fail: #b91c1c;
   --cmd-skipped: color-mix(in oklab, var(--text-muted) 50%, var(--text-secondary));
@@ -579,6 +579,16 @@
 .scrollbars-autohide *:hover::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
   background-clip: padding-box;
+}
+
+/* A scroll area whose bar stays visible inside an autohide area: a diff
+   hunk's horizontal bar is the cue that clipped code lines scroll (RSB-33). */
+.scrollbars-autohide .scrollbar-visible {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.scrollbars-autohide .scrollbar-visible::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
 }
 
 /* Custom scrollbar for code blocks */

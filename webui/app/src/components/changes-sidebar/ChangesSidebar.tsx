@@ -64,6 +64,12 @@ import {
   parseChangesQuery,
 } from './changes-query';
 import { HistorySearch } from '../task-details/HistorySearch';
+import {
+  ADVANCED_PANEL_FRAME,
+  AdvancedPanelClear,
+  AdvancedPanelSection,
+  AdvancedPanelSegmented,
+} from '@agent-harbor/webui-shared/components/task-details/HistoryAdvancedSearchPanel';
 import { AreqCard, type AreqCardProps, type AreqField } from './AreqCard';
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
 import type { SelectedRange } from './SelectionComment';
@@ -177,10 +183,18 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   const tabListFade = (): JSX.CSSProperties | undefined => {
     const { start, end } = tabOverflow();
     if (!start && !end) return undefined;
-    const mask = `linear-gradient(to right, ${start ? 'transparent, black 16px' : 'black'}, ${
-      end ? 'black calc(100% - 16px), transparent' : 'black'
+    // The chevron buttons (24 px) cover the faded ends.
+    const mask = `linear-gradient(to right, ${start ? 'transparent 16px, black 40px' : 'black'}, ${
+      end ? 'black calc(100% - 40px), transparent calc(100% - 16px)' : 'black'
     })`;
     return { 'mask-image': mask, '-webkit-mask-image': mask };
+  };
+  const scrollTabs = (direction: -1 | 1) => {
+    if (!tabList) return;
+    tabList.scrollBy({
+      left: direction * Math.max(80, tabList.clientWidth * 0.6),
+      behavior: 'smooth',
+    });
   };
   // Keep the selected tab in view in a scrolled row; scroll only the row
   // (scrollIntoView would also move the shell's clipped ancestors).
@@ -372,68 +386,74 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
         class="@container flex min-h-[42px] items-end border-b border-bdr px-2"
         data-testid="changes-tab-bar"
       >
-        {/* One row at every width (RSB-3): below 420 px the tabs take their short
-            labels, and where even those do not fit the row scrolls sideways, its
-            clipped edge faded; the selected tab is kept in view. Tabs are as wide
-            as their labels, not stretched across a wide sidebar. */}
-        <div
-          ref={tabList}
-          role="tablist"
-          class="-mb-px flex w-full flex-nowrap gap-x-0.5 overflow-x-auto [scrollbar-width:none] @[420px]:gap-x-1"
-          style={tabListFade()}
-          aria-label="Changes"
-          onScroll={updateTabOverflow}
-        >
-          <For each={tabs}>
-            {t => {
-              // Each category counts under its own filter.
-              const count = createMemo(() => {
-                const text = filterFor(t.id);
-                return tabCount(
-                  t.id,
-                  ledgerFor(text).needsApproval.length,
-                  groupsFor(text),
-                  milestonesFor(text),
+        {/* One row at every width (RSB-3): below 560 px the tabs take their short
+            labels, and where even those do not fit the row scrolls sideways:
+            each clipped edge is faded and carries a chevron button that
+            scrolls the row, in both themes; the selected tab is kept in
+            view. Tabs are as wide as their labels, not stretched across a
+            wide sidebar. */}
+        <div class="relative flex min-w-0 flex-1">
+          <TabScrollButton side="start" show={tabOverflow().start} onClick={() => scrollTabs(-1)} />
+          <TabScrollButton side="end" show={tabOverflow().end} onClick={() => scrollTabs(1)} />
+          <div
+            ref={tabList}
+            role="tablist"
+            class="-mb-px flex w-full flex-nowrap gap-x-0.5 overflow-x-auto [scrollbar-width:none] @[560px]:gap-x-1"
+            style={tabListFade()}
+            aria-label="Changes"
+            onScroll={updateTabOverflow}
+          >
+            <For each={tabs}>
+              {t => {
+                // Each category counts under its own filter.
+                const count = createMemo(() => {
+                  const text = filterFor(t.id);
+                  return tabCount(
+                    t.id,
+                    ledgerFor(text).needsApproval.length,
+                    groupsFor(text),
+                    milestonesFor(text),
+                  );
+                });
+                return (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={currentTab() === t.id}
+                    aria-label={t.label}
+                    title={t.label}
+                    data-testid={`changes-tab-${t.id}`}
+                    class={`flex h-8 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs whitespace-nowrap transition-colors @[560px]:px-2 ${
+                      currentTab() === t.id
+                        ? 'border-brand font-medium text-heading'
+                        : 'border-transparent text-secondary hover:text-heading'
+                    }`}
+                    onClick={() => {
+                      setUserPickedTab(true);
+                      setTab(t.id);
+                    }}
+                  >
+                    <Show when={t.short !== t.label} fallback={t.label}>
+                      <span class="hidden @[560px]:inline">{t.label}</span>
+                      <span class="@[560px]:hidden">{t.short}</span>
+                    </Show>
+                    <Show when={count() > 0}>
+                      {/* The Requirements count is what waits on the operator: brand-tinted. */}
+                      <span
+                        class={`rounded px-1 text-[11px] leading-4 font-medium tabular-nums ${
+                          t.id === 'areqs'
+                            ? 'bg-brand/15 text-brand'
+                            : 'bg-surface-hover text-secondary'
+                        }`}
+                      >
+                        {count()}
+                      </span>
+                    </Show>
+                  </button>
                 );
-              });
-              return (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={currentTab() === t.id}
-                  aria-label={t.label}
-                  title={t.label}
-                  data-testid={`changes-tab-${t.id}`}
-                  class={`flex h-8 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs whitespace-nowrap transition-colors @[420px]:px-2 ${
-                    currentTab() === t.id
-                      ? 'border-brand font-medium text-heading'
-                      : 'border-transparent text-secondary hover:text-heading'
-                  }`}
-                  onClick={() => {
-                    setUserPickedTab(true);
-                    setTab(t.id);
-                  }}
-                >
-                  <Show when={t.short !== t.label} fallback={t.label}>
-                    <span class="hidden @[420px]:inline">{t.label}</span>
-                    <span class="@[420px]:hidden">{t.short}</span>
-                  </Show>
-                  <Show when={count() > 0}>
-                    {/* The Requirements count is what waits on the operator: brand-tinted. */}
-                    <span
-                      class={`rounded px-1 text-[11px] leading-4 font-medium tabular-nums ${
-                        t.id === 'areqs'
-                          ? 'bg-brand/15 text-brand'
-                          : 'bg-surface-hover text-secondary'
-                      }`}
-                    >
-                      {count()}
-                    </span>
-                  </Show>
-                </button>
-              );
-            }}
-          </For>
+              }}
+            </For>
+          </div>
         </div>
       </div>
 
@@ -622,7 +642,7 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
                   <Show when={summary.wideBlastRadius}>
                     <span class="chip chip-warning">wide blast radius</span>
                   </Show>
-                  <span class="flex-none text-[10px] text-muted">{group.label}</span>
+                  <span class="flex-none text-[11px] text-muted">{group.label}</span>
                 </div>
                 <p class="mt-0.5 text-xs text-secondary">{summary.summary}</p>
                 <Show when={summary.areqs.length > 0}>
@@ -736,7 +756,7 @@ function ImplementationByMilestone(props: {
                 <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
                   <span class="font-mono text-muted">{m.id}</span>
                   <span class="min-w-0 flex-1 truncate">{m.title}</span>
-                  <span class="flex-none text-[10px] text-muted">{m.status}</span>
+                  <span class="flex-none text-[11px] text-muted">{m.status}</span>
                 </h4>
                 <Show when={m.implementationDetails}>
                   <div class="whitespace-pre-wrap text-xs leading-relaxed text-secondary">
@@ -744,7 +764,7 @@ function ImplementationByMilestone(props: {
                   </div>
                 </Show>
                 <Show when={m.keySourceFiles.length > 0}>
-                  <h5 class="mt-2 text-[10px] font-semibold uppercase text-muted">
+                  <h5 class="mt-2 text-[11px] font-semibold uppercase text-muted">
                     Key source files
                   </h5>
                   <ul class="flex flex-col">
@@ -789,12 +809,11 @@ function ChangesFilterPanel(props: {
     return clause?.values[0] ?? '';
   };
   const termSelect = (key: 'status' | 'branch', label: string) => (
-    <label class="flex items-center gap-2">
-      <span class="w-20 flex-none text-muted">{label}</span>
+    <AdvancedPanelSection title={label}>
       <select
         data-testid={`changes-filter-${key}`}
         aria-label={`Filter by ${key}`}
-        class="min-w-0 flex-1 rounded border border-bdr bg-surface-card px-1 py-0.5 text-xs text-secondary"
+        class="h-7 w-full min-w-0 pl-2 text-xs"
         value={chosen(key)}
         onChange={e =>
           props.onFilter(
@@ -812,48 +831,37 @@ function ChangesFilterPanel(props: {
           {v => <option value={v.value}>{v.value}</option>}
         </For>
       </select>
-    </label>
+    </AdvancedPanelSection>
   );
   return (
-    <div
-      id={props.id}
-      class="space-y-2 rounded-lg border border-bdr-subtle bg-surface-page p-2 text-xs"
-      data-testid="changes-filter-panel"
-    >
-      <label class="flex items-center gap-2">
-        <span class="w-20 flex-none text-muted">Group by</span>
+    <div id={props.id} class={ADVANCED_PANEL_FRAME} data-testid="changes-filter-panel">
+      <AdvancedPanelSection title="Group by">
         <Show
           when={props.scope === 'branch'}
-          fallback={<span class="text-secondary">Branch (the Manager's scope)</span>}
+          fallback={<span class="text-xs text-secondary">Branch (the Manager's scope)</span>}
         >
-          <select
-            data-testid="changes-grouping"
-            aria-label="Group changes by"
-            class="rounded border border-bdr bg-surface-card px-1 py-0.5 text-xs text-secondary"
-            value={props.grouping}
-            onChange={e => props.onGrouping(e.currentTarget.value as BranchGrouping)}
-          >
-            <option value="milestone">Milestone</option>
-            <option value="commit">Commit</option>
-          </select>
+          <AdvancedPanelSegmented
+            name="Group changes by"
+            testIdPrefix="changes-grouping"
+            options={[
+              { value: 'milestone', label: 'Milestone' },
+              { value: 'commit', label: 'Commit' },
+            ]}
+            selected={props.grouping}
+            onSelect={props.onGrouping}
+          />
         </Show>
-      </label>
+      </AdvancedPanelSection>
       {termSelect('status', 'Status (!)')}
       {termSelect('branch', 'Branch (#)')}
-      <div class="flex items-center justify-between gap-2">
-        <span class="text-[11px] text-muted">
-          Type ? for the keys; #branch, @agent, !status; - excludes.
-        </span>
-        <button
-          type="button"
-          class="rounded border border-bdr px-2 py-0.5 text-secondary hover:text-heading disabled:opacity-50"
-          disabled={props.filter === ''}
-          data-testid="changes-filter-clear"
-          onClick={props.onClear}
-        >
-          Clear
-        </button>
-      </div>
+      <p class="text-[11px] text-muted">
+        Type ? for the keys; #branch, @agent, !status; - excludes.
+      </p>
+      <AdvancedPanelClear
+        testId="changes-filter-clear"
+        disabled={props.filter === ''}
+        onClick={props.onClear}
+      />
     </div>
   );
 }
@@ -1079,3 +1087,37 @@ function FilesTab(props: {
 
 export type { BranchChanges };
 export default ChangesSidebar;
+
+/** A chevron over a clipped end of the tab row: it scrolls the row (RSB-3). */
+function TabScrollButton(props: { side: 'start' | 'end'; show: boolean; onClick: () => void }) {
+  return (
+    <Show when={props.show}>
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label={props.side === 'start' ? 'Scroll tabs left' : 'Scroll tabs right'}
+        title="More tabs"
+        data-testid={`changes-tab-scroll-${props.side}`}
+        class={`absolute bottom-1 z-10 flex h-6 w-6 items-center justify-center rounded-md border border-bdr-interactive bg-surface-section text-secondary hover:bg-surface-hover hover:text-heading ${
+          props.side === 'start' ? 'left-0' : 'right-0'
+        }`}
+        onClick={() => props.onClick()}
+      >
+        <svg
+          class="h-3.5 w-3.5"
+          fill="none"
+          stroke="currentColor"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d={props.side === 'start' ? 'M15 18l-6-6 6-6' : 'M9 6l6 6-6 6'}
+          />
+        </svg>
+      </button>
+    </Show>
+  );
+}
