@@ -234,7 +234,7 @@ implementation) and taking the chip fill off the counters:
 ```
 
 - **TOP-60 Counters in the crumb.** The selected workspace's live issues and
-  outstanding AREQs ([Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed))
+  outstanding AREQs ([Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved))
   sit after the workspace name (its ▾ leads the label, TOP-65) on every page whose switcher can
   load the counts (the shell pages' crumb and the secondary pages' `Navbar`),
   drawn by the switcher's own `WorkspaceIndexCounters` (glyphs, tabular mono
@@ -273,8 +273,9 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 - **TOP-12** The pie is the one progress/activity ring of
   [WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count):
-  a 10 px coloured outline with an empty centre, the activity colour (green
-  running, yellow waiting, the other states' tones) with the progress arc in
+  a 10 px coloured outline with an empty centre, the state's status token
+  (running `--status-active` blue, waiting `--status-waiting` amber, the
+  other states' tones as in LSB-13) with the progress arc in
   a subtly different shade; in a 24 px button with the crumb icon-button
   states. The arc counts the plan's deliverables checked over all its
   deliverables, falling back to its milestones when no deliverable is known
@@ -307,8 +308,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.6 Priority chevrons
 
-- **TOP-16** Three chevrons side by side in a 24 px crumb button between the
-  pie and the title; lit count = level (`urgent` 3, `high` 2, `normal` 1,
+- **TOP-16** Three chevrons side by side in a 24 px crumb button right after
+  the pie, which follows the title (TOP-63); lit count = level (`urgent` 3, `high` 2, `normal` 1,
   `low` 0); unlit chevrons visible at ≥ 3:1 against the bar so the control is
   recognizable at `low`; one small level-coloured dot as the only accent;
   `aria-label="Priority: <level>"`
@@ -401,11 +402,14 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.11 Activity strip (session timeline)
 
-- **TOP-29** A thin strip flush with the viewport's top edge, above the row,
+- **TOP-29** A thin strip flush with the viewport's top edge, above the row
+  (operator, 2026-11-18: "a setting, easy to flip back": `PageTopBar`'s
+  `edgePlacement`, `top` by default, `bottom` puts it under the row),
   full width less the row's padding
   ([TDP-AREQ7](../../WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)):
-  at rest a 1–2 px bar in low-contrast theme tones (active a muted cyan fill,
-  idle a fainter hatch, gaps outside sessions), ticks dimmer than the bar;
+  at rest a 2 px bar in low-contrast theme tones (active a brand tint, idle a
+  muted hatch, both on an interactive-border track; gaps outside sessions),
+  ticks dimmer than the bar;
   on hover or focus it grows (≤ 4 px drawn, ≥ 16 px hit area) in ≤ 200 ms.
   It never carries text. The viewing position is a bright marker; a live
   session shows a "now" end marker that does **not** ping infinitely (today
@@ -417,7 +421,7 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   with the event's label (13 px, 500), time and relative time (11 px,
   tabular), the active/idle state at that instant ("Idle for 12 min: waiting
   for your answer"; "approximate" marked), its links (brand text, underline on
-  hover/focus), and for a snapshot moment **Create Branch** with its one-line
+  hover/focus), and for a snapshot moment (a fork point) **Fork here** with its one-line
   explanation; the scrub-mode switch (click / hover) in its footer. It stays
   open while the pointer moves into it. No `backdrop-blur` on the popup.
 - **TOP-32** Keyboard: the strip is focusable; ←/→ step between events,
@@ -587,7 +591,7 @@ just webui-screenshot-stories --group themes --sizes 1280 --themes dark \
 | Group            | Stories (Storybook ids)                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Sizes                 | Themes      |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- | ----------- |
 | `shell`          | `shell-top-bar--task-page`, `shell-top-bar--conversation`, `pages-taskdetails--default`, `pages-home--new-conversation`, `pages-home--conversation`, `pages-dashboard--default`, `components-layout-navbar--default`                                                                                                                                                                                                                                                                      | 900, 1280, 1600, 1920 | dark, light |
-| `states-top-bar` | `shell-top-bar--task-page-six-agents`, `shell-top-bar--task-page-strip-below`, `pages-taskdetails--one-agent`, `pages-taskdetails--six-agents`, `pages-taskdetails--narrow`, `components-layout-navbar--narrow-viewport`                                                                                                                                                                                                                                                                  | 900, 1280             | dark, light |
+| `states-top-bar` | `shell-top-bar--task-page-six-agents`, `pages-taskdetails--one-agent`, `pages-taskdetails--six-agents`, `pages-taskdetails--narrow`, `components-layout-navbar--narrow-viewport`                                                                                                                                                                                                                                                                                                          | 900, 1280             | dark, light |
 | `popups` (bar)   | `shell-top-bar--search-completions`, `shell-top-bar--search-fails`, `pages-taskdetails--pie-popup`, `pages-taskdetails--pie-popup-clipboard-refuses`, `task-details-taskprogressviewer--milestones-view`, `components-workspaceswitcher--dropdown-open`, `components-workspaceswitcher--with-template-picker`, `components-taskdetails-openinidebutton--story-task-details-open-ide-local-and-remote`, `task-details-sessionbreadcrumbs--dropdown-open`                                   | 1280, 1600            | dark, light |
 | strip            | `components-taskdetails-activitystrip--default`, `components-taskdetails-activitystrip--running`, `components-taskdetails-activitystrip--viewing`, `components-taskdetails-activitystrip--idle-spans`, `components-taskdetails-activitystrip--mostly-idle`, `components-taskdetails-activitystrip--mostly-active`, `components-taskdetails-activitystrip--empty`; `components-taskdetails-timelinescrub--one-hour-terminal`, `components-taskdetails-timelinescrub--five-thousand-events` | 1280                  | dark, light |
 | `components`     | `components-taskdetails-progressdot--all-states`, `shell-top-bar--task-page`, `shell-top-bar--status-bar-row`, `task-details-instructionscard--full-featured-session`                                                                                                                                                                                                                                                                                                                     | 1280 (zoom 2×)        | dark, light |
@@ -597,9 +601,10 @@ Also in `task-details-sessionbreadcrumbs--*` (`simple-task`, `with-active-agents
 `parallel-agents`, `large-scale`, `viewing-reviewer`, `compaction-origin`) for
 the crumbs in isolation at 1280.
 
-**Needs a popup-open story** (the capture-tooling agent adds them; the
-`Shell/Top bar` frame must be ≥ 640 px tall so popups are not cut — it is
-22 rem today):
+**Needs a popup-open story** (the capture-tooling agent adds them). The
+`Shell/Top bar` stories are the task details and home pages themselves
+(their Views and ViewModels over the stand-ins), so a popup has the whole
+page's height:
 
 - `shell-top-bar--hamburger-open` — the menu panel open with its Theme
   submenu beside it (TOP-8, TOP-64); `-light`, the same in the light theme;

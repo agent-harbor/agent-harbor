@@ -17,12 +17,19 @@ Surfaces (code checked 2026-11-21):
 | Arena-mode picker and badge          | `ArenaModePicker`, `ArenaModeBadge` (`webui/shared/src/components/task-feed/draft/`) | `Components/ArenaModePicker`                            |
 | Arena options in the models dropdown | `ModelsDropdown`                                                                     | `Common/ModelsDropdown` (`arena-mode`, `compact-arena`) |
 
-Both pages render under the global `Navbar` (SET-1). **Both page story files
-render a hand-written copy of the page** (`ArenaStoryView`,
-`LeaderboardStoryView`, fixed 700/600 px tall, no shell), not the route
-component: a review of these stories judges the copy. The real pages need a
-view component with props (phase, responses, ratings) that both the route and
-the stories render (§9).
+Both pages render under the global `Navbar` (SET-1). Each page is a View
+driven by a page ViewModel over its services (WTA-AREQ3):
+`pages/arena/ArenaPageView.tsx` with `createArenaPageVM`, and
+`pages/leaderboard/LeaderboardPageView.tsx` with `createLeaderboardPageVM`.
+The routes supply the live services (`pages/*/services-context.tsx`; the
+REST server serves no arena routes yet, so the live arena keeps a started
+battle waiting and the live leaderboard is empty), and the stories the
+stand-ins of `stand-ins/arena.ts` (the ratings per category, a battle whose
+answers arrive at once) in the story app frame. A story is an initial state
+of the ViewModel, and the stories stay interactive (start a battle, vote,
+change the category). A parity test
+(`pages/__tests__/arena-leaderboard-parity.test.tsx`) checks that the route
+and the story render the same page.
 
 Specs: [ArenaMode.md](../../ArenaMode.md),
 [WebUI-PRD → Arena & Leaderboard System](../../WebUI-PRD.md#arena--leaderboard-system),
@@ -268,10 +275,8 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 
 Story work needed (capture-tooling agent):
 
-- Extract `ArenaView` and `LeaderboardView` (props in, no fetching) from the
-  routes; render them in both the routes and the stories, inside the real
-  `Navbar` shell at full viewport height. Until then, mark these captures
-  "copy of the page" in the review note.
+- (Done 2026-11-24: the routes and the stories render `ArenaPageView` and
+  `LeaderboardPageView` over their page ViewModels, in the app frame.)
 - Add `pages-arena--streaming-partial` (one pane done, the other writing),
   `pages-arena--long-answers` (both answers > 1 viewport, code blocks),
   `pages-leaderboard--sorted-by-win-rate`, `pages-leaderboard--loading`,

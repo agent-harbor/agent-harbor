@@ -16,7 +16,7 @@
  * one.
  */
 
-import { onMount } from 'solid-js';
+import { For, onMount } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 
@@ -25,8 +25,15 @@ import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
 import { createWorkspaceSidebarVM } from '../sidebar/workspace-sidebar-vm';
 import type { DialogView } from './fleet-pulse-vm';
-import { FleetPulseStrip } from './FleetPulseStrip';
-import type { StandInScenario } from '../../stand-ins/fleet-pulse';
+import { createFleetPulseVM } from './fleet-pulse-vm';
+import { FleetPulseStrip, NewConversationButton } from './FleetPulseStrip';
+import { stripOverflows } from './strip-fit';
+import {
+  createStandInFleetPulseServices,
+  type StandInCpu,
+  type StandInFleetOptions,
+  type StandInScenario,
+} from '../../stand-ins/fleet-pulse';
 
 const meta = {
   title: 'Components/FleetPulse',
@@ -40,11 +47,22 @@ type Story = StoryObj<typeof meta>;
 /** The sidebar at `width` px over the fleet stand-in's `scenario`, its dialog open on `open`. */
 function sidebar(
   scenario: StandInScenario,
-  options: { width?: number; open?: DialogView; live?: boolean } = {},
+  options: {
+    width?: number;
+    open?: DialogView;
+    live?: boolean;
+    cpu?: StandInCpu;
+    noResponseTimes?: boolean;
+  } = {},
 ) {
   const vm = createWorkspaceSidebarVM(
     createStandInWorkspaceSidebarServices({
-      fleet: { scenario, ...(options.live ? { live: true, now: () => Date.now() } : {}) },
+      fleet: {
+        scenario,
+        ...(options.live ? { live: true, now: () => Date.now() } : {}),
+        ...(options.cpu ? { cpu: options.cpu } : {}),
+        ...(options.noResponseTimes ? { noResponseTimes: true } : {}),
+      },
     }),
     { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
   );
@@ -94,6 +112,48 @@ export const SidebarWide: Story = { render: () => sidebar('onTarget', { width: 6
 /** The stand-in streaming a frame every 2 s against the real clock. */
 export const SidebarLive: Story = { render: () => sidebar('onTarget', { live: true }) };
 
+// ---- The fleet CPU profile (the strip's third cell) ------------------------
+
+/** A healthy fleet: every bar near the ideal, a full rectangle; one machine offline (a hatched slot). */
+export const CpuHealthy: Story = {
+  render: () => sidebar('onTarget', { cpu: 'healthy', width: 360 }),
+};
+
+/** Under-used: half the machines idle, an incomplete rectangle. */
+export const CpuUnderUsed: Story = {
+  render: () => sidebar('onTarget', { cpu: 'under', width: 360 }),
+};
+
+/** Overloaded: CPU pressure past the ideal rises above it, shaded toward red. */
+export const CpuOverloaded: Story = {
+  render: () => sidebar('above', { cpu: 'overloaded', width: 360 }),
+};
+
+/** 500 machines: each pixel column averages several, an overload tick where one is hot; a tenth offline, their share hatched. */
+export const CpuManyMachines: Story = {
+  render: () => sidebar('onTarget', { cpu: 'many', width: 360 }),
+};
+
+/** 3 machines, none offline: wide bars. */
+export const CpuFewMachines: Story = {
+  render: () => sidebar('onTarget', { cpu: 'few', width: 360 }),
+};
+
+/** Every machine offline: the whole box is hatched empty slots, "0/6 executors". */
+export const CpuAllOffline: Story = {
+  render: () => sidebar('onTarget', { cpu: 'allOffline', width: 360 }),
+};
+
+/** The server reports no CPU: the dashed ideal alone, "CPU –". */
+export const CpuUnavailable: Story = {
+  render: () => sidebar('onTarget', { cpu: 'unavailable', width: 360 }),
+};
+
+/** No answer times recorded yet: the strip shows the longest wait now (⧗). */
+export const SidebarOldestWait: Story = {
+  render: () => sidebar('onTarget', { noResponseTimes: true, width: 360 }),
+};
+
 // ---- The dialog -----------------------------------------------------------
 
 /** The overview: vital signs, balance, remedies, fleet rows. */
@@ -122,7 +182,17 @@ export const DialogLoading: Story = { render: () => sidebar('loading', { open: '
 
 // ---- The drill-downs ------------------------------------------------------
 
-/** Compute: supply and throughput, executor CPU, CPU-induced inference loss, sessions per machine. */
+/** Compute on a 500-machine fleet: the profile averages several machines a pixel. */
+export const DrillComputeMany: Story = {
+  render: () => sidebar('onTarget', { open: 'compute', cpu: 'many' }),
+};
+
+/** Compute on a healthy 6-machine fleet. */
+export const DrillComputeHealthy: Story = {
+  render: () => sidebar('onTarget', { open: 'compute', cpu: 'healthy' }),
+};
+
+/** Compute: the CPU profile, supply and throughput, executor CPU, CPU-induced inference loss, sessions per machine. */
 export const DrillCompute: Story = { render: () => sidebar('above', { open: 'compute' }) };
 
 /** Inference: supply, compute idle for want of accounts, the account windows. */
@@ -151,5 +221,81 @@ export const OpenAndDrill: Story = {
     await expect(await body.findByTestId('fleet-chart-compute-supply')).toBeVisible();
     await userEvent.click(body.getByTestId('fleet-back'));
     await expect(await body.findByTestId('fleet-balance')).toBeVisible();
+  },
+};
+
+// ---- Nothing truncates --------------------------------------------------------
+
+/** Every strip state, for the fit check. */
+const FIT_STATES: Array<[string, StandInFleetOptions]> = [
+  ['on target', { scenario: 'onTarget' }],
+  ['above target', { scenario: 'above' }],
+  ['below target', { scenario: 'below' }],
+  ['today', { scenario: 'today' }],
+  ['no stream', { scenario: 'unavailable' }],
+  ['loading', { scenario: 'loading' }],
+  ['longest wait', { scenario: 'onTarget', noResponseTimes: true }],
+  ['12 waiting', { scenario: 'below', waitingOnYou: 12 }],
+  ['cpu healthy', { scenario: 'onTarget', cpu: 'healthy' }],
+  ['cpu under-used', { scenario: 'onTarget', cpu: 'under' }],
+  ['cpu overloaded', { scenario: 'above', cpu: 'overloaded' }],
+  ['cpu 500', { scenario: 'onTarget', cpu: 'many' }],
+  ['cpu 3', { scenario: 'onTarget', cpu: 'few' }],
+  ['cpu all offline', { scenario: 'onTarget', cpu: 'allOffline' }],
+  ['cpu unavailable', { scenario: 'onTarget', cpu: 'unavailable' }],
+];
+
+/**
+ * The sidebar's top row (its header's 8 px insets taken off) at the default
+ * 288 px sidebar and the 220 px minimum.
+ */
+const FIT_ROWS: Array<[string, number]> = [
+  ['288', 288 - 16],
+  ['220', 220 - 16],
+];
+
+/**
+ * Every strip state at the default and the minimum sidebar width. Its play
+ * function fails when any text overflows its box or any cell runs past the
+ * strip (Fleet-Summary.md § The top row → Widths).
+ */
+export const StripFits: Story = {
+  render: () => (
+    <StorybookProviders>
+      <div class="flex gap-6 bg-surface-section p-4" data-testid="strip-fits">
+        <For each={FIT_ROWS}>
+          {([label, width]) => (
+            <div class="space-y-2">
+              <div class="text-[11px] text-secondary">{label} px sidebar</div>
+              <For each={FIT_STATES}>
+                {([state, options]) => {
+                  const vm = createFleetPulseVM(createStandInFleetPulseServices(options));
+                  return (
+                    <div>
+                      <div class="text-[10px] text-muted">{state}</div>
+                      <div
+                        class="@container/pulse flex items-stretch gap-2"
+                        style={{ width: `${width}px` }}
+                        data-fit-row={`${label}/${state}`}
+                      >
+                        <FleetPulseStrip vm={vm} />
+                        <NewConversationButton onClick={() => {}} selected={false} />
+                      </div>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          )}
+        </For>
+      </div>
+    </StorybookProviders>
+  ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByTestId('strip-fits');
+    // Let the stand-ins answer and the container queries settle.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    await expect(stripOverflows(canvasElement)).toEqual([]);
   },
 };

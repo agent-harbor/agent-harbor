@@ -20,13 +20,13 @@ in the right sidebar, the page-level states, and the switcher's counters.
 
 **Implements:**
 [Workspace-Index.md](../../Workspace-Index.md):
-[WSIX-AREQ1](../../Workspace-Index.md#wsix-areq1-each-workspace-in-the-selector-popup-shows-its-issue-count-and-its-outstanding-areq-count-statusproposed)
+[WSIX-AREQ1](../../Workspace-Index.md#wsix-areq1-each-workspace-in-the-selector-popup-shows-its-issue-count-and-its-outstanding-areq-count-statusapproved)
 (the counters),
-[WSIX-AREQ2](../../Workspace-Index.md#wsix-areq2-a-count-that-is-not-known-is-not-shown-statusproposed)
+[WSIX-AREQ2](../../Workspace-Index.md#wsix-areq2-a-count-that-is-not-known-is-not-shown-statusapproved)
 (unknown counts),
-[WSIX-AREQ3](../../Workspace-Index.md#wsix-areq3-clicking-a-counter-opens-the-browse-page-on-the-matching-tab-and-closes-the-popup-statusproposed)
+[WSIX-AREQ3](../../Workspace-Index.md#wsix-areq3-clicking-a-counter-opens-the-browse-page-on-the-matching-tab-and-closes-the-popup-statusapproved)
 (counter links),
-[WSIX-AREQ4](../../Workspace-Index.md#wsix-areq4-the-browse-page-lists-filters-sorts-and-shows-one-item-in-detail-statusproposed)
+[WSIX-AREQ4](../../Workspace-Index.md#wsix-areq4-the-browse-page-lists-filters-sorts-and-shows-one-item-in-detail-statusapproved)
 (the page),
 [WSIX-AREQ5](../../Workspace-Index.md#wsix-areq5-the-issue-status-rule-statusproposed)
 and
@@ -412,7 +412,7 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
 
 - **WSI-73** **In the breadcrumb.** The selected workspace's two counters
   also show in its breadcrumb item ([top-bar.md](top-bar.md) TOP-60..TOP-63;
-  [WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed)),
+  [WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved)),
   the same component as WSI-48..WSI-53, asked for when the page shows the
   item. The operator, 2026-11-24 (verbatim): "I'd like to see a version where
   the issue counts and the areqs count are visibile right in the breadcrumps

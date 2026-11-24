@@ -223,3 +223,57 @@ describe('tdp_areq25 the virtualized feed', () => {
     });
   });
 });
+
+describe('feed_51 Jump to latest', () => {
+  afterEach(() => cleanup());
+
+  it('is a small round button in the corner that counts the events since the reader scrolled up', async () => {
+    let emit: ((event: SessionEvent) => void) | undefined;
+    const { container, findByTestId, queryByTestId } = render(() => (
+      <div style={{ height: '600px' }}>
+        <ActivityFeed
+          sessionId="s-1"
+          sessionStatus="running"
+          initialEvents={session()}
+          initialEventsOwnerSessionId="s-1"
+          subscribeToSessionEvents={(_id: string, handler: (event: SessionEvent) => void) => {
+            emit = handler;
+            return () => {};
+          }}
+          verbosity={2}
+        />
+      </div>
+    ));
+    await waitFor(() => expect(container.querySelector('[data-feed-row]')).toBeTruthy());
+    expect(queryByTestId('jump-to-latest-button')).toBeNull();
+
+    // A scroll up by the user: following stops, the button shows, nothing new yet.
+    const scroller = await findByTestId('activity-timeline-scroll-container');
+    fireEvent.wheel(scroller, { deltaY: -120 });
+    const jump = await findByTestId('jump-to-latest-button');
+    expect(jump.tagName).toBe('BUTTON');
+    expect(jump.classList.contains('af-jump')).toBe(true);
+    // No words in the button: the arrow, and the words are the tooltip and name.
+    expect(jump.textContent).toBe('');
+    expect(jump.getAttribute('title')).toBe('Jump to latest');
+    expect(jump.getAttribute('aria-label')).toBe('Jump to latest');
+    expect(queryByTestId('unseen-event-count')).toBeNull();
+
+    // Events arrive while scrolled up: the badge counts them.
+    for (let i = 0; i < 3; i++) {
+      emit?.({
+        type: 'thinking',
+        sessionId: 's-1',
+        thought: `Still working ${i}`,
+        ts: new Date(START + 10_000 + i * 1000).toISOString(),
+      } as SessionEvent);
+    }
+    await waitFor(() => expect(queryByTestId('unseen-event-count')?.textContent).toBe('3'));
+    expect(jump.getAttribute('title')).toBe('Jump to latest (3 new)');
+    expect(jump.getAttribute('aria-label')).toBe('Jump to latest (3 new)');
+
+    // A click follows again: the button goes.
+    fireEvent.click(jump);
+    await waitFor(() => expect(queryByTestId('jump-to-latest-button')).toBeNull());
+  });
+});

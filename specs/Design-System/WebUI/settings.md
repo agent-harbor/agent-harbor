@@ -11,8 +11,9 @@ human-factors rules, evaluation criteria, how to report),
 
 This brief has two jobs:
 
-1. It judges the **Settings page** (`/settings`, `routes/(app)/settings.tsx`,
-   eight tabs), the **account-limits dashboard** (`/portal/account-limits`),
+1. It judges the **Settings page** (`/settings`: `pages/settings/SettingsPageView.tsx`
+   over `createSettingsPageVM`, eight tabs; its stories run over the stand-in
+   services of `stand-ins/settings.ts`), the **account-limits dashboard** (`/portal/account-limits`),
    and the settings-like components (Extras default editors, notification
    channel settings, the executor summary).
 2. It owns the **shared secondary-page controls**: the page frame, inputs,
@@ -280,6 +281,15 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     ThemePreview items (as a radio group laid out for a page, e.g. a grid of
     preview cards), sharing the VM/state with the menu so a choice in one
     shows in the other. Delete the native select."
+- **SET-51a Activity feed (☐ planned, not built yet).** The personal GUI
+  style settings of
+  [Executive-Turn-Summary.md](../../Executive-Turn-Summary.md) ETS-AREQ14..16
+  (operator, 2026-11-23: "the user should be able to specify rules such as
+  \"I want to use the executive summary UI if the screen size is smaller than
+  X\"", and each style's collapsing behaviour, with its spacing, FST-B-52)
+  get a section here when they are built; today the default style is saved
+  from the feed's `[GUI [E]]` control (ETS-AREQ3) and nothing else is
+  configurable.
 - **SET-52 Voice.** The `VoicePanel` (audio mode, microphone and screen
   context permissions, TTS engine/voice with preview, leader and wake
   phrases, call state, transcript) inside a `max-w-4xl` column. Its controls

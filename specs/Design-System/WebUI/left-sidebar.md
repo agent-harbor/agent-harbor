@@ -26,7 +26,7 @@ owns the list, the header block, the reflow and the `sidebars` group.
 [TDP-AREQ13](../../WebUI-Task-Details-Page.md#tdp-areq13-the-highlighted-session-is-the-focused-session),
 [TDP-AREQ19](../../WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)
 (the pie's popup),
-[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)
+[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)
 (one background, quiet scrollbars), the Left Column and the Session Graph of
 [WebUI-PRD.md → Task Details Page](../../WebUI-PRD.md#task-details-page), and
 the history filter language of
@@ -75,40 +75,51 @@ since 2026-11-24, on every other page of the shell (LSB-58).
 
 Top workflows:
 
-1. **Start a New Conversation** (one click at the top).
-2. **Return to a Manager conversation** (active first; settled ones dimmed).
-3. **Scan the Active Branches**: which one is running, waiting on me or
+1. **Start a New Conversation** (one click on + New at the top).
+2. **Glance at the fleet** (the strip: sessions working and waiting on me,
+   the burn rate against its target, the executors' CPU) and open its dialog.
+3. **Return to a Manager conversation** (active first; settled ones dimmed).
+4. **Scan the Active Branches**: which one is running, waiting on me or
    failed, and how far along it is (the pie), in a calm, stable order.
-4. **Open a session**, including a nested sub-session, and see it
+5. **Open a session**, including a nested sub-session, and see it
    highlighted where it sits in the tree.
-5. **Expand or collapse a sub-tree** with the count at the row's end.
-6. **Find a past session or chat** in History with the filter box (the
+6. **Expand or collapse a sub-tree** with the count at the row's end.
+7. **Find a past session or chat** in History with the filter box (the
    filter language, `?` for help).
-7. **Widen** it into a card grid or **maximize** it for an overview.
+8. **Widen** it into a card grid or **maximize** it for an overview.
 
 ## 2. Elements and states
 
 ### 2.1 Header block
 
-- **LSB-1** The header block holds, top to bottom, the **New Conversation**
-  button and the filter box, separated from the scroll area by one subtle
-  1 px rule. Nothing else (no "Agent Harbor [maximize]" row, no
-  full-screen button; WHOME-AREQ3).
-- **LSB-2** **New Conversation** reads exactly so (capitalized), with a
-  leading `+` glyph, full width, 32–34 px tall, 8 px radius. At rest it is
-  recognizable as a button: its label ≥ 4.5:1 and its boundary or fill
-  ≥ 3:1 against the sidebar. Today the rest state is `text-brand/60` with a
-  `brand/15` border: the label passes in dark (5.7:1) but fails in light
-  (2.1:1), and the border is 1.5:1 in dark. Fails.
-- _Amended 2026-11-24 (proposed, the operator's request of that day,
-  [FBAL-AREQ11](../../Fleet-Balance/Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)):_
-  the top row is `[fleet pulse strip | + New]`
-  ([Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row)).
-  The button reads **+ New** (accessible name and tooltip "New
-  Conversation"), 34 px tall, at the row's right; its rest and selected
-  states stay LSB-2's and LSB-3's. The strip at its left is one button that
-  opens the fleet dialog; the row keeps 34 px, so LSB-52 holds. "Nothing
-  else" in LSB-1 now reads "nothing else but the strip".
+- **LSB-1** The header block holds, top to bottom, the **top row** and the
+  filter box, separated from the scroll area by one subtle 1 px rule.
+  Nothing else (no "Agent Harbor [maximize]" row, no full-screen button;
+  WHOME-AREQ3). The top row is `[fleet pulse strip | + New]` (the operator,
+  2026-11-24;
+  [FBAL-AREQ11](../../Fleet-Balance/Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)),
+  34 px tall, the strip filling the width left of the button.
+- **LSB-1a** **The fleet pulse strip** is one button that opens the fleet
+  dialog; its cells and their states are
+  [Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row):
+  **sessions** (working and waiting-for-input counts and lines, the response
+  time), **tok/s** (the burn rate against a thin target line) and, from a row
+  width of 250 px, **cpu** ("N/M executors" over the fleet CPU profile).
+  Nothing in it truncates at any sidebar width from the 220 px minimum up
+  (its width rules:
+  [Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row),
+  "Widths: nothing truncates"). It sits on `--surface-inset` with no border, so it reads as information
+  beside the bordered + New; its cells are separated by 1 px
+  `--border-subtle` rules; text in text tokens, the waiting count in the
+  waiting text colour, overload in the error text colour.
+- **LSB-2** **+ New** starts a New Conversation: the `+` glyph in the brand
+  colour and the word **New** (12 px / 500), 34 px tall, 10 px horizontal
+  padding, 8 px radius, at the
+  row's right; its accessible name and tooltip are "New Conversation". At
+  rest it is recognizable as a button: its label ≥ 4.5:1 and its boundary
+  ≥ 3:1 against the sidebar (`--border-interactive`). Without fleet
+  services it fills the row alone. Why "+ New":
+  [Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row).
 - **LSB-3** **New Conversation selected** (the new-conversation page is
   open, `aria-current="page"`): a brand-tinted fill and full-strength brand
   label, distinct from its hover state.
@@ -161,8 +172,9 @@ Top workflows:
   line, WSID-AREQ1).
 - **LSB-13** **The pie** (one component everywhere, WHOME-AREQ8): a 10 px
   ring drawn as a coloured outline with an empty centre; its colour is the
-  state (green running, yellow waiting, red failed/stalled, neutral idle,
-  done tone completed) and the progress is an arc of a subtly different
+  state's status token (running `--status-active` blue, starting violet,
+  waiting `--status-waiting` amber, paused slate, stuck orange, failed red,
+  idle and done neutral grey, done a filled disc; `status-tone.ts`) and the progress is an arc of a subtly different
   shade of the same hue: the deliverables checked over all the row's
   deliverables, the milestones when no deliverable is known (WHOME-AREQ8;
   operator, 2026-11-24: "We can count the deliverables for the circles.");
@@ -346,7 +358,7 @@ Top workflows:
 
 ## 6. Interaction states
 
-- **LSB-45** Targets: New Conversation 32–34 px tall full width; rows 32 px;
+- **LSB-45** Targets: the top row 34 px tall (+ New and the strip); rows 32 px;
   pie, count, tags, dismiss and Retry ≥ 24 × 24 px hit areas, ≥ 4 px apart
   from neighbouring targets.
 - **LSB-46** Focus: the row's title button shows a 2 px `--border-active`
@@ -404,7 +416,7 @@ stories that render a fixed width (`width-*`) are captured at `1600`
 
 ### The `sidebars` group requirements
 
-- **LSB-52** **Header heights:** the left header block (New Conversation +
+- **LSB-52** **Header heights:** the left header block (the top row +
   filter) and the right sidebar's tab bar + filter row end on the same y;
   neither header block has a rule under it: each ends at its filter box's
   bottom edge (one boundary per separation, Design-System.md "Borders"), and

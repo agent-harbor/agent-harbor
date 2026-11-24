@@ -22,7 +22,7 @@ Column of [WebUI-PRD.md → Task Details Page](../../WebUI-PRD.md#task-details-p
 [WHOME-AREQ9](../../WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help),
 [TDP-AREQ10](../../WebUI-Task-Details-Page.md#tdp-areq10-opening-a-sidebar-resizes-the-terminal-and-hides-none-of-it),
 [TDP-AREQ16](../../WebUI-Task-Details-Page.md#tdp-areq16-switching-the-center-view-leaves-the-sidebars-alone),
-[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)
+[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)
 (one background, quiet scrollbars), and the filter language of
 [Encrypted-Chat-History-Database.md → shortcuts](../../Encrypted-Chat-History-Database.md#filter-language-shortcuts).
 

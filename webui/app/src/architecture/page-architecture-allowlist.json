@@ -2,15 +2,12 @@
   "route": [
     "routes/(app)/analytics/index.tsx",
     "routes/(app)/analytics/sessions/[id].tsx",
-    "routes/(app)/arena.tsx",
     "routes/(app)/audit/data-sources.tsx",
-    "routes/(app)/leaderboard.tsx",
     "routes/(app)/marketplace.tsx",
     "routes/(app)/org-chart.tsx",
     "routes/(app)/plan.tsx",
     "routes/(app)/scheduled-tasks/[id].tsx",
     "routes/(app)/scheduled-tasks/index.tsx",
-    "routes/(app)/settings.tsx",
     "routes/(app)/shared/[id].tsx",
     "routes/admin/audit.tsx",
     "routes/admin/customers/[orgId].tsx",
@@ -26,14 +23,11 @@
     "routes/admin/tenants/index.tsx",
     "routes/admin/tenants/new.tsx",
     "routes/auth/callback.tsx",
-    "routes/auth/device.tsx",
-    "routes/auth/invite/[token].tsx",
     "routes/auth/login.tsx",
     "routes/auth/passkey.tsx",
     "routes/auth/password.tsx",
     "routes/auth/reset-password.tsx",
     "routes/auth/signup.tsx",
-    "routes/auth/verify-email.tsx",
     "routes/onboarding.tsx",
     "routes/portal/account-limits.tsx",
     "routes/portal/api-keys.tsx",
@@ -53,14 +47,5 @@
   ],
   "view": [],
   "vm": [],
-  "story": [
-    "stories/Pages.stories.tsx",
-    "stories/PortalApiKeysPage.stories.tsx",
-    "stories/SettingsPage.stories.tsx",
-    "stories/auth/DeviceVerificationPage.stories.tsx",
-    "stories/auth/InviteAcceptPage.stories.tsx",
-    "stories/auth/VerifyEmailPage.stories.tsx",
-    "stories/pages/Arena.stories.tsx",
-    "stories/pages/Leaderboard.stories.tsx"
-  ]
+  "story": ["stories/Pages.stories.tsx", "stories/PortalApiKeysPage.stories.tsx"]
 }

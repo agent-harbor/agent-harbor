@@ -344,9 +344,10 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   1.2–1.7:1; Design-System.md, "Borders"): a card is identified by its
   raised fill, its title and its hairline, and its bordered buttons stay
   the only strong edges inside it.
-- **DASH-57** Colour semantics, one meaning each: green/emerald running or
-  done (with glyph), amber blocked/paused, cyan feedback, red failed, blue
-  progress, violet research. A colour is never the only carrier: every state
+- **DASH-57** Colour semantics, one meaning each, from the status tokens
+  (Design-System.md § Status, through `status-tone.ts`): running blue
+  (`--status-active`), queued or starting violet, waiting or blocked amber,
+  paused slate, stalled orange, failed red, done green (with glyph). A colour is never the only carrier: every state
   has text or a glyph.
 - **DASH-58** Status pill text on its tinted fill ≥ 4.5:1 (e.g. `emerald-300`
   on `emerald-500/10` over the dark card passes; in light it must switch to

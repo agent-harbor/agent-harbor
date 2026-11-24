@@ -10,6 +10,9 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  acceptExecutorCpu,
+  acceptResponseTimes,
+  waitingFromInbox,
   acceptBalance,
   acceptExecutors,
   acceptHistory,
@@ -90,6 +93,59 @@ describe('the live reads', () => {
         ],
       }),
     ).toHaveLength(1);
+  });
+});
+
+describe('the waiting, response-time and CPU reads', () => {
+  it('counts each waiting session once and finds the longest wait', () => {
+    const item = (id: string, enteredAt: string) => ({ session: { id }, enteredAt }) as never;
+    expect(
+      waitingFromInbox([
+        item('s1', '2026-11-24T10:00:00Z'),
+        item('s1', '2026-11-24T09:00:00Z'),
+        item('s2', '2026-11-24T10:05:00Z'),
+      ]),
+    ).toEqual({ sessions: 2, oldestEnteredAt: Date.UTC(2026, 10, 24, 9) });
+  });
+
+  it('accepts the response-time statistic, a null median with no answers', () => {
+    expect(
+      acceptResponseTimes({
+        window_seconds: 86400,
+        count: 0,
+        median_seconds: null,
+        p90_seconds: null,
+      }),
+    ).toEqual({
+      window_seconds: 86400,
+      count: 0,
+      median_seconds: null,
+      p90_seconds: null,
+    });
+    expect(acceptResponseTimes({ error: 'not found' })).toBeNull();
+  });
+
+  it('accepts executor CPU rows and drops rows without their numbers', () => {
+    const rows = acceptExecutorCpu({
+      executors: [
+        {
+          executor: 'build-01',
+          cores: 16,
+          cpu_util: 0.7,
+          load1: 11.2,
+          psi_cpu_some: 0.02,
+          steal: null,
+          online: true,
+        },
+        { executor: 'mac-01', cores: 10, cpu_util: 0.5, load1: 5.1 },
+        { executor: 'broken', cores: 8 },
+      ],
+    });
+    expect(rows?.map(r => [r.executor, r.psi_cpu_some])).toEqual([
+      ['build-01', 0.02],
+      ['mac-01', null],
+    ]);
+    expect(acceptExecutorCpu({})).toBeNull();
   });
 });
 
