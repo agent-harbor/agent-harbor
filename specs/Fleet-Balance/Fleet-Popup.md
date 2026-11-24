@@ -94,7 +94,7 @@ From top to bottom:
 │ macOS: limited by compute (2 of 5)       › │
 │ ⚠ 31 session-hours of quota reset in 21 h │
 ├────────────────────────────────────────────┤
-│ Machines  4/5 executors ▲1  ≣ CPU rows    │  fleet
+│ Machines  4/5 executors ▲1  ‿⁀‿ CPU line  │  fleet
 │ Accounts  7 in rotation · 1 exhausted 4h › │
 │ Work      6 running · 0 ready · 6 on you › │
 ├────────────────────────────────────────────┤
@@ -164,10 +164,10 @@ Three rows, each linking to its page:
 - **Machines.** "N/M executors" (available of all, the executor summary),
   "▲n" overloaded machines, and the
   [fleet CPU profile](Fleet-Summary.md#fleet-cpu-profile) at 120 × 16 px:
-  horizontal, as in the WebUI strip (one algorithm), one row per executor
-  stacked with no gaps, the most loaded at the top, against a dashed vertical
-  ideal, overload a warning-to-error tip past it, offline machines as empty
-  rows at the bottom in proportion to their number. Without CPU samples the
+  a line, as in the WebUI strip (one algorithm): the executors along x with
+  the most loaded in the centre, each one's demand over the ideal, the ideal
+  a thin reference line, excess above it shaded warning to error, offline
+  machines a dotted baseline at both ends in proportion to their number. Without CPU samples the
   profile shows the ideal and the offline share alone. (_Amended
   2026-11-24_; it replaces the counts by host-room verdict, which the fleet
   dialog's Machines row keeps.)

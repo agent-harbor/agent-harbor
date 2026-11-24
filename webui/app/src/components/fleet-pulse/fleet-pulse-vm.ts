@@ -179,16 +179,34 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const [accountHistory, setAccountHistory] = createSignal<Feed<AccountUsageSeries[]>>(LOADING);
   const [operatorHistory, setOperatorHistory] = createSignal<Feed<OperatorHistory>>(LOADING);
 
+  // Updates in real time (Fleet-Summary.md § Updates in real time): every
+  // frame is recorded, but the page is redrawn only while it is visible; a
+  // hidden tab keeps recording and redraws once when it shows again.
+  const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  let pending: { frame: ActivityFrame; at: number } | null = null;
+  const publish = (frame: ActivityFrame, at: number) => {
+    pending = null;
+    batch(() => {
+      setLatest(frame);
+      setActivityState('live');
+      setClock(at);
+      setVersion(v => v + 1);
+    });
+  };
+  if (typeof document !== 'undefined') {
+    const onVisibility = () => {
+      if (!hidden() && pending) publish(pending.frame, pending.at);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    onCleanup(() => document.removeEventListener('visibilitychange', onVisibility));
+  }
+
   const unsubscribe = services.subscribeActivity({
     frame(frame) {
       const at = now();
       buffer.push(frame, at, services.waiting()?.sessions ?? null);
-      batch(() => {
-        setLatest(frame);
-        setActivityState('live');
-        setClock(at);
-        setVersion(v => v + 1);
-      });
+      if (hidden()) pending = { frame, at };
+      else publish(frame, at);
     },
     unavailable() {
       setActivityState('unavailable');
@@ -403,6 +421,8 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   void readBalance();
   if (services.pollMs > 0) {
     const timer = setInterval(() => {
+      // Nothing is re-read for a hidden page.
+      if (hidden()) return;
       setClock(now());
       void readBalance();
     }, services.pollMs);

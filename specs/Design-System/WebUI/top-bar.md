@@ -1,4 +1,4 @@
-<!-- cspell:words topbar cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps -->
+<!-- cspell:words topbar hte cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Top bar — design brief (prefix `TOP`)
@@ -84,47 +84,44 @@ conversation and the new-conversation page show only the "every page" slots
   buttons) keep their tight 2 px clusters. Key caps — the search box's
   `⌘K` / `Ctrl K` and every status-bar hint key — are the one `.kbd` style:
   a 11 px mono label on a tonal fill, no edge.
-- **TOP-68 The menu sits evenly between its neighbors.** The operator,
-  2026-11-24 (verbatim): "The chevron before the workspace in the top bar
-  appears a bit too far from the hamburger menu on its left. I think the
-  space around the menu should be equal with regard to the sidebar button
-  on the left and the chevron on the right". The leading controls — the
-  left sidebar toggle, the hamburger and the workspace crumb (whose first
-  glyph is its ▾, TOP-65) — are separated by **one gap**, the spacing token
-  `topbar-leading` (4 px, `--spacing-topbar-leading` in app.css,
-  `gap-topbar-leading`): toggle → menu and menu → crumb are the same 4 px
-  between the button boxes at every width, and since the toggle's glyph and
-  the crumb's ▾ both sit 6 px inside their boxes, the glyphs are evenly
-  spaced too. `PageTopBar` applies it to its `left` and `crumbs` slots
-  together, so every page with its own top bar (task, home, conversation,
-  workspace index) and every page in the shell's `Navbar` gets it, and the
-  window-controls inset (TOP-57) only moves where the toggle starts.
+- **TOP-68 The menu sits evenly between its neighbors, as the eye sees
+  it.** The operator, 2026-11-24 (verbatim): "The chevron before the
+  workspace in the top bar appears a bit too far from the hamburger menu on
+  its left. I think the space around the menu should be equal with regard to
+  the sidebar button on the left and the chevron on the right", and, after a
+  fix that measured button boxes, "The chevron in the top bar is still far
+  from the hamburger menu." The gaps are measured between what is
+  **visible**: from the left toggle's pressed fill (its state whenever the
+  left sidebar is shown; its glyph when it is not) to the menu's glyph, and
+  from the menu's glyph to the workspace crumb's ▾ (TOP-65). Both are
+  **14 px** at every width (± 1 px). The menu is the bar's 28 px icon button
+  (TOP-7), its glyph 6 px inside its box like the toggles'; the spacing
+  tokens `topbar-toggle` (6 px, between the toggle's and the menu's boxes)
+  and `topbar-leading` (2 px, between the menu's box and the crumb) and the
+  crumb's 2 px of padding before its ▾ make the two visible gaps equal once
+  the glyphs' own insets (about 2 px in a 16 px icon, 2.25 px in the 12 px ▾)
+  are counted. With the left sidebar hidden the first gap is measured from
+  the toggle's glyph and is wider by the toggle's 6 px inset. `PageTopBar`
+  applies the tokens to its `left` and `crumbs` slots, so every page with
+  its own top bar (task, home, conversation, workspace index) and every page
+  in the shell's `Navbar` gets them; the window-controls inset (TOP-57)
+  only moves where the toggle starts. The `TopBarSpacing` story measures the
+  glyphs' and the fill's drawn boxes, not the buttons'.
 - **TOP-4** Every control's vertical centre is on the row's axis (± 0.5 px);
   icon glyphs are 16 px in 28 px buttons and 14 px in 24 px crumb buttons;
   stroke width 2 px everywhere in the bar (the priority chevrons may be
   2.5 px, "a bit bolder", TDP-AREQ5).
-- **TOP-57 Window controls (desktop app, every OS).** "We draw the entire
-  window, but we leave room for the window control buttons and we let the
-  desktop system to draw them" (the operator, 2026-11-24). Under
-  `data-window-controls` (the desktop app, where the OS window controls are
-  drawn over the bar, WUI-SH-9) the room the controls take comes from the
-  Window Controls Overlay's geometry, the same way on every OS:
-  `--window-controls-inset-start` at the left (macOS: the traffic lights,
-  86 px = the lights' 16-70 px and a 16 px margin; Linux if a desktop puts
-  the buttons there) and `--window-controls-inset-end` at the right
-  (Windows: ~138 px; Linux: 96 px, Electron's three 32 px buttons). The
-  row's first and last controls stay clear of them, and so does the
-  activity strip (the Windows/Linux buttons span the bar's full 54 px). On
-  macOS the lights are centred on the row's axis
-  (`--window-controls-center-y`, 32 px = 10 px edge + half the 44 px row;
-  `trafficLightPosition` `{ x: 16, y: 25 }`); on Windows and Linux the
-  overlay is the bar's height (54 px) and its buttons fill it, so their
-  glyphs sit on the bar's centre (27 px), 5 px above the row's axis, as a
-  Windows title bar's buttons do. Nothing (a control, the title, a strip
-  tick) is under the controls.
-- **TOP-58 Drag area.** In that mode, on every OS, the bar
-  (`.window-titlebar`) is the window's drag area (`-webkit-app-region:
-drag`; a double click zooms or maximizes the window as a title bar does), and every interactive element in it is
+- **TOP-57 Window controls (macOS app).** Under
+  `data-window-controls="macos-inset"` (the desktop app on macOS, where the
+  traffic lights are drawn over the WebUI, WUI-SH-9) the row's first control
+  starts at `--window-controls-inset-start` (80 px: the lights end at about
+  70 px, then a 10 px gap) instead of the 12 px padding, and the lights are
+  centred on the row's axis (`--window-controls-center-y`, 32 px = 10 px
+  edge + half the 44 px row; `trafficLightPosition` `{ x: 16, y: 25 }`).
+  Nothing — a control, the title, a strip tick — is under the lights.
+- **TOP-58 Drag area.** In that mode the bar (`.window-titlebar`) is the
+  window's drag area (`-webkit-app-region: drag`; a double click zooms the
+  window as a title bar does), and every interactive element in it is
   `no-drag`: buttons, links, inputs, menus and their triggers, the activity
   strip, and every popup or dialog over the bar. A control that cannot be
   clicked because the window moves instead is a defect.
@@ -218,7 +215,10 @@ drag`; a double click zooms or maximizes the window as a title bar does), and ev
   crumbs' chevron, shown once on the page
   ([TDP-AREQ2](../../WebUI-Task-Details-Page.md#tdp-areq2-one-top-bar-one-breadcrumb),
   [Workspace Navigation](../../WebUI-PRD.md#workspace-navigation)). Trigger
-  24–28 px tall, name at the breadcrumb size (13 px, 500), max 160 px then
+  24–28 px tall, the name at the breadcrumb size, **13 px, 500, sans,
+  `--text-primary`** (the operator, 2026-11-24: "I think hte workspace label
+  got smaller for some reason as well. Looks a bit wrong now": a change to
+  the sans font had left it at 12 px in the icons' quieter grey), max 160 px then
   truncated with a tooltip; a ▾ glyph that reads as a dropdown, drawn on the
   left of the label (TOP-65); a single-workspace deployment shows the name
   without the ▾ and without hover.
@@ -276,7 +276,7 @@ implementation) and taking the chip fill off the counters:
   at most 120 px (160 px from 1280 px), and below 1024 px only the initials
   avatar remains beside the counters (the name stays the trigger's tooltip and
   accessible name), so the title keeps ≥ 120 px at 900 px (TOP-37), the macOS
-  insets included (TOP-57). Below 640 px the counters hide with the name
+  inset included (TOP-57). Below 640 px the counters hide with the name
   (TOP-40).
 - **TOP-62 States.** Loading: two skeletons of the counters' size
   (`aria-busy`), no shift when they arrive; unknown (409, a failure): nothing,
@@ -500,31 +500,99 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   included — and nothing (an inbox strip, a banner) is stacked inside it.
   The InboxItemStrip and the mock/deployment banners sit below the bar, in
   the page.
-- **TOP-59 Window-controls layout.** Each inset replaces the row's padding
-  on its side, it is not added to it (`max(inset, padding)`): the inset
-  already holds the controls' breathing room (the lights' margin, the
-  buttons' own padding), so the bar shows no empty band beyond the
-  controls. Every top bar is `PageTopBar` (the shell's, the `Navbar` of the
-  dashboard and secondary pages, the portal and admin frames), so all get
-  it; the full-screen feedback viewer's toolbar, which covers the bar,
-  reserves both insets and is at least the overlay's height. A page frame
-  with no top bar (`AppFrame` without one) draws a blank drag band as tall
-  as the overlay (`--window-titlebar-height`: 64 px on macOS, 54 px on
-  Windows and Linux) so the controls never sit on the page's first row. In
-  full screen every OS hides the controls and the mark is dropped; in a
-  browser and with the native frame (`gui.windowFrame: native`, a Linux
-  tiling WM) the bar is unchanged.
+- **TOP-59 Window-controls layout.** The macOS inset (TOP-57) replaces the
+  row's leading padding, it is not added to it, so the bar shows no empty
+  band beyond the lights' own corner. The `Navbar` reserves the same inset
+  and centres its 36 px row on the lights (14 px top padding); the portal
+  and admin sidebars' 64 px brand rows reserve it too. A page frame with no
+  top bar (`AppFrame` without one) draws a blank 54 px drag band so the
+  lights never sit on the page's first row. In full screen macOS hides the
+  lights and the inset is dropped; in a browser and in the Windows and Linux
+  app (native frame) the bar is unchanged.
+
+## 4. Typography
+
+- **TOP-43** Workspace name, title, menu items, search input and completion
+  titles: 13 px (12 px minimum, one value for all of them). Metadata (search
+  detail, repository count, times in the strip popup): 11 px. Group labels:
+  11 px 600 uppercase +0.04 em. Keycaps: 11 px mono. Mono only for the
+  branch name, commit ids, commands and keycaps.
+- **TOP-44** No text in the bar or its popups below 11 px (today: 9 px kind
+  tags, 9 px compaction label, 10 px keycap, 10 px search detail, 10 px
+  Share/Hamburger labels, 10 px `+N`, 10 px segmented switch).
+
+## 5. Colour and contrast
+
+- **TOP-45** Bar icon glyphs at rest `--text-secondary` (7.5:1 dark on the
+  bar); muted text (placeholder, metadata) meets 4.5:1 on the bar **and** on
+  the popup surface — the current dark `--text-muted` (2.59:1 / 2.39:1) and
+  light (4.17:1 on white) fail WUI-HF-4.
+- **TOP-46** The title uses `--text-primary`/`--text-heading`, not a brand
+  or Tailwind cyan; brand colour marks pressed toggles, the current page in
+  the hamburger, links and the viewing marker only.
+- **TOP-47** Status colours in the bar (pie, agent glyphs, priority dot)
+  are paired with shape (ring arc, role glyph, lit-chevron count).
+- **TOP-48** Every popup the bar opens has the shared surface with a
+  boundary ≥ 3:1 or an equally obvious fill+shadow (WUI-HF-5; today the dark
+  popup fill is 1.08:1 and its border 1.87:1 against the bar).
+
+## 6. Interaction states
+
+- **TOP-49** Targets: 28 px bar buttons, 24 px crumb buttons, popup rows
+  ≥ 28 px; nothing interactive smaller than 24 px (WUI-HF-7: the Manager
+  chevron, the strip's dots).
+- **TOP-50** One icon-button state set for every icon button in the bar,
+  the crumbs and the status bar (`barIconButtonClass`): rest, hover
+  (`--surface-hover` fill, heading glyph), pressed (brand glyph), focus-visible
+  (2 px brand ring), disabled (muted, no hover). The Storybook stand-in's
+  `CrumbIcon` (rest `text-muted`) must match the page's buttons
+  (WHOME-AREQ7: one definition).
+- **TOP-51** Every trigger has `aria-haspopup` and `aria-expanded` and shows
+  its pressed state while its popup is open; only one bar popup is open at a
+  time — opening another closes the first.
+- **TOP-52** Keyboard path: Tab order follows the visual order (left toggle →
+  … → right toggle); every popup obeys arrows/Enter/Escape and returns focus
+  to its trigger (TOP-9, TOP-17, TOP-28, TOP-32).
+- **TOP-53** Motion: popups 100–150 ms fade/translate ≤ 4 px; the strip's
+  hover growth ≤ 200 ms; pie rotation slow; everything static under reduced
+  motion and while the terminal is shown.
+
+## 7. Themes
+
+- **TOP-54 Dark.** The bar is the chrome blue (`--surface-section`
+  #111a2e); popups must separate from it (WUI-HF-5); the strip's cyan is muted
+  (not `--brand-primary` at full strength); no glow on text.
+- **TOP-55 Light.** The bar is white; the bottom border visible but quiet;
+  popups separate from the white bar by border + shadow (the current
+  `--border-popup` #b8c2d0 is 1.80:1 — strengthen or rely on a stronger
+  shadow); lit priority chevrons and the pie keep ≥ 3:1 against white
+  (`--status-warning` #ca8a04 is 2.94:1 — use a darker tone for strokes).
+- **TOP-56** Every theme (the two above and those of [Themes.md](../Themes.md)):
+  the same slots, sizes and states; a screenshot pair differs only in colour.
+
+## 8. Anti-patterns that fail the review
+
+- A second row in the bar, at any width; controls overlapping the title.
+- Chips, progress bars, counters or a copy button back in the row (the
+  workspace item's own counters, TOP-60, excepted).
+- The title as a dropdown (a ▾, a hover fill implying it opens something).
+- Icon buttons of the bar with different rest colours, sizes or radii; a
+  bespoke focus ring (`ring-cyan-400`, `ring-offset-*`) on one of them.
+- A popup that opens full screen, centred instead of anchored, clipped by
+  the bar, or without a visible edge against the bar; two bar popups open at
+  once.
+- A search box that cannot be recognized as an input; a full-screen search
+  overlay.
 - An infinitely pulsing or pinging indicator; a strip that shows text or
   looks like a progress bar.
 - 9–10 px text anywhere in the bar or its popups; mono for navigation labels.
 - Hard-coded Tailwind colours (`text-cyan-300`, `bg-cyan-500/80`,
   `border-purple-400/30`, `border-white/[0.08]`) where tokens exist.
 - The stand-in story looking different from the page (WHOME-AREQ7).
-- In the desktop app: a control, the title or a strip tick under the window
-  controls (the macOS lights, the Windows or Linux buttons); a bar control
-  that drags the window instead of responding; an inset added on top of the
-  row padding (a visible empty band beside the controls); the macOS lights
-  not centred on the row (TOP-57 to TOP-59).
+- In the macOS app: a control, the title or a strip tick under the traffic
+  lights; a bar control that drags the window instead of responding; an
+  inset added on top of the row padding (a visible empty band after the
+  lights); lights not centred on the row (TOP-57 to TOP-59).
 
 ## 9. Review groups and captures
 
@@ -532,24 +600,19 @@ Groups: `shell` (the bar on every page), `popups` (every bar popup beside
 the others), `components` (pie rings across top bar / sidebar / instruction
 card; icon buttons across bars), `states-top-bar`, `themes`.
 
-**The window-controls overlay** (TOP-57 to TOP-59): the full-page stories
-with the Storybook `windowControls` global set to each OS (`macos`,
-`windows`, `linux-right`, `linux-left`), which feeds a simulated Window
-Controls Overlay to the production safe-area code and draws the controls
-where the OS draws them. Capture `pages-taskdetails--default`,
+**The macOS window-controls overlay** (TOP-57 to TOP-59): the full-page
+stories with the Storybook `windowControls` global set to "macOS traffic
+lights", which applies the production safe area and draws the lights where
+the app puts them. Capture `pages-taskdetails--default`,
 `pages-home--conversation`, `pages-dashboard--default` and
-`pages-settings--default` at 1280, dark and light, once per value (the files
-end in `-wc-<value>`); `components-layout-topbarspacing--leading-gaps` shows
-one bar per OS and its play function fails when a bar control sits under the
-controls:
+`pages-settings--default` at 1280 dark with `--window-controls macos` (the
+files end in `-wc-macos`):
 
 ```sh
-for wc in macos windows linux-right linux-left; do
-  just webui-screenshot-stories --group themes --sizes 1280 --themes dark,light \
-    --window-controls "$wc" --story pages-taskdetails--default \
-    --story pages-home--conversation --story pages-dashboard--default \
-    --story pages-settings--default --round <round> --storybook-url <url>
-done
+just webui-screenshot-stories --group themes --sizes 1280 --themes dark \
+  --window-controls macos --story pages-taskdetails--default \
+  --story pages-home--conversation --story pages-dashboard--default \
+  --story pages-settings--default --round <round> --storybook-url <url>
 ```
 
 | Group            | Stories (Storybook ids)                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Sizes                 | Themes      |

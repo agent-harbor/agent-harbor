@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The fleet CPU profile (specs/Fleet-Balance/Fleet-Summary.md § Fleet CPU
- * profile): demand, the overload rule, and the horizontal rows: sorting, row
- * allocation for few and many executors, and the offline share.
+ * profile): demand, the overload rule, and the line: the hump order, few and
+ * many executors, and the offline ends.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -13,7 +13,8 @@ import {
   CPU_TARGET,
   cpuDemand,
   fleetCpuSummary,
-  profileRows,
+  humpOrder,
+  profileLine,
   type ExecutorCpu,
 } from '../lib/fleet-summary/cpu-profile';
 
@@ -70,60 +71,78 @@ describe('CPU demand', () => {
   });
 });
 
-describe('the profile rows', () => {
-  it('stack few machines most loaded first, each a whole-pixel band, no gaps', () => {
-    const rows = profileRows([ex('low', 0.2), ex('high', 0.9), ex('mid', 0.6)], 11);
-    expect(rows.map(r => r.executors[0])).toEqual(['high', 'mid', 'low']);
-    expect(rows.map(r => [r.y, r.h])).toEqual([
-      [0, 3],
-      [3, 4],
-      [7, 4],
-    ]);
-    expect(rows[0]!.length).toBeCloseTo(0.9 / CPU_TARGET);
+describe('the profile line', () => {
+  it('lays the executors as a hump: the most loaded in the centre, the less loaded to both sides', () => {
+    expect(humpOrder([5, 4, 3, 2, 1])).toEqual([4, 2, 1, 3, 5].map(i => 6 - i));
+    const l = profileLine([ex('low', 0.2), ex('high', 0.9), ex('mid', 0.6)], 60);
+    expect(l.points.map(p => p.executors[0])).toEqual(['mid', 'high', 'low']);
+    expect(l.points.map(p => p.x)).toEqual([10, 30, 50]);
+    expect(l.points[1]!.length).toBeCloseTo(0.9 / CPU_TARGET);
   });
 
-  it('put offline machines at the bottom, empty', () => {
-    const rows = profileRows([ex('a', 0.7), ex('off', 0, { online: false }), ex('b', 0.2)], 9);
-    expect(rows.map(r => [r.executors[0], r.offline, r.y, r.h])).toEqual([
-      ['a', false, 0, 3],
-      ['b', false, 3, 3],
-      ['off', true, 6, 3],
-    ]);
-    expect(rows[2]!.length).toBe(0);
+  it('sorts descending left to right when asked', () => {
+    const l = profileLine(
+      [ex('low', 0.2), ex('high', 0.9), ex('mid', 0.6)],
+      60,
+      CPU_TARGET,
+      'descending',
+    );
+    expect(l.points.map(p => p.executors[0])).toEqual(['high', 'mid', 'low']);
   });
 
-  it('average several machines a pixel row, keeping an overload visible', () => {
-    const fleet = Array.from({ length: 110 }, (_, i) =>
+  it('draws one executor as one point across the whole box: a flat line', () => {
+    const l = profileLine([ex('only', 0.9)], 60);
+    expect(l).toMatchObject({ x0: 0, x1: 60, offline: [] });
+    expect(l.points).toHaveLength(1);
+  });
+
+  it('puts offline machines at both ends, where the line breaks', () => {
+    const l = profileLine(
+      [
+        ex('a', 0.7),
+        ex('off1', 0, { online: false }),
+        ex('b', 0.2),
+        ex('off2', 0, { online: false }),
+        ex('off3', 0, { online: false }),
+      ],
+      50,
+    );
+    // Five slots of 10 px: one offline on the left, two on the right.
+    expect(l.offline).toEqual([
+      { x0: 0, x1: 10, count: 1 },
+      { x0: 30, x1: 50, count: 2 },
+    ]);
+    expect([l.x0, l.x1]).toEqual([10, 30]);
+    expect(l.points.map(p => p.x)).toEqual([15, 25]);
+  });
+
+  it('averages several machines a pixel column, keeping an overload visible', () => {
+    const fleet = Array.from({ length: 500 }, (_, i) =>
       ex(`m${String(i).padStart(3, '0')}`, 0.5, i === 0 ? { cpu_util: 1, psi_cpu_some: 0.5 } : {}),
     );
-    const rows = profileRows(fleet, 11);
-    expect(rows).toHaveLength(11);
-    expect(rows.every(r => r.h === 1)).toBe(true);
-    expect(rows[0]!.executors).toHaveLength(10);
-    expect(rows[0]!.overloaded).toBe(true);
-    expect(rows[0]!.length).toBeCloseTo((1.5 / CPU_TARGET + 9 * (0.5 / CPU_TARGET)) / 10);
-    expect(rows[1]!.overloaded).toBe(false);
+    const l = profileLine(fleet, 100, CPU_TARGET, 'descending');
+    expect(l.points).toHaveLength(100);
+    expect(l.points[0]!.executors).toHaveLength(5);
+    expect(l.points[0]!.overloaded).toBe(true);
+    expect(l.points[0]!.length).toBeCloseTo((1.5 / CPU_TARGET + 4 * (0.5 / CPU_TARGET)) / 5);
+    expect(l.points[1]!.overloaded).toBe(false);
   });
 
-  it('give the offline share rows in proportion, at least one each side', () => {
+  it('gives the offline share pixels in proportion, at least one each side of the line', () => {
     const fleet = Array.from({ length: 500 }, (_, i) => ex(`m${i}`, 0.6, { online: i % 10 !== 0 }));
-    const rows = profileRows(fleet, 10);
-    expect(rows.filter(r => r.offline).map(r => r.y)).toEqual([9]);
-    expect(rows.filter(r => !r.offline)).toHaveLength(9);
+    const l = profileLine(fleet, 100);
+    const offPx = l.offline.reduce((s, o) => s + (o.x1 - o.x0), 0);
+    expect(offPx).toBe(10);
+    expect(l.x1 - l.x0).toBe(90);
     const one = Array.from({ length: 500 }, (_, i) => ex(`m${i}`, 0.6, { online: i !== 0 }));
-    expect(profileRows(one, 10).filter(r => r.offline)).toHaveLength(1);
-    const allButOne = Array.from({ length: 500 }, (_, i) => ex(`m${i}`, 0.6, { online: i === 0 }));
-    const rows2 = profileRows(allButOne, 10);
-    expect(rows2.filter(r => !r.offline)).toHaveLength(1);
-    expect(rows2.filter(r => r.offline)).toHaveLength(9);
+    expect(profileLine(one, 100).offline.reduce((s, o) => s + (o.x1 - o.x0), 0)).toBe(1);
   });
 
-  it('fill the box with empty rows when every machine is offline, and leave none when none is', () => {
+  it('is all offline ends when every machine is offline, and has none when none is', () => {
     const off = [ex('a', 0, { online: false }), ex('b', 0, { online: false })];
-    expect(profileRows(off, 10).map(r => [r.offline, r.y, r.h])).toEqual([
-      [true, 0, 5],
-      [true, 5, 5],
-    ]);
-    expect(profileRows([ex('a', 0.5)], 10).some(r => r.offline)).toBe(false);
+    const l = profileLine(off, 60);
+    expect(l.points).toEqual([]);
+    expect(l.offline.reduce((s, o) => s + o.count, 0)).toBe(2);
+    expect(profileLine([ex('a', 0.5)], 60).offline).toEqual([]);
   });
 });
