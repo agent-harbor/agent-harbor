@@ -261,6 +261,45 @@
   (gpu-server-002, =session-archive=): the branch's fix is merged as is,
   and the second cause is being traced there.
 
+* Traced on gpu-server-002 (2026-11-24)
+
+  Base: =agents= at =6e51234fec2b= (and, for the last three runs, its merge
+  with =agents= of the same day), plus the fix above. Four whole-file runs
+  of =launcher_session_priority=, 29 tests each: two plain (29/29 and
+  29/29) and two under =strace -f -y -e
+  trace=openat,close,fcntl,unlink,unlinkat,rename,renameat,renameat2,truncate,ftruncate=,
+  with every line that names =daemon.sqlite= kept (68 k and 76 k lines).
+  The first traced run passed 29/29. The second failed one test,
+  =e2e_cli_recorder_wrapped_agent_start_sigterm_stops_agent_and_settles_row=
+  ("the row … is still running with nothing left to settle it"). Its
+  daemon log has no database error.
+
+  No run logged =code: 522=, =SQLITE_CORRUPT= or =malformed=: not the 117
+  kept test logs, not the four runs' own output, not the daemon log of the
+  failing test. The traces show no lock loss either:
+  - Every =openat= of a fixture's =daemon.sqlite=, =-wal= or =-shm= carries
+    =O_NOFOLLOW=, as SQLite's Unix VFS opens files; no plain handle (a
+    =std::fs::File= opens without it) touched the files.
+  - Replaying each trace in order, every unlink of a =-shm= was made
+    while its unlinker held the exclusive lock, which the kernel grants
+    only when no other process holds a lock. The few unlinks made while
+    another pid still had the =-shm= open (7 and 11) were all made after
+    that pid's last system call: it had exited, and the kernel had
+    released its locks. That is SQLite's normal cleanup by the last
+    connection to close, not a live connection losing its locks.
+
+  So on this host the second cause does not reproduce with the fix, and
+  the one failure seen belongs to mode 2's lock-free variant, which the
+  previous section attributes to
+  =2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution=.
+  The issue stays open for the failures seen on m3 and
+  =nixos-ci-bare-001= after the fix: they need the same trace on one of
+  those hosts in a run that logs =522= or =SQLITE_CORRUPT= (on macOS,
+  =fs_usage -w -f filesys= filtered to the fixture's =daemon.sqlite=). The
+  check that matters in such a trace: a pid that unlinks =-wal=/=-shm=
+  while another pid that still has =-shm= open goes on to make system
+  calls on the database.
+
   Found in the same runs and recorded elsewhere: the operator's stop left
   =running= (=e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop=,
   3 of 3 on Linux, no database error) belongs to
