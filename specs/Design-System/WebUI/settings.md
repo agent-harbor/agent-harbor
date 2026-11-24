@@ -264,10 +264,17 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     "System (dark/light)" first, then every theme of
     [Themes.md](../Themes.md), each card the theme's name, the editor scheme
     it is modelled on as muted meta text, a leading brand check on the chosen
-    one, and the live `ThemePreview` of the UI in that theme. Cards are 8 px
-    rounded with the `--border-interactive` boundary (≥ 3:1), the chosen one
-    a 2 px `--brand-primary` border (the check and the border, not colour
-    alone); hover fills `--surface-hover`; focus shows the 2 px focus ring.
+    one, and the live `ThemePreview` of the UI in that theme. The card is
+    the one frame (the border rule, [Design-System.md](../Design-System.md#borders)):
+    8 px rounded with the structural hairline (`--border-default`), the name
+    row on the card's 6 px inset, and the preview full bleed under it,
+    clipped by the card's corners, with no frame of its own and none around
+    its sample card (the page, card, button, input and chips are fills of
+    that theme). The chosen card is the card's own edge and fill: a 2 px
+    `--brand-primary` border and a 12 % brand tint, with the leading check
+    (not colour alone); hover fills `--surface-hover`; focus shows the 2 px
+    focus ring. (Until 2026-11-24 the card had the control edge and the
+    preview its own hairline frame 7 px inside it, four frames deep.)
   - Semantics as SET-19: a `role="radiogroup"` named "Theme" of `radio`s
     (`aria-checked`), one tab stop (the chosen card, roving tabindex); every
     arrow key moves to the previous or next card (wrapping) and chooses it,
