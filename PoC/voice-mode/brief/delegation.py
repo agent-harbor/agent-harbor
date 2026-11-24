@@ -3,11 +3,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """VUC-C9 Part B: the delegation contract, spoken through the talker.
 
-    python3 delegation.py sessions --part-a <run-3 export.json> --out <work>/c9-partB-sessions.json
-    python3 delegation.py judge --sessions <work>/c9-partB-sessions.json --out <work>/c9-partB.json
+    python3 delegation.py sessions --out <work>/c9-partB-rerun-sessions.json
+    python3 delegation.py judge --sessions <work>/c9-partB-rerun-sessions.json --out <work>/c9-partB-rerun.json
 
 The method is pre-registered in preregistration/c9_delegation.md, with the
-18 questions in preregistration/c9_delegation.json. `sessions` runs one
+18 questions in preregistration/c9_delegation.json; run 3 (2026-11-24) is
+recorded in results/2026-11-24-c9-run3.json. This bench now runs the
+re-run, vuc_c9_delegation_rerun (preregistration/c9_delegation_rerun.md):
+the same sessions with the current talker_prompts.py, whose examples are
+placeholders, and run 3's talker summaries, read from run 3's committed
+export. `sessions` runs one
 fresh conversation per question on gpu-server-002's voice-talker
 (MiniCPM-o 4.5, the OpenAI Realtime subset of ../talker/README.md): the
 conductor's talker instructions with the delegation contract
@@ -52,6 +57,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "conductor"))
 
+import check_c9_results as c9  # noqa: E402  (the file bindings, so bench and checker agree)
 import check_coverage as cc  # noqa: E402
 import notes  # noqa: E402  (../conductor/notes.py: NOTE_TEMPLATE)
 import talker_prompts  # noqa: E402  (../conductor/talker_prompts.py)
@@ -64,15 +70,8 @@ TALKER_SSH = "gpu-server-002.home.arpa"
 PREREG = HERE / "preregistration"
 QUESTIONS = PREREG / "c9_delegation.json"
 PROMPTS = HERE / "prompts"
-# The files Part B is bound to; check_c9_results.py compares their sha256.
-PART_B_FILES = {
-    "c9_delegation_md": PREREG / "c9_delegation.md",
-    "c9_delegation_json": QUESTIONS,
-    "extract_prompt": PROMPTS / "c9_extract.txt",
-    "support_prompt": PROMPTS / "c9_support.txt",
-    "talker_prompts": HERE.parent / "conductor" / "talker_prompts.py",
-    "notes": HERE.parent / "conductor" / "notes.py",
-}
+# The files the re-run is bound to; check_c9_results.py compares their sha256.
+PART_B_FILES = c9.RERUN_FILES
 NAME = "Harbor"
 VOICE = "Samantha"
 SR = 24000
@@ -83,7 +82,7 @@ EXTRACT_MAX_TOKENS = 400
 SUPPORT_MAX_TOKENS = 300
 LOCK = Path.home() / "vuc-work.noindex" / "gpu2-lock"
 LOCK_OWNER = Path.home() / "vuc-work.noindex" / "gpu2-lock.owner"
-TRACK = "C9"
+TRACK = "c9b"
 
 
 def sha256(path: Path) -> str:
@@ -389,11 +388,13 @@ def sessions_main(args) -> int:
         with log_path.open("a") as f:
             f.write(line + "\n")
 
-    part_a = json.loads(args.part_a.read_text())
-    if part_a.get("meta", {}).get("run") != 3:
-        log(f"{args.part_a} is not run 3's export; refusing")
+    rerun = c9.load_rerun_prereg()
+    refused = c9.check_rerun_prereg(rerun, load_questions())
+    if refused:
+        log(f"the re-run's pre-registration does not match the files: {refused}; refusing")
         return 1
-    summaries = summaries_from(part_a)
+    run3 = json.loads(c9.RUN3_EXPORT.read_text())
+    summaries = summaries_from(run3["part_a"])
     doc = load_questions()
     questions = [q for q in doc["questions"] if not args.only or q["id"] in args.only.split(",")]
     # Make every question's audio before taking the lock: say and afconvert
@@ -401,7 +402,7 @@ def sessions_main(args) -> int:
     for q in questions:
         speech_pcm24(q["text"], work / "questions")
     meta = {"date": dt.date.today().isoformat(), "host": socket.gethostname().split(".")[0],
-            "talker": args.talker, "part_a_export": args.part_a.name, "part_a_sha256": sha256(args.part_a),
+            "talker": args.talker, "run3_export": c9.RUN3_EXPORT.name, "run3_export_sha256": sha256(c9.RUN3_EXPORT),
             "prereg_sha256": part_b_hashes(), "trial": bool(args.only), "voice": VOICE,
             "load_1m_start": os.getloadavg()[0]}
     acquire_lock(log)
@@ -502,8 +503,7 @@ def judge_main(args) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("sessions", help="the 18 talker sessions (holds the gpu2 mutex)")
-    p.add_argument("--part-a", required=True, type=Path, help="run 3's coverage export (the talker summaries)")
+    p = sub.add_parser("sessions", help="the 18 talker sessions of the re-run (holds the gpu2 mutex)")
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--talker", default=DEFAULT_TALKER)
     p.add_argument("--only", default="", help="comma-separated question ids (a trial; not a result)")

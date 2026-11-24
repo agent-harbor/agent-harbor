@@ -638,10 +638,11 @@ impl AgentHarborFsCommands {
             // the AgentHarborFS provider rejects the snapshot request with
             // "Unknown workspace cleanup token". Falling back to "test:inplace:…"
             // only works for providers that auto-detect the workspace path.
-            request.cleanup_token = std::env::var("AH_SNAPSHOT_CLEANUP_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| Some(format!("test:inplace:{}", snapshot_path.display())));
+            request.cleanup_token =
+                ah_proc_contain::server_secrets::var("AH_SNAPSHOT_CLEANUP_TOKEN")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some(format!("test:inplace:{}", snapshot_path.display())));
         }
 
         if let Some(socket) = opts.recorder_socket {

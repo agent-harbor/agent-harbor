@@ -1,0 +1,57 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Admin plane page stories (WTA-AREQ5): each renders the production page View
+ * the `/admin` routes render, in the admin layout's frame (the app shell and
+ * the section tabs, `portal-admin-layouts.tsx`) over the stand-in admin API
+ * (`stand-ins/admin.ts`) on a hosted deployment.
+ */
+
+import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+
+import { AdminDashboardPageView } from '../../pages/admin/AdminDashboardPageView';
+import { createAdminDashboardPageVM } from '../../pages/admin/admin-dashboard-page-vm';
+import { AuditLogsPageView } from '../../pages/admin/AuditLogsPageView';
+import { TenantsPageView } from '../../pages/admin/TenantsPageView';
+import { standInServices } from '../../stand-ins';
+import { createStandInAdminApi } from '../../stand-ins/admin';
+import { AdminPageLayout } from '../portal-admin-layouts';
+
+const meta = {
+  title: 'Pages/Admin',
+  component: AdminDashboardPageView,
+  parameters: { layout: 'fullscreen' },
+} satisfies Meta<typeof AdminDashboardPageView>;
+
+export default meta;
+type Story = StoryObj<typeof meta>;
+
+/** The deployment overview: summary figures, recent tenants, quick actions. */
+export const Dashboard: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Dashboard">
+      <AdminDashboardPageView
+        vm={createAdminDashboardPageVM(standInServices(createStandInAdminApi()))}
+      />
+    </AdminPageLayout>
+  ),
+};
+
+/** The tenant organizations, one suspended. */
+export const Tenants: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Tenants">
+      <TenantsPageView onTenantSelect={() => undefined} />
+    </AdminPageLayout>
+  ),
+};
+
+/** The audit log: file-system decisions and API calls, one denied. */
+export const AuditLogs: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Audit Logs">
+      <AuditLogsPageView />
+    </AdminPageLayout>
+  ),
+};

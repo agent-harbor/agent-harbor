@@ -27,6 +27,7 @@ import {
   type HighlightedChain,
   type Selection,
 } from '~/viewmodel/org-chart-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface OrgTopologyGraphProps {
   chart: WorkspaceOrgChartResponse;
@@ -47,7 +48,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
 
       <Show when={props.chart.oracles.length > 0}>
         <div
-          class="rounded-lg border border-bdr-subtle bg-surface-hover/20 p-3"
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
           data-testid="persistent-agents"
         >
           <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-secondary">
@@ -57,7 +58,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
             <For each={props.chart.oracles}>
               {oracle => (
                 <li
-                  class="rounded border border-bdr-subtle p-2 text-sm"
+                  class="rounded bg-surface-hover p-2 text-sm"
                   data-testid={`oracle-${oracle.name}`}
                 >
                   <div class="flex flex-wrap items-center gap-2">
@@ -99,10 +100,10 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
               <div
                 role="group"
                 aria-label={`${group.department} department`}
-                class="rounded-lg border border-bdr-subtle p-3"
+                class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
                 data-testid={`department-${group.department}`}
               >
-                <h3 class="mb-2 font-mono text-sm font-semibold uppercase tracking-wide text-heading">
+                <h3 class="mb-2 text-sm font-semibold capitalize text-heading">
                   {group.department}
                 </h3>
                 <ul class="space-y-2">
@@ -116,8 +117,8 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                         <li
                           class="rounded-md border p-2"
                           classList={{
-                            'border-cyan-400 bg-cyan-500/10': position() !== undefined,
-                            'border-bdr-subtle': position() === undefined,
+                            'border-brand-primary bg-brand-light': position() !== undefined,
+                            'border-transparent bg-surface-hover': position() === undefined,
                             'ring-2 ring-brand-primary': isSelected('role', role.id),
                           }}
                           data-testid={`role-node-${role.id}`}
@@ -125,7 +126,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                         >
                           <button
                             type="button"
-                            class="w-full text-left focus-visible:ring-2 focus-visible:ring-cyan-400"
+                            class="w-full text-left focus-visible:ring-2 focus-visible:ring-brand-primary"
                             aria-pressed={isSelected('role', role.id)}
                             onClick={() => props.onSelect({ kind: 'role', id: role.id })}
                           >
@@ -170,13 +171,13 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                                   <li>
                                     <button
                                       type="button"
-                                      class="rounded-full border border-bdr-subtle px-2 py-0.5 text-xs text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+                                      class="rounded-full border border-bdr-subtle px-2 py-0.5 text-xs text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
                                       classList={{
                                         'bg-brand-primary/20 text-heading': isSelected(
                                           'person',
                                           person.id,
                                         ),
-                                        'border-cyan-400': personPosition() !== undefined,
+                                        'border-brand-primary': personPosition() !== undefined,
                                       }}
                                       aria-pressed={isSelected('person', person.id)}
                                       data-testid={`person-node-${person.id}`}
@@ -186,7 +187,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                                     >
                                       {person.name ?? person.id}
                                       <Show when={personPosition() !== undefined}>
-                                        <span class="ml-1 font-semibold text-cyan-300">
+                                        <span class="ml-1 font-semibold text-brand">
                                           #{personPosition()}
                                         </span>
                                       </Show>

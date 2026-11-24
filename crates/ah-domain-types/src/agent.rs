@@ -498,7 +498,8 @@ impl AgentSoftware {
     pub fn has_direct_launcher(&self) -> bool {
         // The task executor and the REST server launch a direct-launcher
         // agent as `ah <cli_arg>`, so an agent belongs here only once that
-        // subcommand exists (Muse joined with `ah muse`, Muse campaign M4).
+        // subcommand exists (Muse joined with `ah muse`, Muse campaign M4;
+        // ZCode with `ah zcode`, ZCode campaign M6).
         matches!(
             self,
             AgentSoftware::Codex
@@ -508,6 +509,7 @@ impl AgentSoftware {
                 | AgentSoftware::Goose
                 | AgentSoftware::Grok
                 | AgentSoftware::Muse
+                | AgentSoftware::Zcode
                 | AgentSoftware::MinimaxCode
                 | AgentSoftware::Amp
                 | AgentSoftware::CursorCli
@@ -3855,10 +3857,10 @@ mod tests {
         }
     }
 
-    /// ZCode campaign M5: `AgentSoftware::Zcode` answers every helper with the
-    /// value specs/3rd-Party-Agents/Zai-ZCode.md gives for this stage: no ACP,
-    /// no direct launcher until M6 ships `ah zcode`, and no session pipeline,
-    /// hooks or credential flow until their milestones (M8, M10, M18).
+    /// ZCode campaign M5/M6: `AgentSoftware::Zcode` answers every helper with
+    /// the value specs/3rd-Party-Agents/Zai-ZCode.md gives for this stage: no
+    /// ACP, a direct launcher (`ah zcode`, M6), and no session pipeline, hooks
+    /// or credential flow until their milestones (M8, M10, M18).
     #[test]
     // Pins the deprecated booleans' values too.
     #[allow(deprecated)]
@@ -3882,6 +3884,7 @@ mod tests {
 
         assert!(!zcode.supports_acp());
         assert!(!AgentSoftware::acp_capable_variants().contains(&zcode));
+        assert!(zcode.has_direct_launcher());
         assert!(!zcode.supports_resume());
         assert!(!zcode.supports_credentials());
         assert!(!AgentSoftware::credential_capable_variants().contains(&zcode));

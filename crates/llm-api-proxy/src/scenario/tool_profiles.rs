@@ -14,6 +14,37 @@ use std::path::{Component, Path, PathBuf};
 pub use ah_domain_types::AgentSoftware;
 
 /// Tool mapping entry for a specific scenario tool event
+/// ZCode's first-party tools, as 0.18.0 (tag `v4.0.0`) declares them in its
+/// first `/v1/messages` request (`agent-requests/zcode/0.18.0/tools.json`).
+/// The bundled-plugin MCP tools (`mcp__node_repl__*`, `mcp__plugin_*`) are
+/// left out: no scenario event maps onto them.
+pub const ZCODE_TOOLS: &[&str] = &[
+    "Agent",
+    "AskUserQuestion",
+    "Bash",
+    "CreateSession",
+    "Edit",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "ForkSession",
+    "InterruptSession",
+    "ListModels",
+    "ListSessions",
+    "Read",
+    "ReadSession",
+    "RenameSession",
+    "SendMessage",
+    "SendToSession",
+    "Skill",
+    "TaskOutput",
+    "TaskStop",
+    "TodoRead",
+    "TodoWrite",
+    "WaitSessions",
+    "WebFetch",
+    "Write",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolMapping {
     /// Agent-specific tool name
@@ -163,7 +194,10 @@ impl ToolProfiles {
                 return Some(call);
             }
         }
-        if agent == AgentSoftware::Claude {
+        // ZCode's file, shell and question tools are Claude Code's, name for
+        // name and argument for argument (`agent-requests/zcode/0.18.0/
+        // tools.json`), so both take the same mapping.
+        if matches!(agent, AgentSoftware::Claude | AgentSoftware::Zcode) {
             if let Some(call) =
                 self.map_claude_tool_call(scenario_event_type, scenario_args, scenario_call_id)
             {
@@ -2447,6 +2481,31 @@ if not path.exists():
         self.initialize_opencode_tools();
         self.initialize_antigravity_tools();
         self.initialize_muse_tools();
+        self.initialize_zcode_tools();
+    }
+
+    /// ZCode's tool profile.
+    ///
+    /// The valid set is [`ZCODE_TOOLS`]. ZCode's file, shell, web, todo and
+    /// question tools are Claude Code's own shapes (`Read`/`Write`/`Edit` take
+    /// `file_path`, `Bash` takes `command`, `AskUserQuestion` takes
+    /// `questions`), so its scenario mappings are Claude's, restricted to the
+    /// tools ZCode declares. ZCode declares no `Grep`, `Glob`, `Task` or
+    /// `WebSearch`, so those scenario events have no ZCode mapping. Must run
+    /// after [`Self::initialize_claude_tools`].
+    fn initialize_zcode_tools(&mut self) {
+        let zcode_tools: std::collections::HashSet<String> =
+            ZCODE_TOOLS.iter().map(|name| (*name).to_string()).collect();
+        let mappings: HashMap<String, ToolMapping> = self
+            .tool_mappings
+            .get(&AgentSoftware::Claude)
+            .into_iter()
+            .flatten()
+            .filter(|(_, mapping)| zcode_tools.contains(&mapping.name))
+            .map(|(event, mapping)| (event.clone(), mapping.clone()))
+            .collect();
+        self.tool_mappings.insert(AgentSoftware::Zcode, mappings);
+        self.valid_tools.insert(AgentSoftware::Zcode, zcode_tools);
         self.initialize_minimax_code_tools();
     }
 
@@ -5156,6 +5215,85 @@ mod tests {
             .expect("agentEdits should map for Claude");
         assert_eq!(claude.name, "Bash");
         assert_ne!(claude.name, "edit_file");
+    }
+
+    /// ZCode campaign M6: ZCode's scenario events map onto the tools ZCode
+    /// 0.18.0 declares, in Claude Code's argument shapes, and an event whose
+    /// Claude target ZCode lacks (`grep` → `Grep`) has no mapping at all
+    /// rather than a call to a tool ZCode would reject.
+    #[test]
+    fn test_tool_profiles_zcode_maps_onto_its_declared_tools() {
+        let profiles = ToolProfiles::new();
+        let args = |pairs: &[(&str, &str)]| -> HashMap<String, serde_yaml::Value> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), string_arg(value)))
+                .collect()
+        };
+        let cases = [
+            (
+                "readFile",
+                args(&[("path", "notes.txt")]),
+                "Read",
+                "file_path",
+            ),
+            (
+                "writeFile",
+                args(&[("path", "notes.txt"), ("content", "invented")]),
+                "Write",
+                "file_path",
+            ),
+            (
+                "editFile",
+                args(&[
+                    ("path", "notes.txt"),
+                    ("old_string", "a"),
+                    ("new_string", "b"),
+                ]),
+                "Edit",
+                "file_path",
+            ),
+            ("runCmd", args(&[("cmd", "true")]), "Bash", "command"),
+            (
+                "agentEdits",
+                args(&[("path", "notes.txt")]),
+                "Bash",
+                "command",
+            ),
+        ];
+        for (event, scenario_args, tool, key) in cases {
+            let call = profiles
+                .map_tool_call(AgentSoftware::Zcode, event, &scenario_args)
+                .unwrap_or_else(|| panic!("{event} must map for ZCode"));
+            assert_eq!(call.name, tool, "{event}");
+            assert!(call.args.contains_key(key), "{event}: {:?}", call.args);
+            assert!(
+                profiles.is_valid_tool(AgentSoftware::Zcode, &call.name),
+                "{event} maps to {}, which ZCode does not declare",
+                call.name
+            );
+        }
+        let question = args(&[("questions", "[]")]);
+        let call = profiles
+            .map_tool_call(AgentSoftware::Zcode, "AskUserQuestion", &question)
+            .expect("AskUserQuestion passes through for ZCode");
+        assert_eq!(call.name, "AskUserQuestion");
+
+        for event in ["grep", "listDir", "task", "webSearch"] {
+            assert!(
+                profiles
+                    .map_tool_call(AgentSoftware::Zcode, event, &args(&[("pattern", "x")]))
+                    .is_none(),
+                "ZCode declares no tool for {event}"
+            );
+        }
+        for mapping in profiles.tool_mappings[&AgentSoftware::Zcode].values() {
+            assert!(
+                ZCODE_TOOLS.contains(&mapping.name.as_str()),
+                "the ZCode profile maps onto undeclared {}",
+                mapping.name
+            );
+        }
     }
 
     #[test]

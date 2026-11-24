@@ -34,6 +34,13 @@ describe('fileInspectionEmptyState', () => {
     expect(state.tone, `log: ${logPath}`).toBe('muted');
   });
 
+  it('says no file changed, not a filter result, when there are no files at all', () => {
+    expect(fileInspectionEmptyState(null, false, false).message).toBe('No files changed yet');
+    expect(fileInspectionEmptyState(null, false, true).message).toBe(
+      'No files match the current filters',
+    );
+  });
+
   it('treats remote executor routing gaps as a pending workspace state', () => {
     const rawError =
       "session 'abc' uses remote workspace provider 'remote-devcontainer' on 'unknown host'; cannot inspect files or diffs without a live executor route";

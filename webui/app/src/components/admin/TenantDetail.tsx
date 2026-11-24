@@ -16,8 +16,10 @@
 import { createSignal, Show, onMount } from 'solid-js';
 import { A } from '@solidjs/router';
 import type { Tenant, TenantStatus } from '~/services/admin/types';
-import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { AdminApiError } from '~/services/admin/api';
 import { TENANT_STATUS_CHIP } from './TenantList';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { useAdminApi } from '~/services/admin/context';
 
 export interface TenantDetailProps {
   /** Tenant ID to display */
@@ -33,24 +35,20 @@ export interface TenantDetailProps {
 /**
  * Status actions configuration.
  */
-const STATUS_ACTIONS: Record<
-  TenantStatus,
-  { label: string; nextStatus: TenantStatus; color: string }[]
-> = {
+const STATUS_ACTIONS: Record<TenantStatus, { label: string; nextStatus: TenantStatus }[]> = {
   active: [
-    { label: 'Suspend', nextStatus: 'suspended', color: 'text-yellow-600 hover:text-yellow-700' },
-    { label: 'Delete', nextStatus: 'deleted', color: 'text-red-600 hover:text-red-700' },
+    { label: 'Suspend', nextStatus: 'suspended' },
+    { label: 'Delete', nextStatus: 'deleted' },
   ],
   suspended: [
-    { label: 'Activate', nextStatus: 'active', color: 'text-green-600 hover:text-green-700' },
-    { label: 'Delete', nextStatus: 'deleted', color: 'text-red-600 hover:text-red-700' },
+    { label: 'Activate', nextStatus: 'active' },
+    { label: 'Delete', nextStatus: 'deleted' },
   ],
-  deleted: [
-    { label: 'Restore', nextStatus: 'active', color: 'text-green-600 hover:text-green-700' },
-  ],
+  deleted: [{ label: 'Restore', nextStatus: 'active' }],
 };
 
 export function TenantDetail(props: TenantDetailProps) {
+  const api = useAdminApi();
   const [tenant, setTenant] = createSignal<Tenant | null>(props.initialData ?? null);
   const [loading, setLoading] = createSignal(!props.initialData);
   const [error, setError] = createSignal<string | null>(null);
@@ -68,7 +66,7 @@ export function TenantDetail(props: TenantDetailProps) {
     setError(null);
 
     try {
-      const data = await adminApiClient.getTenant(props.tenantId);
+      const data = await api.getTenant(props.tenantId);
       setTenant(data);
     } catch (err) {
       console.error('Failed to fetch tenant:', err);
@@ -109,11 +107,11 @@ export function TenantDetail(props: TenantDetailProps) {
 
     try {
       if (newStatus === 'deleted') {
-        await adminApiClient.deleteTenant(current.id);
+        await api.deleteTenant(current.id);
         // Refresh to show deleted status
         void fetchTenant();
       } else {
-        const updated = await adminApiClient.updateTenant(current.id, { status: newStatus });
+        const updated = await api.updateTenant(current.id, { status: newStatus });
         setTenant(updated);
       }
     } catch (err) {
@@ -156,7 +154,7 @@ export function TenantDetail(props: TenantDetailProps) {
     setUpdating(true);
 
     try {
-      const updated = await adminApiClient.updateTenant(current.id, { name: newName });
+      const updated = await api.updateTenant(current.id, { name: newName });
       setTenant(updated);
       setIsEditing(false);
     } catch (err) {
@@ -252,13 +250,13 @@ export function TenantDetail(props: TenantDetailProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}
           <button
             onClick={() => setError(null)}
-            class="ml-2 text-red-400 underline hover:text-red-300"
+            class="ml-2 text-status-error-text underline hover:opacity-80"
           >
             Dismiss
           </button>
@@ -278,7 +276,7 @@ export function TenantDetail(props: TenantDetailProps) {
         {currentTenant => (
           <div class="space-y-6">
             {/* Header Card */}
-            <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
+            <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
               <div class="flex items-start justify-between">
                 <div class="flex items-center space-x-4">
                   {/* Avatar */}
@@ -319,7 +317,7 @@ export function TenantDetail(props: TenantDetailProps) {
                       }
                     >
                       <div class="flex items-center space-x-2">
-                        <h1 class="text-2xl font-bold text-heading">{currentTenant().name}</h1>
+                        <h2 class="text-xl font-semibold text-heading">{currentTenant().name}</h2>
                         <button
                           onClick={startEditing}
                           class="rounded p-1 text-secondary hover:bg-surface-hover hover:text-primary"
@@ -455,7 +453,7 @@ export function TenantDetail(props: TenantDetailProps) {
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <A
                 href={`/admin/tenants/${props.tenantId}/quotas`}
-                class="group rounded-lg border border-bdr-subtle bg-surface-overlay p-4 hover:border-brand/40 transition-all duration-200"
+                class={`group rounded-lg border ${SESSION_CARD_SURFACE} p-4 hover:border-brand/40 transition-all duration-200`}
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/10 text-brand group-hover:bg-brand/20">
@@ -477,10 +475,10 @@ export function TenantDetail(props: TenantDetailProps) {
 
               <A
                 href={`/admin/tenants/${props.tenantId}/api-keys`}
-                class="group rounded-lg border border-bdr-subtle bg-surface-overlay p-4 hover:border-brand/40 transition-all duration-200"
+                class={`group rounded-lg border ${SESSION_CARD_SURFACE} p-4 hover:border-brand/40 transition-all duration-200`}
               >
                 <div class="flex items-center">
-                  <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-green-900/30 text-green-400 group-hover:bg-green-900/50">
+                  <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-status-success-bg text-status-success-text group-hover:bg-status-success/25">
                     <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path
                         stroke-linecap="round"
@@ -499,10 +497,10 @@ export function TenantDetail(props: TenantDetailProps) {
 
               <A
                 href={`/admin/tenants/${props.tenantId}/usage`}
-                class="group rounded-lg border border-bdr-subtle bg-surface-overlay p-4 hover:border-brand/40 transition-all duration-200"
+                class={`group rounded-lg border ${SESSION_CARD_SURFACE} p-4 hover:border-brand/40 transition-all duration-200`}
               >
                 <div class="flex items-center">
-                  <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-purple-900/30 text-purple-400 group-hover:bg-purple-900/50">
+                  <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-status-queued-bg text-status-queued-text group-hover:bg-status-queued/25">
                     <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path
                         stroke-linecap="round"

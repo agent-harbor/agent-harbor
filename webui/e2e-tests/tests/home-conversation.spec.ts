@@ -8,7 +8,7 @@
  * Conversation Page, WHOME-AREQ1..WHOME-AREQ4; FM18's "home page opens on new
  * conversation" in milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org).
  *
- * The page lives at `/home` until `HOME_IS_ROOT` makes it `/` (Q17). It runs
+ * The page is `/` (WHOME-AREQ1, Q17). It runs
  * against the harness's mock server, which has no Manager conversation or
  * initiative routes yet, so the page serves those from its fixture and says
  * so; the session list is the server's. This is the configuration the
@@ -17,7 +17,7 @@
 
 import { expect, test } from '@playwright/test';
 
-const HOME = '/home';
+const HOME = '/';
 
 test.describe('home: the conversation page', () => {
   test('opens on a new conversation with the left sidebar, the input and the changes sidebar', async ({

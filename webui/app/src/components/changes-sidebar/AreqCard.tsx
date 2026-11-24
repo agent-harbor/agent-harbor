@@ -29,7 +29,7 @@ import {
   reflowText,
   stageLabel,
 } from './changes-vm';
-import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { CommentComposer, SelectionComment, type SelectedRange } from './SelectionComment';
 
 /**
@@ -378,10 +378,11 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
 
   return (
     <article
-      // A proposed card's border is brand-tinted, so a pending card is spotted
-      // in a column of cards (RSB-14); the others have the neutral one.
-      class={`${SIDEBAR_CARD} flex min-w-0 flex-col gap-1 p-2.5`}
-      classList={{ 'border-brand/60!': a().stage === 'proposed' }}
+      // A proposed card carries a brand accent bar on its left edge, so a
+      // pending card is spotted in a column of cards (RSB-14); its frame stays
+      // the one hairline of every card (Design-System.md, "Borders").
+      class={`${SIDEBAR_CARD} flex min-w-0 flex-col gap-1 p-inset-card`}
+      classList={{ 'border-l-2 border-l-brand': a().stage === 'proposed' }}
       data-testid={`areq-card-${key()}`}
       data-stage={a().stage}
     >

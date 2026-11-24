@@ -23,9 +23,9 @@ export interface PlanPhaseTimelineProps {
 function statusClass(status: PlanPhaseStatus): string {
   switch (status) {
     case 'active':
-      return 'border-cyan-400 bg-cyan-500/10 text-cyan-300';
+      return 'border-brand-primary bg-brand-light text-brand';
     case 'done':
-      return 'border-green-500/40 bg-green-500/10 text-green-300';
+      return 'border-status-success/40 bg-status-success-bg text-status-success-text';
     case 'pending':
       return 'border-bdr bg-surface-card text-muted';
   }

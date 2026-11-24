@@ -13,12 +13,19 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_VERBOSITY } from '@agent-harbor/webui-shared/lib/activity-presentation';
 
 import {
+  callFailed,
   coalesceCompact,
+  executiveOf,
   groupKindsOf,
   rowsFor,
   workKindOf,
 } from '@agent-harbor/webui-shared/lib/activity-feed/gui-styles';
 import { AUTHORS_AND_MODELS } from '../../../stories/fixtures/synthetic/authors-and-models';
+import {
+  RECORDED_FIXTURES,
+  recordedEventsWithFileEdits,
+} from '../../../stories/fixtures/recorded/index';
+import { ITEMS_VERBOSITY_FOR_STYLE } from '@agent-harbor/webui-shared/lib/activity-feed/gui-style';
 import {
   toFeedItems,
   walkItems,
@@ -76,4 +83,42 @@ describe('Compact: one collapsed row per run of work (FST-B-39)', () => {
     const rows = rowsFor(items(), 'detailed');
     expect(rows.some(row => groupKindsOf(row) !== undefined)).toBe(false);
   });
+});
+
+describe('Executive: the summary agrees with its table (FST-B-19)', () => {
+  const sessions = [
+    ['authors-and-models', items()] as const,
+    ...RECORDED_FIXTURES.map(
+      recorded =>
+        [
+          recorded.meta.name,
+          toFeedItems(recordedEventsWithFileEdits(recorded), ITEMS_VERBOSITY_FOR_STYLE.executive, {
+            live: false,
+          }),
+        ] as const,
+    ),
+  ];
+  it.each(sessions)(
+    '%s: lists every failed step in the table, bold, and names it',
+    (_name, list) => {
+      const summaries = rowsFor(list, 'executive')
+        .map(row => executiveOf(row))
+        .filter(turn => turn !== undefined);
+      expect(summaries.length).toBeGreaterThan(0);
+      for (const turn of summaries) {
+        let failed = 0;
+        walkItems(turn.entries, item => {
+          if (workKindOf(item) && callFailed(item)) failed++;
+        });
+        const markdown = turn.markdown;
+        const tableFailures = markdown.split('\n').filter(line => line.includes('**✕ failed**'));
+        const hasTable = markdown.includes('| --- |');
+        if (hasTable) expect(tableFailures.length, markdown).toBe(Math.min(failed, 6));
+        // No "passed" claim for a turn whose steps failed, no failure without its step.
+        if (failed > 0) expect(markdown, markdown).toMatch(/failed/);
+        else expect(markdown, markdown).not.toMatch(/failed/);
+        expect(markdown, markdown).not.toMatch(/\(`[^`]{0,6}\/`\)/);
+      }
+    },
+  );
 });

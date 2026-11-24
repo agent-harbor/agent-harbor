@@ -16,10 +16,16 @@
 import { createSignal } from 'solid-js';
 import { userEvent, waitFor } from 'storybook/test';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { SessionBreadcrumbs, type SessionPathEntry } from './SessionBreadcrumbs';
-import { buildSessionGraph, type SessionInfo } from '~/viewmodel/session-breadcrumbs-vm';
+import {
+  SessionBreadcrumbs,
+  type SessionPathEntry,
+} from '@agent-harbor/webui-shared/components/task-details/SessionBreadcrumbs';
+import {
+  buildSessionGraph,
+  type SessionInfo,
+} from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import { ManagerPopupHeader } from './ManagerPopupHeader';
-import { InstructionsCard } from './InstructionsCard';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 import { mockAvailableModels } from '~/stories/fixtures/task-details';
 
 // =============================================================================
@@ -859,7 +865,7 @@ export const DropdownOpen: Story = {
           onWorkspaceClick={() => setLastAction('→ workspace')}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
+          Action: <span class="text-brand">{lastAction() || '—'}</span>
         </div>
       </div>
     );
@@ -888,7 +894,7 @@ export const MultiIterationDropdown: Story = {
           onWorkspaceClick={() => setLastAction('→ workspace')}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
+          Action: <span class="text-brand">{lastAction() || '—'}</span>
         </div>
       </div>
     );
@@ -917,7 +923,7 @@ export const LargeScaleDropdown: Story = {
           onWorkspaceClick={() => setLastAction('→ workspace')}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
+          Action: <span class="text-brand">{lastAction() || '—'}</span>
         </div>
       </div>
     );
@@ -1004,8 +1010,8 @@ export const WithActiveAgents: Story = {
           }}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Focused leaf: <span class="text-cyan-400">{focusedId()}</span> • Manager popup:{' '}
-          <span class="text-purple-300">{isManagerOpen() ? 'open' : 'closed'}</span>
+          Focused leaf: <span class="text-brand">{focusedId()}</span> • Manager popup:{' '}
+          <span class="text-manager">{isManagerOpen() ? 'open' : 'closed'}</span>
         </div>
       </div>
     );
@@ -1032,7 +1038,7 @@ export const Interactive: Story = {
           onWorkspaceClick={() => console.log('workspace')}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Current: <span class="text-cyan-400">{currentId()}</span>
+          Current: <span class="text-brand">{currentId()}</span>
         </div>
       </div>
     );

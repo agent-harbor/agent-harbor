@@ -138,9 +138,7 @@ export function ShortcutButton(props: {
       {/* One look on both sides of the bar: the key a key cap (the shared
           `.kbd`, as the search box's), never brighter than its label (the
           operator, 2026-11-21); both dim when the hint has nothing to do. */}
-      <kbd class="kbd group-disabled:border-bdr-subtle group-disabled:text-muted">
-        {props.shortcut.keys}
-      </kbd>
+      <kbd class="kbd group-disabled:text-muted">{props.shortcut.keys}</kbd>
       <span class="font-manrope text-secondary group-enabled:group-hover:text-heading group-aria-expanded:text-heading group-disabled:text-muted">
         {props.shortcut.label}
       </span>

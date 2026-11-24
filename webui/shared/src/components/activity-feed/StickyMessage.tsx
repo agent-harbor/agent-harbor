@@ -5,7 +5,8 @@
  * FST-B-30: the human message in effect sticks to the top of the feed
  * feed's scroll area. The latest human row (`[data-row-kind=user]`, self or
  * another operator) whose top has reached the top of the visible feed
- * (within the scroller's `scroll-padding-top`, the 32 px band + 4) is
+ * (within the scroller's `scroll-padding-top`, the 32 px band + its 12 px
+ * opaque mask) is
  * shown collapsed: the bubble's geometry (its left and right edges, the
  * avatar on the right in the avatar column), tint and edge, the name, one
  * ellipsized line, its time; 32 px in all, a soft fade below it. While any
@@ -31,11 +32,14 @@ import type { Expansion } from './expansion.js';
 
 /** The bar's band at the top of the scroller, px (≤ 32, FST-B-30). */
 export const STICKY_ZONE = 32;
+/** The opaque strip under the band before its fade, px (sticky-message.css). */
+const MASK_OPAQUE = 12;
 /**
- * The scroller's `scroll-padding-top`: a jump puts a row's top 4 px under
- * the band. A human row whose top is within it counts as at the top.
+ * The scroller's `scroll-padding-top`: a jump puts a row's top just under
+ * the band's opaque mask. A human row whose top is within it counts as at
+ * the top.
  */
-const SCROLL_PAD = STICKY_ZONE + 4;
+const SCROLL_PAD = STICKY_ZONE + MASK_OPAQUE;
 /** The cross-fade (≤ 120 ms, FST-B-30). */
 const FADE_MS = 120;
 

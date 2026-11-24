@@ -85,7 +85,12 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
     // its row starts after the OS window controls (TOP-57..TOP-59,
     // src/lib/window-controls.ts in the app). The lights are centred on the row.
     <header
-      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${props.class ?? ''}`}
+      // With the strip under the row there is no top edge: the macOS inset keeps
+      // its 10 px above the row, so the row stays on the lights' axis (y = 32,
+      // TOP-57) as with the strip on top.
+      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-chrome ${
+        edgeAt() === 'bottom' ? 'window-inset:pt-2.5' : ''
+      } ${props.class ?? ''}`}
       data-testid={testId()}
     >
       <Show when={edgeAt() === 'top'}>{edge()}</Show>
@@ -100,7 +105,9 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
           {crumbs()}
         </div>
         <Show when={actions()}>
-          <div class="flex flex-none items-center gap-0.5" data-testid={`${testId()}-controls`}>
+          {/* 8 px between the bar's controls (a bordered button and the bordered
+              search box never sit 2 px apart: the border rule, TOP-67). */}
+          <div class="flex flex-none items-center gap-2" data-testid={`${testId()}-controls`}>
             {actions()}
           </div>
         </Show>
@@ -166,7 +173,7 @@ export interface TopBarSearchProps {
   title?: string;
   /** How long typing pauses before a query is sent, in ms (default 150). */
   debounceMs?: number;
-  /** A query typed in when it mounts, its list open (a story's). */
+  /** A query typed in when it mounts, its list open and the box focused (a story's). */
   initialQuery?: string;
   testId?: string;
 }
@@ -266,6 +273,8 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
   onMount(() => {
     if (props.initialQuery) {
       setQuery(props.initialQuery);
+      // Typed in means focused: the box shows its focus ring with the list.
+      input?.focus({ preventScroll: true });
       setOpen(true);
       run(props.initialQuery);
     }
@@ -301,7 +310,13 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
       data-testid={props.testId ?? 'top-bar-search'}
       title={props.title}
     >
-      <label class="group flex h-7 w-40 items-center gap-2 rounded-md border border-bdr-subtle bg-surface-input px-2 text-secondary transition-colors focus-within:border-brand/50 hover:border-bdr-interactive has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72">
+      {/* Below 1024 px the box is a 28 px search button that opens into a 14rem
+          box while focused, so the title keeps its room (TOP-37). Focused it
+          has the 2 px brand ring (border + ring). */}
+      <label
+        class="group flex h-7 w-7 cursor-text items-center justify-center gap-0 rounded-md border border-bdr-interactive bg-surface-input text-secondary transition-[width,border-color] focus-within:w-56 focus-within:justify-start focus-within:gap-2 focus-within:border-brand focus-within:px-2 focus-within:ring-1 focus-within:ring-brand has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72 lg:justify-start lg:gap-2 lg:px-2 lg:focus-within:w-72"
+        title={props.title ?? `Search (${isMac() ? '⌘K' : 'Ctrl K'})`}
+      >
         <svg
           class="h-3.5 w-3.5 flex-none"
           fill="none"
@@ -319,7 +334,7 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
         <input
           ref={input}
           type="search"
-          class="min-w-0 flex-1 bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:outline-none disabled:cursor-not-allowed [&::-webkit-search-cancel-button]:hidden"
+          class="w-0 min-w-0 flex-none text-ellipsis bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:flex-1 focus:outline-none disabled:cursor-not-allowed lg:flex-1 [&::-webkit-search-cancel-button]:hidden"
           placeholder={placeholder()}
           aria-label="Search"
           role="combobox"

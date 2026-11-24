@@ -269,12 +269,42 @@ export interface TerminalPanelProps {
  */
 const END_OF_RECORDING = '\r\n\x1b[2m[end of recording]\x1b[0m\r\n\x1b[?25l';
 
-/** The strip's tones: neutral (ended), warning (watch only), error (disconnected). */
+/**
+ * The strip's tones: neutral (ended), warning (watch only), error
+ * (disconnected). The neutral one is a note on the section's own surface, not
+ * a recessed field that reads as an input.
+ */
 const STRIP_TONE = {
-  neutral: 'border border-bdr bg-surface-inset text-secondary',
+  neutral: 'border border-bdr bg-surface-section text-secondary',
   warning: 'border border-status-warning/40 bg-status-warning-bg text-status-warning-text',
   error: 'border border-status-error/40 bg-status-error-bg text-status-error-text',
 } as const;
+
+/**
+ * Each tone's leading icon (VIEW-8): a stop square for an ended session, an
+ * eye for watching only, a warning sign for a dropped connection.
+ */
+const STRIP_ICON: Record<keyof typeof STRIP_TONE, JSX.Element> = {
+  get neutral() {
+    return <rect x="6" y="6" width="12" height="12" rx="2" />;
+  },
+  get warning() {
+    return (
+      <>
+        <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
+        <circle cx="12" cy="12" r="3" />
+      </>
+    );
+  },
+  get error() {
+    return (
+      <>
+        <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
+        <path d="M12 9v4M12 17h.01" />
+      </>
+    );
+  },
+};
 
 /** The chord that opens the link list (TLINK-AREQ5): Ctrl+Shift+L. */
 export function isLinkListChord(event: KeyboardEvent): boolean {
@@ -1246,13 +1276,25 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             {current => (
               <div
                 class={`
-                  flex min-h-7 min-w-0 flex-1 items-center rounded-md px-2.5 py-1 text-xs
+                  flex min-h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 py-1 text-xs
                   ${STRIP_TONE[current().tone]}
                 `}
                 data-testid="terminal-readonly-reason"
                 data-tone={current().tone}
                 role="status"
               >
+                <svg
+                  class="h-3.5 w-3.5 flex-none"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  {STRIP_ICON[current().tone]}
+                </svg>
                 <span class="truncate" title={current().text}>
                   {current().text}
                 </span>
@@ -1265,8 +1307,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
                 data-testid="terminal-size-note"
                 title={note().long}
                 class={`
-                  ml-auto shrink-0 whitespace-nowrap rounded border border-bdr px-2 py-0.5 text-xs
-                  tabular-nums text-muted
+                  ml-auto shrink-0 whitespace-nowrap px-2 py-0.5 text-xs tabular-nums text-muted
                 `}
               >
                 {note().short}
@@ -1360,8 +1401,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             role="tooltip"
             data-testid="terminal-link-tooltip"
             class={`
-              pointer-events-none absolute z-20 max-w-[32rem] truncate rounded border border-bdr
-              bg-surface-overlay px-2 py-1 text-xs text-heading shadow-lg
+              popup-surface pointer-events-none absolute z-20 max-w-[32rem] truncate px-2 py-1
+              text-xs text-heading
             `}
             style={{ left: `${tip().x}px`, top: `${tip().y}px` }}
           >

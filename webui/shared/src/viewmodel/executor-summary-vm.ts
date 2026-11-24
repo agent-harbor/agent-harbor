@@ -74,17 +74,17 @@ export const formatExecutorCount = (available: number, total: number): string =>
 };
 
 /**
- * Returns a Tailwind color class for an OS badge based on availability.
+ * Returns a semantic token class for an OS badge based on availability.
  *
  * @param available - Number of available executors for this OS
  * @param total - Total number of executors for this OS
  * @returns Tailwind color class string
  */
 export const getOsBadgeColor = (available: number, total: number): string => {
-  if (total === 0) return 'text-gray-500';
-  if (available === total) return 'text-cyan-400';
-  if (available > 0) return 'text-yellow-400';
-  return 'text-red-400';
+  if (total === 0) return 'text-muted';
+  if (available === total) return 'text-brand';
+  if (available > 0) return 'text-status-waiting-text';
+  return 'text-status-error-text';
 };
 
 /**
@@ -197,13 +197,13 @@ export class ExecutorSummaryVM {
   get statusColor(): string {
     switch (this.availabilityStatus) {
       case 'all_available':
-        return 'text-cyan-400';
+        return 'text-brand';
       case 'partial':
-        return 'text-yellow-400';
+        return 'text-status-waiting-text';
       case 'none_available':
-        return 'text-red-400';
+        return 'text-status-error-text';
       case 'empty':
-        return 'text-gray-500';
+        return 'text-muted';
     }
   }
 
@@ -217,7 +217,7 @@ export class ExecutorSummaryVM {
       server: entry.server,
       countText: entry.error ? 'unreachable' : `${entry.available}/${entry.total}`,
       error: entry.error ?? null,
-      color: entry.error ? 'text-red-400' : getOsBadgeColor(entry.available, entry.total),
+      color: entry.error ? 'text-status-error-text' : getOsBadgeColor(entry.available, entry.total),
     }));
   }
 

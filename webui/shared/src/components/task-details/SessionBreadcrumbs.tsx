@@ -11,10 +11,17 @@
  */
 
 import { Present } from '../common/Present';
-import { createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
+import { createEffect, createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
+import {
+  anchoredPopupPosition,
+  anchoredPopupStyle,
+  followAnchor,
+  type AnchoredPopupPosition,
+} from '../../lib/popup-position.js';
 import type { SessionInfo, SessionGraphData } from '../../viewmodel/session-breadcrumbs-vm.js';
 import { SessionGraph } from './SessionGraph.js';
 import { AgentAvatar } from './AgentAvatar.js';
+import { BAR_ICON_TONE_CLASS } from './bar-icon-button.js';
 import { ROLE_LABEL, type ActiveAgent } from './agent-roles.js';
 
 // =============================================================================
@@ -106,8 +113,42 @@ function ChevronSeparator(): JSX.Element {
 // Component
 // =============================================================================
 
+/** The session navigator's width (clamped to the viewport). */
+const NAVIGATOR_WIDTH_PX = 520;
+
 export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element {
   const [isDropdownOpen, setIsDropdownOpen] = createSignal(false);
+  // The navigator is placed on the viewport under its trigger (`fixed`), so the
+  // nav's sideways clip, which truncates a long title, never cuts its rows.
+  let trigger: HTMLButtonElement | undefined;
+  const [navigatorAt, setNavigatorAt] = createSignal<AnchoredPopupPosition | null>(null);
+  let navigator: HTMLDivElement | undefined;
+  const toggleNavigator = () => setIsDropdownOpen(open => !open);
+  // Placed by the shared popup helper and kept there while open; its edges
+  // settle against the column and the rows under it (POP-54).
+  createEffect(() => {
+    if (!isDropdownOpen()) {
+      setNavigatorAt(null);
+      return;
+    }
+    const place = (height?: number) => {
+      if (!trigger) return;
+      setNavigatorAt(
+        anchoredPopupPosition(trigger, NAVIGATOR_WIDTH_PX, {
+          side: 'below',
+          ...(height !== undefined ? { height } : {}),
+        }),
+      );
+    };
+    place();
+    onCleanup(
+      followAnchor(
+        () => trigger,
+        place,
+        () => navigator,
+      ),
+    );
+  });
 
   const hasSessions = () => props.sessions && props.sessions.length > 0;
   const hasWorkspace = () => props.workspaceName !== undefined;
@@ -202,9 +243,10 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                 <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial">
                   {props.leading}
                   <button
+                    ref={trigger}
                     onClick={e => {
                       e.stopPropagation();
-                      setIsDropdownOpen(!isDropdownOpen());
+                      toggleNavigator();
                     }}
                     class={`
                       flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 transition-colors sm:max-w-[40rem]
@@ -217,7 +259,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                           : 'text-xs text-secondary'
                       }
                       hover:bg-surface-hover cursor-pointer aria-expanded:bg-brand/15
-                      focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60
+                      ${BAR_ICON_TONE_CLASS}
                     `}
                     title={SESSIONS_OF_THIS_TASK}
                     aria-label={`${session.name}: ${SESSIONS_OF_THIS_TASK.toLowerCase()}`}
@@ -243,10 +285,14 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                   <Show when={isDropdownOpen() && hasSessions()}>
                     <div class="fixed inset-0 z-40" onClick={() => setIsDropdownOpen(false)} />
                     <div
-                      class="absolute top-full right-0 mt-1 z-50 min-w-[360px] max-w-[min(700px,calc(100vw-1rem))] popup-surface overflow-hidden"
+                      ref={navigator}
+                      class={`z-50 flex flex-col overflow-hidden popup-surface ${
+                        navigatorAt() ? 'fixed' : 'absolute top-full left-0 mt-1 w-[360px]'
+                      }`}
+                      style={navigatorAt() ? anchoredPopupStyle(navigatorAt()!) : undefined}
                       data-testid="session-navigator"
                     >
-                      <div class="popup-scroll max-h-[70vh]">
+                      <div class="popup-scroll max-h-[70vh] min-h-0 flex-1">
                         <SessionGraph
                           sessions={props.sessions!}
                           currentSessionId={props.currentSessionId ?? ''}
@@ -283,7 +329,8 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       {/* Total sessions count badge */}
       <Show when={props.sessionGraph && props.sessionGraph.totalCount > 1}>
         <div
-          class="ml-1 flex-shrink-0 px-1.5 py-0.5 rounded bg-cyan-500/10 text-[11px] text-cyan-400 font-mono"
+          // Yields first below 1024 px, so the title keeps its room (TOP-37).
+          class="ml-1 hidden flex-shrink-0 rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[11px] text-secondary lg:block"
           title={`${props.sessionGraph!.totalCount} sessions in this task`}
           data-testid="session-count-badge"
         >
@@ -321,6 +368,14 @@ export interface ActiveAgentsPillProps {
   onCloseManagerPopup?: () => void;
   renderManagerPopup?: () => JSX.Element;
 }
+
+/**
+ * The live-agents pill's "+N": a neutral counter disc as tall as the avatars,
+ * after the last one with room for its status dot, so the stack reads as
+ * "avatars, then how many more" (the Manager follows in its own group).
+ */
+const MORE_AGENTS_CLASS =
+  'ml-0.5 inline-flex h-5 min-w-5 flex-none items-center justify-center rounded-full border border-bdr-interactive bg-surface-hover px-1 font-sans text-[11px] font-semibold leading-none tabular-nums text-secondary';
 
 /** How many agents' avatars the live-agents pill shows before a "+N". */
 export const LIVE_AGENTS_SHOWN = 3;
@@ -382,7 +437,9 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       aria-label={name()}
       title={name()}
     >
-      <div class="flex items-center -space-x-1">
+      {/* Below 1024 px only the first avatar and a "+N" count stay, so the
+          title keeps its room (TOP-37). */}
+      <div class="flex items-center -space-x-1 max-lg:[&>*:nth-child(n+2)]:hidden">
         <For each={shownLeaves()}>
           {agent => (
             <AgentAvatar
@@ -394,10 +451,19 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
           )}
         </For>
       </div>
+      <Show when={leafAgents().length > 1}>
+        <span
+          class={`${MORE_AGENTS_CLASS} lg:hidden`}
+          aria-hidden="true"
+          data-testid="active-agents-more-narrow"
+        >
+          +{leafAgents().length - 1}
+        </span>
+      </Show>
       <Show when={hiddenLeaves().length > 0 || showAll()}>
         <button
           type="button"
-          class="h-4 rounded px-0.5 font-mono text-[10px] leading-4 text-muted hover:text-heading focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
+          class={`${MORE_AGENTS_CLASS} max-lg:hidden hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand`}
           aria-expanded={showAll()}
           title={
             showAll()
@@ -419,12 +485,12 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
             ref={el => {
               managerChevronRef = el;
             }}
-            class="relative flex-shrink-0"
+            class="relative ml-1 flex-shrink-0"
             data-testid="manager-chevron-group"
           >
             <div
               class={`flex h-5 items-center rounded-full pl-0.5 transition-colors ${
-                props.isManagerPopupOpen ? 'bg-purple-400/15' : 'hover:bg-purple-400/10'
+                props.isManagerPopupOpen ? 'bg-[var(--lane-7)]/15' : 'hover:bg-[var(--lane-7)]/10'
               }`}
             >
               <AgentAvatar
@@ -439,7 +505,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
                   e.stopPropagation();
                   props.onToggleManagerPopup?.();
                 }}
-                class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-purple-300/80 hover:text-purple-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400"
+                class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--lane-7)] hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lane-7)]"
                 aria-label="Message Manager"
                 aria-expanded={props.isManagerPopupOpen ? 'true' : 'false'}
                 aria-haspopup="dialog"

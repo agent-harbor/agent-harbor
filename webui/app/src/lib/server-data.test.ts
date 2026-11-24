@@ -9,7 +9,7 @@ import { resolve } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { SessionCardVM } from '~/viewmodel/session-card-vm';
+import { SessionCardVM } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 import { getSessions, getUserTeams } from './server-data';
 
 function writeTestLog(name: string, body: string): string {

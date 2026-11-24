@@ -180,9 +180,33 @@
     - [X] A launch no longer pins its agent to its own store path when
       =PATH= already reaches the same =ah= through the profile link (issue
       2026-11-02).
-    - [ ] dotfiles: import the Home Manager module so =home-switch= hands the
+    - [X] dotfiles: import the Home Manager module so =home-switch= hands the
       per-user daemon over (branch =lu-m2-per-user-daemon-activation=, 30da928);
-      merge after the fleet pin carries LU-M1 and LU-M2.
+      merged into dotfiles =main= once the fleet pin carried LU-M1 and LU-M2.
+      Observed on m4 on 2026-11-23: the switch to pin 24.1 handed the per-user
+      daemon over (=server.pid.handover= phase =serving=), and the sessions
+      started under pin 24 still ran under the successor.
+    - [ ] From the hub's SDS3 cutover (added 2026-11-24, approved by the
+      manager agent-upgrades; issue
+      =2026-11-22-the-hubs-sds3-cutover-copied-the-history-but-never-dropped-41-gb-of-legacy-tables-from-daemon-sqlite=):
+      the hub's first history open after the cutover backed =daemon.sqlite= up
+      (43.8 GB) and copied the history, but never dropped the legacy tables,
+      so by the code every later history open runs the migration again (the
+      issue's § Why it matters). =open_history_backend= serves per-user daemons
+      too, so a hand-over successor can meet the same first open. Two
+      hand-over tests; each needs a fix only if it fails:
+      - *Slow start.* A session whose runner lives is still spared
+        (Auto-Daemonization.md § Adoption, the startup grace and the live
+        runner evidence) when the successor's start or its first history
+        open takes minutes.
+        Passes with no fix (2026-11-24): since ff83cc5bcc and 2ae706a3ba
+        (committed 2026-11-23) the first open copies in the background and
+        never drops or vacuums =daemon.sqlite= online, so it takes no write
+        lock there.
+      - *Failed drop.* A successor whose history open finds a failed earlier
+        drop still answers and re-registers its sessions while the retry
+        runs. How often the drop is retried is
+        Encrypted-Chat-History-Database.md's (SDS3 step 3), not LU-M2's.
 
 *** Verification
     - test_name: older_client_does_not_downgrade_the_current_daemon
@@ -213,6 +237,10 @@
       file: crates/ah-cli/src/agent/start_tests.rs
       description: Under the Nix layout, the agent keeps the profile route to ah and loses the store directory that pins the launching build.
       status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: a_restart_during_a_long_first_history_open_keeps_live_sessions_running
+      file: crates/ah-server/tests/daemon_restart_adoption.rs
+      description: A restart that overlaps the first history open's SDS3 copy of a legacy history (60 records, at least 15 s) keeps a live runner's session running past the grace and after the copy, and a session row written during the copy lands within 10 s.
+      status: passing; no fix was needed. Failed with daemon.sqlite's write lock held across the copy, as the online DROP held it (2026-11-24)
 
 ** LU-M3: `ah <agent>` runs its agent under a headless runner and becomes its viewer
    :PROPERTIES:
@@ -1457,9 +1485,24 @@
         activation pointer only).
       - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, and the
         agent upgrade states in the column (the ones a policy acting gives).
-    - [ ] dotfiles: the per-user activation on =home-switch= (once the pin has
-      LU-M1 and LU-M2), then =ah upgrade apply=.
+    - [ ] dotfiles: =ah upgrade apply= after the per-user activation on
+      =home-switch= (that activation is LU-M2's, done).
     - [ ] The fleet procedure in dotfiles =docs/agent-harbor-deployment.md=.
+      Added 2026-11-24, approved by the manager agent-upgrades, from the
+      hub's busy stall of 2026-11-20 (recorded in the fix's commit,
+      cafcc2e7c7) and its SDS3 cutover (issue
+      =2026-11-22-the-hubs-sds3-cutover-copied-the-history-but-never-dropped-41-gb-of-legacy-tables-from-daemon-sqlite=):
+      - The rollout gate checks that the hub answers (registration and an
+        authenticated read) within a bound, not only that its process runs:
+        on 2026-11-20 the pin-24 hub ran but answered nothing for 85-98 s
+        every few minutes.
+      - A hub restart's pre-start backup counts as downtime in the rollout
+        window (about 9 minutes per restart before infra #2438).
+      - In the =hub= stage of a pin that carries a first-open data migration
+        (§ Canary Rollout, Order of the stages), the hub's log is captured
+        before it rotates. It rotates after about 6 hours, and the SDS3
+        cutover's failed-drop warning, if it was logged, could not be found
+        for that reason.
 
 *** Verification
     - =upgrade_apply_end_to_end=, =upgrade_asap_waits_and_now_interrupts=;

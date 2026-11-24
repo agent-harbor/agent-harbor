@@ -21,9 +21,31 @@ import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import {
   createFeedbackMessageHandler,
+  feedbackInitTheme,
   FEEDBACK_PARENT_INIT_TYPE,
   FEEDBACK_PROTOCOL,
-} from './feedback-postmessage';
+} from '@agent-harbor/webui-shared/lib/feedback-postmessage';
+
+/**
+ * The WebUI's sans face (app.css), handed to the page in `init`: a sandboxed
+ * page has an opaque origin and cannot fetch the host's font itself, so the
+ * kit would fall back to the platform's sans beside the host's Manrope.
+ */
+const HOST_FONT = {
+  family: 'Manrope',
+  url: '/fonts/Manrope-VariableFont_wght.ttf',
+  weight: '200 800',
+};
+let hostFontData: Promise<ArrayBuffer | null> | undefined;
+function loadHostFont(): Promise<ArrayBuffer | null> {
+  hostFontData ??=
+    typeof fetch === 'function'
+      ? fetch(HOST_FONT.url)
+          .then(response => (response.ok ? response.arrayBuffer() : null))
+          .catch(() => null)
+      : Promise.resolve(null);
+  return hostFontData;
+}
 
 /** A sandboxed frame without `allow-same-origin` posts from the opaque origin. */
 const SANDBOXED_IFRAME_ORIGIN = 'null';
@@ -60,22 +82,28 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
       feedbackId: props.feedbackId,
       iframeWindow: () => frame?.contentWindow,
       onReady: () => {
-        frame?.contentWindow?.postMessage(
-          {
-            protocol: FEEDBACK_PROTOCOL,
-            version: '1.0.0',
-            type: FEEDBACK_PARENT_INIT_TYPE,
-            feedbackId: props.feedbackId,
-            payload: {
-              taskId: props.taskId,
+        void loadHostFont().then(font =>
+          frame?.contentWindow?.postMessage(
+            {
+              protocol: FEEDBACK_PROTOCOL,
+              version: '1.0.0',
+              type: FEEDBACK_PARENT_INIT_TYPE,
               feedbackId: props.feedbackId,
-              locale: navigator.language,
-              // The WebUI's theme is the `light` class on <html> (ThemeContext).
-              theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
-              context: props.context,
+              payload: {
+                taskId: props.taskId,
+                feedbackId: props.feedbackId,
+                locale: navigator.language,
+                // The WebUI's theme (ThemeContext): its base, its id and the
+                // kit's tokens resolved in it, so the form follows every theme.
+                ...feedbackInitTheme(document.documentElement),
+                ...(font
+                  ? { font: { family: HOST_FONT.family, weight: HOST_FONT.weight, data: font } }
+                  : {}),
+                context: props.context,
+              },
             },
-          },
-          '*',
+            '*',
+          ),
         );
       },
       onResize: size => {
@@ -101,7 +129,9 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
           title={props.title}
           sandbox="allow-scripts"
           style={{ height: `${height()}px` }}
-          class="mt-3 block min-h-[120px] w-full shrink rounded-md border border-bdr bg-surface-popup"
+          // No frame of its own: the popover around it is the container (one
+          // boundary per separation, Design-System.md "Borders").
+          class="mt-3 block min-h-[120px] w-full shrink border-0 bg-surface-popup"
           data-testid={props.testId}
         />
       }

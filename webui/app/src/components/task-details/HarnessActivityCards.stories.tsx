@@ -32,7 +32,7 @@ export default {
     layout: 'centered',
     backgrounds: {
       options: {
-        dark: { name: 'dark', value: '#030712' },
+        dark: { name: 'dark', value: 'var(--surface-page)' },
       },
     },
   },
@@ -43,7 +43,7 @@ export default {
   },
   decorators: [
     (Story: () => any) => (
-      <div class="w-[600px] p-4 bg-gray-950">
+      <div class="w-[600px] p-4 bg-surface-page">
         <Story />
       </div>
     ),

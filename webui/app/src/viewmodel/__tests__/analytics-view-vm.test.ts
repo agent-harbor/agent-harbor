@@ -13,7 +13,11 @@
 
 import { describe, it, expect } from 'vitest';
 import type { AnalyticsRollup } from '@agent-harbor/rest-client';
-import { buildAnalyticsView, cellsForRole, bucketValue } from '../analytics-view-vm';
+import {
+  buildAnalyticsView,
+  cellsForRole,
+  bucketValue,
+} from '@agent-harbor/webui-shared/viewmodel/analytics-view-vm';
 
 const emptyFootprint = {
   snapshotCount: 0,

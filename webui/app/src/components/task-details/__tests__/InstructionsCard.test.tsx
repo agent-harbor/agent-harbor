@@ -17,7 +17,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
-import { InstructionsCard } from '../InstructionsCard';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 
 describe('M0.6: InstructionsCard Component Tests', () => {
   afterEach(() => {
@@ -175,7 +175,8 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton.textContent).toContain('Go');
       expect(submitButton.getAttribute('aria-busy')).toBe('true');
-      expect(screen.getByTestId('submit-spinner')).toBeTruthy();
+      // The spinner is the shared busy primary's (.btn-primary[aria-busy]).
+      expect(submitButton.className).toContain('btn-primary');
     });
 
     it('keeps the Go label with a spinner when unconfirmed', () => {
@@ -184,7 +185,8 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton.textContent).toContain('Go');
       expect(submitButton.getAttribute('aria-busy')).toBe('true');
-      expect(screen.getByTestId('submit-spinner')).toBeTruthy();
+      // The spinner is the shared busy primary's (.btn-primary[aria-busy]).
+      expect(submitButton.className).toContain('btn-primary');
     });
 
     it('disables submit button when text is empty', () => {
@@ -309,7 +311,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
 
       const card = screen.getByTestId('instructions-card');
-      expect(card.classList.contains('border-yellow-500/50')).toBe(true);
+      expect(card.classList.contains('border-status-waiting/50')).toBe(true);
     });
   });
 
@@ -361,16 +363,18 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(onSubmit).toHaveBeenCalledWith('Test text');
     });
 
-    it('does not submit on Enter without modifier', async () => {
+    it('submits on Enter and leaves Shift+Enter to the text area (CARD-31)', async () => {
       const onSubmit = vi.fn();
 
       render(() => <InstructionsCard onSubmit={onSubmit} />);
 
       const input = screen.getByTestId('instructions-input');
       await fireEvent.input(input, { target: { value: 'Test text' } });
+      await fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+      expect(onSubmit).not.toHaveBeenCalled();
       await fireEvent.keyDown(input, { key: 'Enter' });
 
-      expect(onSubmit).not.toHaveBeenCalled();
+      expect(onSubmit).toHaveBeenCalledWith('Test text');
     });
   });
 

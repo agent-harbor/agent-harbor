@@ -13,7 +13,7 @@
  * **PRD Reference**: Agent-Activity-TUI-PRD.md - Output Inspection Modal section.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Background: gray-900 (modal body)
  * - stderr rows: the error status tint (8 % row, 15 % gutter) with the
  *   status text colour and a `!` glyph in the gutter; a stderr warning line
@@ -143,15 +143,15 @@ function lineKind(line: OutputLine): 'stdout' | 'warning' | 'stderr' {
 const LINE_STYLE = {
   stdout: { row: '', gutter: 'border-bdr', text: 'text-primary', glyph: '', label: '' },
   warning: {
-    row: 'bg-status-warning/[0.08]',
-    gutter: 'bg-status-warning/15 border-status-warning/40',
+    row: 'bg-[var(--output-warning-bg)]',
+    gutter: 'bg-[var(--output-warning-gutter)] border-status-warning/40',
     text: 'text-status-warning-text',
     glyph: '▲',
     label: 'stderr warning',
   },
   stderr: {
-    row: 'bg-status-error/[0.08]',
-    gutter: 'bg-status-error/15 border-status-error/40',
+    row: 'bg-[var(--output-error-bg)]',
+    gutter: 'bg-[var(--output-error-gutter)] border-status-error/40',
     text: 'text-status-error-text',
     glyph: '!',
     label: 'stderr',
@@ -181,7 +181,7 @@ function signalOf(exitCode: number | null): string | undefined {
 function TextView(props: { lines: OutputLine[] }): JSX.Element {
   return (
     <div
-      class="font-mono text-sm overflow-auto max-h-[60vh] [font-variant-ligatures:none]"
+      class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh] [font-variant-ligatures:none]"
       data-testid="text-view"
     >
       <For each={props.lines}>
@@ -236,7 +236,7 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
   const rows = () => chunkArray(allBytes(), 16);
 
   return (
-    <div class="font-mono text-sm overflow-auto max-h-[60vh]" data-testid="hex-view">
+    <div class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh]" data-testid="hex-view">
       <For each={rows()}>
         {(row, rowIndex) => (
           <div class="flex hover:bg-surface-hover/50" data-testid={`hex-row-${rowIndex()}`}>
@@ -250,7 +250,7 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
               <For each={row}>
                 {(byte, byteIndex) => (
                   <>
-                    <span class={byte.isStderr ? 'text-status-error-text' : 'text-cyan-400'}>
+                    <span class={byte.isStderr ? 'text-status-error-text' : 'text-brand'}>
                       {byte.hex}
                     </span>
                     {/* Add extra space after 8 bytes */}
@@ -308,7 +308,7 @@ function BytesHexView(props: { bytes: Uint8Array }): JSX.Element {
   );
   return (
     <div
-      class="font-mono text-sm overflow-auto max-h-[60vh] py-1"
+      class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh] py-1"
       data-testid="hex-view"
       data-hex-source="bytes"
     >

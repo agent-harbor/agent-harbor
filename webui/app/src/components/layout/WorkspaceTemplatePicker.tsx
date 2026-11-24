@@ -41,9 +41,9 @@ const SummaryCard = (props: {
 }) => (
   <button
     type="button"
-    class="w-full rounded-lg border p-3 text-left transition-colors focus-visible:ring-2 focus-visible:ring-cyan-400"
+    class="w-full rounded-lg border p-3 text-left transition-colors focus-visible:ring-2 focus-visible:ring-brand"
     classList={{
-      'border-cyan-400 bg-cyan-500/10': props.selected,
+      'border-brand bg-brand-primary/10': props.selected,
       'border-bdr-subtle hover:bg-surface-hover/50': !props.selected,
     }}
     aria-pressed={props.selected}
@@ -130,7 +130,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
               </p>
             </Show>
             <Show when={state().loadError}>
-              <p class="text-sm text-red-400" role="alert" data-testid="templates-error">
+              <p class="text-sm text-status-error-text" role="alert" data-testid="templates-error">
                 Templates could not be loaded: {state().loadError}
               </p>
             </Show>
@@ -140,7 +140,10 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
               </p>
             </Show>
             <Show when={state().problems.length > 0}>
-              <ul class="space-y-1 text-xs text-amber-400" data-testid="templates-problems">
+              <ul
+                class="space-y-1 text-xs text-status-waiting-text"
+                data-testid="templates-problems"
+              >
                 <For each={state().problems}>{problem => <li>{problem}</li>}</For>
               </ul>
             </Show>
@@ -204,9 +207,9 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                           id={`template-tab-${tab}`}
                           aria-selected={state().tab === tab}
                           aria-controls={`template-panel-${tab}`}
-                          class="rounded-t border-b-2 px-3 py-1 text-sm focus-visible:ring-2 focus-visible:ring-cyan-400"
+                          class="rounded-t border-b-2 px-3 py-1 text-sm focus-visible:ring-2 focus-visible:ring-brand"
                           classList={{
-                            'border-cyan-400 text-heading': state().tab === tab,
+                            'border-brand text-heading': state().tab === tab,
                             'border-transparent text-secondary hover:text-heading':
                               state().tab !== tab,
                           }}
@@ -279,9 +282,9 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                 <li>
                                   <button
                                     type="button"
-                                    class="rounded-full border px-2 py-0.5 font-mono text-xs focus-visible:ring-2 focus-visible:ring-cyan-400"
+                                    class="rounded-full border px-2 py-0.5 font-mono text-xs focus-visible:ring-2 focus-visible:ring-brand"
                                     classList={{
-                                      'border-cyan-400 bg-cyan-500/20 text-cyan-300':
+                                      'border-brand bg-brand-primary/20 text-brand':
                                         state().connectors.includes(connector),
                                       'border-bdr-subtle text-secondary hover:text-heading':
                                         !state().connectors.includes(connector),
@@ -307,7 +310,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                   <span class="block">
                                     {option.label ?? option.key}
                                     <Show when={option.required}>
-                                      <span class="text-red-400"> *</span>
+                                      <span class="text-status-error-text"> *</span>
                                     </Show>
                                   </span>
                                   <Show
@@ -315,7 +318,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                     fallback={
                                       <input
                                         type="text"
-                                        class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 font-mono text-xs text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+                                        class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 font-mono text-xs text-heading focus-visible:ring-2 focus-visible:ring-brand"
                                         placeholder={option.default ?? ''}
                                         value={state().overrides[option.key] ?? ''}
                                         data-testid={`option-${option.key}`}
@@ -326,7 +329,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                     }
                                   >
                                     <select
-                                      class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+                                      class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-brand"
                                       value={state().overrides[option.key] ?? ''}
                                       data-testid={`option-${option.key}`}
                                       onChange={event =>
@@ -382,7 +385,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                           <>
                             <Show when={p().problems.length > 0}>
                               <ul
-                                class="space-y-0.5 text-xs text-red-400"
+                                class="space-y-0.5 text-xs text-status-error-text"
                                 role="alert"
                                 data-testid="preview-problems"
                               >
@@ -396,7 +399,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                     <li>
                                       {setting.key} = {setting.value}
                                       <Show when={setting.overridden}>
-                                        <span class="text-cyan-300"> (overridden)</span>
+                                        <span class="text-brand"> (overridden)</span>
                                       </Show>
                                     </li>
                                   )}

@@ -5,7 +5,7 @@
  * Dashboard page stories (specs/WebUI-Testing-Architecture.md, WTA-AREQ5 and
  * WTA-AREQ9). Every story renders the production `DashboardPageView` driven by
  * the production `createDashboardPageVM`, in the production `AppFrame`, over fake
- * services and fixture contexts (`dashboard-mock-services.ts`). A story declares
+ * services and fixture contexts (`stand-ins/dashboard.ts`). A story declares
  * no component and no layout: a variant is a fixture.
  */
 
@@ -19,7 +19,8 @@ import {
   createMockDashboardServices,
   defaultDashboardFixture,
   type DashboardFixture,
-} from './dashboard-mock-services';
+} from '../../stand-ins/dashboard';
+import { standInServices } from '../../stand-ins';
 
 const meta = {
   title: 'Pages/Dashboard',
@@ -35,8 +36,10 @@ function page(fixture: DashboardFixture) {
   return (
     <StorybookProviders sessions={fixture.sessions} drafts={fixture.drafts}>
       {/* The dashboard routes render the app's Navbar above the page (DASH-1). */}
-      <AppPageFrame>
-        <DashboardPageView vm={createDashboardPageVM(createMockDashboardServices(fixture))} />
+      <AppPageFrame title="Dashboard">
+        <DashboardPageView
+          vm={createDashboardPageVM(standInServices(createMockDashboardServices(fixture)))}
+        />
       </AppPageFrame>
     </StorybookProviders>
   );

@@ -10,7 +10,7 @@
  * Component structure:
  * - DraftTaskCard: Main wrapper with DraftCardStateProvider
  * - DraftPromptEditor: Textarea with auto-focus and save indicator
- * - DraftExecutionControls: Repo, branch, model selectors + Go button
+ * - The toolbar: repo and branch selectors, the agent picker (ModelsDropdown) + Go button
  * - SaveStatus: Visual indicator (unsaved, saving, saved, error)
  *
  * Key features tested:
@@ -58,7 +58,7 @@ let mockAutoSaveState: {
   scheduleAutoSave: vi.fn(),
 };
 
-vi.mock('./useDraftPromptAutoSave', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-feed/draft/useDraftPromptAutoSave', () => ({
   useDraftPromptAutoSave: () => mockAutoSaveState,
 }));
 
@@ -303,7 +303,7 @@ describe('M8: Draft Card Component Tests', () => {
 
       const { container } = render(() => <DraftTaskCard draft={draft} />);
 
-      // DraftExecutionControls uses flex layout
+      // The toolbar uses flex layout
       const controlsRow = container.querySelector('.flex.flex-wrap.items-center');
       expect(controlsRow).toBeTruthy();
 
@@ -374,9 +374,8 @@ describe('M8: Draft Card Component Tests', () => {
       const modelSelector = screen.getByTestId('model-selector');
       expect(modelSelector).toBeTruthy();
 
-      // ModelMultiSelect renders multiple agent selections
-      // Verify it's present (specific implementation may vary)
-      expect(modelSelector.tagName).toBe('DIV');
+      // The agent picker (ModelsDropdown), the instructions card's
+      expect(modelSelector.tagName).toBe('SECTION');
     });
 
     it('test_draft_card_model_selector_instance_counters', () => {
@@ -394,7 +393,7 @@ describe('M8: Draft Card Component Tests', () => {
       const modelSelector = screen.getByTestId('model-selector');
       expect(modelSelector).toBeTruthy();
 
-      // ModelMultiSelect displays agent count through AgentSelection[]
+      // The picker displays agent count through AgentSelection[]
       // Component initialized with agents from draft
     });
 
@@ -408,7 +407,7 @@ describe('M8: Draft Card Component Tests', () => {
       const modelSelector = screen.getByTestId('model-selector');
       expect(modelSelector).toBeTruthy();
 
-      // ModelMultiSelect contains plus/minus buttons for agent instances
+      // The picker contains plus/minus buttons for agent instances
       // User interaction tested at integration level
     });
   });
@@ -459,9 +458,10 @@ describe('M8: Draft Card Component Tests', () => {
 
       fireEvent(textarea, enterEvent);
 
-      // Enter submission handled by onPromptKeyDown in DraftCardState
-      // Verification: onPromptKeyDown should be called (mocked)
-      expect(mocks.onPromptKeyDown).toHaveBeenCalled();
+      // The composer's one field (ComposerField) launches on Enter
+      // (WAC-AREQ1): the draft's submit, not a keydown handler of its own.
+      expect(mocks.submit).toHaveBeenCalled();
+      expect(mocks.onPromptKeyDown).not.toHaveBeenCalled();
     });
 
     it('test_draft_card_shift_enter_new_line', () => {
@@ -576,7 +576,8 @@ describe('M8: Draft Card Component Tests', () => {
 
       // Button should be disabled when prompt or agents missing
       expect(goButton.disabled).toBe(true);
-      expect(goButton.classList.contains('cursor-not-allowed')).toBe(true);
+      // The shared primary: its disabled look (and not-allowed cursor) is .btn's.
+      expect(goButton.classList.contains('btn-primary')).toBe(true);
     });
   });
 
@@ -655,9 +656,9 @@ describe('M8: Draft Card Component Tests', () => {
       render(() => <DraftTaskCard draft={draft} />);
 
       const card = screen.getByTestId('draft-task-card');
-      // The compact look on the session cards' surface (one card family),
-      // named for assistive technology now that the legend on its border is gone.
-      expect(card.classList.contains('bg-surface-elevated')).toBe(true);
+      // The compact look: the launcher is an input (the input fill), named for
+      // assistive technology now that the legend on its border is gone.
+      expect(card.classList.contains('bg-surface-input')).toBe(true);
       expect(card.getAttribute('aria-label')).toBe('New task');
       // The prompt, then a divided toolbar below it.
       const toolbar = card.querySelector('.border-t');
@@ -678,7 +679,7 @@ describe('M8: Draft Card Component Tests', () => {
 
   describe('Visual Selection Styling', () => {
     it('test_draft_card_keyboard_selected_cyan_border', () => {
-      // Verifies cyan/brand border and ring when keyboard-selected (dark theme)
+      // Verifies the brand border and left bar when keyboard-selected (dark theme)
       const draft = createDraft();
       setupMocks({ drafts: [draft], keyboardSelectedIndex: 0 });
 
@@ -686,9 +687,9 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When selected: the selected session card's brand border and ring
+      // When selected: the selected session card's brand border and left bar
       expect(card.classList.contains('border-brand')).toBe(true);
-      expect(card.classList.contains('ring-1')).toBe(true);
+      expect(card.classList.contains('shadow-[inset_3px_0_0_var(--brand-primary)]')).toBe(true);
     });
 
     it('test_draft_card_keyboard_not_selected_dark_background', () => {
@@ -700,10 +701,15 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When not selected: the card surface inside a >= 3:1 edge, no ring
-      expect(card.classList.contains('bg-surface-elevated')).toBe(true);
+      // When not selected: the launcher is the page's main input, as the task
+      // composer — the input fill inside the control edge, no ring (the one
+      // strong frame: its selects and buttons are ghosts).
+      expect(card.classList.contains('bg-surface-input')).toBe(true);
       expect(card.classList.contains('border-bdr-interactive')).toBe(true);
       expect(card.classList.contains('ring-1')).toBe(false);
+      for (const select of card.querySelectorAll('[data-testid$="-selector"]')) {
+        expect(select.closest('.border-bdr-interactive'), 'a ghost select').toBe(card);
+      }
     });
   });
 });

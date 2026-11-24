@@ -14,7 +14,11 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { TokenUsageVM, DEFAULT_MAX_TOKENS, type TurnCompleteTokenData } from '../token-usage-vm';
+import {
+  TokenUsageVM,
+  DEFAULT_MAX_TOKENS,
+  type TurnCompleteTokenData,
+} from '@agent-harbor/webui-shared/viewmodel/token-usage-vm';
 
 // =============================================================================
 // Test Helpers

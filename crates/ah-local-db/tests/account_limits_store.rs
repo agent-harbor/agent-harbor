@@ -3574,6 +3574,7 @@ async fn push_members(
                 facts,
                 roster,
                 device_status: status,
+                bindings: &[],
                 device_id: device,
             },
             now,
@@ -4057,4 +4058,212 @@ fn test_the_spec_documents_the_tested_counting_queries() {
             "the spec does not contain the tested query: {query}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The latest binding per account (milestone EWS10)
+// ---------------------------------------------------------------------------
+
+/// The migration that adds `account_limit_latest_bindings` (milestone EWS10).
+const LATEST_BINDINGS_VERSION: i64 = 20261124000100;
+
+fn binding(
+    account_id: &str,
+    reason: &str,
+    decided: bool,
+    at_ms: i64,
+) -> ah_local_db::LatestBindingRow {
+    ah_local_db::LatestBindingRow {
+        account_id: account_id.to_string(),
+        reason: reason.to_string(),
+        reset_ordering_decided: decided,
+        at_ms,
+        device_id: "proxy:ews10-token-fixture".to_string(),
+        received_at_ms: 0,
+    }
+}
+
+/// The stored rows of `org`, as `(account, reason, decided, at_ms)`.
+async fn stored_bindings(
+    store: &AccountLimitStore<'_>,
+    org: &str,
+) -> Vec<(String, String, bool, i64)> {
+    store
+        .latest_bindings(org, None)
+        .await
+        .expect("read the bindings")
+        .into_iter()
+        .map(|row| {
+            (
+                row.account_id,
+                row.reason,
+                row.reset_ordering_decided,
+                row.at_ms,
+            )
+        })
+        .collect()
+}
+
+async fn exercise_latest_bindings(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-ews10");
+    let (a, b) = ("claude:account-A", "codex:account-B");
+
+    // First record: inserted.
+    assert!(
+        store
+            .upsert_latest_binding(&org, &binding(a, "policy", true, NOW), NOW)
+            .await
+            .expect("A1")
+    );
+    // Newer: replaces the row whole.
+    assert!(
+        store
+            .upsert_latest_binding(&org, &binding(a, "load_fallback", false, NOW + 10), NOW + 1)
+            .await
+            .expect("A2")
+    );
+    // Older: no-op.
+    assert!(
+        !store
+            .upsert_latest_binding(&org, &binding(a, "only_account", true, NOW + 5), NOW + 2)
+            .await
+            .expect("A older")
+    );
+    // Equal `at_ms`, different content: no-op (the first stored stays).
+    assert!(
+        !store
+            .upsert_latest_binding(&org, &binding(a, "policy", true, NOW + 10), NOW + 3)
+            .await
+            .expect("A equal")
+    );
+    // An exact replay: no-op.
+    assert!(
+        !store
+            .upsert_latest_binding(&org, &binding(a, "load_fallback", false, NOW + 10), NOW + 4)
+            .await
+            .expect("A replay")
+    );
+    // Through a batch, in the batch's transaction: B inserted, A older ignored.
+    let members = [
+        binding(b, "policy", true, NOW + 20),
+        binding(a, "policy", true, NOW + 1),
+    ];
+    store
+        .record_batch_with(
+            &org,
+            &[],
+            None,
+            ah_local_db::BatchMembers {
+                bindings: &members,
+                device_id: "proxy:ews10-token-fixture",
+                ..Default::default()
+            },
+            NOW + 5,
+        )
+        .await
+        .expect("a batch of bindings");
+    let rows = stored_bindings(&store, &org).await;
+    log.record(format!("bindings: {rows:?}"));
+    assert_eq!(
+        rows,
+        vec![
+            (a.to_string(), "load_fallback".to_string(), false, NOW + 10),
+            (b.to_string(), "policy".to_string(), true, NOW + 20),
+        ],
+        "one row per account, the newest at_ms"
+    );
+    // One account's read, and the device and receipt time stored.
+    let only_b = store.latest_bindings(&org, Some(b)).await.expect("B");
+    assert_eq!(only_b.len(), 1);
+    assert_eq!(only_b[0].device_id, "proxy:ews10-token-fixture");
+    assert_eq!(only_b[0].received_at_ms, NOW + 5);
+    // Another organization sees none of it.
+    assert!(
+        store
+            .latest_bindings(&fresh("org-other"), None)
+            .await
+            .expect("other")
+            .is_empty()
+    );
+    // A reason outside the column's bounds is refused before it is written.
+    assert!(
+        store
+            .upsert_latest_binding(&org, &binding(a, "", true, NOW + 99), NOW)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .upsert_latest_binding(&org, &binding(a, &"x".repeat(65), true, NOW + 99), NOW)
+            .await
+            .is_err()
+    );
+    // No history row was written by any of it.
+    assert_eq!(history_rows(db, &org, "proxy:ews10-token-fixture").await, 0);
+}
+
+/// EWS10: the binding table keeps one row per account; a newer `at_ms`
+/// replaces it, an older or equal one (a replay) changes nothing, alone or in
+/// a batch, and an organization sees only its own rows.
+#[tokio::test]
+async fn test_ews10_latest_bindings_keep_the_newest_on_both_backends() {
+    let mut log = TestLog::new("account-limits-ews10-latest-bindings");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_latest_bindings(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_latest_bindings(&mut log, &postgres).await;
+}
+
+async fn exercise_latest_bindings_migration(
+    log: &mut TestLog,
+    pool: &sqlx::AnyPool,
+    backend: Backend,
+) {
+    let migrator = match backend {
+        Backend::Sqlite => &ah_local_db::migrations::SQLITE_MIGRATOR,
+        Backend::Postgres => &ah_local_db::migrations::POSTGRES_MIGRATOR,
+    };
+    let table = "account_limit_latest_bindings";
+    apply_below(pool, migrator, LATEST_BINDINGS_VERSION).await;
+    assert!(!table_exists(pool, backend, table).await, "absent before");
+    // A reader on the older schema reads no binding rather than failing.
+    assert!(
+        AccountLimitStore::new(pool)
+            .latest_bindings("org", None)
+            .await
+            .expect("no table")
+            .is_empty()
+    );
+    apply_version(pool, migrator, LATEST_BINDINGS_VERSION, false).await;
+    assert!(table_exists(pool, backend, table).await, "present after up");
+    apply_version(pool, migrator, LATEST_BINDINGS_VERSION, true).await;
+    assert!(
+        !table_exists(pool, backend, table).await,
+        "absent after down"
+    );
+    apply_version(pool, migrator, LATEST_BINDINGS_VERSION, false).await;
+    assert!(
+        table_exists(pool, backend, table).await,
+        "present after up again"
+    );
+    log.record(format!(
+        "{backend:?}: the binding migration applies and rolls back"
+    ));
+}
+
+/// EWS10: the binding migration applies, rolls back and applies again on
+/// both backends; before it, the store reads no binding.
+#[tokio::test]
+async fn test_ews10_latest_bindings_migration_applies_and_rolls_back_on_both_backends() {
+    let mut log = TestLog::new("account-limits-ews10-binding-migration");
+    sqlx::any::install_default_drivers();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = fresh_sqlite_pool(&dir.path().join("previous-head.db")).await;
+    exercise_latest_bindings_migration(&mut log, &sqlite, Backend::Sqlite).await;
+    sqlite.close().await;
+    let postgres = FreshPostgres::create().await;
+    exercise_latest_bindings_migration(&mut log, &postgres.pool, Backend::Postgres).await;
+    postgres.drop_database().await;
 }

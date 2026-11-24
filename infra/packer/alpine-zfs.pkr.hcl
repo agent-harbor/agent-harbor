@@ -91,9 +91,9 @@ source "qemu" "alpine-zfs" {
   headless         = var.headless
 
   # Disk format: QCOW2 (primary output).
-  format           = "qcow2"
-  disk_interface   = "virtio"
-  accelerator      = "kvm"
+  format         = "qcow2"
+  disk_interface = "virtio"
+  accelerator    = "kvm"
 
   # HTTP server for the Alpine answers file.
   http_directory = "${path.root}/http"
@@ -157,6 +157,10 @@ build {
 
   sources = ["source.qemu.alpine-zfs"]
 
+  # Each execute_command starts with {{ .Vars }}: Packer passes a
+  # provisioner's environment_vars to the script only through it
+  # (https://developer.hashicorp.com/packer/docs/provisioners/shell#execute_command).
+
   # --- Pre-build: create the ZFS data disk ---
   # This must exist before the QEMU VM starts.
   provisioner "shell-local" {
@@ -181,7 +185,7 @@ build {
       "AH_ZFS_DISK=${var.zfs_disk_device}",
       "AH_ZFS_POOL_NAME=${var.zfs_pool_name}",
     ]
-    execute_command = "sudo -E sh '{{ .Path }}'"
+    execute_command = "{{ .Vars }} sudo -E sh '{{ .Path }}'"
   }
 
   # --- Install Agent Harbor ---
@@ -191,19 +195,19 @@ build {
       "AH_VERSION=${var.ah_version}",
       "AH_INSTALL_FLAGS=${var.ah_install_flags}",
     ]
-    execute_command = "sudo -E sh '{{ .Path }}'"
+    execute_command = "{{ .Vars }} sudo -E sh '{{ .Path }}'"
   }
 
   # --- Harden SSH ---
   provisioner "shell" {
     script          = "${path.root}/scripts/harden-ssh.sh"
-    execute_command = "sudo -E sh '{{ .Path }}'"
+    execute_command = "{{ .Vars }} sudo -E sh '{{ .Path }}'"
   }
 
   # --- Cleanup ---
   provisioner "shell" {
     script          = "${path.root}/scripts/cleanup.sh"
-    execute_command = "sudo -E sh '{{ .Path }}'"
+    execute_command = "{{ .Vars }} sudo -E sh '{{ .Path }}'"
   }
 
   # --- Post-processors: convert to multiple formats ---

@@ -21,6 +21,8 @@ import { appendFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cleanup, render, waitFor } from '@solidjs/testing-library';
+import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
+import { MetaProvider } from '@solidjs/meta';
 import type { JSX } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderWeb } from '../../../../../js-libs/plugin-host/plugins/promotion-monitor/render-web.mjs';
@@ -35,7 +37,7 @@ import * as inContextStories from './PromotionInContext.stories';
 import * as tuiStories from './PromotionTui.stories';
 import * as inboxStories from './PromotionInbox.stories';
 import { HIDE_CURSOR } from './PromotionTuiBand';
-import { hostCards } from './PromotionInboxCards';
+import { hostCards } from '~/stand-ins/plugins';
 import type { PanelState } from './fixtures';
 
 // Rendering 83- and 166-row panels under jsdom takes seconds on a loaded host.
@@ -106,7 +108,17 @@ function mountStory<A>(
 ): { args: A; container: HTMLElement } {
   const args = { ...meta.args, ...story.args } as A;
   const draw = story.render ?? meta.render ?? ((a: A) => meta.component!(a));
-  const { container } = render(() => draw(args, {}));
+  // The router and head a page story's app frame expects (Storybook's global
+  // decorators supply them there).
+  const history = createMemoryHistory();
+  history.set({ value: '/analytics' });
+  const { container } = render(() => (
+    <MetaProvider>
+      <MemoryRouter history={history}>
+        <Route path="*" component={() => draw(args, {})} />
+      </MemoryRouter>
+    </MetaProvider>
+  ));
   return { args, container };
 }
 
@@ -175,13 +187,17 @@ describe("promotion-monitor stories render the plugin's own output", () => {
 
   it.each(inContext)(
     'on the Analytics screen %s: the real tiles, and the box holds the frame',
-    (key, story) => {
+    async (key, story) => {
       const { args, container } = mountStory<Partial<PanelArgs>>(inContextStories.default, story);
-      expect(container.querySelector('[data-testid="analytics-screen"]')).not.toBeNull();
+      // The page reads its rollup through the ViewModel's services, then draws.
+      await waitFor(() =>
+        expect(container.querySelector('[data-testid="analytics-screen"]')).not.toBeNull(),
+      );
       expect(container.querySelector('[data-testid="analytics-halts-total"]')!.textContent).toBe(
         '23',
       );
       if (args.state) {
+        await waitFor(() => expect(container.querySelector('.ah-plugin-box')).not.toBeNull());
         expectBoxHoldsFrame(key, container, args as PanelArgs);
       } else {
         expect(container.querySelector('.ah-plugin-box')).toBeNull();

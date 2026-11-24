@@ -12,7 +12,9 @@
 
 import { createSignal, Show, For, onMount, createMemo } from 'solid-js';
 import type { AuditLogEntry, AuditLogQuery, AuditLogResponse } from '~/services/admin/types';
-import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { AdminApiError } from '~/services/admin/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { useAdminApi } from '~/services/admin/context';
 
 export interface AuditLogViewerProps {
   /** Optional tenant ID to pre-filter */
@@ -24,16 +26,18 @@ export interface AuditLogViewerProps {
 /**
  * Event type badge colors.
  */
+/** Each event type's tone of the one `.chip` (app.css). */
 const EVENT_TYPE_COLORS: Record<string, string> = {
-  fs_access_decision: 'bg-brand/20 text-brand',
-  api_call: 'bg-green-900/30 text-green-400',
-  login: 'bg-purple-900/30 text-purple-400',
-  logout: 'bg-surface-hover text-primary',
-  permission_change: 'bg-yellow-900/30 text-yellow-400',
-  default: 'bg-surface-hover text-primary',
+  fs_access_decision: 'chip-brand',
+  api_call: 'chip-success',
+  login: 'chip-queued',
+  logout: 'chip-neutral',
+  permission_change: 'chip-waiting',
+  default: 'chip-neutral',
 };
 
 export function AuditLogViewer(props: AuditLogViewerProps) {
+  const api = useAdminApi();
   const [entries, setEntries] = createSignal<AuditLogEntry[]>(props.initialData?.entries ?? []);
   const [total, setTotal] = createSignal(props.initialData?.total ?? 0);
   const [loading, setLoading] = createSignal(!props.initialData);
@@ -89,7 +93,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
     setError(null);
 
     try {
-      const response = await adminApiClient.queryAuditLogs(buildQuery());
+      const response = await api.queryAuditLogs(buildQuery());
       setEntries(response.entries);
       setTotal(response.total);
     } catch (err) {
@@ -180,7 +184,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
     // Access 'default' using bracket notation since it comes from index signature
     const defaultColor = EVENT_TYPE_COLORS['default'];
     // Both color and defaultColor could be undefined due to index signature, but we know 'default' exists
-    return color ?? defaultColor ?? 'bg-surface-hover text-primary';
+    return color ?? defaultColor ?? 'chip-neutral';
   }
 
   /**
@@ -196,7 +200,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       query.limit = 1000;
       query.offset = 0;
 
-      const response = await adminApiClient.queryAuditLogs(query);
+      const response = await api.queryAuditLogs(query);
 
       // Build CSV content
       const headers = [
@@ -268,9 +272,9 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-medium text-heading">Audit Logs</h2>
+          <h2 class="text-xl font-semibold text-heading">Security and admin events</h2>
           <p class="mt-1 text-sm text-secondary">
-            View and filter security and access events across tenants.
+            Review security events, access decisions, and administrative actions across all tenants.
           </p>
         </div>
         <button
@@ -298,7 +302,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       </div>
 
       {/* Filters */}
-      <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-4">
+      <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-4`}>
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {/* Tenant Filter */}
           <Show when={!props.tenantId}>
@@ -424,7 +428,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}
@@ -448,7 +452,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
       {/* Audit Log Table */}
       <Show when={!loading() && entries().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-bdr-subtle bg-surface-overlay">
+        <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
           <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>
@@ -492,16 +496,14 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 {entry => (
                   <>
                     <tr
-                      class={`cursor-pointer hover:bg-surface-hover/50 ${!entry.allowed ? 'bg-red-900/10' : ''}`}
+                      class={`cursor-pointer hover:bg-surface-hover/50 ${!entry.allowed ? 'bg-status-error/5' : ''}`}
                       onClick={() => toggleExpand(entry.id)}
                     >
                       <td class="whitespace-nowrap px-4 py-3 text-sm text-secondary">
                         {formatTimestamp(entry.timestamp)}
                       </td>
                       <td class="whitespace-nowrap px-4 py-3">
-                        <span
-                          class={`inline-flex rounded-full px-2 py-1 text-xs font-semibold ${getEventTypeColor(entry.event_type)}`}
-                        >
+                        <span class={`chip ${getEventTypeColor(entry.event_type)}`}>
                           {entry.event_type}
                         </span>
                       </td>
@@ -517,13 +519,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                         {entry.operation}
                       </td>
                       <td class="whitespace-nowrap px-4 py-3">
-                        <span
-                          class={`inline-flex rounded-full px-2 py-1 text-xs font-semibold ${
-                            entry.allowed
-                              ? 'bg-green-900/30 text-green-400'
-                              : 'bg-red-900/30 text-red-400'
-                          }`}
-                        >
+                        <span class={`chip ${entry.allowed ? 'chip-success' : 'chip-error'}`}>
                           {entry.allowed ? 'Allowed' : 'Denied'}
                         </span>
                       </td>

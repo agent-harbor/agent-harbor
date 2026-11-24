@@ -17,7 +17,9 @@ import type {
   SupportTicketPriority,
   SupportTicketCategory,
 } from '~/services/portal/types';
-import { portalApiClient, PortalApiError } from '~/services/portal/api';
+import { PortalApiError } from '~/services/portal/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { usePortalApi } from '~/services/portal/context';
 
 export interface SupportTicketFormProps {
   /** Callback when ticket is successfully submitted */
@@ -47,6 +49,7 @@ const CATEGORY_OPTIONS: { value: SupportTicketCategory; label: string }[] = [
 ];
 
 export function SupportTicketForm(props: SupportTicketFormProps) {
+  const api = usePortalApi();
   const [subject, setSubject] = createSignal('');
   const [description, setDescription] = createSignal('');
   const [priority, setPriority] = createSignal<SupportTicketPriority>('medium');
@@ -91,7 +94,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
         request.contact_email = email;
       }
 
-      const response = await portalApiClient.submitSupportTicket(request);
+      const response = await api.submitSupportTicket(request);
 
       setSuccess(response);
       props.onSuccess?.(response);
@@ -122,10 +125,10 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
   }
 
   return (
-    <div class="space-y-6">
+    <div class="max-w-2xl space-y-6">
       {/* Header */}
       <div>
-        <h1 class="text-xl font-medium text-heading">Contact Support</h1>
+        <h2 class="text-xl font-semibold text-heading">Contact Support</h2>
         <p class="mt-1 text-sm text-muted">
           Submit a support ticket and we'll get back to you as soon as possible.
         </p>
@@ -197,8 +200,8 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
 
       {/* Support Form */}
       <Show when={!success()}>
-        <form onSubmit={handleSubmit} class="max-w-2xl space-y-6">
-          <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
+        <form onSubmit={handleSubmit} class="space-y-6">
+          <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
             {/* Subject */}
             <div>
               <label for="subject" class="block text-sm font-medium text-primary">
@@ -330,7 +333,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
           <div class="flex justify-end">
             <button type="submit" disabled={submitting()} class="btn btn-primary">
               <Show when={submitting()}>
-                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
               </Show>
               {submitting() ? 'Submitting...' : 'Submit Ticket'}
             </button>
@@ -339,7 +342,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       </Show>
 
       {/* Help Section */}
-      <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
+      <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
         <h2 class="text-lg font-medium text-heading">Need Immediate Help?</h2>
         <div class="mt-4 space-y-4">
           <div class="flex items-start space-x-3">

@@ -7,7 +7,7 @@
  * and delivery settings.
  */
 
-import { Show, For, createMemo, createResource, createSignal } from 'solid-js';
+import { Show, For, createMemo, createResource, createSignal, onCleanup } from 'solid-js';
 
 import { FieldRow, INPUT_BASE, SECTION_LABEL, SELECT, TEXT_INPUT } from './FieldRow.js';
 import { SchedulingSubSection } from './SchedulingSubSection.js';
@@ -39,6 +39,11 @@ import type {
 export interface LaunchFleetSource {
   servers: FleetServer[];
   loadExecutors: (server: string) => Promise<FleetExecutor[]>;
+  /**
+   * Why the connected servers could not be read (POP-29's designed error
+   * state); absent when they were. The section still offers this machine.
+   */
+  error?: string;
 }
 
 /**
@@ -131,7 +136,7 @@ export interface LaunchOptionsModalProps {
    * is enabled.  Bound to the scheduled-tasks creation REST path; falls back
    * to =onApply= for the standard launch path.
    */
-  onSchedule?: (options: LaunchOptions) => void;
+  onSchedule?: (options: LaunchOptions) => void | Promise<void>;
   /**
    * Session-affecting Extras offered as per-task toggles (EX13/EX17). Absent /
    * empty degrades gracefully — the Extras section is simply not rendered. The
@@ -157,10 +162,22 @@ export interface LaunchOptionsModalProps {
   sendTo?: LaunchSendToSource;
 }
 
+/**
+ * The Scheduling section of a launch (POP-29; specs/WebUI-PRD.md § Scheduling
+ * sub-section): its ViewModel and what **Schedule** does. A rejected promise
+ * keeps the dialog open with the reason under the section.
+ */
+export interface LaunchSchedulingSource {
+  vm: SchedulingVM;
+  onSchedule: (options: LaunchOptions) => void | Promise<void>;
+}
+
 /** One destination the Send to section offers. */
 export interface LaunchSendToChoice {
   value: string;
   label: string;
+  /** The segment's text when the label is long ("Auto"); the label is its tooltip. */
+  short?: string;
 }
 
 export interface LaunchSendToSource {
@@ -171,6 +188,48 @@ export interface LaunchSendToSource {
   models?: string[];
   /** The model selected when the dialog opens; empty for the default. */
   initialModel?: string;
+  /**
+   * What a **Coding task** needs (WHOME-AREQ4: "the agents, repository and
+   * branch of a coding task"). Absent: the dialog says a coding task cannot be
+   * launched from here.
+   */
+  codingTask?: LaunchCodingTaskSource;
+  /** The coding task chosen earlier, when the dialog is opened again. */
+  initialCodingTask?: LaunchCodingTaskChoice;
+}
+
+/** The Send to value that is a coding task: Account, Fleet and Scheduling apply to it. */
+export const CODING_TASK_SEND_TO = 'coding-task';
+
+/** A repository a coding task may run in; `id` `none` is a task with no repository. */
+export interface LaunchRepositoryChoice {
+  id: string;
+  name: string;
+  /** The Git URL the task request carries; absent for `none`. */
+  url?: string;
+  /** Offered as the branch when the operator types none. */
+  defaultBranch?: string;
+}
+
+/** The repository id of a task that runs in no repository. */
+export const NO_REPOSITORY_ID = 'none';
+
+export interface LaunchCodingTaskSource {
+  /** The agent types offered, the catalog's order (the first is the default). */
+  agents: string[];
+  /** The repositories offered; "No repository" is always offered first. */
+  repositories: LaunchRepositoryChoice[];
+  /** The account picker's items for `agent` in `repoUrl` (WPAR-AREQ4); absent: no Account row. */
+  loadAccounts?: (agent: string, repoUrl?: string) => Promise<AccountPickerItems>;
+}
+
+/** The coding task the dialog chose. */
+export interface LaunchCodingTaskChoice {
+  agent: string;
+  /** A {@link LaunchRepositoryChoice} id. */
+  repository: string;
+  /** Empty: the repository's default branch. */
+  branch: string;
 }
 
 export interface LaunchOptions {
@@ -207,6 +266,8 @@ export interface LaunchOptions {
   sendTo?: string;
   /** The model chosen for the message; empty for the default. */
   sendToModel?: string;
+  /** The coding task's agent, repository and branch, when Send to is a coding task. */
+  codingTask?: LaunchCodingTaskChoice;
 }
 
 const DEFAULT_OPTIONS: LaunchOptions = {
@@ -293,6 +354,25 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   const [sendTo, setSendTo] = createSignal(props.sendTo?.initial ?? '');
   const [sendToModel, setSendToModel] = createSignal(props.sendTo?.initialModel ?? '');
 
+  // WHOME-AREQ4: the coding task's agent, repository and branch.
+  const codingSource = () => props.sendTo?.codingTask;
+  const [codingAgent, setCodingAgent] = createSignal(
+    props.sendTo?.initialCodingTask?.agent ?? props.sendTo?.codingTask?.agents[0] ?? '',
+  );
+  const [codingRepository, setCodingRepository] = createSignal(
+    props.sendTo?.initialCodingTask?.repository ?? NO_REPOSITORY_ID,
+  );
+  const [codingBranch, setCodingBranch] = createSignal(
+    props.sendTo?.initialCodingTask?.branch ?? '',
+  );
+  const codingRepositories = (): LaunchRepositoryChoice[] => [
+    { id: NO_REPOSITORY_ID, name: 'No repository' },
+    ...(codingSource()?.repositories ?? []).filter(repo => repo.id !== NO_REPOSITORY_ID),
+  ];
+  const chosenRepository = () => codingRepositories().find(repo => repo.id === codingRepository());
+  /** Account, Fleet and Scheduling apply to a task: the dashboard's draft, or Send to a coding task. */
+  const appliesToTask = () => !props.sendTo || sendTo() === CODING_TASK_SEND_TO;
+
   const updateOption = <K extends keyof LaunchOptions>(key: K, value: LaunchOptions[K]) => {
     setOptions(prev => ({ ...prev, [key]: value }));
   };
@@ -344,7 +424,19 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
 
   // WPAR-AREQ4: one Account row per agent of the draft. A choice is kept while
   // the agent at its position is unchanged; otherwise the row is on its default.
-  const accountAgents = () => props.accounts?.agents ?? [];
+  const accountAgents = (): string[] => {
+    if (props.accounts) return props.accounts.agents;
+    // On the home page the coding task's one agent has the one Account row.
+    if (props.sendTo && sendTo() === CODING_TASK_SEND_TO && codingSource()?.loadAccounts) {
+      return codingAgent() ? [codingAgent()] : [];
+    }
+    return [];
+  };
+  const loadAccountItems = (agent: string): Promise<AccountPickerItems> | undefined => {
+    if (props.accounts) return props.accounts.load(agent);
+    const load = codingSource()?.loadAccounts;
+    return load?.(agent, chosenRepository()?.url);
+  };
   const [storedAccountChoices, setStoredAccountChoices] = createSignal<LaunchAccountChoice[]>([]);
   const accountChoices = createMemo((): LaunchAccountChoice[] =>
     accountAgents().map((agent, index) => {
@@ -369,9 +461,8 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   };
 
   const openAccountPicker = (row: number) => {
-    const source = props.accounts;
     const entry = accountChoices()[row];
-    if (!source || !entry) return;
+    if (!entry) return;
     const generation = ++accountPickerGeneration;
     const vm = new AccountPickerVM({
       agent: entry.agent,
@@ -387,7 +478,9 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
       onClose: () => closeAccountPicker(row),
     });
     setAccountPicker({ row, vm });
-    source.load(entry.agent).then(
+    const pending = loadAccountItems(entry.agent);
+    if (!pending) return;
+    pending.then(
       items => {
         if (generation === accountPickerGeneration) vm.setItems(items);
       },
@@ -404,13 +497,16 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     props.schedulingVM?.enabled ?? false,
   );
   if (props.schedulingVM) {
+    // The VM outlives the dialog (the draft card keeps it), so the dialog
+    // unsubscribes when it is disposed.
     const unsubscribe = props.schedulingVM.subscribe(state => setSchedulingEnabled(state.enabled));
-    // SolidJS components keep their effect graph alive until the parent
-    // disposes them; the modal mounts/unmounts via <Show>, so the unsubscribe
-    // happens implicitly when the closure drops.  Stash on a stable handle for
-    // future cleanup wiring.
-    void unsubscribe;
+    onCleanup(unsubscribe);
   }
+
+  const scheduling = () => schedulingEnabled() && appliesToTask();
+
+  const [scheduleError, setScheduleError] = createSignal<string>();
+  const [scheduleBusy, setScheduleBusy] = createSignal(false);
 
   const handleApply = () => {
     // Fold the per-task Extras toggle state into the structured `extras` request
@@ -421,9 +517,36 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
       fleetRequires: options().fleetServer ? parseRequiredFeatures(requiresText()) : [],
       accountChoices: accountChoices(),
       ...(props.sendTo ? { sendTo: sendTo(), sendToModel: sendToModel() } : {}),
+      ...(props.sendTo && sendTo() === CODING_TASK_SEND_TO && codingSource()
+        ? {
+            codingTask: {
+              agent: codingAgent(),
+              repository: codingRepository(),
+              branch: codingBranch().trim(),
+            },
+          }
+        : {}),
     };
-    if (schedulingEnabled() && props.onSchedule) {
-      props.onSchedule(current);
+    if (scheduling() && props.onSchedule) {
+      if (scheduleBusy()) return;
+      setScheduleError(undefined);
+      const pending = props.onSchedule(current);
+      if (pending instanceof Promise) {
+        // The dialog stays open until the server keeps the scheduled task, and
+        // says why when it does not.
+        setScheduleBusy(true);
+        pending.then(
+          () => {
+            setScheduleBusy(false);
+            props.onClose();
+          },
+          (error: unknown) => {
+            setScheduleBusy(false);
+            setScheduleError(error instanceof Error ? error.message : String(error));
+          },
+        );
+        return;
+      }
     } else {
       props.onApply(current);
     }
@@ -439,11 +562,11 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
         bodyClass="grid grid-cols-1 gap-6 p-5 md:grid-cols-[minmax(0,1fr)_13rem]"
         footerStart={
           <>
-            <kbd class="font-semibold text-secondary">Enter</kbd> Apply
+            <kbd class="kbd">Enter</kbd> Apply
             <span class="mx-2">•</span>
-            <kbd class="font-semibold text-secondary">Esc</kbd> Cancel
+            <kbd class="kbd">Esc</kbd> Cancel
             <span class="mx-2">•</span>
-            <kbd class="font-semibold text-secondary">Space</kbd> Edit Value
+            <kbd class="kbd">Space</kbd> Edit Value
           </>
         }
         footer={
@@ -455,9 +578,11 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
               type="button"
               class="btn btn-primary"
               data-testid="launch-options-apply"
+              disabled={scheduleBusy()}
+              aria-busy={scheduleBusy() ? 'true' : undefined}
               onClick={() => handleApply()}
             >
-              {schedulingEnabled() ? 'Schedule' : 'Apply'}
+              {scheduling() ? 'Schedule' : 'Apply'}
             </button>
           </>
         }
@@ -469,14 +594,30 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             {source => (
               <OptionSection title="Send to">
                 <div class="space-y-3" data-testid="launch-send-to-section">
-                  <SelectOption
-                    label="Destination"
-                    value={sendTo()}
-                    options={source().choices.map(c => c.value)}
-                    labels={source().choices.map(c => c.label)}
-                    onChange={setSendTo}
-                    testId="launch-send-to"
-                  />
+                  {/* The destinations side by side, the shared segmented
+                      control (POP-29), the section's full width. */}
+                  <div
+                    class="segmented flex w-full"
+                    role="radiogroup"
+                    aria-label="Send to"
+                    data-testid="launch-send-to"
+                  >
+                    <For each={source().choices}>
+                      {choice => (
+                        <button
+                          type="button"
+                          role="radio"
+                          class="segmented-item"
+                          aria-checked={sendTo() === choice.value}
+                          title={choice.label}
+                          data-testid={`launch-send-to-${choice.value}`}
+                          onClick={() => setSendTo(choice.value)}
+                        >
+                          {choice.short ?? choice.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
                   <Show when={(source().models ?? []).length > 0}>
                     <SelectOption
                       label="Model"
@@ -486,6 +627,67 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                       onChange={setSendToModel}
                       testId="launch-send-to-model"
                     />
+                  </Show>
+                  <Show when={sendTo() === CODING_TASK_SEND_TO}>
+                    <Show
+                      when={source().codingTask}
+                      fallback={
+                        <p
+                          class="text-xs text-secondary"
+                          data-testid="launch-coding-task-unavailable"
+                        >
+                          A coding task cannot be launched from this page: no agent catalog was
+                          read. Use the dashboard's task card.
+                        </p>
+                      }
+                    >
+                      {coding => (
+                        <div class="space-y-3" data-testid="launch-coding-task">
+                          <Show
+                            when={coding().agents.length > 0}
+                            fallback={
+                              <p
+                                class="text-xs text-secondary"
+                                data-testid="launch-coding-task-no-agents"
+                              >
+                                No agent is configured on this server, so a coding task cannot
+                                start.
+                              </p>
+                            }
+                          >
+                            <SelectOption
+                              label="Agent"
+                              value={codingAgent()}
+                              options={coding().agents}
+                              labels={coding().agents}
+                              onChange={setCodingAgent}
+                              testId="launch-coding-agent"
+                            />
+                          </Show>
+                          <SelectOption
+                            label="Repository"
+                            value={codingRepository()}
+                            options={codingRepositories().map(repo => repo.id)}
+                            labels={codingRepositories().map(repo => repo.name)}
+                            onChange={setCodingRepository}
+                            testId="launch-coding-repository"
+                          />
+                          <Show when={codingRepository() !== NO_REPOSITORY_ID}>
+                            <FieldRow label="Branch">
+                              <input
+                                type="text"
+                                aria-label="Branch"
+                                data-testid="launch-coding-branch"
+                                value={codingBranch()}
+                                onInput={e => setCodingBranch(e.currentTarget.value)}
+                                placeholder={chosenRepository()?.defaultBranch ?? 'main'}
+                                class={TEXT_INPUT}
+                              />
+                            </FieldRow>
+                          </Show>
+                        </div>
+                      )}
+                    </Show>
                   </Show>
                 </div>
               </OptionSection>
@@ -546,7 +748,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             </Show>
           </OptionSection>
 
-          <Show when={accountAgents().length > 0}>
+          <Show when={appliesToTask() && accountAgents().length > 0}>
             {/* WPAR-AREQ4 / ACCP-AREQ2: one Account row per agent of the draft. */}
             <OptionSection title="Account">
               <div class="space-y-3" data-testid="launch-account-section">
@@ -573,8 +775,10 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             </OptionSection>
           </Show>
 
-          <Show when={fleetServers().length > 0}>
-            {/* Self-Hosted-Fleet M14: launch on a connected server. */}
+          <Show when={appliesToTask() && props.fleet}>
+            {/* Self-Hosted-Fleet M14: launch on a connected server. With none
+                connected (or the list unreadable) the section still says where
+                the task runs (POP-29's designed states). */}
             <OptionSection title="Fleet">
               <div class="space-y-3" data-testid="launch-fleet-section">
                 <FieldRow label="Run on">
@@ -583,6 +787,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                     aria-label="Run on"
                     value={options().fleetServer}
                     onChange={e => chooseFleetServer(e.currentTarget.value)}
+                    disabled={fleetServers().length === 0}
                     class={SELECT}
                   >
                     <option value="">This machine</option>
@@ -597,6 +802,23 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                     </For>
                   </select>
                 </FieldRow>
+                <Show when={props.fleet?.error}>
+                  {error => (
+                    <p
+                      class="text-xs text-status-error-text"
+                      role="alert"
+                      data-testid="launch-fleet-error"
+                    >
+                      The connected servers could not be read: {error()}. The task runs on this
+                      machine.
+                    </p>
+                  )}
+                </Show>
+                <Show when={!props.fleet?.error && fleetServers().length === 0}>
+                  <p class="text-xs text-secondary" data-testid="launch-fleet-none">
+                    No server is connected to this machine, so the task runs here.
+                  </p>
+                </Show>
                 <Show when={options().fleetServer}>
                   <FieldRow label="Executor">
                     <select
@@ -643,6 +865,23 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
               onChange={v => updateOption('deliveryMethod', v)}
             />
           </OptionSection>
+
+          <Show when={appliesToTask() && props.schedulingVM}>
+            {/* Phase S.8: cron + debounced /validate-schedule preview; POP-29
+                puts it after Task Management. */}
+            <SchedulingSubSection vm={props.schedulingVM!} />
+            <Show when={scheduleError()}>
+              {error => (
+                <p
+                  class="mt-2 text-xs text-status-error-text"
+                  role="alert"
+                  data-testid="launch-schedule-error"
+                >
+                  Not scheduled: {error()}
+                </p>
+              )}
+            </Show>
+          </Show>
 
           <Show when={offeredExtras().length > 0}>
             {/* EX13/EX17: per-task session-affecting Extras toggles. */}
@@ -713,11 +952,6 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
               </div>
             </OptionSection>
           </Show>
-
-          <Show when={props.schedulingVM}>
-            {/* Phase S.8: cron + debounced /validate-schedule preview. */}
-            <SchedulingSubSection vm={props.schedulingVM!} />
-          </Show>
         </div>
 
         {/* Right column - Launch shortcuts */}
@@ -735,7 +969,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
               {shortcut => (
                 <div class="flex items-center justify-between py-1">
                   <span class="text-sm text-primary">{shortcut.label}</span>
-                  <kbd class={KEYCAP}>{shortcut.key}</kbd>
+                  <kbd class="kbd">{shortcut.key}</kbd>
                 </div>
               )}
             </For>
@@ -754,7 +988,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                 {shortcut => (
                   <div class="flex items-center justify-between py-1">
                     <span class="text-sm text-primary">{shortcut.label}</span>
-                    <kbd class={KEYCAP}>{shortcut.key}</kbd>
+                    <kbd class="kbd">{shortcut.key}</kbd>
                   </div>
                 )}
               </For>
@@ -765,10 +999,6 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     </Show>
   );
 }
-
-/** A key in the shortcut lists, a keycap with a >= 3:1 edge. */
-const KEYCAP =
-  'min-w-6 rounded border border-bdr-interactive bg-surface-input px-1.5 py-0.5 text-center font-mono text-xs text-primary';
 
 function OptionSection(props: { title: string; children: any }) {
   return (

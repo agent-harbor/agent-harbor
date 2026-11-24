@@ -23,7 +23,7 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 import type { Workspace } from '@agent-harbor/rest-client';
 import { templateCatalog } from '~/test/fixtures/org-chart';
-import { standInIndexSummary } from '~/stories/fixtures/workspace-index';
+import { standInIndexSummary } from '~/stand-ins/workspace-index';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 
 // =============================================================================

@@ -15,6 +15,7 @@
 
 import { Title } from '@solidjs/meta';
 import { createSignal, Show } from 'solid-js';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export default function AdminSettingsPage() {
   const [saving, setSaving] = createSignal(false);
@@ -49,10 +50,10 @@ export default function AdminSettingsPage() {
     <>
       <Title>Settings - Agent Harbor Admin</Title>
 
-      <div class="space-y-6">
+      <div class="max-w-2xl space-y-6">
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-heading">Admin Settings</h1>
+          <h2 class="text-xl font-semibold text-heading">Admin Settings</h2>
           <p class="mt-1 text-sm text-secondary">
             Configure global admin preferences and default settings.
           </p>
@@ -70,7 +71,7 @@ export default function AdminSettingsPage() {
 
         <form onSubmit={handleSave} class="space-y-6">
           {/* Default Quotas Section */}
-          <div class="rounded-lg border border-bdr bg-surface-overlay p-6 shadow-sm">
+          <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
             <h2 class="text-lg font-medium text-heading">Default Quotas for New Tenants</h2>
             <p class="mt-1 text-sm text-secondary">
               These settings will be applied as defaults when creating new tenants.
@@ -105,7 +106,7 @@ export default function AdminSettingsPage() {
           </div>
 
           {/* Notification Preferences */}
-          <div class="rounded-lg border border-bdr bg-surface-overlay p-6 shadow-sm">
+          <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
             <h2 class="text-lg font-medium text-heading">Notification Preferences</h2>
             <p class="mt-1 text-sm text-secondary">
               Configure how you receive admin notifications.
@@ -158,7 +159,7 @@ export default function AdminSettingsPage() {
           </div>
 
           {/* Security Settings */}
-          <div class="rounded-lg border border-bdr bg-surface-overlay p-6 shadow-sm">
+          <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
             <h2 class="text-lg font-medium text-heading">Security Settings</h2>
             <p class="mt-1 text-sm text-secondary">Configure security-related preferences.</p>
 
@@ -239,7 +240,7 @@ export default function AdminSettingsPage() {
           <div class="flex justify-end">
             <button type="submit" disabled={saving()} class="btn btn-primary">
               <Show when={saving()}>
-                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
               </Show>
               {saving() ? 'Saving...' : 'Save Settings'}
             </button>

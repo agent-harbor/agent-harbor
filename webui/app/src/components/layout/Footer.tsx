@@ -35,10 +35,10 @@ import {
 } from '@agent-harbor/webui-shared/lib/popup-position';
 import { useLocation } from '@solidjs/router';
 
-import { useDrafts } from '../../contexts/DraftContext';
+import { BLANK_DRAFT, useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
 import { useTokenUsageContext } from '../../contexts/TokenUsageContext';
-import { keyLabel } from '../common/InboxNavigation';
+import { StatusBarInbox, keyLabel } from '../common/InboxNavigation';
 import { verbosityKeyLabel } from '../task-details/VerbosityControl';
 import {
   ShortcutButton,
@@ -65,7 +65,7 @@ export interface FooterProps {
 }
 
 /** The contexts the hints follow (the focused element's kind). */
-type FooterContext = 'draft-task' | 'task-feed' | 'default';
+type FooterContext = 'draft-task' | 'task-feed' | 'composer' | 'default';
 
 /** Whether the `keydown` asks for the full shortcut list: ⌘? / Ctrl+? (Shift+/ on most layouts). */
 const isAllShortcutsKey = (event: KeyboardEvent) =>
@@ -98,13 +98,7 @@ export const Footer = (props: FooterProps = {}) => {
       console.log('[Footer] New Task button clicked');
     }
 
-    const created = await createDraft({
-      prompt: '',
-      repo: { mode: 'none' },
-      agents: [],
-      runtime: { type: 'local' },
-      delivery: { mode: 'patch' },
-    });
+    const created = await createDraft(BLANK_DRAFT);
 
     if (!import.meta.env.PROD) {
       console.log('[Footer] Draft creation result:', created);
@@ -231,6 +225,11 @@ export const Footer = (props: FooterProps = {}) => {
 
   const footerContext = createMemo((): FooterContext => {
     const state = focusState();
+    // The instructions composer (ComposerField) on any page (WAC-AREQ1).
+    const target = focusTarget();
+    if (target?.isConnected && target.closest('[data-composer-field]')) {
+      return state.focusedElement === 'draft-textarea' ? 'draft-task' : 'composer';
+    }
 
     switch (state.focusedElement) {
       case 'draft-textarea':
@@ -250,6 +249,8 @@ export const Footer = (props: FooterProps = {}) => {
       }
       case 'task-feed':
         return 'View details';
+      case 'composer':
+        return focusTarget()?.closest('[data-send-and-stay]') ? 'Send and open' : 'Send';
       default:
         return 'Go';
     }
@@ -319,8 +320,29 @@ export const Footer = (props: FooterProps = {}) => {
       pressKey(document.body, { key: 'm', code: 'KeyM', ctrlKey: !isMac(), metaKey: isMac() }),
   };
 
+  // Ctrl+Enter / ⌘+Enter on the new-conversation page: send and stay (WHOME-AREQ10).
+  const sendAndStay: StatusBarShortcut = {
+    id: 'send-and-stay',
+    get keys() {
+      return `${modKey()}Enter`;
+    },
+    get ariaKeys() {
+      return `${modAria()}+Enter`;
+    },
+    label: 'Send and stay',
+    run: () => press({ key: 'Enter', code: 'Enter', ctrlKey: !isMac(), metaKey: isMac() })(),
+    enabled: () => !!focusTarget()?.closest('[data-send-and-stay]'),
+    keepsFocus: true,
+  };
+
   const contextHints = (context: FooterContext): StatusBarShortcut[] => {
     switch (context) {
+      case 'composer':
+        return [
+          enter(context),
+          ...(focusTarget()?.closest('[data-send-and-stay]') ? [sendAndStay] : []),
+          newline,
+        ];
       case 'task-feed':
         return [navigate, enter(context)];
       case 'draft-task':
@@ -349,6 +371,19 @@ export const Footer = (props: FooterProps = {}) => {
     {
       title: 'Draft',
       rows: contextHints('draft-task').map(({ keys, label }) => ({ keys, label })),
+    },
+    {
+      // The instructions composer on every page (WebUI-PRD "Task Launch Keyboard Shortcuts").
+      title: 'Composer',
+      rows: [
+        { keys: 'Enter', label: 'Send (with a completion menu open: insert the row)' },
+        { keys: sendAndStay.keys, label: 'Send and stay (new conversation page)' },
+        { keys: 'Shift+Enter', label: 'Insert newline' },
+        { keys: '↑ ↓', label: 'Choose a completion; in an empty composer, earlier prompts' },
+        { keys: 'Tab', label: 'Complete (shared part, then the shortest)' },
+        { keys: 'Esc', label: 'Close the completion menu' },
+        { keys: '@ / `', label: 'Complete files, workflows or commands, shell commands' },
+      ],
     },
     {
       title: 'Task page',
@@ -392,7 +427,7 @@ export const Footer = (props: FooterProps = {}) => {
       ref={footer}
       class={`
         flex h-8 min-w-0 flex-none flex-nowrap items-center gap-x-4 overflow-hidden whitespace-nowrap
-        border-t border-bdr-subtle bg-surface-section px-3 font-mono text-xs text-muted sm:px-4
+        border-t border-bdr-subtle bg-surface-chrome px-3 font-mono text-xs text-muted sm:px-4
       `}
       role="contentinfo"
       aria-label="Keyboard shortcuts"
@@ -400,13 +435,26 @@ export const Footer = (props: FooterProps = {}) => {
       data-page-bar={props.pageBar ? '' : undefined}
     >
       {/* Left: the global group. The inbox (the bell and Next in inbox) is the
-          page's bar's; it stays to the last as the window narrows. */}
+          page's bar's, or the footer's own on a page with no bar; it stays to
+          the last as the window narrows. */}
       <div
         role="toolbar"
         aria-label="Global shortcuts"
         class="flex h-full min-w-0 flex-none items-center gap-3"
         data-testid="app-footer-left"
       >
+        {/* A page with no bar of its own (Settings, Arena, Leaderboard...)
+            still has the inbox here, at the same place as on every other
+            page: no top bar carries inbox controls (one inbox, in the status
+            bar, on every page). */}
+        <Show when={!props.pageBar}>
+          <div
+            class="flex h-full flex-none items-center font-sans text-[11px]"
+            data-testid="app-footer-own-inbox"
+          >
+            <StatusBarInbox />
+          </div>
+        </Show>
         <div
           ref={element => props.inboxSlotRef?.(element)}
           class="flex h-full flex-none items-center font-sans empty:hidden"

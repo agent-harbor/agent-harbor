@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Spec approved 2026-11-23. M5 (AgentSoftware::Zcode + adapter) in progress, then M6 (ah zcode launcher); M1 PoC findings are recorded in the spec (§ Measured behaviour).
-  :last_updated: 2026-11-23
-  :current_milestone: M6
+  :next_steps: M5 (96b45a5bb4), M22 (63e596abe4) and M6 (56170d5b23) landed 2026-11-24, and M4 (session store format) with this change; next the remaining M1 captures (TUI screens and the AskUserQuestion picker, hooks, telemetry hosts) with the CLI rebuilt on nixos-ci-bare-001, M2 and the M8 SQLite session watcher.
+  :last_updated: 2026-11-24
+  :current_milestone: M1
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard Z.ai's first-party agent ZCode (`zcode`) as a native AgentSoftware::Zcode adapter at tier-1 parity (no ACP; Native TUI path); repair the OpenCode zai-coding-plan mapping alongside.
@@ -119,8 +119,8 @@
     - [ ] Confirm the wire protocol of the built-in Z.ai provider and of the membership gateway — a custom =anthropic-messages= provider is confirmed (=POST <baseUrl>/v1/messages=); the built-in Z.ai provider and the membership gateway need an account
     - [X] Confirm the output mapping table (text/json/stream-json; initial prompt into the TUI) — measured; the TUI takes no initial prompt
     - [ ] Capture TUI output (ANSI) incl. the AskUserQuestion picker and approval prompts
-    - [ ] Capture request fixtures (=tools.json=) for =agent-requests/zcode/4.0.0/=
-    - [ ] Dump the SQLite schema of a minimal session
+    - [X] Capture request fixtures (=tools.json=) — =agent-requests/zcode/0.18.0/= (the CLI's own version of tag =v4.0.0=), captured in M6 from a rebuild on nixos-ci-bare-001
+    - [X] Dump the SQLite schema of a minimal session (=docs/research/ZCode-Session-File-Format.md=)
     - [ ] Confirm user-scope hooks run without workspace trust; telemetry hosts contacted
 
 *** Verification
@@ -163,19 +163,19 @@
 
 ** M4: Session Store Format Documentation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] =docs/research/ZCode-Session-File-Format.md=: tables, IDs, message/tool rows, tool_use_id source
-    - [ ] Decide watcher source: read-only SQLite polling vs stream-json; WAL handling
-    - [ ] Trim feasibility on a backup copy, relaunch with =--resume=
+    - [X] =docs/research/ZCode-Session-File-Format.md=: tables, IDs, message/tool rows, tool_use_id source (a tool part's =callID= is the provider's =tool_use= id)
+    - [X] Decide watcher source: read-only SQLite polling (through SQLite, so WAL rows are seen) over stream-json, which only headless turns have; OpenCode's message/part shape, so the OpenCode SQLite watcher is the M8 starting point
+    - [X] Trim feasibility on a backup copy, relaunch with =--resume= — deleting trailing messages (parts cascade) and resuming the same id works; the deleted reply is absent from the provider history
 
 *** Verification
     - test_name: zcode_session_schema_documented
       description: Schema and example rows documented for the pinned version; a manual parse extracts messages and tool calls
-      status: pending
+      status: passing
       file: docs/research/ZCode-Session-File-Format.md
 
 ** M5: Core AgentExecutor Implementation
@@ -206,20 +206,33 @@
 
 ** M6: CLI Integration and Direct Launcher
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M5
    :END:
 
 *** Deliverables
-    - [ ] =ah agent start --agent zcode=, =ah zcode=, =--zcode-model=, =SessionFileAgent::Zcode=
-    - [ ] =recording_env_vars_for_agent= and monitoring wrap
-    - [ ] =tool_profiles.rs= mapping for ZCode tool names (from M1 fixtures)
+    - [X] =ah agent start --agent zcode=, =ah zcode=, =--zcode-model= (=has_direct_launcher()= true; =ah review --agent zcode= launches through =ah zcode=; the task executor runs =ah zcode …=)
+    - [X] =recording_env_vars_for_agent= (=AH_ZCODE_BINARY=, =ZCODE_HTTP_PROXY=, =ZCODE_AGENT_CA_CERT=) and monitoring wrap (the default recorded wrap; ZCode's own MITM routes are M17)
+    - [X] =tool_profiles.rs= mapping for ZCode tool names: =ZCODE_TOOLS= from the captured =agent-requests/zcode/0.18.0/tools.json=; Claude Code's argument mapping restricted to the tools ZCode declares (no =Grep=/=Glob=/=Task=/=WebSearch=)
+    - Deviations: =SessionFileAgent::Zcode= moves to M8, because a session-file agent needs its watcher; =--zcode-model= applies only with an =--llm-api= endpoint (the adapter writes the model into the provider file it creates for that endpoint) and is otherwise reported as unapplied until M18 projects accounts.
 
 *** Verification
     - test_name: test_all_agent_launchers_exist
       description: ah zcode is registered alongside the other direct launchers
-      status: pending
-      file: crates/ah-cli/tests/launcher_recording.rs
+      status: passing
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
+    - test_name: launcher_zcode_basic_scenario
+      description: ah zcode --non-interactive runs the real CLI against the scenario LLM mock; the scripted Read runs, the reply is printed and recorded, the store lands in the managed home
+      status: passing
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
+    - test_name: test_zcode_agent_request_fixture_matches_tool_profile
+      description: The capture is redacted, tools.json is canonical, and ZCODE_TOOLS equals its first-party tools
+      status: passing
+      file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
+    - test_name: test_tool_profiles_zcode_maps_onto_its_declared_tools
+      description: Scenario events map onto ZCode's declared tools in Claude Code's shapes; undeclared targets have no mapping
+      status: passing
+      file: crates/llm-api-proxy/src/scenario/tool_profiles.rs
 
 ** M7: ACP Test Infrastructure
    :PROPERTIES:
@@ -451,22 +464,22 @@
 
 ** M22: OpenCode zai-coding-plan Mapping Repair
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
    Independent of the native adapter (spec § OpenCode provider-mapping path).
 
 *** Deliverables
-    - [ ] =provider_env_keys=: =zai-coding-plan= / =zai= → =ZHIPU_API_KEY=
-    - [ ] Pinned model for =zai-coding-plan= in =native_model_policy=
-    - [ ] Decide whether to add a China plan (=zhipuai-coding-plan=, open.bigmodel.cn) =KeyPlan=
-    - [ ] Regression test: a launched =zai-coding-plan= account resolves a provider and model in OpenCode
+    - [X] =provider_env_keys=: =zai-coding-plan= / =zai= → =ZHIPU_API_KEY= (also counted by =launch_has_provider_credential=, and blanked beside a held =zai-coding-plan= account)
+    - [X] Pinned model for =zai-coding-plan= / =zai= in =native_model_policy= (=model_defaults::ZAI=)
+    - [X] Decide whether to add a China plan (=zhipuai-coding-plan=, open.bigmodel.cn) =KeyPlan= — decided: not now. Onboarding has no BigModel key route and the models.dev entry's key variable is unverified; revisit with M18 (credentials parity), where ZCode's own =bigmodel= login brings the mainland account anyway
+    - [X] Regression test: a launched =zai-coding-plan= account resolves a provider and model in OpenCode
 
 *** Verification
     - test_name: opencode_zai_coding_plan_account_resolves
       description: A launched zai-coding-plan account resolves provider and model in OpenCode
-      status: pending
+      status: passing
       file: crates/ah-agents/src/opencode.rs
 
 ** M16: Documentation and Campaign Sign-off

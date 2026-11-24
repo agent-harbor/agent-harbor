@@ -19,7 +19,7 @@ import {
   type OpenIdeTaskLinkInput,
   type OpenIdePreference,
   type PlatformConnectionMode,
-} from '../../viewmodel/open-ide-vm';
+} from '@agent-harbor/webui-shared/viewmodel/open-ide-vm';
 
 export interface OpenInIdePreferencesClient {
   getUserPreferences(): Promise<UserPreferences>;
@@ -241,7 +241,8 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
           class={
             variant() === 'icon'
               ? barIconButtonClass({ size: props.small ? 'sm' : 'md' })
-              : 'inline-flex items-center gap-1 rounded border border-bdr px-2 py-1 text-xs text-secondary transition-colors duration-200 hover:border-cyan-500/50 hover:text-brand focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400'
+              : // The shared bordered button: one focus ring, no double ring in light.
+                'btn btn-secondary btn-sm'
           }
           title={variant() === 'icon' ? iconTitle() : undefined}
           aria-label={variant() === 'icon' ? iconTitle() : undefined}

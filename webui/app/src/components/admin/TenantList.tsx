@@ -13,7 +13,8 @@
 import { createSignal, createMemo, For, Show, onMount } from 'solid-js';
 import { A } from '@solidjs/router';
 import type { Tenant, TenantStatus, TenantListResponse } from '~/services/admin/types';
-import { adminApiClient } from '~/services/admin/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { useAdminApi } from '~/services/admin/context';
 
 export interface TenantListProps {
   /** Initial tenants data (for SSR) */
@@ -33,6 +34,7 @@ export const TENANT_STATUS_CHIP: Record<TenantStatus, string> = {
 };
 
 export function TenantList(props: TenantListProps) {
+  const api = useAdminApi();
   // State for tenant data
   const [tenants, setTenants] = createSignal<Tenant[]>(props.initialData?.tenants ?? []);
   const [total, setTotal] = createSignal(props.initialData?.total ?? 0);
@@ -58,13 +60,13 @@ export function TenantList(props: TenantListProps) {
 
     try {
       // Build pagination query conditionally to satisfy exactOptionalPropertyTypes
-      const paginationQuery: Parameters<typeof adminApiClient.listTenants>[0] = {
+      const paginationQuery: Parameters<typeof api.listTenants>[0] = {
         limit: 20,
       };
       if (cursor !== undefined) {
         paginationQuery.cursor = cursor;
       }
-      const response = await adminApiClient.listTenants(paginationQuery);
+      const response = await api.listTenants(paginationQuery);
 
       setTenants(response.tenants);
       setTotal(response.total);
@@ -225,7 +227,7 @@ export function TenantList(props: TenantListProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}
@@ -242,7 +244,7 @@ export function TenantList(props: TenantListProps) {
 
       {/* Tenant Table */}
       <Show when={!loading() && filteredTenants().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-bdr-subtle bg-surface-overlay">
+        <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
           <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>

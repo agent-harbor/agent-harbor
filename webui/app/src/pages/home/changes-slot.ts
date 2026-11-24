@@ -36,6 +36,8 @@ export function createHomeChangesApi(milestones: MilestoneFileReader): ChangesAp
   const api: ChangesApi = {
     ...createLiveChangesApi(),
     milestoneReviews: branches => readMilestoneReviews(branches, milestones),
+    // The Specs tab's renderers read their documents through the same route.
+    readFile: (sessionId, path) => milestones.read(sessionId, path),
   };
   if (typeof window !== 'undefined') sharedApi = api;
   return api;

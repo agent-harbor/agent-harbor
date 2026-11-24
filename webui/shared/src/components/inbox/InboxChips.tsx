@@ -24,20 +24,20 @@ import {
   type WarmthTone,
 } from '../../viewmodel/inbox-vm.js';
 
+/** Each level's tone of the one `.chip` (app.css). */
 const priorityClass: Record<PriorityTone, string> = {
-  urgent: 'bg-red-500/15 text-red-300 border-red-400/50',
-  high: 'bg-amber-500/15 text-amber-300 border-amber-400/50',
-  low: 'bg-surface-hover/40 text-muted border-bdr-subtle',
+  urgent: 'chip-error',
+  high: 'chip-waiting',
+  low: 'chip-neutral',
 };
 
 const warmthClass: Record<WarmthTone, string> = {
-  warm: 'bg-orange-500/15 text-orange-300 border-orange-400/40',
-  expiring: 'bg-yellow-500/15 text-yellow-200 border-yellow-400/40',
-  cold: 'bg-sky-500/10 text-sky-300 border-sky-400/30',
+  warm: 'chip-warning',
+  expiring: 'chip-waiting',
+  cold: 'chip-active',
 };
 
-const chipBase =
-  'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold';
+const chipBase = 'chip';
 
 export interface PriorityChipProps {
   priority: SessionPriority | undefined;
