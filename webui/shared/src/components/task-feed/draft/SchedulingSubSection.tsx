@@ -131,7 +131,7 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
             </Show>
             <Show when={state().previewStatus === 'error'}>
               <p
-                class="mt-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300"
+                class="mt-2 rounded-lg border border-status-error/40 bg-status-error-bg px-3 py-2 text-xs text-status-error-text"
                 data-testid="scheduling-preview-error"
               >
                 {state().previewError ?? 'Invalid schedule expression'}

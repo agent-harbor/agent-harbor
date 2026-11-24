@@ -150,13 +150,13 @@ function PresenceStrip(props: { participants: PresenceParticipant[] }) {
             >
               <span
                 class={`h-1.5 w-1.5 rounded-full ${
-                  p.state === 'idle' ? 'bg-yellow-400' : 'bg-green-400'
+                  p.state === 'idle' ? 'bg-status-waiting' : 'bg-status-success'
                 }`}
                 aria-hidden="true"
               />
               <span class="text-heading">{p.name}</span>
               <Show when={p.driving}>
-                <span class="text-cyan-400" data-testid="presence-driving">
+                <span class="text-brand" data-testid="presence-driving">
                   driving
                 </span>
               </Show>
@@ -255,7 +255,7 @@ export function SharedSessionView(props: SharedSessionViewProps) {
               {/* Soft coordination hint: optimistic, not a hard lock. */}
               <Show when={props.someoneElseComposing}>
                 <div
-                  class="mb-2 rounded border border-yellow-500/30 bg-yellow-500/10 px-2 py-1 text-[11px] text-yellow-500"
+                  class="mb-2 rounded border border-status-waiting/30 bg-status-waiting-bg px-2 py-1 text-[11px] text-status-waiting-text"
                   data-testid="coordination-hint"
                   role="status"
                 >
@@ -276,7 +276,7 @@ export function SharedSessionView(props: SharedSessionViewProps) {
                 }}
                 placeholder="Steer the agent as a co-driver…"
                 rows={2}
-                class="w-full resize-none rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-cyan-500/40"
+                class="w-full resize-none rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-brand/40"
                 data-testid="co-driver-input"
                 aria-label="Co-driver message"
               />
@@ -289,7 +289,7 @@ export function SharedSessionView(props: SharedSessionViewProps) {
                   type="button"
                   onClick={handleDriveSubmit}
                   disabled={draft().trim().length === 0}
-                  class="rounded border border-green-900/50 bg-green-900/10 px-3 py-1 text-[11px] font-bold text-green-400 transition-colors hover:bg-green-900/20 disabled:cursor-not-allowed disabled:opacity-50"
+                  class="rounded border border-status-success/40 bg-status-success-bg px-3 py-1 text-[11px] font-bold text-status-success-text transition-colors hover:bg-status-success/20 disabled:cursor-not-allowed disabled:opacity-50"
                   data-testid="co-driver-submit"
                 >
                   Send

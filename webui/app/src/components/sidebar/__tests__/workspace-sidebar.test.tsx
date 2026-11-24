@@ -289,7 +289,7 @@ describe('the left sidebar', () => {
         conversation.querySelector('[data-row-title]')!.textContent!.trim(),
       );
       expect(conversation.querySelector('[data-testid="progress-dot"]'), id).toBeTruthy();
-      expect(conversation.querySelector('.text-amber-300'), id).toBeNull();
+      expect(conversation.querySelector('.text-status-waiting-text'), id).toBeNull();
     }
     // What waits on the operator is the pie's tone, said in its tooltip.
     const waiting = row('conv-areq-ledger', 'conversation')!;

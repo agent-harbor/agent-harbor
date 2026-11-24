@@ -50,7 +50,7 @@ export function MockTaskDetailsShell(props: MockTaskDetailsShellProps): JSX.Elem
     <StorybookProviders>
       <div class="flex h-[760px] flex-col bg-surface-page font-mono text-primary">
         {/* ============ TOP BAR ============ */}
-        <header class="relative z-30 flex items-center gap-3 border-b border-white/[0.04] bg-surface-page px-4 py-2">
+        <header class="relative z-30 flex items-center gap-3 border-b border-bdr-subtle bg-surface-page px-4 py-2">
           {/* Sidebar toggle (cosmetic) */}
           <button class="p-1.5 rounded text-brand cursor-pointer" title="Toggle task list">
             <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -63,7 +63,10 @@ export function MockTaskDetailsShell(props: MockTaskDetailsShellProps): JSX.Elem
           <div class="flex items-center gap-2 flex-shrink-0">
             <span
               class="inline-block h-5 w-5 rounded"
-              style={{ background: 'radial-gradient(circle at 30% 30%, #67e8f9, #0e7490)' }}
+              style={{
+                background:
+                  'radial-gradient(circle at 30% 30%, var(--brand-primary), var(--brand-hover))',
+              }}
               aria-hidden="true"
             />
             <span class="text-xs font-bold tracking-tight text-heading">Agent Harbor</span>
@@ -82,7 +85,7 @@ export function MockTaskDetailsShell(props: MockTaskDetailsShellProps): JSX.Elem
 
           {/* Right-side controls (search + bell) */}
           <div class="flex items-center gap-2 flex-shrink-0">
-            <div class="flex items-center gap-1.5 rounded-lg border border-white/[0.06] px-2 py-1">
+            <div class="flex items-center gap-1.5 rounded-lg border border-bdr px-2 py-1">
               <svg
                 class="h-3.5 w-3.5 text-muted"
                 fill="none"
@@ -101,7 +104,7 @@ export function MockTaskDetailsShell(props: MockTaskDetailsShellProps): JSX.Elem
                 placeholder="Search…"
                 class="w-40 bg-transparent text-xs text-primary placeholder-muted outline-none"
               />
-              <kbd class="rounded border border-white/[0.08] bg-surface-hover px-1 py-0.5 text-[8px] text-muted">
+              <kbd class="rounded border border-bdr bg-surface-hover px-1 py-0.5 text-[8px] text-muted">
                 ⌘K
               </kbd>
             </div>
@@ -111,10 +114,10 @@ export function MockTaskDetailsShell(props: MockTaskDetailsShellProps): JSX.Elem
         {/* ============ BODY ============ */}
         <main class="flex flex-1 min-h-0">
           {/* LEFT SIDEBAR */}
-          <aside class="flex w-72 flex-shrink-0 flex-col border-r border-white/[0.04] bg-surface-overlay">
+          <aside class="flex w-72 flex-shrink-0 flex-col border-r border-bdr-subtle bg-surface-overlay">
             {/* Top slot (Option 3 manager card slots here) */}
             <Show when={props.sidebarTopSlot}>
-              <div class="border-b border-white/[0.04] p-2">{props.sidebarTopSlot}</div>
+              <div class="border-b border-bdr-subtle p-2">{props.sidebarTopSlot}</div>
             </Show>
 
             {/* "New Task" button */}
@@ -145,26 +148,26 @@ export function MockTaskDetailsShell(props: MockTaskDetailsShellProps): JSX.Elem
                     onClick={() => setActiveTaskId(task.id)}
                     class={`mb-1 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors cursor-pointer ${
                       activeTaskId() === task.id
-                        ? 'bg-cyan-500/10 text-cyan-200'
+                        ? 'bg-brand-primary/10 text-brand'
                         : 'text-secondary hover:bg-surface-hover/40'
                     }`}
                   >
                     <span
                       class={`h-1.5 w-1.5 flex-shrink-0 rounded-full ${
                         task.status === 'running'
-                          ? 'bg-cyan-400 animate-pulse'
+                          ? 'bg-status-active animate-pulse'
                           : task.status === 'paused'
-                            ? 'bg-yellow-400'
+                            ? 'bg-status-paused'
                             : task.status === 'failed'
-                              ? 'bg-red-400'
+                              ? 'bg-status-error'
                               : task.status === 'queued'
-                                ? 'bg-gray-500'
-                                : 'bg-green-400'
+                                ? 'bg-status-queued'
+                                : 'bg-status-success'
                       }`}
                     />
                     <span class="flex-1 truncate text-[11px]">{task.prompt}</span>
                     <Show when={task.activeAgents > 0}>
-                      <span class="rounded bg-white/[0.06] px-1 text-[9px] text-muted">
+                      <span class="rounded bg-surface-hover px-1 text-[9px] text-muted">
                         {task.activeAgents}
                       </span>
                     </Show>
@@ -179,30 +182,30 @@ export function MockTaskDetailsShell(props: MockTaskDetailsShellProps): JSX.Elem
             <div class="flex-1 overflow-y-auto p-4">
               <div class="mb-3 text-[10px] uppercase tracking-wider text-muted">Activity</div>
               <div class="space-y-3 text-[11px] text-secondary">
-                <div class="rounded border border-white/[0.04] bg-surface-page/40 p-3">
-                  <span class="text-cyan-300/80">YOU WROTE</span>
+                <div class="rounded border border-bdr-subtle bg-surface-page/40 p-3">
+                  <span class="text-brand/80">YOU WROTE</span>
                   <p class="mt-1 text-primary">
                     Implement OAuth2 authentication with refresh token rotation.
                   </p>
                 </div>
-                <div class="rounded border border-white/[0.04] bg-surface-page/40 p-3">
+                <div class="rounded border border-bdr-subtle bg-surface-page/40 p-3">
                   <span style={{ color: focusedRoleColor() }}>{focusedRoleLabel()}</span>
                   <p class="mt-1">
-                    Scanning <code class="text-cyan-300">src/auth/oauth2.ts</code> for token
-                    lifetime handling…
+                    Scanning <code class="text-brand">src/auth/oauth2.ts</code> for token lifetime
+                    handling…
                   </p>
                 </div>
-                <div class="rounded border border-white/[0.04] bg-surface-page/40 p-3">
+                <div class="rounded border border-bdr-subtle bg-surface-page/40 p-3">
                   <span style={{ color: focusedRoleColor() }}>{focusedRoleLabel()}</span>
                   <p class="mt-1">
                     Found 3 refresh-token paths. Verifying replay-attack protection on
-                    <code class="text-cyan-300"> POST /auth/refresh</code>.
+                    <code class="text-brand"> POST /auth/refresh</code>.
                   </p>
                 </div>
               </div>
             </div>
 
-            <div class="border-t border-white/[0.04] p-3">
+            <div class="border-t border-bdr-subtle p-3">
               <div class="mb-1 text-[9px] uppercase tracking-wider text-muted">
                 Send to:{' '}
                 <span style={{ color: focusedRoleColor() }}>

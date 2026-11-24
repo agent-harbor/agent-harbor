@@ -576,7 +576,7 @@ export const Interactive: Story = {
           onClose={() => setLastAction('Close')}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
+          Action: <span class="text-brand">{lastAction() || '—'}</span>
         </div>
       </div>
     );

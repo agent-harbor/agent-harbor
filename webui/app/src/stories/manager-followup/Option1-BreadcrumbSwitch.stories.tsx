@@ -64,19 +64,19 @@ function BreadcrumbWithAgents(props: BreadcrumbWithAgentsProps): JSX.Element {
       </span>
       <ChevronSeparator />
       {/* fork name */}
-      <span class="text-cyan-300/70 font-medium truncate max-w-[120px]">Claude Opus 4.6</span>
+      <span class="text-brand/70 font-medium truncate max-w-[120px]">Claude Opus 4.6</span>
 
       {/* progress pill */}
       <span class="ml-1 flex items-center gap-1" title="2 of 5 milestones complete">
-        <div class="h-1 w-14 overflow-hidden rounded-full bg-white/[0.08]">
-          <div class="h-full bg-blue-400/50" style={{ width: '40%' }} />
+        <div class="h-1 w-14 overflow-hidden rounded-full bg-surface-hover">
+          <div class="h-full bg-status-active/50" style={{ width: '40%' }} />
         </div>
         <span class="text-[9px] text-muted">2/5</span>
       </span>
 
       {/* === The new affordance === */}
       <div
-        class="ml-2 flex items-center gap-1.5 rounded-full border border-white/[0.06] bg-surface-page/60 px-1.5 py-0.5"
+        class="ml-2 flex items-center gap-1.5 rounded-full border border-bdr bg-surface-page/60 px-1.5 py-0.5"
         data-testid="active-agents-row"
         aria-label="Active agents for this task"
       >
@@ -217,8 +217,8 @@ export const WithInlineLabels: Story = {
             <ChevronSeparator />
             <span class="max-w-[260px] truncate text-primary">OAuth2 with refresh tokens</span>
             <ChevronSeparator />
-            <span class="text-cyan-300/70 font-medium">Claude Opus 4.6</span>
-            <div class="ml-2 flex items-center gap-1 rounded-full border border-white/[0.06] bg-surface-page/60 px-1.5 py-0.5">
+            <span class="text-brand/70 font-medium">Claude Opus 4.6</span>
+            <div class="ml-2 flex items-center gap-1 rounded-full border border-bdr bg-surface-page/60 px-1.5 py-0.5">
               <For each={demoActiveAgents}>
                 {agent => {
                   const isSel = () => agent.id === focusedId();
@@ -227,7 +227,7 @@ export const WithInlineLabels: Story = {
                       onClick={() => setFocusedId(agent.id)}
                       class={`flex items-center gap-1.5 rounded-full pl-0.5 pr-2 py-0.5 text-[10px] transition-colors cursor-pointer ${
                         isSel()
-                          ? 'bg-cyan-500/15 text-cyan-200'
+                          ? 'bg-brand-primary/15 text-brand'
                           : 'text-secondary hover:bg-surface-hover/40'
                       }`}
                     >

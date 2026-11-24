@@ -51,18 +51,13 @@ export interface GlobalSearchPanelProps {
 // Constants
 // =============================================================================
 
-const _TYPE_ICON_CLASSES: Record<string, string> = {
-  blue: 'text-blue-400',
-  green: 'text-green-400',
-  amber: 'text-amber-400',
-  purple: 'text-purple-400',
-};
-
+/** A result type's badge: its decorative hue (the theme's categorical
+ *  `--lane-*` set and the command line's `--cmd-op`) over a tint of it. */
 const TYPE_BADGE_CLASSES: Record<string, string> = {
-  blue: 'bg-blue-500/10 text-blue-400',
-  green: 'bg-green-500/10 text-green-400',
-  amber: 'bg-amber-500/10 text-amber-400',
-  purple: 'bg-purple-500/10 text-purple-400',
+  blue: 'bg-[color-mix(in_oklab,var(--lane-5)_10%,transparent)] text-[var(--lane-5)]',
+  green: 'bg-[color-mix(in_oklab,var(--lane-4)_10%,transparent)] text-[var(--lane-4)]',
+  amber: 'bg-[color-mix(in_oklab,var(--lane-3)_10%,transparent)] text-[var(--lane-3)]',
+  purple: 'bg-[color-mix(in_oklab,var(--cmd-op)_10%,transparent)] text-cmd-op',
 };
 
 // =============================================================================

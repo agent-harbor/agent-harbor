@@ -618,7 +618,7 @@ describe('M7: Session Card Component Tests', () => {
     it('test_session_card_status_icon_merged', () => {
       // Verifies merged status shows 🔀 icon
       // NOTE: 'merged' status not yet in API - this test prepares for future support
-      // When implemented, getStatusIcon() should return { icon: '🔀', color: 'text-purple-600', bg: 'bg-purple-50' }
+      // When implemented, getStatusIcon() should return { icon: '🔀', color: 'text-status-queued-text', bg: 'bg-status-queued-bg' }
       // For now, we verify the test structure is in place
       const session = createSession({ status: 'completed' });
       setupMocks({ sessions: [session] });

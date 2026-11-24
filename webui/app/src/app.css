@@ -165,6 +165,9 @@
   --lane-10: #818cf8;
   --lane-11: #38bdf8;
   --lane-12: #f472b6;
+  /* The manager agent's accent (its popup header, its follow-up input):
+     a purple apart from the status hues, >= 4.5:1 as text in both themes. */
+  --manager-accent: #c084fc;
   /* >= 3:1 against the chrome (#111a2e) and the popup fill (WUI-HF-5). */
   --border-popup: #5a6e9a;
   --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
@@ -354,6 +357,7 @@
   --lane-10: #4338ca;
   --lane-11: #0369a1;
   --lane-12: #be185d;
+  --manager-accent: #7e22ce;
   --shadow-popup: 0 16px 36px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.12);
 
   /* Extended borders (>= 3:1 on white and on the input fill, WUI-HF-5:
@@ -645,6 +649,7 @@
   --color-cmd-stop: var(--cmd-stop);
   --color-cmd-stop-bg: var(--cmd-stop-bg);
   --color-cmd-stop-border: var(--cmd-stop-border);
+  --color-manager: var(--manager-accent);
 
   /* Keep existing brand colors for backward compat during migration */
   --color-brand: var(--brand-primary);

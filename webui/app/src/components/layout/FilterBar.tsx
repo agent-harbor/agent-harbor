@@ -143,7 +143,7 @@ export function FilterBar(props: FilterBarProps) {
         width="w-40"
         renderTrigger={() => (
           <>
-            <span class={`w-1.5 h-1.5 rounded-full ${selectedStatus()?.color ?? 'bg-gray-400'}`} />
+            <span class={`w-1.5 h-1.5 rounded-full ${selectedStatus()?.color ?? 'bg-secondary'}`} />
             <span>{selectedStatus()?.label ?? 'All status'}</span>
           </>
         )}
