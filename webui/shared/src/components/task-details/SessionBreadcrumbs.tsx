@@ -12,6 +12,11 @@
 
 import { Present } from '../common/Present';
 import { createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
+import {
+  anchoredPopupPosition,
+  anchoredPopupStyle,
+  type AnchoredPopupPosition,
+} from '../../lib/popup-position.js';
 import type { SessionInfo, SessionGraphData } from '../../viewmodel/session-breadcrumbs-vm.js';
 import { SessionGraph } from './SessionGraph.js';
 import { AgentAvatar } from './AgentAvatar.js';
@@ -106,8 +111,24 @@ function ChevronSeparator(): JSX.Element {
 // Component
 // =============================================================================
 
+/** The session navigator's width (clamped to the viewport). */
+const NAVIGATOR_WIDTH_PX = 520;
+
 export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element {
   const [isDropdownOpen, setIsDropdownOpen] = createSignal(false);
+  // The navigator is placed on the viewport under its trigger (`fixed`), so the
+  // nav's sideways clip, which truncates a long title, never cuts its rows.
+  let trigger: HTMLButtonElement | undefined;
+  const [navigatorAt, setNavigatorAt] = createSignal<AnchoredPopupPosition | null>(null);
+  const toggleNavigator = () => {
+    const open = !isDropdownOpen();
+    setNavigatorAt(
+      open && trigger
+        ? anchoredPopupPosition(trigger, NAVIGATOR_WIDTH_PX, { side: 'below' })
+        : null,
+    );
+    setIsDropdownOpen(open);
+  };
 
   const hasSessions = () => props.sessions && props.sessions.length > 0;
   const hasWorkspace = () => props.workspaceName !== undefined;
@@ -202,9 +223,10 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                 <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial">
                   {props.leading}
                   <button
+                    ref={trigger}
                     onClick={e => {
                       e.stopPropagation();
-                      setIsDropdownOpen(!isDropdownOpen());
+                      toggleNavigator();
                     }}
                     class={`
                       flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 transition-colors sm:max-w-[40rem]
@@ -243,10 +265,13 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                   <Show when={isDropdownOpen() && hasSessions()}>
                     <div class="fixed inset-0 z-40" onClick={() => setIsDropdownOpen(false)} />
                     <div
-                      class="absolute top-full right-0 mt-1 z-50 min-w-[360px] max-w-[min(700px,calc(100vw-1rem))] popup-surface overflow-hidden"
+                      class={`z-50 flex flex-col overflow-hidden popup-surface ${
+                        navigatorAt() ? 'fixed' : 'absolute top-full left-0 mt-1 w-[360px]'
+                      }`}
+                      style={navigatorAt() ? anchoredPopupStyle(navigatorAt()!) : undefined}
                       data-testid="session-navigator"
                     >
-                      <div class="popup-scroll max-h-[70vh]">
+                      <div class="popup-scroll max-h-[70vh] min-h-0 flex-1">
                         <SessionGraph
                           sessions={props.sessions!}
                           currentSessionId={props.currentSessionId ?? ''}
@@ -283,7 +308,8 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       {/* Total sessions count badge */}
       <Show when={props.sessionGraph && props.sessionGraph.totalCount > 1}>
         <div
-          class="ml-1 flex-shrink-0 px-1.5 py-0.5 rounded bg-cyan-500/10 text-[11px] text-cyan-400 font-mono"
+          // Yields first below 1024 px, so the title keeps its room (TOP-37).
+          class="ml-1 hidden flex-shrink-0 rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[11px] text-secondary lg:block"
           title={`${props.sessionGraph!.totalCount} sessions in this task`}
           data-testid="session-count-badge"
         >
@@ -382,7 +408,9 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       aria-label={name()}
       title={name()}
     >
-      <div class="flex items-center -space-x-1">
+      {/* Below 1024 px only the first avatar and a "+N" count stay, so the
+          title keeps its room (TOP-37). */}
+      <div class="flex items-center -space-x-1 max-lg:[&>*:nth-child(n+2)]:hidden">
         <For each={shownLeaves()}>
           {agent => (
             <AgentAvatar
@@ -394,10 +422,19 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
           )}
         </For>
       </div>
+      <Show when={leafAgents().length > 1}>
+        <span
+          class="font-mono text-[11px] leading-4 text-secondary lg:hidden"
+          aria-hidden="true"
+          data-testid="active-agents-more-narrow"
+        >
+          +{leafAgents().length - 1}
+        </span>
+      </Show>
       <Show when={hiddenLeaves().length > 0 || showAll()}>
         <button
           type="button"
-          class="h-4 rounded px-0.5 font-mono text-[10px] leading-4 text-muted hover:text-heading focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
+          class="h-4 rounded px-0.5 max-lg:hidden font-mono text-[10px] leading-4 text-muted hover:text-heading focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
           aria-expanded={showAll()}
           title={
             showAll()
