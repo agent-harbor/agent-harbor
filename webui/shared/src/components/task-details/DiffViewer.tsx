@@ -287,7 +287,7 @@ function renderLineContent(
   }
 
   // If we have Shiki HTML and no intra-line ranges, use it directly
-  // The "shiki" class is needed so the CSS rule `:root .shiki span { color: var(--shiki-dark) }` applies
+  // The "shiki" class keeps the transparent background app.css gives Shiki output
   if (highlightedHtml && (!highlightRanges || highlightRanges.length === 0)) {
     return (
       <span

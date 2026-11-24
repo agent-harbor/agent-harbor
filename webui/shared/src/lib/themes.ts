@@ -12,8 +12,9 @@
  * `dark` (Neon Cyan) is the `:root` block itself and `light` (Figma Clean)
  * the `:root.light` block. Every other theme overrides every token of its
  * base on top of it; a light-based theme also carries the `light` class, so
- * what keys on `.light` (color-scheme, Shiki's light colours, the backdrop,
- * the activity feed's light hues) follows it.
+ * what keys on `.light` (color-scheme, the activity feed's light hues)
+ * follows it. Code colours, the modal backdrop and the feedback kit read the
+ * theme's tokens, not `.light`.
  *
  * The user's choice is a `ThemeSetting`: a theme id, or `system`, which
  * follows `prefers-color-scheme` between `dark` and `light`.
