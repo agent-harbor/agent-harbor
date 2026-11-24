@@ -58,9 +58,16 @@ export interface AreqCardProps {
 // The shared buttons (RSB-70/73): Approve the one primary action, Reject a
 // bordered secondary that turns to the error tone on hover, Comment and
 // more/less quiet ghosts — all 24 px targets.
-const BTN = 'btn btn-secondary btn-sm hover:text-status-error';
-const BTN_PRIMARY = 'btn btn-primary btn-sm';
-const BTN_GHOST = 'btn btn-ghost btn-sm';
+// The card's actions are 28 px tall (the dense .btn-sm is 24 px).
+const BTN = 'btn btn-secondary btn-sm h-7 hover:text-status-error';
+const BTN_PRIMARY = 'btn btn-primary btn-sm h-7';
+const BTN_GHOST = 'btn btn-ghost btn-sm h-7';
+
+/** An editor's height follows its text (the 2 px are its borders). */
+function growToFit(el: HTMLTextAreaElement): void {
+  el.style.height = 'auto';
+  el.style.height = `${el.scrollHeight + 2}px`;
+}
 
 /** The stage's tone of the shared `.chip` (RSB-18/68). */
 const STAGE_CHIP: Partial<Record<Areq['stage'], string>> = {
@@ -193,7 +200,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
     if (e.key === 'Escape') {
       e.preventDefault();
       cancel();
-    } else if (e.key === 'Enter' && !e.shiftKey) {
+    } else if (e.key === 'Enter' && (!e.shiftKey || field === 'title')) {
+      // A title is one line: Shift+Enter saves it too.
       e.preventDefault();
       void save(field, target.value);
     }
@@ -220,7 +228,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           when={editing() === 'title' && proposed()}
           fallback={
             <h4
-              class={`prose-measure min-w-0 flex-1 text-[13px] font-medium leading-snug text-heading outline-offset-1 ${editable()}`}
+              class={`min-w-0 flex-1 text-[13px] font-medium leading-snug text-heading outline-offset-1 ${editable()}`}
               data-areq-field="title"
               data-testid={`areq-title-${key()}`}
               title={proposed() ? 'Click to edit' : undefined}
@@ -230,16 +238,28 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             </h4>
           }
         >
-          <input
-            ref={el => setTimeout(() => el.focus(), 0)}
-            class="min-w-0 flex-1 rounded border border-brand bg-surface-card px-1 py-0.5 text-[13px] font-medium text-heading focus:outline-none"
-            value={a().title}
-            disabled={busy()}
-            data-testid={`areq-title-editor-${key()}`}
-            aria-label="AREQ title"
-            onKeyDown={editKeys('title')}
-            onBlur={blurSave('title')}
-          />
+          {/* An auto-growing one-line editor in the title's own type: a long
+              title wraps instead of scrolling its start out of view (RSB-16). */}
+          <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+            <textarea
+              ref={el =>
+                setTimeout(() => {
+                  el.focus();
+                  growToFit(el);
+                }, 0)
+              }
+              rows={1}
+              class="w-full resize-none rounded border border-brand bg-surface-card px-1 py-0.5 text-[13px] font-medium leading-snug text-heading focus:outline-none"
+              value={a().title}
+              disabled={busy()}
+              data-testid={`areq-title-editor-${key()}`}
+              aria-label="AREQ title"
+              onInput={e => growToFit(e.currentTarget)}
+              onKeyDown={editKeys('title')}
+              onBlur={blurSave('title')}
+            />
+            <p class="text-[11px] text-muted">Enter saves · Esc cancels</p>
+          </div>
         </Show>
         <span
           class={`chip ${STAGE_CHIP[a().stage] ?? 'chip-neutral'}`}
@@ -261,7 +281,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             when={expanded()}
             fallback={
               <p
-                class="prose-measure line-clamp-3 cursor-pointer text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary"
+                class="line-clamp-3 cursor-pointer text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary"
                 data-areq-field="text"
                 data-testid={`areq-excerpt-${key()}`}
                 title="Click to expand"
@@ -274,7 +294,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             }
           >
             <div
-              class={`prose-measure space-y-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary outline-offset-2 ${editable()}`}
+              class={`space-y-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary outline-offset-2 ${editable()}`}
               data-areq-field="text"
               data-testid={`areq-text-${key()}`}
               title={proposed() ? 'Click to edit' : undefined}
@@ -291,19 +311,16 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           ref={el =>
             setTimeout(() => {
               el.focus();
-              el.style.height = `${el.scrollHeight + 2}px`;
+              growToFit(el);
             }, 0)
           }
-          class="prose-measure w-full resize-none rounded border border-brand bg-surface-card p-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
+          class="w-full resize-none rounded border border-brand bg-surface-card p-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
           rows={4}
           value={reflowText(a().text)}
           disabled={busy()}
           data-testid={`areq-editor-${key()}`}
           aria-label="AREQ text"
-          onInput={e => {
-            e.currentTarget.style.height = 'auto';
-            e.currentTarget.style.height = `${e.currentTarget.scrollHeight + 2}px`;
-          }}
+          onInput={e => growToFit(e.currentTarget)}
           onKeyDown={editKeys('text')}
           onBlur={blurSave('text')}
         />
@@ -497,7 +514,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
               <div class="mt-1.5 flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  class="btn btn-secondary btn-sm"
+                  class="btn btn-secondary btn-sm h-7"
                   onClick={() => setDraft(undefined)}
                 >
                   Cancel
