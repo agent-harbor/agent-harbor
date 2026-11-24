@@ -27,11 +27,10 @@
 //! the ledger reports `landed` once the card is on the integration branch,
 //! computed like every stage.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
+use ah_process_output::ReliableOutput;
 
 use crate::card::parse_cards;
 use crate::ledger::LedgerInput;
@@ -39,6 +38,7 @@ use crate::ops::OpError;
 use crate::record::{
     AreqRecord, RecordKey, RecordLanding, RecordState, lock_records, read_record, write_record,
 };
+use crate::spec_edit::{self, EditKind, branch_commit, commit_on_new_branch, file_at, git};
 
 /// The landing queue's script, relative to a repository's root.
 pub const LAND_QUEUE_SCRIPT: &str = "scripts/land_queue.py";
@@ -74,7 +74,7 @@ pub struct Prepared {
 
 /// The branch an approved AREQ's edit is prepared on.
 pub fn branch_name(id: &str) -> String {
-    format!("areq/approve-{}", id.to_ascii_lowercase())
+    spec_edit::branch_name(EditKind::Approve, id)
 }
 
 /// `spec` with the card `### <id>: <title> [status:approved]` and `text`
@@ -122,47 +122,6 @@ pub fn insert_card(spec: &str, namespace: &str, id: &str, title: &str, text: &st
             out
         }
     }
-}
-
-/// Run git in `repo` with `env` and `stdin`, returning trimmed stdout.
-fn git(
-    repo: &Path,
-    args: &[&str],
-    env: &[(&str, &Path)],
-    stdin: Option<&[u8]>,
-) -> Result<String, String> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(repo).args(args);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = match stdin {
-        None => command.stdin(Stdio::null()).reliable_output(),
-        Some(bytes) => {
-            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = ah_process_output::spawn(&mut command)
-                .map_err(|e| format!("could not run git {}: {e}", args.join(" ")))?;
-            let mut pipe = child.stdin.take().ok_or("git has no stdin")?;
-            let bytes = bytes.to_vec();
-            let writer = std::thread::spawn(move || pipe.write_all(&bytes));
-            let output = child.reliable_wait_with_output();
-            writer
-                .join()
-                .map_err(|_| "git stdin writer panicked".to_string())?
-                .map_err(|e| e.to_string())?;
-            output
-        }
-    }
-    .map_err(|e| format!("could not run git {}: {e}", args.join(" ")))?;
-    if !output.status.success() {
-        return Err(format!(
-            "`git {}` failed in {}: {}",
-            args.join(" "),
-            repo.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 fn load_approved(root: &Path, key: &RecordKey) -> Result<AreqRecord, OpError> {
@@ -233,80 +192,19 @@ pub fn prepare(root: &Path, input: &LedgerInput, key: &RecordKey) -> Result<Prep
     let branch = branch_name(&id);
     let fail = |message: String| OpError::Io(message);
 
-    let existing = git(
-        &repo_path,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
-        &[],
-        None,
-    )
-    .ok();
-    let commit = match existing.filter(|c| !c.is_empty()) {
+    let commit = match branch_commit(&repo_path, &branch) {
         Some(commit) => commit,
         None => {
             let base = base_tree.commit.as_str();
-            let current = git(
-                &repo_path,
-                &["cat-file", "-p", &format!("{base}:{spec}")],
-                &[],
-                None,
-            )
-            .unwrap_or_default();
+            let current = file_at(&repo_path, base, &spec).unwrap_or_default();
             let edited = insert_card(&current, &namespace, &id, &record.title, &record.text);
-            let index_dir = tempfile::tempdir().map_err(|e| fail(e.to_string()))?;
-            let index = index_dir.path().join("index");
-            let env: [(&str, &Path); 1] = [("GIT_INDEX_FILE", index.as_path())];
-            git(&repo_path, &["read-tree", base], &env, None).map_err(fail)?;
-            let blob = git(
-                &repo_path,
-                &["hash-object", "-w", "--stdin"],
-                &env,
-                Some(edited.as_bytes()),
-            )
-            .map_err(fail)?;
-            git(
-                &repo_path,
-                &[
-                    "update-index",
-                    "--add",
-                    "--cacheinfo",
-                    &format!("100644,{blob},{spec}"),
-                ],
-                &env,
-                None,
-            )
-            .map_err(fail)?;
-            let tree = git(&repo_path, &["write-tree"], &env, None).map_err(fail)?;
             let message = format!(
                 "spec(areq): approve {id}: {}\n\nThe operator approved {id} in the changes sidebar.\nIts record: .ah/areqs/{}\n",
                 record.title,
                 key.relative_path().display()
             );
-            let commit = git(
-                &repo_path,
-                &["commit-tree", &tree, "-p", base, "-F", "-"],
-                &env,
-                Some(message.as_bytes()),
-            )
-            .map_err(fail)?;
-            // Create only: an all-zero old value refuses to move an existing branch.
-            git(
-                &repo_path,
-                &[
-                    "update-ref",
-                    &format!("refs/heads/{branch}"),
-                    &commit,
-                    "0000000000000000000000000000000000000000",
-                ],
-                &[],
-                None,
-            )
-            .map_err(fail)?;
-            commit
+            commit_on_new_branch(&repo_path, base, &spec, &edited, &branch, &message)
+                .map_err(fail)?
         }
     };
     set_landing(

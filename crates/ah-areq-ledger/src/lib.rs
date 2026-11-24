@@ -20,12 +20,14 @@
 
 pub mod active_branches;
 pub mod card;
+pub mod card_edit;
 pub mod landing;
 pub mod ledger;
 pub mod milestones;
 pub mod ops;
 pub mod record;
 pub mod source;
+pub mod spec_edit;
 pub mod workspace;
 
 pub use ledger::{AreqFilter, GlobalProposals, LedgerInput, LedgerPolicy, StageClock, compute};
