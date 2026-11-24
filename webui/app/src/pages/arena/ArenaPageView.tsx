@@ -168,9 +168,11 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
               props.category === 'research' ? 'Enter your research brief…' : 'Enter your question…'
             }
             aria-label={props.category === 'research' ? 'Research brief' : 'Question'}
-            class="input w-full p-4 text-sm disabled:text-primary"
+            class="input w-full p-4 text-sm"
             rows={4}
-            disabled={props.battle.phase !== 'idle'}
+            // Read-only while a battle runs: the asked prompt stays the same
+            // input (fill, edge, text) as the page's other fields.
+            readOnly={props.battle.phase !== 'idle'}
           />
 
           {/* Controls row: one 32 px height */}

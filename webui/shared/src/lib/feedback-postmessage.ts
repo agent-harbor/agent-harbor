@@ -29,6 +29,75 @@ export type FeedbackIframeMessageType =
 
 export const FEEDBACK_PARENT_INIT_TYPE = 'ah.feedback.init';
 
+/**
+ * The feedback kit's tokens (assets/feedback-kit/feedback-kit.css) and the
+ * WebUI token each one takes in `ah.feedback.init`'s `tokens`, so a custom
+ * form follows every theme, not only dark/light (specs/Agent-Feedback.md,
+ * specs/Design-System/Themes.md THM-4). The page is the popup surface the
+ * WebUI frames it in; the chart series are the categorical lanes.
+ */
+export const FEEDBACK_KIT_TOKENS: Readonly<Record<string, string>> = {
+  '--ah-page': '--surface-popup',
+  '--ah-card': '--surface-card',
+  '--ah-elevated': '--surface-elevated',
+  '--ah-inset': '--surface-inset',
+  '--ah-input': '--surface-input',
+  '--ah-hover': '--surface-hover',
+  '--ah-text': '--text-primary',
+  '--ah-text-secondary': '--text-secondary',
+  '--ah-text-muted': '--text-muted',
+  '--ah-heading': '--text-heading',
+  '--ah-inverse': '--text-inverse',
+  '--ah-border': '--border-interactive',
+  '--ah-border-subtle': '--border-default',
+  '--ah-brand': '--brand-primary',
+  '--ah-brand-hover': '--brand-hover',
+  '--ah-brand-light': '--brand-light',
+  '--ah-success': '--status-success',
+  '--ah-warning': '--status-waiting',
+  '--ah-error': '--status-error',
+  '--ah-active': '--status-warning',
+  '--ah-chart-1': '--brand-primary',
+  '--ah-chart-2': '--lane-8',
+  '--ah-chart-3': '--lane-7',
+  '--ah-chart-4': '--lane-4',
+  '--ah-chart-5': '--lane-3',
+  '--ah-chart-6': '--lane-6',
+  '--ah-chart-grid': '--border-default',
+  '--ah-chart-axis': '--text-muted',
+};
+
+/** The theme part of `ah.feedback.init`'s payload. */
+export interface FeedbackInitTheme {
+  /** The theme's base, as before: what an older kit or page keys on. */
+  theme: 'dark' | 'light';
+  /** The theme's id (`fjord`, `daylight`, ...; specs/Design-System/Themes.md). */
+  themeId?: string;
+  /** The kit's tokens (`--ah-*`) resolved in the host's theme. */
+  tokens?: Record<string, string>;
+}
+
+/**
+ * The theme a feedback page is told in `init`, read from the host's root:
+ * its base (the `light` class), its id (`data-theme`) and the kit's tokens
+ * resolved from the host's computed style.
+ */
+export function feedbackInitTheme(root: HTMLElement): FeedbackInitTheme {
+  const theme = root.classList.contains('light') ? 'light' : 'dark';
+  const themeId = root.getAttribute('data-theme') ?? undefined;
+  const style = root.ownerDocument.defaultView?.getComputedStyle(root);
+  const tokens: Record<string, string> = {};
+  for (const [kit, host] of Object.entries(FEEDBACK_KIT_TOKENS)) {
+    const value = style?.getPropertyValue(host).trim();
+    if (value) tokens[kit] = value;
+  }
+  return {
+    theme,
+    ...(themeId ? { themeId } : {}),
+    ...(Object.keys(tokens).length > 0 ? { tokens } : {}),
+  };
+}
+
 export interface FeedbackIframeMessage {
   protocol: typeof FEEDBACK_PROTOCOL;
   version?: string;

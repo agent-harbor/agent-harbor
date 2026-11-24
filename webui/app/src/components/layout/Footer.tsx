@@ -386,7 +386,7 @@ export const Footer = (props: FooterProps = {}) => {
       ref={footer}
       class={`
         flex h-8 min-w-0 flex-none flex-nowrap items-center gap-x-4 overflow-hidden whitespace-nowrap
-        border-t border-bdr-subtle bg-surface-section px-3 font-mono text-xs text-muted sm:px-4
+        border-t border-bdr-subtle bg-surface-chrome px-3 font-mono text-xs text-muted sm:px-4
       `}
       role="contentinfo"
       aria-label="Keyboard shortcuts"

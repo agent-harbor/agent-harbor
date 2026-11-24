@@ -22,7 +22,12 @@ import { BreadcrumbProvider } from '../../../contexts/BreadcrumbContext';
 import { PlatformProvider, type PlatformCapabilities } from '../../../contexts/PlatformContext';
 import { getAppMenuSections, getPortalNavSections } from '../../../lib/nav-registry';
 import { useTheme } from '../../../contexts/ThemeContext';
-import { SYSTEM_THEME_LABEL, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
+import {
+  applyTheme,
+  SYSTEM_THEME_LABEL,
+  THEMES,
+  themeLabel,
+} from '@agent-harbor/webui-shared/lib/themes';
 import { Navbar } from '../Navbar';
 
 vi.mock('../ExecutorSummary', () => ({
@@ -206,5 +211,22 @@ describe('HamburgerMenu', () => {
     expect(root.getAttribute('data-theme')).toBe('dark');
     expect(root.classList.contains('light')).toBe(false);
     expect(localStorage.getItem('ah.ui.theme')).toBe('system');
+  });
+
+  it('top_64_the_menu_shows_the_theme_on_screen_when_it_was_set_from_outside', async () => {
+    // Storybook's Theme toolbar (or any host) marks the root directly while
+    // the saved choice stays `system`: the menu names the theme on screen.
+    renderHome();
+    fireEvent.click(button());
+    await waitFor(() => expect(panel()).not.toBeNull());
+    applyTheme('onyx');
+    await waitFor(() =>
+      expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('Onyx'),
+    );
+    expect(localStorage.getItem('ah.ui.theme')).toBeNull();
+    applyTheme('dark');
+    await waitFor(() =>
+      expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('System'),
+    );
   });
 });
