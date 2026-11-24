@@ -7204,30 +7204,36 @@ by an admin removal), surfaced here from the merged configuration.
   nothing.
 
 - `GET /api/v1/extensions/{name}/credential-status` → the state of each
-  credential the Extension's manifest declares (`[[credentials]]`) in the
-  daemon's device vault, for the vault credential health badges of the WebUI
-  **Department Connectors** tab. (M6, operator decision R, approved
-  2026-11-15; this wording agent-proposed, pending human approval.) Any
-  authenticated caller, as for the catalog. Response `200 OK`,
-  `ExtensionCredentialStatusResponse`:
+  credential the Extension's manifest declares, the session's
+  (`[[credentials]]`) and the approved-call executor's
+  (`[[executor_credentials]]`), in the daemon's device vault, for the vault
+  credential health badges of the WebUI **Department Connectors** tab. (M6,
+  operator decision R, approved 2026-11-15; the executor credentials and
+  `role` by the operator's ruling on M4's QuickBooks credential-card
+  question, approved 2026-11-23 by operator (relayed by fm-mgr); this wording
+  agent-proposed, pending human approval.) Any authenticated caller, as for
+  the catalog. Response `200 OK`, `ExtensionCredentialStatusResponse`:
 
   ```json
   {
-    "name": "google-workspace-docs",
+    "name": "stripe-finance",
     "vault": "readable",
     "credentials": [
       {
-        "name": "google-workspace-oauth",
-        "kind": "oauth_subscription",
+        "name": "stripe-restricted-key",
+        "role": "session",
+        "kind": "api_key",
         "state": "sealed",
-        "service": "google-workspace",
-        "oauth": { "expiresAt": 1794916800, "expired": false, "refreshTokenStored": true },
-        "intersectedHosts": ["www.googleapis.com", "docs.googleapis.com", "sheets.googleapis.com"]
-      }
+        "service": "stripe",
+        "intersectedHosts": ["api.stripe.com"]
+      },
+      { "name": "stripe-write-key", "role": "executor", "kind": "api_key", "state": "missing" }
     ]
   }
   ```
 
+  An OAuth bundle's entry also carries `oauth`, e.g.
+  `"oauth": { "expiresAt": 1794916800, "expired": false, "refreshTokenStored": true }`.
   - **It never returns a secret.** No access token, refresh token, API key,
     bearer token or OAuth client secret is part of the response, nor anything
     derived from one; only the facts listed here are. The vault is read with
@@ -7254,6 +7260,37 @@ by an admin removal), surfaced here from the merged configuration.
     `ambiguous` for several (a launch refuses both); it is `unknown` when
     `vault` is not `readable`. `service` is the matched entry's vault
     service, present only when `sealed`.
+  - **`role`** says who uses the credential: `session` for a
+    `[[credentials]]` entry, which a launch gives the agent's session as a
+    placeholder, and `executor` for an `[[executor_credentials]]` entry,
+    which only the executor of an approved call binds
+    ([Department-SaaS-Connectors.md → Extension Manifest Schema](../Department-SaaS-Connectors.md#extension-manifest-schema-connector_policy--trigger_adapters),
+    "The executor's write credential"). The list holds every session
+    credential in manifest order and then every executor credential in
+    manifest order; the manifest validation rules keep the two roles' names
+    apart, so `name` and `role` together name one declaration. A connector
+    that declares only executor credentials (`quickbooks-accounting`) is
+    therefore listed with them, not as declaring nothing. An executor
+    credential is matched to its vault entry by the rule above, as the
+    approved-call executor binds it, and every other field means the same
+    for both roles; `intersectedHosts` is computed by the
+    rule the executor's broker binds with, against the same manifest list.
+  - **Versioning.** This document states no versioning policy beyond the
+    one version in the path (`/api/v1`, under
+    [API Conventions](#api-conventions)), and `info.version` of the
+    generated OpenAPI document is the server build's package version, not a
+    contract version. Within `v1`, earlier changes were made additively: a
+    new field that one side may lack, with the reading of its absence
+    stated beside it (the daemon registration's `daemonVersion`, "a daemon
+    from before that decision sends none of them"). `role` follows that
+    practice: the server always sends it, and a client accepts its absence.
+    A server from before it sends no `role` and lists session credentials
+    only, so a client reads an entry without
+    `role` as `session`, and a declared executor credential missing from
+    such an answer as not reported by that server rather than as missing.
+    A client from before it ignores the field (no contract type here
+    refuses unknown fields), and reads the executor entries as further
+    declared credentials, which its badge rules treat like session ones.
   - **`oauth`** is present when the matched entry is an OAuth bundle (the
     sealed `oauth` object, [Department-SaaS-Connectors.md → Vault Sealing &
     OAuth2 Flows](../Department-SaaS-Connectors.md#vault-sealing--oauth2-flows-ah-credentials)):
@@ -7274,8 +7311,8 @@ allowed_egress_hosts` name, in the sealed list's order; a static
     daemon cannot unlock it; `unreadable` when a sealed service credential
     does not open or parse (a launch fails on the same vault). For `locked`
     and `unreadable`, `vaultProblem` says why, never with a secret. The
-    vault is not read for an Extension that declares no credentials
-    (`credentials` is empty and `vault` is `readable`).
+    vault is not read for an Extension that declares no credentials of
+    either role (`credentials` is empty and `vault` is `readable`).
   - **Freshness.** Unlocking is a deliberately slow key derivation, and the
     WebUI asks once per connector, so the server keeps the secret-free facts
     of one vault read for up to 15 seconds and every request in that window
