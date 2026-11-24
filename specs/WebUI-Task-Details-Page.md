@@ -55,7 +55,7 @@ alternative implementations. Let's try to drop the black background on the
 issues and areqs counters in the top bar." The row's order is now 1, 2, 3, 6,
 4, 5, 7, 8, 9, 10: the title before the pie and the priority, and slot 3 also
 shows the workspace's live-issue and outstanding-AREQ counters, without a chip
-fill (built; the table above lists the slots in this order) ([Workspace-Index.md → WSIX-AREQ8](Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed),
+fill (built; the table above lists the slots in this order) ([Workspace-Index.md → WSIX-AREQ8](Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved),
 [top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-the-workspace-items-counters-and-the-title-first-top-60top-63)).
 
 The session timeline is a thin strip along the top edge of the viewport, above
