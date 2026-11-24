@@ -77,6 +77,18 @@ export interface WorkspaceSwitcherProps {
   loadIndexSummary?: (workspace: Workspace) => Promise<WorkspaceIndexSummary | null>;
 }
 
+/**
+ * Asks the loader for a workspace's counts. A loader that throws synchronously
+ * counts as one that rejects: the counters are hidden and the page still
+ * renders (WSIX-AREQ2).
+ */
+function askIndexSummary(
+  load: NonNullable<WorkspaceSwitcherProps['loadIndexSummary']>,
+  workspace: Workspace,
+): Promise<WorkspaceIndexSummary | null> {
+  return new Promise<WorkspaceIndexSummary | null>(resolve => resolve(load(workspace)));
+}
+
 // =============================================================================
 // Component
 // =============================================================================
@@ -97,7 +109,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
     };
     setCounts(Object.fromEntries(props.workspaces.map(w => [w.id, { kind: 'loading' as const }])));
     for (const workspace of props.workspaces) {
-      load(workspace).then(
+      askIndexSummary(load, workspace).then(
         summary =>
           set(workspace.id, summary ? { kind: 'ready', summary } : { kind: 'unavailable' }),
         () => set(workspace.id, { kind: 'unavailable' }),
@@ -118,7 +130,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
     const set = (state: WorkspaceCountsState) => {
       if (mine === currentGeneration) setCurrentCounts(state);
     };
-    load(workspace).then(
+    askIndexSummary(load, workspace).then(
       summary => set(summary ? { kind: 'ready', summary } : { kind: 'unavailable' }),
       () => set({ kind: 'unavailable' }),
     );

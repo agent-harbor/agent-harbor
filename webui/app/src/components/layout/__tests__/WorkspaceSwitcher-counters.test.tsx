@@ -17,6 +17,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/te
 import type { Workspace, WorkspaceIndexSummary } from '@agent-harbor/rest-client';
 
 import { WorkspaceSwitcher } from '../WorkspaceSwitcher';
+import { PageTitleCrumbs } from '../PageWorkspaceSwitcher';
 import { AGENT_HARBOR_INDEX, PLATFORM_INDEX } from '../../../stories/fixtures/workspace-index';
 
 const ws = (id: string, name: string, isDefault = false): Workspace => ({
@@ -239,5 +240,36 @@ describe("the crumb's own counters (TOP-60..TOP-62, WSIX-AREQ8)", () => {
       <WorkspaceSwitcher compact workspaces={[HARBOR, PLATFORM]} currentWorkspace={HARBOR} />
     ));
     expect(screen.queryByTestId('workspace-crumb-counters')).toBeNull();
+  });
+});
+
+describe('a loader that throws synchronously', () => {
+  it('counts as a rejection: the page renders and no counters are shown', async () => {
+    const load = vi.fn((): Promise<WorkspaceIndexSummary | null> => {
+      throw new Error('no api client');
+    });
+    render(() => (
+      <PageTitleCrumbs
+        services={{ workspaces: () => [HARBOR, PLATFORM], loadIndexSummary: load }}
+        title="Page title"
+      />
+    ));
+    expect(screen.getByRole('heading', { name: 'Page title' })).toBeTruthy();
+    expect(load).toHaveBeenCalledWith(HARBOR);
+    await waitFor(() =>
+      expect(screen.getByTestId('workspace-crumb-counters').getAttribute('data-state')).toBe(
+        'unavailable',
+      ),
+    );
+    expect(within(screen.getByTestId('workspace-crumb-counters')).queryByRole('link')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
+    expect(screen.getByTestId('workspace-switcher-popup')).toBeTruthy();
+    expect(load).toHaveBeenCalledWith(PLATFORM);
+    await waitFor(() =>
+      expect(within(row('platform')).queryByTestId('workspace-counters-loading')).toBeNull(),
+    );
+    expect(within(row('platform')).queryByRole('link')).toBeNull();
+    expect(within(row('agent-harbor')).queryByRole('link')).toBeNull();
   });
 });
