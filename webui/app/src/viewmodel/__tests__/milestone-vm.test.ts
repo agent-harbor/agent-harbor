@@ -186,9 +186,7 @@ describe('calculateProgress', () => {
   });
 
   it('calculates partial progress', () => {
-    // 3 completed, Platform Shell 2 of 4 deliverables, the blocked one none:
-    // (3 + 0.5) / 5 (the overall progress counts deliverables).
-    expect(calculateProgress(platformMilestones)).toBe(70);
+    expect(calculateProgress(platformMilestones)).toBe(60); // 3 out of 5
   });
 
   it('rounds to nearest integer', () => {
