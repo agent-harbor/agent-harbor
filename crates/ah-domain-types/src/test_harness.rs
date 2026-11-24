@@ -74,8 +74,11 @@ pub const TEST_SUITE_RUN_ID_ENV: &str = "AH_TEST_SUITE_RUN_ID";
 /// non-empty `AH_TEST_SUITE_RUN_ID`.
 ///
 /// This is the predicate that decides whether a daemon refuses the user's own
-/// state (`ah_server::primary_state_guard`,
-/// `specs/Auto-Daemonization.md` § "Test-run binding").
+/// state (`ah_server::primary_state_guard`) and whether a local task window
+/// gets the task manager's own `HOME` instead of the real user's
+/// (`ah_core::local_task_manager`), so the window is given a test's home
+/// exactly when a daemon started from it would refuse the real one
+/// (`specs/Auto-Daemonization.md` § "Test-run binding").
 pub fn under_test_run_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     under_test_harness_with(&env)
         || env(TEST_SUITE_RUN_ID_ENV).is_some_and(|value| !value.is_empty())

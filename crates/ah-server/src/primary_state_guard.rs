@@ -61,8 +61,8 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
-// Defined beside the other harness markers so a crate that cannot depend on
-// this one can ask the same question.
+// Defined beside the other harness markers so the local task manager, which
+// cannot depend on this crate, asks the same question (see its docs).
 pub use ah_domain_types::test_harness::{TEST_SUITE_RUN_ID_ENV, under_test_run_with};
 
 /// The user's own daemon's locations.
