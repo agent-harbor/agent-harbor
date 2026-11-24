@@ -107,7 +107,8 @@ conversation and the new-conversation page show only the "every page" slots
   ([TDP-AREQ8](../../WebUI-Task-Details-Page.md#tdp-areq8-the-brand-label-is-a-hamburger-menu-of-every-destination)).
 - **TOP-8** Its panel: the shared popup surface, anchored below the button,
   left edges aligned, 4 px gap; sections Dashboard; Portal (with Account
-  limits pinned); Analytics; Org & Heartbeat; Settings; group labels 11 px
+  limits pinned); Analytics; Org & Heartbeat; Settings; the Theme row
+  (TOP-64); group labels 11 px
   600 uppercase; items in the **sans** UI font at the popup item size
   (13 px), 16 px icons, rows ≥ 28 px; the current page marked
   (`aria-current="page"`: brand text + a 2 px leading indicator or a check,
@@ -116,6 +117,19 @@ conversation and the new-conversation page show only the "every page" slots
 - **TOP-9** Keyboard: Enter/Space/↓ open and focus the first link, ↑/↓ wrap,
   Home/End, Escape closes and returns focus, Tab out closes; a route change
   closes it. Max height 70 vh, scrolls inside with the quiet scrollbar.
+- **TOP-64 Theme picker.** Below the destinations, after a divider, a
+  "Theme" row (the shared `.popup-item`, a palette icon, the current choice
+  as its trailing meta text, a chevron, `aria-expanded`) expands in place the
+  list of themes: "System (dark/light)" first (the default, following
+  `prefers-color-scheme`), then every theme of
+  [Themes.md](../Themes.md) as "Name (Inspiration-inspired)", each a
+  `.popup-item` row with the chosen one checked (a trailing brand check in
+  its own 16 px column, `aria-pressed="true"`). A pick applies the theme at
+  once, saves the personal setting `ui.theme` and keeps the menu open, so the
+  next theme can be tried; closing the menu collapses the list. The row and
+  the themes take part in TOP-9's arrow-key order after the links. The
+  operator, 2026-11-24: "A theme switched can be added to the hamburger menu
+  in the top bar."
 
 ### 2.4 Workspace switcher (first crumb)
 
@@ -450,8 +464,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   `--border-popup` #b8c2d0 is 1.80:1 — strengthen or rely on a stronger
   shadow); lit priority chevrons and the pie keep ≥ 3:1 against white
   (`--status-warning` #ca8a04 is 2.94:1 — use a darker tone for strokes).
-- **TOP-56** Both themes: the same slots, sizes and states; a screenshot pair
-  differs only in colour.
+- **TOP-56** Every theme (the two above and those of [Themes.md](../Themes.md)):
+  the same slots, sizes and states; a screenshot pair differs only in colour.
 
 ## 8. Anti-patterns that fail the review
 
