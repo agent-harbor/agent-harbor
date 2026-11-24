@@ -20,6 +20,7 @@
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import type { WorkspaceTemplateExtension } from '@agent-harbor/rest-client';
+import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
 
 import {
   TemplatePickerVM,
@@ -81,12 +82,10 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
     submit: props.onSubmit,
   });
   const [state, setState] = createSignal(vm.getState());
-  let dialogRef: HTMLDivElement | undefined;
 
   onMount(() => {
     const unsubscribe = vm.subscribe(setState);
     onCleanup(unsubscribe);
-    dialogRef?.focus();
     void vm.load();
   });
 
@@ -96,39 +95,14 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
   const blocked = () => (state(), vm.submitBlockedReason());
 
   return (
-    <div
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-      onClick={event => {
-        if (event.target === event.currentTarget) props.onClose();
-      }}
-      onKeyDown={event => {
-        if (event.key === 'Escape') props.onClose();
-      }}
+    <Modal
+      title="New Workspace"
+      onClose={() => props.onClose()}
+      size="xl"
+      testId="template-picker"
+      closeTestId="template-picker-close"
+      bodyClass="flex flex-col"
     >
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="template-picker-title"
-        tabindex="-1"
-        class="popup-surface flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl"
-        data-testid="template-picker"
-      >
-        <header class="flex items-center justify-between border-b border-bdr-subtle px-4 py-3">
-          <h2 id="template-picker-title" class="text-lg font-semibold text-heading">
-            New Workspace
-          </h2>
-          <button
-            type="button"
-            class="rounded p-1 text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
-            aria-label="Close"
-            data-testid="template-picker-close"
-            onClick={() => props.onClose()}
-          >
-            <span aria-hidden="true">×</span>
-          </button>
-        </header>
-
         <Show
           when={!state().result}
           fallback={
@@ -142,11 +116,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                   {state().result?.request.command}
                 </pre>
               </Show>
-              <button
-                type="button"
-                class="rounded bg-brand-primary px-4 py-1.5 text-sm font-medium text-black focus-visible:ring-2 focus-visible:ring-cyan-400"
-                onClick={() => props.onClose()}
-              >
+              <button type="button" class="btn btn-primary" onClick={() => props.onClose()}>
                 Done
               </button>
             </div>
@@ -522,9 +492,9 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
             </div>
           </div>
 
-          <footer class="space-y-2 border-t border-bdr-subtle px-4 py-3">
+          <footer class="space-y-2 border-t border-bdr px-5 py-3">
             <Show when={state().submitError}>
-              <p class="text-sm text-red-400" role="alert" data-testid="template-submit-error">
+              <p class="text-sm text-status-error" role="alert" data-testid="template-submit-error">
                 {state().submitError}
               </p>
             </Show>
@@ -533,7 +503,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                 Workspace name
                 <input
                   type="text"
-                  class="mt-0.5 block w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1.5 text-sm text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+                  class="mt-0.5 block w-full rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-heading focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   value={state().name}
                   data-testid="workspace-name"
                   onInput={event => vm.setName(event.currentTarget.value)}
@@ -541,14 +511,14 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
               </label>
               <button
                 type="button"
-                class="rounded border border-bdr-subtle px-4 py-1.5 text-sm text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+                class="btn btn-secondary"
                 onClick={() => props.onClose()}
               >
                 Cancel
               </button>
               <button
                 type="button"
-                class="rounded bg-brand-primary px-4 py-1.5 text-sm font-medium text-black focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+                class="btn btn-primary"
                 disabled={state().submitting || blocked() !== undefined}
                 title={blocked()}
                 data-testid="template-submit"
@@ -564,7 +534,6 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
             </Show>
           </footer>
         </Show>
-      </div>
-    </div>
+    </Modal>
   );
 };
