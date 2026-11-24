@@ -23,7 +23,12 @@ import { FileDiff } from '../task-details/FileDiff';
 import { ModifiedFiles } from '../task-details/ModifiedFiles';
 import { TaskDiffSummary } from '../task-details/TaskDiffSummary';
 import type { FilePreviewState } from '../task-details/FileDiff';
-import type { ModifiedFile } from '../task-details/file-types';
+import {
+  LINES_ADDED_CLASS,
+  LINES_REMOVED_CLASS,
+  getStatusBadge,
+  type ModifiedFile,
+} from '../task-details/file-types';
 import { SelectionComment, diffLineOf, type SelectedRange } from './SelectionComment';
 
 export interface DiffRange {
@@ -68,10 +73,14 @@ const STATUS_TONE: Record<string, string> = {
   landing: 'text-green-400',
 };
 
-function dotClass(status: string): string {
-  if (status === 'added') return 'bg-status-success';
-  if (status === 'deleted') return 'bg-status-error';
-  return 'bg-status-warning';
+/** A file's status as the shared chip's letter (A / M / D / R), not a dot alone (RSB-29). */
+function StatusLetter(props: { status: string }): JSX.Element {
+  const badge = () => getStatusBadge(props.status);
+  return (
+    <span class={`chip ${badge().chip} w-[1.125rem] justify-center px-0`} title={badge().label}>
+      {badge().letter}
+    </span>
+  );
 }
 
 export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
@@ -188,7 +197,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
               when={props.diffFor(file.path) || props.onLoadDiff}
               fallback={
                 <div class="flex items-center gap-2 border-b border-bdr px-4 py-2 text-xs">
-                  <span class={`h-1.5 w-1.5 rounded-full ${dotClass(file.status)}`} />
+                  <StatusLetter status={file.status} />
                   <span class="min-w-0 truncate font-mono text-secondary">{file.path}</span>
                   <span class="ml-auto flex-none text-muted">no diff in the record</span>
                 </div>
@@ -251,7 +260,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
         <div class="relative mt-1.5">
           <button
             type="button"
-            class="flex w-full items-center overflow-hidden rounded border border-bdr-subtle text-left transition-colors hover:border-cyan-500/40"
+            class="flex w-full items-center overflow-hidden rounded-md border border-bdr-interactive bg-surface-inset text-left transition-colors hover:border-brand/60"
             onClick={() => setListOpen(v => !v)}
             title="Show the changed files"
             aria-expanded={listOpen() || pinned()}
@@ -292,21 +301,19 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
                   {file => (
                     <button
                       type="button"
-                      class="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-primary"
+                      class="flex min-h-7 w-full cursor-pointer items-center justify-between px-3 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-primary"
                       onClick={() => {
                         scrollTo(file.path);
                         setListOpen(false);
                       }}
                     >
                       <span class="flex min-w-0 items-center gap-2">
-                        <span
-                          class={`h-1.5 w-1.5 flex-shrink-0 rounded-full ${dotClass(file.status)}`}
-                        />
+                        <StatusLetter status={file.status} />
                         <span class="truncate">{file.path}</span>
                       </span>
-                      <span class="ml-2 flex-shrink-0">
-                        <span class="text-status-success">+{file.linesAdded}</span>{' '}
-                        <span class="text-status-error">-{file.linesRemoved}</span>
+                      <span class="ml-2 flex-shrink-0 text-[11px]">
+                        <span class={LINES_ADDED_CLASS}>+{file.linesAdded}</span>{' '}
+                        <span class={LINES_REMOVED_CLASS}>−{file.linesRemoved}</span>
                       </span>
                     </button>
                   )}
