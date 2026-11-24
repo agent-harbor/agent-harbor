@@ -19,6 +19,7 @@ import {
   KeepSignedInCheckbox,
   PasswordField,
   SetPasswordCommand,
+  SIGN_IN_LINK_CLASS,
   SignInButton,
   SignInMessage,
   type SignInNotice,
@@ -93,10 +94,7 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
         fallback={
           <SignInMessage tone="info" role="status" testId="sign-in-passkey-only">
             This hub signs in with a passkey.{' '}
-            <a
-              href={props.passkeyHref ?? '/auth/passkey'}
-              class="font-medium text-brand underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
-            >
+            <a href={props.passkeyHref ?? '/auth/passkey'} class={SIGN_IN_LINK_CLASS}>
               Sign in with a passkey
             </a>
             .
@@ -131,7 +129,7 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
         <p class="text-center text-sm text-text-secondary">
           <a
             href={props.passkeyHref ?? '/auth/passkey'}
-            class="font-medium text-brand underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
+            class={SIGN_IN_LINK_CLASS}
             data-testid="sign-in-passkey-alternative"
           >
             Use a passkey instead
