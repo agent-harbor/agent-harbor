@@ -3,6 +3,8 @@ status: Approved
 last_updated: 2026-11-24
 ---
 
+<!-- cspell:ignore shuold -- verbatim operator quotes keep their typos -->
+
 # Fleet Popup
 
 > **Status:** Approved by the operator, 2026-11-18, as written and not staged. Proposed 2026-11-09. Serves
@@ -80,7 +82,9 @@ From top to bottom:
 
 ```text
 ┌────────────────────────────────────────────┐
-│ 12 active on 5 machines · 3.4k tok/s · 88% │  header
+│ 12 active · 3 waiting · answer 4m          │  header
+│ 3.4k tok/s · 88% on 5 machines             │
+│ ∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿ │  burn, target line
 ├────────────────────────────────────────────┤
 │ Limited by backlog: 6 of 14 sessions       │  balance
 │ Inference ████████████████████████░░░ 22   │
@@ -90,7 +94,7 @@ From top to bottom:
 │ macOS: limited by compute (2 of 5)       › │
 │ ⚠ 31 session-hours of quota reset in 21 h │
 ├────────────────────────────────────────────┤
-│ Machines  ● 3 room  ● 1 full  ○ 1 offline  │  fleet
+│ Machines  4/5 executors ▲1  █▇▆▆▅▃▂ ▒▒  │  fleet
 │ Accounts  7 in rotation · 1 exhausted 4h › │
 │ Work      6 running · 0 ready · 6 on you › │
 ├────────────────────────────────────────────┤
@@ -105,13 +109,18 @@ From top to bottom:
 
 The same numbers as the tooltip, with the same scope rules and the same
 `degraded` suffix
-([Agent-Harbor-GUI.md → Fleet scope](../Agent-Harbor-GUI.md#fleet-scope)). The
-popup and the icon never disagree.
+([Agent-Harbor-GUI.md → Fleet scope](../Agent-Harbor-GUI.md#fleet-scope)), and
+the sessions waiting for input with the operator response latency
+([Fleet-Summary.md → Vital signs](Fleet-Summary.md#vital-signs)): "12 active
+· 3 waiting · answer 4m", then "3.4k tok/s · 88% on 5 machines" ("longest
+wait 12m" until the server records answers). The popup and the icon never
+disagree. Under it, a 24 px sparkline of the last hour's burn rate with the
+target as a thin solid line at two thirds of its height, from the frames the
+Background Process receives while the popup is open.
 
-_Amended 2026-11-24:_ under the header line, a 24 px sparkline of the last
-hour's burn rate with the target dashed
-([Fleet-Summary.md → Vital signs](Fleet-Summary.md#vital-signs)), from the
-frames the Background Process receives while the popup is open.
+_Amended 2026-11-24 (proposed, presenting
+[Fleet-Summary.md](Fleet-Summary.md), the operator's requests of that day):_
+the waiting count, the operator response latency and the burn sparkline.
 
 ### Balance
 
@@ -142,9 +151,14 @@ frames the Background Process receives while the popup is open.
 
 Three rows, each linking to its page:
 
-- **Machines.** Executor counts by host-room verdict
-  ([Fleet-Capacity.md → Signal 1](../Fleet-Capacity.md#signal-1-host-room)),
-  offline ones hollow. With up to six executors the row lists them by name.
+- **Machines.** "N/M executors" (available of all, the executor summary),
+  "▲n" overloaded machines, and the
+  [fleet CPU profile](Fleet-Summary.md#fleet-cpu-profile) at 120 × 16 px:
+  one bar per executor sorted by CPU demand against the dashed ideal, overload
+  rising above it, offline machines as hatched empty slots at the right in
+  proportion to their number. Without CPU samples the profile shows the ideal
+  and the offline share alone. (_Amended 2026-11-24_; it replaces the counts
+  by host-room verdict, which the fleet dialog's Machines row keeps.)
 - **Accounts.** Accounts in rotation, exhausted ones with their soonest reset,
   and the count needing a login. Links to `agent-harbor://account-limits`.
 - **Work.** Running sessions, ready work, and work waiting on the operator.

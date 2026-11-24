@@ -134,6 +134,47 @@ A Manager conversation and the new-conversation page show only the
   dashboard. A maximized right sidebar reflows its prose cards by
   `--card-split`/`--card-min` (no empty band beside or inside the cards).
 
+### One layout on every page (WUI-SH-10, WUI-SH-11)
+
+Decided (operator, 2026-11-24, verbatim, typo kept):
+
+> As a general rule, I think most pages should keep the left sidebar open.
+> Where appropriate they can also have a right sidebar as a content area for
+> loading stuff clicked in the central column. THis would keep the design
+> consistent. The sidebar buttons should remain drawn in the top bar, so the
+> top bar contents don't move around when the user moves between screens.
+> When a particular page doesn't have a right sidebar, we can gray its button
+> out.
+
+- **WUI-SH-10 The left sidebar is open by default on every page.** The
+  workspace tree (the left sidebar of WHOME-AREQ2) is the left column of
+  every page in the shell, not only of the home, conversation, task and
+  workspace-index pages: settings, arena, leaderboard, marketplace,
+  dashboard, org chart, analytics, traffic, plan, the portal and the admin
+  pages draw it too, with the same toggle, resize handle and maximize
+  (WUI-SH-4..WUI-SH-7). It is open unless the user closed it; the user's
+  choice is one setting per sidebar (`ui.sidebar.left`, `ui.sidebar.right`)
+  that holds on every page, saved in the browser. A phone-sized window
+  (< 768 px) starts with both sidebars hidden, the page alone. The rule is
+  implemented once, in the shell (`AppShellView` for the pages in the
+  shell's `Navbar`; the task, home, conversation and workspace-index pages
+  draw the same `TaskDetailsShell` in their own bars). **Exceptions** — pages
+  with no shell, where the tree's content makes no sense: the sign-in,
+  sign-up, password, passkey, device and invite pages (`/auth/*`: signed out,
+  there is no workspace to show), onboarding (no workspace yet) and the
+  not-found page. No page in the shell is an exception.
+- **WUI-SH-11 The right sidebar is the page's side panel.** A page whose
+  centre column opens things (a role, a person, a row's details) shows them
+  in the right sidebar, as the task page's files and the workspace index's
+  selected item do: the page declares its panel (`ShellSidePanel`), the
+  shell draws it in the right column, and opening something in the centre
+  shows the panel if it was hidden. A page without one draws no right column
+  and its right toggle disabled (TOP-66). Forms and confirmations (create an
+  API key, invite a member, change the plan, revoke) stay modals. Today's
+  side panels: task (files and changes), home and conversation (changes),
+  workspace index (the selected issue or AREQ), org chart (the role or
+  person inspector).
+
 ### Left sidebar — brief: [WebUI/left-sidebar.md](WebUI/left-sidebar.md)
 
 The tree
@@ -274,8 +315,9 @@ the actual surface the element sits on (the chrome surface
   (no hover, `cursor-not-allowed`).
 
 - **WUI-HF-5 Non-text contrast.** The boundary that identifies a control
-  (input outline, an unfilled button's border, a toggle/segmented control's
-  edge, a checkbox, a popup's edge against what it overlaps) and every focus
+  (input outline, an unfilled button's border, a toggle's track, a
+  segmented control's selected segment, a checkbox, a popup's edge against
+  what it overlaps) and every focus
   indicator reach ≥ 3:1 against the adjacent colour. Section dividers between
   regions are decorative and exempt — they stay subtle (TDP-AREQ23). Measured
   today: dark `--border-popup` #34476d on the chrome surface 1.87:1 (popup
@@ -285,6 +327,14 @@ the actual surface the element sits on (the chrome surface
   combination that a reviewer can see at a glance; a control boundary token
   around #5a6f9c (dark, ≥ 3.0:1 on every chrome surface) and #7f8a9c (light,
   ≥ 3.1:1) is the reference.
+- **WUI-HF-5a One boundary per separation** (the operator, 2026-11-24:
+  "too heavy on high-contrast borders … particularly bad when they are close
+  to each other, but not aligned"). The ≥ 3:1 edge of WUI-HF-5 is for
+  controls and popups only. Cards, panels, tables and section rules use the
+  structural hairline (`--border-default`, 1.2–1.7:1) or no border; chips,
+  tags, badges and key caps are fills. No nested or doubled frames; two
+  close parallel edges share one inset/gutter token or one of them goes.
+  The rule and the tokens are in [Design-System.md](Design-System.md#borders).
 - **WUI-HF-6 Colour is never the only signal.** Status, author, priority,
   active/idle, selection and error each pair colour with a shape, icon, text,
   weight or position. Colour-blind check: the dark and light status pairs

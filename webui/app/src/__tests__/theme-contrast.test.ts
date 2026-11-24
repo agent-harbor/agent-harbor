@@ -16,7 +16,8 @@
  *   the dots and rings (`--status-<state>`) >= 3:1, and the coloured states
  *   distinct hues;
  * - UI boundaries (the control edge, the popup edge, the focus/brand ring)
- *   >= 3:1 on the surfaces they separate;
+ *   >= 3:1 on the surfaces they separate; the structural hairline of cards
+ *   and panels (--border-default) 1.2-1.7:1, well under them;
  * - the accents that carry text (questions, the manager, the command line,
  *   the terminal, text on the brand fill) >= 4.5:1, the lanes >= 3:1;
  * - the command line's roles distinct colours, its string apart from the
@@ -277,6 +278,17 @@ const GREYS = ['paused', 'skipped'];
 const MIN_DIVIDER_ON_HOVER = 1.1;
 
 /**
+ * The structural hairline (--border-default, `border-bdr`): the edge of a card,
+ * a panel, a table and a section rule, on the fills they sit on (the section)
+ * and carry (the elevated card). Visible (>= 1.2:1; Light's old #e2e8f0 was
+ * 1.18:1 on a card) and well under the control edge's 3:1, so a container
+ * never reads as a control and nested frames do not draw strong double lines
+ * (the operator, 2026-11-24: "too heavy on high-contrast borders").
+ */
+const STRUCTURE_BAND: [min: number, max: number] = [1.2, 1.7];
+const STRUCTURE_SURFACES = ['--surface-section', '--surface-elevated'];
+
+/**
  * How far a diff row's tint moves the section's colour (OKLab a/b, the hue
  * plane): Fjord's old added rows (13 % of its pale green, 0.014; then 22 %,
  * 0.023) read as plain grey and as a neutral highlight.
@@ -483,6 +495,17 @@ describe('themes', () => {
             failures.push(`${row} tint ${tint.toFixed(3)} < ${MIN_DIFF_TINT}`);
         }
         expect(failures).toEqual([]);
+      });
+
+      it('draws cards and panels with a hairline, not the control edge', () => {
+        const [min, max] = STRUCTURE_BAND;
+        const outside = STRUCTURE_SURFACES.map(bg => ({
+          bg,
+          ratio: contrast(colour('--border-default'), colour(bg)),
+        }))
+          .filter(p => p.ratio < min || p.ratio > max)
+          .map(p => `--border-default on ${p.bg}: ${p.ratio.toFixed(2)} not in ${min}-${max}`);
+        expect(outside).toEqual([]);
       });
 
       it('keeps a row divider visible on a hovered row', () => {

@@ -64,8 +64,7 @@ import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-detai
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
-import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
-import { QuestionStrip } from '../../components/task-details/QuestionStrip';
+import { OpenQuestions } from '../../components/task-details/OpenQuestions';
 import { ContextFilesPanel } from '../../components/task-details/ContextFilesPanel';
 import {
   ActiveAgentsPill,
@@ -1397,59 +1396,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 {/* The focused session's open questions (feedback requests), one
                     row each at the very top of the centre column, three at most
                     with paging (TDP-AREQ22); a row opens its form over the feed. */}
-                <Show when={focusedFeedbackRequests().length > 0}>
-                  <QuestionStrip
-                    questions={focusedFeedbackRequests()}
-                    openId={openFeedbackId()}
-                    bottomEdge={centerDock}
-                    onOpen={setOpenFeedbackId}
-                    asker={feedbackRequestAsker}
-                    error={feedbackError()}
-                    retrying={feedbackRetrying()}
-                    onRetry={async id => {
-                      if (await retryFeedbackRespond(id)) {
-                        setOpenFeedbackId(null);
-                      }
-                    }}
-                    form={item => (
-                      <>
-                        <Show when={feedbackError()?.id === item().id}>
-                          <p
-                            class="m-0 border-b border-l-[3px] border-b-bdr-subtle border-l-status-error px-4 py-2 text-xs text-status-error-text"
-                            role="alert"
-                            data-testid="feedback-request-error"
-                          >
-                            The answer was not sent: {feedbackError()?.message}
-                          </p>
-                        </Show>
-                        <Show when={item().id} keyed>
-                          <FeedbackResponse
-                            feedbackId={item().id}
-                            taskId={item().taskId}
-                            feedbackType={item().type}
-                            question={item().question}
-                            asker={feedbackRequestAsker(item())}
-                            {...(item().options != null ? { options: item().options! } : {})}
-                            {...(item().attachments != null
-                              ? { attachments: item().attachments! }
-                              : {})}
-                            {...(item().context != null ? { context: item().context } : {})}
-                            {...(item().expiresAt != null ? { expiresAt: item().expiresAt! } : {})}
-                            {...(item().links?.content != null
-                              ? { contentUrl: item().links!.content! }
-                              : {})}
-                            onRespond={async (feedbackId, response) => {
-                              if (await handleFeedbackRespond(feedbackId, response)) {
-                                setOpenFeedbackId(null);
-                              }
-                            }}
-                            onCancel={() => setOpenFeedbackId(null)}
-                          />
-                        </Show>
-                      </>
-                    )}
-                  />
-                </Show>
+                <OpenQuestions
+                  questions={focusedFeedbackRequests()}
+                  openId={openFeedbackId()}
+                  bottomEdge={centerDock}
+                  onOpen={setOpenFeedbackId}
+                  asker={feedbackRequestAsker}
+                  error={feedbackError()}
+                  retrying={feedbackRetrying()}
+                  onRetry={retryFeedbackRespond}
+                  onRespond={handleFeedbackRespond}
+                />
                 <Show
                   when={
                     clientMounted() &&
@@ -1673,8 +1630,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     context), as it does in LLM (TDP-AREQ24); the text area stays
                     mounted but hidden, so a half-typed instruction survives a switch.
                   */}
+                  {/* No rule over the composer: its frame is the boundary. Collapsed
+                      to its bottom row (no frame), the rule separates it. */}
                   <div
-                    class="center-column border-t border-bdr-subtle"
+                    class="center-column"
+                    classList={{ 'border-t border-bdr-subtle': centerView() !== 'activity' }}
                     data-testid="instructions-card-host"
                     data-collapsed={centerView() !== 'activity' ? '' : undefined}
                   >

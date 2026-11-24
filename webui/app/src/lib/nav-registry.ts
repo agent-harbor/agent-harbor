@@ -274,15 +274,15 @@ export function getHomePinnedPortalNavItems(capabilities: PlatformCapabilities):
 /**
  * The destinations of the app itself, before the portal's. Each is a page the
  * top bar used to link directly; they now live in the hamburger menu
- * (specs/WebUI-Task-Details-Page.md, TDP-AREQ8). `exact` marks the Dashboard,
- * whose `/` would otherwise match every route.
+ * (specs/WebUI-Task-Details-Page.md, TDP-AREQ8). The Dashboard is
+ * `/dashboard` (WHOME-AREQ1: `/` is the new-conversation page).
  */
 const APP_MENU_CORE_SECTION: NavSection = {
   title: null,
   items: [
     {
       name: 'Dashboard',
-      href: '/',
+      href: '/dashboard',
       icon: 'M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6',
       exact: true,
     },

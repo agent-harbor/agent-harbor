@@ -100,6 +100,9 @@ const ROUTE_WRAPPERS = new Set([
   'ErrorBoundary',
   'Show',
   'Navigate',
+  // The document head (the tab's title and description), not page layout.
+  'Title',
+  'Meta',
 ]);
 
 /**

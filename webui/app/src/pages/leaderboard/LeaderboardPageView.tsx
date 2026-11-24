@@ -47,15 +47,13 @@ function languageLabel(lang: string): string {
   return lang.charAt(0).toUpperCase() + lang.slice(1);
 }
 
-/** The rank as a digit; the podium (1-3) in a tinted 20 px circle, no emoji (ARENA-23). */
+/** The rank as a digit; the podium (1-3) in a tinted 20 px circle (a fill, no ring), no emoji (ARENA-23). */
 function Rank(props: { rank: number }): JSX.Element {
   return (
     <span
       aria-label={`Rank ${props.rank}`}
       class={`inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1 text-xs tabular-nums ${
-        props.rank <= 3
-          ? 'bg-brand/15 font-semibold text-heading ring-1 ring-brand/50'
-          : 'font-medium text-secondary'
+        props.rank <= 3 ? 'bg-brand/15 font-semibold text-heading' : 'font-medium text-secondary'
       }`}
     >
       {props.rank}
@@ -67,11 +65,11 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
   return (
     <div class="flex h-full min-h-0 flex-col bg-surface-page">
       {/* Header with category tabs */}
-      <div class="border-b border-bdr px-6">
+      <div class="border-b border-bdr px-gutter-page">
         <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
           Leaderboard
         </h2>
-        <nav class="-ml-2 flex gap-1" aria-label="Leaderboard category tabs" role="tablist">
+        <nav class="flex gap-1" aria-label="Leaderboard category tabs" role="tablist">
           <For each={LEADERBOARD_CATEGORIES}>
             {cat => (
               <button
@@ -87,8 +85,9 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
         </nav>
       </div>
 
-      {/* Filters row */}
-      <div class="flex items-center gap-4 border-b border-bdr px-6 py-3">
+      {/* Filters row: no rule under it, the space before the table separates
+          them (one boundary per separation, Design-System.md "Borders"). */}
+      <div class="flex items-center gap-4 px-gutter-page pt-3">
         <Show when={props.category === 'coding'}>
           <label class="flex items-center gap-2 text-xs font-medium text-secondary">
             Language
@@ -116,7 +115,7 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
       </div>
 
       {/* The table scrolls inside the page; the footer stays below it. */}
-      <div class="min-h-0 flex-1 overflow-auto px-6 py-4">
+      <div class="min-h-0 flex-1 overflow-auto px-gutter-page py-4">
         <Show
           when={props.ratings.length > 0}
           fallback={
@@ -178,7 +177,9 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
       </div>
 
       <Show when={props.ratings.length > 0}>
-        <div class="flex items-center justify-between border-t border-bdr px-6 py-3 text-xs text-secondary">
+        {/* Inside the gutter and as wide as the table, so its rule ends where
+            the table's rules end. */}
+        <div class="mx-gutter-page flex max-w-[1200px] items-center justify-between border-t border-bdr py-3 text-xs text-secondary">
           <span>{props.totalBattles} total battles</span>
           <Show when={props.lastUpdated}>
             <span>Last updated: {props.lastUpdated}</span>

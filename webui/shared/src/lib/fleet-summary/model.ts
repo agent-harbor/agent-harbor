@@ -37,7 +37,11 @@ export type FleetGap =
   /** `GET /api/v1/metrics/tokens/history`: activity before the page opened. */
   | 'activity-history'
   /** `GET /api/v1/metrics/tokens` itself (a server without tray metrics: 501). */
-  | 'activity';
+  | 'activity'
+  /** `GET /api/v1/fleet/executors/cpu`: each executor's latest CPU sample (G4). */
+  | 'executor-cpu'
+  /** `GET /api/v1/inbox/response-times`: how quickly the operator answers (G6). */
+  | 'response-times';
 
 /** One read of the summary's data. */
 export type Feed<T> =
@@ -71,6 +75,34 @@ export interface ActivitySample {
   activeAgents: number;
   tokensPerSec: number;
   targetTokensPerSec: number;
+  /** Sessions waiting for the operator's input (the inbox's distinct sessions); absent when unknown. */
+  waiting?: number;
+}
+
+/**
+ * How quickly the operator answers sessions that need input
+ * (Fleet-Summary.md § Vital signs → Response time), over `window_seconds`.
+ */
+export interface ResponseTimes {
+  window_seconds: number;
+  /** Answered requests in the window. */
+  count: number;
+  /** Median and 90th percentile seconds from entering the inbox to the answer; `null` with no answer. */
+  median_seconds: number | null;
+  p90_seconds: number | null;
+}
+
+/** Compact duration for the strip: 45s, 4m, 1h12, 3d. */
+export function fmtDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '–';
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
+  if (seconds < 86_400) {
+    const h = Math.floor(seconds / 3600);
+    const m = Math.round((seconds % 3600) / 60);
+    return m > 0 && h < 10 ? `${h}h${String(m).padStart(2, '0')}` : `${h}h`;
+  }
+  return `${Math.round(seconds / 86_400)}d`;
 }
 
 /** The three resources of the balance (Balance-Model.md). */
@@ -316,6 +348,10 @@ export const GAP_NEEDS: Record<FleetGap, string> = {
   'account-history':
     'The account limits history is not available (GET /api/v1/account-limits/{account}/history).',
   remedies: 'The server does not offer remedies yet (GET /api/v1/fleet/remedies).',
+  'executor-cpu':
+    'Executors do not report CPU use yet: the heartbeat carries load and free slots only (GET /api/v1/fleet/executors/cpu).',
+  'response-times':
+    'The server does not record when requests are answered yet (GET /api/v1/inbox/response-times).',
 };
 
 function finite(value: unknown, field: string): number {
