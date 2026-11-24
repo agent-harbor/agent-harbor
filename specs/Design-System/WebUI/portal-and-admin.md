@@ -114,6 +114,13 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   (`pages/portal/*PageView.tsx`, `pages/admin/*PageView.tsx`; the admin
   dashboard over `createAdminDashboardPageVM`) that its route and its story
   both render.
+- **PORT-5b No admin Settings page.** The admin area has no Settings tab and
+  its dashboard no "Manage Settings" quick action (removed 2026-11-24, the
+  operator's decision): the former `/admin/settings` form (default quotas for
+  new tenants, notification preferences) saved nothing (no endpoint or spec
+  backs it) yet reported "Settings saved successfully!", and a fake save in
+  production is worse than no page. Admin settings return when a spec and an
+  endpoint define them.
 - **PORT-6 Alignment with the app.** Crossing from `/settings` to
   `/portal/credentials` changes only the content: the same top bar, header
   pattern, tabs, status bar, fonts and tokens (side-by-side check in

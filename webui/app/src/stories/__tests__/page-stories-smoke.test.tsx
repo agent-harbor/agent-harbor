@@ -25,6 +25,7 @@ import * as onboarding from '../pages/Onboarding.stories';
 import * as plan from '../pages/Plan.stories';
 import * as scheduledTasks from '../pages/ScheduledTasks.stories';
 import * as sessionAnalytics from '../pages/SessionAnalytics.stories';
+import * as signIn from '../pages/SignIn.stories';
 import * as sharedSession from '../pages/SharedSession.stories';
 
 afterEach(() => {
@@ -63,6 +64,7 @@ const files: [string, Record<string, unknown>, string][] = [
     sessionAnalytics,
     '[data-testid="analytics-screen"], [data-testid="session-analytics-loading"]',
   ],
+  ['sign in', signIn, 'form, [data-testid="sign-in-passkey-alternative"], h1'],
   [
     'shared session',
     sharedSession,
