@@ -21,7 +21,7 @@ import { render, screen, cleanup, fireEvent, waitFor } from '@solidjs/testing-li
 import { createSignal, Show, type Accessor } from 'solid-js';
 
 import type { DomainApproval, ResolveDomainApprovalRequest } from '@agent-harbor/rest-client';
-import { DomainApprovalCard } from '../../components/task-details/cards/DomainApprovalCard';
+import { DomainApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/DomainApprovalCard';
 import { useDomainApprovals } from '../useDomainApprovals';
 
 function approval(overrides: Partial<DomainApproval> = {}): DomainApproval {

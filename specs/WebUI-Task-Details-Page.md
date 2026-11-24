@@ -1241,9 +1241,10 @@ indicators in the middle" / "No, I meant that they should be dropped".
   [WebUI-PRD.md → LLM Request Viewer](WebUI-PRD.md#llm-request-viewer)). In TUI
   and LLM the card collapses to its bottom row; in TUI the terminal takes
   the focus. ✓ Amended (operator, 2026-11-23; built): the GUI choice is drawn
-  `[GUI [E]]`, with the current GUI style's initial in a nested, slightly
-  tinted box that opens the GUI style menu
-  ([Executive-Turn-Summary.md → ETS-AREQ2](Executive-Turn-Summary.md#ets-areq2-the-gui-e-control));
+  `[[E] GUI]`, with the current GUI style's initial in a nested, slightly
+  tinted box in front of the label (amended 2026-11-24; it followed the
+  label before) that opens the GUI style menu
+  ([Executive-Turn-Summary.md → ETS-AREQ2](Executive-Turn-Summary.md#ets-areq2-the-e-gui-control));
   the box is never dropped when the card is squeezed.
 - **The central indicator group**, centered in the row, is chips with the
   WebUI's usual rounded chip border (amended, operator, 2026-11-19: "The

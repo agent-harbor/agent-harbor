@@ -1475,6 +1475,7 @@ dependencies = [
  "ah-git-remote-identity",
  "ah-hang-diag",
  "ah-history-adapters",
+ "ah-hub-metrics",
  "ah-identity-provider",
  "ah-ipc",
  "ah-key-custody",
@@ -2883,6 +2884,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-hub-metrics"
+version = "0.6.17"
+dependencies = [
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ah-identifiers"
 version = "0.6.17"
 dependencies = [
@@ -3098,6 +3108,7 @@ name = "ah-logging"
 version = "0.6.17"
 dependencies = [
  "ah-domain-types",
+ "ah-hub-metrics",
  "ah-process-output",
  "ah-rest-api-contract",
  "anyhow",
@@ -4225,6 +4236,7 @@ dependencies = [
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-history-adapters",
+ "ah-hub-metrics",
  "ah-inbox",
  "ah-ipc",
  "ah-lib-loader",
@@ -4306,6 +4318,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac",
+ "http-body 1.0.1",
  "httpdate",
  "hyper 1.10.1",
  "iana-time-zone",

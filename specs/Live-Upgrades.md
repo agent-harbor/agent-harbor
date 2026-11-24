@@ -619,7 +619,7 @@ A viewer upgrades when its build is no longer the **current build**, as
 is one, else the build the user's stable launcher resolves (on the fleet,
 `~/.nix-profile/bin/ah`, which `home-switch` moves). The build it `execve`s is
 that same resolution. It also upgrades when the daemon tells it to (`ViewerUpgradeRequested` on its control
-connection, sent by `ah upgrade apply`). It upgrades only
+connection, sent by `ah upgrade apply`; see the LU-M7 amendment below, proposed, which replaces the frame with a request file). It upgrades only
 when it is not in the middle of an interaction of its own (a dialog, a
 selection, a pending chord); otherwise it waits for that to end. It needs no
 agent checkpoint: the runner keeps the agent running throughout.
@@ -647,7 +647,8 @@ _Amended in LU-M4:_
   daemon or a server would have to resolve the route again in the new build,
   and does not upgrade yet.
 - A build whose upgrade failed (§ Failure) is not tried again by that viewer;
-  the next current build is.
+  the next current build is. (A request of `ah upgrade apply` overrides this:
+  LU-M7 amendment below, proposed.)
 - Not yet: `ViewerUpgradeRequested` (viewers have no daemon control
   connection, and its sender is `ah upgrade apply`, LU-M7) and the wait while
   the session reports `RunnerReplacing` (the message arrives with LU-M6).
@@ -660,6 +661,89 @@ _Amended in LU-M4:_
 - `--check-viewer` answers `ready` only for a live session: its screen, or
   the backlog floor that precedes it. A session that answers with its exit
   status has ended, and the check fails.
+- _Amendment (LU-M7, proposed, awaiting approval):_ `ViewerUpgradeRequested`
+  is not a frame. No new message can go to a viewer or a runner while old and
+  new builds mix:
+  - an older viewer that reads a frame whose union selector it does not know
+    fails to decode it and ends its reader, losing its stream
+    (`ServerToFollower::read_from`, the `show_execution` reader loop);
+  - an older runner that reads such a follower frame stops reading that
+    follower, so its keys are lost (`passthrough_recorder`);
+  - an older runner that reads such a control frame drops its control link,
+    reconnects with backoff, and loses the request
+    (`recorder_control_link::read_inbound`).
+
+  The recorder-control opener carries no version to negotiate with. So the
+  request travels outside the session socket, as files in the session's run
+  directory: the directory of the runner's session socket, the one the
+  viewer's restart state names (mode 0700, owned by the user).
+
+  **The request.** `ah upgrade apply` step (2) takes the running sessions
+  from the daemon and the session socket each one's runner registered. It
+  writes `viewer-upgrade-request.json` (`{schema, generation, requested_at}`,
+  mode 0600) into the run directory of each session whose socket is on this
+  host.
+  - A session with no registered socket has no local viewer to ask, and its
+    line says so.
+  - The file is written to a temporary name and renamed into place, under the
+    activation-store lock that issues its generation, taken once per file so
+    that a concurrent activation never waits long for it.
+  - An `apply` that finds a higher generation already on disk leaves the file
+    alone and reports `superseded by a later apply`.
+
+  **The generation** is a counter kept in the activation store and
+  incremented under its lock, so it is monotonic across processes. A host with
+  no activation store has no counter, and step (2) reports
+  `not available (no activation store)`.
+
+  **What a viewer does.** A viewer that follows the session's socket on the
+  same host reads the request in its once-a-second check. It opens it without
+  following links and accepts only a regular file owned by its own uid. It
+  acts on a generation greater than the highest it has seen, which its restart
+  state carries.
+  - A viewer started after the request was written does not act on it: its
+    highest generation starts at the one on disk when it starts. So does a
+    resumed viewer whose restart state has no generation (written by an older
+    build).
+  - Acting lets it retry a build that failed before (the rule above that a
+    failed build is not tried again yields to the request), and starts the
+    usual check and `execve` at once.
+  - It still waits for the user's interaction to end and for a
+    `RunnerReplacing` to clear. Meanwhile it answers `deferred` and keeps the
+    generation pending, even if `apply` removes the request at its deadline.
+    Its final outcome replaces that answer, and a later `apply` removes it with
+    the older generations.
+  - A viewer already upgrading from the pointer carries the generation into
+    its restart state rather than checking twice.
+
+  Each answer is `viewer-upgrade-answer-<pid>.json`
+  (`{generation, outcome, version, reason}`, `outcome` one of `upgraded`,
+  `current`, `failed` or `deferred`), written to a temporary name and renamed
+  into place. The resumed viewer writes `upgraded`. The generation is an
+  optional field of the restart state (`#[serde(default)]`), so
+  `RESTART_STATE_SCHEMA` stays 1 and an older build still reads the file.
+
+  **What `apply` reports.** One deadline for every session: the check budget
+  plus 5 s from the last request written. At the deadline `apply` prints, per
+  session, a `viewers` line with the last answer of each viewer that answered
+  this generation:
+  - `failed` answers make step (2) fail, for the exit status of § CLI;
+  - `deferred` ones are reported as such, not as failures.
+
+  It cannot count viewers that never answer: an older build ignores the
+  request and follows the current pointer, so the line reads
+  `<n> answered; others unknown`. Viewers that reach the session through a
+  daemon, a server, a share or another host follow their own host's pointer and
+  `apply`, and are not asked (`remote, not asked`, when the daemon knows of
+  them).
+
+  **Cleanup.** After it reports, `apply` removes its request and the answers
+  of its generation, unless a later generation has replaced the request.
+  Answers of older generations are removed by any `apply`.
+
+  Old viewers ignore the files, and old runners see nothing. The viewer's side
+  is built by worker session lu-m3 as a follow-up to LU-M4, which built viewer
+  upgrades. The field names are agreed with it before either side lands.
 
 ### Restart in place
 
@@ -2561,7 +2645,8 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
 - `apply`: what a host runs after a new pin is installed. It (1) hands the
   per-user daemon over to the installed version with
   `activate-installed-version` when the running daemon is older, (2) asks
-  every viewer to upgrade in place, and (3) applies the agent policy (the
+  every viewer to upgrade in place (every local viewer, through a request
+  file: § Viewer Upgrades, LU-M7 amendment, proposed), and (3) applies the agent policy (the
   configured one, or `--policy` for this run) to every running session. It
   reports one line per session and exits non-zero if any step failed.
   - Step (1) judges the daemon as `ah upgrade status` does (§ Display). A
@@ -2672,6 +2757,28 @@ What it does to running sessions: nothing visible but the "upgrading"
 placeholder for a second in each pane whose viewer was upgraded; agents are
 restarted only at safe checkpoints, under `eager`, and keep their
 conversations.
+
+_Amendment (LU-M7, proposed, awaiting approval):_ OD-8 names `home-switch`,
+through the Home Manager module, and so covers only the hosts whose user
+daemon Home Manager hands over. Some hosts hand it over from a NixOS system
+activation instead: the `system.userActivationScripts` entry of
+`nix/nixos-modules/ah-user-daemon.nix`, which infra's executor hosts import
+from its `agent-harbor-fleet` pin. That script runs only for users whose
+systemd user manager is running (lingering or logged in).
+
+On such a host the activation runs `ah upgrade apply` as each such user
+**after** its `activate-installed-version`, the same way (under
+`systemd-run --user --scope` when the user bus exists, so its children are not
+tied to the activation unit). It is not a replacement:
+`apply`'s step (1) repeats the activation the current pointer records, so
+without the explicit activation the pointer would never move to the new
+package. Each of the two commands takes the Home Manager module's rule: a
+failed step is reported and does not abort the switch.
+
+Under `eager`, step (3) may then restart agents at their checkpoints during a
+system switch, as it does during a `home-switch`. Until this is built, those
+hosts get step (1) only, and the manager runs `apply` there by hand (infra
+`issues/2026-11-24-the-hybrid-executor-hosts-user-daemon-hand-over-never-runs-ah-upgrade-apply.md`).
 
 **Interim (fleet pin 7521d7f30 and anything before LU-M1).** Do not run a new
 build's `ah <agent>` or `ah session attach` on a host whose daemon is older
@@ -3528,7 +3635,8 @@ no autostart registration, and the first `ah` runs inside an agent's tree.
 fleet Mac through the PKG-AREQ8 deploy of the signed bundle, not through
 `home-switch`'s activation of the Nix build, which the decision of
 2026-11-21 refuses while the bundle's daemon runs (§ Daemon replacement, "Which binary a supervisor
-starts on macOS").
+starts on macOS"). Hosts whose user daemon a NixOS system activation hands
+over are covered by the § Fleet Procedure amendment of LU-M7 (proposed).
 
 ### OD-9: Resuming an ended session
 

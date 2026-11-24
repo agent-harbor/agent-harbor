@@ -195,6 +195,9 @@ pub struct UnifiedServerConfig {
     /// recorder slows it by an order of magnitude) and the listener must not
     /// give up on its own process. `None` when nothing in the process waits.
     pub pid_file_written: Option<tokio::sync::watch::Sender<bool>>,
+    /// Where the REST server serves `GET /metrics` (`--metrics-listen`);
+    /// `None` serves no metrics (HHP-M1).
+    pub metrics_listen: Option<std::net::SocketAddr>,
 }
 
 /// Read through `server_secrets::var`: the daemon took its secrets out of its
@@ -1297,6 +1300,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         llm_proxy,
         fleet_server_leaf,
         pid_file_written,
+        metrics_listen,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1939,6 +1943,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
+            metrics_listen,
             enable_webui: true,
             rendezvous_url: load_daemon_rendezvous_url(),
             recordings_dir: recordings_dir
@@ -5087,6 +5092,7 @@ mod tests {
             llm_proxy: None,
             fleet_server_leaf: Default::default(),
             pid_file_written: None,
+            metrics_listen: None,
         };
 
         assert_send(run_unified_server(config));

@@ -16,7 +16,7 @@ import {
   type ResearchThread,
   type FeatureCatalogSummary,
   type MilestoneInfo,
-} from './TaskCard';
+} from '@agent-harbor/webui-shared/components/task-feed/session/TaskCard';
 
 export default {
   title: 'Task Feed/TaskCard',

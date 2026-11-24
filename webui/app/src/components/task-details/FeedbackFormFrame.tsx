@@ -24,7 +24,7 @@ import {
   feedbackInitTheme,
   FEEDBACK_PARENT_INIT_TYPE,
   FEEDBACK_PROTOCOL,
-} from './feedback-postmessage';
+} from '@agent-harbor/webui-shared/lib/feedback-postmessage';
 
 /**
  * The WebUI's sans face (app.css), handed to the page in `init`: a sandboxed

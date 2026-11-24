@@ -6,8 +6,8 @@
 import { cleanup, render, screen } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { TaskHealthChips } from '../TaskHealthChips';
-import type { TaskHealthChips as TaskHealthChipsVM } from '~/viewmodel/task-health-chips-vm';
+import { TaskHealthChips } from '@agent-harbor/webui-shared/components/task-details/TaskHealthChips';
+import type { TaskHealthChips as TaskHealthChipsVM } from '@agent-harbor/webui-shared/viewmodel/task-health-chips-vm';
 
 describe('TaskHealthChips', () => {
   afterEach(() => {

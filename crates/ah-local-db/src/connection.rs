@@ -1692,6 +1692,16 @@ async fn ensure_no_hosted_security_layer(options: &PgConnectOptions) -> crate::R
     Ok(())
 }
 
+/// A `sqlx` pool log level (a `log::LevelFilter`) by name. `log` is not a
+/// dependency of this crate, whose dependency list the platform workspace's
+/// lock also records, so the type is inferred from the setter it is passed to.
+fn sqlx_level<L: std::str::FromStr>(name: &str) -> L
+where
+    L::Err: std::fmt::Debug,
+{
+    name.parse().expect("a valid log level name")
+}
+
 /// Connections in [`Database::read_pool`] of a SQLite file database. A few
 /// suffice: its reads are point lookups that take milliseconds.
 const SQLITE_READ_POOL_CONNECTIONS: u32 = 4;
@@ -1707,6 +1717,11 @@ fn sqlite_read_only_pool(connect_options: AnyConnectOptions, key: Option<Databas
         .min_connections(0)
         .max_connections(SQLITE_READ_POOL_CONNECTIONS)
         .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+        // HHP-M1: acquisitions reported at DEBUG, and slow ones (over 1 s) at
+        // WARN with that threshold, mark this pool's acquisitions as the read
+        // pool's (`ah_logging::hub_perf::pool_of_acquire`).
+        .acquire_time_level(sqlx_level("debug"))
+        .acquire_slow_threshold(Duration::from_secs(1))
         .idle_timeout(Duration::from_secs(600))
         .after_connect(move |conn, _meta| {
             let key = key.clone();
@@ -2189,7 +2204,12 @@ impl Database {
             let mut pool_options = AnyPoolOptions::new()
                 .min_connections(config.min_connections)
                 .max_connections(config.max_connections)
-                .acquire_timeout(Duration::from_secs(config.connect_timeout));
+                .acquire_timeout(Duration::from_secs(config.connect_timeout))
+                // HHP-M1: report every acquisition at TRACE, which marks this
+                // pool's acquisitions as the main pool's
+                // (`ah_logging::hub_perf::pool_of_acquire`); nothing logs them
+                // unless the subscriber's metrics layer or `RUST_LOG` asks.
+                .acquire_time_level(sqlx_level("trace"));
 
             if let Some(max_lifetime) = config.max_lifetime {
                 pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
@@ -2313,7 +2333,9 @@ impl Database {
         let mut pool_options = AnyPoolOptions::new()
             .min_connections(config.min_connections)
             .max_connections(config.max_connections)
-            .acquire_timeout(Duration::from_secs(config.connect_timeout));
+            .acquire_timeout(Duration::from_secs(config.connect_timeout))
+            // HHP-M1: timed as the main pool (see `Database::connect`).
+            .acquire_time_level(sqlx_level("trace"));
         if let Some(max_lifetime) = config.max_lifetime {
             pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
         }
@@ -2827,7 +2849,9 @@ impl Database {
         let mut pool_options = AnyPoolOptions::new()
             .min_connections(config.pool.min_connections)
             .max_connections(config.pool.max_connections)
-            .acquire_timeout(Duration::from_secs(config.pool.connect_timeout));
+            .acquire_timeout(Duration::from_secs(config.pool.connect_timeout))
+            // HHP-M1: timed as the main pool (see `Database::connect`).
+            .acquire_time_level(sqlx_level("trace"));
 
         if let Some(max_lifetime) = config.pool.max_lifetime {
             pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));

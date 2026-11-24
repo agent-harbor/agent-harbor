@@ -29,7 +29,7 @@ import { Footer } from './Footer';
 import { FocusContext } from '../../contexts/FocusContext';
 import { DraftContext } from '../../contexts/DraftContext';
 import { TokenUsageProvider } from '../../contexts/TokenUsageContext';
-import type { FocusState } from '../../state/types';
+import type { FocusState } from '@agent-harbor/webui-shared/state/types/index';
 
 // =============================================================================
 // Mock context values

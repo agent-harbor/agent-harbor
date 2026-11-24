@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The fleet CPU profile (specs/Fleet-Balance/Fleet-Summary.md § Fleet CPU
- * profile): demand, the overload rule, sorting and pixel aggregation.
+ * profile): demand, the overload rule, and the line: the descending order,
+ * few and many executors, and the offline end.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -12,8 +13,7 @@ import {
   CPU_TARGET,
   cpuDemand,
   fleetCpuSummary,
-  profileBars,
-  profileLayout,
+  profileLine,
   type ExecutorCpu,
 } from '../lib/fleet-summary/cpu-profile';
 
@@ -29,14 +29,14 @@ const ex = (executor: string, cpu_util: number, extra: Partial<ExecutorCpu> = {}
 });
 
 describe('CPU demand', () => {
-  it('is the ideal height at the target utilization', () => {
-    expect(cpuDemand(ex('a', CPU_TARGET)).height).toBeCloseTo(1);
+  it('is the ideal length at the target utilization', () => {
+    expect(cpuDemand(ex('a', CPU_TARGET)).length).toBeCloseTo(1);
   });
 
   it('adds PSI pressure past saturation and calls it overloaded over 0.25', () => {
     const d = cpuDemand(ex('a', 1, { psi_cpu_some: 0.4 }));
     expect(d).toMatchObject({ pressure: 0.4, source: 'psi', overloaded: true });
-    expect(d.height).toBeCloseTo(1.4 / CPU_TARGET);
+    expect(d.length).toBeCloseTo(1.4 / CPU_TARGET);
     expect(cpuDemand(ex('b', 0.9, { psi_cpu_some: 0.1 })).overloaded).toBe(false);
   });
 
@@ -58,43 +58,6 @@ describe('CPU demand', () => {
     expect(cpuDemand(ex('a', 0.3)).underused).toBe(true);
     expect(cpuDemand(ex('a', 0.4)).underused).toBe(false);
   });
-});
-
-describe('the profile bars', () => {
-  it('sorts the online machines by demand, widest bars for few machines', () => {
-    const bars = profileBars(
-      [ex('low', 0.2), ex('high', 0.9), ex('mid', 0.6), ex('off', 0.5, { online: false })],
-      60,
-    );
-    expect(bars.map(b => b.executors[0])).toEqual(['high', 'mid', 'low']);
-    expect(bars.map(b => [b.x, b.w])).toEqual([
-      [0, 19],
-      [20, 19],
-      [40, 19],
-    ]);
-  });
-
-  it('gives each machine a pixel column when they fit', () => {
-    const bars = profileBars(
-      Array.from({ length: 50 }, (_, i) => ex(`m${i}`, i / 50)),
-      60,
-    );
-    expect(bars).toHaveLength(50);
-    expect(bars.every(b => b.w >= 1)).toBe(true);
-  });
-
-  it('averages several machines a pixel, and keeps an overload visible', () => {
-    const fleet = Array.from({ length: 500 }, (_, i) =>
-      ex(`m${String(i).padStart(3, '0')}`, 0.5, i === 0 ? { cpu_util: 1, psi_cpu_some: 0.5 } : {}),
-    );
-    const bars = profileBars(fleet, 100);
-    expect(bars).toHaveLength(100);
-    expect(bars[0]!.executors).toHaveLength(5);
-    expect(bars[0]!.overloaded).toBe(true);
-    const mean = (1.5 / CPU_TARGET + 4 * (0.5 / CPU_TARGET)) / 5;
-    expect(bars[0]!.height).toBeCloseTo(mean);
-    expect(bars[1]!.overloaded).toBe(false);
-  });
 
   it('summarises the fleet core-weighted', () => {
     const s = fleetCpuSummary([
@@ -107,47 +70,64 @@ describe('the profile bars', () => {
   });
 });
 
-describe('offline machines in the profile', () => {
-  it('give few machines each an empty slot at the right', () => {
-    const l = profileLayout(
+describe('the profile line', () => {
+  it('sorts the executors descending: the most loaded at the left', () => {
+    const l = profileLine([ex('low', 0.2), ex('high', 0.9), ex('mid', 0.6)], 60);
+    expect(l.points.map(p => p.executors[0])).toEqual(['high', 'mid', 'low']);
+    expect(l.points.map(p => p.x)).toEqual([10, 30, 50]);
+    expect(l.points[0]!.length).toBeCloseTo(0.9 / CPU_TARGET);
+  });
+
+  it('draws one executor as one point across the whole box: a flat line', () => {
+    const l = profileLine([ex('only', 0.9)], 60);
+    expect(l).toMatchObject({ x0: 0, x1: 60, offline: [] });
+    expect(l.points).toHaveLength(1);
+  });
+
+  it('puts offline machines at the right end, where the line breaks', () => {
+    const l = profileLine(
       [
         ex('a', 0.7),
         ex('off1', 0, { online: false }),
         ex('b', 0.2),
         ex('off2', 0, { online: false }),
+        ex('off3', 0, { online: false }),
       ],
-      80,
+      50,
     );
-    expect(l.bars.map(b => [b.executors[0], b.x, b.w])).toEqual([
-      ['a', 0, 19],
-      ['b', 20, 19],
-    ]);
-    expect(l.offline).toEqual({ x: 40, w: 40, count: 2, slot: 20 });
+    // Five slots of 10 px: the two online at the left, the three offline at the right.
+    expect(l.offline).toEqual([{ x0: 20, x1: 50, count: 3 }]);
+    expect([l.x0, l.x1]).toEqual([0, 20]);
+    expect(l.points.map(p => p.x)).toEqual([5, 15]);
   });
 
-  it('take a share of the width proportional to their number', () => {
+  it('averages several machines a pixel column, keeping an overload visible', () => {
+    const fleet = Array.from({ length: 500 }, (_, i) =>
+      ex(`m${String(i).padStart(3, '0')}`, 0.5, i === 0 ? { cpu_util: 1, psi_cpu_some: 0.5 } : {}),
+    );
+    const l = profileLine(fleet, 100);
+    expect(l.points).toHaveLength(100);
+    expect(l.points[0]!.executors).toHaveLength(5);
+    expect(l.points[0]!.overloaded).toBe(true);
+    expect(l.points[0]!.length).toBeCloseTo((1.5 / CPU_TARGET + 4 * (0.5 / CPU_TARGET)) / 5);
+    expect(l.points[1]!.overloaded).toBe(false);
+  });
+
+  it('gives the offline share pixels in proportion, at least one', () => {
     const fleet = Array.from({ length: 500 }, (_, i) => ex(`m${i}`, 0.6, { online: i % 10 !== 0 }));
-    const l = profileLayout(fleet, 100);
-    expect(l.offline).toEqual({ x: 90, w: 10, count: 50, slot: null });
-    expect(l.bars).toHaveLength(90);
-    expect(l.bars.every(b => b.x < 90)).toBe(true);
-  });
-
-  it('keep at least a pixel each side when one side is tiny', () => {
+    const l = profileLine(fleet, 100);
+    const offPx = l.offline.reduce((s, o) => s + (o.x1 - o.x0), 0);
+    expect(offPx).toBe(10);
+    expect(l.x1 - l.x0).toBe(90);
     const one = Array.from({ length: 500 }, (_, i) => ex(`m${i}`, 0.6, { online: i !== 0 }));
-    expect(profileLayout(one, 100).offline?.w).toBe(1);
-    const allButOne = Array.from({ length: 500 }, (_, i) => ex(`m${i}`, 0.6, { online: i === 0 }));
-    const l = profileLayout(allButOne, 100);
-    expect(l.offline?.w).toBe(99);
-    expect(l.bars).toHaveLength(1);
+    expect(profileLine(one, 100).offline.reduce((s, o) => s + (o.x1 - o.x0), 0)).toBe(1);
   });
 
-  it('fill the whole box when every machine is offline, and leave none when none is', () => {
+  it('is all offline when every machine is offline, and has none when none is', () => {
     const off = [ex('a', 0, { online: false }), ex('b', 0, { online: false })];
-    expect(profileLayout(off, 60)).toEqual({
-      bars: [],
-      offline: { x: 0, w: 60, count: 2, slot: 30 },
-    });
-    expect(profileLayout([ex('a', 0.5)], 60).offline).toBeNull();
+    const l = profileLine(off, 60);
+    expect(l.points).toEqual([]);
+    expect(l.offline.reduce((s, o) => s + o.count, 0)).toBe(2);
+    expect(profileLine([ex('a', 0.5)], 60).offline).toEqual([]);
   });
 });

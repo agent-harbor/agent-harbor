@@ -15,10 +15,11 @@ import { MetaProvider } from '@solidjs/meta';
 
 import { create } from 'storybook/theming';
 
-import '../src/app.css';
-// app.css's own `@import`s of these two are not inlined by Storybook's
-// Tailwind pipeline (the served app.css has none of their rules), so every
-// <Markdown> story rendered unstyled; load them directly.
+// app.css's own `@import`s of these are not inlined by Storybook's Tailwind
+// pipeline (the served app.css has none of their rules), so they are loaded
+// directly — BEFORE app.css, where production's inlined @imports put them, so
+// app.css's rules win the cascade as in the app (e.g. its themed select
+// chevron over Tom Select's bootstrap5 #343a40 one).
 import '../../shared/src/components/markdown/markdown.css';
 import '../../shared/src/components/activity-feed/tokens.css';
 import '../../shared/src/components/activity-feed/feed-detail.css';
@@ -28,6 +29,7 @@ import '../../shared/src/components/activity-feed/activity-feed.css';
 import '../../shared/src/components/activity-feed/sticky-message.css';
 import '../src/components/task-details/gui-style-control.css';
 import '../src/styles/tom-select.css';
+import '../src/app.css';
 import { darkTheme } from './theme';
 import { useEffect, useGlobals } from 'storybook/preview-api';
 import {
@@ -203,9 +205,9 @@ export const globalTypes = {
       })),
     },
   },
-  // The macOS app's traffic lights over a full-page story, with the production
-  // safe area applied (./window-controls.tsx, WUI-SH-9). Windows and Linux
-  // keep the native frame, so they need no option.
+  // The desktop app's OS window controls (macOS, Windows, Linux right or left)
+  // over a full-page story, with the production safe area applied from a
+  // simulated Window Controls Overlay (./window-controls.tsx, WUI-SH-9).
   windowControls: WINDOW_CONTROLS_GLOBAL_TYPE,
   network: {
     name: 'Network',

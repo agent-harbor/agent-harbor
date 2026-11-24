@@ -61,6 +61,7 @@ pub mod schema;
 pub mod site_pack;
 pub mod site_pack_promotion;
 pub mod slots;
+pub mod status_bar_widgets;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

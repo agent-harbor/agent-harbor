@@ -9,10 +9,13 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { buildStartingPointEvent, shortIdentity } from '../task-details-starting-point-event-vm';
-import type { TaskDetailsStartingPointImageGcVM } from '../task-details-starting-point-image-gc-vm';
-import type { TaskDetailsStartingPointMaintenanceVM } from '../task-details-starting-point-maintenance-vm';
-import type { TaskDetailsStartingPointSummaryVM } from '../task-details-starting-point-summary-vm';
+import {
+  buildStartingPointEvent,
+  shortIdentity,
+} from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-event-vm';
+import type { TaskDetailsStartingPointImageGcVM } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-image-gc-vm';
+import type { TaskDetailsStartingPointMaintenanceVM } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-maintenance-vm';
+import type { TaskDetailsStartingPointSummaryVM } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-summary-vm';
 
 const summary: TaskDetailsStartingPointSummaryVM = {
   kind: 'starting-point-summary',

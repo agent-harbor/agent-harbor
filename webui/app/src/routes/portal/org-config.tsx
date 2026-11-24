@@ -8,8 +8,10 @@
  * Gates on the `orgAccess` platform capability: in local / OSS mode the
  * `PlatformOnly` guard renders the UpgradeCTA stub, and in a platform deployment
  * it renders the real `OrgConfigEditorPage` from the platform submodule via the
- * `@agent-harbor/platform-contract/settings` seam. The shell injects the
- * `apiClient` and the org id resolved from the platform context; all editor logic
+ * `@agent-harbor/platform-contract/settings` seam
+ * (pages/portal/OrgConfigPageView). The shell supplies the configuration calls
+ * (`usePortalPlatformServices`) and the org id resolved from the platform
+ * context; all editor logic
  * (load, roles/people/grants edit, optimistic-concurrency save) lives in the
  * commercial component + its viewmodel.
  *
@@ -19,39 +21,22 @@
  * empty org id.
  */
 
-import { Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { OrgConfigEditorPage } from '@agent-harbor/platform-contract/settings';
-import { apiClient } from '~/lib/api';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
+
 import { usePlatform } from '~/contexts/PlatformContext';
-
-function OrgConfigContent() {
-  const { user } = usePlatform();
-  const orgId = () => user()?.orgId ?? '';
-
-  return (
-    <Show
-      when={orgId()}
-      fallback={
-        <div class="max-w-2xl">
-          <h2 class="text-xl font-semibold text-heading">Organization &amp; People</h2>
-          <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
-        </div>
-      }
-    >
-      <OrgConfigEditorPage api={apiClient} orgId={orgId()} />
-    </Show>
-  );
-}
+import { OrgConfigPageView } from '~/pages/portal/OrgConfigPageView';
+import { createOrgPlatformPageVM } from '~/pages/portal/org-platform-page-vm';
+import { usePortalPlatformServices } from '~/pages/portal/platform-services-context';
 
 export default function OrgConfigRoute() {
+  const { user } = usePlatform();
+  const vm = createOrgPlatformPageVM(usePortalPlatformServices().orgConfig, {
+    orgId: () => user()?.orgId ?? '',
+  });
   return (
     <>
       <Title>Organization &amp; People - Agent Harbor</Title>
-      <PlatformOnly feature="orgAccess" featureLabel="Organization & People">
-        <OrgConfigContent />
-      </PlatformOnly>
+      <OrgConfigPageView vm={vm} />
     </>
   );
 }

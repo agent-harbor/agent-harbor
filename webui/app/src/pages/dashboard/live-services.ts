@@ -18,7 +18,7 @@ import { createEffect, onCleanup } from 'solid-js';
 
 import { usePlatform } from '~/contexts/PlatformContext';
 import { apiClient } from '~/lib/api.js';
-import { createRepositoryCatalog } from '~/state/repository-catalog';
+import { createRepositoryCatalog } from '@agent-harbor/webui-shared/state/repository-catalog';
 
 import { dashboardLogger as logger } from './logger';
 import { subscribeToSession } from '~/lib/sse-manager.js';

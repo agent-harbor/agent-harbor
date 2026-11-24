@@ -44,7 +44,7 @@ import {
   type RefreshStates,
   type AccountLimitsSortMode,
   type DashboardModel,
-} from '../../../viewmodel/account-limits-vm';
+} from '@agent-harbor/webui-shared/viewmodel/account-limits-vm';
 
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;

@@ -33,7 +33,7 @@ import {
   formatRepoCount,
   getWorkspaceInitials,
   sortWorkspaces,
-} from '../../viewmodel/workspace-vm';
+} from '@agent-harbor/webui-shared/viewmodel/workspace-vm';
 import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { WorkspaceTemplatePicker } from './WorkspaceTemplatePicker';
 import { WorkspaceIndexCounters } from './WorkspaceIndexCounters';
@@ -213,7 +213,12 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         // The bar's one trigger look: sans name, the shared hover, pressed
         // fill while open and focus ring (POP-13).
         class={`flex min-w-0 items-center rounded-md font-sans font-medium ${
-          props.compact ? 'h-7 gap-1.5 px-1.5 text-xs' : 'h-8 gap-2 px-2 text-sm'
+          props.compact
+            ? // The ▾ leads with 2 px before it, so the menu's glyph and the ▾
+              // are as far apart as the sidebar toggle and the menu (TOP-68);
+              // the name at the breadcrumb size, 13 px 500 (TOP-10).
+              `h-7 gap-1.5 pr-1.5 text-[13px] ${hasMultiple() ? 'pl-0.5' : 'pl-1.5'}`
+            : 'h-8 gap-2 px-2 text-sm'
         } ${barIconToneClass(isOpen())}`}
         onClick={() => setIsOpen(!isOpen())}
         aria-expanded={isOpen()}
@@ -243,7 +248,9 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         <span
           class={
             props.compact
-              ? `hidden truncate ${
+              ? // The name in the primary text colour, as the crumbs' text
+                // (TOP-10), not the bar icons' quieter tone.
+                `hidden truncate text-primary ${
                   // TOP-61: with the counters beside it the name yields first:
                   // below 1024 px only the initials stay (the name is the
                   // trigger's tooltip and accessible name), so the title keeps

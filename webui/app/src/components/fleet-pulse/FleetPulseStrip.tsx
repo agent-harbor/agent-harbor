@@ -5,25 +5,36 @@
  * The fleet pulse strip: the WebUI's glance presentation of the fleet
  * summary (specs/Fleet-Balance/Fleet-Summary.md § WebUI presentation → The
  * strip), at the left of the sidebar's top row, the + New button at its
- * right. One button that opens the fleet dialog; inside it, cells of a value
- * over a word-sized time series of the last hour:
+ * right. Three tiles, each its own rounded button on the inset surface like
+ * + New beside them, spaced by the one `pulse` gap that also parts the last
+ * tile from + New (the operator, 2026-11-24), so the row reads [sessions]
+ * [tok/s] [cpu] [+ New] evenly spaced. Each tile is a value over a
+ * word-sized time series of the last hour, and opens the fleet dialog on its
+ * factor's drill-down (sessions on the operator, tok/s on inference, cpu on
+ * compute); a click between the tiles opens the overview:
  *
- * - **sessions**: the working sessions (the tray badge's number) and, dashed
- *   in the waiting colour, the sessions waiting for your input, on one scale;
- *   the waiting count marked `?`, and how quickly you answer (a reply arrow
- *   and the median answer time; an hourglass and the longest wait now, until
- *   the server records answers);
+ * - **sessions**: the working sessions (the tray badge's number) and how
+ *   quickly you answer (a reply arrow and the median answer time; an
+ *   hourglass and the longest wait now, until the server records answers);
+ *   below, the working sessions and, dashed in the waiting colour, the
+ *   sessions waiting for your input, on one scale. The waiting count itself
+ *   is the inbox bell's, in the status bar (the operator, 2026-11-24);
  * - **tok/s**: the burn rate against its target, drawn as a thin solid line
  *   at two thirds of the height, and a glyph that says below, on or above
  *   the target without colour;
- * - **cpu**: "N/M executors" (the executor summary) over the fleet CPU
- *   profile (one bar per executor, sorted; the ideal a dashed rectangle;
- *   overload rising above it; offline machines empty hatched slots at the
- *   right, in proportion to their number), from a row width of 250 px.
+ * - **cpu**: "N/M" executors (the executor summary) over the fleet CPU
+ *   profile, a line like the other two plots: the executors along x, the most
+ *   loaded in the centre, each one's demand over the ideal as y, the ideal a
+ *   thin reference line, excess above it shaded warning to error, offline
+ *   machines a dotted baseline at the ends; from a row width of 250 px.
  *
- * The row is the CSS container (`@container/pulse`), so the cells follow the
- * sidebar's width; it keeps LSB-45's 34 px height, so LSB-52's header
- * alignment holds. Renders only from its ViewModel.
+ * The three tiles are equal thirds of the strip at every width (the
+ * operator, 2026-11-24), and nothing in them truncates: each value has a
+ * compact form that fits a third at the narrowest width that shows it
+ * (Fleet-Summary.md § The top row → Widths; the `StripFits` story checks
+ * both). The row is the CSS container (`@container/pulse`); it keeps
+ * LSB-45's 34 px height, so LSB-52's header alignment holds. Renders only
+ * from its ViewModel.
  */
 
 import { Match, Show, Switch, type JSX } from 'solid-js';
@@ -32,17 +43,30 @@ import { CpuProfile } from '@agent-harbor/webui-shared/components/charts/CpuProf
 import { Sparkline } from '@agent-harbor/webui-shared/components/charts/Sparkline';
 import { STATUS_TEXT_CLASS } from '@agent-harbor/webui-shared/components/common/status-tone';
 
-import type { BurnView, FleetPulseVM } from './fleet-pulse-vm';
+import type { BurnView, DialogView, FleetPulseVM } from './fleet-pulse-vm';
 
 /**
- * A cell sizes to its content and shares the spare width with the others
- * (`flex: 1 1 auto`); it never shrinks below its text, so nothing truncates
- * (Fleet-Summary.md § The top row → Widths; the `StripFits` story checks it).
+ * The sidebars' header height: the left sidebar's top row (the tiles and
+ * + New) is exactly as tall as the right sidebar's tab bar, so both
+ * sidebars' filter boxes align (the operator, 2026-11-24; LSB-45). 34 px
+ * until the shared `--sidebar-header-height` token is defined.
  */
-const CELL = 'flex flex-auto flex-col justify-center gap-[3px] px-1';
-const SEP = 'my-1.5 w-px flex-none bg-bdr-subtle';
+export const TOP_ROW_HEIGHT = 'h-[var(--sidebar-header-height,34px)]';
+
+/**
+ * Every cell is an equal share of the strip (`flex: 1 1 0`), whatever its
+ * content; the values' compact forms keep each within its share, so nothing
+ * truncates (Fleet-Summary.md § The top row → Widths; `StripFits` checks it).
+ */
+const TILE =
+  'flex min-w-0 flex-1 basis-0 flex-col justify-center gap-[3px] rounded-lg bg-surface-inset px-[3px] text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active';
+/** The one tile of a strip whose activity stream is unavailable. */
+const UNAVAILABLE_TILE =
+  'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg bg-surface-inset px-2 text-left text-[11px] text-secondary transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active';
+/** The cpu tile shows from a 250 px row. */
+const CPU_TILE = `${TILE} hidden @min-[250px]/pulse:flex`;
 /** A graphic fills its cell's width without adding to it: the text sets the width. */
-const GRAPHIC_SLOT = 'relative block h-[11px]';
+const GRAPHIC_SLOT = 'relative block h-[10px]';
 const SPARK = 'absolute inset-0 block h-full w-full';
 
 /** The burn glyph: the position against the target in a shape, not a colour. */
@@ -91,10 +115,16 @@ export function ResponseIcon(props: { kind: 'median' | 'oldest' }): JSX.Element 
 
 function Skeleton(): JSX.Element {
   return (
-    <span class="flex min-w-0 flex-1 flex-col justify-center gap-[3px] px-1" aria-hidden="true">
-      <span class="h-2.5 w-8 max-w-full rounded-sm bg-surface-skeleton motion-safe:animate-pulse" />
-      <span class="h-[6px] w-full rounded-sm bg-surface-skeleton motion-safe:animate-pulse" />
-    </span>
+    <>
+      <span
+        class="h-2.5 w-8 max-w-full rounded-sm bg-surface-skeleton motion-safe:animate-pulse"
+        aria-hidden="true"
+      />
+      <span
+        class="h-[6px] w-full rounded-sm bg-surface-skeleton motion-safe:animate-pulse"
+        aria-hidden="true"
+      />
+    </>
   );
 }
 
@@ -104,13 +134,24 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
     if (vm.latest()) return 'live';
     return vm.activityState() === 'unavailable' ? 'unavailable' : 'loading';
   };
+  /** A tile's button: opens the dialog on `view`, the row's click handler aside. */
+  const opens = (view: DialogView) => ({
+    type: 'button' as const,
+    'aria-haspopup': 'dialog' as const,
+    'aria-expanded': vm.isOpen(),
+    onClick: (e: MouseEvent) => {
+      e.stopPropagation();
+      vm.open(view);
+    },
+  });
   return (
-    <button
-      type="button"
-      class="flex h-[34px] min-w-0 flex-1 items-stretch overflow-hidden rounded-lg border border-transparent bg-surface-inset text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+    // The row of tiles: a group named with every glance value. A click in a
+    // gap between the tiles opens the overview (a pointer convenience; each
+    // tile is the keyboard's way in).
+    <div
+      role="group"
+      class={`flex ${TOP_ROW_HEIGHT} min-w-0 flex-1 cursor-pointer items-stretch gap-pulse`}
       aria-label={vm.stripLabel()}
-      aria-haspopup="dialog"
-      aria-expanded={vm.isOpen()}
       title={vm.header()}
       onClick={() => vm.open()}
       data-testid="fleet-pulse-strip"
@@ -119,17 +160,21 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
     >
       <Switch>
         <Match when={state() === 'loading'}>
-          <Skeleton />
-          <span class={SEP} />
-          <Skeleton />
-          <span class={`${SEP} hidden @min-[250px]/pulse:block`} />
-          <span class="hidden min-w-0 flex-1 @min-[250px]/pulse:flex">
+          <button {...opens('operator')} class={TILE} aria-label="Sessions loading">
             <Skeleton />
-          </span>
+          </button>
+          <button {...opens('inference')} class={TILE} aria-label="Token burn loading">
+            <Skeleton />
+          </button>
+          <button {...opens('compute')} class={CPU_TILE} aria-label="Fleet CPU loading">
+            <Skeleton />
+          </button>
         </Match>
         <Match when={state() === 'unavailable'}>
-          <span
-            class="flex min-w-0 flex-1 items-center gap-1.5 px-2 text-[11px] text-secondary"
+          <button
+            {...opens('overview')}
+            class={UNAVAILABLE_TILE}
+            aria-label="Fleet activity unavailable. Show the fleet summary"
             data-testid="fleet-pulse-unavailable"
           >
             <svg
@@ -151,10 +196,17 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
               Fleet activity unavailable
             </span>
             <span class="whitespace-nowrap @min-[250px]/pulse:hidden">Unavailable</span>
-          </span>
+          </button>
         </Match>
         <Match when={state() === 'live'}>
-          <span class={CELL} data-cell="sessions">
+          <button
+            {...opens('operator')}
+            class={TILE}
+            data-cell="sessions"
+            aria-label={`${vm.latest()!.activeAgents} working sessions${
+              vm.waitingOnYou() !== null ? `, ${vm.waitingOnYou()} waiting for your input` : ''
+            }${vm.responseStat() ? `, ${vm.responseStat()!.detail}` : ''}. Show the operator details`}
+          >
             <span class="flex items-baseline gap-0.5 whitespace-nowrap leading-[13px]">
               <span
                 class="text-xs font-semibold tabular-nums text-heading"
@@ -162,17 +214,6 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
               >
                 {vm.latest()!.activeAgents}
               </span>
-              <Show
-                when={vm.waitingOnYou() !== null}
-                fallback={<span class="text-[10px] text-secondary">working</span>}
-              >
-                <span
-                  class="flex-none text-[11px] font-semibold tabular-nums text-status-waiting-text"
-                  data-testid="fleet-pulse-waiting"
-                >
-                  ?{vm.waitingOnYou()}
-                </span>
-              </Show>
               <Show when={vm.responseStat()}>
                 {stat => (
                   <span
@@ -209,9 +250,16 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                 testId="fleet-pulse-sessions-spark"
               />
             </span>
-          </span>
-          <span class={SEP} />
-          <span class={CELL} data-cell="burn" data-position={vm.burn()?.position}>
+          </button>
+          <button
+            {...opens('inference')}
+            class={TILE}
+            data-cell="burn"
+            data-position={vm.burn()?.position}
+            aria-label={`Token burn ${vm.burn()?.rateText ?? '0'} tokens per second${
+              vm.burn()?.detail ? `, ${vm.burn()!.detail}` : ''
+            }. Show the inference details`}
+          >
             <span class="flex items-baseline gap-0.5 whitespace-nowrap leading-[13px]">
               <Show when={vm.burn() && burnGlyph(vm.burn()!.position)}>
                 <span
@@ -239,12 +287,20 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                 testId="fleet-pulse-burn-spark"
               />
             </span>
-          </span>
-          <span class={`${SEP} hidden @min-[250px]/pulse:block`} />
-          <span class={`${CELL} hidden @min-[250px]/pulse:flex`} data-cell="cpu">
+          </button>
+          <button
+            {...opens('compute')}
+            class={CPU_TILE}
+            data-cell="cpu"
+            aria-label={`${
+              vm.cpu()
+                ? `Fleet CPU: ${vm.executorLabel() ?? `${vm.cpu()!.online} machines`}, ${vm.cpu()!.overloaded} overloaded`
+                : 'Fleet CPU not reported'
+            }. Show the compute details`}
+          >
             {/* "N/M executors" above the box (the operator, 2026-11-24: it was the top bar's label). */}
             <span
-              class="flex items-baseline gap-0.5 whitespace-nowrap leading-[13px]"
+              class="flex items-baseline gap-px whitespace-nowrap leading-[13px]"
               data-testid="fleet-pulse-executors"
             >
               <Show
@@ -255,12 +311,13 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                   </span>
                 }
               >
-                {/* "5/6" in a narrow row, "5/6 executors" from 320 px (the full words are in the name). */}
+                {/* "5/6", and "5/6 executors" where a third has room (from a 560 px
+                    row); the full words are always in the name. */}
                 <span class="text-[10px] tabular-nums text-secondary">
                   {vm.executorCounts()
                     ? `${vm.executorCounts()!.online}/${vm.executorCounts()!.total}`
                     : ''}
-                  <span class="hidden @min-[320px]/pulse:inline">
+                  <span class="hidden @min-[560px]/pulse:inline">
                     {vm.executorLabel()?.replace(/^\d+\/\d+/, '')}
                   </span>
                 </span>
@@ -271,12 +328,13 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                     <span class="ml-auto hidden flex-none text-[10px] font-semibold tabular-nums text-heading @min-[420px]/pulse:inline">
                       {Math.round(c().meanUtil * 100)}%
                     </span>
+                    {/* The overload badge: "▲" alone in a narrow row, "▲37" from 320 px. */}
                     <Show when={c().overloaded > 0}>
                       <span
                         class="ml-auto flex-none text-[10px] font-semibold tabular-nums text-status-error-text @min-[420px]/pulse:ml-0"
                         data-testid="fleet-pulse-overloaded"
                       >
-                        ▲{c().overloaded}
+                        ▲<span class="hidden @min-[320px]/pulse:inline">{c().overloaded}</span>
                       </span>
                     </Show>
                   </>
@@ -299,10 +357,10 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                 testId="fleet-pulse-cpu-profile"
               />
             </span>
-          </span>
+          </button>
         </Match>
       </Switch>
-    </button>
+    </div>
   );
 }
 
@@ -325,7 +383,7 @@ export function NewConversationButton(props: {
       aria-label="New Conversation"
       title="New Conversation"
       data-testid="sidebar-new-conversation"
-      class={`flex h-[34px] ${props.wide ? 'flex-1' : 'flex-none'} items-center justify-center gap-1 rounded-lg border px-2.5 text-xs font-medium text-primary transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+      class={`flex ${TOP_ROW_HEIGHT} ${props.wide ? 'flex-1' : 'flex-none'} items-center justify-center gap-1 rounded-lg border px-2.5 text-xs font-medium text-primary transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
         props.selected ? 'border-brand bg-brand/10' : 'border-bdr-interactive bg-transparent'
       }`}
     >

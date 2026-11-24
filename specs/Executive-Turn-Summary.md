@@ -3,7 +3,7 @@
 <!-- cspell:words definiton diffstat -->
 
 > **Status:** ◐ Partly implemented (requested by the operator, 2026-11-23).
-> Built in the WebUI: the four GUI styles (ETS-AREQ1), the `[GUI [E]]` control
+> Built in the WebUI: the four GUI styles (ETS-AREQ1), the `[[E] GUI]` control
 > (`GuiStyleControl`, ETS-AREQ2), Save as default (ETS-AREQ3) and the
 > Executive display in the feed (ETS-AREQ9) — with a placeholder: the turn's
 > own closing prose stands for the summary (FST-B-19). ☐ Not built yet: the
@@ -103,14 +103,15 @@ searched 2 times`, as Claude Code does. A run is still broken by the
   each recording (AFP-AREQ6) that at Compact no row reads `Used N tools` and
   a mixed run reads its kinds; a story per style.
 
-## ETS-AREQ2: The `[GUI [E]]` control
+## ETS-AREQ2: The `[[E] GUI]` control
 
 The operator: "The GUI button will be drawn like [GUI [E]] where the E is a
 nested slightly tinted box which when clicked shows the popup menu for
 selecting the GUI style."
 
-- **Look.** The view switch's GUI choice reads `GUI` followed by a small
-  box nested inside the same segment. The box holds the current style's
+- **Look.** The view switch's GUI choice reads a small box nested inside
+  the same segment followed by `GUI`. ✓ Amended (the operator, 2026-11-24: "In the [GUI [C/E/etc]] button, let's move the [C/E/etc] part in front of the label"; built): the box, first drawn after the label, sits in front of
+  it. The box holds the current style's
   initial (`E`, `C`, `D` or `F`) and is tinted slightly: the brand color at
   a low alpha over the segment's fill, in both themes, with the segment's
   radius reduced to fit. It replaces the level glyph and the chevron of
@@ -639,7 +640,7 @@ narrower than 600 px, use Executive`), with add, edit (clause pickers and
   of theirs is open; for an older turn they use **Write executive
   summary**. (Default chosen by the spec writer; the operator left it open
   on 2026-11-23 and may revise it.)
-- **Shown in the control.** When the style comes from a rule, the `[GUI [E]]`
+- **Shown in the control.** When the style comes from a rule, the `[[E] GUI]`
   box carries a small dot in its top-right corner (the brand color, 4 px),
   and its tooltip and accessible name name the rule:
   `GUI style: Executive, by rule "window narrower than 600 px" (⌥V

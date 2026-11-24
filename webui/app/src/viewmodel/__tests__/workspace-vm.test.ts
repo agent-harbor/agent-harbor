@@ -15,7 +15,7 @@ import {
   getWorkspaceInitials,
   sortWorkspaces,
   validateWorkspaceName,
-} from '../workspace-vm';
+} from '@agent-harbor/webui-shared/viewmodel/workspace-vm';
 
 // =============================================================================
 // Test Fixtures

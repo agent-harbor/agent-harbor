@@ -8,10 +8,12 @@
  * a plugin panel transport is given), and no viewer.
  */
 
-import type { AnalyticsRollup } from '@agent-harbor/rest-client';
+import type { AnalyticsRollup, AnalyticsScopeTier, Session } from '@agent-harbor/rest-client';
 
 import type { PluginPanelTransport } from '../components/plugins/LivePluginPanels';
 import type { AnalyticsServices } from '../pages/analytics/services';
+import type { SessionAnalyticsPageServices } from '../pages/session-analytics/services';
+import { mockSession } from '../stories/fixtures/task-details';
 import { LOCAL_CAPABILITIES } from './capabilities';
 
 /** HAND-MADE: a global rollup that fills every Analytics tile. */
@@ -74,5 +76,51 @@ export function createStandInAnalyticsServices(
     }),
     user: () => null,
     ...(options.pluginPanels ? { pluginPanels: options.pluginPanels } : {}),
+  };
+}
+
+/** HAND-MADE: one session's share of {@link HAND_ROLLUP}. */
+export const HAND_SESSION_ROLLUP: AnalyticsRollup = {
+  ...HAND_ROLLUP,
+  scope: 'session',
+  scopeId: mockSession.id,
+  counters: HAND_ROLLUP.counters.map(c => ({ ...c, value: Math.round(c.value / 12) })),
+  samples: HAND_ROLLUP.samples.filter(s => s.metric !== 'context_occupancy' || s.timestamp < 13),
+  snapshotFootprint: {
+    snapshotCount: 18,
+    totalNominalBytes: 640_000_000,
+    totalReclaimableBytes: 120_000_000,
+    reclaimableReportable: true,
+  },
+};
+
+/**
+ * The Session Analytics page's stand-in: the task details fixture's session
+ * (in a project, unless `projectId` is null) and a rollup per scope tier.
+ * `loading` keeps every analytics read pending.
+ */
+export function createStandInSessionAnalyticsServices(
+  options: {
+    projectId?: string | null;
+    rollups?: Partial<Record<AnalyticsScopeTier, AnalyticsRollup>>;
+    loading?: boolean;
+  } = {},
+): SessionAnalyticsPageServices {
+  const projectId = options.projectId === undefined ? 'proj-agent-harbor' : options.projectId;
+  const rollups: Record<AnalyticsScopeTier, AnalyticsRollup> = {
+    session: HAND_SESSION_ROLLUP,
+    project: { ...HAND_ROLLUP, scope: 'project', scopeId: projectId ?? '' },
+    global: HAND_ROLLUP,
+    ...options.rollups,
+  };
+  return {
+    api: {
+      getSession: async id => {
+        const { projectId: _ignored, ...session } = mockSession as Session;
+        return { ...session, id, ...(projectId ? { projectId } : {}) };
+      },
+      getAnalytics: query =>
+        options.loading ? new Promise(() => undefined) : Promise.resolve(rollups[query.scope]),
+    },
   };
 }

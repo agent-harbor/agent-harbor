@@ -33,10 +33,10 @@ import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import type { LinkTargetWire } from '@agent-harbor/rest-client';
 
 import { TerminalPanel, type TerminalSocket } from '../components/task-details/TerminalPanel';
-import { FileDiff } from '../components/task-details/FileDiff';
+import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
 import { OpenedFileReadonly } from '../components/task-details/OpenedFileReadonly';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../lib/file-link-opener';
-import type { ModifiedFile } from '../components/task-details/file-types';
+import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
 
 interface CapturedLink {

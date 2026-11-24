@@ -296,7 +296,7 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
   \"I want to use the executive summary UI if the screen size is smaller than
   X\"", and each style's collapsing behaviour, with its spacing, FST-B-52)
   get a section here when they are built; today the default style is saved
-  from the feed's `[GUI [E]]` control (ETS-AREQ3) and nothing else is
+  from the feed's `[[E] GUI]` control (ETS-AREQ3) and nothing else is
   configurable.
 - **SET-52 Voice.** The `VoicePanel` (audio mode, microphone and screen
   context permissions, TTS engine/voice with preview, leader and wake
@@ -386,7 +386,11 @@ Spec: [Communication-Channels.md](../../Communication-Channels.md#webui-channel)
 ### 2.7 Executor summary (`Components/Layout/ExecutorSummary`)
 
 In the global `Navbar`. Spec: [Self-Hosted-Fleet.md](../../Self-Hosted-Fleet.md)
-(the fleet as executors).
+(the fleet as executors). It reads the shell's executor-summary service
+(`services/executor-summary.ts`), the one the sidebar's fleet pulse counts
+executors from, so the two never disagree; its stories render the
+production badge over the stand-in service (`stand-ins/executors.ts`), and
+`--multi-os-open` and `--all-unavailable-open` open its popup.
 
 - **SET-75** Trigger: 32 px tall button, mono count text ("3/4"), a status dot
   or glyph whose colour is paired with the count; `aria-expanded`; hover per
@@ -408,9 +412,12 @@ Spec: [Account-Limits-Dashboard.md → WebUI dashboard](../../Account-Limits-Das
 [AL-AREQ15](../../Account-Limits-Dashboard.md#al-areq15-usage-is-shown-as-a-number-coloured-by-severity),
 [AL-AREQ16](../../Account-Limits-Dashboard.md#al-areq16-dead-accounts-do-not-clutter-the-listing);
 the planned [numeric severity cells (AL54)](../../Account-Limits-Dashboard.md#numeric-usage-coloured-by-severity-al54-planned)).
-Route `routes/portal/account-limits.tsx`, component
-`components/portal/AccountLimitsDashboard.tsx`. **No story exists**; the
-proposed stories are in §9.
+Route `routes/portal/account-limits.tsx`, page View
+`pages/account-limits/AccountLimitsPageView.tsx` over
+`createAccountLimitsPageVM`, component
+`components/portal/AccountLimitsDashboard.tsx`. Stories: `Pages/Account
+Limits`, in the portal frame over the stand-in daemon
+(`stand-ins/account-limits.ts`): the states listed in §9.
 
 - **SET-80 Header.** "Account limits" `h1` + description (SET-2), then the
   view line (`role="status"`): "Fleet view from hub hub-a · live" as a quiet
@@ -621,6 +628,8 @@ plus the representative stories named in the other three briefs.
 | `components-layout-executorsummary--multi-os`                    | 1280      |
 | `components-layout-executorsummary--partial-availability`        | 1280      |
 | `components-layout-executorsummary--all-unavailable`             | 1280      |
+| `components-layout-executorsummary--multi-os-open`               | 1280      |
+| `components-layout-executorsummary--all-unavailable-open`        | 1280      |
 
 Missing stories (the capture-tooling agent adds them; stand-in data, no
 production hard-coding):
@@ -640,9 +649,9 @@ production hard-coding):
   instead of the inline stand-in (SET-1);
 - `components-portal-channelsettings--add-menu-open` ("needs a popup-open
   story": play clicks "Add channel") and `--test-failed`;
-- `components-layout-executorsummary--multi-os-open` and
-  `--all-unavailable-open` ("needs a popup-open story": play clicks the
-  trigger); add these to the `popups` group too;
+- the `popups` group entries for `components-layout-executorsummary--multi-os-open`
+  and `--all-unavailable-open` (the stories exist: their play clicks the
+  trigger);
 - `components-forms--gallery`: one story showing input, select, number,
   switch, checkbox, segmented control and the four button kinds in rest,
   hover (forced), focus-visible (forced), error, disabled and busy, for the
@@ -650,16 +659,18 @@ production hard-coding):
 
 ### `states-account-limits`
 
-No story exists for the page or `AccountLimitsDashboard`; "needs a story".
-Proposed title `Pages/Portal Account Limits`, rendered in the portal shell
-with a stand-in model (the view model is framework-free):
-`pages-portal-account-limits--populated` (8–12 accounts, mixed providers and
-severities), `--loading`, `--error`, `--sign-in-required`, `--empty`,
-`--local-fallback` (warning view banner), `--refreshing` (two rows
-"Refreshing…", a Refresh-all summary), `--row-expanded` (detail open,
-credential expiry warning), `--by-provider` (grouped tables), `--filtered`,
-`--guidance-row`, `--many-accounts` (30 rows, scroll). Capture `--populated`
-and `--row-expanded` at all four sizes; the rest at 1280; both themes.
+`Pages/Account Limits` renders the production page View in the portal frame
+over the stand-in daemon (`stand-ins/account-limits.ts`; `standInAccounts(n)`
+builds `n` accounts across Claude, Codex and Gemini with mixed severities):
+`pages-account-limits--live` (two accounts), `--populated` (ten accounts),
+`--loading`, `--unreadable` (the error banner), `--sign-in-required`,
+`--empty`, `--local-fallback` (the warning view line), `--refreshing` (two
+rows "Refreshing…", then Refresh all and its summary), `--row-expanded`
+(detail open, a credential expiring within the hour), `--by-provider` (the
+saved provider order), `--filtered` (limited accounts), `--guidance-row` (a
+refused credential's re-authenticate row), `--many-accounts` (30 rows,
+scroll), `--polling` and `--focused-account`. Capture `--populated` and
+`--row-expanded` at all four sizes; the rest at 1280; both themes.
 
 ### `components` and `themes`
 

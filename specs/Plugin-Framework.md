@@ -1,7 +1,7 @@
 ---
 title: Plugin Framework
 status: Draft (Experimental)
-last_updated: 2026-11-22
+last_updated: 2026-11-24
 ---
 
 # Plugin Framework
@@ -932,7 +932,9 @@ The host defines four kinds. They share the frame/compositing model and differ i
   plugins before any plugin runs, and relays a `slot/upsert` only for a slot
   the plugin's own manifest declares, under its own plugin id; the server
   relays both, and whether the host is up, on the TUI frame stream the session
-  viewer reads.
+  viewer reads. Each viewer tells the plugin the session and the view it
+  shows, and the plugin may address its content to that viewer alone
+  ([Per-viewer slot content](#per-viewer-slot-content)).
 
 **Targeting is explicit.** Because each extension point declares its tier, a
 plugin's **manifest makes plain what it targets** — and a plugin that contributes
@@ -940,6 +942,78 @@ to _any_ commercial-tier point is a commercial plugin: on an OSS deployment thos
 contributions are never loaded, fetched, or rendered (the same way the
 `commercialAnalytics` / `promptFeed` capabilities gate today). The marketplace
 surfaces each extension's targets and tier so install-time expectations are legible.
+
+### Per-viewer slot content
+
+Specified 2026-11-23 (operator decision); serves
+[Session-Viewer-Status-Bar.md SVSB-AREQ9](Session-Viewer-Status-Bar.md#svsb-areq9).
+Protocol `1.4`. Several session viewers of one tenant can show the same
+`session-viewer.status-bar` widget while each views a different session, so
+the plugin is told what each viewer shows and may send each its own content.
+
+- **The viewer's id.** Each session viewer chooses its own id when it
+  connects: at least 128 random bits, written in 1 to 64 characters of
+  `A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`. It names the id on its TUI frame
+  stream (`GET /api/v1/plugin/tui-frames?viewer=<id>`) and in every message
+  below. A viewer id means something only within its tenant: the tenant of
+  the stream and of each message is authorized as on every plugin route, so a
+  viewer can neither read nor open another tenant's widgets.
+- **Open.** When a viewer starts showing a contributed widget (its template
+  names it and the host's `hello` declares it), it sends
+  `contribution/open { contributionId, surface: "tui", viewer, session, view, box }`
+  for the widget's slot (`<plugin-id>:<slot-id>`), and sends it again whenever
+  the viewed session or the view changes. `session` is the viewed session's
+  id. `view` is `native-live` (the native live recorder), `post-record` (the
+  native post-record viewer and the `.ahr` replay viewer) or `activity` (the
+  Agent Activity view), the names the per-view template keys use
+  ([Session-Viewer-Status-Bar.md § Configuration](Session-Viewer-Status-Bar.md#configuration)).
+  `box` is `{ w, h: 1 }`, `w` the status row's width when it was sent; the
+  plugin supplies forms, not a frame, so it never lays out for it. The viewer
+  posts it to `POST /api/v1/plugin/open`. The live recorder and
+  `ah session view` name the launch's session; the `.ahr` replay viewer names
+  the session its recording's `session_metadata` event names, and with none
+  it opens nothing.
+- **Close.** When the viewer stops showing the widget, it sends
+  `contribution/close { contributionId, viewer }`
+  (`POST /api/v1/plugin/close`). When a viewer's TUI frame stream ends, the
+  server closes every widget that viewer opened, so a viewer that exits
+  without closing is forgotten.
+- **What the plugin receives.** The host delivers an open to the plugin's
+  worker for the stream's tenant as a `contribution/event` of the slot with
+  `type: "open"` and `value: { viewer, session, view }`, and a close as
+  `type: "close"` with `value: { viewer }`. The server keeps the open widgets
+  per tenant, viewer and widget and replays them to a new host generation
+  after its handshake, and the host replays them to a restarted worker after
+  `activate`, as it does boxes ([Box size](#box-size)): a plugin always knows
+  every viewer that shows its widget. Only a tenant-tier worker is told: a
+  session id is tenant data and the shared tier is tenant-blind
+  ([Shared and Tenant Tiers](#shared-and-tenant-tiers-experimental)), so a
+  widget of a shared-scope unit is never opened per viewer and shows only
+  unaddressed content.
+- **Addressed content.** The plugin sends a viewer its content with
+  `slot/upsert`'s `viewer` (in the plugin API, `ctx.upsertSlot(slotId,
+{ ...content, viewer })`). The host relays an addressed upsert only while
+  that viewer has the widget open for that tenant, and drops it otherwise: a
+  plugin cannot address a viewer that did not open its widget. The server
+  sends an addressed upsert only to the tenant's TUI frame streams that name
+  that viewer, so only that viewer draws it. An upsert with no `viewer` goes,
+  as before, to every stream of the tenant.
+- **What a viewer draws.** A viewer applies the upserts it receives in order,
+  so the latest wins, addressed or not; a plugin that addresses one viewer
+  should address all its content to the viewers it was told of. The server
+  keeps the latest addressed upsert per tenant, viewer and widget beside the
+  latest unaddressed one, and a stream that connects is sent, for each
+  widget, its viewer's addressed content when there is some, else the
+  unaddressed content. A close, and the end of the viewer's stream, drop the
+  viewer's kept content. The update cap (4 per second per plugin) is applied
+  by each viewer to what it receives.
+- **Bounds.** The server and the host each keep at most 1024 open widgets,
+  and the server at most 1024 kept addressed upserts per tenant; a new one
+  beyond that evicts the least recent. The server buffers at most 1024 opens
+  and closes for the host and drops the oldest beyond that, which loses
+  nothing a host needs, as its handshake replays the open widgets. The server refuses (`400`) an open or close whose
+  viewer id, session id (at most 256 bytes) or contribution id is not of the
+  shape above, or whose `view` is not one of the three.
 
 ### Panel placement hint (`span`)
 
@@ -1062,11 +1136,13 @@ box: { w, h } }` (columns, rows), which the dashboard posts to
   after any restart. A plugin that has received no box renders for its
   `minSize`, else a size of its choosing; the compositor clips or blank-fills
   whatever does not match.
-- **Several viewers.** The protocol carries `viewer` for a per-viewer box, but
-  the deployed TUI frame stream is per tenant, not per viewer: until per-viewer
-  frames exist, the last box reported for a contribution wins, and every TUI
-  viewer of that tenant composites the frame for that box (a smaller viewer
-  clips it, a larger one blank-fills).
+- **Several viewers.** Panel frames are per tenant, not per viewer: the last
+  box reported for a contribution wins, and every TUI viewer of that tenant
+  composites the frame for that box (a smaller viewer clips it, a larger one
+  blank-fills). A status row widget's typed content is per viewer when its
+  plugin addresses it ([Per-viewer slot content](#per-viewer-slot-content)):
+  the TUI frame stream names its viewer, and the server routes addressed
+  content to that viewer's stream only.
 - **Web.** No size is sent. A web panel lays itself out with CSS inside its
   box (a grid cell, or the grid row under [`span`](#panel-placement-hint-span)),
   using container queries when it needs a narrow layout; the WebUI sends no
@@ -1495,10 +1571,10 @@ Host → Core
   timeseries/query      { series, scope, range, rollup }
 
 Core → Host
-  contribution/open     { contributionId, surface, viewer, box: {w,h}, scope, timeRange, theme }
+  contribution/open     { contributionId, surface, viewer, box: {w,h}, scope, timeRange, theme, session?, view? }  // session, view: a status row widget's viewer (1.4)
   contribution/event    { contributionId, surface, event: { type: "action" | "input" | "key", name, value } }
   contribution/resize   { contributionId, box }
-  contribution/close    { contributionId }
+  contribution/close    { contributionId, viewer? }      // viewer: that viewer stopped showing the widget (1.4)
   plugin/options        { plugin, tenant, options: { <key>: <value> } }   // resolved option values changed
   sessions/result       { requestId, plugin, sessions?: [{ id, description?, status, awaitingInput, updatedAt, host? }], truncated?, error?: { code, message } }   // (1.3)
   data/sample           { ... }                          // streamed metric samples
@@ -1533,6 +1609,19 @@ and `1.1` ones. A core of an older minor drops `sessions/query` as an
 unknown method, and the host answers the plugin `unavailable` when its
 timeout passes; a host of an older minor never sends it, so its plugins find
 no `ctx.sessions`.
+
+Protocol `1.4` is per-viewer status row content (2026-11-23; operator
+decision of 2026-11-23, [Per-viewer slot content](#per-viewer-slot-content)).
+It is one **additive minor**: the optional `session` and `view` on
+`contribution/open` (`view` one of `native-live`, `post-record`,
+`activity`) and the optional `viewer` on `contribution/close`; `slot/upsert`
+already carried `viewer`. Nothing existing changed, and the baseline is
+re-frozen at `1.4` with the `1.3` record kept beside the older ones. A host
+of an older minor reads no `contribution/open` or `contribution/close` from
+the core, so its plugins are never told a viewer and address nothing; a core
+of an older minor never sends them and its stream sends every upsert to every
+viewer; and a plugin that never addresses its content draws the same content
+in every viewer, as before.
 
 ## CI Custom Metrics Scheme
 

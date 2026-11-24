@@ -12,8 +12,8 @@ import {
   SIDEBAR_TOGGLE_DOUBLE_CLICK_MS,
   TaskDetailsSidebarToggleButton,
   fitSidebarWidths,
-} from '../TaskDetailsShell';
-import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
+} from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 
 describe('TaskDetailsShell', () => {
   afterEach(() => {

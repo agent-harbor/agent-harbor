@@ -489,6 +489,13 @@ pub struct ServerConfig {
     /// Launched sessions are told it as `AH_DAEMON_SESSION_URL`.
     pub session_listener_addr: Option<SocketAddr>,
 
+    /// Where to serve `GET /metrics` (Prometheus text format), on a listener
+    /// of its own; `None` (the default) serves no metrics. It carries no
+    /// credential and no per-session label, and has no authentication: bind
+    /// it to loopback or a network only the metrics collector reaches
+    /// (`specs/CLI/server.md` `--metrics-listen`, HHP-M1).
+    pub metrics_listen: Option<SocketAddr>,
+
     /// Path to SQLite database
     pub database_path: String,
 
@@ -1538,6 +1545,7 @@ impl Default for ServerConfig {
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
             session_listener_addr: None,
+            metrics_listen: None,
             database_path,
             single_owner_postgres: false,
             enable_cors: false,

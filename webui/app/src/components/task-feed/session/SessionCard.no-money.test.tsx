@@ -138,7 +138,6 @@ describe('the status-row chips are drawn by the task details page only', () => {
       'app/src/pages/task-details/session-models.ts',
       'app/src/pages/task-details/task-details-page-vm.ts',
       'app/src/stand-ins/task-details.ts',
-      'app/src/viewmodel/status-chips-vm.ts',
       'shared/src/components/task-details/StatusRowChips.tsx',
     ]);
   });

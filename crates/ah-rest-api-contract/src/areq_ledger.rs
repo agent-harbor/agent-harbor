@@ -358,6 +358,25 @@ pub struct ConversationWaiting {
     pub feedback_requests: u64,
 }
 
+/// The event a conversation was started on (`origin: event`), for the row
+/// the WebUI draws first (specs/REST-Service/API.md § `originEvent`;
+/// Design-System/WebUI/home.md HOME-22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationOriginEvent {
+    /// The event's kind as the Manager names it (`release-gate`, `ci`, `issue`).
+    pub kind: String,
+    /// One line naming the event ("Release gate failed on macOS · 0.6.17").
+    pub title: String,
+    /// The page of the event's source; `None` when it has none.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// When the event happened.
+    #[serde(default)]
+    pub at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -366,6 +385,10 @@ pub struct ConversationSummary {
     pub title: String,
     pub origin: ConversationOrigin,
     pub origin_reason: Option<String>,
+    /// The event of an `event` conversation; `None` for other origins and
+    /// for an event the Manager did not describe.
+    #[serde(default)]
+    pub origin_event: Option<ConversationOriginEvent>,
     pub split_from: Option<String>,
     pub state: ConversationState,
     pub created_at: DateTime<Utc>,
@@ -418,6 +441,9 @@ pub struct CreateConversationRequest {
     pub split_from: Option<String>,
     #[serde(default)]
     pub origin_reason: Option<String>,
+    /// The event an `event` conversation is started on (refused for other origins).
+    #[serde(default)]
+    pub origin_event: Option<ConversationOriginEvent>,
 }
 
 /// `POST /api/v1/manager/conversations/{id}/turns`.
@@ -581,6 +607,7 @@ mod tests {
                 title: "t".into(),
                 origin: ConversationOrigin::Operator,
                 origin_reason: None,
+                origin_event: None,
                 split_from: None,
                 state: ConversationState::Active,
                 created_at: at,
