@@ -47,7 +47,7 @@ const OLD_STYLE = `
 
 const TAB = 'segmented-item';
 
-function Switch(props: { boxFirst: boolean }): JSX.Element {
+function SwitchSample(props: { boxFirst: boolean }): JSX.Element {
   const box = () => (
     <GuiStyleMenuButton
       level={1}
@@ -111,9 +111,9 @@ function Panel(props: { theme: 'dark' | 'light' }): JSX.Element {
           >
             <div class="text-xs text-secondary">{variant.label}</div>
             <div class="flex items-center gap-8">
-              <Switch boxFirst={variant.boxFirst} />
+              <SwitchSample boxFirst={variant.boxFirst} />
               <div style={{ zoom: 2 }}>
-                <Switch boxFirst={variant.boxFirst} />
+                <SwitchSample boxFirst={variant.boxFirst} />
               </div>
             </div>
           </div>
@@ -142,4 +142,4 @@ export default {
 type Story = StoryObj<typeof Comparison>;
 
 /** The four combinations side by side, dark and light, at 1× and 2×. */
-export const Comparison4: Story = { name: 'Comparison' };
+export const Default: Story = {};
