@@ -113,13 +113,16 @@ export function ShortcutButton(props: {
   class?: string;
   testId?: string;
   ref?: (element: HTMLButtonElement) => void;
+  /** Its panel is open: the button shows pressed. */
+  on?: boolean;
 }): JSX.Element {
   const enabled = () => props.shortcut.enabled?.() ?? true;
   return (
     <button
       type="button"
       ref={element => props.ref?.(element)}
-      class={`group ${props.display ?? 'inline-flex'} h-5 flex-none items-center gap-1 whitespace-nowrap rounded-md px-1 font-mono text-xs leading-none ${barIconToneClass()} ${props.class ?? ''}`}
+      class={`group ${props.display ?? 'inline-flex'} h-5 flex-none items-center gap-1 whitespace-nowrap rounded-md px-1 text-xs leading-none ${barIconToneClass(props.on)} ${props.class ?? ''}`}
+      aria-expanded={props.on}
       disabled={!enabled()}
       aria-label={`${props.shortcut.label} (${props.shortcut.keys})`}
       aria-keyshortcuts={props.shortcut.ariaKeys}
@@ -132,13 +135,13 @@ export function ShortcutButton(props: {
       }}
       onClick={() => props.shortcut.run()}
     >
-      {/* One look on both sides of the bar: the key and its label in the same
-          colour, the key set apart by its weight only, never brighter than
-          the label (the operator, 2026-11-21). */}
-      <span class="font-semibold text-secondary group-enabled:group-hover:text-heading">
+      {/* One look on both sides of the bar: the key a key cap (the shared
+          `.kbd`, as the search box's), never brighter than its label (the
+          operator, 2026-11-21); both dim when the hint has nothing to do. */}
+      <kbd class="kbd group-disabled:border-bdr-subtle group-disabled:text-muted">
         {props.shortcut.keys}
-      </span>
-      <span class="text-secondary group-enabled:group-hover:text-heading">
+      </kbd>
+      <span class="font-manrope text-secondary group-enabled:group-hover:text-heading group-aria-expanded:text-heading group-disabled:text-muted">
         {props.shortcut.label}
       </span>
     </button>

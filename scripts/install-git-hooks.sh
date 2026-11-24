@@ -38,7 +38,10 @@
 # When Reprobuild owns the hooks (`repro hooks ensure --vcs`; its dispatcher
 # is `pre-commit` and runs prek as the preserved user hook), installing would
 # shadow the dispatcher, so this script only prepares the hook environments
-# -- the behaviour the dev shell had before this script existed.
+# -- the behaviour the dev shell had before this script existed. That holds
+# only while prek is chained behind the dispatcher for EVERY hook type the
+# configuration installs (`default_install_hook_types`); one missing stage
+# makes it install, and the handoff below chains each stage.
 #
 # Keeping Reprobuild's dispatchers. All worktrees share `.git/hooks`, and in
 # a Reprobuild workspace each `<hook>` there is a dispatcher ("# reprobuild
@@ -616,9 +619,96 @@ ah_hooks_not_generated_reason() {
   fi
 }
 
-# Whether a hook-manager shim is chained behind a Reprobuild dispatcher in this
-# repository, i.e. whether this repository's own hook configuration actually
-# runs at all.
+# Print, one per line, the hook types this repository's prek configuration
+# installs: its top-level `default_install_hook_types`, or `pre-commit` when it
+# sets none (prek's default, as pre-commit's:
+# https://pre-commit.com/#top_level-default_install_hook_types). With no
+# configuration at all, too: prek then installs nothing, and the answer only
+# decides whether to call it. Fails when the setting is there but is not a
+# list of hook-type names this can read; the caller then installs, which is
+# always safe, rather than trusting a guess.
+#
+# The value is read without a YAML parser, since this runs on every dev-shell
+# entry before the dev shell has one: a flow list on the key's line
+# (`[pre-commit, pre-push]`, quoted or not) or a block list of `- name` lines
+# under it. Those are the two spellings pre-commit's documentation uses.
+ah_hooks_declared_stages() {
+  local top config="" candidate stages stage
+  top="$(git rev-parse --show-toplevel 2>/dev/null)" || return 1
+  # prek's own lookup order for the default configuration file.
+  for candidate in "$top/.pre-commit-config.yaml" "$top/.pre-commit-config.yml"; do
+    if [ -f "$candidate" ]; then
+      config="$candidate"
+      break
+    fi
+  done
+  if [ -z "$config" ]; then
+    printf 'pre-commit\n'
+    return 0
+  fi
+  stages="$(awk '
+    function strip(s) {
+      gsub(/^[ \t"'\'']+|[ \t"'\'']+$/, "", s)
+      return s
+    }
+    in_block {
+      if ($0 ~ /^[ \t]*(#.*)?$/) next
+      if ($0 ~ /^[ \t]*-/) {
+        item = $0
+        sub(/^[ \t]*-/, "", item)
+        sub(/[ \t]+#.*$/, "", item)
+        print strip(item)
+        next
+      }
+      exit
+    }
+    /^default_install_hook_types[ \t]*:/ {
+      found = 1
+      value = $0
+      sub(/^[^:]*:/, "", value)
+      sub(/[ \t]+#.*$/, "", value)
+      value = strip(value)
+      if (value == "") { in_block = 1; next }
+      if (value ~ /^\[.*\]$/) {
+        n = split(substr(value, 2, length(value) - 2), items, ",")
+        for (i = 1; i <= n; i++) if (strip(items[i]) != "") print strip(items[i])
+        exit
+      }
+      print "?"
+      exit
+    }
+    END { if (!found) print "pre-commit" }
+  ' "$config" 2>/dev/null)" || return 1
+  [ -n "$stages" ] || return 1
+  # Every entry must look like a git hook name, so that a value this did not
+  # understand (an anchor, a flow list spread over lines) is a failure, not a
+  # stage called `[pre-commit,`.
+  while IFS= read -r stage; do
+    case "$stage" in '' | *[!a-z-]*) return 1 ;; esac
+  done <<<"$stages"
+  printf '%s\n' "$stages"
+}
+
+# Whether hook type $2 is installed in the hooks directory $1 in a way that
+# runs this repository's configured hooks for it.
+#
+#   * A Reprobuild dispatcher in the slot runs `<hook>.repro-local` and then
+#     its own managed hook, and runs nothing of ours unless a hook-manager shim
+#     is there and executable (the dispatcher skips one without the bit). A
+#     hook of the user's there runs none of the configured hooks either, so it
+#     does not count, as it never did: the install then reports it as kept and
+#     names `repro hooks ensure --vcs`.
+#   * Anything else in the slot is what a plain install deals with. Only a
+#     hook-manager shim there (the wrapper carries prek's header) counts.
+ah_hooks_stage_is_installed() {
+  local slot="$1/$2"
+  ! ah_hooks_is_dispatcher "$slot" || slot="$slot.repro-local"
+  [ -f "$slot" ] && [ -x "$slot" ] && ah_hooks_has_generated_header "$slot"
+}
+
+# Whether this repository's own hook configuration runs, through a Reprobuild
+# dispatcher, for EVERY hook type the configuration installs
+# (`ah_hooks_declared_stages`).
 #
 # The dispatcher runs the repo's own hook as `<hook>.repro-local` and then
 # Reprobuild's `<hook>.repro-managed`. `repro hooks ensure --vcs` creates the
@@ -631,17 +721,26 @@ ah_hooks_not_generated_reason() {
 # addlicense hooks had ever run on a commit.
 #
 # This is why the dispatcher branch of `main` cannot simply mean "leave it
-# alone": leaving it alone is what kept that state. Any chained shim answers
-# yes, not the one for a particular stage, because a stage the config does not
-# install never gets one and would otherwise keep the installer reinstalling on
-# every dev-shell entry.
+# alone": leaving it alone is what kept that state. Nor can it mean "some
+# stage is chained": that was this function until 2026-11-24, and it left
+# `pre-push` unchained wherever `pre-commit` was. Measured that day on the CI
+# bare hosts, most agent-harbor checkouts held `pre-commit.repro-local` and no
+# `pre-push.repro-local`, so the dispatcher ran Reprobuild's gate and skipped
+# remote-tip-current, landing-queue-check, submodule-checkout-current and the
+# whole-workspace clippy gate without a word, and direct pushes to `agents`
+# went through ungated (issues/2026-11-04-ah-hook-installer-leaves-a-missing-
+# local-chain-behind-repro-dispatchers.org). So each stage the configuration
+# installs is asked about separately. A stage it does not install never gets
+# a shim and is not asked about, or the installer would reinstall on every
+# dev-shell entry.
 ah_hooks_manager_is_chained() {
-  local hooks file
+  local hooks stages stage
   hooks="$(ah_hooks_common_dir)" || return 1
-  for file in "$hooks"/*.repro-local; do
-    [ -f "$file" ] && ah_hooks_has_generated_header "$file" && return 0
-  done
-  return 1
+  stages="$(ah_hooks_declared_stages)" || return 1
+  while IFS= read -r stage; do
+    ah_hooks_stage_is_installed "$hooks" "$stage" || return 1
+  done <<<"$stages"
+  return 0
 }
 
 # The common hooks directory every worktree of this repository shares.
@@ -2015,8 +2114,9 @@ main() {
 
   ah_hooks_reprobuild_snapshot
   # A dispatcher in the slot means Reprobuild owns the hooks, and installing
-  # over it would shadow it -- but only once prek is actually chained behind it.
-  # With nothing chained, the dispatcher runs no configured hook at all
+  # over it would shadow it -- but only once prek is actually chained behind it
+  # for every hook type the configuration installs. With a stage unchained, the
+  # dispatcher runs none of that stage's configured hooks
   # (`ah_hooks_manager_is_chained` says why), so the install must proceed: it
   # displaces the dispatcher to `.legacy`, and the handoff below puts it back
   # with the wrapped shim chained as `<hook>.repro-local` -- the layout

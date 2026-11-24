@@ -6,8 +6,9 @@
  * "circular progress bar that also double as activity indicators … A subtle
  * difference in the main color can be used to render a pie chart indicator").
  *
- * The colour is the state (green running, yellow waiting, red stalled or
- * failed, grey planned or done, brand while starting). It is a ring with an
+ * The colour is the state, the shared status tone's (common/status-tone): blue
+ * running, violet starting, amber waiting, slate paused, orange stuck, red
+ * failed, grey planned or done. It is a ring with an
  * empty centre (operator, 2026-11-18: "they might look better if we make them
  * colored outlines with an empty center"): with a `fraction`, the part done
  * is an arc in the full colour, clockwise from twelve o'clock, over a faint
@@ -19,25 +20,60 @@
 
 import { Show, type JSX } from 'solid-js';
 
-/** The state a dot shows, which picks its colour. */
-export type ProgressDotTone = 'running' | 'waiting' | 'failed' | 'idle' | 'done' | 'starting';
+import { STATUS_ICON_CLASS, statusTone, type StatusTone } from '../common/status-tone.js';
 
-/** The text colour of each tone; the SVG draws in `currentColor`. */
-const TONE_CLASS: Record<ProgressDotTone, string> = {
-  running: 'text-status-success',
-  waiting: 'text-status-warning',
-  failed: 'text-status-error',
-  idle: 'text-status-neutral',
-  done: 'text-status-neutral',
-  starting: 'text-brand',
+/** The state a dot shows, which picks its colour. */
+export type ProgressDotTone =
+  | 'running'
+  | 'waiting'
+  | 'paused'
+  | 'stuck'
+  | 'failed'
+  | 'idle'
+  | 'done'
+  | 'cancelled'
+  | 'starting';
+
+/**
+ * The status tone each dot tone draws in; the SVG draws in `currentColor`. A
+ * done dot is grey like a planned one (the operator, 2026-11-18), not green:
+ * the shape tells them apart (a filled disc, not a ring), as it does a
+ * cancelled one (a struck ring) and a paused one (a ring with a pause mark).
+ */
+const STATUS_OF_TONE: Record<ProgressDotTone, StatusTone> = {
+  running: 'active',
+  waiting: 'waiting',
+  paused: 'paused',
+  stuck: 'warning',
+  failed: 'error',
+  idle: 'neutral',
+  done: 'neutral',
+  cancelled: 'skipped',
+  starting: 'queued',
+};
+
+/** The dot tone of each status tone. */
+const TONE_OF_STATUS: Record<StatusTone, ProgressDotTone> = {
+  active: 'running',
+  queued: 'starting',
+  waiting: 'waiting',
+  paused: 'paused',
+  warning: 'stuck',
+  error: 'failed',
+  success: 'done',
+  skipped: 'cancelled',
+  neutral: 'idle',
 };
 
 const TONE_LABEL: Record<ProgressDotTone, string> = {
   running: 'Running',
   waiting: 'Waiting',
+  paused: 'Paused',
+  stuck: 'Stuck',
   failed: 'Failed',
   idle: 'Planned',
   done: 'Done',
+  cancelled: 'Cancelled',
   starting: 'Starting',
 };
 
@@ -57,31 +93,18 @@ export interface ProgressDotProps {
 
 /** The tone of a session or campaign status (the task page's crumb, the tree's rows). */
 export function progressDotTone(status: string | null | undefined): ProgressDotTone {
-  switch (status) {
-    case 'running':
-    case 'resuming':
-      return 'running';
-    case 'provisioning':
-    case 'starting':
-      return 'starting';
-    case 'paused':
-    case 'pausing':
-    case 'stopping':
-    case 'waiting':
-    case 'paused_by_budget':
-      return 'waiting';
-    case 'failed':
-    case 'stalled':
-      return 'failed';
-    case 'completed':
-    case 'finished':
-      return 'done';
-    default:
-      return 'idle';
-  }
+  return TONE_OF_STATUS[statusTone(status)];
 }
 
 const clamp = (value: number) => Math.min(1, Math.max(0, value));
+
+/**
+ * The colour of a pie's track: the interactive boundary a step towards the
+ * text colour, >= 3:1 on the sidebar, its cards and its row fills in both
+ * themes (LSB-44); also the hollow ring of a row with no progress to show.
+ */
+export const PROGRESS_DOT_TRACK =
+  'color-mix(in oklab, var(--border-interactive) 85%, var(--text-primary))';
 
 /**
  * The one pace of every ring's animation (the operator, 2026-11-19: "Let's try
@@ -118,6 +141,8 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
   // The stroke is centred on the circle: inset by half of it so it fits.
   const r = () => (size() - stroke()) / 2;
   const fraction = () => (props.fraction === undefined ? undefined : clamp(props.fraction));
+  // Done (without part of it still to do): a filled disc.
+  const disc = () => props.tone === 'done' && (fraction() ?? 1) >= 1;
   const percent = () => {
     const f = fraction();
     return f === undefined ? undefined : Math.round(f * 100);
@@ -129,14 +154,11 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
       : `${TONE_LABEL[props.tone]} · ${percent()}% done`);
   return (
     <span
-      class={`inline-flex flex-none ${TONE_CLASS[props.tone]} ${props.pulse ? 'animate-pulse' : ''} ${props.class ?? ''}`}
+      class={`inline-flex flex-none ${STATUS_ICON_CLASS[STATUS_OF_TONE[props.tone]]} ${props.class ?? ''}`}
       style={{
         width: `${size()}px`,
         height: `${size()}px`,
         transition: `color ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out`,
-        ...(props.pulse
-          ? { 'animation-duration': `${PROGRESS_DOT_ANIMATION_MS * PROGRESS_DOT_PULSE_CYCLES}ms` }
-          : {}),
       }}
       title={title()}
       role="img"
@@ -153,27 +175,52 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
         class="block"
       >
         <Show
-          when={fraction() !== undefined}
+          when={fraction() !== undefined && !disc()}
           fallback={
-            <circle
-              cx={c()}
-              cy={c()}
-              r={r()}
-              fill="none"
-              stroke="currentColor"
-              stroke-width={stroke()}
-              data-testid="progress-dot-ring"
-            />
+            <>
+              <circle
+                cx={c()}
+                cy={c()}
+                r={disc() ? size() / 2 : r()}
+                fill={disc() ? 'currentColor' : 'none'}
+                stroke={disc() ? 'none' : 'currentColor'}
+                stroke-width={stroke()}
+                data-testid={disc() ? 'progress-dot-disc' : 'progress-dot-ring'}
+              />
+              {/* Cancelled: the ring struck through, corner to corner. */}
+              <Show when={props.tone === 'cancelled'}>
+                <line
+                  x1={c() - r() * 0.7}
+                  y1={c() + r() * 0.7}
+                  x2={c() + r() * 0.7}
+                  y2={c() - r() * 0.7}
+                  stroke="currentColor"
+                  stroke-width={stroke()}
+                  stroke-linecap="round"
+                  data-testid="progress-dot-slash"
+                />
+              </Show>
+              {/* Paused: a pause mark inside the ring. */}
+              <Show when={props.tone === 'paused'}>
+                <path
+                  d={`M ${c() - r() * 0.35} ${c() - r() * 0.45} V ${c() + r() * 0.45} M ${c() + r() * 0.35} ${c() - r() * 0.45} V ${c() + r() * 0.45}`}
+                  stroke="currentColor"
+                  stroke-width={Math.max(1, stroke() * 0.6)}
+                  data-testid="progress-dot-pause"
+                />
+              </Show>
+            </>
           }
         >
-          {/* The track: the whole ring, a faint shade of the state's colour. */}
+          {/* The track: the whole ring, the interactive boundary colour a
+              step towards the text, so a pie with little or nothing done
+              still reads on any card or row fill (>= 3:1, LSB-44). */}
           <circle
             cx={c()}
             cy={c()}
             r={r()}
             fill="none"
-            stroke="currentColor"
-            stroke-opacity="0.25"
+            stroke={PROGRESS_DOT_TRACK}
             stroke-width={stroke()}
             data-testid="progress-dot-track"
           />
@@ -193,6 +240,21 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
               data-testid="progress-dot-wedge"
             />
           </Show>
+        </Show>
+        {/* A running ring pulses its centre, never the ring itself: the ring
+            keeps its full colour (>= 3:1, WUI-HF-5) at every moment. */}
+        <Show when={props.pulse}>
+          <circle
+            cx={c()}
+            cy={c()}
+            r={Math.max(1, r() - stroke() * 1.5)}
+            fill="currentColor"
+            class="animate-pulse"
+            style={{
+              'animation-duration': `${PROGRESS_DOT_ANIMATION_MS * PROGRESS_DOT_PULSE_CYCLES}ms`,
+            }}
+            data-testid="progress-dot-pulse"
+          />
         </Show>
       </svg>
     </span>

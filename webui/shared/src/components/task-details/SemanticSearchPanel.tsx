@@ -409,7 +409,7 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
           >
             <span>{indexStatusText() || 'Checking index...'}</span>
             <span>
-              <kbd class="px-1 py-0.5 bg-gray-800 rounded text-gray-500">Esc</kbd> Close
+              <kbd class="kbd">Esc</kbd> Close
             </span>
           </div>
         </div>

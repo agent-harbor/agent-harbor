@@ -615,7 +615,7 @@ describe('SessionCard ViewModel Tests', () => {
     });
 
     // Note: Status display mapping (status → icons/colors) is now a View-layer
-    // responsibility. See SessionStatusDisplay.ts and SessionCardView.stories.tsx
+    // responsibility. See ProgressDot (progressDotTone) and SessionCard.stories.tsx
     // for visual testing of these mappings.
   });
 

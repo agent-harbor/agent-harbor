@@ -85,13 +85,20 @@ When updating token values, always cross-reference against the live Figma file â
 
 ### Status
 
-| Token              | Value     | Origin     |
-| ------------------ | --------- | ---------- |
-| `--status-success` | `#16a34a` | green-600  |
-| `--status-active`  | `#ea580c` | orange-600 |
-| `--status-warning` | `#ca8a04` | yellow-600 |
-| `--status-error`   | `#dc2626` | red-600    |
-| `--status-neutral` | `#9ca3af` | gray-400   |
+The same hues as the dark theme, dark enough for white (see
+Theme-Dark-NeonCyan.md â†’ Status for the states):
+
+| Token              | Dot       | `-text`            |
+| ------------------ | --------- | ------------------ |
+| `--status-active`  | `#0284c7` | `#075985`          |
+| `--status-queued`  | `#7c3aed` | `#6d28d9`          |
+| `--status-waiting` | `#b98000` | `#855800`          |
+| `--status-warning` | `#ea580c` | `#a63c0c`          |
+| `--status-error`   | `#dc2626` | `#b91c1c`          |
+| `--status-success` | `#15803d` | `#166534`          |
+| `--status-paused`  | `#64748b` | `#475569`          |
+| `--status-skipped` | `#7b8494` | `#575f6c`          |
+| `--status-neutral` | `#7b8494` | `--text-secondary` |
 
 ### Scrollbar
 

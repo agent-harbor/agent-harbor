@@ -1,0 +1,45 @@
+#+TITLE: The proxy records no Codex limit windows in e2e_proxy_records_limit_headers_on_successful_responses
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =origin/agents= after 37106471c1 (the M2e review merge 69d8d54f56, and the same tree with M2e's crate changes set aside, i.e. =origin/agents= =crates/=); nixos-ci-bare-003, load average 45–60
+  :area: =crates/llm-api-proxy/tests/account_limits_recording.rs= (=e2e_proxy_records_limit_headers_on_successful_responses=, the =codex:work-c= part); the proxy's Codex limit-header recording
+  :spec: specs/Account-Limits-Dashboard.md (the proxy records each provider's limit headers as the account's latest windows)
+  :END:
+
+* Observed
+
+  On 2026-11-24 the test failed three times in a row, each time alone
+  (=just test-rust-package-focused llm-api-proxy -E 'binary(account_limits_recording)'=,
+  11 of 12 passing), and once in the package run:
+
+  #+begin_example
+  thread 'e2e_proxy_records_limit_headers_on_successful_responses' panicked at
+  crates/llm-api-proxy/tests/account_limits_recording.rs:365:13:
+  codex:work-c's windows never reached the expected state: []
+  #+end_example
+
+  The Claude part before it passes. The proxy log shows the OpenAI request
+  routed to the scripted provider and completed in 5 ms, then nothing: no
+  window row for =codex:work-c= appears within the test's 30 s deadline.
+  It fails the same way with the M2e change (remote usage feed) set aside,
+  and no commit between 37106471c1 and =origin/agents= touches
+  =crates/llm-api-proxy= or the account-limits crates. On 2026-11-23 the M2e
+  implementer saw this test pass when run alone on 37106471c1, under a
+  higher load. A failure that starts on a new day with no code change may
+  depend on the date: the scripted Codex windows reset at =now + 7200 s=
+  and =now + 5 days=.
+
+* Expected
+
+  The proxy records the Codex primary (5 h) and secondary (weekly) windows
+  from the response headers of a successful request, as it records the
+  Anthropic ones (specs/Account-Limits-Dashboard.md).
+
+* Suggested direction
+
+  Run the test with the proxy's debug log and see whether the Codex header
+  parser rejects the scripted windows (reset times, window minutes) or never
+  runs, then pin the date dependence, if any, with a unit test of the parser.

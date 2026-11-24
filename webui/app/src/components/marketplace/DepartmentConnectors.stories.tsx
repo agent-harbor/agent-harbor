@@ -19,6 +19,7 @@ import {
   PENDING_REFUND,
   PRESETS,
   REJECTED_BY_WEBUI,
+  STRIPE_WRITE_KEY_MISSING,
 } from '~/test/fixtures/department-connectors';
 
 /** The fixture status of `name`, or the 404 of a connector with none. */
@@ -54,11 +55,7 @@ const never = <T,>() => new Promise<T>(() => {});
 export default {
   title: 'Components/Marketplace/DepartmentConnectors',
   component: DepartmentConnectors,
-  parameters: {
-    backgrounds: {
-      options: { dark: { name: 'dark', value: '#030712' } },
-    },
-  },
+  parameters: {},
   globals: { backgrounds: { value: 'dark' } },
 } satisfies Meta<typeof DepartmentConnectors>;
 
@@ -66,9 +63,10 @@ type Story = StoryObj<typeof DepartmentConnectors>;
 
 /**
  * The built-in-like catalog with a pending refund in the queue, and each
- * credential health state: Connected (Stripe), Token Expired (HubSpot), Needs
- * Setup (DocuSign & PandaDoc), no credentials (Mercury), a locked vault
- * (Notion) and no status (the installed HR connector).
+ * credential health state: Connected (Stripe, both roles sealed), Token
+ * Expired (HubSpot), Needs Setup (DocuSign & PandaDoc, and QuickBooks, whose
+ * only credential is the executor's), no credentials (Mercury), a locked
+ * vault (Notion) and no status (the installed HR connector).
  */
 export const Loaded: Story = { args: { services: services() } };
 
@@ -93,6 +91,16 @@ export const WithProblems: Story = {
         ...CONNECTORS,
         problems: ['Extension acme-broken: extension.toml: missing field `version`'],
       }),
+    }),
+  },
+};
+
+/** Stripe's session key sealed and its executor write key not: Needs Setup. */
+export const ExecutorCredentialMissing: Story = {
+  args: {
+    services: services({
+      getExtensionCredentialStatus: async name =>
+        name === 'stripe-finance' ? STRIPE_WRITE_KEY_MISSING : credentialStatus(name),
     }),
   },
 };

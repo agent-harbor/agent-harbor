@@ -67,14 +67,14 @@ function ClampedText(props: { text: string; mono?: boolean }): JSX.Element {
   return (
     <>
       <div
-        class={`${props.mono ? 'font-mono text-[11px]' : 'text-xs'} whitespace-pre-wrap break-words text-primary`}
+        class={`${props.mono ? 'font-mono text-[11px]' : 'max-w-[75ch] text-xs'} whitespace-pre-wrap break-words text-primary`}
       >
         {clamped() ? lines().slice(0, CLAMP_LINES).join('\n') : props.text}
       </div>
       <Show when={clamped()}>
         <button
           type="button"
-          class="mt-0.5 text-[10px] text-brand hover:underline"
+          class="mt-0.5 text-[11px] text-brand hover:underline"
           onClick={() => setAll(true)}
         >
           show all ({lines().length.toLocaleString()} lines)
@@ -110,7 +110,7 @@ export function ChatBlock(props: {
       {target => (
         <button
           type="button"
-          class="ml-auto flex-none text-[10px] text-brand hover:underline"
+          class="ml-auto flex-none text-[11px] text-brand hover:underline"
           data-testid="tool-link"
           onClick={() => props.onOpenExchange?.(target())}
         >
@@ -141,10 +141,10 @@ export function ChatBlock(props: {
       data-role={props.role}
       data-kind={b().kind}
     >
-      <div class="flex items-center gap-2 text-[10px] text-muted">
+      <div class="flex items-center gap-2 text-[11px] text-secondary">
         <span class="font-semibold uppercase tracking-wide">{props.role}</span>
         <Show when={kindLabel()}>
-          <span classList={{ 'text-status-error': !!b().isError }}>{kindLabel()}</span>
+          <span classList={{ 'text-status-error-text': !!b().isError }}>{kindLabel()}</span>
         </Show>
         <Show when={b().kind === 'tool_use'}>
           {link(props.links?.resultIn.get(b().toolId ?? ''), 'result in {id} →')}
@@ -249,7 +249,7 @@ function Messages(props: {
 }
 
 const SectionTitle = (props: { children: JSX.Element }) => (
-  <h3 class="mt-1 mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
+  <h3 class="mt-1 mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
     {props.children}
   </h3>
 );
@@ -268,7 +268,7 @@ function ResponseBlocks(props: {
       <Show when={response()?.error}>
         {error => (
           <div
-            class="border-l-2 border-l-status-error py-0.5 pl-2 text-xs text-status-error"
+            class="border-l-2 border-l-status-error py-0.5 pl-2 text-xs text-status-error-text"
             data-kind="error"
           >
             error · {error()}
@@ -276,7 +276,7 @@ function ResponseBlocks(props: {
               {next => (
                 <button
                   type="button"
-                  class="ml-2 text-[10px] text-brand hover:underline"
+                  class="ml-2 text-[11px] text-brand hover:underline"
                   onClick={() => props.onOpenExchange?.(next())}
                 >
                   retried as {nameOf(next())} →
@@ -310,7 +310,7 @@ function ResponseBlocks(props: {
         </For>
       </Show>
       <Show when={response()?.stopReason}>
-        {stop => <p class="mt-1 text-[10px] text-muted">stop: {stop()}</p>}
+        {stop => <p class="mt-1 text-[11px] text-muted">stop: {stop()}</p>}
       </Show>
     </>
   );
@@ -375,7 +375,7 @@ export function TurnTab(props: {
             <Show when={props.onShowDiff}>
               <button
                 type="button"
-                class="ml-auto text-brand hover:underline"
+                class="btn btn-ghost btn-sm ml-auto -my-0.5 text-brand"
                 onClick={() => props.onShowDiff?.()}
               >
                 Show diff
@@ -464,7 +464,7 @@ const CACHED_RAIL: JSX.CSSProperties = {
 function CachedDivider(props: { prefix: CachedPrefix }): JSX.Element {
   return (
     <div
-      class="flex items-center gap-2 text-[10px] text-muted"
+      class="flex items-center gap-2 text-[11px] text-muted"
       role="separator"
       aria-label={cachedPrefixLabel(props.prefix)}
       title={
@@ -538,7 +538,7 @@ export function ConversationTab(props: {
         {c => (
           <>
             <Show when={c().parseError}>
-              <p class="text-xs text-status-warning">
+              <p class="text-xs text-status-warning-text">
                 Request not parsed: {c().parseError} (see the Request tab)
               </p>
             </Show>

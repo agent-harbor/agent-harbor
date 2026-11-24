@@ -94,7 +94,7 @@ export const OrgChartView = (props: OrgChartViewProps) => {
 
         <Show when={state().error}>
           <div
-            class="rounded-lg border border-red-500/30 bg-red-900/20 p-3 text-sm text-red-400"
+            class="rounded-lg border border-status-error/40 bg-status-error-bg p-3 text-sm text-status-error-text"
             role="alert"
             data-testid="org-chart-error"
           >

@@ -106,7 +106,6 @@ export default {
   title: 'Prototypes/Manager Followup/Option 1 — Breadcrumb Avatars',
   parameters: {
     layout: 'fullscreen',
-    backgrounds: { options: { dark: { name: 'dark', value: '#030712' } } },
     docs: {
       description: {
         component:

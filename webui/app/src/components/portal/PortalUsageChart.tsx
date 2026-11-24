@@ -113,7 +113,7 @@ function StatCard(props: {
   };
 
   return (
-    <div class="rounded-xl border border-bdr-subtle bg-surface-overlay p-6 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200">
+    <div class="rounded-xl border border-bdr-subtle bg-surface-overlay p-6 transition-all duration-200">
       <div class="flex items-center">
         <div
           class={`flex h-12 w-12 items-center justify-center rounded-lg ${iconColors[props.icon]}`}

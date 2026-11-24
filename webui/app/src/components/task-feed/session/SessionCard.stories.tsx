@@ -27,7 +27,7 @@ import {
  * Creates a complete SessionCardViewProps object from partial overrides.
  *
  * The View component (SessionCardView) receives the sessionStatus enum and
- * maps it to icons/colors using the View-layer helper getStatusDisplay().
+ * maps it to the shared status ring (ProgressDot, progressDotTone).
  */
 const createViewProps = (overrides?: Partial<SessionCardViewProps>): SessionCardViewProps => {
   const sessionId = overrides?.sessionId ?? 'test-session-1';

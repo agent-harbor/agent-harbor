@@ -104,7 +104,6 @@
 .ah-markdown input[type='checkbox'] {
   margin-right: 0.4rem;
   vertical-align: middle;
-  accent-color: var(--brand-primary);
 }
 
 .ah-markdown a {

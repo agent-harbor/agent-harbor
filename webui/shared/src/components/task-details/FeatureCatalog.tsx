@@ -11,6 +11,7 @@
  */
 
 import { createSignal, For, Show, type JSX } from 'solid-js';
+import { STATUS_DOT_CLASS } from '../common/status-tone.js';
 import {
   buildDSM,
   computeFeatureCatalogStats,
@@ -37,12 +38,13 @@ export interface FeatureCatalogProps {
 // Constants
 // =============================================================================
 
+/** A feature's dot, in the shared status tones (common/status-tone). */
 const STATUS_DOT: Record<FeatureStatus, string> = {
-  proposed: 'bg-gray-500',
-  approved: 'bg-blue-400',
-  in_progress: 'bg-cyan-400 animate-pulse',
-  completed: 'bg-green-400',
-  deferred: 'bg-gray-600 opacity-50',
+  proposed: STATUS_DOT_CLASS.neutral,
+  approved: STATUS_DOT_CLASS.queued,
+  in_progress: `${STATUS_DOT_CLASS.active} animate-pulse`,
+  completed: STATUS_DOT_CLASS.success,
+  deferred: STATUS_DOT_CLASS.skipped,
 };
 
 function priorityColor(p: FeaturePriority): string {

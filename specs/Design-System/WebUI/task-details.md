@@ -234,7 +234,9 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
   master brief adopts it for every page.
 - **TDP-33** Accent roles are page-wide and exclusive: brand (cyan dark /
   blue light) for selection, focus and primary actions; amber for questions;
-  green running; yellow waiting; red errors; orange active spend. No region
+  the semantic status tokens for states (`--status-active` running,
+  `--status-waiting` waiting, `--status-warning` stuck, `--status-error`
+  errors; Design-System.md → Status). No region
   uses an accent for another meaning (e.g. the title painted in brand cyan
   competes with the selected tab and the primary button).
 - **TDP-34** All text ≥ 4.5:1 and UI boundaries ≥ 3:1 in both themes (dark

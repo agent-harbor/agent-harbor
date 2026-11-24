@@ -7,6 +7,7 @@ import type { JSX } from 'solid-js';
 import { splitProps, Switch, Match, mergeProps } from 'solid-js';
 import { Dynamic } from 'solid-js/web';
 
+import { barIconButtonClass, barIconToneClass } from '../../task-details/bar-icon-button.js';
 import { iconsSources, type IconVariant } from './iconsSources.js';
 
 const wrapperSizes = {
@@ -17,13 +18,23 @@ const wrapperSizes = {
 };
 type WrapperSize = keyof typeof wrapperSizes;
 
+// Every glyph in assets/icons is a square viewBox with no intrinsic
+// width/height, so the box below is the glyph's size (12/14/16/20 px).
 const sizes = {
-  xs: 'w-2 h-auto',
-  sm: 'w-3 h-auto',
-  md: 'w-4 h-auto',
-  lg: 'w-6 h-auto',
+  xs: 'size-3',
+  sm: 'size-3.5',
+  md: 'size-4',
+  lg: 'size-5',
 };
 type Size = keyof typeof sizes;
+
+// The glyph size that fits a wrapper when the caller gives only `wrapperSize`.
+const glyphForWrapper: Record<WrapperSize, Size> = {
+  xs: 'xs',
+  sm: 'xs',
+  md: 'md',
+  lg: 'lg',
+};
 
 type IconBaseProps = {
   variant: IconVariant;
@@ -61,7 +72,6 @@ export type IconProps =
   | IconButtonWrapperProps
   | IconLinkWrapperProps;
 
-// SUGGESTION: Remove width/height and replace fill/stroke with currentColor in the SVG
 export const Icon = (props: IconProps) => {
   const mergedProps = mergeProps({ class: '', wrapperClass: '' }, props);
   const [local, others] = splitProps(mergedProps, [
@@ -77,9 +87,17 @@ export const Icon = (props: IconProps) => {
   ]);
 
   const iconComponent = () => iconsSources[local.variant];
-  const iconClass = () => `${local.class} ${local.size ? sizes[local.size] : ''}`;
+  const glyphSize = (): Size =>
+    local.size ?? (local.wrapperSize ? glyphForWrapper[local.wrapperSize] : 'md');
+  const iconClass = () => `block shrink-0 ${sizes[glyphSize()]} ${local.class}`;
   const wrapperClass = () =>
-    `flex shrink-0 items-center justify-center ${local.wrapperSize ? wrapperSizes[local.wrapperSize] : ''} ${local.wrapperClass}`;
+    `inline-flex shrink-0 items-center justify-center ${local.wrapperSize ? wrapperSizes[local.wrapperSize] : ''} ${local.wrapperClass}`;
+  // An icon button is the app's one icon button (bar-icon-button.ts): 28 px
+  // unless the caller sizes it, transparent at rest, hover fill, focus ring.
+  const buttonClass = () =>
+    local.wrapperSize
+      ? `rounded-md ${barIconToneClass()} ${wrapperClass()}`
+      : `${barIconButtonClass()} ${local.wrapperClass}`;
 
   return (
     <Switch>
@@ -94,7 +112,7 @@ export const Icon = (props: IconProps) => {
 
       <Match when={local.as === 'button'}>
         <button
-          class={wrapperClass()}
+          class={buttonClass()}
           classList={local.wrapperClassList}
           {...(others as IconButtonWrapperProps)}
         >
