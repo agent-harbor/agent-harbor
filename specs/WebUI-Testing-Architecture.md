@@ -283,9 +283,14 @@ page (`createTaskDetailsPageVM`), home and conversation
 leaderboard (`createLeaderboardPageVM`), Settings (`createSettingsPageVM`),
 `/changes` (`createChangesPageVM`), sign-out (`createSignOutPageVM`) and
 the hosted auth pages (`createDeviceVerificationPageVM`,
-`createInviteAcceptPageVM`, `createVerifyEmailPageVM`); each has a `services.ts`, a
+`createInviteAcceptPageVM`, `createVerifyEmailPageVM`) and the admin
+dashboard (`createAdminDashboardPageVM`); each has a `services.ts`, a
 `live-services.ts` and a `services-context.tsx` through which a route gets
-its services, and its stand-in in `stand-ins/`.
+its services, and its stand-in in `stand-ins/`. The other storied admin and portal pages
+(tenants, audit logs; the portal dashboard, API keys, documentation,
+support) are page Views over components that read the admin or portal API
+through `AdminApiProvider` / `PortalApiProvider` (`services/*/context.tsx`),
+which a story fills with `stand-ins/admin.ts` and `stand-ins/portal.ts`.
 
 ### Components Needing ViewModel Extraction
 

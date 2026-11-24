@@ -8,7 +8,9 @@
  * SectionTabsPage the routes render. A story has no route, so it names its
  * current section (`activeNav`); the sections are those of a hosted
  * deployment with every capability, as a tenant or operator of the platform
- * sees them.
+ * sees them: the platform context is fixed to those capabilities, and the
+ * admin and portal APIs are the stand-ins (`stand-ins/admin.ts`,
+ * `stand-ins/portal.ts`) the pages' components read through their providers.
  */
 
 import type { JSX } from 'solid-js';
@@ -17,7 +19,12 @@ import { StorybookProviders } from './MockProviders';
 import { AppPageFrame } from './app-page-frame';
 import { SectionTabsPage } from '../components/layout/SectionTabsPage';
 import { getAdminNavSections, getPortalNavSections, type NavSection } from '../lib/nav-registry';
+import { FixedPlatformProvider } from '../contexts/PlatformContext';
+import { AdminApiProvider } from '../services/admin/context';
+import { PortalApiProvider } from '../services/portal/context';
+import { createStandInAdminApi } from '../stand-ins/admin';
 import { HOSTED_CAPABILITIES } from '../stand-ins/capabilities';
+import { createStandInPortalApi } from '../stand-ins/portal';
 
 function SectionPageLayout(props: {
   label: string;
@@ -27,15 +34,21 @@ function SectionPageLayout(props: {
 }): JSX.Element {
   return (
     <StorybookProviders>
-      <AppPageFrame title={props.activeNav}>
-        <SectionTabsPage
-          label={props.label}
-          sections={props.sections}
-          isActive={item => item.name === props.activeNav}
-        >
-          {props.children}
-        </SectionTabsPage>
-      </AppPageFrame>
+      <FixedPlatformProvider capabilities={HOSTED_CAPABILITIES}>
+        <AdminApiProvider api={createStandInAdminApi()}>
+          <PortalApiProvider api={createStandInPortalApi()}>
+            <AppPageFrame title={props.activeNav}>
+              <SectionTabsPage
+                label={props.label}
+                sections={props.sections}
+                isActive={item => item.name === props.activeNav}
+              >
+                {props.children}
+              </SectionTabsPage>
+            </AppPageFrame>
+          </PortalApiProvider>
+        </AdminApiProvider>
+      </FixedPlatformProvider>
     </StorybookProviders>
   );
 }
