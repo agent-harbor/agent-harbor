@@ -45,7 +45,7 @@ import {
 import { TaskProgressViewer } from '@agent-harbor/webui-shared/components/task-details/TaskProgressViewer';
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { formatRelativeAge } from '../../lib/chat-history-time';
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import type {
   CampaignNode,
   ConversationNode,

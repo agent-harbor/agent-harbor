@@ -34,7 +34,7 @@ import {
   questionPageSlice,
   questionStripHeader,
 } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 
 /**
  * The kind word's colour: a question is the question amber, a notice (an
