@@ -281,7 +281,9 @@ page (`createTaskDetailsPageVM`), home and conversation
 (`createHomePageVM`), dashboard (`createDashboardPageVM`), workspace index
 (`createWorkspaceIndexPageVM`), LLM traffic, arena (`createArenaPageVM`),
 leaderboard (`createLeaderboardPageVM`), Settings (`createSettingsPageVM`),
-`/changes` (`createChangesPageVM`) and sign-out (`createSignOutPageVM`); each has a `services.ts`, a
+`/changes` (`createChangesPageVM`), sign-out (`createSignOutPageVM`) and
+the hosted auth pages (`createDeviceVerificationPageVM`,
+`createInviteAcceptPageVM`, `createVerifyEmailPageVM`); each has a `services.ts`, a
 `live-services.ts` and a `services-context.tsx` through which a route gets
 its services, and its stand-in in `stand-ins/`.
 

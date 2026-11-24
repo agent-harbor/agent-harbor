@@ -14,9 +14,9 @@ Surfaces (code checked 2026-11-21):
 | -------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------- |
 | Password sign-in                       | `/auth/password`, `PasswordSignInView` (`webui/shared/src/components/sign-in/`) | `Sign In/Password`                             |
 | Passkey sign-in                        | `/auth/passkey`, `PasskeySignInView`                                            | `Sign In/Password` (`passkey-page*` stories)   |
-| Device verification                    | `/auth/device`, `routes/auth/device.tsx` (own markup)                           | `Pages/Auth/DeviceVerification`                |
-| Invitation accept                      | `/auth/invite/:token`, `InviteAcceptPage` (`platform/src/auth/`)                | `Pages/Auth/InviteAccept`                      |
-| Email verification                     | `/auth/verify-email`, `VerifyEmailPage` (`platform/src/auth/`)                  | `Pages/Auth/VerifyEmail`                       |
+| Device verification                    | `/auth/device`, `DeviceVerificationPageView` (`pages/auth/`)                    | `Pages/Auth/DeviceVerification`                |
+| Invitation accept                      | `/auth/invite/:token`, `InviteAcceptPageView` (`pages/auth/`)                   | `Pages/Auth/InviteAccept`                      |
+| Email verification                     | `/auth/verify-email`, `VerifyEmailPageView` (`pages/auth/`)                     | `Pages/Auth/VerifyEmail`                       |
 | Platform gate                          | `PlatformOnly` → `UpgradeCTA`                                                   | `Platform/PlatformOnly`, `Platform/UpgradeCTA` |
 | Not available / forbidden              | `HostedOnlyRoute` → `HostedRouteUnavailable` ("Not available on this server")   | none                                           |
 | Hosted platform auth (consistency set) | `platform/src/auth/*`                                                           | `Platform/Auth/*`                              |
@@ -347,16 +347,15 @@ the `phone-width` story); themes dark and light.
 
 Story defects to fix before the baseline (the capture-tooling agent):
 
-- `pages-auth-deviceverification--approved` and `--expired` mock the
-  decision response but have no play function, so they render the idle
-  Default state. Add a play that clicks Approve. Add `--denied`
+- (Done 2026-11-24: the three pages are Views over page ViewModels whose
+  stories run on the stand-in auth services, `stand-ins/auth.ts`, on a
+  hosted deployment; `--approved`, `--expired`, `--loading` and
+  `--expired-invitation` press Approve or Accept in their play functions.)
+- `pages-auth-deviceverification--*`: add `--denied`
   (play clicks Deny), `--submitting` (a never-resolving response),
   `--error-retryable` (500) and `--no-device-details` (no `device_name`).
-- `pages-auth-inviteaccept--expired-invitation` mocks a 410 for the accept
-  POST but nothing clicks Accept, and `--valid-invitation`'s details are never
-  fetched by the page: today Valid, Loading and Expired render the same idle
-  card. Add plays (click Accept) and `--accepting`, `--needs-account`,
-  `--success`.
+- `pages-auth-inviteaccept--*`: `--valid-invitation`'s details are never
+  fetched by the page; add `--needs-account` and `--success`.
 - Missing: `pages-auth-hostedunavailable--default` (HostedRouteUnavailable)
   and `pages-auth-forbidden--default` (needs a page first, AUTH-64).
 
