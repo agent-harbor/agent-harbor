@@ -12,6 +12,7 @@
 import type { BillingApi } from '@agent-harbor/platform-contract/billing';
 import type { ExecutorApi } from '@agent-harbor/platform-contract/executors';
 import type { SubscriptionApi } from '@agent-harbor/platform-contract/subscription';
+import type { MarketplaceApi as CommercialMarketplaceApi } from '@agent-harbor/platform-contract/marketplace';
 import type { UsageApi } from '@agent-harbor/platform-contract/usage';
 import type { OrgConfigApi, OrgSettingsApi } from '@agent-harbor/platform-contract/settings';
 import type { TeamManagementApi, TeamApi } from '@agent-harbor/platform-contract/team';
@@ -440,12 +441,54 @@ function createStandInUsageApi(): UsageApi {
   };
 }
 
+function createStandInCommercialMarketplaceApi(): CommercialMarketplaceApi {
+  const skus = [
+    {
+      id: 'sku-security-review',
+      name: 'Security review',
+      description: 'An agent that reviews every change for security issues.',
+      unit: 'month',
+      priceCents: 4900,
+      selfServe: true,
+    },
+    {
+      id: 'sku-sso',
+      name: 'Single sign-on',
+      description: 'SAML and OIDC sign-in for the organization.',
+      unit: 'month',
+      priceCents: 9900,
+      selfServe: false,
+    },
+  ];
+  return {
+    listExtraCatalog: async () => skus,
+    getEntitlement: async (_orgId, sku) =>
+      sku === 'sku-security-review'
+        ? { sku, entitled: true, state: 'active' }
+        : { sku, entitled: false, state: 'none', reason: 'Contact sales' },
+    createExtraCheckout: async () => ({ url: '#stripe-checkout', sessionId: 'cs_extra' }),
+    browseMarketplace: async () => ({
+      registry: 'https://extras.agent-harbor.test',
+      extras: [
+        {
+          name: 'release-checks',
+          latestVersion: '1.4.0',
+          publisherId: 'agent-harbor',
+          description: 'Practice checks before a release.',
+          privileged: false,
+        },
+      ],
+    }),
+  };
+}
+
 export function createStandInPortalPlatformServices(): PortalPlatformServices {
   const cards = createCardStore();
   return {
     billing: createStandInBillingApi(cards),
     subscription: createStandInSubscriptionApi(cards),
     executors: createStandInExecutorApi(),
+    marketplace: createStandInCommercialMarketplaceApi(),
     usage: createStandInUsageApi(),
     orgConfig: createStandInOrgConfigApi(),
     teamManagement: createStandInTeamManagementApi(),

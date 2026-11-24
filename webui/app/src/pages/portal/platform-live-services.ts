@@ -16,6 +16,7 @@ export function createLivePortalPlatformServices(): PortalPlatformServices {
     billing: apiClient,
     subscription: apiClient,
     executors: apiClient,
+    marketplace: apiClient,
     usage: apiClient,
     orgConfig: apiClient,
     teamManagement: apiClient,

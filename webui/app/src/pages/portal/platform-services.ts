@@ -13,6 +13,7 @@
 import type { BillingApi, StripeLoader } from '@agent-harbor/platform-contract/billing';
 import type { ExecutorApi } from '@agent-harbor/platform-contract/executors';
 import type { SubscriptionApi } from '@agent-harbor/platform-contract/subscription';
+import type { MarketplaceApi as CommercialMarketplaceApi } from '@agent-harbor/platform-contract/marketplace';
 import type { UsageApi } from '@agent-harbor/platform-contract/usage';
 import type { OrgConfigApi, OrgSettingsApi } from '@agent-harbor/platform-contract/settings';
 import type { TeamManagementApi, TeamApi } from '@agent-harbor/platform-contract/team';
@@ -21,6 +22,7 @@ export interface PortalPlatformServices {
   billing: BillingApi;
   subscription: SubscriptionApi;
   executors: ExecutorApi;
+  marketplace: CommercialMarketplaceApi;
   usage: UsageApi;
   orgConfig: OrgConfigApi;
   teamManagement: TeamManagementApi;

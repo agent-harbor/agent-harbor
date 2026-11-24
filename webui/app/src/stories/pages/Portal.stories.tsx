@@ -26,6 +26,9 @@ import { TeamManagementPageView } from '../../pages/portal/TeamManagementPageVie
 import { OrgConfigPageView } from '../../pages/portal/OrgConfigPageView';
 import { UsagePageView } from '../../pages/portal/UsagePageView';
 import { createUsagePageVM } from '../../pages/portal/usage-page-vm';
+import { PortalMarketplacePageView } from '../../pages/portal/PortalMarketplacePageView';
+import { createPortalMarketplacePageVM } from '../../pages/portal/portal-marketplace-page-vm';
+import { createStandInMarketplaceApi } from '../../stand-ins/marketplace';
 import { PortalApiKeysPageView } from '../../pages/portal/PortalApiKeysPageView';
 import { PortalDashboardPageView } from '../../pages/portal/PortalDashboardPageView';
 import { PortalDocsPageView } from '../../pages/portal/PortalDocsPageView';
@@ -213,6 +216,23 @@ export const UsageCore: Story = {
     <PortalPageLayout activeNav="Usage">
       <UsagePageView
         vm={createUsagePageVM(platform().usage, { orgId: () => '', billing: () => false })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** The marketplace: the OSS framework, then the paid Extras for the organization. */
+export const Marketplace: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Marketplace">
+      <PortalMarketplacePageView
+        vm={createPortalMarketplacePageVM(
+          standInServices({
+            extras: createStandInMarketplaceApi(),
+            marketplace: platform().marketplace,
+          }),
+          { orgId: () => STAND_IN_ORG_ID },
+        )}
       />
     </PortalPageLayout>
   ),
