@@ -1,0 +1,896 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The seeded history and the replayed workload.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, RecData, Record};
+use ah_rest_api_contract::direct_sessions::{
+    DIRECT_SESSION_ORIGIN_HEADER, DirectSessionRegistration,
+};
+use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
+use anyhow::{Context, Result, bail};
+use futures::StreamExt;
+use reqwest::{Method, RequestBuilder, StatusCode};
+
+use crate::Args;
+use crate::prng::Prng;
+use crate::proc_sample::{self, ProcSample};
+
+/// The binary append's content type and headers (`ah-rest-client`'s
+/// `recording_append`, Fleet-Session-Archive.md § "Upload format").
+const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
+const HEADER_LAST_EVENT_SEQ: &str = "X-AH-Last-Event-Seq";
+const HEADER_FRAME_COUNT: &str = "X-AH-Frame-Count";
+
+/// The marker an appended agent event carries, followed by the send time in
+/// Unix nanoseconds, so a follower can time the delivery.
+const MARKER: &str = "hpb:";
+
+/// Seeding appends batches of about this many bytes.
+const SEED_BATCH_BYTES: usize = 256 * 1024;
+
+/// Devices the seeded sessions are spread over (production: 16 hosts).
+const DEVICES: usize = 16;
+
+/// The hub under test.
+pub struct Hub {
+    http: reqwest::Client,
+    base: String,
+    authorization: Option<String>,
+}
+
+impl Hub {
+    pub fn new(http: reqwest::Client, args: &Args) -> Result<Self> {
+        let base = args.base_url.trim_end_matches('/').to_string();
+        if !base.starts_with("http://") && !base.starts_with("https://") {
+            bail!("--base-url must start with http:// or https://");
+        }
+        Ok(Self {
+            http,
+            base,
+            authorization: args.authorization.clone(),
+        })
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        let mut request = self.http.request(method, format!("{}/api/v1{path}", self.base));
+        if let Some(value) = &self.authorization {
+            request = request.header(reqwest::header::AUTHORIZATION, value);
+        }
+        request
+    }
+
+    pub async fn wait_healthy(&self, within: Duration) -> Result<()> {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Ok(response) = self.request(Method::GET, "/healthz").send().await {
+                if response.status().is_success() {
+                    return Ok(());
+                }
+            }
+            if Instant::now() > deadline {
+                bail!("the hub at {} did not become healthy", self.base);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn register(&self, session: &SessionSpec, status: SessionStatus) -> Result<()> {
+        let mut registration = DirectSessionRegistration::bare(status.clone());
+        registration.agent = Some("claude-code".to_string());
+        registration.host = Some(session.device.clone());
+        registration.description = Some(format!("hub-perf load session {}", session.id));
+        if status.is_terminal() {
+            registration.ended_at = Some(chrono::Utc::now());
+        }
+        let response = self
+            .request(Method::PUT, &format!("/sessions/{}/direct", session.id))
+            .header(DIRECT_SESSION_ORIGIN_HEADER, &session.device)
+            .json(&registration)
+            .send()
+            .await
+            .context("register a direct session")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            bail!(
+                "registering {} answered {status}: {}",
+                session.id,
+                truncate(&body, 300)
+            );
+        }
+        Ok(())
+    }
+
+    async fn append(&self, session: &SessionSpec, batch: &Batch) -> Result<StatusCode> {
+        let response = self
+            .request(
+                Method::POST,
+                &format!("/sessions/{}/recording/append", session.id),
+            )
+            .header(DIRECT_SESSION_ORIGIN_HEADER, &session.device)
+            .header(reqwest::header::CONTENT_TYPE, AHR_FRAMES_CONTENT_TYPE)
+            .header(HEADER_LAST_EVENT_SEQ, batch.last_seq.to_string())
+            .header(HEADER_FRAME_COUNT, batch.frame_count.to_string())
+            .body(batch.bytes.clone())
+            .send()
+            .await?;
+        let status = response.status();
+        // Drain the body so the connection is reused.
+        let _ = response.bytes().await;
+        Ok(status)
+    }
+}
+
+/// One seeded session.
+#[derive(Debug, Clone)]
+pub struct SessionSpec {
+    pub id: String,
+    pub device: String,
+    /// Recording bytes to seed.
+    pub seed_bytes: usize,
+}
+
+/// The sessions of a run.
+pub struct Plan {
+    pub historical: Vec<SessionSpec>,
+    pub active: Vec<SessionSpec>,
+}
+
+impl Plan {
+    pub fn new(args: &Args) -> Self {
+        let mut rng = Prng::fork(args.rng_seed, 1);
+        // Recording sizes: production p50 0.6 MB, p90 5.5 MB; the reference
+        // workload rounds that to p50 1 MB, p90 6 MB, scaled with history.
+        let p50 = 1_000_000.0 * args.scale.min(1.0);
+        let p90 = 6_000_000.0 * args.scale.min(1.0);
+        let spec = |kind: &str, i: usize, rng: &mut Prng| SessionSpec {
+            id: format!("{}-{kind}-{i:06}", args.seed_tag),
+            device: format!("{}-device-{:02}", args.seed_tag, i % DEVICES),
+            seed_bytes: (rng.lognormal_p50_p90(p50, p90) as usize)
+                .clamp(4 * 1024, 64 * 1024 * 1024),
+        };
+        let historical = (0..args.historical_count()).map(|i| spec("h", i, &mut rng)).collect();
+        let mut active: Vec<SessionSpec> =
+            (0..args.active).map(|i| spec("a", i, &mut rng)).collect();
+        // One large active recording (production: 562 MB).
+        if let Some(first) = active.first_mut() {
+            first.seed_bytes = args.big_recording_mb * 1024 * 1024;
+        }
+        Self { historical, active }
+    }
+}
+
+/// A batch of length-prefixed AHR frames.
+struct Batch {
+    bytes: Vec<u8>,
+    frame_count: usize,
+    last_seq: u64,
+}
+
+/// Per-session sequence and PTY offset counters.
+struct SessionCursor {
+    next_seq: u64,
+    pty_offset: u64,
+}
+
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+fn truncate(s: &str, max: usize) -> &str {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// Printable filler in the shape of terminal output and tool results.
+fn filler(rng: &mut Prng, len: usize) -> String {
+    const WORDS: &[&str] = &[
+        "cargo",
+        "build",
+        "Compiling",
+        "ah-rest-server",
+        "warning:",
+        "unused",
+        "variable",
+        "src/",
+        "handlers",
+        "sessions.rs",
+        "test",
+        "ok",
+        "passed",
+        "finished",
+        "release",
+        "target",
+        "fn",
+        "let",
+        "match",
+        "Result",
+        "async",
+        "await",
+        "error[E0599]:",
+        "help:",
+        "=",
+        "->",
+        "{",
+        "}",
+    ];
+    let mut out = String::with_capacity(len + 16);
+    while out.len() < len {
+        out.push_str(WORDS[rng.range(0, WORDS.len())]);
+        out.push(if rng.range(0, 12) == 0 { '\n' } else { ' ' });
+    }
+    out.truncate(len);
+    out
+}
+
+/// A batch of about `target` bytes: PTY data records (most bytes in
+/// production recordings) and agent events, ending with an agent event that
+/// carries the send-time marker. Every frame takes one sequence number.
+fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize) -> Batch {
+    let mut bytes = Vec::with_capacity(target + 1024);
+    let mut frame_count = 0usize;
+    let push = |record: &Record, bytes: &mut Vec<u8>| {
+        let mut body = Vec::new();
+        record.write_to(&mut body).expect("serialize a record into memory");
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&body);
+    };
+    let ts = now_ns();
+    // About 70 % of the bytes as PTY output, in chunks of up to 16 KB.
+    let mut pty_left = target * 7 / 10;
+    while pty_left > 0 {
+        let len = pty_left.min(rng.range(512, 16 * 1024));
+        let data = filler(rng, len).into_bytes();
+        let record = Record::Data(RecData::new(ts, cursor.pty_offset, data));
+        cursor.pty_offset += len as u64;
+        push(&record, &mut bytes);
+        cursor.next_seq += 1;
+        frame_count += 1;
+        pty_left -= len;
+    }
+    // The rest as agent events: tool results and log lines.
+    let mut event_left = target.saturating_sub(target * 7 / 10);
+    loop {
+        let last = event_left <= 4096;
+        let len = if last {
+            event_left.max(64)
+        } else {
+            rng.range(256, 4096).min(event_left)
+        };
+        let message = if last {
+            format!("{MARKER}{} {}", now_ns(), filler(rng, len))
+        } else {
+            filler(rng, len)
+        };
+        let event = SessionEvent::log(SessionLogLevel::Info, message, None, ts / 1_000_000);
+        let payload = serde_json::to_vec(&event).expect("serialize a session event");
+        let seq = cursor.next_seq;
+        let record = Record::AgentEvent(RecAgentEvent::new(
+            ts,
+            u32::try_from(seq).unwrap_or(u32::MAX),
+            EVENT_TAG_AGENT_MESSAGE,
+            payload,
+        ));
+        push(&record, &mut bytes);
+        cursor.next_seq += 1;
+        frame_count += 1;
+        if last {
+            break;
+        }
+        event_left -= len;
+    }
+    Batch {
+        bytes,
+        frame_count,
+        last_seq: cursor.next_seq - 1,
+    }
+}
+
+/// Seed the history and the active sessions' recordings.
+pub async fn seed(hub: &Arc<Hub>, plan: &Plan, args: &Args) -> Result<()> {
+    let all: Vec<(SessionSpec, bool)> = plan
+        .historical
+        .iter()
+        .map(|s| (s.clone(), true))
+        .chain(plan.active.iter().map(|s| (s.clone(), false)))
+        .collect();
+    let total = all.len();
+    let done = Arc::new(AtomicU64::new(0));
+    let results = futures::stream::iter(all.into_iter().enumerate())
+        .map(|(i, (session, finished))| {
+            let hub = Arc::clone(hub);
+            let done = Arc::clone(&done);
+            let seed = args.rng_seed;
+            async move {
+                let mut rng = Prng::fork(seed, 1_000 + i as u64);
+                hub.register(&session, SessionStatus::Running).await?;
+                let mut cursor = SessionCursor {
+                    next_seq: 1,
+                    pty_offset: 0,
+                };
+                let mut left = session.seed_bytes;
+                while left > 0 {
+                    let size = left.min(SEED_BATCH_BYTES);
+                    let batch = make_batch(&mut cursor, &mut rng, size);
+                    let status = hub.append(&session, &batch).await?;
+                    if !status.is_success() {
+                        bail!("seeding {}: append answered {status}", session.id);
+                    }
+                    left -= size;
+                }
+                if finished {
+                    hub.register(&session, SessionStatus::Completed).await?;
+                }
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_multiple_of(100) || n as usize == total {
+                    crate::progress(&format!("seeded {n}/{total}"));
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .buffer_unordered(args.seed_concurrency.max(1))
+        .collect::<Vec<_>>()
+        .await;
+    let failures: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    if let Some(first) = failures.first() {
+        bail!(
+            "{} sessions failed to seed; the first: {first:#}",
+            failures.len()
+        );
+    }
+    Ok(())
+}
+
+/// Latency samples and error counts per target, recorded only while
+/// measuring.
+#[derive(Default)]
+pub struct Recorder {
+    measuring: AtomicBool,
+    samples: Mutex<HashMap<&'static str, Vec<u64>>>,
+    errors: Mutex<HashMap<&'static str, u64>>,
+    ingested_bytes: AtomicU64,
+}
+
+impl Recorder {
+    fn record(&self, target: &'static str, elapsed: Duration) {
+        if self.measuring.load(Ordering::Relaxed) {
+            let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+            self.samples
+                .lock()
+                .expect("samples lock")
+                .entry(target)
+                .or_default()
+                .push(micros);
+        }
+    }
+
+    fn error(&self, target: &'static str) {
+        if self.measuring.load(Ordering::Relaxed) {
+            *self.errors.lock().expect("errors lock").entry(target).or_default() += 1;
+        }
+    }
+}
+
+/// What a run measured.
+pub struct Outcome {
+    pub samples: HashMap<&'static str, Vec<u64>>,
+    pub errors: HashMap<&'static str, u64>,
+    pub ingested_bytes: u64,
+    pub measured: Duration,
+    pub proc_start: Option<ProcSample>,
+    pub proc_end: Option<ProcSample>,
+    pub max_rss_kb: u64,
+}
+
+/// Target names, as HPA-AREQ2 lists them.
+pub mod target {
+    pub const APPEND: &str = "append";
+    pub const FANOUT: &str = "fanout";
+    pub const FOLLOW_FIRST_EVENT: &str = "follow_first_event";
+    pub const LOAD_GET_SESSION: &str = "load_get_session";
+    pub const LOAD_RECENT: &str = "load_recent_history";
+    pub const LIST_RUNNING: &str = "list_running";
+    pub const LIST_SIDEBAR: &str = "list_sidebar_200";
+    pub const LIST_PAGE: &str = "list_page_50";
+    pub const INBOX: &str = "inbox";
+    pub const WATCH_FIRST_FRAME: &str = "watch_first_frame";
+}
+
+/// Run the workload: warm up, then measure for the configured duration.
+pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
+    let recorder = Arc::new(Recorder::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut tasks = tokio::task::JoinSet::new();
+
+    let appending: Vec<SessionSpec> =
+        plan.active.iter().take(args.appending.max(1)).cloned().collect();
+    // On a re-run against a seeded hub, sequence numbers must exceed the
+    // hub's high-water mark: start from a time-based base (the hub accepts
+    // a gap above it).
+    let seq_base = if args.skip_seed {
+        (SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_secs()
+            .saturating_sub(1_790_000_000))
+            * 100
+            + 1_000_000
+    } else {
+        // Seeding wrote at most this many frames per session.
+        0
+    };
+
+    // Ingest: Poisson batches at the aggregate rate.
+    let per_session_rate = args.ingest_bytes_per_sec as f64 / appending.len() as f64;
+    for (i, session) in appending.iter().enumerate() {
+        let hub = Arc::clone(&hub);
+        let recorder = Arc::clone(&recorder);
+        let stop = Arc::clone(&stop);
+        let session = session.clone();
+        let mut rng = Prng::fork(args.rng_seed, 10_000 + i as u64);
+        let seeded_frames = if args.skip_seed {
+            0
+        } else {
+            session.seed_bytes as u64
+        };
+        tasks.spawn(async move {
+            // Seeded frames are at most one per 64 bytes; this lands above them.
+            let mut cursor = SessionCursor {
+                next_seq: seq_base + seeded_frames / 64 + 1_000,
+                pty_offset: 1 << 40,
+            };
+            while !stop.load(Ordering::Relaxed) {
+                // Mean one batch a second per session; bursts of up to 16×.
+                let interval = rng.exp(1.0);
+                tokio::time::sleep(Duration::from_secs_f64(interval.min(10.0))).await;
+                let burst = if rng.range(0, 50) == 0 { 16.0 } else { 1.0 };
+                let size =
+                    ((per_session_rate * interval.max(0.05) * burst) as usize).clamp(256, 1 << 20);
+                let batch = make_batch(&mut cursor, &mut rng, size);
+                let started = Instant::now();
+                match hub.append(&session, &batch).await {
+                    Ok(status) if status.is_success() => {
+                        recorder.record(target::APPEND, started.elapsed());
+                        if recorder.measuring.load(Ordering::Relaxed) {
+                            recorder
+                                .ingested_bytes
+                                .fetch_add(batch.bytes.len() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    _ => {
+                        recorder.record(target::APPEND, started.elapsed());
+                        recorder.error(target::APPEND);
+                    }
+                }
+            }
+        });
+    }
+
+    // Followers: half on the five busiest sessions, the rest spread.
+    for i in 0..args.followers {
+        let session = if i % 2 == 0 {
+            appending[i / 2 % appending.len().min(5)].clone()
+        } else {
+            appending[i % appending.len()].clone()
+        };
+        let hub = Arc::clone(&hub);
+        let recorder = Arc::clone(&recorder);
+        let stop = Arc::clone(&stop);
+        tasks.spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                follow(&hub, &recorder, &stop, &session.id, None).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    // Late joiners: open the session, its SSE stream and a history page.
+    if args.late_joiners_per_min > 0 {
+        let hub = Arc::clone(&hub);
+        let recorder = Arc::clone(&recorder);
+        let stop = Arc::clone(&stop);
+        let active = plan.active.clone();
+        let mean = 60.0 / args.late_joiners_per_min as f64;
+        let mut rng = Prng::fork(args.rng_seed, 20_000);
+        tasks.spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_secs_f64(rng.exp(mean).min(60.0))).await;
+                let session = active[rng.range(0, active.len())].id.clone();
+                let (hub, recorder, stop) =
+                    (Arc::clone(&hub), Arc::clone(&recorder), Arc::clone(&stop));
+                tokio::spawn(async move {
+                    timed_get(
+                        &hub,
+                        &recorder,
+                        target::LOAD_GET_SESSION,
+                        &format!("/sessions/{session}"),
+                    )
+                    .await;
+                    follow(
+                        &hub,
+                        &recorder,
+                        &stop,
+                        &session,
+                        Some(Duration::from_secs(2)),
+                    )
+                    .await;
+                    timed_get(
+                        &hub,
+                        &recorder,
+                        target::LOAD_RECENT,
+                        &format!("/sessions/{session}/events/history?limit=200"),
+                    )
+                    .await;
+                });
+            }
+        });
+    }
+
+    // WebUI clients: sidebar every 5 s, SessionContext every 30 s, the inbox
+    // when the list changes (every 5 s here), and watch cards.
+    for c in 0..args.webui_clients {
+        let jitter = Duration::from_millis((c as u64 * 997) % 5_000);
+        spawn_poller(
+            &mut tasks,
+            &hub,
+            &recorder,
+            &stop,
+            target::LIST_SIDEBAR,
+            "/sessions?perPage=200",
+            5,
+            jitter,
+        );
+        spawn_poller(
+            &mut tasks,
+            &hub,
+            &recorder,
+            &stop,
+            target::LIST_PAGE,
+            "/sessions?perPage=50",
+            30,
+            jitter,
+        );
+        spawn_poller(
+            &mut tasks,
+            &hub,
+            &recorder,
+            &stop,
+            target::INBOX,
+            "/inbox",
+            5,
+            jitter,
+        );
+        for k in 0..args.watch_cards {
+            let session = plan.active[(c * args.watch_cards + k) % plan.active.len()].id.clone();
+            let (hub, recorder, stop) =
+                (Arc::clone(&hub), Arc::clone(&recorder), Arc::clone(&stop));
+            tasks.spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    watch(&hub, &recorder, &stop, &session).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            });
+        }
+    }
+
+    // CLI/TUI pollers: the inbox and the running list.
+    for c in 0..args.cli_pollers {
+        let jitter = Duration::from_millis((c as u64 * 1_301) % 5_000);
+        spawn_poller(
+            &mut tasks,
+            &hub,
+            &recorder,
+            &stop,
+            target::INBOX,
+            "/inbox",
+            5,
+            jitter,
+        );
+        spawn_poller(
+            &mut tasks,
+            &hub,
+            &recorder,
+            &stop,
+            target::LIST_RUNNING,
+            "/sessions?status=running&perPage=50",
+            30,
+            jitter,
+        );
+    }
+
+    // FM25 evaluation schedulers (mgr-substrate@fm-mgr, 2026-11-24): the
+    // inbox every 15 s (FLEET_INBOX_POLL) per scheduler host, and per
+    // evaluation (a handful a minute fleet-wide) one history page and a fresh
+    // inbox read. Claims need waiting items, which a seeded hub has none of.
+    for c in 0..args.scheduler_pollers {
+        let jitter = Duration::from_millis((c as u64 * 2_731) % 15_000);
+        spawn_poller(
+            &mut tasks,
+            &hub,
+            &recorder,
+            &stop,
+            target::INBOX,
+            "/inbox",
+            15,
+            jitter,
+        );
+    }
+    if args.scheduler_pollers > 0 {
+        let (hub, recorder, stop) = (Arc::clone(&hub), Arc::clone(&recorder), Arc::clone(&stop));
+        let active = plan.active.clone();
+        let mut rng = Prng::fork(args.rng_seed, 30_000);
+        tasks.spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_secs_f64(rng.exp(15.0).min(60.0))).await;
+                let session = &active[rng.range(0, active.len())].id;
+                timed_get(
+                    &hub,
+                    &recorder,
+                    target::LOAD_RECENT,
+                    &format!("/sessions/{session}/events/history?limit=200"),
+                )
+                .await;
+                timed_get(&hub, &recorder, target::INBOX, "/inbox").await;
+            }
+        });
+    }
+
+    crate::progress(&format!("warming up for {} s", args.warmup_secs));
+    tokio::time::sleep(Duration::from_secs(args.warmup_secs)).await;
+    let proc_start = args.hub_pid.and_then(proc_sample::sample);
+    recorder.measuring.store(true, Ordering::Relaxed);
+    let started = Instant::now();
+    crate::progress(&format!("measuring for {} s", args.duration_secs));
+    let mut max_rss_kb = proc_start.map(|s| s.rss_kb).unwrap_or(0);
+    while started.elapsed() < Duration::from_secs(args.duration_secs) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Some(s) = args.hub_pid.and_then(proc_sample::sample) {
+            max_rss_kb = max_rss_kb.max(s.rss_kb);
+        }
+    }
+    recorder.measuring.store(false, Ordering::Relaxed);
+    let measured = started.elapsed();
+    let proc_end = args.hub_pid.and_then(proc_sample::sample);
+    stop.store(true, Ordering::Relaxed);
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+
+    let samples = std::mem::take(&mut *recorder.samples.lock().expect("samples lock"));
+    let errors = std::mem::take(&mut *recorder.errors.lock().expect("errors lock"));
+    Ok(Outcome {
+        samples,
+        errors,
+        ingested_bytes: recorder.ingested_bytes.load(Ordering::Relaxed),
+        measured,
+        proc_start,
+        proc_end,
+        max_rss_kb,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_poller(
+    tasks: &mut tokio::task::JoinSet<()>,
+    hub: &Arc<Hub>,
+    recorder: &Arc<Recorder>,
+    stop: &Arc<AtomicBool>,
+    target: &'static str,
+    path: &'static str,
+    every_secs: u64,
+    jitter: Duration,
+) {
+    let (hub, recorder, stop) = (Arc::clone(hub), Arc::clone(recorder), Arc::clone(stop));
+    tasks.spawn(async move {
+        tokio::time::sleep(jitter).await;
+        let mut ticker = tokio::time::interval(Duration::from_secs(every_secs));
+        // A slow hub delays the next poll; it does not stack polls up, as
+        // the WebUI's and the TUI's pollers do not.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        while !stop.load(Ordering::Relaxed) {
+            ticker.tick().await;
+            timed_get(&hub, &recorder, target, path).await;
+        }
+    });
+}
+
+async fn timed_get(hub: &Hub, recorder: &Recorder, target: &'static str, path: &str) {
+    let started = Instant::now();
+    let ok = match hub.request(Method::GET, path).send().await {
+        Ok(response) => {
+            let ok = response.status().is_success();
+            ok && response.bytes().await.is_ok()
+        }
+        Err(_) => false,
+    };
+    recorder.record(target, started.elapsed());
+    if !ok {
+        recorder.error(target);
+    }
+}
+
+/// Follow a session's SSE stream: time to the first event, then the
+/// delivery time of every live marker. With `for_how_long`, a late joiner
+/// that leaves after that long.
+async fn follow(
+    hub: &Hub,
+    recorder: &Recorder,
+    stop: &AtomicBool,
+    session: &str,
+    for_how_long: Option<Duration>,
+) {
+    let connected_ns = now_ns();
+    let started = Instant::now();
+    let response = match hub
+        .request(Method::GET, &format!("/sessions/{session}/events"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .timeout(Duration::from_secs(24 * 3600))
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        _ => {
+            recorder.record(target::FOLLOW_FIRST_EVENT, started.elapsed());
+            recorder.error(target::FOLLOW_FIRST_EVENT);
+            return;
+        }
+    };
+    let mut stream = response.bytes_stream();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut first = true;
+    let deadline = for_how_long.map(|d| Instant::now() + d);
+    loop {
+        if stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() > d) {
+            return;
+        }
+        let next = match deadline {
+            Some(d) => match tokio::time::timeout_at(d.into(), stream.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    if first {
+                        // No event within the late joiner's stay.
+                        recorder.record(target::FOLLOW_FIRST_EVENT, started.elapsed());
+                        recorder.error(target::FOLLOW_FIRST_EVENT);
+                    }
+                    return;
+                }
+            },
+            None => stream.next().await,
+        };
+        let Some(Ok(chunk)) = next else { return };
+        buffer.extend_from_slice(&chunk);
+        while let Some(end) = find_event_end(&buffer) {
+            let event: Vec<u8> = buffer.drain(..end).collect();
+            let has_data = event.split(|b| *b == b'\n').any(|line| line.starts_with(b"data:"));
+            if !has_data {
+                continue;
+            }
+            if first {
+                first = false;
+                recorder.record(target::FOLLOW_FIRST_EVENT, started.elapsed());
+            }
+            for sent_ns in markers(&event) {
+                // Only events sent after this follower connected are live;
+                // older markers are the history replay.
+                if sent_ns >= connected_ns {
+                    let now = now_ns();
+                    recorder.record(
+                        target::FANOUT,
+                        Duration::from_nanos(now.saturating_sub(sent_ns)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Open a `/watch` card stream and time its first frame, then keep it open
+/// as the WebUI does while the card is visible.
+async fn watch(hub: &Hub, recorder: &Recorder, stop: &AtomicBool, session: &str) {
+    let started = Instant::now();
+    let response = match hub
+        .request(Method::GET, &format!("/sessions/{session}/watch"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .timeout(Duration::from_secs(24 * 3600))
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        _ => {
+            recorder.record(target::WATCH_FIRST_FRAME, started.elapsed());
+            recorder.error(target::WATCH_FIRST_FRAME);
+            return;
+        }
+    };
+    let mut stream = response.bytes_stream();
+    let mut first = true;
+    while !stop.load(Ordering::Relaxed) {
+        match stream.next().await {
+            Some(Ok(_)) if first => {
+                first = false;
+                recorder.record(target::WATCH_FIRST_FRAME, started.elapsed());
+            }
+            Some(Ok(_)) => {}
+            _ => return,
+        }
+    }
+}
+
+/// The end of the first complete SSE event (after its blank line).
+fn find_event_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|i| i + 2)
+        .or_else(|| buffer.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4))
+}
+
+/// Every `hpb:<unix-ns>` marker in an SSE event.
+fn markers(event: &[u8]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let marker = MARKER.as_bytes();
+    let mut i = 0;
+    while let Some(pos) = event[i..].windows(marker.len()).position(|w| w == marker) {
+        let start = i + pos + marker.len();
+        let digits = event[start..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if let Ok(ns) = std::str::from_utf8(&event[start..start + digits]).unwrap_or("").parse() {
+            out.push(ns);
+        }
+        i = start + digits;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers_are_found_in_an_sse_event() {
+        let event = b"id: 7\ndata: {\"message\":\"hpb:1700000000000000000 cargo\"}\n\n";
+        assert_eq!(markers(event), vec![1_700_000_000_000_000_000]);
+    }
+
+    #[test]
+    fn sse_event_end_handles_both_line_endings() {
+        assert_eq!(find_event_end(b"data: a\n\nrest"), Some(9));
+        assert_eq!(find_event_end(b"data: a\r\n\r\n"), Some(11));
+        assert_eq!(find_event_end(b"data: a\n"), None);
+    }
+
+    #[test]
+    fn a_batch_ends_with_its_last_sequence_number_on_an_agent_event() {
+        let mut cursor = SessionCursor {
+            next_seq: 10,
+            pty_offset: 0,
+        };
+        let mut rng = Prng::new(3);
+        let batch = make_batch(&mut cursor, &mut rng, 20_000);
+        assert_eq!(batch.last_seq, cursor.next_seq - 1);
+        assert_eq!(batch.last_seq - 10 + 1, batch.frame_count as u64);
+        // Walk the frames: the last is an agent event carrying last_seq.
+        let mut i = 0;
+        let mut last = None;
+        while i < batch.bytes.len() {
+            let len = u32::from_le_bytes(batch.bytes[i..i + 4].try_into().unwrap()) as usize;
+            let (record, _) = Record::parse_from_bytes(&batch.bytes[i + 4..i + 4 + len]).unwrap();
+            last = Some(record);
+            i += 4 + len;
+        }
+        match last {
+            Some(Record::AgentEvent(event)) => {
+                assert_eq!(u64::from(event.event_idx), batch.last_seq)
+            }
+            other => panic!("the last frame is not an agent event: {other:?}"),
+        }
+    }
+}
