@@ -12,9 +12,9 @@
  * All cards wrap the shared ActivityCard component for consistent layout.
  *
  * **Design Guidelines**:
- * - SubAgent: indigo accent (text-indigo-400)
- * - Delegation: teal accent (text-teal-400)
- * - Orchestration: amber accent (text-amber-400)
+ * - SubAgent: indigo accent (text-[var(--lane-10)])
+ * - Delegation: teal accent (text-[var(--lane-9)])
+ * - Orchestration: amber accent (text-status-waiting-text)
  */
 
 import { For, Show, type JSX } from 'solid-js';
@@ -112,7 +112,7 @@ export function SubAgentActivityCard(props: SubAgentActivityCardProps): JSX.Elem
         </Show>
         <Show when={props.onDrillDown}>
           <button
-            class="mt-2 flex items-center gap-1.5 text-xs font-medium text-indigo-400 hover:text-indigo-300 bg-indigo-400/10 hover:bg-indigo-400/20 px-2 py-1 rounded transition-colors"
+            class="mt-2 flex items-center gap-1.5 text-xs font-medium text-[var(--lane-10)] hover:text-[var(--lane-10)] bg-[var(--lane-10)]/10 hover:bg-[var(--lane-10)]/20 px-2 py-1 rounded transition-colors"
             onClick={() => props.onDrillDown?.(props.subAgentId)}
             data-testid="sub-agent-drill-down"
           >
@@ -181,7 +181,7 @@ export function DelegationActivityCard(props: DelegationActivityCardProps): JSX.
         {/* Progress bar */}
         <div class="h-1 w-full rounded-full bg-surface-hover overflow-hidden">
           <div
-            class="h-full rounded-full bg-teal-400 transition-all duration-300"
+            class="h-full rounded-full bg-[var(--lane-9)] transition-all duration-300"
             style={{
               width:
                 props.totalSubAgents > 0
@@ -286,7 +286,7 @@ export function OrchestrationActivityCard(props: OrchestrationActivityCardProps)
           fallback={<p class="text-sm text-primary break-words">{props.description}</p>}
         >
           <pre
-            class="max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-all rounded border border-white/10 bg-black/20 p-2 font-mono text-xs leading-relaxed text-gray-300"
+            class="max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-all rounded border border-bdr bg-surface-inset p-2 font-mono text-xs leading-relaxed text-secondary"
             data-testid="session-log-message"
           >
             <LogText text={props.description} />
@@ -295,7 +295,7 @@ export function OrchestrationActivityCard(props: OrchestrationActivityCardProps)
         <Show when={props.targetSessionId}>
           <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted">
             <span>Target:</span>
-            <span class="min-w-0 break-all font-mono text-amber-300/80">
+            <span class="min-w-0 break-all font-mono text-status-waiting-text">
               {props.targetSessionId}
             </span>
           </div>
