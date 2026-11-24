@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- local setup recovered; installer gap remains; also seen in a fresh workspace on m3 (2026-11-05) and, for =pre-push= only, in a checkout whose =pre-commit= was chained (2026-11-24)
+  :status: open -- installer fixed on agents (65a498af51, 2026-11-24); the dispatcher's refusal waits for a reprobuild pin; existing checkouts wait for the fleet re-install (see Resolution)
   :recorded: 2026-11-04
   :observed_in: agent-harbor @ 3b2543e60daf43193726f7baf4c7a02cebfd34bb; local observation at unpublished b94864a95ff2d0fea55c3831ed43519e7c09cd1e
   :area: scripts/install-git-hooks.sh, .pre-commit-config.yaml, docs/contributors/how-to-fix-pre-commit-issues.md
@@ -158,6 +158,49 @@
   exist when dispatchers are already installed, preserving the existing
   snapshot/handoff and wrapper behavior. The local workspace is repaired;
   source behavior and isolated regression coverage still need follow-up.
+
+* Resolution (2026-11-24)
+
+  Three parts. Only the first is in this repository.
+
+  - *Installer.* =65a498af51= (landed on =agents= as =fe0788be178e=):
+    =ah_hooks_manager_is_chained= now asks about each hook type the
+    configuration installs (=default_install_hook_types=, or =pre-commit= when
+    it sets none, as prek does), not whether any shim is chained. A stage
+    counts when an executable hook-manager shim is in its slot, or is chained
+    behind a dispatcher there as =<hook>.repro-local=. When one is missing or
+    not executable, the installer runs =prek install= and the handoff chains
+    every stage. A value of the setting it cannot read also makes it install.
+    =scripts/test_install_git_hooks.py= covers the state recorded above
+    (=pre-commit= chained, =pre-push= missing) for each config spelling, a
+    chained shim without the executable bit, a stage the config does not
+    install, an unreadable setting, and idempotence. Against the previous
+    installer the fleet-state cases fail.
+
+    Still as recorded: when every configured stage is chained, an explicit
+    =--hook-type= for a stage the config does not install (=commit-msg=) is
+    ignored, because that branch only prepares environments. Note too that
+    the =commitlint= hook declares =stages: [commit-msg]=, but
+    =default_install_hook_types= does not list =commit-msg=, so nothing
+    installs it and it has never run on a commit. Turning it on is a policy
+    decision, not part of this fix.
+
+  - *Dispatcher.* reprobuild's =run_local_hook= will refuse, instead of
+    returning 0, when =<hook>.repro-local= is absent or not executable and
+    the repository's =.pre-commit-config.yaml= installs that stage. It names
+    the fix. A stage that nothing installs stays silent
+    (reprobuild-pm =spec/CLI/hooks.md=, "A chained hook the repository
+    installs is never skipped silently"). It reaches the fleet with the next
+    reprobuild pin.
+
+  - *Existing checkouts.* A checkout keeps its hooks until its dev shell runs
+    the fixed installer. dotfiles =bin/fleet-hook-chains --check= lists the
+    checkouts on a host where a configured stage does not run, and =--apply=
+    runs the fixed installer in each one. It runs in the fleet re-anchor pass,
+    which must come before the pin bump. On nixos-ci-bare-001, before that
+    pass, it found 13 of 44 agent-harbor checkouts (by hooks directory)
+    missing a configured stage. Checkouts whose slots hold prek's wrapper
+    with no dispatcher run their hooks, and are not counted.
 
 * Related
 

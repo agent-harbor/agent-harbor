@@ -16,6 +16,7 @@
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { userEvent, within } from 'storybook/test';
 import { ChannelOnboardingWizard } from './ChannelOnboardingWizard';
 
 // =============================================================================
@@ -55,7 +56,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="relative h-[700px] w-full bg-surface-page">
+      <div class="relative h-screen w-full bg-surface-page">
         <Story />
       </div>
     ),
@@ -98,19 +99,19 @@ export const Step1: Story = {
  */
 export const Step2Slack: Story = {
   render: () => WizardHarness(),
-  // Note: user clicks "Slack" in the Step1 grid to see Step2.
-  // For a direct view, we provide a render that starts at step 1;
-  // click "Slack" to advance.
   args: {
     isOpen: true,
     onClose: () => console.log('Close'),
     onConnect: channel => console.log('Connected:', channel),
   },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(within(canvasElement).getByRole('button', { name: /Slack/ }));
+  },
 };
 
 /**
  * Step 2 - Email configuration form.
- * Same as Step2Slack but user clicks "Email" to see the SMTP fields.
+ * The play function chooses "Email": the SMTP fields.
  */
 export const Step2Email: Story = {
   args: {
@@ -118,18 +119,31 @@ export const Step2Email: Story = {
     onClose: () => console.log('Close'),
     onConnect: channel => console.log('Connected:', channel),
   },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(within(canvasElement).getByRole('button', { name: /Email/ }));
+  },
 };
 
 /**
  * Step 3 - Success confirmation.
  * Shows the checkmark, channel name, and "Done" button.
- * To reach this state, fill out a channel config and click "Connect".
+ * The play function fills a webhook channel and connects it.
  */
 export const Step3Success: Story = {
   args: {
     isOpen: true,
     onClose: () => console.log('Close'),
     onConnect: channel => console.log('Connected:', channel),
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByRole('button', { name: /Webhook/ }));
+    await userEvent.type(canvas.getByPlaceholderText('e.g. Production Alerts'), 'Deploy hooks');
+    await userEvent.type(
+      canvas.getByPlaceholderText('https://api.example.com/webhook'),
+      'https://api.example.com/hooks/deploy',
+    );
+    await userEvent.click(canvas.getByRole('button', { name: 'Connect' }));
   },
 };
 

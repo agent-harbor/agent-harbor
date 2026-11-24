@@ -63,9 +63,9 @@ ah credentials add --service linkedin --credential linkedin-write-oauth --kind o
   `departments/marketing/inbox/wordpress/reads/` (the answer cut at 16 KiB)
   and whole in `ah proposals show <id> --json`. With `access_mode` set to
   `read-only`, WordPress.com is not served at all.
-- The credential status card in the WebUI does not report the state of the
-  executor credentials, so WordPress.com's shows as not reported (an open
-  issue).
+- The credential status card in the WebUI lists the executor credentials
+  beside the session ones, each marked with its role, and shows _Needs Setup_
+  while one is not sealed, `wordpress-com-write-oauth` included.
 - Staging drafts on a CMS (`wordpress.posts.create_draft`,
   `webflow.items.create_draft`) are not offered: whether a staging draft
   needs approval is still to be decided, so the tools are in no tier and are

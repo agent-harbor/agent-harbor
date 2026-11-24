@@ -336,11 +336,11 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       {/* Dropdown — positioned dynamically above or below */}
       <Show when={isOpen()}>
         <ul
-          class={`absolute left-0 right-0 z-50 list-none popup-surface p-0 max-h-[320px] overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
+          class={`absolute left-0 right-0 z-50 list-none popup-surface popup-list max-h-[320px] overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
           role="listbox"
         >
           {/* Filter input */}
-          <li class="sticky top-0 z-10 p-2 bg-surface-overlay border-b border-bdr">
+          <li class="sticky -top-1 z-10 -mx-1 -mt-1 mb-1 p-2 bg-surface-popup border-b border-bdr-subtle">
             <input
               ref={filterInputRef}
               type="text"
@@ -350,7 +350,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                 setHighlightedIndex(0);
               }}
               placeholder="Type to filter..."
-              class="w-full bg-surface-card border border-bdr rounded px-2 py-1 text-[12px] text-primary placeholder-muted outline-none focus:border-brand/50"
+              class="w-full bg-surface-input border border-bdr-interactive rounded-md px-2 py-1 text-[13px] text-primary placeholder-muted outline-none focus:border-brand-primary"
             />
           </li>
 
@@ -363,7 +363,8 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                 <li
                   role="option"
                   aria-selected={model.count > 0}
-                  class={`flex items-center px-3 py-1.5 cursor-pointer transition-colors ${isHighlighted() ? 'bg-brand/10' : model.count > 0 ? 'bg-brand/5' : 'hover:bg-surface-hover'}`}
+                  class={`popup-item cursor-pointer ${model.count > 0 ? 'bg-brand/5' : ''}`}
+                  data-highlighted={isHighlighted() ? '' : undefined}
                   onMouseEnter={() => setHighlightedIndex(index())}
                   onClick={() => {
                     if (model.count > 0) resetModelCount(model);
@@ -399,14 +400,14 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
 
                   {/* Agent/model name — left-aligned text for all items */}
                   <span
-                    class={`text-[13px] font-medium flex-1 ${isArena ? 'text-yellow-400' : isHighlighted() ? 'text-primary' : 'text-secondary'}`}
+                    class={`font-medium flex-1 ${isArena ? 'text-status-warning-text' : 'text-primary'}`}
                   >
                     {model.model.replace(/^⚔\s*/, '')}
                   </span>
 
                   {/* Arena indicator — at end of line for alignment */}
                   <Show when={isArena}>
-                    <span class="text-[10px] text-yellow-500/70 ml-1">arena</span>
+                    <span class="text-[11px] text-status-warning-text ml-1">arena</span>
                   </Show>
 
                   {/* Selected indicator */}

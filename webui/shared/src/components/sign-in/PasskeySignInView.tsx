@@ -16,6 +16,7 @@ import {
   InlineCodeText,
   KeepSignedInCheckbox,
   SIGN_IN_INPUT_CLASS,
+  SIGN_IN_LINK_CLASS,
   SignInButton,
   SignInMessage,
   type SignInNotice,
@@ -57,8 +58,6 @@ export interface PasskeySignInViewProps {
 
 export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
   const waiting = () => (props.waitSeconds ?? 0) > 0;
-  const linkClass =
-    'font-medium text-brand underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60';
   return (
     <SignInShell heading="Sign in with a passkey" context={props.context ?? SIGN_IN_CONTEXT}>
       <Show when={!props.secure}>
@@ -78,7 +77,7 @@ export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
       <Show when={props.bothFactors}>
         <SignInMessage tone="info" role="status">
           This hub requires your password and a passkey.{' '}
-          <a href={props.passwordHref ?? '/auth/password'} class={linkClass}>
+          <a href={props.passwordHref ?? '/auth/password'} class={SIGN_IN_LINK_CLASS}>
             Sign in with your password
           </a>
           , then confirm with your passkey.
@@ -151,7 +150,7 @@ export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
       </Show>
       <Show when={!props.bothFactors && props.passwordOffered}>
         <p class="text-center text-sm text-text-secondary">
-          <a href={props.passwordHref ?? '/auth/password'} class={linkClass}>
+          <a href={props.passwordHref ?? '/auth/password'} class={SIGN_IN_LINK_CLASS}>
             Use a password instead
           </a>
         </p>
