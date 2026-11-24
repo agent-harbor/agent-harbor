@@ -33,15 +33,19 @@ export interface SessionGraphProps {
 // Constants
 // =============================================================================
 
-const ROLE_COLORS: Record<string, string> = {
-  manager: '#c084fc',
-  implementation: '#22d3ee',
-  coordinator: '#fb923c',
-  reviewer: '#4ade80',
-  supervisor: '#facc15',
-  research: '#f472b6',
-  planning: '#93c5fd',
-  unknown: '#6b7280',
+/**
+ * A role's tag: one of the shared status chips (its tone reaches AA in both
+ * themes; the former hex colours stayed pale on white).
+ */
+const ROLE_CHIP: Record<string, string> = {
+  manager: 'chip-queued',
+  implementation: 'chip-active',
+  coordinator: 'chip-warning',
+  reviewer: 'chip-success',
+  supervisor: 'chip-waiting',
+  research: 'chip-error',
+  planning: 'chip-brand',
+  unknown: 'chip-neutral',
 };
 
 const ROLE_ABBR: Record<string, string> = {
@@ -55,13 +59,14 @@ const ROLE_ABBR: Record<string, string> = {
   unknown: '',
 };
 
+/** A status dot's colour: the status tokens (they follow the theme). */
 const STATUS_COLORS: Record<string, string> = {
-  running: '#22d3ee',
-  completed: '#4ade80',
-  failed: '#f87171',
-  cancelled: '#6b7280',
-  queued: '#9ca3af',
-  paused: '#facc15',
+  running: 'var(--status-active)',
+  completed: 'var(--status-success)',
+  failed: 'var(--status-error)',
+  cancelled: 'var(--status-skipped)',
+  queued: 'var(--status-queued)',
+  paused: 'var(--status-paused)',
 };
 
 /** Spine rail X position */
@@ -77,19 +82,18 @@ const FORK_INDENT = FORK_X + 10;
 
 function SessionRow(props: { row: GraphRow; onNavigate: (id: string) => void }): JSX.Element {
   const r = props.row;
-  const roleColor = () => ROLE_COLORS[r.role ?? 'unknown'] ?? ROLE_COLORS['unknown'];
+  const roleChip = () => ROLE_CHIP[r.role ?? 'unknown'] ?? ROLE_CHIP['unknown'];
   const roleAbbr = () => ROLE_ABBR[r.role ?? 'unknown'] ?? '';
-  const statusColor = () => STATUS_COLORS[r.status ?? ''] ?? '#6b7280';
+  const statusColor = () => STATUS_COLORS[r.status ?? ''] ?? 'var(--status-skipped)';
   const isRunning = () => r.status === 'running';
 
+  // The shared popup row (.popup-item: 13 px sans, the hover fill; the current
+  // session is aria-current, with a leading brand bar), indented by the tree.
   return (
     <button
       onClick={() => props.onNavigate(r.segmentIds?.[r.segmentIds.length - 1] ?? r.sessionId ?? '')}
-      class={`
-        relative flex items-center w-full text-left font-mono cursor-pointer
-        transition-colors
-        ${r.isCurrent ? 'bg-cyan-400/10 text-cyan-200' : 'text-secondary hover:bg-surface-hover/30'}
-      `}
+      class="popup-item relative cursor-pointer rounded-none"
+      aria-current={r.isCurrent ? 'true' : undefined}
       style={{
         height: `${ROW_HEIGHT}px`,
         'padding-left': `${r.isForked ? FORK_INDENT : SPINE_X + 10}px`,
@@ -99,69 +103,66 @@ function SessionRow(props: { row: GraphRow; onNavigate: (id: string) => void }):
       data-testid={`graph-node-${r.sessionId}`}
     >
       {/* Current session indicator — left accent bar */}
-      {r.isCurrent && <span class="absolute left-0 top-1 bottom-1 w-[3px] rounded-r bg-cyan-400" />}
+      {r.isCurrent && (
+        <span class="absolute left-0 top-1 bottom-1 w-[3px] rounded-r bg-brand-primary" />
+      )}
 
       {/* Spine rail — always visible for continuity */}
-      <span class="absolute top-0 bottom-0 w-px bg-gray-700" style={{ left: `${SPINE_X}px` }} />
+      <span class="absolute top-0 bottom-0 w-px bg-bdr-subtle" style={{ left: `${SPINE_X}px` }} />
 
       {/* Fork rail — secondary vertical line through fork children */}
       {r.isForked && (
-        <span class="absolute top-0 bottom-0 w-px bg-gray-500" style={{ left: `${FORK_X}px` }} />
+        <span
+          class="absolute top-0 bottom-0 w-px bg-bdr-interactive"
+          style={{ left: `${FORK_X}px` }}
+        />
       )}
 
       {/* Status dot */}
       <span
-        class={`w-2 h-2 rounded-full flex-shrink-0 mr-2 ${isRunning() ? 'animate-pulse' : ''}`}
+        class={`h-2 w-2 flex-shrink-0 rounded-full ${isRunning() ? 'animate-pulse' : ''}`}
         style={{ background: statusColor() }}
       />
 
       {/* Role abbreviation */}
       <Show when={roleAbbr()}>
-        <span class="text-[8px] font-bold w-9 flex-shrink-0" style={{ color: roleColor() }}>
-          {roleAbbr()}
-        </span>
+        <span class={`chip ${roleChip()} min-w-[2.75rem] justify-center`}>{roleAbbr()}</span>
       </Show>
 
       {/* Session name */}
-      <span class={`text-[11px] truncate flex-1 min-w-0 ${r.isCurrent ? 'font-medium' : ''}`}>
+      <span class={`min-w-0 flex-1 truncate ${r.isCurrent ? 'font-medium text-heading' : ''}`}>
         {r.name}
       </span>
 
       {/* Compaction */}
       <Show when={(r.segmentCount ?? 1) > 1}>
-        <span class="text-[8px] px-1 rounded bg-gray-700 text-gray-400 flex-shrink-0 ml-1">
-          ×{r.segmentCount}
-        </span>
+        <span class="chip chip-neutral">×{r.segmentCount}</span>
       </Show>
 
       {/* Merge */}
       <Show when={r.isMerge}>
-        <span class="text-[8px] text-yellow-400/80 flex-shrink-0 ml-1 font-bold">
-          ⟨{r.mergeParentNames?.length}⟩
-        </span>
+        <span class="chip chip-waiting">⟨{r.mergeParentNames?.length}⟩</span>
       </Show>
 
       {/* "Viewing" indicator for current session */}
       <Show when={r.isCurrent}>
-        <span class="text-[7px] text-cyan-400/80 flex-shrink-0 ml-1 uppercase tracking-wider">
-          viewing
-        </span>
+        <span class="popup-item-meta flex-shrink-0">Viewing</span>
       </Show>
     </button>
   );
 }
 
 function ForkMarker(props: { kind: 'start' | 'end'; count?: number }): JSX.Element {
-  const h = 12; // Consistent with design system gap-3
+  const h = 16; // Room for the 11 px "N parallel" label
   const isStart = () => props.kind === 'start';
 
   return (
     <div class="relative" style={{ height: `${h}px` }}>
       {/* Spine rail continues through */}
-      <span class="absolute top-0 bottom-0 w-px bg-gray-700" style={{ left: `${SPINE_X}px` }} />
+      <span class="absolute top-0 bottom-0 w-px bg-bdr-subtle" style={{ left: `${SPINE_X}px` }} />
       {/* Fork rail — runs top-to-bottom for start, only top half for end (terminates) */}
       <span
-        class="absolute w-px bg-gray-500"
+        class="absolute w-px bg-bdr-interactive"
         style={{
           left: `${FORK_X}px`,
           top: '0px',
@@ -170,7 +171,7 @@ function ForkMarker(props: { kind: 'start' | 'end'; count?: number }): JSX.Eleme
       />
       {/* Horizontal connector: spine → fork */}
       <span
-        class="absolute h-px bg-gray-500"
+        class="absolute h-px bg-bdr-interactive"
         style={{
           left: `${SPINE_X}px`,
           width: `${FORK_X - SPINE_X}px`,
@@ -180,7 +181,7 @@ function ForkMarker(props: { kind: 'start' | 'end'; count?: number }): JSX.Eleme
       {/* Label */}
       <Show when={isStart() && props.count}>
         <span
-          class="absolute text-[8px] text-gray-500 font-mono"
+          class="absolute text-[11px] text-muted"
           style={{ left: `${FORK_X + 8}px`, top: '0px', 'line-height': `${h}px` }}
         >
           {props.count} parallel
@@ -318,25 +319,22 @@ export function SessionGraph(props: SessionGraphProps): JSX.Element {
   const isParallel = () => parallel() !== null;
 
   return (
-    <div
-      class="relative bg-surface-page border border-bdr rounded-lg overflow-auto"
-      style={{ 'max-height': '80vh' }}
-      data-testid="session-graph"
-    >
+    <div class="popup-scroll relative" style={{ 'max-height': '70vh' }} data-testid="session-graph">
       {/* Header */}
-      <div class="sticky top-0 z-10 flex items-center justify-between px-3 py-1.5 bg-surface-page border-b border-bdr">
-        <span class="text-[10px] font-bold uppercase tracking-wider text-muted">Session Graph</span>
+      {/* The popups' group label (11 px uppercase), on the popup fill. */}
+      <div class="sticky top-0 z-10 flex items-center justify-between border-b border-bdr-subtle bg-surface-popup pr-1.5">
+        <span class="popup-section-label pb-2">
+          Sessions <span class="tabular-nums">{props.sessions.length}</span>
+        </span>
         <div class="flex items-center gap-2">
-          <span class="text-[10px] text-muted font-mono">{props.sessions.length}</span>
           <Show when={isParallel()}>
-            <span class="text-[8px] px-1 rounded bg-yellow-500/15 text-yellow-400">
-              {parallel()!.branches.length} parallel
-            </span>
+            <span class="chip chip-waiting">{parallel()!.branches.length} parallel</span>
           </Show>
           <Show when={props.onClose}>
             <button
               onClick={() => props.onClose?.()}
-              class="text-muted hover:text-primary text-xs cursor-pointer px-1 rounded hover:bg-surface-hover transition-colors"
+              class="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-xs text-muted transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+              aria-label="Close"
             >
               ✕
             </button>
@@ -353,15 +351,13 @@ export function SessionGraph(props: SessionGraphProps): JSX.Element {
         />
 
         {/* Side-by-side branches */}
-        <div class="flex border-t border-bdr">
+        <div class="flex border-t border-bdr-subtle">
           <For each={parallel()!.branches}>
             {(branch, idx) => (
-              <div class={`flex-1 min-w-0 ${idx() > 0 ? 'border-l border-bdr' : ''}`}>
+              <div class={`flex-1 min-w-0 ${idx() > 0 ? 'border-l border-bdr-subtle' : ''}`}>
                 {/* Branch header */}
-                <div class="px-2 py-1 border-b border-white/[0.04]">
-                  <span class="text-[9px] font-bold text-muted uppercase tracking-wider">
-                    {branch.root.name}
-                  </span>
+                <div class="popup-section-label truncate border-b border-bdr-subtle pb-1.5">
+                  {branch.root.name}
                 </div>
                 {/* Branch graph */}
                 <GraphRows
