@@ -5,16 +5,30 @@
  * Tenant portal page stories (WTA-AREQ5): each renders the production page
  * View the `/portal` routes render, in the portal layout's frame (the app
  * shell and the section tabs, `portal-admin-layouts.tsx`) over the stand-in
- * portal API (`stand-ins/portal.ts`) on a hosted deployment.
+ * portal API (`stand-ins/portal.ts`) on a hosted deployment. The billing,
+ * subscription, executors, usage, team and organization pages are the
+ * platform's, through the platform-contract seam, over
+ * `stand-ins/portal-platform.ts`: in a checkout without the platform
+ * submodule they show the contract's notice.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
+import { BillingPageView } from '../../pages/portal/BillingPageView';
+import { createBillingPageVM } from '../../pages/portal/billing-page-vm';
 import { PortalApiKeysPageView } from '../../pages/portal/PortalApiKeysPageView';
 import { PortalDashboardPageView } from '../../pages/portal/PortalDashboardPageView';
 import { PortalDocsPageView } from '../../pages/portal/PortalDocsPageView';
 import { PortalSupportPageView } from '../../pages/portal/PortalSupportPageView';
+import { standInServices } from '../../stand-ins';
+import {
+  STAND_IN_ORG_ID,
+  createStandInPortalPlatformServices,
+} from '../../stand-ins/portal-platform';
 import { PortalPageLayout } from '../portal-admin-layouts';
+
+/** The portal platform pages' stand-in services under the selected network profile. */
+const platform = () => standInServices(createStandInPortalPlatformServices());
 
 const meta = {
   title: 'Pages/Portal',
@@ -57,6 +71,34 @@ export const Support: Story = {
   render: () => (
     <PortalPageLayout activeNav="Support">
       <PortalSupportPageView />
+    </PortalPageLayout>
+  ),
+};
+
+/** Billing & invoices: two paid invoices, this period's charges, two cards. */
+export const Billing: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Invoices">
+      <BillingPageView
+        vm={createBillingPageVM(platform(), {
+          orgId: () => STAND_IN_ORG_ID,
+          stripePublishableKey: () => undefined,
+        })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** A viewer in no organization: the page says so. */
+export const BillingNoOrganization: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Invoices">
+      <BillingPageView
+        vm={createBillingPageVM(platform(), {
+          orgId: () => '',
+          stripePublishableKey: () => undefined,
+        })}
+      />
     </PortalPageLayout>
   ),
 };

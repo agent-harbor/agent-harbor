@@ -1,0 +1,19 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * What the portal's platform pages (billing, subscription, executors, usage,
+ * team, organization settings, the commercial marketplace) are given
+ * (WTA-AREQ4): the calls each commercial page makes behind its
+ * `@agent-harbor/platform-contract/*` seam, and Stripe's card entry. The live
+ * set is the REST client and `lib/stripe`; a story or test supplies stand-ins
+ * (`stand-ins/portal-platform.ts`).
+ */
+
+import type { BillingApi, StripeLoader } from '@agent-harbor/platform-contract/billing';
+
+export interface PortalPlatformServices {
+  billing: BillingApi;
+  /** Stripe card entry for the deployment's publishable key; absent when Stripe is unconfigured. */
+  stripeLoader: (publishableKey: string | undefined) => StripeLoader | undefined;
+}

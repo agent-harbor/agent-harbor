@@ -26,6 +26,7 @@ import * as plan from '../pages/Plan.stories';
 import * as scheduledTasks from '../pages/ScheduledTasks.stories';
 import * as sessionAnalytics from '../pages/SessionAnalytics.stories';
 import * as signIn from '../pages/SignIn.stories';
+import * as portal from '../pages/Portal.stories';
 import * as sharedSession from '../pages/SharedSession.stories';
 
 afterEach(() => {
@@ -59,6 +60,7 @@ const files: [string, Record<string, unknown>, string][] = [
     scheduledTasks,
     '[data-testid="scheduled-tasks-list"], [data-testid="scheduled-task-detail"]',
   ],
+  ['portal', portal, '[data-testid="app-shell-page"] h1, [data-testid="app-shell-page"] h2'],
   [
     'session analytics',
     sessionAnalytics,
