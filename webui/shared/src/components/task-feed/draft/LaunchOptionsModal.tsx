@@ -18,6 +18,7 @@ import {
 } from '../../../viewmodel/account-picker-vm.js';
 import { AccountPickerDialog } from '../../common/AccountPickerDialog.js';
 import { Modal } from '../../common/Modal.js';
+import { Switch } from '../../common/Switch.js';
 import { buildOptionsForm } from '@agent-harbor/rest-client';
 import type {
   AccountPickerItems,
@@ -535,7 +536,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                   value={options().withDesktopName}
                   onInput={e => updateOption('withDesktopName', e.currentTarget.value)}
                   placeholder="auto"
-                  class="w-36 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                  class="w-36 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
                 />
               </div>
               <ToggleOption
@@ -563,7 +564,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                         aria-haspopup="dialog"
                         aria-label={`${accountLabels()[index()]}: ${accountChoiceLabel(entry.choice)}`}
                         onClick={() => openAccountPicker(index())}
-                        class="w-44 truncate rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-left text-sm text-primary hover:border-brand/50 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                        class="w-44 truncate rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-left text-sm text-primary hover:border-brand/50 focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
                       >
                         {accountChoiceLabel(entry.choice)}
                       </button>
@@ -585,7 +586,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                     aria-label="Run on"
                     value={options().fleetServer}
                     onChange={e => chooseFleetServer(e.currentTarget.value)}
-                    class="w-44 appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                    class="w-48 py-1.5 pl-3 text-sm"
                   >
                     <option value="">This machine</option>
                     <For each={fleetServers()}>
@@ -607,7 +608,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                       aria-label="Executor"
                       value={options().fleetExecutor}
                       onChange={e => updateOption('fleetExecutor', e.currentTarget.value)}
-                      class="w-44 appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                      class="w-48 py-1.5 pl-3 text-sm"
                     >
                       <option value="">Server's choice</option>
                       <For each={fleetExecutors() ?? []}>
@@ -630,7 +631,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                       value={requiresText()}
                       onInput={e => setRequiresText(e.currentTarget.value)}
                       placeholder="os.linux, gpu.cuda"
-                      class="w-44 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                      class="w-44 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
                     />
                   </div>
                 </Show>
@@ -657,18 +658,12 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                     <div class="space-y-2">
                       <div class="flex items-center justify-between">
                         <span class="text-sm text-primary">{extra.title ?? extra.name}</span>
-                        <div
-                          data-testid={`extra-toggle-${extra.name}`}
-                          role="switch"
-                          aria-checked={extraEnabled(extra)}
-                          aria-label={extra.title ?? extra.name}
-                          class={`flex h-5 w-9 cursor-pointer items-center rounded-full px-0.5 transition-colors ${extraEnabled(extra) ? 'bg-brand/60' : 'bg-surface-hover'}`}
-                          onClick={() => setExtraEnabled(extra, !extraEnabled(extra))}
-                        >
-                          <div
-                            class={`h-4 w-4 rounded-full transition-transform ${extraEnabled(extra) ? 'translate-x-4 bg-brand' : 'translate-x-0 bg-secondary'}`}
-                          />
-                        </div>
+                        <Switch
+                          testId={`extra-toggle-${extra.name}`}
+                          checked={extraEnabled(extra)}
+                          label={extra.title ?? extra.name}
+                          onChange={on => setExtraEnabled(extra, on)}
+                        />
                       </div>
                       {/* EX13 schema-driven per-task option overrides, shown
                               only while the Extra is enabled for this task. */}
@@ -691,7 +686,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                                       onInput={e =>
                                         setExtraOption(extra, field.key, e.currentTarget.value)
                                       }
-                                      class="w-36 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                                      class="w-36 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
                                     />
                                   }
                                 >
@@ -706,7 +701,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                                     onChange={e =>
                                       setExtraOption(extra, field.key, e.currentTarget.value)
                                     }
-                                    class="w-36 appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                                    class="w-36 py-1.5 pl-3 text-sm"
                                   >
                                     <For each={field.choices ?? []}>
                                       {choice => <option value={choice}>{choice}</option>}
@@ -801,51 +796,28 @@ function SelectOption(props: {
   testId?: string;
 }) {
   return (
-    <div class="flex items-center justify-between">
+    <div class="flex items-center justify-between gap-3">
       <span class="text-sm text-primary">{props.label}</span>
-      <div class="relative">
-        <select
-          aria-label={props.label}
-          data-testid={props.testId}
-          value={props.value}
-          onChange={e => props.onChange(e.currentTarget.value)}
-          class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer"
-        >
-          <For each={props.options}>
-            {(opt, i) => <option value={opt}>{props.labels[i()]}</option>}
-          </For>
-        </select>
-        <svg
-          class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-          aria-hidden="true"
-        >
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            stroke-width="2"
-            d="M19 9l-7 7-7-7"
-          />
-        </svg>
-      </div>
+      <select
+        aria-label={props.label}
+        data-testid={props.testId}
+        value={props.value}
+        onChange={e => props.onChange(e.currentTarget.value)}
+        class="w-48 py-1.5 pl-3 text-sm"
+      >
+        <For each={props.options}>
+          {(opt, i) => <option value={opt}>{props.labels[i()]}</option>}
+        </For>
+      </select>
     </div>
   );
 }
 
 function ToggleOption(props: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
   return (
-    <div class="flex items-center justify-between">
+    <div class="flex items-center justify-between gap-3">
       <span class="text-sm text-primary">{props.label}</span>
-      <div
-        class={`flex h-5 w-9 cursor-pointer items-center rounded-full px-0.5 transition-colors ${props.checked ? 'bg-brand/60' : 'bg-surface-hover'}`}
-        onClick={() => props.onChange(!props.checked)}
-      >
-        <div
-          class={`h-4 w-4 rounded-full transition-transform ${props.checked ? 'translate-x-4 bg-brand' : 'translate-x-0 bg-secondary'}`}
-        />
-      </div>
+      <Switch checked={props.checked} label={props.label} onChange={props.onChange} />
     </div>
   );
 }

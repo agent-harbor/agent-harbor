@@ -670,6 +670,10 @@ select:not([multiple], [size]) {
   background-size: 0.875rem;
   cursor: pointer;
 }
+/* A call site that draws its own chevron icon after the select keeps it. */
+select:has(+ svg) {
+  background-image: none;
+}
 select:not([multiple], [size]):hover:not(:disabled) {
   border-color: color-mix(in oklab, var(--border-interactive) 60%, var(--text-primary));
 }
