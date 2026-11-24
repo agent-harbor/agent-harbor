@@ -335,7 +335,11 @@ describe('the left sidebar', () => {
     fireEvent.click(initiativePie);
     const viewer = await screen.findByTestId('task-progress-viewer');
     await waitFor(() => expect(viewer.textContent).toContain('Inbox Prioritization'));
+    // An anchored popup, not a modal: a click inside keeps it, one outside closes it.
+    fireEvent.pointerDown(viewer);
     fireEvent.click(viewer);
+    expect(screen.getByTestId('task-progress-viewer')).toBe(viewer);
+    fireEvent.pointerDown(document.body);
     expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
 
     const sessionPie = row('sess-inbox')!.querySelector('button[aria-label]')!;
