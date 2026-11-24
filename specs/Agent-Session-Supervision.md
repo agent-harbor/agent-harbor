@@ -616,10 +616,17 @@ A deliberate stop is decided by its stop record (SS-6), before any of these.
 **Implementation.** The evidence classes and the classification are
 `RecoveryEvidence` and `classify_termination` in
 `crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`; the
-cgroup reader is `crates/ah-session-supervision/src/oom_evidence.rs`. No
-production path reads a session's cgroup, a kernel record, a service result or
-a Job Object notification yet, and production OOM evidence collection is not
-yet assigned to a milestone.
+cgroup reader is `crates/ah-session-supervision/src/oom_evidence.rs`. Collection
+is milestone M4's on Linux, M4w's for the Job Object and M4m's on macOS. On
+Linux, `crates/ah-session-supervision/src/session_oom.rs` takes the baseline of
+the session cgroup that the containment controller
+(`crates/ah-proc-contain/src/linux/session.rs`) creates, before the execution
+starts, reads it again when the execution ends or is lost, and, only when a
+counter moved, reads the kernel's `oom-kill:` record for that cgroup from
+`/dev/kmsg` or the system journal, where this user may read either. A session
+cgroup is not a systemd unit, so no service result applies to it. No launch
+path starts its executions through that controller yet, and no path reads a
+Job Object notification.
 
 Recovery messages are system-authored instructions, not anonymous user input.
 They carry a stable instruction identity, cause, recovery generation, and

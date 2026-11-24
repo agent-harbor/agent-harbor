@@ -18,6 +18,8 @@ pub mod recovery_instruction_text;
 pub mod recovery_registry_report;
 pub mod requirements;
 pub mod runtime;
+#[cfg(target_os = "linux")]
+pub mod session_oom;
 
 pub use canonical_launch::{
     CanonicalLaunchIntent, CanonicalLaunchPolicyInputs, WORKSPACE_BINDING_SETTING, WORKSPACE_BOUND,

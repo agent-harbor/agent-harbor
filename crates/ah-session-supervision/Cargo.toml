@@ -46,3 +46,5 @@ path = "src/bin/capabilities.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ah-proc-contain = { workspace = true }
+# `session_oom` reads CLOCK_MONOTONIC and opens /dev/kmsg non-blocking.
+libc = { workspace = true }

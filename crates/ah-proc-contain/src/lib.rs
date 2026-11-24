@@ -185,6 +185,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod bounded_output;
+mod command_rebuild;
+pub mod contract;
 pub mod error;
 pub mod id;
 pub mod launch_secrets;
