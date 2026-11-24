@@ -33,6 +33,12 @@ use ah_cli::daemon::{DaemonPidFile, read_pid_file_opt};
 use ah_process_output::ReliableOutput;
 use ah_server::exec_handover::{ExecStage, read_exec_record};
 
+#[path = "common/in_place_handover.rs"]
+mod in_place_handover;
+#[cfg(target_os = "macos")]
+use in_place_handover::warm;
+use in_place_handover::{canonical, identity_executable};
+
 struct Env {
     root: PathBuf,
     pid_file: PathBuf,
@@ -69,7 +75,7 @@ impl Env {
         }
         let log_path = root.join(format!("{test_name}.log"));
         let log = std::fs::File::create(&log_path).expect("log");
-        let bundle_bin = root.join("Agent Harbor.app/Contents/Resources/cli/ah");
+        let bundle_bin = in_place_handover::bundle_daemon_bin(&root);
         let env = Self {
             pid_file: root.join("ah-home").join("server.pid"),
             control_sock: root.join("run").join("ctl.sock"),
@@ -87,13 +93,7 @@ impl Env {
     /// Install this build's `ah` as the bundle's daemon binary: a new file
     /// renamed over the path, as an app update replaces it.
     fn update_bundle_in_place(&self) {
-        use std::os::unix::fs::PermissionsExt as _;
-        let ah = assert_cmd::cargo::cargo_bin!("ah");
-        std::fs::create_dir_all(self.bundle_bin.parent().expect("parent")).expect("bundle");
-        let staging = self.bundle_bin.with_file_name("ah.staging");
-        std::fs::copy(ah, &staging).expect("copy ah into the bundle");
-        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        std::fs::rename(&staging, &self.bundle_bin).expect("install into the bundle");
+        in_place_handover::update_bundle_in_place(&self.bundle_bin);
     }
 
     fn command(&self, program: &Path) -> Command {
@@ -206,22 +206,12 @@ impl Env {
     #[cfg(target_os = "macos")]
     fn activate_bundle(&mut self, daemon_bin: &Path, installed_dir: &Path) -> std::process::Output {
         let mut cmd = self.command(assert_cmd::cargo::cargo_bin!("ah"));
-        cmd.args([
-            "server",
-            "activate-installed-version",
-            "--storage-mode",
-            "external-immutable",
-            "--runtime-channel",
-            "test",
-        ])
-        .arg("--installed-version-dir")
-        .arg(installed_dir)
-        .arg("--daemon-bin")
-        .arg(daemon_bin)
-        .arg("--activation-store")
-        .arg(&self.activation_store)
-        .arg("--pid-file")
-        .arg(&self.pid_file)
+        cmd.args(in_place_handover::activation_args(
+            daemon_bin,
+            installed_dir,
+            &self.activation_store,
+            &self.pid_file,
+        ))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
         let output = cmd.reliable_output().expect("run the activation");
@@ -252,6 +242,10 @@ struct Seen {
     control_ok: usize,
     rest_ok: usize,
     errors: Vec<String>,
+    /// The longest a request waited for its answer (connect to answer), by
+    /// client.
+    slowest_control: Duration,
+    slowest_rest: Duration,
 }
 
 /// Clients connecting to the control socket (one request each) and to the
@@ -275,6 +269,7 @@ impl Clients {
                     .build()
                     .expect("runtime");
                 while !stop.load(Ordering::SeqCst) {
+                    let began = Instant::now();
                     let answer = runtime.block_on(async {
                         let mut stream =
                             tokio::time::timeout(Duration::from_secs(30), ah_ipc::connect(&sock))
@@ -296,7 +291,9 @@ impl Clients {
                             Ok(_) => Ok(()),
                         }
                     });
+                    let took = began.elapsed();
                     let mut seen = seen.lock().unwrap();
+                    seen.slowest_control = seen.slowest_control.max(took);
                     match answer {
                         Ok(()) => seen.control_ok += 1,
                         Err(e) => seen.errors.push(e),
@@ -308,6 +305,7 @@ impl Clients {
             let (stop, seen) = (stop.clone(), seen.clone());
             threads.push(std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
+                    let began = Instant::now();
                     let answer = (|| -> Result<(), String> {
                         let mut stream = std::net::TcpStream::connect(("127.0.0.1", rest_port))
                             .map_err(|e| format!("rest connect: {e} ({:?})", e.kind()))?;
@@ -329,7 +327,9 @@ impl Clients {
                             Err(format!("rest answer {status:?}"))
                         }
                     })();
+                    let took = began.elapsed();
                     let mut seen = seen.lock().unwrap();
+                    seen.slowest_rest = seen.slowest_rest.max(took);
                     match answer {
                         Ok(()) => seen.rest_ok += 1,
                         Err(e) => seen.errors.push(e),
@@ -514,6 +514,12 @@ fn macos_activation_of_an_activation_store_build_is_refused_naming_the_operator_
     )
     .expect("copy");
     let root = staged.commit().expect("commit");
+    // The activation runs the target's `--version` (15 s bound) before it
+    // decides; the first exec of this freshly copied debug build can take
+    // longer than that on a loaded Mac (its first-launch assessment), which
+    // an installed, signed build has had at install. Pay it here, as the
+    // test of the non-bundle daemon does.
+    warm(&root.join("bin/ah"));
     let output = env.activate_bundle(&root.join("bin/ah"), &root);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{}", env.hint());
@@ -534,50 +540,6 @@ fn macos_activation_of_an_activation_store_build_is_refused_naming_the_operator_
         "no request was written"
     );
     let _ = std::fs::remove_dir_all(&env.root);
-}
-
-/// Run a freshly copied `ah` once (`--version`), waiting as long as it takes
-/// (up to 5 minutes): a loaded macOS host can take more than a minute to
-/// start a new binary the first time (its first-launch assessment), longer
-/// than the 15 s the activation gives the target's `--version`.
-fn warm(path: &Path) {
-    let mut child = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap_or_else(|error| panic!("start {}: {error}", path.display()));
-    let deadline = Instant::now() + Duration::from_secs(300);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                assert!(status.success(), "{} --version: {status}", path.display());
-                return;
-            }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                panic!(
-                    "{} --version did not finish within 5 minutes",
-                    path.display()
-                );
-            }
-        }
-    }
-}
-
-/// The executable a daemon's PID file identifies it by (`AH_BIN`, else its
-/// running executable): the program the sessions it starts run. The identity
-/// holds the canonical path (`/tmp` is `/private/tmp` on macOS).
-fn identity_executable(pf: &DaemonPidFile) -> PathBuf {
-    ah_server::current_build::payload_identity_executable(&pf.version)
-        .unwrap_or_else(|| panic!("no executable in the identity {:?}", pf.version))
-}
-
-/// `path`, canonical (as identities record it), or as given when it is gone.
-fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Defects 1 and 2 of the AQ7 review on the real daemon. After a new build
@@ -764,6 +726,434 @@ fn macos_activation_of_an_activation_store_build_hands_over_a_non_bundle_daemon(
     assert_eq!(after.pid, pid, "handed over in place; {}", env.hint());
     let record = read_exec_record(&env.pid_file).expect("record");
     assert_eq!(record.stage, ExecStage::Serving, "{}", env.hint());
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+/// How long a client connected across an in-place exec may wait for its
+/// answer: the drain, the exec and the new image's startup up to its accept
+/// loops, with the slow startup steps (the VM launchers' probes, the
+/// sandbox-job manager) deferred. Measured on a loaded macOS host (load 20 to
+/// 35) with the deferral: see the AQ7 entry of the milestone and
+/// `specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)", "Answering
+/// first". It stays below the 15 s the forced-slow `tart --version` probe
+/// alone costs, so a start that waits for that probe again fails.
+const ANSWER_FIRST_BOUND: Duration = Duration::from_secs(12);
+
+/// The startup-step timings of every daemon image in `daemon_log`, one line
+/// each (`<time> <message> step=… elapsed_ms=…`), for the test's log.
+fn startup_step_timings(daemon_log: &Path) -> String {
+    let raw = std::fs::read_to_string(daemon_log).unwrap_or_default();
+    let mut out = String::new();
+    for line in raw.lines() {
+        // Strip the ANSI colours of the log's text format.
+        let mut plain = String::with_capacity(line.len());
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                plain.push(c);
+            }
+        }
+        if [
+            "startup step",
+            "startup complete",
+            "how this daemon image started",
+            "draining before the exec",
+            "no request in flight",
+        ]
+        .iter()
+        .any(|needle| plain.contains(needle))
+        {
+            out.push_str(&plain);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Task 2 of the AQ7 review: the image started by an in-place exec answers
+/// first. With `tart --version` forced slow (a fake `tart` on the daemon's
+/// `PATH` that never answers, so its probe costs its full 15 s timeout),
+/// clients looping on the control socket and the REST listener across the
+/// exec each get their answer within [`ANSWER_FIRST_BOUND`]: the new image
+/// adopts its listeners and serves before the slow steps finish, which run in
+/// the background. The per-step timings of both images go to the test's log.
+#[test]
+fn the_exec_d_image_answers_before_its_slow_startup_steps_finish() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut env = Env::new("the_exec_d_image_answers_before_its_slow_startup_steps_finish");
+    let slow_tools = env.root.join("slow-tools");
+    std::fs::create_dir_all(&slow_tools).expect("dir");
+    let tart = slow_tools.join("tart");
+    std::fs::write(&tart, "#!/bin/sh\nexec sleep 600\n").expect("fake tart");
+    std::fs::set_permissions(&tart, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = format!(
+        "{}:{}",
+        slow_tools.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let daemon = env.start_daemon(&[
+        ("PATH", path.as_str()),
+        // The loaded host's new image may take minutes without the deferral;
+        // the hand-over must not fall back for that.
+        ("AH_DAEMON_EXEC_READY_TIMEOUT_SECS", "600"),
+    ]);
+    let pid = daemon.child.id();
+    let before = env.wait_for_pid_file(Duration::from_secs(5), |pf| pf.pid == pid);
+    let rest_port = before.rest.as_ref().expect("REST endpoint").port;
+    let clients = Clients::start(&env.control_sock, rest_port);
+    clients.run_on(5);
+    let warmed_up = {
+        let seen = clients.seen.lock().unwrap();
+        (seen.slowest_control, seen.slowest_rest)
+    };
+    {
+        // Only what crosses the exec counts.
+        let mut seen = clients.seen.lock().unwrap();
+        seen.slowest_control = Duration::ZERO;
+        seen.slowest_rest = Duration::ZERO;
+    }
+    env.update_bundle_in_place();
+    #[cfg(target_os = "macos")]
+    warm(&env.bundle_bin);
+    let outcome = hand_over(&mut env, pid);
+    env.log(format!("outcome: {outcome:?}"));
+    let after = env.wait_for_pid_file(Duration::from_secs(300), |pf| {
+        pf.pid == pid && pf.started_at != before.started_at
+    });
+    clients.run_on(10);
+    let seen = clients.finish();
+    let timings = startup_step_timings(&env.daemon_log);
+    env.log(format!(
+        "before the exec, slowest answers: control {:?}, rest {:?}",
+        warmed_up.0, warmed_up.1
+    ));
+    env.log(format!(
+        "across the exec: control ok {}, rest ok {}, slowest control {:?}, slowest rest {:?}, errors {:?}",
+        seen.control_ok, seen.rest_ok, seen.slowest_control, seen.slowest_rest, seen.errors
+    ));
+    env.log(format!("startup steps of both images:\n{timings}"));
+    assert!(outcome.is_ok(), "{outcome:?}; {}", env.hint());
+    assert_eq!(after.pid, pid, "{}", env.hint());
+    assert!(
+        seen.errors.is_empty(),
+        "a client was refused or cut: {:?}; {}",
+        seen.errors,
+        env.hint()
+    );
+    assert!(
+        seen.slowest_control <= ANSWER_FIRST_BOUND && seen.slowest_rest <= ANSWER_FIRST_BOUND,
+        "a client waited longer than {ANSWER_FIRST_BOUND:?} for its answer across the exec \
+         (control {:?}, rest {:?}): the new image answered only after its slow startup steps; {}",
+        seen.slowest_control,
+        seen.slowest_rest,
+        env.hint()
+    );
+    let mut daemon = daemon;
+    assert!(
+        matches!(daemon.child.try_wait(), Ok(None)),
+        "{}",
+        env.hint()
+    );
+    drop(daemon);
+    // The log, with the measured timings, outlives the test's root (and the
+    // test-suite wrapper's temporary directory) where the crate's test logs
+    // are kept.
+    let kept_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/daemon_exec_in_place");
+    let _ = std::fs::create_dir_all(&kept_dir);
+    let _ = std::fs::copy(
+        &env.log_path,
+        kept_dir.join(format!(
+            "the_exec_d_image_answers_before_its_slow_startup_steps_finish-{}.log",
+            std::process::id()
+        )),
+    );
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+/// The environment a running process of this user was started with
+/// (`ps -E`, which reads it from the kernel: for an exec'd image, the
+/// environment of that exec), as ` KEY=VALUE` words after its command.
+#[cfg(target_os = "macos")]
+fn process_environment(pid: u32) -> String {
+    let output = Command::new("/bin/ps")
+        .args(["-wwE", "-o", "command=", "-p"])
+        .arg(pid.to_string())
+        .stdin(Stdio::null())
+        .reliable_output()
+        .expect("run ps");
+    format!(" {}", String::from_utf8_lossy(&output.stdout).trim_end())
+}
+
+/// The environment of the image exec'd in place
+/// (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)", "The new
+/// image's environment"): it is the daemon's own, not the coordinator's. Its
+/// `PATH` is the one the daemon ran with (OD-18 of `specs/Live-Upgrades.md`:
+/// the hand-over leaves the host-tool fingerprint of its identity as it was),
+/// even though the activation ran with another `PATH`; only what names the
+/// build it now runs, the installed-version directory (`AH_RUNTIME_ROOT`) and
+/// the store (`AH_ACTIVATION_STORE`), is replaced, by the values the
+/// activation wrote into the private request file; and the old image's
+/// payload stamp is not carried.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_exec_d_image_runs_with_the_daemons_environment_and_the_published_runtime_root() {
+    let mut env = Env::new(
+        "the_exec_d_image_runs_with_the_daemons_environment_and_the_published_runtime_root",
+    );
+    let daemon_tools = env.root.join("daemon-tools");
+    let coordinator_tools = env.root.join("coordinator-tools");
+    let old_root = env.root.join("old-runtime-root");
+    for dir in [&daemon_tools, &coordinator_tools, &old_root] {
+        std::fs::create_dir_all(dir).expect("dir");
+    }
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let daemon_path = format!("{}:{base_path}", daemon_tools.display());
+    let coordinator_path = format!("{}:{base_path}", coordinator_tools.display());
+    let old_root_text = old_root.to_string_lossy().into_owned();
+    let old_store = env.root.join("old-store").to_string_lossy().into_owned();
+    let daemon = env.start_daemon(&[
+        ("PATH", daemon_path.as_str()),
+        ("AH_RUNTIME_ROOT", old_root_text.as_str()),
+        ("AH_ACTIVATION_STORE", old_store.as_str()),
+        ("AH_DAEMON_PAYLOAD_VERSION", "stamped-by-the-spawner"),
+    ]);
+    let pid = daemon.child.id();
+    let before = env.wait_for_pid_file(Duration::from_secs(5), |pf| pf.pid == pid);
+    let before_env = process_environment(pid);
+    env.log(format!("before: {before:?}\nenvironment: {before_env}"));
+    assert!(
+        before_env.contains(&format!(" PATH={daemon_path}")),
+        "the daemon runs with its own PATH: {before_env}; {}",
+        env.hint()
+    );
+
+    env.update_bundle_in_place();
+    warm(&env.bundle_bin);
+    let installed_dir = env.bundle_bin.parent().expect("cli dir").to_path_buf();
+    let mut cmd = env.command(assert_cmd::cargo::cargo_bin!("ah"));
+    cmd.args(in_place_handover::bundle_activation_args(
+        &env.bundle_bin,
+        &env.activation_store,
+        &env.pid_file,
+    ))
+    .env("PATH", &coordinator_path)
+    .env("AH_RUNTIME_ROOT", env.root.join("coordinator-root"))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let output = cmd.reliable_output().expect("run the activation");
+    env.log(format!(
+        "activation: {:?}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    assert!(output.status.success(), "{}", env.hint());
+    let after = env.wait_for_pid_file(Duration::from_secs(300), |pf| {
+        pf.pid == pid && pf.started_at != before.started_at
+    });
+    let after_env = process_environment(pid);
+    env.log(format!("after: {after:?}\nenvironment: {after_env}"));
+    assert!(
+        after_env.contains(&format!(" PATH={daemon_path}")),
+        "the exec'd image runs with the daemon's PATH, not the activation's: {after_env}; {}",
+        env.hint()
+    );
+    assert!(
+        !after_env.contains(&coordinator_tools.to_string_lossy().into_owned()),
+        "nothing of the activation's environment reaches the exec'd image: {after_env}; {}",
+        env.hint()
+    );
+    assert!(
+        after_env.contains(&format!(" AH_RUNTIME_ROOT={}", installed_dir.display())),
+        "the runtime root is the installed version the activation published: {after_env}; {}",
+        env.hint()
+    );
+    assert!(
+        after_env.contains(&format!(
+            " AH_ACTIVATION_STORE={}",
+            env.activation_store.display()
+        )),
+        "the store is the one the activation published: {after_env}; {}",
+        env.hint()
+    );
+    assert!(
+        !after_env.contains("AH_DAEMON_PAYLOAD_VERSION="),
+        "the old image's payload stamp is not carried: {after_env}; {}",
+        env.hint()
+    );
+    // The identity's host-tool fingerprint follows the daemon's PATH, so the
+    // hand-over alone leaves it as the daemon's own build would compute it.
+    let tools = |version: &str| version.split_once("|runtime-tools:").map(|(_, t)| t.to_string());
+    assert!(
+        tools(&after.version).is_some(),
+        "the exec'd image publishes its computed identity: {:?}; {}",
+        after.version,
+        env.hint()
+    );
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+/// The schema of the daemon database at `path`: its tables and the
+/// migrations recorded as applied, one line each.
+fn schema_fingerprint(path: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
+    conn.busy_timeout(Duration::from_secs(30)).expect("busy timeout");
+    let mut rows = Vec::new();
+    for (label, sql) in [
+        (
+            "table",
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+        ),
+        (
+            "migration",
+            "SELECT CAST(version AS TEXT) FROM ah_schema_migrations ORDER BY version",
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql).expect("prepare");
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query")
+            .map(|row| row.expect("row"));
+        rows.extend(names.map(|name| format!("{label}: {name}")));
+    }
+    rows
+}
+
+/// `GET <path>` on the daemon's REST listener: the status line.
+fn rest_status(port: u16, path: &str) -> String {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write");
+    let mut status = String::new();
+    BufReader::new(stream).read_line(&mut status).expect("read");
+    status.trim_end().to_string()
+}
+
+/// Behaviour 6 of the AQ7 review: a fallback finds the database as the
+/// previous build left it (`specs/Daemon-Hot-Upgrades.md` § "In-place
+/// hand-over (macOS)", step 6, "The database"; DBISO-AREQ1). The new build
+/// owes one more migration than the previous one (the test hook
+/// `AH_TEST_EXEC_HANDOVER_EXTRA_MIGRATION`, honoured by the image started as
+/// the new build only) and fails to start after it has opened its databases.
+/// After the fallback the schema is exactly what it was (the same tables, the
+/// same migrations recorded) and the previous build serves from the database.
+/// A later hand-over to a build that starts applies the migration, after its
+/// commit.
+#[test]
+fn a_fallback_finds_the_database_as_the_previous_build_left_it() {
+    let mut env = Env::new("a_fallback_finds_the_database_as_the_previous_build_left_it");
+    let fault = env.root.join("fault");
+    let fault_env = format!("file:{}", fault.display());
+    let db = env.root.join("ah-home").join("daemon.sqlite");
+    let extra = format!(
+        "table: {}",
+        ah_local_db::connection::deferred_migrations::TEST_EXTRA_MIGRATION_TABLE
+    );
+    let daemon = env.start_daemon(&[
+        (ah_server::exec_handover::TEST_FAULT_ENV, fault_env.as_str()),
+        (ah_server::exec_handover::TEST_EXTRA_MIGRATION_ENV, "1"),
+        ("AH_DAEMON_EXEC_READY_TIMEOUT_SECS", "600"),
+    ]);
+    let pid = daemon.child.id();
+    let before = env.wait_for_pid_file(Duration::from_secs(5), |pf| pf.pid == pid);
+    let schema_before = schema_fingerprint(&db);
+    env.log(format!("schema before: {schema_before:#?}"));
+    assert!(
+        schema_before.iter().any(|row| row.starts_with("migration: ")),
+        "{}",
+        env.hint()
+    );
+    assert!(!schema_before.contains(&extra), "{}", env.hint());
+
+    std::fs::write(&fault, "fail-startup").expect("fault");
+    env.update_bundle_in_place();
+    #[cfg(target_os = "macos")]
+    warm(&env.bundle_bin);
+    let outcome = hand_over(&mut env, pid);
+    env.log(format!("hand-over with a failing new build: {outcome:?}"));
+    let error = outcome.expect_err("the new build fails and the previous build runs again");
+    assert!(
+        error.contains("previous build was run again in place"),
+        "{error}; {}",
+        env.hint()
+    );
+    let after = env.wait_for_pid_file(Duration::from_secs(300), |pf| {
+        pf.pid == pid && pf.started_at != before.started_at
+    });
+    assert!(
+        matches!(
+            read_exec_record(&env.pid_file).map(|record| record.stage),
+            Some(ExecStage::FallbackServing { .. })
+        ),
+        "{}",
+        env.hint()
+    );
+    let schema_after = schema_fingerprint(&db);
+    env.log(format!("schema after the fallback: {schema_after:#?}"));
+    assert_eq!(
+        schema_after,
+        schema_before,
+        "the fallback found the database migrated by the failed build; {}",
+        env.hint()
+    );
+    let port = after.rest.as_ref().expect("REST endpoint").port;
+    let status = rest_status(port, "/api/v1/sessions");
+    env.log(format!("the previous build's /api/v1/sessions: {status}"));
+    assert!(
+        status.starts_with("HTTP/1.1 200"),
+        "the previous build serves from the database: {status}; {}",
+        env.hint()
+    );
+
+    // A build that starts: it migrates, after its commit.
+    std::fs::remove_file(&fault).expect("remove the fault");
+    env.update_bundle_in_place();
+    #[cfg(target_os = "macos")]
+    warm(&env.bundle_bin);
+    let outcome = hand_over(&mut env, pid);
+    env.log(format!("hand-over with a working new build: {outcome:?}"));
+    assert!(outcome.is_ok(), "{outcome:?}; {}", env.hint());
+    let serving = env.wait_for_pid_file(Duration::from_secs(300), |pf| {
+        pf.pid == pid && pf.started_at != after.started_at
+    });
+    assert_eq!(
+        read_exec_record(&env.pid_file).map(|record| record.stage),
+        Some(ExecStage::Serving),
+        "{}",
+        env.hint()
+    );
+    let schema_served = schema_fingerprint(&db);
+    env.log(format!(
+        "schema after the committed hand-over: {schema_served:#?}"
+    ));
+    assert!(
+        schema_served.contains(&extra),
+        "the committed new build applied its migration; {}",
+        env.hint()
+    );
+    let port = serving.rest.as_ref().expect("REST endpoint").port;
+    let status = rest_status(port, "/api/v1/sessions");
+    assert!(
+        status.starts_with("HTTP/1.1 200"),
+        "{status}; {}",
+        env.hint()
+    );
     drop(daemon);
     let _ = std::fs::remove_dir_all(&env.root);
 }

@@ -2239,6 +2239,11 @@ impl MarketplaceCatalogState {
     }
 }
 
+/// The installed sandbox-job manager, if any ([`AppState::sandbox_jobs`]).
+pub type SandboxJobsSlot = crate::deferred_capability::Deferred<
+    Option<std::sync::Arc<crate::sandbox_jobs::SandboxJobManager>>,
+>;
+
 /// Shared server state
 #[derive(Clone)]
 pub struct AppState {
@@ -3263,8 +3268,10 @@ pub struct AppState {
     /// has not installed a manager (the endpoints then answer
     /// `501 substrate-unavailable`); the per-user daemon installs one with
     /// the `local-sandbox` substrate. See
-    /// `specs/REST-Service/Direct-Sandbox-Launch.md`.
-    pub sandbox_jobs: Option<std::sync::Arc<crate::sandbox_jobs::SandboxJobManager>>,
+    /// `specs/REST-Service/Direct-Sandbox-Launch.md`. Pending while an image
+    /// started by an in-place hand-over opens it in the background
+    /// ([`crate::deferred_capability`]); a request that needs it waits for it.
+    pub sandbox_jobs: SandboxJobsSlot,
 
     /// The provider fan-out behind `POST /api/v1/ask`.
     ///

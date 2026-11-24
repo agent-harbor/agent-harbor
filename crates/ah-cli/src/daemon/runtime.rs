@@ -1199,6 +1199,52 @@ pub(crate) fn install_foreign_database_helpers() {
     }
 }
 
+/// Run `setup` (a slow, non-fatal startup step) to completion here, or, when
+/// `defer`, in the background, returning at once with a value requests wait
+/// for (`ah_rest_server::deferred_capability`). The background step logs how
+/// long it took, as a startup step does.
+///
+/// A background step starts only once `database_ready` is: in the image
+/// started as the new build of an in-place hand-over, that is the commit
+/// point, after the migrations held back until then are applied, so the step
+/// never runs against the schema the previous build left (where a new
+/// migration it depends on would fail it, leaving its capability off until
+/// the next restart). When the start ends before the commit, the step never
+/// runs and its readers get `None`. Nothing before the commit may wait for a
+/// deferred value, or the start would never reach it.
+async fn ready_or_deferred<T>(
+    defer: bool,
+    database_ready: &ah_rest_server::deferred_capability::Deferred<()>,
+    what: &'static str,
+    setup: impl std::future::Future<Output = T> + Send + 'static,
+) -> ah_rest_server::deferred_capability::Deferred<T>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    use ah_rest_server::deferred_capability::Deferred;
+    if !defer {
+        return Deferred::ready(setup.await);
+    }
+    let (deferred, init) = Deferred::pending();
+    let database_ready = database_ready.clone();
+    tokio::spawn(async move {
+        if database_ready.get().await.is_none() {
+            // The start ended before its commit: dropping `init` releases
+            // every reader with `None`.
+            return;
+        }
+        let started = Instant::now();
+        let value = setup.await;
+        info!(
+            step = what,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "deferred startup step finished (in the background, after the image answered)"
+        );
+        init.set(value);
+    });
+    deferred
+}
+
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let result = Box::pin(run_unified_server_inner(config)).await;
     // The new build of an in-place hand-over that cannot start runs the
@@ -1223,6 +1269,29 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let mut exec_requests =
         super::exec_in_place::ExecRequests::install(config.exec_in_place, &config.pid_file_path)?;
     super::exec_in_place::log_startup();
+    // The new build of an in-place hand-over opens its databases without
+    // migrating them until it commits, right before it serves: until then a
+    // failure runs the previous build again, which must find its database as
+    // it left it (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over
+    // (macOS)", step 6, "The database"; DBISO-AREQ1). The startup steps run
+    // against the schema as the previous build left it (a step a new
+    // migration breaks fails, and the previous build runs); the REST server
+    // serves only after `database_ready`, as the accept loops start only
+    // after the commit.
+    let (database_ready, mut database_ready_init) = if super::exec_in_place::started_as_new_build()
+    {
+        ah_local_db::connection::deferred_migrations::defer();
+        if std::env::var_os(ah_server::exec_handover::TEST_EXTRA_MIGRATION_ENV).is_some() {
+            ah_local_db::connection::deferred_migrations::enable_test_extra_migration();
+        }
+        let (ready, init) = ah_rest_server::deferred_capability::Deferred::pending();
+        (ready, Some(init))
+    } else {
+        (
+            ah_rest_server::deferred_capability::Deferred::ready(()),
+            None,
+        )
+    };
     // SDS3: the goose and opencode session writers parse SQLite databases
     // Agent Harbor did not create. The daemon will hold the history key, which
     // must never share a process with such a parse (the SDS2 isolation rule),
@@ -1404,6 +1473,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let own_pid_file_after_exec = super::exec_in_place::started_by_exec()
         && read_pid_file_opt(&pid_file_path)?
             .is_some_and(|existing| existing.pid == std::process::id());
+    // An image started by an in-place exec answers its inherited listeners
+    // first: the slow startup steps (the VM launchers' probes, the sandbox-job
+    // manager) run in the background, and a request that needs one waits for
+    // it (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)",
+    // "Answering first").
+    let defer_slow_startup = super::exec_in_place::started_by_exec();
     // Reject startup if a live daemon already owns the PID file unless this
     // process is explicitly a hot-upgrade successor for that PID file.
     if let Some(existing) = read_pid_file_opt(&pid_file_path)?.filter(|_| !own_pid_file_after_exec)
@@ -2381,83 +2456,35 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         );
 
         startup.step("VM and devcontainer session launchers");
-        // LR3: install the production Tart-backed VM session launcher
-        // so the new `POST /api/v1/vm-sessions/launch` endpoint can
-        // stage the BI1 share + boot a Tart VM in-process. The
-        // launcher is wired only when Tart is available on the host
-        // (it builds the orchestrator lazily); other platforms keep
-        // the default unconfigured launcher and surface a clear
-        // 200+status="error" REST response.
-        //
-        // SC10: in addition to the Tart-backed VM launcher, install a
-        // Docker/Podman-backed devcontainer launcher when one of the
-        // container runtimes is on PATH. The two launchers are wrapped
-        // in a `RoutingVmSessionLauncher` that dispatches per request
-        // by the `vm_orchestrator` token (`"devcontainer"` / `"docker"`
-        // / `"podman"` → container; anything else → VM). The endpoint
-        // shape stays identical so existing callers don't break.
-        let vm_launcher: std::sync::Arc<
-            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
-        > = {
-            #[cfg(target_os = "macos")]
-            {
-                match ah_vm::backends::tart::TartOrchestrator::new_macos() {
-                    Ok(orch) => {
-                        let l = crate::agent::vm_session_launcher::TartVmSessionLauncher::new(
-                            std::sync::Arc::new(orch),
-                        );
-                        l as std::sync::Arc<
-                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
-                        >
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            error = %err,
-                            "LR3: TartOrchestrator unavailable; falling back to \
-                             UnconfiguredVmSessionLauncher for VM requests"
-                        );
-                        state.vm_session_launcher.clone()
-                    }
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                #[cfg(target_os = "linux")]
-                {
-                    // GOSTI opt-in: a deployment can point the production
-                    // sandbox VM path at the gosti `vm-harness` binding by
-                    // setting `AH_SANDBOX_VM_ORCHESTRATOR=gosti` on the daemon
-                    // host. This is per-deployment and additive: unset (or
-                    // `qemu`/`auto`) keeps the historical QemuKvmOrchestrator,
-                    // so hosts without libvirt/cloud-init are unaffected.
-                    //
-                    // PRECONDITION (deployment's responsibility, not enforced
-                    // here): a gosti-selected host must run a cloud-init-capable
-                    // gosti backend (libvirt/NoCloud) and have the `vm-harness`
-                    // binary (`AH_VM_HARNESS_BIN`/`AH_VM_HARNESS_BACKEND`).
-                    // Otherwise gosti's `create_vm` returns `NotAvailable`
-                    // LOUDLY at launch — deliberately never a silent boot — so
-                    // we do NOT fall back to the unconfigured launcher for the
-                    // gosti selection.
-                    if sandbox_vm_orchestrator_is_gosti() {
-                        let orch = ah_vm::backends::gosti::GostiOrchestrator::new();
-                        tracing::info!(
-                            orchestrator = "gosti",
-                            "LR3: sandbox VM backend selected via \
-                             AH_SANDBOX_VM_ORCHESTRATOR=gosti; wrapping the gosti \
-                             vm-harness binding in the cloud-init VM launcher"
-                        );
-                        let l = crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
-                            std::sync::Arc::new(orch),
-                        );
-                        l as std::sync::Arc<
-                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
-                        >
-                    } else {
-                        match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
+        // An image started by an in-place exec answers before this is done
+        // (`tart --version` alone can take its full 15 s): the launchers are
+        // set up in the background, and a VM launch waits for them
+        // (`DeferredVmSessionLauncher`). Every other start sets them up here.
+        let unconfigured_vm_launcher = state.vm_session_launcher.clone();
+        let vm_hub_database = hub_database.clone();
+        let vm_fleet_server_leaf = fleet_server_leaf.clone();
+        let vm_launchers = ready_or_deferred(
+            defer_slow_startup,
+            &database_ready,
+            "VM and devcontainer session launchers",
+            async move {
+                let vm_launcher: std::sync::Arc<
+                    dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                > = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        // `tart --version` blocks for up to its 15 s timeout.
+                        match tokio::task::spawn_blocking(ah_vm::backends::tart::TartOrchestrator::new_macos)
+                            .await
+                            .unwrap_or_else(|error| {
+                                Err(ah_vm::VmError::NotAvailable(if error.is_panic() {
+                                    "the tart probe panicked"
+                                } else {
+                                    "the tart probe was cancelled"
+                                }))
+                            }) {
                             Ok(orch) => {
-                                let l =
-                                crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
+                                let l = crate::agent::vm_session_launcher::TartVmSessionLauncher::new(
                                     std::sync::Arc::new(orch),
                                 );
                                 l as std::sync::Arc<
@@ -2467,113 +2494,194 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                             Err(err) => {
                                 tracing::debug!(
                                     error = %err,
-                                    "LR3: QemuKvmOrchestrator unavailable; falling back to \
-                                     UnconfiguredVmSessionLauncher for local VM requests"
+                                    "LR3: TartOrchestrator unavailable; falling back to \
+                                     UnconfiguredVmSessionLauncher for VM requests"
                                 );
-                                state.vm_session_launcher.clone()
+                                unconfigured_vm_launcher.clone()
                             }
                         }
                     }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    state.vm_session_launcher.clone()
-                }
-            }
-        };
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        #[cfg(target_os = "linux")]
+                        {
+                            // GOSTI opt-in: a deployment can point the production
+                            // sandbox VM path at the gosti `vm-harness` binding by
+                            // setting `AH_SANDBOX_VM_ORCHESTRATOR=gosti` on the daemon
+                            // host. This is per-deployment and additive: unset (or
+                            // `qemu`/`auto`) keeps the historical QemuKvmOrchestrator,
+                            // so hosts without libvirt/cloud-init are unaffected.
+                            //
+                            // PRECONDITION (deployment's responsibility, not enforced
+                            // here): a gosti-selected host must run a cloud-init-capable
+                            // gosti backend (libvirt/NoCloud) and have the `vm-harness`
+                            // binary (`AH_VM_HARNESS_BIN`/`AH_VM_HARNESS_BACKEND`).
+                            // Otherwise gosti's `create_vm` returns `NotAvailable`
+                            // LOUDLY at launch — deliberately never a silent boot — so
+                            // we do NOT fall back to the unconfigured launcher for the
+                            // gosti selection.
+                            if sandbox_vm_orchestrator_is_gosti() {
+                                let orch = ah_vm::backends::gosti::GostiOrchestrator::new();
+                                tracing::info!(
+                                    orchestrator = "gosti",
+                                    "LR3: sandbox VM backend selected via \
+                                     AH_SANDBOX_VM_ORCHESTRATOR=gosti; wrapping the gosti \
+                                     vm-harness binding in the cloud-init VM launcher"
+                                );
+                                let l = crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
+                                    std::sync::Arc::new(orch),
+                                );
+                                l as std::sync::Arc<
+                                    dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                                >
+                            } else {
+                                match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
+                                    Ok(orch) => {
+                                        let l =
+                                        crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
+                                            std::sync::Arc::new(orch),
+                                        );
+                                        l as std::sync::Arc<
+                                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                                        >
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            error = %err,
+                                            "LR3: QemuKvmOrchestrator unavailable; falling back to \
+                                             UnconfiguredVmSessionLauncher for local VM requests"
+                                        );
+                                        unconfigured_vm_launcher.clone()
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            unconfigured_vm_launcher.clone()
+                        }
+                    }
+                };
 
-        let dc_launcher: Option<
-            std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
-        > = crate::agent::devcontainer_session_launcher::DevcontainerSessionLauncher::detect().map(
-            |l| l as std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
-        );
+                let dc_launcher: Option<
+                    std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
+                > = tokio::task::spawn_blocking(
+                    crate::agent::devcontainer_session_launcher::DevcontainerSessionLauncher::detect,
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(
+                    |l| l as std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
+                );
 
-        if dc_launcher.is_some() {
-            tracing::info!(
-                "SC10: DevcontainerSessionLauncher available; vm-sessions/launch \
-                 routes container requests to docker/podman"
-            );
-        }
-
-        // Durable-Execution-State-and-HA M2: install the cloud VM session
-        // launcher so cloud orchestrator ids (aws-ec2/gcp-compute/azure-vm/
-        // oci-compute/hetzner-cloud/digitalocean/ovh-cloud/openstack/
-        // kube-pod/kubevirt/nomad-job) write through the durable lease layer
-        // and stop falling through to UnconfiguredVmSessionLauncher. The
-        // launcher resolves the per-cloud adapter from env credentials only
-        // when a launch for that cloud actually arrives. Installed on every
-        // platform (on macOS it sits ALONGSIDE the Tart launcher; on Linux
-        // it closes the non-container VM gap).
-        let cloud_launcher: Option<
-            std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
-        > = {
-            match hub_database.open().await {
-                Ok(db) => {
-                    let identity = crate::agent::cloud_vm_session_launcher::LeaseIdentity {
-                        deployment_id: std::env::var("AH_DEPLOYMENT_ID")
-                            .unwrap_or_else(|_| "ah-local".to_string()),
-                        org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
-                        team_id: "default".to_string(),
-                        region: std::env::var("AH_CLOUD_REGION").ok(),
-                        // M10: tenants are mutually untrusted by default — the
-                        // conservative posture. An operator asserts same-org
-                        // trust (and enables bare-executor sharing) via the
-                        // explicit AH_ALLOW_CROSS_TENANT_BARE_EXECUTOR_SHARING
-                        // knob, which the launcher resolves from the env.
-                        tenant_trust:
-                            crate::agent::session_isolation::SessionIsolationConfig::from_env()
-                                .resolved_tenant_trust(),
-                    };
-                    // NSP9: cloud guests call back on the configured public
-                    // address and pin the fleet listener's certificate.
-                    let l = crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::with_server_leaf(
-                        db.pool().clone(),
-                        identity,
-                        fleet_server_leaf.clone(),
-                    );
+                if dc_launcher.is_some() {
                     tracing::info!(
-                        "M2: CloudVmSessionLauncher installed; vm-sessions/launch routes \
-                         cloud orchestrator ids through the durable lease layer"
+                        "SC10: DevcontainerSessionLauncher available; vm-sessions/launch \
+                         routes container requests to docker/podman"
                     );
-                    Some(
-                        l as std::sync::Arc<
-                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
-                        >,
-                    )
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "M2: could not open the lease DB; cloud VM launches will surface a \
-                         clear error instead of writing through leases"
-                    );
-                    None
-                }
-            }
-        };
 
-        state.vm_session_launcher =
-            crate::agent::devcontainer_session_launcher::RoutingVmSessionLauncher::with_cloud(
-                vm_launcher,
-                dc_launcher,
-                cloud_launcher,
-            );
+                // Durable-Execution-State-and-HA M2: install the cloud VM session
+                // launcher so cloud orchestrator ids (aws-ec2/gcp-compute/azure-vm/
+                // oci-compute/hetzner-cloud/digitalocean/ovh-cloud/openstack/
+                // kube-pod/kubevirt/nomad-job) write through the durable lease layer
+                // and stop falling through to UnconfiguredVmSessionLauncher. The
+                // launcher resolves the per-cloud adapter from env credentials only
+                // when a launch for that cloud actually arrives. Installed on every
+                // platform (on macOS it sits ALONGSIDE the Tart launcher; on Linux
+                // it closes the non-container VM gap).
+                let cloud_launcher: Option<
+                    std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
+                > = {
+                    match vm_hub_database.open().await {
+                        Ok(db) => {
+                            let identity = crate::agent::cloud_vm_session_launcher::LeaseIdentity {
+                                deployment_id: std::env::var("AH_DEPLOYMENT_ID")
+                                    .unwrap_or_else(|_| "ah-local".to_string()),
+                                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                                team_id: "default".to_string(),
+                                region: std::env::var("AH_CLOUD_REGION").ok(),
+                                // M10: tenants are mutually untrusted by default — the
+                                // conservative posture. An operator asserts same-org
+                                // trust (and enables bare-executor sharing) via the
+                                // explicit AH_ALLOW_CROSS_TENANT_BARE_EXECUTOR_SHARING
+                                // knob, which the launcher resolves from the env.
+                                tenant_trust:
+                                    crate::agent::session_isolation::SessionIsolationConfig::from_env()
+                                        .resolved_tenant_trust(),
+                            };
+                            // NSP9: cloud guests call back on the configured public
+                            // address and pin the fleet listener's certificate.
+                            let l = crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::with_server_leaf(
+                                db.pool().clone(),
+                                identity,
+                                vm_fleet_server_leaf.clone(),
+                            );
+                            tracing::info!(
+                                "M2: CloudVmSessionLauncher installed; vm-sessions/launch routes \
+                                 cloud orchestrator ids through the durable lease layer"
+                            );
+                            Some(
+                                l as std::sync::Arc<
+                                    dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                                >,
+                            )
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "M2: could not open the lease DB; cloud VM launches will surface a \
+                                 clear error instead of writing through leases"
+                            );
+                            None
+                        }
+                    }
+                };
+                crate::agent::devcontainer_session_launcher::RoutingVmSessionLauncher::with_cloud(
+                    vm_launcher,
+                    dc_launcher,
+                    cloud_launcher,
+                ) as std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>
+            },
+        )
+        .await;
+        state.vm_session_launcher = vm_launchers.try_get().unwrap_or_else(|| {
+            ah_rest_server::vm_session_launcher::DeferredVmSessionLauncher::shared(vm_launchers)
+        });
 
         // AH2: direct (no-agent) sandbox jobs. Opening the manager runs the
         // startup reconcile (R4: free every job a previous daemon instance
         // left live) before the REST server accepts launches. A failure only
         // disables the endpoints (501), never the daemon.
+        // An image started by an in-place exec opens it in the background
+        // (the snapshot-provider probe and the reconcile take tens of seconds
+        // on a loaded Mac) once it has committed; a sandbox-job request, and
+        // the in-use check of a starting point, wait for it, so no launch
+        // precedes the R4 reconcile.
         startup.step("sandbox-job manager (frees jobs a previous daemon left live)");
-        match crate::sandbox_jobs::open_daemon_manager().await {
-            Ok(manager) => {
-                tracing::info!(?manager, "AH2 sandbox-job manager installed");
-                state.sandbox_jobs = Some(manager);
+        let open_sandbox_jobs = async {
+            match crate::sandbox_jobs::open_daemon_manager().await {
+                Ok(manager) => {
+                    tracing::info!(?manager, "AH2 sandbox-job manager installed");
+                    Some(manager)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "AH2 sandbox-job manager unavailable; /api/v1/sandbox-jobs will answer 501"
+                    );
+                    None
+                }
             }
-            Err(err) => tracing::warn!(
-                error = %format!("{err:#}"),
-                "AH2 sandbox-job manager unavailable; /api/v1/sandbox-jobs will answer 501"
-            ),
-        }
+        };
+        state.sandbox_jobs = ready_or_deferred(
+            defer_slow_startup,
+            &database_ready,
+            "sandbox-job manager",
+            open_sandbox_jobs,
+        )
+        .await;
 
         startup.step("durable-execution workers and the admission gate");
         // Durable-Execution-State-and-HA M8 (§4): construct the per-workload DB
@@ -3145,7 +3253,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .await
             .context("constructing ah_rest_server::Server")?
             .with_request_activity(Arc::new(activity.clone()));
+        let rest_database_ready = database_ready.clone();
         let join = tokio::spawn(async move {
+            // Connections wait in the listener's queue until the database is
+            // migrated (an image started by an in-place exec); a start that
+            // fails before that never serves.
+            if rest_database_ready.get().await.is_none() {
+                return Ok(());
+            }
             let bound_server = server
                 .bind_with_listener(rest_listener)
                 .await
@@ -3769,6 +3884,18 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 },
             ),
         );
+    }
+
+    // The commit point of an in-place hand-over: every step that can still
+    // run the previous build instead is behind; apply the migrations held
+    // back, then serve. A failure from here on is not replaced by a fallback.
+    if let Some(init) = database_ready_init.take() {
+        startup.step("committing the in-place hand-over and applying the deferred migrations");
+        super::exec_in_place::commit();
+        ah_local_db::connection::deferred_migrations::apply()
+            .await
+            .context("applying the database migrations deferred until the hand-over committed")?;
+        init.set(());
     }
 
     startup.step("spawning the accept loop and publishing the PID file");

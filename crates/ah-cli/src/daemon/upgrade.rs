@@ -462,8 +462,27 @@ fn should_fail_drain_signal() -> bool {
     )
 }
 
+/// The successor's pre-drain validation of the runner live references of the
+/// activation store it was given (`AH_ACTIVATION_STORE`); see
+/// [`validate_runner_references`].
 pub(crate) fn validate_upgrade_before_drain() -> Result<()> {
-    let store_path = std::env::var_os("AH_ACTIVATION_STORE").map(std::path::PathBuf::from);
+    validate_runner_references(
+        std::env::var_os("AH_ACTIVATION_STORE").map(std::path::PathBuf::from).as_deref(),
+    )
+}
+
+/// Validate the runner live references of the activation store at
+/// `store_path` before a hand-over, and remove those whose process is gone
+/// (`specs/Live-Upgrades.md` § Defects, "Stale runner references"): a live
+/// runner's reference must declare a supported runner protocol version, or the
+/// hand-over is refused; a reference whose process is gone is neither
+/// validated nor counted, and is removed only once the rest pass, so a
+/// hand-over refused here leaves the store as it found it. Nothing is
+/// signalled. Run by the overlapping hand-over's successor before it asks the
+/// predecessor to drain, and by the macOS in-place activation before it
+/// publishes the pointer and asks the daemon to exec
+/// (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)").
+pub(crate) fn validate_runner_references(store_path: Option<&std::path::Path>) -> Result<()> {
     let Some(store_path) = store_path else {
         if matches!(
             std::env::var("AH_DAEMON_UPGRADE_FAULT").ok().as_deref(),
@@ -476,7 +495,7 @@ pub(crate) fn validate_upgrade_before_drain() -> Result<()> {
         return Ok(());
     };
 
-    let store = ah_activation_store::ActivationStore::open(&store_path)
+    let store = ah_activation_store::ActivationStore::open(store_path)
         .with_context(|| format!("opening activation store {}", store_path.display()))?;
     let mut live_runner_count = 0usize;
     let mut gone = Vec::new();

@@ -64,6 +64,26 @@ pub(crate) fn started_by_exec() -> bool {
     }
 }
 
+/// Whether this image is the new build of an in-place hand-over (not a
+/// fallback or restart image, nor a fresh start).
+pub(crate) fn started_as_new_build() -> bool {
+    #[cfg(unix)]
+    {
+        ah_server::exec_handover::start_mode() == ah_server::exec_handover::StartMode::ExecTarget
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// The new build commits its hand-over (`ah_server::exec_handover::commit`):
+/// from here no fallback runs the previous build.
+pub(crate) fn commit() {
+    #[cfg(unix)]
+    ah_server::exec_handover::commit();
+}
+
 /// An exec request the daemon accepted.
 pub(crate) struct ExecPlan {
     /// The request, with the identity of the target checked before the

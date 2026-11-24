@@ -712,12 +712,27 @@ fn activate_in_place(activation: InPlaceActivation<'_>) -> Result<()> {
              handed over"
         );
     }
+    // The runner live references, validated and pruned before the hand-over
+    // as the overlapping successor does before it asks for the drain
+    // (`specs/Live-Upgrades.md` § Defects, "Stale runner references"): a live
+    // runner of an unsupported protocol refuses the hand-over before the
+    // pointer moves, and a reference whose process is gone is removed.
+    super::upgrade::validate_runner_references(Some(activation.activation_store))
+        .context("validating the runner live references before the in-place hand-over")?;
     activation.publication.publish(activation.store)?;
     let budgets = super::upgrade::ActivationBudgets::from_env();
-    let outcome = ah_server::exec_handover::hand_over_in_place(
+    // The new image runs with the daemon's own environment (its `PATH`
+    // included, OD-18), except what names the build it now runs: the
+    // installed version and its store, carried in the private request file
+    // (`ah_server::exec_handover::ExecRuntime`).
+    let outcome = ah_server::exec_handover::hand_over_in_place_with(
         activation.pid_file_path,
         activation.existing.pid,
         activation.daemon_bin,
+        &ah_server::exec_handover::ExecRuntime {
+            runtime_root: Some(activation.installed_version_dir.to_path_buf()),
+            activation_store: Some(activation.activation_store.to_path_buf()),
+        },
         ah_server::exec_handover::InPlaceBudgets {
             take: budgets.prepare,
             total: budgets.takeover,

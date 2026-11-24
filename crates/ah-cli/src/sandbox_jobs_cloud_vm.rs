@@ -33,9 +33,7 @@ use ah_local_db::{
     LeaseStore, lease_tags,
 };
 use ah_rest_api_contract::sandbox_jobs::{SandboxCleanupOutcome, SandboxSubstrate};
-use ah_rest_server::sandbox_jobs::{
-    JobControl, JobExit, SandboxJobManager, SpawnSpec, SpawnedJob, SubstrateBackend,
-};
+use ah_rest_server::sandbox_jobs::{JobControl, JobExit, SpawnSpec, SpawnedJob, SubstrateBackend};
 use ah_vm::{VmCreateOptions, VmError, VmState};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -545,14 +543,19 @@ impl SubstrateBackend for CloudVmSubstrateBackend {
 /// exactly while the job ledger has the job non-terminal. Leases that are not
 /// sandbox-job leases are answered by `fallback`.
 pub struct SandboxJobLiveness {
-    manager: Arc<SandboxJobManager>,
+    manager: ah_rest_server::state::SandboxJobsSlot,
     fallback: Arc<dyn crate::agent::reconciler::SessionLiveness>,
 }
 
 impl SandboxJobLiveness {
-    /// Wrap `fallback` (the executor-presence liveness).
+    /// Wrap `fallback` (the executor-presence liveness). `manager` may still
+    /// be opening (an image started by an in-place hand-over opens it in the
+    /// background after its commit): a sandbox-job lease then counts as live,
+    /// so nothing is reaped before the ledger can say, and a later pass
+    /// decides. It never waits for the manager: the reconciler's startup pass
+    /// runs before the commit, which the manager's opening waits for.
     pub fn new(
-        manager: Arc<SandboxJobManager>,
+        manager: ah_rest_server::state::SandboxJobsSlot,
         fallback: Arc<dyn crate::agent::reconciler::SessionLiveness>,
     ) -> Arc<Self> {
         Arc::new(Self { manager, fallback })
@@ -569,7 +572,13 @@ pub fn sandbox_job_of(lease: &InstanceLease) -> Option<String> {
 impl crate::agent::reconciler::SessionLiveness for SandboxJobLiveness {
     async fn is_live(&self, lease: &InstanceLease, salvage_window: Duration) -> bool {
         match sandbox_job_of(lease) {
-            Some(job_id) => self.manager.job_liveness(&job_id) == Some(true),
+            Some(job_id) => match self.manager.try_get() {
+                Some(Some(manager)) => manager.job_liveness(&job_id) == Some(true),
+                // No manager installed: as before, presence decides.
+                Some(None) => self.fallback.is_live(lease, salvage_window).await,
+                // Still opening: not reaped now; a later pass decides.
+                None => true,
+            },
             None => self.fallback.is_live(lease, salvage_window).await,
         }
     }

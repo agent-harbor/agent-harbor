@@ -482,6 +482,51 @@ fn exec_in_place_keeps_the_pid_passes_only_the_listeners_and_refuses_no_connecti
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The new build removes the preserved previous build before it records
+/// `serving` (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)",
+/// step 6): whoever sees `serving` finds the copy gone. The cleanup is slowed
+/// (`AH_TEST_EXEC_HANDOVER_SLOW_CLEANUP_MS`) so that, recorded the other way
+/// round, `serving` would be visible for seconds with the copy still there.
+#[test]
+fn serving_is_recorded_only_after_the_preserved_previous_build_is_removed() {
+    let mut log =
+        TestLog::create("serving_is_recorded_only_after_the_preserved_previous_build_is_removed");
+    let dir = short_dir("cleanup");
+    let target = bundle_program(&dir);
+    install_build(&target);
+    let job = Job::start(
+        &target,
+        &dir,
+        &[(
+            ah_server::exec_handover::TEST_SLOW_CLEANUP_ENV,
+            "3000".to_string(),
+        )],
+        0,
+    );
+    let pid = job.pid();
+    install_build(&target);
+    let outcome = hand_over_in_place(&job.pid_file(), pid, &target, budgets());
+    let preserved_present = ah_server::exec_handover::previous_build_dir(&job.pid_file()).exists();
+    let stage = read_exec_record(&job.pid_file()).map(|record| record.stage);
+    log.record(format!(
+        "outcome: {outcome:?}; stage {stage:?}; preserved copy present: {preserved_present}"
+    ));
+    assert_eq!(
+        outcome.as_ref().ok(),
+        Some(&InPlaceOutcome::Serving),
+        "{}",
+        log.hint()
+    );
+    assert_eq!(stage, Some(ExecStage::Serving), "{}", log.hint());
+    assert!(
+        !preserved_present,
+        "`serving` was visible while the preserved previous build was still there; {}",
+        log.hint()
+    );
+    assert_eq!(job.pid(), pid, "{}", log.hint());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Requirement (1), `execve` failing after the drain (injected after the
 /// identity check, where a real `execve` error surfaces). The daemon, still
 /// itself, execs its preserved copy (the previous build) with the listeners:

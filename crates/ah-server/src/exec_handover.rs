@@ -137,6 +137,29 @@ pub const TEST_APP_BUNDLE_DIRS_ENV: &str = "AH_TEST_EXEC_HANDOVER_APP_BUNDLE_DIR
 /// path of the fallback that follows is the production one.
 pub const TEST_EXECVE_FAILS_ENV: &str = "AH_TEST_EXEC_HANDOVER_EXECVE_FAILS";
 
+/// Test hook: milliseconds the new build waits before it removes its preserved
+/// previous build on becoming ready ([`mark_ready`]), so a test can tell
+/// whether `serving` is recorded before or after the removal. Capped at
+/// [`TEST_SLOW_CLEANUP_MAX`], so a stray value only delays the record.
+pub const TEST_SLOW_CLEANUP_ENV: &str = "AH_TEST_EXEC_HANDOVER_SLOW_CLEANUP_MS";
+
+/// The longest wait [`TEST_SLOW_CLEANUP_ENV`] can ask for.
+const TEST_SLOW_CLEANUP_MAX: Duration = Duration::from_secs(10);
+
+fn test_slow_cleanup() {
+    if let Some(ms) = std::env::var(TEST_SLOW_CLEANUP_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        std::thread::sleep(Duration::from_millis(ms).min(TEST_SLOW_CLEANUP_MAX));
+    }
+}
+
+/// Test hook: when set (to anything), the image started as the new build owes
+/// one more database migration than its build has, as a build that adds one
+/// does (`ah_local_db::connection::deferred_migrations::enable_test_extra_migration`).
+pub const TEST_EXTRA_MIGRATION_ENV: &str = "AH_TEST_EXEC_HANDOVER_EXTRA_MIGRATION";
+
 /// Write a line to standard error, where the service manager keeps the
 /// daemon's output: used where logging does not run (before it is set up, or
 /// in the moments before an exec, whose buffered log lines may be lost).
@@ -200,6 +223,44 @@ pub struct ExecRequest {
     pub daemon_pid: u32,
     /// The executable to exec.
     pub target: PathBuf,
+    /// What the activation publishes about the build it hands over to, which
+    /// the new image runs with in place of the old image's values (absent:
+    /// the old image's are kept).
+    #[serde(default, flatten)]
+    pub runtime: ExecRuntime,
+}
+
+/// The values naming the build the new image runs, published by the
+/// activation and carried in the private request file (never through the
+/// environment of the coordinator): `AH_RUNTIME_ROOT`, the installed-version
+/// directory, and `AH_ACTIVATION_STORE`, the store that governs it. The new
+/// image runs with the old image's environment otherwise, `PATH` included
+/// (`specs/Live-Upgrades.md` OD-18: a hand-over never changes the host-tool
+/// fingerprint by itself); a fallback or restart image runs with the old
+/// image's environment as it was.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecRuntime {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_store: Option<PathBuf>,
+}
+
+impl ExecRuntime {
+    /// The environment entries these values replace in the new image.
+    fn environment(&self) -> Vec<(OsString, OsString)> {
+        [
+            (crate::current_build::RUNTIME_ROOT_ENV, &self.runtime_root),
+            ("AH_ACTIVATION_STORE", &self.activation_store),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| {
+            value
+                .as_ref()
+                .map(|value| (OsString::from(key), value.as_os_str().to_os_string()))
+        })
+        .collect()
+    }
 }
 
 /// The role of a listening socket passed across the exec. The new image takes
@@ -370,9 +431,13 @@ pub(crate) fn write_known_bad(pid_file: &Path, known_bad: &KnownBadBuild) -> io:
 /// Forget the known-bad build and remove the retained copies, except the file
 /// `keep` (the executable of a running image, which stays on disk while it
 /// runs).
-fn clear_known_bad(pid_file: &Path, keep: Option<&Path>) {
+///
+/// # Errors
+/// A retained copy or the directory could not be removed (the known-bad
+/// record is gone either way).
+fn clear_known_bad(pid_file: &Path, keep: Option<&Path>) -> io::Result<()> {
     let _ = std::fs::remove_file(known_bad_path(pid_file));
-    remove_preserved_builds_except(pid_file, keep);
+    remove_preserved_builds_except(pid_file, keep)
 }
 
 /// Why `target` may not be handed over to, when it is the build the daemon of
@@ -457,6 +522,10 @@ pub enum ExecStage {
     /// The previous build is preserved and the exec is under way: the new
     /// image has not been ready yet.
     ExecPending,
+    /// The new image passed every step of its start that can fall back and
+    /// committed: from here it migrates the database and serves, and nothing
+    /// runs the previous build again ([`commit`]).
+    Committed,
     /// The new image is ready and serving.
     Serving,
     /// The target changed between its check and the exec (its file identity
@@ -492,11 +561,26 @@ pub struct ExecRecord {
 /// # Errors
 /// The file cannot be written.
 pub fn write_exec_request(pid_file: &Path, daemon_pid: u32, target: &Path) -> Result<ExecRequest> {
+    write_exec_request_with(pid_file, daemon_pid, target, &ExecRuntime::default())
+}
+
+/// [`write_exec_request`], with the values the new image runs with
+/// ([`ExecRuntime`]).
+///
+/// # Errors
+/// The file cannot be written.
+pub fn write_exec_request_with(
+    pid_file: &Path,
+    daemon_pid: u32,
+    target: &Path,
+    runtime: &ExecRuntime,
+) -> Result<ExecRequest> {
     let request = ExecRequest {
         request_id: fresh_id(),
         requested_at_ms: now_ms(),
         daemon_pid,
         target: target.to_path_buf(),
+        runtime: runtime.clone(),
     };
     let body = serde_json::to_vec(&request).context("encoding the in-place hand-over request")?;
     write_private_file(&exec_request_path(pid_file), &body, false)
@@ -992,7 +1076,7 @@ fn start_beside_known_bad(pid_file: &Path, own: &BuildRecord) -> Vec<String> {
              known-bad record and the retained previous build are cleared",
             known_bad.bad.path.display()
         ));
-        clear_known_bad(pid_file, Some(&own.path));
+        let _ = clear_known_bad(pid_file, Some(&own.path));
     }
     notes
 }
@@ -1310,7 +1394,9 @@ pub fn mark_ready() {
         return;
     }
     let next = match (&record.stage, mode) {
-        (ExecStage::ExecPending, StartMode::ExecTarget) => Some(ExecStage::Serving),
+        (ExecStage::ExecPending | ExecStage::Committed, StartMode::ExecTarget) => {
+            Some(ExecStage::Serving)
+        }
         (ExecStage::FallenBack { reason }, StartMode::Fallback) => {
             Some(ExecStage::FallbackServing {
                 reason: reason.clone(),
@@ -1334,6 +1420,21 @@ pub fn mark_ready() {
         _ => None,
     };
     if let Some(next) = next {
+        // The new build serves: its preserved previous build and any
+        // known-bad record go first, so whoever sees `serving` (the
+        // coordinator, a test) finds them gone. A copy that cannot be removed
+        // does not hold the record back (the image serves either way): it is
+        // reported here, and the next hand-over's preservation removes it.
+        if mode == StartMode::ExecTarget {
+            test_slow_cleanup();
+            if let Err(error) = clear_known_bad(&pid_file, None) {
+                report(format_args!(
+                    "could not remove the preserved previous build {}: {error}; the next hand-over \
+                     removes it",
+                    previous_build_dir(&pid_file).display()
+                ));
+            }
+        }
         record.stage = next;
         record.pid = std::process::id();
         if let Err(error) = write_record(&pid_file, &record) {
@@ -1341,9 +1442,48 @@ pub fn mark_ready() {
                 "could not record the in-place hand-over as serving: {error}"
             ));
         }
-        if mode == StartMode::ExecTarget {
-            clear_known_bad(&pid_file, None);
-        }
+    }
+}
+
+/// The new build commits its hand-over: it passed every step of its start
+/// that can still run the previous build instead, and what follows (applying
+/// its database migrations, then serving) must not be undone by running the
+/// previous build, which could refuse the migrated database
+/// (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)", step 6;
+/// DBISO-AREQ1). Records [`ExecStage::Committed`] and disarms the readiness
+/// watchdog; a later failure of this image is not replaced by a fallback
+/// ([`fall_back_now`] runs only while the record is
+/// [`ExecStage::ExecPending`], as does the start's check after a crash).
+/// Nothing happens in an image that is not the new build of a pending
+/// hand-over.
+pub fn commit() {
+    let (pid_file, mode, request_id) = {
+        let st = state();
+        (st.pid_file.clone(), st.mode, st.request_id.clone())
+    };
+    if mode != StartMode::ExecTarget {
+        return;
+    }
+    {
+        let (lock, cvar) = &READY;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        cvar.notify_all();
+    }
+    let Some(pid_file) = pid_file else {
+        return;
+    };
+    let Some(mut record) = read_exec_record(&pid_file) else {
+        return;
+    };
+    if record.stage != ExecStage::ExecPending || Some(&record.request_id) != request_id.as_ref() {
+        return;
+    }
+    record.stage = ExecStage::Committed;
+    record.pid = std::process::id();
+    if let Err(error) = write_record(&pid_file, &record) {
+        report(format_args!(
+            "could not record the in-place hand-over as committed: {error}"
+        ));
     }
 }
 
@@ -1594,7 +1734,7 @@ pub fn exec_into(pid_file: &Path, accepted: &AcceptedExec) -> io::Error {
         pid_file,
         &request.target,
         &request.request_id,
-        ExecKind::Target(&accepted.target_identity),
+        ExecKind::Target(&accepted.target_identity, &request.runtime),
         &listeners,
     );
     match failure {
@@ -1706,8 +1846,9 @@ fn exec_previous(
 /// What [`exec_with_listeners`] execs.
 #[derive(Clone, Copy)]
 enum ExecKind<'a> {
-    /// The new build, which must still be the file checked.
-    Target(&'a BuildRecord),
+    /// The new build, which must still be the file checked, with the values
+    /// the activation published for it.
+    Target(&'a BuildRecord, &'a ExecRuntime),
     /// The preserved previous build after a failed hand-over, standing in for
     /// the target's program.
     Fallback(&'a Path),
@@ -1729,7 +1870,7 @@ fn exec_with_listeners(
     listeners: &[(ListenerRole, OwnedFd)],
 ) -> ExecFailure {
     let (fallback, restart, stands_in_for) = match kind {
-        ExecKind::Target(_) => (false, false, None),
+        ExecKind::Target(..) => (false, false, None),
         ExecKind::Fallback(target) => (true, false, Some(target.to_path_buf())),
         ExecKind::Restart(target) => (false, true, Some(target.to_path_buf())),
     };
@@ -1754,9 +1895,14 @@ fn exec_with_listeners(
     let keep: Vec<RawFd> = listeners.iter().map(|(_, fd)| fd.as_raw_fd()).collect();
     set_close_on_exec_except(&[], &keep);
     let argv = argv_for(program);
-    let env = exec_environment(program, false);
+    let mut env = exec_environment(program, false);
+    if let ExecKind::Target(_, runtime) = kind {
+        let published = runtime.environment();
+        env.retain(|(key, _)| !published.iter().any(|(name, _)| name == key));
+        env.extend(published);
+    }
     let failure = match kind {
-        ExecKind::Target(checked) => {
+        ExecKind::Target(checked, _) => {
             wait_while_test_hold_file_exists();
             // The last moment before the exec: the file at the path must
             // still be the one that ran when it was checked. (macOS has no
@@ -1885,28 +2031,31 @@ fn check_private_dir(dir: &Path) -> io::Result<()> {
 /// Remove the preserved builds in [`previous_build_dir`] except `keep`; the
 /// directory goes too when nothing is kept. A link in the directory's place
 /// is removed, never followed.
-fn remove_preserved_builds_except(pid_file: &Path, keep: Option<&Path>) {
+///
+/// # Errors
+/// Something that was to go could not be removed.
+fn remove_preserved_builds_except(pid_file: &Path, keep: Option<&Path>) -> io::Result<()> {
     let dir = previous_build_dir(pid_file);
     let Ok(metadata) = std::fs::symlink_metadata(&dir) else {
-        return;
+        return Ok(());
     };
     if !metadata.file_type().is_dir() {
-        let _ = std::fs::remove_file(&dir);
-        return;
+        return std::fs::remove_file(&dir);
     }
     let keep = keep.filter(|keep| keep.parent() == Some(dir.as_path()));
     let Some(keep) = keep else {
-        let _ = std::fs::remove_dir_all(&dir);
-        return;
+        return std::fs::remove_dir_all(&dir);
     };
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path != keep {
-                let _ = std::fs::remove_file(&path);
+    let mut result = Ok(());
+    for entry in std::fs::read_dir(&dir)?.flatten() {
+        let path = entry.path();
+        if path != keep {
+            if let Err(error) = std::fs::remove_file(&path) {
+                result = Err(error);
             }
         }
     }
+    result
 }
 
 /// Copy this image's executable (`own`, opened at startup, so the build that
@@ -1918,7 +2067,7 @@ fn preserve_previous_build(pid_file: &Path, own: &std::fs::File) -> io::Result<B
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let dir = previous_build_dir(pid_file);
     let running = state().own_executable_path.clone();
-    remove_preserved_builds_except(pid_file, running.as_deref());
+    let _ = remove_preserved_builds_except(pid_file, running.as_deref());
     ensure_private_dir(&dir)?;
     let destination = dir.join(format!("ah-{}-{}", std::process::id(), now_ms()));
     let cloned = clone_file(own, &destination);
@@ -2177,10 +2326,31 @@ pub fn hand_over_in_place(
     target: &Path,
     budgets: InPlaceBudgets,
 ) -> Result<InPlaceOutcome> {
+    hand_over_in_place_with(
+        pid_file,
+        daemon_pid,
+        target,
+        &ExecRuntime::default(),
+        budgets,
+    )
+}
+
+/// [`hand_over_in_place`], with the values the new image runs with
+/// ([`ExecRuntime`]): the activation's installed-version directory and store.
+///
+/// # Errors
+/// As [`hand_over_in_place`].
+pub fn hand_over_in_place_with(
+    pid_file: &Path,
+    daemon_pid: u32,
+    target: &Path,
+    runtime: &ExecRuntime,
+    budgets: InPlaceBudgets,
+) -> Result<InPlaceOutcome> {
     if let Some(refusal) = known_bad_refusal(pid_file, target) {
         bail!("{refusal}");
     }
-    let request = write_exec_request(pid_file, daemon_pid, target)?;
+    let request = write_exec_request_with(pid_file, daemon_pid, target, runtime)?;
     // SAFETY: kill(2) with a pid and a signal number.
     if unsafe { libc::kill(daemon_pid as libc::pid_t, EXEC_REQUEST_SIGNAL) } == -1 {
         let error = io::Error::last_os_error();
@@ -2276,6 +2446,7 @@ mod tests {
             requested_at_ms: now_ms() - REQUEST_FRESH_FOR.as_millis() as i64 - 1_000,
             daemon_pid: own,
             target: "/x/ah".into(),
+            runtime: ExecRuntime::default(),
         };
         write_private_file(&path, &serde_json::to_vec(&stale).unwrap(), false).unwrap();
         assert!(take_exec_request(&pid_file).is_none(), "a stale request");
@@ -2296,6 +2467,7 @@ mod tests {
             requested_at_ms: now_ms(),
             daemon_pid: own,
             target: "/x/ah".into(),
+            runtime: ExecRuntime::default(),
         };
         write_private_file(&elsewhere, &serde_json::to_vec(&fresh).unwrap(), false).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
@@ -2717,7 +2889,7 @@ mod tests {
         let pid_file = pid_file_in(dir.path());
         std::os::unix::fs::symlink(&elsewhere, previous_build_dir(&pid_file)).unwrap();
         std::fs::write(elsewhere.join("keep-me"), b"x").unwrap();
-        clear_known_bad(&pid_file, None);
+        let _ = clear_known_bad(&pid_file, None);
         assert!(previous_build_dir(&pid_file).symlink_metadata().is_err());
         assert!(elsewhere.join("keep-me").exists());
     }
