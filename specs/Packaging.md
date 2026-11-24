@@ -242,7 +242,10 @@ It requires, in this order:
    recorded with the pin, so a host installs exactly the bundle CI signed
    for that revision, and refuses one whose hash or signature does not
    verify. The same rules as now apply otherwise (a running copy is left
-   alone until the next switch). The operator's installed `/Applications`
+   alone until the next switch). _Amended 2026-11-24 by PKG-AREQ8 item 13:_
+   a running copy is not deleted or overwritten, but the new bundle is
+   renamed into its place, `ah-background` is restarted with SIGTERM and an
+   idle GUI is quit by an AppleEvent. The operator's installed `/Applications`
    copy on a development Mac is not replaced by tests of this work.
    _Amended 2026-11-22:_ the hash recorded with the pin is that of the
    signed app's zip in the fleet store, and the pin records it beside the revision and
@@ -287,7 +290,9 @@ in Notification Center.
 
 Decided 2026-11-21 by Zahary Karadjov (relayed by agent-upgrades); items 5
 to 12 added 2026-11-23 by Zahary Karadjov (relayed by voice-mgr); item 2's
-FSKit enablement corrected 2026-11-23 by Zahary Karadjov (P8-2). ☐ Not
+FSKit enablement corrected 2026-11-23 by Zahary Karadjov (P8-2); item 13
+added 2026-11-24 by Zahary Karadjov (relayed by agent-upgrades, dotfiles#8
+re-review). ☐ Not
 implemented; planned as BPP-M4 in
 [the Background Process Packaging plan](../milestones/2026-11-02-Background-Process-Packaging.milestones.org).
 
@@ -482,6 +487,42 @@ he changed them. They settle what the four points above left open.
 
     Once a profile has expired, the workflow refuses to sign with it and the
     check fails under item 6.
+
+13. **A deploy restarts the running app gracefully (operator decision
+    2026-11-24, relayed by agent-upgrades, dotfiles#8 re-review).** The
+    operator chose a graceful restart over a deploy that fails until someone
+    quits the app by hand. A SIGTERM restart of `ah-background` and an
+    AppleEvent quit of a GUI with no live sessions are not force-quits in the
+    sense of [§ Packaged Component Upgrade Stance](#packaged-component-upgrade-stance);
+    a SIGKILL, or a quit of a GUI with live sessions, still is. The deploy:
+    - unpacks and verifies the new bundle, then renames it into
+      `/Applications` while the old one runs, with the old bundle renamed
+      aside (`.Agent Harbor.app.old`) in the same volume, which does not
+      disturb its running processes. The old bundle is deleted only once no
+      process has a file of it open, never under running Electron helpers;
+    - restarts `ah-background` with SIGTERM through launchd
+      (`gui/<uid>/com.agent-harbor.background`) and checks that the new
+      process runs the new bundle's build. It never sends SIGKILL, so it
+      waits for the SIGTERM to take effect and then starts the job
+      (`launchctl kill SIGTERM`, then `launchctl kickstart`), rather than
+      using `launchctl kickstart -k`, whose stop launchd may escalate to
+      SIGKILL after the job's exit timeout (launchd.plist(5) `ExitTimeOut`);
+      an instance that does not exit is left running and fails the deploy
+      under item 6;
+    - quits the GUI only by an AppleEvent quit by its bundle ID
+      (`com.agentharbor.AgentHarbor`), and only when it has no live
+      sessions: the per-user daemon is not running, or it lists none that is
+      queued, provisioning, running, pausing, resuming or stopping. A GUI
+      with live sessions, or whose sessions cannot be listed, is left
+      running and reported as `pending restart` with the exact step; that is
+      not a failure;
+    - moves the standalone `ah`'s `current` link only after `ah-background`
+      has restarted from the new bundle, so the CLI does not move ahead of
+      the app.
+
+    The product follow-up, in which `ah-background` notices that its
+    bundle's revision changed and relaunches itself when idle, is BPP-M4
+    deliverable (j).
 
 _Why:_ the operator requires each new deployment to be fully functional. The
 app the fleet's `home-switch` installed on 2026-11-21 is the ad-hoc-signed
@@ -1621,8 +1662,8 @@ daemon handoff claim.
 | `agentharborfs-daemon`                                                                            | Nix, native Linux, portable                                                          | In-VM AgentHarborFS control-plane service                               | In-VM control-plane daemon (SC31) serving active AgentHarborFS mounts over a Unix socket. Not part of per-user daemon hot handoff: package upgrade must not stop it or unmount live mounts. New sessions use current; a separate privileged rolling restart or final uninstall handles service replacement.                                                                                                                                                                                                                                                                                                                                                        |
 | systemd and launchd service metadata                                                              | Native Linux, Homebrew/macOS install flow, Electron macOS resources                  | Service manager                                                         | Metadata may be installed and reloaded during upgrade. Running services are not stopped on package upgrade; changed `ExecStart` takes effect on explicit restart or socket activation.                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | macOS FSKit extension                                                                             | Electron macOS bundle                                                                | macOS system extension service                                          | Not hot-swapped under active mounts. Upgrade is staged, then activated only after OS approval and mount drain; old extension payload remains until inactive.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| Electron app resources and GUI shell                                                              | Electron packages, native Linux/nFPM, Homebrew cask                                  | Desktop UI process                                                      | GUI may be relaunched independently. Running GUI processes are not force-quit to protect active sessions. CLI/runtime payloads are activated outside the app bundle.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Background Process (`ah-background`)                                                              | Electron (macOS LoginItems bundle, Linux and Windows `resources/cli`), Nix, portable | Per-user desktop process: tray, global shortcuts, launcher, voice entry | Same stance as the GUI shell: relaunched independently, never force-quit by a package upgrade. It holds no session state and is not part of the daemon handoff or runner adoption. The running instance keeps the binary it started from until it exits (tray quit, logout); a copy of the new version started beside it exits at once on the single-instance lock ([Agent-Harbor-GUI.md § Background Process Problems](Agent-Harbor-GUI.md#background-process-problems) B4, B5), so the new version runs from the next start by the login registration or the app.                                                                                                |
+| Electron app resources and GUI shell                                                              | Electron packages, native Linux/nFPM, Homebrew cask                                  | Desktop UI process                                                      | GUI may be relaunched independently. Running GUI processes are not force-quit to protect active sessions. An AppleEvent quit of a GUI with no live sessions is not a force-quit; a fleet deploy leaves a GUI with live sessions running and reports `pending restart` (PKG-AREQ8 item 13, operator decision 2026-11-24). CLI/runtime payloads are activated outside the app bundle.                                                                                                                                                                                                                                                                                |
+| Background Process (`ah-background`)                                                              | Electron (macOS LoginItems bundle, Linux and Windows `resources/cli`), Nix, portable | Per-user desktop process: tray, global shortcuts, launcher, voice entry | Same stance as the GUI shell: relaunched independently, never force-quit by a package upgrade. A SIGTERM restart via launchd is not a force-quit (PKG-AREQ8 item 13, 2026-11-24). It holds no session state and is not part of the daemon handoff or runner adoption. The running instance keeps the binary it started from until it exits (tray quit, logout); a copy of the new version started beside it exits at once on the single-instance lock ([Agent-Harbor-GUI.md § Background Process Problems](Agent-Harbor-GUI.md#background-process-problems) B4, B5), so the new version runs from the next start by the login registration or the app.             |
 | Windows voice models and local voice runtime                                                      | Windows Electron installer                                                           | `ah voice` and voice-enabled sessions                                   | Versioned data/runtime payload under activation store. Existing voice sessions keep the model/runtime directory they opened. New sessions use current. Cleanup refuses live references.                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Desktop automation tools (`sway`, Appium, OCR)                                                    | Nix closure, native Linux (nFPM), portable bundle, or native package dependencies    | OS packages or child processes                                          | External dependencies are not hot-upgraded by Agent Harbor. AH package hooks must not kill existing desktop sessions; new sessions may observe the OS package manager's current version.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Browser/Playwright/Electron automation payloads                                                   | Nix closure, Electron bundle, native dependencies                                    | Browser automation child processes                                      | Session-owned browser processes keep their started binaries and profile directories. New sessions use current. Package-level replacement must not delete active profiles or payloads.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
