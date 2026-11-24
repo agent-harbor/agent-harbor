@@ -7,6 +7,9 @@ does with the replies.
   (preregistration/judging.md, "Who sees what").
 - An urgent call's Why now carries the situation's reason, not the model's;
   a call request's brief has no Why now even if the model writes one.
+- Expected questions (VUC-C9) are asked for and rendered after Questions;
+  the writer is still never shown a pre-registered question, here checked
+  for all 12 situations' prompts.
 - "Option B" is accepted as the recommendation of option B.
 - A talker summary over the token limit is asked for again, shorter, and
   one still over the limit after the retries is returned as over the limit,
@@ -45,6 +48,7 @@ def brief_json(**over):
             "questions": [{"question": "Keep the checkpoint?", "options": [
                 {"label": "A", "description": "Copy it, then stop."}, {"label": "B", "description": "Stop now."}],
                 "recommendation": "Option A", "reason": "Keeps the result."}],
+            "expected_questions": [{"question": "What does it cost per hour?", "answer": "$4.10 per hour."}],
             "facts": {key: [] for key, _ in tpl.FACT_GROUPS}, "not_known": ["Whether it is any good."]}
     data["facts"]["figures"] = ["$4.10 per hour"]
     data.update(over)
@@ -154,3 +158,27 @@ def test_summary_still_over_limit_is_reported_not_cut(monkeypatch):
 
 def test_fill_leaves_other_braces_alone():
     assert writer.fill("{a} {requestId}", a="x") == "x {requestId}"
+
+
+def test_expected_questions_are_asked_for_and_rendered():
+    script = Script(brief_json())
+    brief, md, _ = writer.write_brief(Client(transport=script), DEV)
+    schema = script.requests[0]["response_format"]["json_schema"]["schema"]
+    assert "expected_questions" in schema["required"]
+    assert "expected_questions" in script.requests[0]["messages"][0]["content"]
+    assert [(e.question, e.answer) for e in brief.expected_questions] == [("What does it cost per hour?",
+                                                                           "$4.10 per hour.")]
+    assert tpl.check_markdown(md, "urgent", expected_questions_required=True) == []
+
+
+def test_no_preregistered_question_reaches_the_writer_prompt():
+    """All 12 situations: the prompt the writer sends holds none of the 60
+    question texts (only writer_input() goes in; a key may restate a phrase
+    of the record, as S11-Q1's does, so keys are not searched)."""
+    for s in PREREG:
+        script = Script(brief_json())
+        writer.write_brief(Client(transport=script), dict(s, kind="urgent", urgency_reason="spend_running"))
+        sent = script.requests[0]["messages"][0]["content"]
+        assert '"questions"' not in sent and '"must_contain"' not in sent
+        for q in s["questions"]:
+            assert q["text"] not in sent
