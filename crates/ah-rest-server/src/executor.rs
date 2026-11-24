@@ -5025,10 +5025,24 @@ impl TaskExecutor {
                     socket_path.display()
                 )
             })?;
-        frame
-            .write_to(&mut stream)
-            .await
-            .with_context(|| format!("failed to write terminal input to session {session_id}"))?;
+        // Keep the connection until the recorder answers for the frame: one
+        // that closes at once can be refused on macOS, where the recorder
+        // attests a peer by a pid the kernel stops reporting once it has
+        // closed (`ah_core::session_control`).
+        let outcome = ah_core::session_control::send_acknowledged(
+            &mut stream,
+            std::slice::from_ref(&frame),
+            ah_core::session_control::SESSION_CONTROL_ACK_TIMEOUT,
+        )
+        .await
+        .with_context(|| format!("failed to write terminal input to session {session_id}"))?
+        .into_result()
+        .with_context(|| format!("terminal input to session {session_id} was dropped"))?;
+        if let ah_core::session_control::SessionControlOutcome::Unconfirmed(reason) = outcome {
+            // As before acknowledgements: the frame was written, and a
+            // recorder that predates them confirms nothing.
+            debug!(session = %session_id, %reason, "terminal input delivery unconfirmed");
+        }
         Ok(())
     }
 
@@ -10509,6 +10523,8 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
         TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
+        TaskManagerMessage::SessionControlAckRequest(_) => "SessionControlAckRequest",
+        TaskManagerMessage::SessionControlAck(_) => "SessionControlAck",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -11479,6 +11495,14 @@ async fn handle_recorder_connection(
                 // Only the remote-session daemon's command-exec channel
                 // carries it, to the recorder that reads that channel.
                 debug!(session = %session_id, "Received a PtyExitSignal frame on REST executor socket; ignoring");
+            }
+            Ok(
+                TaskManagerMessage::SessionControlAckRequest(_)
+                | TaskManagerMessage::SessionControlAck(_),
+            ) => {
+                // Acknowledgements of session-socket commands travel between a
+                // recorder and its followers only.
+                debug!(session = %session_id, "Received a session-socket acknowledgement frame on REST executor socket; ignoring");
             }
             Ok(
                 TaskManagerMessage::PrepareUpgrade(_)

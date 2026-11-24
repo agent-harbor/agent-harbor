@@ -552,9 +552,11 @@ const PERSISTED_LLM_PROVIDER_KEY: &str = "llm_provider_endpoint";
 /// handle under ([`InternalSession::provisioned_workspace_cleanup`]).
 const PERSISTED_WORKSPACE_CLEANUP_KEY: &str = "provisioned_workspace_cleanup";
 
-/// The key the persisted record stores the task's Manager settings under
-/// ([`InternalSession::manager_request`]).
-pub(crate) const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
+/// The key the persisted record stores the session's Manager settings under
+/// ([`InternalSession::manager_request`]): a task's, a `POST /api/v1/sessions`
+/// session's, and a direct launch's, which the CLI writes on the row it
+/// registers (`specs/Manager-Agent.md` FM-AREQ8).
+pub const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
 
 /// A session's LLM provider as the persisted record stores it: its endpoint,
 /// API style, model and placeholder marker, never a configured credential.
@@ -3617,6 +3619,13 @@ impl DatabaseSessionStore {
         // cache: the row's copy is the current one.
         if persisted.session.description.is_some() {
             cached.session.description = persisted.session.description;
+        }
+        // The Manager's consent is written to the row by whoever registered
+        // the session (a direct launch, or its daemon re-registering it with
+        // this server), so the row's copy is the one the evaluation scheduler
+        // enforces (`specs/Manager-Agent.md` FM-AREQ8).
+        if persisted.manager_request.is_some() {
+            cached.manager_request = persisted.manager_request;
         }
         // The handle is the store's (its own table), never the cache's.
         if persisted.session.handle.is_some() {
@@ -7979,6 +7988,47 @@ mod tests {
         assert_eq!(cached.session.status, SessionStatus::Completed);
         assert_eq!(cached.session.ended_at, Some(ended_at));
 
+        Ok(())
+    }
+
+    /// A session's Manager consent written to its row after the server cached
+    /// it (a direct launch's daemon registering it again, BRM6) is the one
+    /// the store answers, which is what the evaluation scheduler enforces
+    /// (`specs/Manager-Agent.md` FM-AREQ8).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn database_store_get_session_reads_the_rows_manager_consent_over_the_cache()
+    -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        store
+            .sessions
+            .write()
+            .await
+            .get_mut(&session_id)
+            .expect("cached")
+            .manager_request = None;
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let mut record = db_store.get(&session_id).await?.expect("session record");
+        let mut config: serde_json::Value =
+            serde_json::from_str(record.runtime_config.as_deref().unwrap_or("{}"))?;
+        config[PERSISTED_MANAGER_REQUEST_KEY] = serde_json::json!({ "autoAnswer": ["questions"] });
+        record.runtime_config = Some(config.to_string());
+        db_store.update(&record).await?;
+
+        let loaded = store.get_session(&session_id).await?.expect("session should be readable");
+        assert_eq!(
+            loaded.manager_request,
+            Some(ah_rest_api_contract::ManagerRequest {
+                auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+                question_automation: None,
+                auto_answer_timing: None,
+            })
+        );
         Ok(())
     }
 

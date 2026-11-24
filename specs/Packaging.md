@@ -2381,11 +2381,27 @@ without `ELECTRON_RUN_AS_NODE` it opens the app instead. Agent Harbor does not
 run those methods (it selects a credential headlessly), so this matters only
 to another ACP client pointed at the bundled launcher.
 
-`scripts/check-macos-claude-code-acp.sh` checks a signed app under `env -i`:
+**Open conflict, awaiting an operator decision (2026-11-24):** the DMG's app
+cannot run the launcher. electron-builder's `afterPack` flips the hardened
+Electron fuses on every platform (`electron-app/build-resources/fuses.config.cjs`),
+and they disable `RunAsNode`, as
+[Sensitive-Store-Key-Custody.md § Tier 1, "Client hardening"](Sensitive-Store-Key-Custody.md)
+requires. With that fuse disabled Electron ignores `ELECTRON_RUN_AS_NODE`, so the
+launcher starts the GUI app instead of Node.js. Release dry runs 45320467851 and
+45414257822 show this: the process was killed (SIGKILL) after 5 s with no output.
+K1 (a) and the Client hardening requirement cannot both hold. See
+`issues/2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org`.
+
+`scripts/check-macos-claude-code-acp.sh` checks a signed app under `env -i`.
+First it reads the app's Electron fuse wire, and it fails at once, naming the
+fuse, when `RunAsNode` is disabled. Then
 `claude-code-acp --version` prints the bundled adapter's version,
 `claude-code-acp --cli --help` reaches Claude Code through the adapter, and the
-bundled `claude --version` reports `claude-code-default`. The release job runs
-it after "Sign App Bundle", and the fleet signing job in its verification.
+bundled `claude --version` reports `claude-code-default`. Each command is
+bounded at 300 s, at least twice the slowest first launch of a freshly signed
+executable measured on the release runners (46 s). Each report gives the
+elapsed time, the signal that ended the command, if any, and the processes it
+started. The release job runs it after "Sign App Bundle", and the fleet signing job in its verification.
 `tests/macos_claude_code_acp_contract.py` (`just
 test-macos-claude-code-acp-contract`, in CI) holds the staging, the launcher,
 the signing arguments and the check to this text; `just
