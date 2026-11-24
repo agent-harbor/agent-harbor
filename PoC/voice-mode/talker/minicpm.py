@@ -129,8 +129,36 @@ def chunked_generate(model, first_chunk: int, wav_chunk: int, expected_sha256: s
     return types.MethodType(ns["streaming_generate"], model)
 
 
+# Per-session text decoding (server.py, `session.x_text_decoding`): "sample"
+# is the model's own default and this backend's behaviour before the setting
+# existed; "greedy" picks the most likely text token at every step.
+#
+# What `do_sample` reaches, read in the remote code at MODEL_REVISION
+# (modeling_minicpmo.py, MiniCPMO.streaming_generate; utils.py): only the
+# text LLM. streaming_generate hands it to its audio_chunk_generator, which
+# passes it to ChunkPrefillChunkGenerate.chunk_generate, the Qwen3 thinker's
+# token loop: with do_sample=False that loop takes torch.argmax of the logits
+# instead of top-k 100 / top-p 0.8 filtering and torch.multinomial. The
+# logit adjustments before that choice still apply in both modes (the
+# forbidden tokens, repetition penalty 1.02, our length_penalty 1.1 on the
+# terminators, temperature 0.7, which cannot change an argmax). The speech
+# tokens are sampled by TTSStreamingGenerator.generate_with_buffer, which
+# never sees do_sample: it always draws with torch.multinomial, with the
+# settings of streaming_generate's separate `tts_sampling_params` argument
+# (TTSSamplingParams: temperature 0.8, top-p 0.85, top-k 25, repetition
+# penalty 1.05), which this backend does not pass in either mode. So
+# "greedy" is greedy text with the audio decoding unchanged; the speech
+# still differs from a sampled reply's because it is conditioned on the
+# (different) text tokens and their hidden states, and because the text
+# loop no longer draws from the CUDA random generator the TTS draws from.
+TEXT_DECODINGS = ("sample", "greedy")
+
+
 class MiniCpmTalker:
     name = "minicpm-o-4.5"
+    # The session.x_text_decoding values this backend implements (server.py
+    # accepts only "sample" for a backend without this attribute).
+    text_decodings = TEXT_DECODINGS
 
     def __init__(self, model_id: str = MODEL_ID, voice_ref: str | None = None,
                  max_new_tokens: int = 384):
@@ -389,7 +417,12 @@ class MiniCpmTalker:
 
     # ---- generation ---------------------------------------------------------
 
-    def generate(self, cancelled: Callable[[], bool]) -> Iterator[tuple[str, object]]:
+    def generate(self, cancelled: Callable[[], bool],
+                 text_decoding: str = "sample") -> Iterator[tuple[str, object]]:
+        """One reply. `text_decoding`: one of TEXT_DECODINGS ("greedy":
+        do_sample=False, which reaches the text LLM only; see TEXT_DECODINGS)."""
+        if text_decoding not in TEXT_DECODINGS:
+            raise ValueError(f"text_decoding must be one of {TEXT_DECODINGS}, not {text_decoding!r}")
         self.user_turn_open = False
         self._cancelled = cancelled
         if self.profile:
@@ -400,7 +433,7 @@ class MiniCpmTalker:
             audio_token_chunk_size=self.tts_chunk,
             use_tts_template=True,
             enable_thinking=False,
-            do_sample=True,
+            do_sample=text_decoding == "sample",
             max_new_tokens=self.max_new_tokens,
             length_penalty=1.1,
         )

@@ -15,8 +15,10 @@ connections swaps their saved model state (KV caches) in and out.
 
 Extensions (see README.md): `session.x_prefill` ("incremental": prefill the
 user's audio in chunks while it arrives, the default; "commit": all of it at
-input_audio_buffer.commit), `x.talker.timing` server events with the
-duration of each prefill/generation stage, and the client count: `x_clients`
+input_audio_buffer.commit), `session.x_text_decoding` ("sample": the
+model's own text sampling, the default; "greedy": the most likely text
+token at every step, for a backend that implements it), `x.talker.timing`
+server events with the duration of each prefill/generation stage, and the client count: `x_clients`
 in the session object, `x.talker.clients` events whenever another client
 connects or leaves, and `GET /health` (plain HTTP on the same port, no
 WebSocket). A latency measurement is only valid while it is the one client,
@@ -172,6 +174,19 @@ class Utterance:
 
 
 PREFILL_MODES = ("incremental", "commit")
+# session.x_text_decoding. "sample" is the default and what every backend
+# did before the setting existed; a backend lists the values it implements
+# in its `text_decodings` class attribute (minicpm.py, TEXT_DECODINGS, which
+# also records what greedy changes in the model), and one without it
+# implements "sample" only.
+TEXT_DECODINGS = ("sample", "greedy")
+DEFAULT_TEXT_DECODING = "sample"
+
+
+def backend_text_decodings(backend) -> tuple[str, ...]:
+    """The x_text_decoding values `backend` implements (looked up on the
+    class, as settings() is: a test double may fail on any attribute)."""
+    return tuple(getattr(type(backend), "text_decodings", (DEFAULT_TEXT_DECODING,)))
 
 
 @dataclass
@@ -180,6 +195,7 @@ class Session:
     instructions: str = ""
     voice: str = "default"
     prefill: str = "incremental"
+    text_decoding: str = DEFAULT_TEXT_DECODING  # session.x_text_decoding
     # Items in the order the model saw them; only the model thread changes it.
     items: list[Item] = field(default_factory=list)
     utt: Utterance | None = None  # input_audio_buffer (event loop)
@@ -206,6 +222,7 @@ class Session:
             "turn_detection": None,
             "input_audio_transcription": None,
             "x_prefill": self.prefill,
+            "x_text_decoding": self.text_decoding,
         }
 
 
@@ -236,6 +253,7 @@ class Talker:
         # the class, as a backend without settings() is a plain object.
         settings = getattr(type(self.backend), "settings", None)
         self.backend_settings = settings(self.backend) if settings else {}
+        self.text_decodings = backend_text_decodings(self.backend)
         self.owner: Session | None = None
         # The model holds conversation state (its own, or what a failed
         # reset or a finished session left in it) until it is released.
@@ -250,13 +268,19 @@ class Talker:
     def health(self) -> dict:
         """What GET /health reports: the backend, how many clients are
         connected, the deploy (start time, sources, settings), the GPU memory
-        its allocator holds, and whether a conversation's state is in the
-        model (or parked)."""
+        its allocator holds, whether a conversation's state is in the model
+        (or parked), and the text decoding: the default, the values the
+        backend implements, and how many open sessions use each."""
+        in_use = {mode: 0 for mode in self.text_decodings}
+        for conn in self.connections:
+            in_use[conn.session.text_decoding] = in_use.get(conn.session.text_decoding, 0) + 1
         return {"status": "ok", "model": self.backend.name, "clients": len(self.connections),
                 "started": self.started, "sources": self.sources,
                 "settings": dict(self.backend_settings, trim=self.trim.as_dict()),
                 "gpu_memory": self.memory(),
-                "conversations": {"held": self.holding, "parked": len(self.parked)}}
+                "conversations": {"held": self.holding, "parked": len(self.parked)},
+                "text_decoding": {"default": DEFAULT_TEXT_DECODING, "supported": list(self.text_decodings),
+                                  "sessions": in_use}}
 
     def _method(self, name: str):
         """The backend's optional method `name`, bound, or None. Looked up on
@@ -558,7 +582,13 @@ class Talker:
                     self._drop_partial(session)
                 self._flush_deferred(session)
                 emit("outbox", None)
-                for kind, value in self.backend.generate(cancel.is_set):
+                # The default passes nothing extra, so a default session calls
+                # every backend exactly as before x_text_decoding existed (and a
+                # backend without it is never asked for anything else: the
+                # session update refuses a value it does not implement).
+                decoding = ({} if session.text_decoding == DEFAULT_TEXT_DECODING
+                            else {"text_decoding": session.text_decoding})
+                for kind, value in self.backend.generate(cancel.is_set, **decoding):
                     if cancel.is_set():
                         break
                     if kind == "text":
@@ -665,11 +695,26 @@ class Connection:
 
     async def on_session_update(self, ev):
         s = ev.get("session", {})
+        # x_text_decoding is checked before anything is applied, so that a
+        # refused update changes nothing (as an invalid x_prefill does).
+        decoding = s.get("x_text_decoding")
+        if "x_text_decoding" in s:
+            if decoding not in TEXT_DECODINGS:
+                await self.error(f"x_text_decoding must be one of {TEXT_DECODINGS}", event_id=ev.get("event_id"))
+                return
+            if decoding not in self.talker.text_decodings:
+                await self.error(f"x_text_decoding {decoding!r} is not implemented by the {self.talker.backend.name} "
+                                 f"backend (it implements {self.talker.text_decodings})", event_id=ev.get("event_id"))
+                return
         if "x_prefill" in s:
             if s["x_prefill"] not in PREFILL_MODES:
                 await self.error(f"x_prefill must be one of {PREFILL_MODES}", event_id=ev.get("event_id"))
                 return
             self.session.prefill = s["x_prefill"]
+        if "x_text_decoding" in s:
+            # Per session: it applies to this connection's next reply (one in
+            # progress keeps the decoding it started with) and to no other.
+            self.session.text_decoding = decoding
         if "instructions" in s and s["instructions"] != self.session.instructions:
             self.session.instructions = s["instructions"] or ""
             self.session.dirty = True
