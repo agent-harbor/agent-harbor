@@ -11,7 +11,6 @@ writes into --out
                        and a copy of terraform/oci as module/)
   cloudformation.yaml  the AWS CloudFormation template (Launch Stack)
   azuredeploy.json     the Azure ARM template (Deploy to Azure)
-  deployment.yaml      the GCP Deployment Manager configuration
   image-manifest.json  the release manifest (see MANIFEST_SCHEMA)
   SHA256SUMS           sha256sum-format digests of the files above
 
@@ -87,14 +86,13 @@ IMAGES = [
 COPIED = {
     "cloudformation.yaml": "aws/cloudformation.yaml",
     "azuredeploy.json": "azure/azuredeploy.json",
-    "deployment.yaml": "gcp/deployment.yaml",
 }
 ARTIFACT_NAMES = ["stack.zip", *COPIED]
 
 # The one entrypoint of each provider that a documentation button or snippet uses.
 ENTRYPOINTS = {
     "aws": ["aws/cloudformation.yaml", "terraform/aws"],
-    "gcp": ["gcp/deployment.yaml", "terraform/gcp"],
+    "gcp": ["terraform/gcp/tutorial.md", "terraform/gcp"],
     "azure": ["azure/azuredeploy.json", "azure/main.bicep", "terraform/azure"],
     "oci": ["oci/main.tf", "oci/schema.yaml", "terraform/oci"],
     "hetzner": ["hetzner/cloud-init.yaml", "hetzner/launch-hcloud.sh", "terraform/hetzner"],
@@ -131,7 +129,6 @@ def build_manifest(tag: str, ids: dict | None = None) -> dict:
             {"name": name, "provider": provider}
             for name, provider in (
                 ("cloudformation.yaml", "aws"),
-                ("deployment.yaml", "gcp"),
                 ("azuredeploy.json", "azure"),
                 ("stack.zip", "oci"),
             )

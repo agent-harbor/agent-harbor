@@ -111,7 +111,11 @@ function PasswordSignInForm() {
       if (outcome.kind === 'throttled') {
         wait.start(outcome.retryAfterSeconds);
       }
-      setMessage({ tone: 'error', text: passwordSignInMessage(outcome) });
+      setMessage({
+        tone: 'error',
+        text: passwordSignInMessage(outcome),
+        field: outcome.kind === 'refused',
+      });
     } catch {
       setMessage({ tone: 'error', text: UNREACHABLE_MESSAGE });
     } finally {

@@ -14,7 +14,7 @@
 > **GUI styles**, Executive, Compact, Detailed and Full, and Executive is
 > redefined around a manager-written summary of each turn that needs the
 > user: [Executive-Turn-Summary.md](Executive-Turn-Summary.md) (ETS-AREQ1 to
-> ETS-AREQ18). An entry's details and raw events move to the RAW LLM view
+> ETS-AREQ18). An entry's details and raw events move to the LLM view
 > (AFP-AREQ1); pipelines (AFP-AREQ7) and line numbers (AFP-AREQ8) are added.
 
 ## Why
@@ -44,14 +44,14 @@ Expansion is local: it changes one group, not the style. A fuller GUI style
 (AFP-AREQ4) shows the same details everywhere at once.
 
 - _Observed by:_ a test that, at every style, the set of events reachable by
-  expanding everything in the feed, together with the events the RAW LLM
+  expanding everything in the feed, together with the events the LLM
   view's Events tab lists (below), equals the session's full event list.
 
-**Amended (operator, 2026-11-23): details and raw events only in RAW LLM.**
+**Amended (operator, 2026-11-23): details and raw events only in LLM.**
 The operator, verbatim: "The information that's currently displayed in
 DETAILS and RAW EVENTS should really be accessible only through the RAW LLM
-interface". The feed-styles prototype's expansion ladder (its FST-24, on the
-design branch) stepped an entry through rest, open, **details** (the facts
+interface". The feed's former prototype's expansion ladder (FST-24,
+[activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md)) stepped an entry through rest, open, **details** (the facts
 panel) and **raw** (the wire events as JSON). In the feed the ladder now has
 two steps:
 
@@ -60,10 +60,10 @@ two steps:
   stages (AFP-AREQ7).
 
 The disclosure toggles between them (Enter or Space; Escape collapses).
-The facts and the raw events are reached through **Open in RAW LLM**, in the
+The facts and the raw events are reached through **Open in LLM**, in the
 entry's context menu and as the last item of an open entry:
 
-- it switches the center view to RAW LLM and selects the exchange the entry
+- it switches the center view to LLM and selects the exchange the entry
   came from: the request whose response made the tool call, or, for an
   event no exchange made, the last exchange started before it;
 - the exchange detail gains an **Events** tab (key `7`,
@@ -74,12 +74,11 @@ entry's context menu and as the last item of an open entry:
   the sizes, the model, the author, the sub-agent, the source event types)
   and its raw event as formatted JSON with Copy; the entry it was opened
   from is selected and scrolled to;
-- a session with no captured LLM traffic still has the Events tab: the RAW
-  LLM view then lists the session's events alone, in time order, under its
+- a session with no captured LLM traffic still has the Events tab: the LLM view then lists the session's events alone, in time order, under its
   empty-capture explanation, so nothing the feed hides becomes unreachable.
 
 - _Observed by:_ a component test that an open entry has no details or raw
-  step, and that its Open in RAW LLM selects the right exchange with the
+  step, and that its Open in LLM selects the right exchange with the
   Events tab showing the entry selected; a test over a recording without
   LLM capture that every event is listed in the Events tab.
 
@@ -89,7 +88,7 @@ These kinds of event are **technical**:
 
 - session and recorder metadata (`session_started` details,
   `orchestration`/`monitoring_capabilities`, `session_activity_observation`);
-- per-request accounting (`llm_request`, `llm_usage`; the RAW LLM view and the
+- per-request accounting (`llm_request`, `llm_usage`; the LLM view and the
   cost indicators show them);
 - recorder bookkeeping (snapshot and relay notices);
 - debug `log` records.
@@ -158,8 +157,7 @@ merged row:
   over a preview.
 
 The merged events stay reachable (AFP-AREQ1); at Full the row names its
-source event types and their count, and the events themselves are in the RAW
-LLM view's Events tab. The merge rules are data, shared by both
+source event types and their count, and the events themselves are in the LLM view's Events tab. The merge rules are data, shared by both
 UIs, with a test per rule over the recordings (AFP-AREQ6).
 
 ## AFP-AREQ4: GUI styles: Executive, Compact, Detailed, Full
@@ -254,7 +252,7 @@ docs, and the open-source Grok CLI's rendering code) found:
   summary;
 - one spinner line for the turn, with the elapsed time;
 - both a style knob (AFP-AREQ4) and a full view: the Full style, or the
-  RAW LLM view;
+  LLM view;
 - a reduced-motion mode.
 
 ## AFP-AREQ6: Recorded sessions are the test data

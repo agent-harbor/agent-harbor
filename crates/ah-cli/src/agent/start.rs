@@ -177,6 +177,7 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
         AgentSoftware::Acp => Box::new(ah_agents::acp()),
         AgentSoftware::Amp => Box::new(ah_agents::amp()),
         AgentSoftware::Muse => Box::new(ah_agents::muse()),
+        AgentSoftware::Zcode => Box::new(ah_agents::zcode()),
         AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor
@@ -16059,6 +16060,7 @@ impl AgentStartArgs {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Muse => "muse",
+            AgentSoftware::Zcode => "zcode",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
@@ -17386,6 +17388,18 @@ impl AgentStartArgs {
                     data.join("session-index.db-wal"),
                     data.join("session-index.db-shm"),
                     data.join("rewind-progress-v2"),
+                ]
+            }
+            AgentSoftware::Zcode => {
+                // ZCode keeps every session in one SQLite store (WAL mode,
+                // specs/3rd-Party-Agents/Zai-ZCode.md § Where are chat sessions
+                // stored?); the store and its WAL/shared-memory files go
+                // together so no half-checkpointed session is left behind.
+                let db = PathBuf::from(".zcode/cli/db");
+                vec![
+                    db.join("db.sqlite"),
+                    db.join("db.sqlite-wal"),
+                    db.join("db.sqlite-shm"),
                 ]
             }
             _ => Vec::new(),

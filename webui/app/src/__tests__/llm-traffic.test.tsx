@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view (`specs/LLM-Traffic-Visualizer.md` § "WebUI redesign: the
- * RAW LLM view", LTV-AREQ1..8): its view model over services that answer
+ * The LLM view (`specs/LLM-Traffic-Visualizer.md` § "WebUI redesign: the
+ * LLM view", LTV-AREQ1..8): its view model over services that answer
  * from the wire model, and its rendering, keyboard included.
  *
  * The fixture is the wire model the server serves (the shape of the Rust
@@ -307,7 +307,7 @@ describe('llm traffic wire functions', () => {
   });
 });
 
-describe('the RAW LLM view', () => {
+describe('the LLM view', () => {
   it('lists the inference exchanges with lanes, columns and the totals footer', async () => {
     mount(services());
     await waitFor(() => expect(rowIds()).toEqual(['x-m1', 'x-s1', 'x-m2']));
@@ -453,7 +453,8 @@ describe('the RAW LLM view', () => {
     const next = screen.getByTestId('detail-next') as HTMLButtonElement;
     // x-m1 opens the main thread: no previous.
     expect(previous.disabled).toBe(true);
-    expect(previous.className).toContain('disabled:opacity-30');
+    // The shared button's disabled look (`.btn:disabled`).
+    expect(previous.className).toContain('btn');
     expect(previous.title).toBe('The first exchange of the thread');
     expect(next.disabled).toBe(false);
     // ▶ goes to the thread's next exchange (#4), past the sub-agent's #3.

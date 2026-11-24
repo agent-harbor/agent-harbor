@@ -11,11 +11,10 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
-import { AppFrame } from '../../components/layout/AppFrame';
 import { createDashboardPageVM } from '../../pages/dashboard/dashboard-page-vm';
 import { DashboardPageView } from '../../pages/dashboard/DashboardPageView';
+import { AppPageFrame } from '../app-page-frame';
 import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../fixtures/inbox';
 import {
   createMockDashboardServices,
   defaultDashboardFixture,
@@ -35,11 +34,10 @@ type Story = StoryObj<typeof meta>;
 function page(fixture: DashboardFixture) {
   return (
     <StorybookProviders sessions={fixture.sessions} drafts={fixture.drafts}>
-      <FakeInboxProvider>
-        <AppFrame>
-          <DashboardPageView vm={createDashboardPageVM(createMockDashboardServices(fixture))} />
-        </AppFrame>
-      </FakeInboxProvider>
+      {/* The dashboard routes render the app's Navbar above the page (DASH-1). */}
+      <AppPageFrame>
+        <DashboardPageView vm={createDashboardPageVM(createMockDashboardServices(fixture))} />
+      </AppPageFrame>
     </StorybookProviders>
   );
 }

@@ -26,6 +26,7 @@ import {
   type RecordedKeyframes,
 } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import type { AgentSoftware, SessionModelsService } from '../../pages/task-details/session-models';
+import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 import {
   createBranchSessionFixture,
@@ -169,10 +170,12 @@ export interface TaskDetailsFixture {
   /** The terminal's keyframes over `ptyFrames`, built when it was recorded (the TUI's seek). */
   keyframes?: RecordedKeyframes;
   /**
-   * The session's LLM traffic (the RAW LLM view): `GET …/llm-traffic` and
+   * The session's LLM traffic (the LLM view): `GET …/llm-traffic` and
    * each exchange's detail by id. Absent: no traffic recorded.
    */
   llmTraffic?: StandInLlmTraffic;
+  /** The breadcrumb's workspace switcher; absent: `createFakeWorkspaceSwitcher()`. */
+  workspaceSwitcher?: WorkspaceSwitcherServices;
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -484,7 +487,7 @@ export function defaultTaskDetailsFixture(
     } as TaskSessionsResponse,
     // The centre's three views serve a recorded run (WTA-AREQ13): its wire
     // events (GUI), its terminal (TUI, replayed over the live socket while the
-    // session runs) and its LLM traffic (RAW LLM). No hand-written events.
+    // session runs) and its LLM traffic (LLM). No hand-written events.
     events: recordedEventsWithFileEdits(recording),
     ptyFrames: recording.ptyFrames,
     keyframes: recording.keyframes,
@@ -1055,7 +1058,7 @@ export interface StandInLlmTraffic {
 }
 
 /**
- * The RAW LLM view's stand-in services: the recorded list and details; the
+ * The LLM view's stand-in services: the recorded list and details; the
  * body search matches an exchange whose request or response holds the words;
  * the stream sends the list as one snapshot and ends (the session is over).
  * Without a recording: an empty list whose availability says none was read.
@@ -1312,7 +1315,7 @@ export function createMockTaskDetailsServices(
       setSearchParams: () => undefined,
     },
     platform: { capabilities: () => fixture.capabilities },
-    // The RAW LLM view: the recorded traffic, or none.
+    // The LLM view: the recorded traffic, or none.
     llmTraffic: createStandInLlmTraffic(fixture.llmTraffic, fixture.terminalLines ?? []),
     // The TUI view's backlog of an ended session: the recorded frames, at once,
     // and the live socket of a running one, over the same recorded frames.
@@ -1329,7 +1332,7 @@ export function createMockTaskDetailsServices(
         }
       : {}),
     // The breadcrumb's workspace switcher: three workspaces and the template picker.
-    workspaceSwitcher: createFakeWorkspaceSwitcher(),
+    workspaceSwitcher: fixture.workspaceSwitcher ?? createFakeWorkspaceSwitcher(),
     // The right sidebar's stand-in: the task's branch, its AREQs and milestones, stateful
     // (approve, reword, reject and comments change what later reads return).
     changes: createMockChangesApi({

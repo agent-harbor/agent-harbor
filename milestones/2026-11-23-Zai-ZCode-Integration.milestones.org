@@ -1,0 +1,492 @@
+#+TITLE: Z.ai ZCode Integration Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Spec approved 2026-11-23. M5 (AgentSoftware::Zcode + adapter) in progress, then M6 (ah zcode launcher); M1 PoC findings are recorded in the spec (§ Measured behaviour).
+  :last_updated: 2026-11-23
+  :current_milestone: M6
+  :manager: @subs-mgr
+  :landing_branch: agents
+  :executive_summary: Onboard Z.ai's first-party agent ZCode (`zcode`) as a native AgentSoftware::Zcode adapter at tier-1 parity (no ACP; Native TUI path); repair the OpenCode zai-coding-plan mapping alongside.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Achieve full ZCode CLI (`zcode`, github.com/zai-org/ZCode) support in every Agent Harbor integration surface at parity with tier-1 agents (Claude Code, Codex, Gemini, Cursor): core adapter, direct launcher, Native TUI output matcher, SQLite session watcher and writer, question automation and capability model, credentials (Z.ai OAuth membership and Coding Plan API key; add/import/reauth/switching), monitoring/MITM/AHR fusion, all E2E matrices, REST/TUI/WebUI catalog, health/models CLI, Nix packaging from source, documentation; plus closing the gaps in the existing OpenCode zai-coding-plan provider mapping.
+  :related_specs: [[file:../specs/3rd-Party-Agents/Zai-ZCode.md][Zai-ZCode agent spec]], [[file:../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]], [[file:../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]], [[file:../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:../specs/Agent-Question-Automation.md][Agent Question Automation]], [[file:../specs/Agent-Capability-Model.md][Agent Capability Model]], [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/Credentials-Management.md][Credentials Management]], [[file:../specs/3rd-Party-Agents/Credential-Switching.md][Credential Switching]], [[file:../specs/3rd-Party-Agents/Credential-Switching-Measurement.md][Credential Switching Measurement]], [[file:../specs/Account-Onboarding.md][Account Onboarding]], [[file:Grok-Build-Integration.milestones.org][Grok Build campaign (reference)]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones Files Specification]]
+  :END:
+
+  ZCode is Z.ai's (Zhipu's) own coding agent: an Electron desktop ADE and, from
+  the same Apache-2.0 TypeScript monorepo, a standalone CLI =zcode= (TUI with no
+  args, =--web= local web app, headless =--prompt= with
+  =--output-format text|json|stream-json=). Facts this plan depends on (all in
+  the spec, with source citations):
+
+  - *No ACP* — the =acp= command was removed upstream; =app-server= is ZCode's
+    own RPC. M7 and M11 are skipped; M9 (output matcher) is required.
+  - *No =--model= flag* — the model lives in =~/.zcode/v2/provider_config.json=.
+  - *Sessions in SQLite* — =~/.zcode/cli/db/db.sqlite= (WAL), schema undocumented.
+  - *Credentials* — OAuth membership login (=zcode login zai|bigmodel=) in
+    encrypted =~/.zcode/v2/credentials.json= (AES-256-GCM; headless hosts need
+    =ZCODE_CREDENTIAL_SECRET[_FILE]=), and plaintext API-key providers in
+    =provider_config.json=.
+  - *Claude-shaped hooks* (=PreToolUse=, =PostToolUse=, …) and a genuine
+    =AskUserQuestion= tool plus =EnterPlanMode= / =ExitPlanMode=.
+  - *Build from source only* — Node 24.14.0 + pnpm 10.33.2; no npm package.
+
+  Integration path: *native =AgentSoftware::Zcode= adapter* (decision and
+  rationale in the spec, § Integration Path Decision). The OpenCode
+  =zai-coding-plan= mapping stays as a complementary surface (M22).
+
+** Integration Surface Map (parity checklist)
+
+   | Surface | Reference implementation | ZCode target |
+   |---------|--------------------------|--------------|
+   | Agent spec document | specs/3rd-Party-Agents/Grok-Build.md | specs/3rd-Party-Agents/Zai-ZCode.md |
+   | Vendor source / Nix | vendor/opencode, nix/package-sets/tools.nix | vendor/zcode submodule + offline pnpm build derivation |
+   | AgentExecutor trait | crates/ah-agents/src/grok.rs | crates/ah-agents/src/zcode.rs |
+   | Feature flag + registry | ah-agents/Cargo.toml, lib.rs | =zcode= feature |
+   | AgentSoftware enum + helpers | ah-domain-types/src/agent.rs | =AgentSoftware::Zcode=; =supports_acp()= false; all match arms |
+   | =ah agent start --agent zcode= | ah-cli/src/agent/start.rs | all integration points |
+   | Direct launcher =ah zcode= | ah-cli/src/agent_launchers.rs | =ZcodeArgs= + define_agent_launcher! |
+   | Model flag | common_agent_flags.rs | =--zcode-model= → synthetic provider_config.json =defaultModelSelection= |
+   | ACP binary launch | =grok agent stdio= | n/a — no ACP (documented skip) |
+   | Output matcher | output_matchers/grok.rs | output_matchers/zcode.rs (required) |
+   | Session watcher | session_watchers/opencode.rs | session_watchers/zcode.rs (read-only SQLite, WAL-aware) |
+   | Session writer / forking | grok_session/ | zcode_session/ (SQLite copy + trim) |
+   | Observed-events AgentType | ah-core/src/observed_events.rs | =AgentType::Zcode= |
+   | Hooks for time travel | Claude hooks | user-scope PostToolUse/PostToolUseFailure in synthetic HOME |
+   | QuestionAgent + capability descriptor | agent_question/capabilities.rs | =QuestionAgent::Zcode=, AskUserQuestion per captured fixtures |
+   | Native-TUI recognizer | agent_question/tui.rs | =recognize_zcode= (StructuredChoice, provisional) + golden screen |
+   | Mode entry | agent_question/modes.rs | =--mode plan=, =--target=, =/goal= per version |
+   | Native TUI question matrix | matrix_native_tui.rs | zcode row |
+   | Native TUI harness matrix | native_tui_harness.rs | zcode session watcher path |
+   | Direct launcher tests | launcher_recording.rs | =test_all_agent_launchers_exist= |
+   | Anti-halting / resume / fault matrices | agent-matrix/, resume_from_ahr_matrix.rs | zcode vectors |
+   | Scenario tool profiles | llm-api-proxy scenario/tool_profiles.rs | map_zcode_tool_call + valid_tools |
+   | supports_credentials() | Codex/Claude/Cursor/Gemini | Zcode in credential_capable_variants |
+   | ah credentials add/import/reauth | credentials/commands.rs, web_reauth.rs | Z.ai OAuth (chat.z.ai) + API key; import from ~/.zcode/v2 |
+   | AH-managed home projection | start.rs proxy-session prep | provider_config.json (0600) + re-encrypted credentials.json under AH ZCODE_CREDENTIAL_SECRET_FILE |
+   | Credential switching measurement | probe_agent_credential_switch.py | every pinned version; spec § Credential switching |
+   | Account limits | ah-account-limits ZaiQuotaLimitCollector | reuse for Zcode-held Coding Plan accounts |
+   | MITM default routes | request_capture_default_routes | api.z.ai, open.bigmodel.cn, zcode.z.ai, chat.z.ai, cdn-zcode.z.ai |
+   | Transport trust | Monitoring-Transport research | ZCODE_HTTP_PROXY + ZCODE_AGENT_CA_CERT |
+   | LLM inference parser | llm-api-proxy/src/mitm.rs | OpenAI-chat (coding/paas/v4) and Anthropic (api/anthropic, zcode-plan/anthropic) |
+   | Transparent AHR / secret-shield / snapshot matrices | transparent_capture_ahr.rs, secret_shield_matrix.rs | zcode agent shape |
+   | Manual MITM smoke | just test-mitm-<agent> | just test-mitm-zcode |
+   | Health probe | health/agents/grok.rs | health/agents/zcode.rs (provenance check vs community zcode-app-cli) |
+   | ah agent models | agent/models.rs | GLM catalogue from provider_config / models.dev |
+   | TUI picker, REST/OpenAPI, WebUI | agents_selector_model.rs, ah-rest-server | zcode listed |
+   | agent-requests fixtures | agent-requests/grok/ | agent-requests/zcode/<version>/ |
+   | Rolling-window versions | nix/agent-versions.nix | zcode versions from git tags |
+   | Research session format doc | docs/research/Grok-Session-File-Format.md | docs/research/ZCode-Session-File-Format.md |
+   | Architecture tables, AGENTS.md, CLI.md | agent-integration-architecture.md | ZCode row everywhere tier-1 agents appear |
+   | OpenCode provider mapping | onboarding.rs opencode_member, opencode.rs | zai-coding-plan env key, pinned model, China plan (M22) |
+
+* Milestones
+
+** M0: Research and Agent Specification
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+   Research ZCode and write the agent spec from the template, including the
+   integration-path decision and the capability-model obligations.
+
+*** Deliverables
+    - [X] Identify the first-party agent (ZCode, =zai-org/ZCode=) and rule out look-alikes (zcode-app-cli, coding-helper, CodeGeeX)
+    - [X] Read source at =v4.0.0=: CLI flags, config/credential paths, hooks, MCP, sessions, ACP status
+    - [X] Create =specs/3rd-Party-Agents/Zai-ZCode.md= with every template section addressed or marked "measure in M1"
+    - [X] *Integration path decision*: native adapter, Native TUI path (no ACP); OpenCode mapping complementary
+    - [X] Human approval of the spec (operator, 2026-11-23; milestone review waived for the native-adapter path)
+    - [ ] Declare the upstream source clone (=third-party/zcode=, workspace =repos/zcode.toml= in the =third-party-agents= repo-set; this workspace keeps agent sources there rather than in =vendor/= submodules) — moved to M15 with the Nix packaging
+
+*** Verification
+    - Spec reviewed and approved by a human; every "measure in M1" item listed in M1
+
+** M1: PoC Experimentation with LLM API Proxy
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M0
+   :END:
+
+   Build =zcode= from source and run it against the LLM API proxy with an
+   =api-key= provider in =provider_config.json= pointing at the proxy.
+
+*** Deliverables
+    - [ ] Reproducible local build (pnpm bootstrap + build:zcode) on Linux and macOS — Linux: install/bootstrap pass and the CLI bundle runs; =build:zcode= packaging fails at =build:sea:prepare= (spec § Measured behaviour); macOS not yet tried
+    - [ ] Confirm the wire protocol of the built-in Z.ai provider and of the membership gateway — a custom =anthropic-messages= provider is confirmed (=POST <baseUrl>/v1/messages=); the built-in Z.ai provider and the membership gateway need an account
+    - [X] Confirm the output mapping table (text/json/stream-json; initial prompt into the TUI) — measured; the TUI takes no initial prompt
+    - [ ] Capture TUI output (ANSI) incl. the AskUserQuestion picker and approval prompts
+    - [ ] Capture request fixtures (=tools.json=) for =agent-requests/zcode/4.0.0/=
+    - [ ] Dump the SQLite schema of a minimal session
+    - [ ] Confirm user-scope hooks run without workspace trust; telemetry hosts contacted
+
+*** Verification
+    - Spec "measure in M1" markers resolved or carried with evidence
+
+** M2: Onboarding Bypass and Minimal Synthetic HOME
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] Enumerate first-run TUI screens (locale, login, trust) and their bypass
+    - [ ] Synthetic HOME recipe: HOME/USERPROFILE/ZCODE_DATA_BASE_DIR, provider_config.json, cli/config.json, no stray =.env=
+
+*** Verification
+    - test_name: zcode_starts_without_prompts
+      description: zcode starts in a synthetic HOME and accepts a prompt with no onboarding interaction
+      status: pending
+    - test_name: zcode_uses_custom_api_endpoint
+      description: zcode routes model calls to the configured proxy base URL
+      status: pending
+
+** M3: Credential Discovery and Adapter Plumbing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] Document the =credentials.json= cipher format and refresh/rotation behaviour
+    - [ ] Prove AH can re-encrypt a sealed OAuth login under an AH-owned =ZCODE_CREDENTIAL_SECRET_FILE=
+    - [ ] =credential_paths()= / =get_user_api_key()= for both native files
+
+*** Verification
+    - test_name: zcode_credential_projection_roundtrip
+      description: A sealed Z.ai OAuth login re-encrypted under an AH secret file is accepted by zcode in a synthetic HOME
+      status: pending
+      file: crates/ah-agents/src/zcode.rs
+
+** M4: Session Store Format Documentation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] =docs/research/ZCode-Session-File-Format.md=: tables, IDs, message/tool rows, tool_use_id source
+    - [ ] Decide watcher source: read-only SQLite polling vs stream-json; WAL handling
+    - [ ] Trim feasibility on a backup copy, relaunch with =--resume=
+
+*** Verification
+    - test_name: zcode_session_schema_documented
+      description: Schema and example rows documented for the pinned version; a manual parse extracts messages and tool calls
+      status: pending
+      file: docs/research/ZCode-Session-File-Format.md
+
+** M5: Core AgentExecutor Implementation
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2 M3
+   :END:
+
+*** Deliverables
+    - [X] =crates/ah-agents/src/zcode.rs=, =zcode= feature, registry wiring
+    - [X] =AgentSoftware::Zcode= + every helper arm; =AgentType::Zcode= in =ah-core=
+    - [X] Model selection via synthetic =provider_config.json=
+    - Deviations (recorded, as Muse M3 did): =has_direct_launcher()= stays false and =ah review --agent zcode= is refused until M6 ships =ah zcode=; an interactive launch carrying a prompt is refused (the TUI takes no initial prompt) until M9 can type it; REST launches use the compatibility argv transport until M19.
+
+*** Verification
+    - test_name: test_zcode_parse_version
+      description: Version parsing for zcode --version output
+      status: passing
+      file: crates/ah-agents/src/zcode.rs
+    - test_name: test_zcode_credential_paths
+      description: Credential paths include ~/.zcode/v2/credentials.json and provider_config.json
+      status: passing
+    - test_name: test_zcode_real_binary_headless_turn_in_synthetic_home
+      description: The real 0.18.0 binary (v4.0.0) runs a headless turn through the adapter against an endpoint, in a synthetic home, with no onboarding; tracked skip without a binary
+      status: passing
+      file: crates/ah-agents/src/zcode.rs
+      file: crates/ah-agents/src/zcode.rs
+
+** M6: CLI Integration and Direct Launcher
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+*** Deliverables
+    - [ ] =ah agent start --agent zcode=, =ah zcode=, =--zcode-model=, =SessionFileAgent::Zcode=
+    - [ ] =recording_env_vars_for_agent= and monitoring wrap
+    - [ ] =tool_profiles.rs= mapping for ZCode tool names (from M1 fixtures)
+
+*** Verification
+    - test_name: test_all_agent_launchers_exist
+      description: ah zcode is registered alongside the other direct launchers
+      status: pending
+      file: crates/ah-cli/tests/launcher_recording.rs
+
+** M7: ACP Test Infrastructure
+   :PROPERTIES:
+   :status: superseded
+   :depends_on: M0
+   :END:
+
+   Not applicable: ZCode removed its =acp= command (spec § Integration Path
+   Decision). Revisit only if upstream re-adds ACP.
+
+*** Deliverables
+    - [ ] n/a — superseded: upstream removed the acp command (spec § Integration Path Decision)
+
+*** Verification
+    - test_name: m7_superseded_no_acp
+      description: Superseded; no verification applies
+      status: pending
+
+** M8: Session Store Watcher
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4 M5
+   :END:
+
+*** Deliverables
+    - [ ] =session_watchers/zcode.rs= with =tool_id= for event fusion
+    - [ ] =infer_agent_type_from_path()= and =get_matcher_for_agent()= wired
+
+*** Verification
+    - test_name: test_zcode_session_watcher_emits_tool_ids
+      description: Watcher emits message and tool events with tool_id from a recorded SQLite store
+      status: pending
+      file: crates/ah-agents/src/session_watchers/zcode.rs
+
+** M9: Output Matcher (Native TUI Mode)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1 M5
+   :END:
+
+   Required (no ACP).
+
+*** Deliverables
+    - [ ] =output_matchers/zcode.rs= with unit tests on M1 captures
+
+*** Verification
+    - test_name: test_zcode_is_agent_message
+      description: Matcher classifies captured TUI lines (message, tool start/end, tool output)
+      status: pending
+      file: crates/ah-agents/src/output_matchers/zcode.rs
+
+** M10: Session Writer, Forking and Time Travel
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4 M8
+   :END:
+
+*** Deliverables
+    - [ ] =zcode_session/= writer; =SessionForker::register_writer(AgentType::Zcode, …)=
+    - [ ] User-scope PostToolUse hooks drive snapshots
+
+*** Verification
+    - test_name: zcode_session_fork_resume
+      description: A trimmed copy of the session store resumes with --resume at the fork point
+      status: pending
+      file: crates/ah-agents/src/zcode_session/
+
+** M11: ACP Matrix Test Extension
+   :PROPERTIES:
+   :status: superseded
+   :depends_on: M7
+   :END:
+
+   Not applicable (no ACP).
+
+*** Deliverables
+    - [ ] n/a — superseded: no ACP (see M7)
+
+*** Verification
+    - test_name: m11_superseded_no_acp
+      description: Superseded; no verification applies
+      status: pending
+
+** M12: Native TUI Harness and Question-Automation Matrix
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8 M9 M10
+   :END:
+
+*** Deliverables
+    - [ ] =QuestionAgent::Zcode=, capability descriptor per captured fixtures, recognizer verdict, golden screen, mode-entry table (spec obligations 1–8)
+    - [ ] =matrix_native_tui.rs= and =native_tui_harness.rs= rows
+
+*** Verification
+    - test_name: test_capability_registry_matches_captured_fixtures_full_supported_set
+      description: QuestionAgent::Zcode maps to AgentSoftware::Zcode and its descriptor agrees with agent-requests/zcode fixtures
+      status: pending
+      file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
+    - test_name: test_native_tui_recognizer_per_supported_agent
+      description: zcode has an explicit recognizer verdict backed by a golden screen
+      status: pending
+      file: crates/ah-scenario-format/src/agent_question/tui.rs
+
+** M13: Launcher, Recording, and Sandbox Matrix Extension
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6
+   :END:
+
+*** Deliverables
+    - [ ] zcode in launcher/recording and sandbox-modes matrices (agent-matrix/sandbox-modes/zcode_sandbox_modes.rs)
+
+*** Verification
+    - test_name: zcode_sandbox_modes
+      description: zcode runs under each sandbox mode with recording
+      status: pending
+      file: tests/e2e-tests/agent-matrix/sandbox-modes/
+
+** M14: Resume, Anti-Halting, and Fault-Injection Matrix
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :END:
+
+*** Deliverables
+    - [ ] zcode resume-from-AHR vectors, anti-halting stuck-command shape, credential fault-injection rows
+
+*** Verification
+    - test_name: resume_from_ahr_matrix zcode
+      description: zcode resumes from an AHR recording; anti-halting and fault cases pass or are tracked skips
+      status: pending
+      file: tests/e2e-tests/
+
+** M15: Nix Packaging, Health, Catalog, and UI Surfaces
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M6
+   :END:
+
+*** Deliverables
+    - [ ] Offline Nix derivation of the pnpm build; =zcode= on the devshell PATH
+    - [ ] Health probe (with provenance check), =ah agent models=, TUI picker, REST/OpenAPI, WebUI
+
+*** Verification
+    - test_name: zcode_nix_build_reports_version
+      description: nix build of the pinned zcode reports its declared version
+      status: pending
+      file: nix/package-sets/tools.nix
+
+** M17: Transparent MITM, LLM Request Capture, and AHR Event Fusion
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M6 M8
+   :END:
+
+*** Deliverables
+    - [ ] Default routes for Z.ai/BigModel/ZCode hosts; trust via =ZCODE_AGENT_CA_CERT=
+    - [ ] =just test-mitm-zcode=; zcode shape in transparent/secret-shield/snapshot matrices
+
+*** Verification
+    - test_name: just test-mitm-zcode
+      description: Transparent capture records zcode LLM requests with fused tool_use_id correlation
+      status: pending
+      file: scripts/test_mitm_agent.py
+
+** M18: Full Credentials Management Parity
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M5 M6 M17
+   :END:
+
+*** Deliverables
+    - [ ] =ah credentials add/import/reauth= for Z.ai OAuth and API key; managed-home projection
+    - [ ] Credential-switch probe for every pinned version; spec § Credential switching filled
+
+*** Verification
+    - test_name: just check-agent-credential-switch-coverage
+      description: Every pinned zcode version has credential-switch probe records
+      status: pending
+      file: scripts/probe_agent_credential_switch.py
+
+** M19: REST, Task Executor, and Production Wiring
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6 M10
+   :END:
+
+*** Deliverables
+    - [ ] zcode via REST launch, task executor, ah task / ah implement
+
+*** Verification
+    - test_name: zcode_rest_launch
+      description: REST launch with agent=zcode starts a recorded session
+      status: pending
+      file: crates/ah-rest-server/
+
+** M20: Extended E2E Matrix and Live-Test Policy
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M12 M13 M14
+   :END:
+
+*** Deliverables
+    - [ ] Audit every agent vector list for zcode; live smoke policy documented
+
+*** Verification
+    - test_name: zcode_vector_audit
+      description: Every extended matrix lists zcode or a tracked skip
+      status: pending
+      file: tests/e2e-tests/
+
+** M21: Rolling-Window Release Tracking
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13 M14 M15
+   :END:
+
+   Per guide §14.2: versions from upstream git tags, per-version Nix builds,
+   fixtures and switch-probe records.
+
+*** Deliverables
+    - [ ] Versions derived from upstream tags in nix/agent-versions.nix; per-version fixtures and probe records
+
+*** Verification
+    - test_name: zcode_per_version_matrix
+      description: Each pinned zcode version builds and passes the agreement scenario
+      status: pending
+      file: nix/agent-versions.nix
+
+** M22: OpenCode zai-coding-plan Mapping Repair
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Independent of the native adapter (spec § OpenCode provider-mapping path).
+
+*** Deliverables
+    - [ ] =provider_env_keys=: =zai-coding-plan= / =zai= → =ZHIPU_API_KEY=
+    - [ ] Pinned model for =zai-coding-plan= in =native_model_policy=
+    - [ ] Decide whether to add a China plan (=zhipuai-coding-plan=, open.bigmodel.cn) =KeyPlan=
+    - [ ] Regression test: a launched =zai-coding-plan= account resolves a provider and model in OpenCode
+
+*** Verification
+    - test_name: opencode_zai_coding_plan_account_resolves
+      description: A launched zai-coding-plan account resolves provider and model in OpenCode
+      status: pending
+      file: crates/ah-agents/src/opencode.rs
+
+** M16: Documentation and Campaign Sign-off
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M12 M13 M14 M15 M17 M18 M19 M20 M21 M22
+   :END:
+
+*** Deliverables
+    - [ ] Every Integration Surface Map row complete; architecture tables, AGENTS.md, CLI.md updated
+    - [ ] =just lint-rust=, =prek run= clean; =ah lint= clean on this file
+
+*** Verification
+    - test_name: ah lint milestones/2026-11-23-Zai-ZCode-Integration.milestones.org
+      description: Plan lints clean and every surface-map row is complete
+      status: pending
+
+* References
+
+  - [[file:../specs/3rd-Party-Agents/Zai-ZCode.md][Zai-ZCode agent spec]]
+  - [[file:Grok-Build-Integration.milestones.org][Grok Build campaign]] — structure copied from here
+  - [[file:../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]]
+  - Upstream: https://github.com/zai-org/ZCode (tag v4.0.0)

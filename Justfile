@@ -4333,9 +4333,16 @@ webui-storybook: webui-build-libs
 # Capture Storybook screenshots for visual design review. Review groups
 # (webui/app/scripts/design-review-groups.ts) capture stories x sizes x themes
 # into ~/.cache/ah/design-captures/<round>/ with a manifest.json; popup-open
-# stories are captured after their play function. Examples:
+# stories are captured after their play function. A picture already in the
+# round (same story, size, theme, window controls) is hard-linked, not shot
+# again (--no-reuse re-shoots); --chunk <i>/<n> takes one of n slices so a run
+# stays under ~150 s, and chunks may run concurrently into one round;
+# --window-controls macos draws the macOS app's traffic lights over full-page
+# stories with the production safe area (WUI-SH-9). Examples:
 #   just webui-screenshot-stories --list-groups --storybook-url http://127.0.0.1:6062
 #   just webui-screenshot-stories --group popups --sizes 1280,1600 --themes dark,light --round r1 --storybook-url ...
+#   just webui-screenshot-stories --group shell --round r1 --chunk 2/3 --storybook-url ...
+#   just webui-screenshot-stories --group themes --window-controls macos --round r1 --storybook-url ...
 #   just webui-screenshot-stories --group shell --dry-run
 #   just webui-screenshot-stories --view pages --size desktop   # the original view groups
 webui-screenshot-stories *args:
@@ -5302,6 +5309,17 @@ test-macos-release-codex-contract:
 # a dispatched run on a macOS runner.
 test-macos-fleet-signing-contract:
     @python3 "{{root-dir}}/tests/macos_fleet_signing_contract_test.py"
+
+# The post-deploy check `ah system check-macos-install` (specs/Packaging.md
+# PKG-AREQ8, BPP-M4 (c)) against a scripted Mac, and the privileged daemon's
+# installer against a temporary root (it stages the daemon out of the bundle
+# and never writes inside it). Runs anywhere; the real run is the check on a
+# fleet Mac after a deploy.
+test-macos-fleet-activation:
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-macos-install-check
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-fs-snapshots-daemon --bin ah-fs-snapshots-daemon -E 'test(/^install::/)'
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-cli --lib -E 'test(/check_macos_install/)'
+    cd "{{root-dir}}/electron-app" && yarn exec playwright test --project=unit src/main/__tests__/daemon-binary.test.ts
 
 # The same contract, plus: build this host's ai-coding-agents, stage it with
 # build-ai-agents-darwin's staging script and run the staged codex without Nix

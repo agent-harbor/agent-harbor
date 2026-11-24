@@ -225,6 +225,8 @@ members = [
   # REAL durable-HA stores/reconciler/workers under deterministic faults for the
   # multi-node cell harness gate tests).
   "crates/ah-m8-faults-check",
+  # BPP-M4 (c): the post-deploy check of an installed macOS app
+  "crates/ah-macos-install-check",
   "crates/ah-macos-keychain",
   "crates/ah-macos-launcher",
   # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
@@ -642,6 +644,7 @@ ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-loop-detector = { path = "./crates/ah-loop-detector" }
 ah-m15-substrate = { path = "./crates/ah-m15-substrate" }
+ah-macos-install-check = { path = "./crates/ah-macos-install-check" }
 ah-macos-keychain = { path = "./crates/ah-macos-keychain" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-manager-agent = { path = "./crates/ah-manager-agent" }

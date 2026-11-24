@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view (specs/LLM-Traffic-Visualizer.md § "WebUI redesign: the
- * RAW LLM view", LTV-AREQ1..9): the task page's RAW LLM centre view and the
+ * The LLM view (specs/LLM-Traffic-Visualizer.md § "WebUI redesign: the
+ * LLM view", LTV-AREQ1..9): the task page's LLM centre view and the
  * `/traffic/{id}` page, one component. It lays itself out by its container's
  * width (stacked under about 900 px, side by side above, with a splitter),
  * and composes the toolbar, the list, its totals footer and the selected
@@ -186,6 +186,8 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
     onCleanup(() => observer.disconnect());
   });
   const stacked = () => width() < STACK_BELOW_PX;
+  /** The toolbar's two rows (the 42 px bar and the filter row). */
+  const TOOLBAR_PX = 94;
 
   const list = () => props.list;
   const query = createMemo(() => parseTrafficQuery(props.query));
@@ -397,9 +399,7 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
       return (
         <div class="p-3 text-xs text-secondary" data-testid="llm-traffic-empty">
           <p>{empty.message}</p>
-          <For each={empty.sources}>
-            {line => <p class="mt-1 text-[11px] text-muted">{line}</p>}
-          </For>
+          <For each={empty.sources}>{line => <p class="mt-1 text-xs text-muted">{line}</p>}</For>
           <Show when={!empty.noTraffic && current.availability?.reason === 'recording_off'}>
             <p class="mt-2 text-[11px]">
               Bodies are captured with{' '}
@@ -424,7 +424,7 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
         </p>
         <button
           type="button"
-          class="mt-1 rounded px-2 py-0.5 text-brand hover:bg-brand/10"
+          class="btn btn-secondary btn-sm mt-2"
           data-testid="llm-traffic-clear-filter"
           onClick={() => props.onQuery('')}
         >
@@ -499,7 +499,7 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
             <ul class="max-h-40 overflow-auto font-mono" aria-label="Connections">
               <For each={panel().rows}>
                 {tunnel => (
-                  <li class={tunnel.refused ? 'text-status-error' : 'text-muted'}>
+                  <li class={tunnel.refused ? 'text-status-error-text' : 'text-muted'}>
                     {tunnel.method} {tunnel.target} → {tunnel.status}
                     {tunnel.code ? ` ${tunnel.code}` : ''}
                     {tunnel.cause ? `: ${tunnel.cause}` : ''}
@@ -515,14 +515,15 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
         when={!props.loadError}
         fallback={
           <div
-            class="flex items-center gap-2 p-3 text-xs"
+            class="m-2 flex items-center gap-2 rounded-md border border-status-error/40 bg-status-error-bg px-3 py-2 text-xs text-status-error-text"
             role="alert"
             data-testid="llm-traffic-load-error"
           >
+            <span aria-hidden="true">⚠</span>
             <span>Could not read the LLM traffic: {props.loadError}</span>
             <button
               type="button"
-              class="rounded px-2 py-0.5 text-brand hover:bg-brand/10"
+              class="btn btn-secondary btn-sm ml-auto"
               onClick={() => props.onRetryLoad()}
             >
               Retry
@@ -536,7 +537,9 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
               class="relative flex min-h-0 min-w-0 flex-col"
               style={
                 stacked()
-                  ? { height: `${Math.max(5 * ROW_HEIGHT + 60, (height() - 44) * listShare())}px` }
+                  ? {
+                      height: `${Math.max(5 * ROW_HEIGHT + 60, (height() - TOOLBAR_PX) * listShare())}px`,
+                    }
                   : { width: `${listShare() * 100}%`, 'min-width': '360px' }
               }
               data-testid="llm-traffic-list"
@@ -568,7 +571,7 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
               <Show when={props.live && !props.follow && props.newCount > 0}>
                 <button
                   type="button"
-                  class="absolute bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-brand px-3 py-0.5 text-[11px] text-white shadow"
+                  class="absolute bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-brand px-3 py-1 text-xs font-medium text-on-brand shadow"
                   data-testid="llm-traffic-new-pill"
                   onClick={() => props.onFollow(true)}
                 >
@@ -585,11 +588,18 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
               aria-valuemin={20}
               aria-valuemax={80}
               tabindex="0"
-              class={`flex-none bg-bdr-subtle hover:bg-brand/50 focus:bg-brand/60 focus:outline-none ${stacked() ? 'h-1 cursor-row-resize' : 'w-1 cursor-col-resize'}`}
+              class={`relative flex flex-none items-center justify-center before:absolute before:bg-bdr-subtle hover:bg-brand/30 focus-visible:bg-brand/40 focus:outline-none ${stacked() ? 'h-1.5 cursor-row-resize before:inset-x-0 before:top-1/2 before:h-px' : 'w-1.5 cursor-col-resize before:inset-y-0 before:left-1/2 before:w-px'}`}
               data-testid="llm-traffic-splitter"
               onPointerDown={startDrag}
               onKeyDown={splitterKeys}
-            />
+            >
+              {/* A 1 px line like the panel borders, in a 6 px hit area, and
+                  the grip (VIEW-20): >= 3:1, so the splitter reads as one. */}
+              <span
+                class={`pointer-events-none relative rounded-full bg-bdr-interactive ${stacked() ? 'h-[3px] w-6' : 'h-6 w-[3px]'}`}
+                aria-hidden="true"
+              />
+            </div>
           </Show>
           <Show when={rowMenu() && listScroller ? rowMenu() : undefined}>
             {menu => (

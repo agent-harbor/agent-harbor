@@ -111,7 +111,7 @@ selecting the GUI style."
 - **Two targets.** Clicking `GUI` switches the center view to the GUI, as
   today. Clicking the box opens the **GUI style** menu, anchored to the box
   on the shared popup surface. Choosing a style from the menu while TUI or
-  RAW LLM is shown also switches to GUI.
+  LLM is shown also switches to GUI.
 - **The menu.** A header `GUI style` with the key `⌥V` / `Alt+V cycles`;
   the four styles as radio items, each with its initial, its name and a
   one-line description, the current one checked; a separator; **Save as
@@ -128,7 +128,7 @@ selecting the GUI style."
   order drops the indicator group, not the view switch).
 - _Observed by:_ a component test that a click on `GUI` changes the view and
   not the style, a click on the box opens the menu, choosing `Detailed`
-  closes it and the box then reads `D`; a test that `Alt+V` from RAW LLM
+  closes it and the box then reads `D`; a test that `Alt+V` from LLM
   shows the GUI at the next style; a Playwright test at a 360 px card width
   that the box's bounding box is at least 24 × 24 px and inside the GUI
   segment.
@@ -357,7 +357,7 @@ executive-summary check` before publishing and in the WebUI's renderer
   `summary.html`, `meta.json` and an optional `assets/` for its images.
 - **The event.** Publishing appends one session event,
   `executive_summary`, with `{turnId, rev, path, template, status}`, so the
-  feed, a replay and the RAW LLM view know it the same way they know every
+  feed, a replay and the LLM view know it the same way they know every
   other event. A recording replayed elsewhere carries the event and the
   directory's content (as an attachment of the event when the store is not
   shared).
@@ -391,7 +391,7 @@ happened during the turn."
   at the top of the column (TDP-AREQ22), not in the summary.
 - **The summary's header.** The manager's avatar and `Executive summary`,
   the template's name as a chip (`Decision needed`), the time, and a `⋯`
-  menu: Regenerate, earlier revisions, Copy as text, Open in RAW LLM (the
+  menu: Regenerate, earlier revisions, Copy as text, Open in LLM (the
   writer's exchanges).
 - **The expandable row.** It reads **Show everything in this turn
   (N events)** followed by the turn's work line
@@ -751,6 +751,8 @@ everyone who did not override that key.
   output-lines = 4          # 0–200, or "all"
   thought-lines = 1         # 0–200, or "all"
   hidden-markers = false    # the `· N hidden ·` markers
+  spacing = "comfortable"   # "tight", "comfortable" or "relaxed": line height,
+                            # paragraph and row gaps (activity-feed-gui.md FST-B-52)
 
   [ui.activity.styles.compact.coalesce]
   cross-kind = true         # a mixed run is one row titled by its kinds

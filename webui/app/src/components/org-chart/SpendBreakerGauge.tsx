@@ -20,9 +20,9 @@ import { breakerGauge, type GaugeTone } from '~/viewmodel/org-chart-vm';
 
 const BADGE_CLASS = {
   unlimited: 'bg-surface-hover text-secondary',
-  armed: 'bg-green-900/30 text-green-300',
-  tripped: 'bg-red-900/30 text-red-300',
-  unobserved: 'bg-amber-400/10 text-amber-400 border border-amber-400/30',
+  armed: 'chip-success',
+  tripped: 'chip-error',
+  unobserved: 'chip-warning',
 } as const;
 
 const FILL_CLASS: Record<GaugeTone, string> = {
@@ -46,7 +46,7 @@ export const SpendBreakerGauge = (props: SpendBreakerGaugeProps) => {
           Spend &amp; circuit-breaker
         </h2>
         <span
-          class={`rounded px-2 py-0.5 font-mono text-xs font-semibold ${BADGE_CLASS[gauge().state]}`}
+          class={`chip ${BADGE_CLASS[gauge().state]}`}
           data-testid="breaker-state"
           data-state={gauge().state}
         >

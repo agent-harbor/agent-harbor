@@ -25,7 +25,7 @@ text a Replace, Spell, DropItem or Scratch leads to.
 
 Decisions the spec leaves open, made here and reported with the milestone:
 - OK commits only when the whole utterance is confirm words
-  (`confirm_words`, default ["ok", "yes", "correct", "send it"]) and polite
+  (`confirm_words`, default ["ok", "yes", "correct", "go ahead"]) and polite
   fillers ("please", "thanks", "thank you"). "OK, but drop the second one"
   is the item operation; "OK, and add a test" is NoMatch, never a commit:
   a doubtful answer must not commit (§ Committing: nothing without OK).
@@ -56,7 +56,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
-DEFAULT_CONFIRM_WORDS = ("ok", "yes", "correct", "send it")  # Voice-Read-Back.md § Configuration
+DEFAULT_CONFIRM_WORDS = ("ok", "yes", "correct", "go ahead")  # Voice-Read-Back.md § Configuration
 FILLERS = ("please", "thanks", "thank you")
 CANCEL_PHRASES = ("cancel", "cancel that", "cancel it", "cancel this", "never mind", "nevermind", "forget it",
                   "abort")

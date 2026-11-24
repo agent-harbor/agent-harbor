@@ -9,8 +9,10 @@
  * uses no context providers or live data, it can be rendered directly.
  */
 
+import type { JSX } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
+import { AppPageFrame } from './app-page-frame';
 import { StorybookProviders } from './MockProviders';
 import Settings from '../routes/(app)/settings';
 
@@ -18,39 +20,12 @@ import Settings from '../routes/(app)/settings';
 // Layout wrapper
 // =============================================================================
 
-/**
- * App layout matching routes/(app).tsx structure.
- * Uses inline header/footer to avoid @solidjs/router <A> conflicts in Storybook.
- */
-const AppPageLayout = (props: { children: any }) => {
-  return (
-    <StorybookProviders>
-      <div class="flex h-screen flex-col bg-surface-page">
-        <header class="border-b border-white/10 bg-surface-page/80 px-6 py-3 backdrop-blur-md">
-          <div class="flex items-center">
-            <div class="flex items-center space-x-3">
-              <div class="h-8 w-8 rounded-lg bg-brand/20 flex items-center justify-center text-brand font-bold text-sm">
-                AH
-              </div>
-              <h1 class="text-xl font-bold text-heading">Agent Harbor</h1>
-            </div>
-          </div>
-        </header>
-        <main id="main" class="flex-1 overflow-hidden">
-          {props.children}
-        </main>
-        <footer class="flex items-center justify-between border-t border-bdr bg-surface-card px-4 py-2 font-mono text-[9px] text-muted">
-          <span>
-            <span class="text-secondary font-bold">Ctrl+N</span> New task
-          </span>
-          <span>
-            <span class="text-secondary font-bold">↑↓</span> Navigate
-          </span>
-        </footer>
-      </div>
-    </StorybookProviders>
-  );
-};
+/** The page in the app frame with the Navbar, as routes/(app).tsx renders it. */
+const AppPageLayout = (props: { children: JSX.Element }) => (
+  <StorybookProviders>
+    <AppPageFrame>{props.children}</AppPageFrame>
+  </StorybookProviders>
+);
 
 // =============================================================================
 // Storybook configuration

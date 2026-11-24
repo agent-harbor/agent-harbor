@@ -926,6 +926,80 @@ mod schema {
         pub subsystems: Option<Vec<String>>,
     }
 
+    /// `repository-fetcher.filter` values (mirrors
+    /// `ah_config_types::repository_fetcher::FetcherFilter`).
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    pub enum FetcherFilter {
+        /// Commits and trees only; blobs fetched on demand
+        /// (<https://git-scm.com/docs/partial-clone>).
+        #[serde(rename = "blob:none")]
+        BlobNone,
+        /// Every object (full mirrors).
+        #[serde(rename = "none")]
+        None,
+    }
+
+    /// `repository-fetcher.mirror-location` values (mirrors
+    /// `ah_config_types::repository_fetcher::FetcherMirrorLocation`).
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum FetcherMirrorLocation {
+        /// Daemon-owned bare mirrors.
+        Daemon,
+        /// The user's existing Reprobuild clone caches, with daemon-owned mirrors
+        /// for the remotes that have none. Refused on a multi-tenant server.
+        ReprobuildClones,
+    }
+
+    /// Minimal repository fetcher section for schema generation (mirrors
+    /// `ah_config_types::repository_fetcher::RepositoryFetcherConfig`, field
+    /// for field and with the same descriptions). Every key is
+    /// security-critical (`TrustedScopesOnly`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct RepositoryFetcher {
+        /// Background fetching (default on). Off: no rounds; the model keeps its
+        /// last state, shown as not being refreshed.
+        pub enabled: Option<bool>,
+        /// Round interval of an active remote, a positive duration (default 5m on
+        /// the daemon, 1m on a server).
+        pub interval: Option<String>,
+        /// Round interval of a dormant remote, a positive duration (default 1h).
+        pub dormant_interval: Option<String>,
+        /// How recently a checkout must have been used for its remotes to be
+        /// active, a positive duration (default 7d).
+        pub active_window: Option<String>,
+        /// Rounds at once, at least 1 (default 4).
+        #[schemars(range(min = 1))]
+        pub max_concurrent: Option<u32>,
+        /// Rounds at once against one host, at least 1 (default 2).
+        #[schemars(range(min = 1))]
+        pub max_per_host: Option<u32>,
+        /// Kill a probe after this; also the longest wait for a Reprobuild pool's
+        /// lock. A positive duration (default 60s).
+        pub probe_timeout: Option<String>,
+        /// Kill a fetch after this, a positive duration (default 10m).
+        pub fetch_timeout: Option<String>,
+        /// Longest wait after failures, a positive duration (default 1h).
+        pub max_backoff: Option<String>,
+        /// Partial-clone filter of daemon-owned mirrors (default blob:none on the
+        /// daemon, none on a server).
+        pub filter: Option<FetcherFilter>,
+        /// Remotes (canonical form, e.g. github.com/org/*) or local paths never
+        /// fetched (default none).
+        pub exclude: Option<Vec<String>>,
+        /// Delete a daemon-owned mirror (or, in a Reprobuild pool, the fetcher's
+        /// own refs) whose remote has been out of the set this long. A positive
+        /// duration (default 30d).
+        pub mirror_retention: Option<String>,
+        /// Where remotes are fetched: daemon-owned bare mirrors, or the user's
+        /// existing Reprobuild clone caches (default daemon).
+        pub mirror_location: Option<FetcherMirrorLocation>,
+        /// The absolute path of the .../reprobuild/clones directory for
+        /// reprobuild-clones (default: Reprobuild's cache-root resolution).
+        pub reprobuild_clones_root: Option<String>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -981,6 +1055,8 @@ mod schema {
         pub llm_proxy: Option<LlmProxy>,
         #[serde(rename = "breakage-reports")]
         pub breakage_reports: Option<BreakageReports>,
+        #[serde(rename = "repository-fetcher")]
+        pub repository_fetcher: Option<RepositoryFetcher>,
         // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
         // `ah-plugin-host`'s `tests/layered_config.rs`
         // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the

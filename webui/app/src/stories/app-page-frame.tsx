@@ -1,0 +1,24 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * A page story's frame: the production `AppFrame` with the app's `Navbar`, as
+ * `routes/(app).tsx` renders every page that has no top bar of its own. The
+ * Navbar carries the window-controls safe area (WUI-SH-9), so a page title
+ * never sits under the macOS traffic lights. Wrap it in `StorybookProviders`.
+ */
+
+import type { JSX } from 'solid-js';
+
+import { InboxNavigation } from '../components/common/InboxNavigation';
+import { AppFrame } from '../components/layout/AppFrame';
+import { Navbar } from '../components/layout/Navbar';
+import { FakeInboxProvider } from './fixtures/inbox';
+
+export function AppPageFrame(props: { children: JSX.Element }): JSX.Element {
+  return (
+    <FakeInboxProvider>
+      <AppFrame navbar={<Navbar inputRequired={<InboxNavigation />} />}>{props.children}</AppFrame>
+    </FakeInboxProvider>
+  );
+}

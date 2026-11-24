@@ -24,14 +24,14 @@
  * - how the command obtains the secret (an OAuth sign-in or a prompted
  *   token), the scopes the manifest declares, and its role;
  * - its state, from the same credential status the card's health badge reads
- *   (`GET /api/v1/extensions/{name}/credential-status`, decision R). That
- *   endpoint reports session credentials only, so an executor credential's
- *   state is "not reported" — an open operator question
- *   (`issues/2026-11-20-the-connector-credential-status-omits-the-executor-write-credentials.org`)
- *   this file does not answer. In particular a connector whose only
- *   credential is an executor one (QuickBooks under operator option 4)
- *   still has a step to take: "nothing to set up" is said only when the
- *   manifest declares no credential of either role.
+ *   (`GET /api/v1/extensions/{name}/credential-status`, decision R), matched
+ *   by name and role. The status reports both roles (the operator's ruling
+ *   of 2026-11-23 on M4's QuickBooks credential-card question), so a
+ *   connector whose only credential is an executor one (QuickBooks under
+ *   operator option 4) shows that credential's state; "nothing to set up"
+ *   is said only when the manifest declares no credential of either role.
+ *   A server that predates `role` lists no executor credential, and only
+ *   then is an executor credential's state "not reported by this server".
  *
  * Nothing here seals anything, and the page never takes a secret: the spec
  * names no endpoint through which the WebUI could seal one (the in-browser
@@ -39,12 +39,15 @@
  * this module is a secret — the catalog and the status endpoint return none.
  */
 
-import type { ConnectorDeclaredCredentialNode } from '@agent-harbor/rest-client';
+import type {
+  ConnectorDeclaredCredentialNode,
+  DeclaredCredentialRole,
+} from '@agent-harbor/rest-client';
 import type { ConnectorCard } from './department-connectors-vm';
 import type { CredentialHealth, CredentialRow } from './connector-credential-health-vm';
 
 /** Whether a launch's session or only the approved-call executor uses a credential. */
-export type CredentialRole = 'session' | 'executor';
+export type CredentialRole = DeclaredCredentialRole;
 
 /** How `ah credentials add` obtains the secret for a credential of this kind. */
 export type SealingRoute = 'oauth-sign-in' | 'prompted-secret';
@@ -68,7 +71,7 @@ export type WizardCredentialStatus =
     }
   /** The status could not be read (a locked vault, no vault, a failed request). */
   | { kind: 'unavailable'; reason: string }
-  /** An executor credential: the status endpoint does not report these. */
+  /** An executor credential a server from before `role` does not report. */
   | { kind: 'not-reported' }
   /** A session credential the status answer does not list (catalog and status disagree). */
   | { kind: 'not-in-status' };
@@ -147,23 +150,35 @@ export function roleText(role: CredentialRole): string {
     ? "Session credential: a launch with this connector gives the agent's session only a " +
         'placeholder; the broker releases the secret to the allowed hosts.'
     : 'Executor-only, write-scoped: only the server’s executor of an approved call uses it, ' +
-        'never an agent session. The server does not report its status yet.';
+        'never an agent session. Approved calls fail while it is not sealed.';
 }
 
-/** The state of a session credential named `name`, from the card's health. */
-export function sessionCredentialStatus(
+/**
+ * The state of the credential named `name` of `role`, from the card's
+ * health. A session credential the answer omits is `not-in-status` (catalog
+ * and status disagree); an executor credential it omits is `not-reported`,
+ * because only a server from before `role` omits them.
+ */
+export function credentialStatus(
   name: string,
+  role: CredentialRole,
   health: CredentialHealth | undefined,
 ): WizardCredentialStatus {
   if (health === undefined || health.kind === 'loading') return { kind: 'checking' };
-  if (health.kind === 'none-declared') return { kind: 'not-in-status' };
+  const absent: WizardCredentialStatus =
+    role === 'executor' ? { kind: 'not-reported' } : { kind: 'not-in-status' };
+  if (health.kind === 'none-declared') return absent;
+  const row = health.credentials.find(
+    credential => credential.name === name && credential.role === role,
+  );
   if (health.kind === 'unavailable') {
     // A locked or unreadable vault still lists the credential (state
-    // `unknown`); the reason is what the operator acts on.
+    // `unknown`); the reason is what the operator acts on. A failed request
+    // lists none, and its reason applies to every credential.
+    if (role === 'executor' && !row && health.credentials.length > 0) return absent;
     return { kind: 'unavailable', reason: health.reason };
   }
-  const row = health.credentials.find(credential => credential.name === name);
-  if (!row) return { kind: 'not-in-status' };
+  if (!row) return absent;
   return {
     kind: 'reported',
     state: row.state,
@@ -199,29 +214,29 @@ function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }
 
+/** The summary of the steps of one role, e.g. "1 of 2 session credentials ready". */
+function summarizeRole(steps: WizardStep[], noun: string): string {
+  const what = plural(steps.length, noun);
+  if (steps.some(s => s.status.kind === 'checking')) return `${what}: checking`;
+  if (steps.some(s => s.status.kind === 'not-reported')) {
+    return `${what} (status not reported by this server)`;
+  }
+  if (steps.some(s => s.status.kind === 'unavailable')) return `${what}: status unavailable`;
+  const ready = steps.filter(s => s.status.kind === 'reported' && s.status.ready).length;
+  return `${ready} of ${what} ready`;
+}
+
 /** The summary line of a model. */
-function summarize(steps: WizardStep[], health: CredentialHealth | undefined): string {
+function summarize(steps: WizardStep[]): string {
   const session = steps.filter(s => s.role === 'session');
   const executor = steps.filter(s => s.role === 'executor');
   if (session.length === 0 && executor.length === 0) {
     return 'This connector declares no credentials: there is nothing to set up.';
   }
-  const parts: string[] = [];
-  if (session.length > 0) {
-    if (health === undefined || health.kind === 'loading') {
-      parts.push(`${plural(session.length, 'session credential')}: checking`);
-    } else if (health.kind === 'unavailable') {
-      parts.push(`${plural(session.length, 'session credential')}: status unavailable`);
-    } else {
-      const ready = session.filter(s => s.status.kind === 'reported' && s.status.ready).length;
-      parts.push(`${ready} of ${plural(session.length, 'session credential')} ready`);
-    }
-  } else {
-    parts.push('no session credentials');
-  }
-  if (executor.length > 0) {
-    parts.push(`${plural(executor.length, 'executor credential')} (status not reported)`);
-  }
+  const parts = [
+    session.length > 0 ? summarizeRole(session, 'session credential') : 'no session credentials',
+  ];
+  if (executor.length > 0) parts.push(summarizeRole(executor, 'executor credential'));
   return `${parts.join('; ')}.`;
 }
 
@@ -235,10 +250,15 @@ export function configureCredentialsModel(
 ): ConfigureCredentialsModel {
   const steps: WizardStep[] = [
     ...card.credentials.map((credential, i) =>
-      step(i + 1, 'session', credential, sessionCredentialStatus(credential.name, health)),
+      step(i + 1, 'session', credential, credentialStatus(credential.name, 'session', health)),
     ),
     ...card.executorCredentials.map((credential, i) =>
-      step(card.credentials.length + i + 1, 'executor', credential, { kind: 'not-reported' }),
+      step(
+        card.credentials.length + i + 1,
+        'executor',
+        credential,
+        credentialStatus(credential.name, 'executor', health),
+      ),
     ),
   ];
   return {
@@ -248,7 +268,7 @@ export function configureCredentialsModel(
     sessionCount: card.credentials.length,
     executorCount: card.executorCredentials.length,
     nothingToSetUp: steps.length === 0,
-    summary: summarize(steps, health),
+    summary: summarize(steps),
   };
 }
 
@@ -262,7 +282,7 @@ export function statusLabel(status: WizardCredentialStatus): string {
     case 'unavailable':
       return 'status unavailable';
     case 'not-reported':
-      return 'status not reported by the server';
+      return 'status not reported by this server';
     case 'not-in-status':
       return 'not in the server’s credential status';
   }

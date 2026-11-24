@@ -11,6 +11,8 @@
 
 import { Show, createEffect, createSignal } from 'solid-js';
 
+import { LINES_ADDED_CLASS, LINES_REMOVED_CLASS } from './file-types.js';
+
 import type { SessionDiffResponse } from '../../api.js';
 import {
   TaskDiffSummaryVM,
@@ -65,19 +67,36 @@ export const TaskDiffSummary = (props: TaskDiffSummaryProps) => {
   const vm = () => new TaskDiffSummaryVM(diffData());
 
   return (
-    <Show when={vm().hasChanges}>
+    <Show
+      when={vm().hasChanges}
+      fallback={
+        <Show when={vm().hasData}>
+          <div
+            class="flex items-center gap-3 border-b border-bdr-subtle bg-surface-inset px-4 py-2 text-xs text-muted"
+            data-testid="task-diff-summary-empty"
+          >
+            No changes
+            <Show when={vm().untrackedCount > 0}>
+              <span>
+                · {vm().untrackedCount} untracked {vm().untrackedCount === 1 ? 'file' : 'files'}
+              </span>
+            </Show>
+          </div>
+        </Show>
+      }
+    >
       <div
-        class="flex items-center gap-3 px-4 py-2 border-b border-gray-800 bg-[#0d1117]"
+        class="flex items-center gap-3 border-b border-bdr-subtle bg-surface-inset px-4 py-2"
         data-testid="task-diff-summary"
       >
-        <span class="text-xs text-gray-400">
+        <span class="text-xs text-secondary">
           {vm().filesChanged} {vm().filesChanged === 1 ? 'file' : 'files'} changed
         </span>
-        <span class="text-xs text-green-400 font-mono">
+        <span class={`font-mono text-xs ${LINES_ADDED_CLASS}`}>
           {formatLineCount(vm().linesAdded, 'added')}
         </span>
-        <span class="text-xs text-red-400 font-mono">
-          {formatLineCount(vm().linesRemoved, 'removed')}
+        <span class={`font-mono text-xs ${LINES_REMOVED_CLASS}`}>
+          {formatLineCount(vm().linesRemoved, 'removed').replace('-', '\u2212')}
         </span>
       </div>
     </Show>

@@ -41,7 +41,7 @@ hand. This specification closes that deployment gap across six cloud providers:
 - Separate the immutable OS root filesystem from a dedicated persistent data volume mounted at
   `/var/lib/ah` so appliance upgrades replace the boot image without touching the database, SVID
   CA keys, blind vault blobs, or `.ahr` session recordings.
-- Provide zero-touch HTTPS via automatic ACME (Let's Encrypt HTTP-01 / TLS-ALPN-01) when a DNS
+- Provide zero-touch HTTPS via automatic ACME (Let's Encrypt, HTTP-01 only) when a DNS
   domain is supplied, and automatic internal CA generation with SHA-256 certificate fingerprint
   pinning when launched on a raw public IP or private tailnet (Tailscale / NetBird / WireGuard).
 - Replace manual API-key file editing over SSH with a single-use initial admin bootstrap token
@@ -281,14 +281,17 @@ and an ACME contact email (`AH_ACME_EMAIL=ops@example.com`):
 1. The reverse proxy (`ah-load-balancer`, nginx) binds TCP ports `80` and `443`.
 2. Port `80` serves ACME HTTP-01 challenges and redirects all other traffic (`308 Permanent Redirect`)
    to `https://<AH_PUBLIC_DOMAIN>`.
-3. Port `443` negotiates TLS 1.3 / TLS 1.2 with a Let's Encrypt certificate (HTTP-01, through NixOS's
-   ACME module) and proxies `/api/*`, `/badges/*`, and WebUI routes (including SSE and WebSocket
+3. Port `443` negotiates TLS 1.3 / TLS 1.2 with a Let's Encrypt certificate (HTTP-01, ordered by an
+   ACME client: `lego`, run by the hub module's `ah-hub-acme.service`, on the appliance image; NixOS's
+   ACME module in an operator's own build-time configuration) and proxies `/api/*`, `/badges/*`, and WebUI routes (including SSE and WebSocket
    attach upgrades) to the local `ah server start` listener on `127.0.0.1:3001` (the module's
    `rest.port`).
 
 The contact email is required (amended M2): NixOS's ACME module refuses to register an account
-without one, so a launcher whose user supplies none must supply its own address. TLS-ALPN-01 is not
-offered (amended M2): the nginx and NixOS ACME path validates by HTTP-01 only.
+without one, and the appliance's `lego` unit keeps that rule, so a launcher whose user supplies none
+must supply its own address. TLS-ALPN-01 is not offered (amended M2; reworded 2026-11-24): both the
+appliance's `lego` unit, which is configured for HTTP-01 only, and NixOS's ACME path validate by
+HTTP-01 only.
 
 _Amended 2026-11-23 (M6; approved 2026-11-23 by operator, relayed by fm-mgr; the wording is the
 implementer's reading of the approval and awaits the operator's review):_ on the appliance image the
@@ -303,6 +306,19 @@ setting it there is an unknown key (§1). The statements above about the ACME mo
 requirement describe an operator's own NixOS configuration; the launcher still requires the email, so
 the same input is refused in both. In every mode other than `acme` the ACME units and timers exist in
 the image but are inactive and never started: nothing renews, requests or contacts an ACME directory.
+
+_Amended 2026-11-24 (M6; stage 5 of the runtime selector; approval pending):_ how the appliance's unit
+behaves, as implemented. `ah-hub-acme.service` is a oneshot started by `ah-hub-acme.timer`, 30 seconds
+after boot and then one hour after each run (a failed order is retried by the same timer; Let's
+Encrypt allows five failed validations per hour for one name), and it orders with `lego run` when
+`acme/certificates/<domain>.crt` is absent and checks with `lego renew --days 30` otherwise. The
+challenge is written to a webroot on tmpfs (`/run/ah-hub/acme-challenge`) and answered by nginx on port
+`80`; every other path there is the `308`. lego's account and certificates live under `acme/` on the
+data volume, so a retained volume keeps them. Until the first certificate exists, port `443` serves a
+self-signed placeholder certificate for the domain (valid for 30 days, a new key at every boot, named
+"ACME placeholder", never the internal CA's); a successful run points the TLS slot at the issued
+certificate and restarts nginx onto it, a run that changes nothing restarts nothing. A failed order
+fails the unit, is logged with its reason and leaves the slot as it was.
 
 ### Mode 2: Raw IP or Tailnet Hostname with Internal CA (`tls_mode = "internal-ca"`)
 
@@ -377,15 +393,15 @@ The selection inputs are the launcher document's two environment files, written 
   reads it only to check its characters and refuses a malformed value in the same way as §6.
 
 What the launcher document guarantees: it writes `hub-launcher.env` in every launch, with the five
-TLS keys always present (a parameter the user did not give is written as an empty value, and
-`AH_TLS_MODE` as `auto` when no mode was forced), one `KEY=value` per line, each value restricted to
+TLS keys and `AH_DATABASE_BACKEND` always present (a parameter the user did not give is written as
+an empty value, `AH_TLS_MODE` as `auto` when no mode was forced and `AH_DATABASE_BACKEND` as
+`sqlite` when no database was chosen), one `KEY=value` per line, each value restricted to
 the characters above so that no value can inject a line or a variable. It refuses, before any
 instance exists, what the selector refuses: ACME without both a domain and an email, a certificate
 without a key or the reverse, a relative path. `AH_DATABASE_BACKEND` is a new key of this contract.
-The launcher of this repository does not write it yet (the launcher gains a database parameter,
-written as one of the two values; this is implementation work recorded in the milestone),
-so the selector MUST treat its absence as `sqlite`, which is what every launcher document written
-before the key existed means. The file format the selector accepts is strict: blank lines and
+The launcher of this repository writes it in every document (the launcher's database parameter,
+written as one of the two values), but the selector MUST still treat its absence as `sqlite`, which
+is what every launcher document written before the key existed means. The file format the selector accepts is strict: blank lines and
 lines starting with `#` are ignored; every other line is `KEY=value` with no quoting, no `export`
 and no whitespace around `=`; a malformed line, a duplicate key or a key not listed above is a
 refusal (§6), because a newer launcher's key that this image does not understand must not be
@@ -445,8 +461,9 @@ Per TLS mode:
 
 In `acme` mode, while issuance is pending or has failed, port `443` MUST NOT serve a certificate of
 the internal CA or of any other mode; a clearly placeholder certificate that no client trusts MAY be
-served so that nginx can start (NixOS's own ACME module does this; the `lego` unit of the image MUST
-do the equivalent, a certificate generated for the purpose and not issued by the internal CA), so a
+served so that nginx can start (NixOS's own ACME module does this; the image does the equivalent in
+`ah-hub-tls-slot.service`, a self-signed certificate generated for the purpose and not issued by the
+internal CA), so a
 client either verifies the ACME certificate or fails to verify, never connects to a weaker mode. A failed issuance is not a
 selection failure (§6): the mode was validly selected, and the ACME unit's own failure is reported
 by `ah server status` and the journal.
@@ -541,7 +558,7 @@ the unit or reboots.
 ### 7. Launchers and the release pipeline
 
 A launcher passes the document it already renders (the payload and the two environment files, §
-First-boot UserData) plus `AH_DATABASE_BACKEND` once the launcher gains the parameter. It chooses no
+First-boot UserData; it includes `AH_DATABASE_BACKEND`). It chooses no
 image by TLS mode or database: **one image per architecture** serves every launch, so the release
 manifest has one row per provider and architecture (as `image-manifest.json` already has) and the
 release job builds exactly one NixOS configuration per architecture, the `x86_64-linux` and `aarch64-linux` UEFI images and their plain file conversions to the provider formats (§ Release Pipeline & Documentation). The
@@ -727,17 +744,17 @@ validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payl
     architecture, so the two architectures are two families; the project name is provisional).
   - Terraform module: `packaging/cloud-launchers/terraform/gcp/`, which is the one definition of the
     resources. _Amended 2026-11-23 (M6; operator decision relayed by fm-mgr, item B; the drafted
-    wording awaits the operator's review; **specified, not yet implemented**):_ Google Cloud
+    wording awaits the operator's review; **implemented 2026-11-23**, the Cloud Shell button was chosen):_ Google Cloud
     Deployment Manager is replaced before M3 completes, because its support ended on 2026-04-01
-    (Google's documentation, as read by an agent: not re-verified here). The Deployment Manager
+    (Google's documentation, re-verified 2026-11-23: see the milestone). The Deployment Manager
     template `packaging/cloud-launchers/gcp/deployment.yaml` and its tests are dropped. The 1-click
     path is the same Terraform module, offered by either or both of: Infrastructure Manager
     (a managed Terraform deployment from the module, launched from a link or `gcloud infra-manager`)
-    and a Cloud Shell "Open in" button (`https://shell.cloud.google.com/cloudshell/open?...` with
+    and a Cloud Shell "Open in" button (`https://shell.cloud.google.com/cloudshell/editor?...` (the path Google's page documents) with
     `cloudshell_git_repo`, `cloudshell_workspace` and `cloudshell_tutorial` pointing at the module
     and a walkthrough, which runs `terraform init` and `terraform apply`). Which of the two is the
     button is the implementer's choice, recorded in the milestone; neither needs a template that
-    duplicates the module. Until it lands, the repository still holds the Deployment Manager files.
+    duplicates the module.
 - **Provisioned Resources**:
   - GCE VM (`e2-standard-2` default) with Shielded VM (Secure Boot + vTPM) enabled.
   - Persistent Disk (`pd-ssd`, `100 GiB`) attached under the device name `ah-data` (the guest's
@@ -976,8 +993,11 @@ image. It is an operator or release-environment step:
 other mode.
 
 _Amended 2026-11-23 (M6; operator decision relayed by fm-mgr, items Q2 and Q4; technical decision
-fm-mgr, item Q3; the drafted wording awaits the operator's review; **specified, not yet
-implemented**, because `.github/workflows/cloud-launcher-release.yml` does not yet contain the job):_
+fm-mgr, item Q3; the drafted wording awaits the operator's review; **implemented in
+`.github/workflows/cloud-launcher-release.yml` (job `oss-hub-images`) on 2026-11-23; the arm64 leg is
+gated off by the repository variable `OSS_HUB_IMAGE_ARM64` until the `eph-linux-arm64` facts below are
+verified; "attached to the release" is implemented as workflow artifacts of the tag run (question H,
+reading (a)); nothing has run on CI**):_
 the sentence "The workflow assembles artifacts and prints the plans; it does not build or publish an
 image, attach release assets, or hold credentials" is replaced. **The release workflow builds the
 images; publishing them to the providers is the external step.** The workflow gains one job, run on

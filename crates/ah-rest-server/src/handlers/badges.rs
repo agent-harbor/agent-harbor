@@ -34,6 +34,11 @@
 //! - `GET` / `PUT /api/v1/org/telemetry-badge-settings`: the request
 //!   organization's opt-out. Any member may read it; only an administrator
 //!   of the organization ([`principal_is_admin`]) may change it.
+//! - `POST /api/v1/user/badge-observations` ([`post_badge_observations`],
+//!   badge milestone M6): a daemon's periodic detector delivers its
+//!   session-less merge observations, under the user's own credential, to
+//!   the caller's own ledger rows (§ "HTTP Endpoints & Caching Contract",
+//!   item 4).
 //!
 //! Every badge store runs on [`AppState::badge_store_pool`], the badge
 //! service's own pool on the real-hosted plane (class B,
@@ -54,6 +59,7 @@ use ah_domain_types::telemetry_badge::{
 };
 use ah_local_db::{BadgeOrgSettingsStore, TelemetryBadgeConfigStore, TenantContext};
 use ah_rest_api_contract::telemetry_badge::{
+    BadgeObservationsRequest, MAX_BADGE_OBSERVATIONS, MAX_BADGE_OBSERVATIONS_BODY_BYTES,
     OrgTelemetryBadgeSettings, TELEMETRY_BADGE_SCHEMA_VERSION, TelemetryBadgeCodebaseJson,
     TelemetryBadgeConfigResponse, TelemetryBadgeJson, TelemetryBadgeOrganization,
     TelemetryBadgeWindowJson, TelemetryBadgeWindowsJson,
@@ -566,6 +572,106 @@ pub async fn put_org_badge_settings(
     Ok(Json(settings))
 }
 
+/// `POST /api/v1/user/badge-observations` (§ "HTTP Endpoints & Caching
+/// Contract", item 4): apply a daemon's session-less merge observations
+/// (§2 item 2, "Session-less merge observations") to the caller's own
+/// ledger rows.
+///
+/// * **Caller**: a user credential only. A recording-upload token (the
+///   tenant middleware already confines it to its recording routes) and an
+///   SDK token (outside the SDK allowlist) are refused here too, by the
+///   credential the middleware validated, and so is a multi-tenant request
+///   that names no user ([`owner_of`]).
+/// * **Body**: at most [`MAX_BADGE_OBSERVATIONS_BODY_BYTES`] and
+///   [`MAX_BADGE_OBSERVATIONS`] observations of exactly the six blinded
+///   fields; a malformed body or field, or an unknown field, is `400` and
+///   nothing is written.
+/// * **Effect**: each goes through the ledger's update-only rule for the
+///   caller's rows only (`BadgeLedgerStore::record_session_less_merges`,
+///   on [`AppState::badge_store_pool`], the badge service pool on the
+///   real-hosted plane), which drops the caller's rollup when a row
+///   changed; a timestamp later than the receipt counts as the receipt.
+/// * **Answer**: `204` whether or not a row changed, so the route cannot
+///   probe the ledger. The log carries the counts, never a fingerprint or a
+///   head.
+pub async fn post_badge_observations(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    sdk: Option<Extension<crate::sdk_auth::SdkAuthContext>>,
+    recording: Option<Extension<crate::recording_upload_auth::RecordingUploadAuthorization>>,
+    body: axum::body::Body,
+) -> ServerResult<StatusCode> {
+    if sdk.is_some() || recording.is_some() {
+        return Err(ServerError::Forbidden(
+            "badge observations are delivered under a user credential".to_string(),
+        ));
+    }
+    let owner = owner_of(&state, &principal)?;
+    // The body is read only after the caller is known, and never past the
+    // limit: a longer one is refused with `400` without being buffered
+    // (the server's default extractor limit is far larger).
+    let body =
+        axum::body::to_bytes(body, MAX_BADGE_OBSERVATIONS_BODY_BYTES)
+            .await
+            .map_err(|_| {
+                ServerError::BadRequest(format!(
+                    "a badge observations body is at most {MAX_BADGE_OBSERVATIONS_BODY_BYTES} bytes"
+                ))
+            })?;
+    let merges = validated_observations(&body, unix_now())?;
+    let changed = ah_local_db::BadgeLedgerStore::new(state.badge_store_pool())
+        .record_session_less_merges(&owner.user_id, &merges)
+        .await?;
+    tracing::info!(
+        observations = merges.len(),
+        changed,
+        "badge observations applied"
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The observations of a `POST /api/v1/user/badge-observations` body,
+/// checked (§ "HTTP Endpoints & Caching Contract", item 4) and reduced to
+/// what the ledger keys on, each timestamp no later than `received_at`.
+fn validated_observations(
+    body: &[u8],
+    received_at: u64,
+) -> ServerResult<Vec<ah_domain_types::telemetry_badge::BadgeSessionLessMerge>> {
+    if body.len() > MAX_BADGE_OBSERVATIONS_BODY_BYTES {
+        return Err(ServerError::BadRequest(format!(
+            "a badge observations body is at most {MAX_BADGE_OBSERVATIONS_BODY_BYTES} bytes"
+        )));
+    }
+    let request: BadgeObservationsRequest = serde_json::from_slice(body).map_err(|_| {
+        ServerError::BadRequest(
+            "the body must be {\"observations\": [...]} with exactly repo_fingerprint, \
+             forge_kind, pr_number, head_sha, evidence and timestamp in each"
+                .to_string(),
+        )
+    })?;
+    if request.observations.len() > MAX_BADGE_OBSERVATIONS {
+        return Err(ServerError::BadRequest(format!(
+            "at most {MAX_BADGE_OBSERVATIONS} badge observations per request"
+        )));
+    }
+    request
+        .observations
+        .iter()
+        .map(|observation| {
+            if let Some(reason) = observation.malformed() {
+                return Err(ServerError::BadRequest(reason.to_string()));
+            }
+            Ok(ah_domain_types::telemetry_badge::BadgeSessionLessMerge {
+                repo_fingerprint: observation.repo_fingerprint.clone(),
+                forge_kind: observation.forge_kind.as_str().to_string(),
+                pr_number: observation.pr_number,
+                head_sha: observation.head_sha.clone(),
+                observed_at: observation.timestamp.min(received_at),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +754,77 @@ mod tests {
         let mut many = config(None, false);
         many.hidden_org_ids = (0..=MAX_HIDDEN_ORGS).map(|index| index.to_string()).collect();
         assert!(validated_config(many).is_err());
+    }
+
+    fn observation_json(fingerprint: &str, head: &str, timestamp: u64) -> serde_json::Value {
+        serde_json::json!({
+            "repo_fingerprint": fingerprint,
+            "forge_kind": "github",
+            "pr_number": 7,
+            "head_sha": head,
+            "evidence": "ancestor",
+            "timestamp": timestamp,
+        })
+    }
+
+    #[test]
+    fn badge_observations_are_bounded_validated_and_clamped() {
+        let (fingerprint, head) = ("a".repeat(64), "b".repeat(40));
+        let body = |observations: Vec<serde_json::Value>| {
+            serde_json::to_vec(&serde_json::json!({ "observations": observations })).expect("json")
+        };
+        let merges = validated_observations(
+            &body(vec![observation_json(&fingerprint, &head, 5_000)]),
+            100,
+        )
+        .expect("valid");
+        assert_eq!(merges.len(), 1);
+        assert_eq!(
+            merges[0].observed_at, 100,
+            "a future timestamp is the receipt"
+        );
+        assert_eq!(merges[0].forge_kind, "github");
+        let past =
+            validated_observations(&body(vec![observation_json(&fingerprint, &head, 50)]), 100)
+                .expect("valid");
+        assert_eq!(past[0].observed_at, 50);
+        assert!(validated_observations(&body(Vec::new()), 100).expect("empty").is_empty());
+
+        let too_many = body(vec![
+            observation_json(&fingerprint, &head, 1);
+            MAX_BADGE_OBSERVATIONS + 1
+        ]);
+        assert!(
+            too_many.len() <= MAX_BADGE_OBSERVATIONS_BODY_BYTES,
+            "the count decides"
+        );
+        assert!(validated_observations(&too_many, 100).is_err());
+        let mut oversized = body(vec![observation_json(&fingerprint, &head, 1)]);
+        oversized.splice(
+            1..1,
+            std::iter::repeat_n(b' ', MAX_BADGE_OBSERVATIONS_BODY_BYTES),
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&oversized).is_ok(),
+            "a valid body, refused for its size alone"
+        );
+        assert!(validated_observations(&oversized, 100).is_err());
+        for bad in [
+            body(vec![observation_json("A", &head, 1)]),
+            body(vec![observation_json(&fingerprint, "HEAD", 1)]),
+            {
+                let mut extra = observation_json(&fingerprint, &head, 1);
+                extra["branch"] = "main".into();
+                body(vec![extra])
+            },
+            b"{\"observations\": [], \"remote\": \"origin\"}".to_vec(),
+            b"not json".to_vec(),
+        ] {
+            assert!(
+                validated_observations(&bad, 100).is_err(),
+                "{}",
+                String::from_utf8_lossy(&bad)
+            );
+        }
     }
 }

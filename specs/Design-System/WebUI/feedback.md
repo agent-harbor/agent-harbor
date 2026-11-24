@@ -80,7 +80,7 @@ questions a header line (11 px) "Questions 7–9 of 12", ‹ › buttons of
   while retrying the button reads "Sending…" and is disabled
   (`feedback-answer-fails`).
 - **FB-7** The strip stays at the very top of the column above the GUI feed,
-  the TUI terminal and the RAW LLM view alike, and opening, paging or
+  the TUI terminal and the LLM view alike, and opening, paging or
   answering never moves the feed, the terminal or the Instructions Card
   (TDP-AREQ22's observable check).
 - **FB-8** Questions appear on the home / Manager conversation page the same
@@ -311,7 +311,7 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
 ## 7. Themes
 
 - **FB-54** Dark (NeonCyan): the question accent is warm (amber family)
-  against the blue-black page, distinct from brand cyan, the running green
+  against the blue-black page, distinct from brand cyan, the running blue (`--status-active`), the waiting amber (`--status-waiting`)
   and the error red; the form is the elevated popup surface with a visible
   1 px `--border-popup` edge.
 - **FB-55** Light (Figma): the accent is a dark amber/brown text (≥ 4.5:1 on

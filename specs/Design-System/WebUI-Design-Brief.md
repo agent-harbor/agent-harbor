@@ -66,10 +66,10 @@ bar. Each part below has its own brief in [WebUI/](WebUI/README.md); the
 │ ◧ ≡  Workspace ›  ◔ ⌃⌃⌃  Title…………………  ●● │ ⇪ ⟨⟩   [🔍 Search ⌘K]  │ ◨ │  44 px row
 ├──────────────┬─────────────────────────────────────────┬─────────────────┤
 │ left sidebar │ Questions rows (≤ 3)                    │ right sidebar   │
-│ filter box   │ cardless feed / TUI / RAW LLM           │ 5 tabs + filter │
+│ filter box   │ cardless feed / TUI / LLM           │ 5 tabs + filter │
 │ tree         │                                         │ cards / diff    │
 │              │ instruction card (bottom row: GUI TUI   │                 │
-│              │   RAW LLM · indicators · composer · Go) │                 │
+│              │   LLM · indicators · composer · Go) │                 │
 ├──────────────┴─────────────────────────────────────────┴─────────────────┤
 │ 🔔 3  ⌥] Next in inbox  ⌘N New conversation  ⌘? All shortcuts   ↑↓ Nav… │  32 px
 └──────────────────────────────────────────────────────────────────────────┘
@@ -99,6 +99,19 @@ A Manager conversation and the new-conversation page show only the
 - **WUI-SH-3** The dashboard and secondary pages' `Navbar` matches the shell
   top bar's height, padding, hamburger position and icon-button style (today
   it is a taller, blurred, wrapping header).
+- **WUI-SH-9** In the desktop app on macOS the OS window controls (the
+  traffic lights) are drawn over the WebUI's top-left corner
+  ([Agent-Harbor-GUI.md § Window Management](../Agent-Harbor-GUI.md#window-management)).
+  The WebUI marks that case `data-window-controls="macos-inset"` on the root
+  element; every top bar then starts its first control after the lights
+  (`--window-controls-inset-start`, 80 px), centres its row on them
+  (`--window-controls-center-y`, 32 px), and is the window's drag area with
+  every control in it still clickable. No control, text or popup trigger
+  sits under the lights; a page frame without a top bar draws a blank
+  54 px drag band instead. In a browser and in the Windows/Linux app
+  (native frame) nothing changes. Storybook previews it with the
+  `windowControls` global; the capture tool with `--window-controls macos`
+  ([top-bar.md](WebUI/top-bar.md) TOP-57 to TOP-59).
 
 ### Three-column layout, resizable and maximizable
 
@@ -151,16 +164,16 @@ box at the top speaks the filter language and ends its placeholder with
   in its tooltip); colour coding by author — this operator, other operators
   (each a stable colour), the agent, sub-agents, system events — always paired
   with a shape, rail or label; vertical economy. Three alternative feed styles
-  are proposed in [WebUI/feed-styles.md](WebUI/feed-styles.md); the operator
+  are proposed in [WebUI/activity-feed-gui.md](WebUI/activity-feed-gui.md); the operator
   chooses.
-- **TUI** and **RAW LLM** views replace the feed in the same column
+- **TUI** and **LLM** views replace the feed in the same column
   ([LLM-Traffic-Visualizer.md](../LLM-Traffic-Visualizer.md)).
 - **The instruction card** pinned at the bottom; its bottom row holds the
-  GUI / TUI / RAW LLM switch at the left, the centred indicator chips
+  GUI / TUI / LLM switch at the left, the centred indicator chips
   (`[model | spend rate ◔]`, `[N halts prevented]`, `[N changes recorded · S]`)
   and the composer buttons before Go
   ([TDP-AREQ24](../WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)).
-  In TUI and RAW LLM the card is only that row.
+  In TUI and LLM the card is only that row.
 
 ### Right sidebar — brief: [WebUI/right-sidebar.md](WebUI/right-sidebar.md)
 
@@ -381,7 +394,7 @@ campaign. A review answers each that applies to the group.
 
 The unit of review is a **group**: a named set of stories × sizes × themes
 seen side by side by one reviewer, so consistency between them can be judged.
-The group catalogue (`shell`, `popups`, `sidebars`, `feed`, `feed-styles`,
+The group catalogue (`shell`, `popups`, `sidebars`, `feed`, `activity-feed-gui`,
 `instruction-card`, `center-views`, `feedback`, `components`,
 `states-<surface>`, `themes`, `secondary-pages`, `cross-screen`) and the
 capture conventions (sizes `900`/`1280`/`1600`/`1920`, themes
@@ -398,7 +411,8 @@ The `shell` group itself (owned by this brief): `pages-home--new-conversation`,
 `pages-dashboard--default`, `pages-home--left-sidebar-maximized`,
 `pages-home--changes-sidebar-maximized`, at 900, 1280, 1600 and 1920, dark
 and light. It checks WUI-SH-1 to WUI-SH-8 and that the four pages read as one
-product.
+product; the same stories at 1280 dark with `--window-controls macos` check
+WUI-SH-9.
 
 Exit (per group): rating ≥ 8/10, only minor or subjective notes left, every
 state intentional, both themes; at most 4 rounds before escalating to the

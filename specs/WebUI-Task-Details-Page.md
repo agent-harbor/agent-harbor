@@ -1,6 +1,6 @@
 # WebUI Task Details Page: Operator Design Requirements
 
-<!-- cspell:words cardless lightbox -->
+<!-- cspell:words cardless lightbox visibile breadcrumps -->
 
 > **Status:** Operator decisions of 2026-11-05, ☐ not yet implemented.
 > Milestone ledger: [`2026-11-05-WebUI-Task-Details-Page.milestones.org`](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org).
@@ -44,12 +44,25 @@ time I worked on its design." The row, left to right:
 | 9    | Search box with its completion popup (TDP-AREQ20)                                        | every page                                            |
 | 10   | Right sidebar toggle (WebUI-PRD.md WHOME-AREQ3)                                          | every page                                            |
 
+☐ Amended (operator, 2026-11-24, verbatim): "I'd like to see a version where
+the issue counts and the areqs count are visibile right in the breadcrumps for
+the selected workspace. We can also move the title before the progress bar
+circle and the priority setter."; then, adopting it: "OK, I see the stories
+that you are mentioning, but the task details pages are still using the old
+designs. You really need to reduce the proliferation of duplicated code and
+alternative implementations. Let's try to drop the black background on the
+issues and areqs counters in the top bar." The row's order is now 1, 2, 3, 6,
+4, 5, 7, 8, 9, 10: the title before the pie and the priority, and slot 3 also
+shows the workspace's live-issue and outstanding-AREQ counters, without a chip
+fill ([Workspace-Index.md → WSIX-AREQ8](Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed),
+[top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-the-workspace-items-counters-and-the-title-first-top-60top-63)).
+
 The session timeline is a thin strip along the top edge of the viewport, above
 the row (TDP-AREQ7). Where the rest went: the inbox's bell and Next in inbox
 are in the status bar (TDP-AREQ21; Prev is the Alt+[ key, with no button); the
 model, the cost and spending rate, the context, halts prevented and changes
 recorded are the Instructions Card's central indicator group (TDP-AREQ24); the downloads are in the Share popup; the LLM
-traffic is the RAW LLM view (TDP-AREQ24); the agent is the feed's model-family
+traffic is the LLM view (TDP-AREQ24); the agent is the feed's model-family
 avatar (TDP-AREQ23); the progress bar, the copy button and the pending-feedback
 badge are gone (TDP-AREQ18, TDP-AREQ22). The branch name and the sessions are
 in the progress popup (TDP-AREQ19). The runway chip, the session handle chip
@@ -192,16 +205,16 @@ removed or recorded as a decision in the PRD.
 ✓ Implemented as decided on 2026-11-05, the whole card hidden (see the adoption
 table below); the bottom row of the 2026-11-18 amendment is ☐ not yet.
 
-In the TUI view (and the RAW LLM view) the Instructions Card shows only its
+In the TUI view (and the LLM view) the Instructions Card shows only its
 bottom row; its composer is not rendered.
 
 ☐ Amended (operator, 2026-11-18): the card keeps its bottom row in the TUI and
-RAW LLM views. The operator: "The Rich Text / Terminal / LLM Traffic toggle
+LLM views. The operator: "The Rich Text / Terminal / LLM Traffic toggle
 can be placed at the bottom of the instruction card. When I choose Terminal
 or LLM traffic, the bottom row stays, but the rest of the instruction input
 box disappears (the focus is moved to the terminal where its own input box
 will receive my input)." The bottom row, its view switch (labelled GUI, TUI
-and RAW LLM since 2026-11-19) and its central indicator group are
+and LLM since 2026-11-19) and its central indicator group are
 [TDP-AREQ24](#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons).
 The downloads moved to the Share popup's Download section (TDP-AREQ18); the
 view switch has no line of its own. The text below uses the names GUI (formerly
@@ -215,7 +228,7 @@ view switch has no line of its own. The text below uses the names GUI (formerly
 _Voice input and the read-back: approved 2026-11-21 by Zahary Karadjov._
 
 Amended again the same day (operator, 2026-11-19): the views are labelled
-"GUI", "TUI" and "RAW LLM". The spend and the context form one group in the
+"GUI", "TUI" and "LLM". The spend and the context form one group in the
 centre of the row, as rounded chips: `[ <model> | $<spent> <context pie> ]
 [ N halts prevented ]`. The model opens the model dialog (the main session's
 model: the models of its agent software, a live switch; another agent
@@ -233,7 +246,7 @@ production the dialog says so.
 - _Rationale:_ the operator: "When the terminal is displayed, the agent
   instructions card at the bottom of the screen doesn't need to be displayed
   because the native TUI of the third party agent has its own input box."
-- _Design:_ in TUI and RAW LLM the card collapses to its bottom row (the view
+- _Design:_ in TUI and LLM the card collapses to its bottom row (the view
   switch, the indicator group and the button box of TDP-AREQ24); the terminal
   panel takes the freed height (`flex-1`). Switching back to GUI restores the
   whole card with its draft text intact (the card stays mounted-by-state, not
@@ -407,7 +420,7 @@ height and the hit area below are kept.
       time.
     - In the GUI view, the feed scrolls so that the first row at or after
       that time is at the top, outlined briefly.
-    - In the RAW LLM view, the last exchange started at or before that time
+    - In the LLM view, the last exchange started at or before that time
       is selected (LTV-AREQ7).
     - A seek clears follow mode (TDP-AREQ25). A **Back to live** pill, or
       the End key, returns to it.
@@ -745,7 +758,7 @@ The operator: "Switching between 'Activity' and 'Terminal' doesn't preserve the
 state of the changes sidebar. I'm switching just the central column, so the
 sidebar should stay in its current state."
 
-Switching the center view (GUI, TUI, RAW LLM) changes the center column and nothing else. The
+Switching the center view (GUI, TUI, LLM) changes the center column and nothing else. The
 sidebars (the changes/files panel and the task list) keep their open or closed
 state, their width, the selected file, the open read-only file and the scroll
 position of their lists across the switch. The state lives in the page
@@ -1167,9 +1180,9 @@ indicators in the middle" / "No, I meant that they should be dropped".
 
 - **The view switch** at the left of the bottom row has three options,
   labelled **GUI** (the activity feed, formerly "Activity" and "Rich Text"),
-  **TUI** (the terminal) and **RAW LLM** (the LLM traffic,
+  **TUI** (the terminal) and **LLM** (the LLM traffic,
   [WebUI-PRD.md → LLM Request Viewer](WebUI-PRD.md#llm-request-viewer)). In TUI
-  and RAW LLM the card collapses to its bottom row; in TUI the terminal takes
+  and LLM the card collapses to its bottom row; in TUI the terminal takes
   the focus. ☐ Amended (operator, 2026-11-23): the GUI choice is drawn
   `[GUI [E]]`, with the current GUI style's initial in a nested, slightly
   tinted box that opens the GUI style menu
@@ -1232,8 +1245,8 @@ indicators in the middle" / "No, I meant that they should be dropped".
   - The choice of agents is in this dialog, not in the spend popup.
 - **The composer buttons** (GUI only), at the right edge just before **Go**:
   attach files, record a voice message, and the launch options. Their box
-  keeps its width in every view, so switching between GUI, TUI and RAW LLM
-  never moves the indicator group: in TUI it holds **Watch only**, in RAW LLM
+  keeps its width in every view, so switching between GUI, TUI and LLM
+  never moves the indicator group: in TUI it holds **Watch only**, in LLM
   it is empty.
 - **Squeezed, the group is dropped.** As the card narrows, changes recorded
   goes first, then halts prevented; when the card is still too narrow for the
@@ -1241,7 +1254,7 @@ indicators in the middle" / "No, I meant that they should be dropped".
   query on the card), so the view switch and the composer buttons keep their
   room; the row never wraps or clips.
 - _Observed by:_ a component test of the labels and of the collapse in TUI and
-  RAW LLM; a Playwright test at card widths of about 360, 480 and 640 px and
+  LLM; a Playwright test at card widths of about 360, 480 and 640 px and
   full width that the row is one line, nothing is clipped and the group is
   hidden exactly when it would not fit, the changes chip first, then the halts
   chip; a Playwright test that the group's bounding box is the same in the
@@ -1269,14 +1282,14 @@ recorded · S`, with no symbol in front ("N changes recorded also doesn't
     need the special clock-like symbol"), in the GUI and the TUI.
   - **Squeezed,** changes recorded goes first ("it should go out first when
     there is no space"), then halts prevented, then the whole group.
-  - **Stable position.** Switching between GUI, TUI and RAW LLM does not move
+  - **Stable position.** Switching between GUI, TUI and LLM does not move
     the indicators: "When I switch between GUI, TUI and RAW LLM, the cost
     indicators move around which is not ideal. It can be prevented by adding
     empty placeholder content on the right edge that takes the place of the
     buttons". The composer buttons' box keeps its width in every view, empty
     where the view has no buttons. In TUI that box holds **Watch only**
     (operator: "The "watch only" button can be placed in the place of the
-    instruction card buttons in TUI mode"); in RAW LLM it is empty.
+    instruction card buttons in TUI mode"); in LLM it is empty.
   - _Observed by:_ a Playwright test that the group's bounding box is the same
     in the three views at 1280 px, and a component test of the drop order.
 

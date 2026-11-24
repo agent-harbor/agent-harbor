@@ -82,12 +82,33 @@ if [ "$provider" != digitalocean ]; then
 fi
 case "$provider" in
 aws)
-  # VM Import/Export documents no ARM64 support and no NixOS among its supported
-  # systems, so import-image may refuse the image; the same raw file is what
-  # `aws ec2 import-snapshot` and the EBS direct APIs take (not run).
-  echo "# note: import-image documents no ARM64 and no NixOS support; the raw file also fits import-snapshot"
-  echo "aws s3 cp ah-oss-hub-$arch.raw s3://\$AH_IMAGE_BUCKET/$tag/ah-oss-hub-$arch.raw"
-  echo "aws ec2 import-image --disk-containers Format=raw,UserBucket={S3Bucket=\$AH_IMAGE_BUCKET,S3Key=$tag/ah-oss-hub-$arch.raw} --boot-mode uefi"
+  aws_arch=x86_64
+  [ "$arch" = arm64 ] && aws_arch=arm64
+  # PRIMARY route (decision 2026-11-23): the EBS direct APIs. `coldsnap upload`
+  # (nixpkgs#coldsnap) issues StartSnapshot, PutSnapshotBlock per block and
+  # CompleteSnapshot, prints the snapshot id and with --wait returns once the
+  # snapshot is completed (coldsnap upload --help). It needs no S3 bucket and no
+  # VM Import service role, and it takes the arm64 disk. `register-image` then
+  # makes the AMI from the snapshot: the appliance is UEFI and runs on Nitro, so
+  # --boot-mode uefi, --virtualization-type hvm, --ena-support, and
+  # --imds-support v2.0 (the launchers enforce IMDSv2) (aws ec2 register-image
+  # help). The shorthand values are double-quoted in the plan because a comma
+  # inside braces is a bash brace expansion (it splits the argument unquoted).
+  # Not run: no AWS call was made when this was written.
+  echo "# route: EBS direct APIs (primary; no VM Import service role, accepts arm64)"
+  echo "SNAPSHOT_ID=\$(coldsnap upload --wait --description agent-harbor-oss-hub-$arch-$tag ah-oss-hub-$arch.raw)"
+  echo "AMI_ID=\$(aws ec2 register-image --name agent-harbor-oss-hub-$arch-$version --architecture $aws_arch --boot-mode uefi --virtualization-type hvm --ena-support --imds-support v2.0 --root-device-name /dev/xvda --block-device-mappings \"DeviceName=/dev/xvda,Ebs={SnapshotId=\$SNAPSHOT_ID,VolumeType=gp3,DeleteOnTermination=true}\" --query ImageId --output text)"
+  # FALLBACK, x86_64 only: Amazon's VM Import documentation lists raw but says
+  # ARM64 VMs are "not currently supported" and lists no NixOS, so import-image
+  # may refuse the image; it is never printed for arm64. It yields an import task
+  # whose image id is read with `aws ec2 describe-import-image-tasks`.
+  if [ "$arch" = x86_64 ]; then
+    echo "# x86_64 FALLBACK, may be refused: Amazon documents no NixOS and no ARM64 support for import-image."
+    echo "# Use it only if the route above is unavailable, instead of the two steps above:"
+    echo "aws s3 cp ah-oss-hub-$arch.raw s3://\$AH_IMAGE_BUCKET/$tag/ah-oss-hub-$arch.raw"
+    echo "aws ec2 import-image --disk-containers \"Format=raw,UserBucket={S3Bucket=\$AH_IMAGE_BUCKET,S3Key=$tag/ah-oss-hub-$arch.raw}\" --boot-mode uefi"
+    echo "# then take the AMI id (AMI_ID below) from the finished import task: aws ec2 describe-import-image-tasks"
+  fi
   echo "aws ssm put-parameter --name /agent-harbor/oss-hub/ami/$arch/latest --type String --data-type aws:ec2:image --overwrite --value \$AMI_ID"
   ;;
 gcp)
