@@ -10,6 +10,8 @@
  * is refused with 409 `conversation-has-waiting`.
  */
 
+import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
+
 import type { HomeApi, StartConversationRequest } from '../pages/home/services';
 import { HomeNotFoundError, HomeProblemError } from '../pages/home/types';
 import type {
@@ -94,6 +96,12 @@ function seed(now: number) {
       title: 'Release 0.6.17: failing macOS gate',
       origin: 'event',
       originReason: 'The release gate failed on the macOS leg.',
+      originEvent: {
+        kind: 'release-gate',
+        title: 'Release gate failed on macOS · 0.6.17',
+        url: 'https://ci.example.test/agent-harbor/release/0.6.17/macos',
+        at: at(61),
+      },
       createdAt: at(60),
       lastActivityAt: at(30),
       waiting: { proposedAreqs: 0, feedbackRequests: 1 },
@@ -368,7 +376,33 @@ function seed(now: number) {
       lastActivityAt: '2026-10-12T09:00:00Z',
     },
   ];
-  return { conversations, initiatives, sessions };
+  // The open questions of the conversations' forks (FB-8): the release
+  // conversation's fork asks which identity signs the macOS build.
+  const questions: Record<string, FeedbackResponseItem[]> = {
+    'conv-release-0617': [
+      {
+        id: 'fb-signing-identity',
+        taskId: 'task-release-0617',
+        sessionId: 'fork-c2',
+        type: 'options',
+        question: 'Which identity should sign the macOS build?',
+        options: [
+          { id: 'developer-id', label: 'Developer ID Application (the release identity)' },
+          { id: 'ad-hoc', label: 'Ad-hoc signature (unsigned for distribution)' },
+        ],
+        context:
+          'The release gate failed on the macOS leg: the Keychain prompted for the signing identity and the job timed out.',
+        status: 'pending',
+        createdAt: at(59),
+        updatedAt: at(59),
+        links: {
+          self: '/api/v1/tasks/task-release-0617/feedback/fb-signing-identity',
+          respond: '/api/v1/tasks/task-release-0617/feedback/fb-signing-identity/respond',
+        },
+      },
+    ],
+  };
+  return { conversations, initiatives, sessions, questions };
 }
 
 export interface FixtureHomeApiOptions {
@@ -493,5 +527,24 @@ export function createFixtureHomeApi(opts: FixtureHomeApiOptions = {}): HomeApi 
     },
     listInitiatives: async () => clone(data.initiatives),
     listSessions: async () => clone(data.sessions),
+    listConversationQuestions: async id => {
+      find(id);
+      return clone((data.questions[id] ?? []).filter(q => q.status === 'pending'));
+    },
+    answerQuestion: async (item, response) => {
+      for (const [conversationId, list] of Object.entries(data.questions)) {
+        const question = list.find(q => q.id === item.id);
+        if (!question) continue;
+        if (question.status !== 'pending') {
+          throw new HomeProblemError(`The question was already answered.`, 409);
+        }
+        question.status = 'answered';
+        question.response = response;
+        const c = data.conversations.find(x => x.id === conversationId);
+        if (c?.waiting.feedbackRequests) c.waiting.feedbackRequests -= 1;
+        return;
+      }
+      throw new HomeNotFoundError(`No question ${item.id}.`);
+    },
   };
 }
