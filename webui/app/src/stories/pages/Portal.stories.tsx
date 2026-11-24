@@ -18,6 +18,8 @@ import { BillingPageView } from '../../pages/portal/BillingPageView';
 import { createBillingPageVM } from '../../pages/portal/billing-page-vm';
 import { ExecutorsPageView } from '../../pages/portal/ExecutorsPageView';
 import { createExecutorsPageVM } from '../../pages/portal/executors-page-vm';
+import { createOrgPlatformPageVM } from '../../pages/portal/org-platform-page-vm';
+import { OrgSettingsPageView } from '../../pages/portal/OrgSettingsPageView';
 import { PortalApiKeysPageView } from '../../pages/portal/PortalApiKeysPageView';
 import { PortalDashboardPageView } from '../../pages/portal/PortalDashboardPageView';
 import { PortalDocsPageView } from '../../pages/portal/PortalDocsPageView';
@@ -131,6 +133,17 @@ export const Executors: Story = {
           managedExecutors: () => true,
           byoExecutors: () => true,
         })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** The organization's settings: name, defaults and the deletion control. */
+export const OrgSettings: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Settings">
+      <OrgSettingsPageView
+        vm={createOrgPlatformPageVM(platform().orgSettings, { orgId: () => STAND_IN_ORG_ID })}
       />
     </PortalPageLayout>
   ),

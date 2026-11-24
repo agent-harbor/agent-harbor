@@ -12,6 +12,7 @@
 import type { BillingApi } from '@agent-harbor/platform-contract/billing';
 import type { ExecutorApi } from '@agent-harbor/platform-contract/executors';
 import type { SubscriptionApi } from '@agent-harbor/platform-contract/subscription';
+import type { OrgSettingsApi } from '@agent-harbor/platform-contract/settings';
 import type {
   Invoice,
   MachineClass,
@@ -199,12 +200,55 @@ function createStandInExecutorApi(): ExecutorApi {
   };
 }
 
+function createStandInOrgSettingsApi(): OrgSettingsApi {
+  let settings: Awaited<ReturnType<OrgSettingsApi['getOrgSettings']>> = {
+    id: STAND_IN_ORG_ID,
+    name: 'Acme Corp',
+    slug: 'acme-corp',
+    plan: 'team',
+    createdAt: '2025-01-15T10:00:00Z',
+    defaults: { agent: 'claude', model: 'opus' },
+  };
+  return {
+    getOrgSettings: async () => settings,
+    updateOrgSettings: async (_orgId, data) => {
+      settings = { ...settings, ...data };
+      return settings;
+    },
+    deleteOrg: async orgId => ({
+      id: 'del-1',
+      orgId,
+      orgSlug: settings.slug,
+      state: 'scheduled',
+      pastCutover: false,
+      cutoverAt: '2026-12-24T00:00:00Z',
+      retainedCategories: ['invoices'],
+      failures: [],
+      completed: false,
+      completedAt: null,
+    }),
+    getOrgDeletionStatus: async (orgId, jobId) => ({
+      id: jobId,
+      orgId,
+      orgSlug: settings.slug,
+      state: 'scheduled',
+      pastCutover: false,
+      cutoverAt: '2026-12-24T00:00:00Z',
+      retainedCategories: ['invoices'],
+      failures: [],
+      completed: false,
+      completedAt: null,
+    }),
+  };
+}
+
 export function createStandInPortalPlatformServices(): PortalPlatformServices {
   const cards = createCardStore();
   return {
     billing: createStandInBillingApi(cards),
     subscription: createStandInSubscriptionApi(cards),
     executors: createStandInExecutorApi(),
+    orgSettings: createStandInOrgSettingsApi(),
     stripeLoader: () => undefined,
   };
 }
