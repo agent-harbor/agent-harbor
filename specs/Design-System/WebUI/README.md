@@ -23,15 +23,16 @@ changed since the last round. It answers in 200–300 words with a 1–10 rating
 | [left-sidebar.md](left-sidebar.md)           | (b) the tree sidebar: conversations, Active Branches, History, card-grid reflow           |
 | [right-sidebar.md](right-sidebar.md)         | (c) the changes sidebar: five tabs, filters, AREQ cards, diff viewer, range comments      |
 | [activity-feed.md](activity-feed.md)         | (d) the central feed: authors, model marks, row kinds, tool runs, diffs, verbosity        |
-| [feed-styles.md](feed-styles.md)             | the three alternative feed styles (design-first proposals for the operator)               |
+| [activity-feed-gui.md](activity-feed-gui.md) | the activity feed (GUI): its rows, GUI styles, titles, times, avatars, cards              |
 | [instruction-card.md](instruction-card.md)   | (e) the instruction card: view switch, indicator group and popups, composer               |
-| [center-views.md](center-views.md)           | the TUI view and the RAW LLM view (LLM traffic) in the central column                     |
+| [center-views.md](center-views.md)           | the TUI view and the LLM view (LLM traffic) in the central column                         |
 | [status-bar.md](status-bar.md)               | (f) the single-row status bar and the inbox                                               |
 | [feedback.md](feedback.md)                   | (g) feedback rows, forms (rich HTML), the lightbox, the Questions page                    |
 | [home.md](home.md)                           | (h) the home page, the Manager conversation, the new-conversation page                    |
 | [task-details.md](task-details.md)           | the Task Details page as a whole (the 44 `Pages/TaskDetails` states)                      |
 | [dashboard.md](dashboard.md)                 | (i) the dashboard page and the maximized sidebar's card grid                              |
 | [modals-and-popups.md](modals-and-popups.md) | (j) Advanced Launch and the other modals; the cross-surface popups-and-overlays group     |
+| [workspace-index.md](workspace-index.md)     | the workspace issues/AREQs browse page and the workspace switcher's index counters        |
 | [settings.md](settings.md)                   | Settings, the account-limits dashboard, extras/editors, channel settings                  |
 | [auth.md](auth.md)                           | sign-in, device verification, invite accept, verify email, forbidden                      |
 | [arena-leaderboard.md](arena-leaderboard.md) | Arena mode and the Leaderboard                                                            |
@@ -75,21 +76,22 @@ fail from a screenshot (or, for behaviour, from a play-function capture).
 Group ids are stable; the capture tool (`just webui-screenshot-stories
 --group <id>`) and the reviews use them.
 
-| Id                 | What one reviewer sees side by side                                                                |
-| ------------------ | -------------------------------------------------------------------------------------------------- |
-| `shell`            | home vs task page vs conversation page vs dashboard: same top bar, status bar, sidebars            |
-| `popups`           | every popup, menu, popover, modal and the lightbox: one elevation, border, radius, padding, type   |
-| `sidebars`         | left and right sidebars: tab/header heights, filter boxes aligned, row rhythm, maximized/card grid |
-| `feed`             | the central feed on the three reference recordings, every row kind and verbosity                   |
-| `feed-styles`      | the three alternative feed styles on the same recordings                                           |
-| `instruction-card` | the card in GUI/TUI/RAW LLM, indicator popups, composer states                                     |
-| `center-views`     | TUI and RAW LLM views                                                                              |
-| `feedback`         | feedback rows, forms, the Questions page, the lightbox                                             |
-| `components`       | one component across its contexts: pie rings, avatars/model marks, buttons, icon buttons, inputs   |
-| `states-<surface>` | every state of one surface: empty, loading, error, long content, narrow, wide                      |
-| `themes`           | the same stories in dark and light                                                                 |
-| `secondary-pages`  | Settings, account limits, auth, arena, leaderboard, portal, admin: one family of pages             |
-| `cross-screen`     | M3: all surfaces at 1600 px, dark and light                                                        |
+| Id                       | What one reviewer sees side by side                                                                |
+| ------------------------ | -------------------------------------------------------------------------------------------------- |
+| `shell`                  | home vs task page vs conversation page vs dashboard vs workspace index: same shell                 |
+| `popups`                 | every popup, menu, popover, modal and the lightbox: one elevation, border, radius, padding, type   |
+| `sidebars`               | left and right sidebars: tab/header heights, filter boxes aligned, row rhythm, maximized/card grid |
+| `feed`                   | the central feed on the three reference recordings, every row kind and verbosity                   |
+| `activity-feed-gui`      | the activity feed in each GUI style on the same recordings                                         |
+| `instruction-card`       | the card in GUI/TUI/LLM, indicator popups, composer states                                         |
+| `center-views`           | TUI and LLM views                                                                                  |
+| `feedback`               | feedback rows, forms, the Questions page, the lightbox                                             |
+| `components`             | one component across its contexts: pie rings, avatars/model marks, buttons, icon buttons, inputs   |
+| `states-<surface>`       | every state of one surface: empty, loading, error, long content, narrow, wide                      |
+| `states-workspace-index` | the index page's tabs, sidebars, grid, a click opening the sidebar, loading, not hosted; counters  |
+| `themes`                 | the same stories in dark and light                                                                 |
+| `secondary-pages`        | Settings, account limits, auth, arena, leaderboard, portal, admin: one family of pages             |
+| `cross-screen`           | M3: all surfaces at 1600 px, dark and light                                                        |
 
 Sizes are named by width: `900`, `1280`, `1600`, `1920` (height 1000 unless
 a brief says otherwise). Themes: `dark`, `light`.

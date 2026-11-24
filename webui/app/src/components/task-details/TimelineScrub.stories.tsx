@@ -29,7 +29,7 @@ import {
 } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 
 import { ActivityStrip } from './ActivityStrip';
-import { ActivityTimeline } from './ActivityTimeline';
+import { ActivityFeed } from './ActivityFeed';
 import { TerminalSeekPreview } from './TerminalSeekPreview';
 
 const meta = {
@@ -182,7 +182,7 @@ export const FiveThousandEvents: Story = {
             {...(viewing() !== undefined ? { viewingMs: viewing()! } : {})}
           />
         </div>
-        <ActivityTimeline
+        <ActivityFeed
           sessionId="five-thousand"
           sessionStatus="completed"
           initialEvents={events}

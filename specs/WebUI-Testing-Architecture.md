@@ -473,17 +473,17 @@ ViewModel and measured before the server side exists.
 - _Observed:_ unit tests of the wrapper and of the marks. No page records
   marks yet, so the harness reports none.
 
-#### WTA-AREQ13: The stand-ins of the GUI, TUI and RAW LLM views replay real recordings
+#### WTA-AREQ13: The stand-ins of the GUI, TUI and LLM views replay real recordings
 
 ☐ Proposed (operator, 2026-11-19).
 
 The stand-in services behind the task-details page's three center views (GUI,
-TUI and RAW LLM,
+TUI and LLM,
 [WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
 serve real recorded data, not hand-written fixtures: an AHR recording of a
 session ([ah-agent-record.md](ah-agent-record.md)) for the GUI feed and the
 TUI terminal, and the LLM proxy's traffic capture of the same run
-([LLM-Request-Capture.md](LLM-Request-Capture.md)) for RAW LLM. The data is
+([LLM-Request-Capture.md](LLM-Request-Capture.md)) for LLM. The data is
 produced by running the repository's scenario files (`tests/scenarios/`)
 through the real recorder and proxy, and is not committed: it is generated
 from the scenario files and cached locally (the later amendment below), and
@@ -501,14 +501,14 @@ the replay.
   produced it and that the stories of the three views load only such
   recordings.
 - ☐ Amended (operator, 2026-11-19, later), after the default task-details
-  story showed nothing in TUI and RAW LLM: every story of a page with the
+  story showed nothing in TUI and LLM: every story of a page with the
   three views serves a recording in all three, the default story included,
   so switching views in any story shows real content. The recording is
   converted to JSON by the existing CLI (`ah session-file inspect-ahr`,
   `ah agent replay --print-llm-traffic`, `ah session traffic`) when the
   fixtures are regenerated, never when a story renders, so moving between
   stories runs nothing expensive. _Observed:_ a test that renders each such
-  story and finds content in GUI, TUI and RAW LLM.
+  story and finds content in GUI, TUI and LLM.
 - ☐ Amended (operator, 2026-11-19, later): "sometimes a story might want to
   demonstrate a specific thing happening in a session, but then the right
   design is to create a scenario file that demonstrates the thing and to wire

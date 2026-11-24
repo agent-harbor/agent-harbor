@@ -183,11 +183,11 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Notes**: "Feedback request" stays the name in specs, the API and code
   ([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
 
-**GUI, TUI and RAW LLM views**
+**GUI, TUI and LLM views**
 
 - **Definition**: The three center views of a WebUI session page: GUI is the
   activity feed (formerly "Activity"), TUI the agent's terminal (formerly
-  "Terminal"), RAW LLM the session's LLM traffic.
+  "Terminal"), LLM the session's LLM traffic.
 - **Notes**: Chosen by the switch at the left of the Instructions Card's bottom
   row ([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)).
 

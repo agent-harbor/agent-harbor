@@ -7,7 +7,7 @@
 
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon</string>
+		<string>/Library/Application Support/Agent Harbor/privileged/current/bin/ah-fs-snapshots-daemon</string>
 		<string>start</string>
 		<string>--log-dir</string>
 		<string>/Library/Logs/AgentHarbor</string>

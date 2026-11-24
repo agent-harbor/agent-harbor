@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view (specs/LLM-Traffic-Visualizer.md § "WebUI redesign: the
- * RAW LLM view", "Observed by"): at the centre column's width (550 px,
+ * The LLM view (specs/LLM-Traffic-Visualizer.md § "WebUI redesign: the
+ * LLM view", "Observed by"): at the centre column's width (550 px,
  * stacked) and a wide one (1100 px, side by side), over a recorded run served
  * by the stand-ins; and the states a recording cannot show, derived from it
  * (`traffic-scenarios.ts`): an overloaded call and its retry, a partial call,

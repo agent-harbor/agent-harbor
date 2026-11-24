@@ -4,7 +4,7 @@
 
 **Prefix:** `FEED` · **Surface:** (d) of the campaign plan · **Priority:**
 first among the centre surfaces; **this brief is the yardstick for the three
-alternative feed styles** ([feed-styles.md](feed-styles.md)): every
+alternative feed styles** ([activity-feed-gui.md](activity-feed-gui.md)): every
 requirement below is written so that any style (a compact log, a chat, a
 document, or another) can pass or fail it. Where a requirement names a
 mechanism ("a rail", "a mark"), it is an example; the measurable outcome is
@@ -71,7 +71,7 @@ Top workflows, each of which must be fast and obvious from a screenshot:
    open question or approval is findable in under 2 s of scanning.
 3. **Dig in**: expand a coalesced group, a clamped output, a thought, a
    hidden-event run, open the full output or the diff, open the LLM request
-   in RAW LLM (AFP-AREQ1: everything collapsed can be expanded).
+   in LLM (AFP-AREQ1: everything collapsed can be expanded).
 4. **Follow live**: watch a running turn without the view jumping; scroll up
    without being pulled back (TDP-AREQ25).
 5. **Branch or edit**: branch from a point between rows, or edit an earlier
@@ -210,7 +210,7 @@ row's bounding box (`~/wt/.tmp-ux-home/dc-center/measure-feed.mjs`).
 | Sub-agent / delegation / orchestration cards (`HarnessActivityCards`)                                                                 | PRD, AFID                              | card per event, emoji type labels (`🤖`, `📡`, `🎯`)                                |
 | Plan / todo (`PlanCard`) `○ ● ✓`                                                                                                      | PRD PLAN, AFID                         | header + one line per entry                                                         |
 | Task completed (`TaskCompletedCard`)                                                                                                  | PRD TASK COMPLETED                     | header + markdown                                                                   |
-| LLM request (`LlmRequestCard`), "Open in RAW LLM"                                                                                     | LTV-AREQ7, AFP-AREQ2                   | technical; card at verbosity 3                                                      |
+| LLM request (`LlmRequestCard`), "Open in LLM"                                                                                         | LTV-AREQ7, AFP-AREQ2                   | technical; card at verbosity 3                                                      |
 | Question inline (`AgentQuestionCard`), feedback request (`FeedbackRequestCard`)                                                       | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
 | Approvals (`ApprovalRequestCard`, `SudoApprovalCard`, `DomainApprovalCard`, `LoginRequiredCard`), `SuggestionCard`, `BudgetPauseCard` | Agent-Feedback, Spend-Circuit-Breakers | cards; **no stories**                                                               |
 | Starting point (`StartingPointCard`, the feed's `leading`)                                                                            | Session-Starting-Points                | card above the first row                                                            |
@@ -318,7 +318,7 @@ Requirements per kind (all styles):
   success cue (a check glyph and the word "Done" or "Completed"), never a
   saturated green block.
 - **FEED-35 LLM requests** (verbosity 3, or a technical reveal) are one
-  line: model mark, `N in / M out`, duration, and "Open in RAW LLM" as a
+  line: model mark, `N in / M out`, duration, and "Open in LLM" as a
   hover action or link (LTV-AREQ7). Today `unknown 0 in / 0 out` with a 🔮
   emoji has been seen: an unknown model shows the fallback monogram and the
   word "unknown model" in the tooltip, never an emoji.
@@ -372,7 +372,7 @@ Requirements per kind (all styles):
 - **FEED-46** Every row offers, on hover and on keyboard focus (never only
   on hover), its actions: copy, the row menu `⋯` (Show hidden events here,
   Expand/Collapse, Show all/Shorten), and the kind's own (Inspect output,
-  Open in RAW LLM, Edit and branch for user messages, Stop for the hero).
+  Open in LLM, Edit and branch for user messages, Stop for the hero).
   Actions appear in a fixed place (the top-right, left of the model mark),
   appear without moving any text (0 px layout shift), have ≥ 24 × 24 px
   targets, and use the shared icon-button states (§6).
@@ -382,7 +382,7 @@ Requirements per kind (all styles):
 - **FEED-48** Keyboard focus on a row (the feed's arrow-key navigation) is a
   visible 2 px focus indicator with ≥ 3:1 contrast that does not overlap
   the neighbouring rows' text; a row selected from elsewhere (a link
-  `?at=`, RAW LLM's GUI button, the timeline strip) is outlined or tinted
+  `?at=`, LLM's GUI button, the timeline strip) is outlined or tinted
   distinctly from focus, and the cue fades after ≤ 3 s or stays until the
   next interaction (one rule, both kinds documented).
 - **FEED-49** Text in rows is selectable and copies as plain text (prose)
@@ -655,12 +655,13 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - Live behaviour: `pages-taskdetails--streaming-feed` (play: scroll up,
   wait 3 s, capture; Jump to latest with a count).
 
-### `feed-styles`
+### `activity-feed-gui`
 
-The three styles of [feed-styles.md](feed-styles.md) rendered on the three
-reference recordings at 1280 and 1920, dark and light, top and middle
-scroll positions, each style rated against **this brief**; plus the
-colour-blind captures and the measurement table per style.
+The activity feed of [activity-feed-gui.md](activity-feed-gui.md) in each
+GUI style on the reference recordings and the synthetic multi-author
+session at 1280 and 1920, dark and light, top and middle scroll positions,
+rated against **this brief**; plus the colour-blind captures. (Until
+2026-11-24 the `feed-styles` group compared three proposed styles.)
 
 ### `components` (model marks and author marks)
 
@@ -689,11 +690,11 @@ The three GUI stories at 1600, dark vs light side by side.
 - `components-taskdetails-activityfeed--fork-mode`: rows dimmed after a
   fork point with the Fork Point separator (FEED-40).
 - `components-taskdetails-activityfeed--seek-highlight`: a row selected from
-  RAW LLM's GUI button (FEED-48).
+  LLM's GUI button (FEED-48).
 - `pages-taskdetails--recorded-claude-code-gui-follow-paused`: scrolled up
   with Jump to latest and an unseen count (FEED-51).
 - Capture tooling: a scroll-fraction option (top / middle / bottom) and the
-  vision-deficiency emulation for the `feed` and `feed-styles` groups.
+  vision-deficiency emulation for the `feed` and `activity-feed-gui` groups.
 
 ### Target and stop criteria
 

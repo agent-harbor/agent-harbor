@@ -21,7 +21,7 @@ Brief ids: FEED [activity-feed.md](activity-feed.md), CARD
 STAT [status-bar.md](status-bar.md), POP
 [modals-and-popups.md](modals-and-popups.md), DASH [dashboard.md](dashboard.md),
 RSB [right-sidebar.md](right-sidebar.md), LSB
-[left-sidebar.md](left-sidebar.md).
+[left-sidebar.md](left-sidebar.md), WSI [workspace-index.md](workspace-index.md).
 
 ## [WebUI-PRD.md](../../WebUI-PRD.md)
 
@@ -423,7 +423,7 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
 - **VIEW-11.** **Requires:** the seek preview's pill and "Back to live" not over
   the grid's first row. **Spec:** TDP-AREQ7 describes behaviour only.
   **Proposed:** state their placement.
-- **FEED-48.** **Requires:** a row selected from elsewhere (`?at=`, RAW LLM's
+- **FEED-48.** **Requires:** a row selected from elsewhere (`?at=`, LLM's
   GUI button, the strip) outlined distinctly from focus, for a stated time.
   **Spec:** TDP-AREQ7 and LTV-AREQ7 are silent. **Proposed:** "The row a link or
   another view lands on is marked with the seek outline (not the focus ring)
@@ -482,7 +482,7 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   glyphs/monograms once for every surface (open question for the operator);
   until then the feed's model mark is designed with two interchangeable
   variants, a plain glyph/monogram (default, AL44-safe) and a logo slot
-  ([feed-styles.md](feed-styles.md) FST-7).
+  ([activity-feed-gui.md](activity-feed-gui.md) FST-7).
 - **FEED-1..FEED-9.** **Requires:** author roles with colour coding, always
   paired with a non-colour cue, distinct from status hues. **Spec:** TDP-AREQ23
   and [Multi-Participant-Sessions.md](../../Multi-Participant-Sessions.md) have
@@ -536,7 +536,7 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
   opens the session's analytics; changes recorded opens the recorded-changes
   browser; each chip's tooltip says which"; decide anchored panel vs centred
   modal for the model dialog.
-- **CARD-7.** **Requires:** RAW LLM disabled with its reason (never hidden) when
+- **CARD-7.** **Requires:** LLM disabled with its reason (never hidden) when
   the session has no traffic. **Spec:** TDP-AREQ24 is silent
   (LLM-Traffic-Sources.md gives the reasons). **Proposed:** state the view
   switch's behaviour.
@@ -671,7 +671,7 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
 
 ## [LLM-Traffic-Visualizer.md](../../LLM-Traffic-Visualizer.md)
 
-- **VIEW-46.** **Requires:** RAW LLM's default stacked split (≥ 12 list rows and
+- **VIEW-46.** **Requires:** LLM's default stacked split (≥ 12 list rows and
   ≥ 300 px of detail at 1280) and a persisted splitter. **Spec:** LTV-AREQ1 is
   silent. **Proposed:** add both.
 - **VIEW-47.** **Requires:** the filter box aligned with the sidebars' filter
@@ -897,6 +897,63 @@ Grotesk'`. **Proposed:** "Headline font: none in the app (Space Grotesk is for
   code large in monospace for comparison, the requesting device's name and key
   fingerprint (copyable), and Approve/Deny."
 
+## [Workspace-Index.md](../../Workspace-Index.md)
+
+- **WSI-13.** **Requires:** the page's count agrees with the switcher's for the
+  same `revision`, and a `truncated` listing says so (`first 500 of 1002`, a
+  notice to narrow the filter). **Spec:** the list answers carry `truncated`
+  (REST-Service/API.md → Workspaces), but WSIX-AREQ4 is silent on how the page
+  shows it and on its count. **Proposed:** "The page shows how many items the
+  filter admits of how many were listed; when the listing is truncated it says
+  so and how many the index holds (from the summary), and asks to narrow the
+  filter."
+- **WSI-12, WSI-35, WSI-42..WSI-45.** **Requires:** the page's own loading,
+  no-match, nothing-listed, not-hosted and item-error states (no `0 of 0`, the
+  workspace named by its name, Reset filter, Retry). **Spec:** WSIX-AREQ2
+  covers the selector's unknown counts only; WSIX-AREQ4 has no page states.
+  **Proposed:** "While a listing loads the page shows card skeletons and no
+  count; a workspace the server does not host shows one notice naming it, with
+  the filter and sort disabled; a filter that admits nothing offers Reset; an
+  item that cannot be read says so with Retry."
+- **WSI-26.** **Requires:** one tone per status, with `proposed`, `approved`
+  and `planned` distinguishable and `open` not in the error tone. **Spec:**
+  WSIX-AREQ5/WSIX-AREQ6 define the statuses, not their presentation.
+  **Proposed:** a tone table: `proposed` warning, `approved` neutral-info,
+  `planned` active, `implemented` success, terminal stages neutral; `filed`
+  neutral, `provisional` warning, `open` info, `in_progress` active,
+  `nonconforming` warning outline.
+- **WSI-46.** **Requires:** `legacyMarkdown` and `uncarded` shown as one line at
+  the end of their tab. **Spec:** WSIX-AREQ5/WSIX-AREQ6 report them "so the
+  gap is visible instead of silent" but name no surface that shows them.
+  **Proposed:** "The issues tab ends with the number of legacy Markdown issue
+  files not listed, the AREQs tab with the number of AREQ headings not at the
+  card level, when either is non-zero."
+- **WSI-17 (contradiction).** **Requires:** a `nonconforming` card shows its
+  `:status:` text. **Spec:** WSIX-AREQ5 lists such a file "with its full
+  `:status:` text", but WSIX-AREQ4's card carries only status, title, `:area:`
+  and `:recorded:`. **Proposed:** add "and, for a nonconforming issue, its
+  `:status:` text" to WSIX-AREQ4's card.
+- **WSI-34.** **Requires:** the AREQ's spec section collapsed by default so the
+  card's text is not read twice. **Spec:** WSIX-AREQ4 lists the section among
+  the contents without saying how. **Proposed:** "The spec section the card sits
+  in is a disclosure, closed at first."
+- **WSI-49, WSI-50.** **Requires:** the counters in aligned columns across
+  rows, and their meaning readable without hovering (a quiet `Issues` / `AREQs`
+  caption, or glyphs a first-time reader names). **Spec:** WSIX-AREQ1 gives a
+  glyph, an accessible name and a tooltip only. **Proposed:** "The counters of
+  all rows align in two columns, which the popup names once."
+- **WSI-7.** **Requires:** the centre toolbar in two rows whose filter box
+  aligns with the left sidebar's filter box. **Spec:** RS-AREQ19 and
+  WHOME-AREQ9 align the two sidebars' boxes; WSIX-AREQ4 does not place the
+  centre's. **Proposed:** "The centre's tabs and filter box sit in the rows of
+  the sidebars' header blocks, the filter boxes on one line."
+- **WSI-4 (contradiction).** **Requires:** the global search is the task page's
+  control. **Spec:** WSIX-AREQ4 says it completes the Manager conversations and
+  the sessions here (as on the home page), while the shared control's
+  placeholder reads "Search specs, tasks, sessions…" on every page.
+  **Proposed:** decide whether the placeholder names what the page's search
+  completes or the shared control's full scope, and state it in TDP-AREQ20.
+
 ## No spec owns this
 
 - **TDP-37.** **Requires:** Escape layering (lightbox → popup → open form →
@@ -938,6 +995,16 @@ not for the spec update.
   cards (Extensions-Marketplace-WebUI.md § Install + Enable, § Browse) are not
   built.
 - **ARENA-9.** Battle History is specified but not built.
+- **WSI-16.** Cards print org inline markup raw (`=crates/…=`) in the `:area:`
+  line; WSIX-AREQ4 says the card shows `:area:`.
+- **WSI-28, WSI-29.** A deep-linked item (`?item=`) is not scrolled into view
+  (`pages-workspace-index--areqs`), and the listbox's keyboard focus has no
+  visible ring; WSIX-AREQ4 specifies the URL selection and the keyboard.
+- **WSI-13 (fixtures).** The generated summary (809 live of 1002 issues, 430
+  outstanding AREQs) disagrees with the 60-issue and 80-AREQ listing sample the
+  page stories show, which is not marked `truncated`.
+- **WSI-47.** `pages-workspace-index--not-hosted` shows `agent-harbor` in the
+  crumb for `ws-client-projects`, and the raw error string.
 - **RS-AREQ15..RS-AREQ17.** Summary ⇄ Diff toggle, origin badge, staged
   `require-approval` cards and the milestone selector are not built, so no story
   shows them; note for the spec's status lines.
@@ -967,6 +1034,7 @@ not for the spec update.
 | Plugin-Framework.md                   | 1       | 0              |
 | Platform-Commercial.md                | 2       | 0              |
 | Platform-Login-and-Credential-Sync.md | 1       | 0              |
+| Workspace-Index.md                    | 9       | 2              |
 | No spec owns this                     | 5       | 0              |
-| Implementation gaps (no spec change)  | 7       | n/a            |
-| **Total (spec items)**                | **162** | **21**         |
+| Implementation gaps (no spec change)  | 11      | n/a            |
+| **Total (spec items)**                | **171** | **23**         |

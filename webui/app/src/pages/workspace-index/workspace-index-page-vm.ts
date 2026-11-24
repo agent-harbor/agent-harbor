@@ -6,8 +6,9 @@
  * the task page's layout (the left sidebar, the centre column, the right
  * sidebar), the two listings with their filter box and sort, the selected item
  * (kept in the URL as `?item=`) and its detail, the top bar's global search,
- * and the keyboard. The detail shows in the right sidebar while it is open, and
- * as an accordion under the selected card when it is not.
+ * and the keyboard. The detail shows in the right sidebar; opening an item (a
+ * click on its card, Enter) while that sidebar is hidden opens it (the
+ * operator, 2026-11-24: "This should just open the sidebar").
  * It reaches the world only through {@link WorkspaceIndexServices}.
  */
 
@@ -75,7 +76,7 @@ export function createWorkspaceIndexPageVM(
 
   // The task page's layout: the left sidebar is its task list, the right one
   // its files column, here the selected item's contents.
-  // A phone starts with both hidden: the cards alone, the contents as an accordion.
+  // A phone starts with both hidden: the cards alone; opening one shows the sidebar.
   const narrow =
     typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 767px)').matches;
   const [treeVisible, setTreeVisible] = createSignal(opts.sidebars?.left ?? !narrow);
@@ -143,8 +144,16 @@ export function createWorkspaceIndexPageVM(
   );
   const detail = () => (opts.tab() === 'issues' ? issueDetail : areqDetail);
 
-  /** Whether the detail opens under the selected card (the right sidebar is hidden). */
-  const accordion = () => !detailVisible();
+  /**
+   * Opens an item: selects it and shows the right sidebar with its contents,
+   * whether or not the sidebar was shown (WSIX-AREQ4, amended 2026-11-24: no
+   * accordion). A maximized left sidebar is restored so the contents show.
+   */
+  const open = (key: string) => {
+    if (key !== opts.item()) select(key);
+    if (fullWidth() === 'left') setFullWidth(null);
+    setDetailVisible(true);
+  };
 
   /**
    * A key press. `typing` is a key typed into a field; `columns` is how many
@@ -169,6 +178,13 @@ export function createWorkspaceIndexPageVM(
         return 'handled';
       case '/':
         return 'focus-filter';
+      case 'Enter': {
+        // The selected card's Enter (the View passes it only from the list).
+        const item = opts.item();
+        if (!item) return null;
+        open(item);
+        return 'handled';
+      }
       case 'Escape':
         if (!opts.item()) return null;
         select(undefined);
@@ -213,7 +229,7 @@ export function createWorkspaceIndexPageVM(
       areqDetail.error ? undefined : areqDetail(),
     detailLoading: () => detail().loading,
     detailError: () => (detail().error ? message(detail().error) : null),
-    accordion,
+    open,
 
     layout,
     sidebar,

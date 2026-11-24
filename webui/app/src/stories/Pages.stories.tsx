@@ -200,7 +200,8 @@ const AppPageLayout = (props: {
   return (
     <StorybookProviders>
       <div class="flex h-screen flex-col bg-surface-page">
-        <header class="relative border-b border-white/[0.04] bg-surface-page px-4 py-2 z-30">
+        {/* A stand-in for the Navbar, with its window-controls safe area. */}
+        <header class="window-titlebar relative border-b border-white/[0.04] bg-surface-page px-4 py-2 z-30 window-inset:pl-[var(--window-controls-inset-start)]">
           <div class="flex items-center gap-3">
             {/* Leftmost: sidebar toggle */}
             {props.headerLeft}

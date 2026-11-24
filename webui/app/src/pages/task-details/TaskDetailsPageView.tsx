@@ -23,7 +23,6 @@ import {
   onCleanup,
   runWithOwner,
   untrack,
-  useContext,
   type JSX,
 } from 'solid-js';
 import {
@@ -34,11 +33,8 @@ import {
 import { OpenedFileReadonly } from '../../components/task-details/OpenedFileReadonly';
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
-import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
-import {
-  ActivityFeedOverrideContext,
-  GuiChoiceTriggerOverrideContext,
-} from '../../components/task-details/activity-feed-override';
+import { ActivityFeed } from '../../components/task-details/ActivityFeed';
+import { GuiStyleMenuButton } from '../../components/task-details/GuiStyleControl';
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
@@ -80,11 +76,7 @@ import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHe
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
 import { LATEST_MOMENT_MS } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
-import {
-  VerbosityMenuButton,
-  isVerbosityKey,
-  nextVerbosity,
-} from '../../components/task-details/VerbosityControl';
+import { isVerbosityKey, nextVerbosity } from '../../components/task-details/VerbosityControl';
 import {
   readVerbositySetting,
   saveVerbositySetting,
@@ -345,11 +337,6 @@ function hiddenWhen(hidden: () => boolean): (element: HTMLElement) => void {
   return element => createEffect(() => element.toggleAttribute('inert', hidden()));
 }
 export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
-  // Prototype-only (FST-34): a Storybook story may render another feed in the
-  // feed's place, with the same props; the app never sets the context.
-  const ActivityFeed = useContext(ActivityFeedOverrideContext) ?? ActivityTimeline;
-  // Likewise (FST-B-25), the GUI choice's verbosity trigger.
-  const VerbosityTrigger = useContext(GuiChoiceTriggerOverrideContext) ?? VerbosityMenuButton;
   const {
     api,
     answerQuestion,
@@ -703,8 +690,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           aria-label="Center panel view"
           data-testid="center-view-tabs"
         >
-          {/* GUI and its verbosity menu (AFP-AREQ4, the operator 2026-11-21): the
-              glyph beside "GUI" opens the menu; "GUI" itself switches views. */}
+          {/* GUI and its GUI style (activity-feed-gui.md FST-B-25): the box beside
+              "GUI" opens the style menu; "GUI" itself switches views. */}
           <span
             class={`flex items-center rounded ${centerView() === 'activity' ? CENTER_TAB_SELECTED : ''}`}
             role="presentation"
@@ -722,7 +709,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             >
               GUI
             </button>
-            <VerbosityTrigger
+            <GuiStyleMenuButton
               level={verbosity()}
               saved={savedVerbosity()}
               onChange={setVerbosity}
@@ -1167,12 +1154,38 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 fallbackName={workspaceName()}
                 separator
               />
-              {/* Ring › priority › title (the operator, 2026-11-19), then the live
+              {/* Title › ring › priority (the operator, 2026-11-24), then the live
                   agents, a divider and the session's icons (share, open in IDE).
                   The ring, the priority and the icons sit outside the crumbs' nav,
                   which clips sideways to truncate a long title, so that their menus
                   are never cut off at its edge. The branch is the status bar's. */}
               <div class="flex min-w-0 flex-1 items-center gap-1">
+                {/* Title › pie › priority (operator, 2026-11-24: "We can also
+                    move the title before the progress bar circle and the
+                    priority setter"; TOP-63). */}
+                <div class="min-w-0">
+                  <SessionBreadcrumbs
+                    sessionPath={[
+                      {
+                        id: focusedSessionId() ?? taskId() ?? 'task',
+                        // A fork's name is part of its title (operator, 2026-11-21).
+                        name: forkDisplayTitle(
+                          promptDisplayTitle(
+                            task()?.prompt,
+                            `Task ${focusedSessionId() ?? taskId()}`,
+                            160,
+                          ),
+                          forkTitleName(),
+                        ),
+                        isActive: true,
+                      },
+                    ]}
+                    sessions={sessionInfos()}
+                    sessionGraph={sessionGraph()}
+                    currentSessionId={focusedSessionId() ?? taskId() ?? ''}
+                    onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
+                  />
+                </div>
                 <Present when={breadcrumbProgress()}>
                   {progress => (
                     <div class="relative flex-none" ref={progressAnchor}>
@@ -1233,29 +1246,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     />
                   )}
                 </Present>
-                <div class="min-w-0">
-                  <SessionBreadcrumbs
-                    sessionPath={[
-                      {
-                        id: focusedSessionId() ?? taskId() ?? 'task',
-                        // A fork's name is part of its title (operator, 2026-11-21).
-                        name: forkDisplayTitle(
-                          promptDisplayTitle(
-                            task()?.prompt,
-                            `Task ${focusedSessionId() ?? taskId()}`,
-                            160,
-                          ),
-                          forkTitleName(),
-                        ),
-                        isActive: true,
-                      },
-                    ]}
-                    sessions={sessionInfos()}
-                    sessionGraph={sessionGraph()}
-                    currentSessionId={focusedSessionId() ?? taskId() ?? ''}
-                    onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
-                  />
-                </div>
                 {/* The live agents right of the title, before the divider (the
                     operator, 2026-11-19). */}
                 <Show when={managerFollowup.activeAgents().length > 0}>
@@ -1523,7 +1513,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       )}
                     </Show>
                   </div>
-                  {/* RAW LLM (TDP-AREQ24): the session's LLM traffic, read the first
+                  {/* LLM (TDP-AREQ24): the session's LLM traffic, read the first
                       time it is shown and then kept, hidden, like the terminal. */}
                   <Show when={rawLlmOpened()}>
                     <div
@@ -1678,7 +1668,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
                   view the agent's native TUI has its own input box, so the card
                   collapses to its bottom row (the view switch, the spend and the
-                  context), as it does in RAW LLM (TDP-AREQ24); the text area stays
+                  context), as it does in LLM (TDP-AREQ24); the text area stays
                   mounted but hidden, so a half-typed instruction survives a switch.
                 */}
                 <div

@@ -117,7 +117,7 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
     terminalLinkDirectory,
     voice: createBrowserVoiceRecorder(),
     models: createLiveSessionModels(),
-    // The RAW LLM view and the view switch's availability check: the REST routes.
+    // The LLM view and the view switch's availability check: the REST routes.
     llmTraffic: createApiLlmTrafficServices(apiClient),
     clipboard: {
       writeText: async text => {
