@@ -264,16 +264,25 @@ export const getSaveStatusDisplay = (status: SaveStatusType): SaveStatusDisplay 
 
 The `viewmodel/` directory already contains pure ViewModels following this pattern:
 
-| ViewModel                  | File                                       | Purpose                                             |
-| -------------------------- | ------------------------------------------ | --------------------------------------------------- |
-| `ContextWindowIndicatorVM` | `viewmodel/context-window-indicator-vm.ts` | Token usage percentage, usage level enum, cost data |
-| `MessageComposerVM`        | `viewmodel/message-composer-vm.ts`         | Message input validation, submit state              |
-| `ResponseStreamingVM`      | `viewmodel/response-streaming-vm.ts`       | Streaming response display state                    |
-| `FileContextSelectorVM`    | `viewmodel/file-context-selector-vm.ts`    | File attachment selection state                     |
-| `ToolConfigurationVM`      | `viewmodel/tool-configuration-vm.ts`       | Tool panel configuration state                      |
-| `DraftCardVM`              | `viewmodel/draft-card-vm.ts`               | Draft save status enum, validation, prompt state    |
+| ViewModel               | File                                    | Purpose                                          |
+| ----------------------- | --------------------------------------- | ------------------------------------------------ |
+| `MessageComposerVM`     | `viewmodel/message-composer-vm.ts`      | Message input validation, submit state           |
+| `FileContextSelectorVM` | `viewmodel/file-context-selector-vm.ts` | File attachment selection state                  |
+| `ToolConfigurationVM`   | `viewmodel/tool-configuration-vm.ts`    | Tool panel configuration state                   |
+| `DraftCardVM`           | `viewmodel/draft-card-vm.ts`            | Draft save status enum, validation, prompt state |
 
 Each has unit tests in `viewmodel/__tests__/` that verify state transitions with no browser or DOM.
+(`ContextWindowIndicatorVM` and `ResponseStreamingVM` were removed on
+2026-11-24 with the components they served: the card's context pie and the
+activity feed replaced them.)
+
+The page ViewModels live with their page under `pages/`: the task details
+page (`createTaskDetailsPageVM`), home and conversation
+(`createHomePageVM`), dashboard (`createDashboardPageVM`), workspace index
+(`createWorkspaceIndexPageVM`), LLM traffic, arena (`createArenaPageVM`)
+and leaderboard (`createLeaderboardPageVM`); each has a `services.ts`, a
+`live-services.ts` and a `services-context.tsx` through which a route gets
+its services, and its stand-in in `stand-ins/`.
 
 ### Components Needing ViewModel Extraction
 
