@@ -15,7 +15,6 @@ import {
   formatTrend,
   getTrendColor,
   formatWinRate,
-  getRankBadge,
   getProviderColor,
   CODING_LANGUAGES,
   LEADERBOARD_CATEGORIES,
@@ -131,12 +130,12 @@ describe('formatElo', () => {
 });
 
 describe('formatTrend', () => {
-  it('formats positive trend with plus sign', () => {
-    expect(formatTrend(15)).toBe('+15');
+  it('formats positive trend with an up arrow', () => {
+    expect(formatTrend(15)).toBe('\u25B2 15');
   });
 
-  it('formats negative trend with minus sign', () => {
-    expect(formatTrend(-8)).toBe('-8');
+  it('formats negative trend with a down arrow', () => {
+    expect(formatTrend(-8)).toBe('\u25BC 8');
   });
 
   it('formats zero trend as em dash', () => {
@@ -144,11 +143,11 @@ describe('formatTrend', () => {
   });
 
   it('formats large positive trend', () => {
-    expect(formatTrend(100)).toBe('+100');
+    expect(formatTrend(100)).toBe('\u25B2 100');
   });
 
   it('formats large negative trend', () => {
-    expect(formatTrend(-50)).toBe('-50');
+    expect(formatTrend(-50)).toBe('\u25BC 50');
   });
 });
 
@@ -185,28 +184,6 @@ describe('formatWinRate', () => {
 
   it('formats fractional win rates', () => {
     expect(formatWinRate(2, 3)).toBe('66.7%');
-  });
-});
-
-describe('getRankBadge', () => {
-  it('returns gold medal for rank 1', () => {
-    expect(getRankBadge(1)).toBe('\uD83E\uDD47');
-  });
-
-  it('returns silver medal for rank 2', () => {
-    expect(getRankBadge(2)).toBe('\uD83E\uDD48');
-  });
-
-  it('returns bronze medal for rank 3', () => {
-    expect(getRankBadge(3)).toBe('\uD83E\uDD49');
-  });
-
-  it('returns number string for rank 4', () => {
-    expect(getRankBadge(4)).toBe('4');
-  });
-
-  it('returns number string for rank 10', () => {
-    expect(getRankBadge(10)).toBe('10');
   });
 });
 

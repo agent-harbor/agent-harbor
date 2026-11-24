@@ -212,7 +212,7 @@ describe('the left sidebar', () => {
     const { sidebar, row, loaded } = setup();
     await loaded();
     const group = sidebar.querySelector<HTMLElement>('[data-group="initiatives"]')!;
-    expect(group.querySelector('h3')!.textContent).toBe('Active branches');
+    expect(group.querySelector('h3')!.textContent).toBe('Active Branches');
     expect(sidebar.textContent).not.toContain('Other sessions');
     expect(sidebar.textContent).not.toContain('Initiatives');
     const rows = [...group.querySelectorAll<HTMLElement>('[data-node="initiative"]')];

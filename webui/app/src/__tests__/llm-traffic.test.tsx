@@ -453,7 +453,7 @@ describe('the LLM view', () => {
     const next = screen.getByTestId('detail-next') as HTMLButtonElement;
     // x-m1 opens the main thread: no previous.
     expect(previous.disabled).toBe(true);
-    expect(previous.className).toContain('disabled:opacity-30');
+    expect(previous.className).toContain('disabled:opacity-40');
     expect(previous.title).toBe('The first exchange of the thread');
     expect(next.disabled).toBe(false);
     // ▶ goes to the thread's next exchange (#4), past the sub-agent's #3.

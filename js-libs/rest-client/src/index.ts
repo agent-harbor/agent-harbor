@@ -333,6 +333,7 @@ export type {
   DeclaredCredentialState,
   CredentialOAuthStatus,
   DeclaredCredentialStatus,
+  DeclaredCredentialRole,
   ExtensionCredentialStatusResponse,
   ConnectorProposalStatus,
   ConnectorProposalRoutedLevel,

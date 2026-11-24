@@ -15,9 +15,9 @@
 import { app, dialog } from 'electron';
 import { execSync } from 'child_process';
 import { existsSync } from 'fs';
-import { join } from 'path';
 import * as _os from 'os';
 import { getDaemonConfig, setDaemonConfigValue, setDaemonConfig } from './config';
+import { daemonBinaryPath } from './daemon-binary';
 
 // ============================================================================
 // Constants
@@ -40,17 +40,12 @@ const SOCKET_CHECK_INTERVAL = 500; // 0.5 seconds
 // ============================================================================
 
 /**
- * Resolve the path to the arch-specific daemon binary inside the packaged app.
+ * The daemon binary inside this packaged app (see `daemon-binary.ts`).
  *
- * electron-builder places extraResources in the app's `Resources/` directory.
- * We ship separate arm64 and x64 binaries and pick the one matching the
- * running process architecture.
- *
- * @returns Absolute path to the daemon binary for the current architecture.
+ * @returns Absolute path to the bundled `ah-fs-snapshots-daemon`.
  */
 function resolveDaemonBinaryPath(): string {
-  const archSuffix = process.arch === 'arm64' ? 'arm64' : 'x64';
-  return join(process.resourcesPath, 'cli', `ah-fs-snapshots-daemon-${archSuffix}`);
+  return daemonBinaryPath(process.resourcesPath);
 }
 
 /**

@@ -144,8 +144,8 @@ vi.mock('../../../components/task-details/TaskDetailsShell', () => ({
   ),
 }));
 
-vi.mock('../../../components/task-details/ActivityTimeline', () => ({
-  ActivityTimeline: (props: { sessionId: string }) => (
+vi.mock('../../../components/task-details/ActivityFeed', () => ({
+  ActivityFeed: (props: { sessionId: string }) => (
     <div data-testid="activity-timeline">activity:{props.sessionId}</div>
   ),
 }));

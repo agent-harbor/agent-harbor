@@ -12,6 +12,7 @@
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import { AppFrame } from '../../components/layout/AppFrame';
 import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
@@ -108,14 +109,14 @@ export const AreqPlanned: Story = {
   render: () => page({ tab: 'areqs', ...(plannedAreq ? { item: plannedAreq } : {}) }),
 };
 
-/** Both sidebars hidden: the cards in columns, the selected one's contents open under its row. */
-export const IssuesGridAccordion: Story = {
+/** Both sidebars hidden: the cards in as many columns as fit, the selected one marked. */
+export const IssuesGrid: Story = {
   render: () =>
     page({ tab: 'issues', item: newestOpenIssue, sidebars: { left: false, right: false } }),
 };
 
 /** Both sidebars hidden on the AREQs tab. */
-export const AreqsGridAccordion: Story = {
+export const AreqsGrid: Story = {
   render: () =>
     page({
       tab: 'areqs',
@@ -124,9 +125,45 @@ export const AreqsGridAccordion: Story = {
     }),
 };
 
-/** The right sidebar hidden, the left one shown: one column, the accordion under the card. */
-export const AreqsAccordionWithSessions: Story = {
-  render: () => page({ tab: 'areqs', item: ownAreq, sidebars: { right: false } }),
+/**
+ * The grid with both sidebars hidden: a click on a card opens the right
+ * sidebar with its contents (the operator, 2026-11-24: "I've changed my mind
+ * regarding the behavior of clicking an issue or AREQ while the sidebar is
+ * collapsed. This should just open the sidebar").
+ */
+export const GridClickOpensSidebar: Story = {
+  render: () => page({ tab: 'issues', sidebars: { left: false, right: false } }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const cards = await canvas.findAllByTestId('workspace-index-row');
+    expect(canvas.queryByTestId('workspace-index-detail')).toBeNull();
+    await userEvent.click(cards[1]!);
+    const sidebar = await canvas.findByTestId('workspace-index-detail');
+    await waitFor(() =>
+      expect(within(sidebar).getByTestId('workspace-index-issue-detail')).toBeVisible(),
+    );
+    expect(cards[1]!.getAttribute('aria-selected')).toBe('true');
+  },
+};
+
+/**
+ * The right sidebar hidden, the left one shown: Enter on the selected card
+ * (here moved to with `j`) opens the sidebar with it, as a click does.
+ */
+export const AreqsEnterOpensSidebar: Story = {
+  render: () => page({ tab: 'areqs', sidebars: { right: false } }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findAllByTestId('workspace-index-row');
+    expect(canvas.queryByTestId('workspace-index-detail')).toBeNull();
+    canvas.getByTestId('workspace-index-list').focus();
+    await userEvent.keyboard('j');
+    await userEvent.keyboard('{Enter}');
+    const sidebar = await canvas.findByTestId('workspace-index-detail');
+    await waitFor(() =>
+      expect(within(sidebar).getByTestId('workspace-index-areq-detail')).toBeVisible(),
+    );
+  },
 };
 
 /** The lists while they load. */

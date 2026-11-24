@@ -2940,6 +2940,23 @@ where
             return Vec::new();
         }
     };
+    open_requests_of(&sessions)
+        .into_iter()
+        .map(|(candidate, _)| candidate)
+        .collect()
+}
+
+/// The open requests of a badge owner, folded from the stored request
+/// events of their sessions (`sessions`, by session id) as the ledger folds
+/// them ([`ah_analytics::open_pull_requests`]), as merge candidates, each
+/// with the time a session first opened it (Unix seconds). The one fold
+/// both detectors use (`specs/Public-Telemetry-Badges.md` §1 item 5): the
+/// finalization check ([`open_badge_requests`]) and the periodic detector
+/// (`crate::badge_periodic_merge`). A request of an unknown forge is
+/// dropped.
+pub(crate) fn open_requests_of(
+    sessions: &[(String, Vec<ah_rest_api_contract::SessionEvent>)],
+) -> Vec<(ah_badge_attribution::MergeCandidate, u64)> {
     let observations: Vec<ah_analytics::BadgeObservations> = sessions
         .iter()
         .map(|(id, events)| ah_analytics::ledger_observations(id, events))
@@ -2947,13 +2964,16 @@ where
     ah_analytics::open_pull_requests(&observations)
         .into_iter()
         .filter_map(|request| {
-            Some(ah_badge_attribution::MergeCandidate {
-                forge_kind: ah_rest_api_contract::BadgeForgeKind::parse(&request.forge_kind)?,
-                repo_fingerprint: request.repo_fingerprint,
-                number: request.pr_number,
-                head_sha: request.head_sha,
-                base_branch: request.base_branch,
-            })
+            Some((
+                ah_badge_attribution::MergeCandidate {
+                    forge_kind: ah_rest_api_contract::BadgeForgeKind::parse(&request.forge_kind)?,
+                    repo_fingerprint: request.repo_fingerprint,
+                    number: request.pr_number,
+                    head_sha: request.head_sha,
+                    base_branch: request.base_branch,
+                },
+                request.opened_at,
+            ))
         })
         .collect()
 }

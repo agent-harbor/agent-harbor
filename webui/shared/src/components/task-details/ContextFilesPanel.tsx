@@ -17,6 +17,8 @@ export type ContextFilesPanelProps = {
   grouped: ContextFilesGrouped;
   /** Total number of files */
   totalCount: number;
+  /** Opens expanded (Storybook shows the grouped rows). */
+  initialExpanded?: boolean;
 };
 
 /** Section label and description for each reason group */
@@ -36,10 +38,10 @@ const REASON_SECTIONS: Array<{
 
 const FileRow = (props: { file: ContextFileInfo }) => (
   <div
-    class="flex items-center gap-2 rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-800/50 transition-colors duration-150"
+    class="flex min-h-6 items-center gap-2 rounded px-2 text-xs text-secondary transition-colors duration-150 hover:bg-surface-hover"
     title={props.file.path}
   >
-    <span class="text-gray-500">
+    <span class="text-muted">
       <svg
         class="h-3.5 w-3.5"
         fill="none"
@@ -65,8 +67,10 @@ const FileSection = (props: { label: string; description: string; files: Context
       data-testid={`context-files-section-${props.label.toLowerCase().replace(/\s+/g, '-')}`}
     >
       <div class="mb-1 flex items-center gap-2 px-2">
-        <span class="text-xs font-medium text-gray-400">{props.label}</span>
-        <span class="text-[10px] text-gray-600">{props.description}</span>
+        <span class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {props.label}
+        </span>
+        <span class="min-w-0 truncate text-[11px] text-muted">{props.description}</span>
       </div>
       <For each={props.files}>{file => <FileRow file={file} />}</For>
     </div>
@@ -74,26 +78,28 @@ const FileSection = (props: { label: string; description: string; files: Context
 );
 
 export const ContextFilesPanel = (props: ContextFilesPanelProps) => {
-  const [expanded, setExpanded] = createSignal(false);
+  const [expanded, setExpanded] = createSignal(props.initialExpanded ?? false);
 
+  // RSB-42: the diff panels' tokens and type (one panel family), not gray-*.
   return (
-    <div class="border-b border-gray-800" data-testid="context-files-panel">
+    <div class="border-b border-bdr-subtle" data-testid="context-files-panel">
       {/* Header */}
       <button
-        class="flex w-full cursor-pointer items-center justify-between px-4 py-2.5 text-left hover:bg-gray-800/30 transition-colors duration-150"
+        type="button"
+        class="flex min-h-9 w-full cursor-pointer items-center justify-between px-4 text-left transition-colors duration-150 hover:bg-surface-hover"
         onClick={() => setExpanded(prev => !prev)}
         aria-expanded={expanded()}
       >
         <div class="flex items-center gap-2">
-          <span class="text-xs text-gray-500">{expanded() ? '\u25BC' : '\u25B6'}</span>
-          <span class="text-sm font-semibold text-white">Context Files</span>
+          <span class="text-[10px] text-muted">{expanded() ? '\u25BC' : '\u25B6'}</span>
+          <span class="text-[13px] font-semibold text-heading">Context Files</span>
           <Show when={props.totalCount > 0}>
-            <span class="rounded-full bg-cyan-400/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-400 border border-cyan-400/20">
+            <span class="rounded bg-surface-hover px-1 text-[11px] font-medium leading-4 tabular-nums text-secondary">
               {props.totalCount}
             </span>
           </Show>
         </div>
-        <span class="text-xs text-gray-500">{formatFileCount(props.totalCount)}</span>
+        <span class="text-xs text-muted">{formatFileCount(props.totalCount)}</span>
       </button>
 
       {/* Body */}
@@ -101,9 +107,7 @@ export const ContextFilesPanel = (props: ContextFilesPanelProps) => {
         <div class="px-4 pb-3" data-testid="context-files-body">
           <Show
             when={props.totalCount > 0}
-            fallback={
-              <div class="py-3 text-center text-xs text-gray-500">No context files loaded</div>
-            }
+            fallback={<div class="py-3 text-xs text-muted">No context files loaded</div>}
           >
             <For each={REASON_SECTIONS}>
               {section => (

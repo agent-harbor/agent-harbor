@@ -188,7 +188,7 @@ export default function CreateTenantPage() {
         {/* Error Message */}
         <Show when={error()}>
           <div
-            class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+            class="rounded-lg border border-status-error/40 bg-status-error/10 p-4 text-sm text-primary"
             role="alert"
           >
             {error()}
@@ -201,7 +201,7 @@ export default function CreateTenantPage() {
             {/* Name Field */}
             <div>
               <label for="name" class="block text-sm font-medium text-primary">
-                Organization Name <span class="text-red-500">*</span>
+                Organization Name <span class="text-status-error-text">*</span>
               </label>
               <input
                 type="text"
@@ -221,7 +221,7 @@ export default function CreateTenantPage() {
             {/* Slug Field */}
             <div>
               <label for="slug" class="block text-sm font-medium text-primary">
-                URL Slug <span class="text-red-500">*</span>
+                URL Slug <span class="text-status-error-text">*</span>
               </label>
               <input
                 type="text"
@@ -247,11 +247,7 @@ export default function CreateTenantPage() {
               >
                 Cancel
               </A>
-              <button
-                type="submit"
-                disabled={submitting()}
-                class="inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2 disabled:opacity-50"
-              >
+              <button type="submit" disabled={submitting()} class="btn btn-primary">
                 <Show when={submitting()}>
                   <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
                 </Show>

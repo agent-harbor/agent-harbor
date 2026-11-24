@@ -30,7 +30,7 @@ import {
   TaskDetailsSidebarToggleButton,
 } from '../../components/task-details/TaskDetailsShell';
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
-import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
+import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
 import type { Turn as TurnRecord } from './types';
 
@@ -76,7 +76,7 @@ function Turn(props: { turn: TurnRecord; index: number }) {
 function NewConversationIntro() {
   return (
     <div
-      class="flex flex-1 flex-col items-center justify-center gap-2 text-center"
+      class="flex flex-col items-center gap-2 px-4 pb-4 text-center"
       data-testid="home-new-conversation"
     >
       <h1 class="text-xl font-bold text-heading">What should the Manager work on?</h1>
@@ -176,14 +176,11 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           </>
         }
         crumbs={
-          <div class="flex min-w-0 items-center gap-2">
-            {/* The workspace switcher leads the crumbs, as on the task page. */}
-            <div class="flex flex-none items-center gap-1">
-              <PageWorkspaceSwitcher services={vm.workspaceSwitcher} separator />
-            </div>
-            <h1 class="min-w-0 truncate text-sm font-semibold text-heading">
-              {vm.conversationId() ? (vm.conversation()?.title ?? '…') : 'New conversation'}
-            </h1>
+          // The workspace switcher leads the crumbs, as on the task page.
+          <PageTitleCrumbs
+            services={vm.workspaceSwitcher}
+            title={vm.conversationId() ? (vm.conversation()?.title ?? '…') : 'New conversation'}
+          >
             <Show when={vm.conversation()?.origin && vm.conversation()!.origin !== 'operator'}>
               <span class="shrink-0 text-[10px] text-muted uppercase">
                 started by the Manager ({vm.conversation()!.origin})
@@ -201,7 +198,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 </a>
               )}
             </Show>
-          </div>
+          </PageTitleCrumbs>
         }
         actions={
           <>
@@ -297,7 +294,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
 
             <div
               ref={element => onCleanup(stick.attach(element))}
-              class="flex flex-1 flex-col overflow-y-auto py-2"
+              class={`flex flex-col overflow-y-auto py-2 ${vm.conversationId() ? 'flex-1' : 'mt-auto flex-none'}`}
               data-testid="home-chat-scroll"
             >
               <Show when={vm.conversationId()} fallback={<NewConversationIntro />}>
@@ -328,9 +325,19 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               </Show>
             </div>
 
-            {/* The instructions card as the task page draws it: flush, full
-                width, along the column's bottom edge. */}
-            <div class="border-t border-bdr-subtle" data-testid="home-instructions-host">
+            {/* In a conversation, the instructions card as the task page draws
+                it: flush, full width, along the column's bottom edge. On a new
+                conversation it is a card centred right under the intro, the
+                two read as one unit (HOME-8); it docks once the conversation
+                exists. */}
+            <div
+              class={
+                vm.conversationId()
+                  ? 'border-t border-bdr-subtle'
+                  : 'mx-auto mb-auto w-full max-w-[720px] px-4'
+              }
+              data-testid="home-instructions-host"
+            >
               <Show when={vm.notice()}>
                 <p class="px-3 pt-2 text-xs text-amber-300" role="status">
                   {vm.notice()}
@@ -363,7 +370,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               <Show keyed when={vm.draft()}>
                 {draft => (
                   <InstructionsCard
-                    flush
+                    flush={Boolean(vm.conversationId())}
                     initialText={draft.text}
                     onSubmit={text => vm.send(text)}
                     showModelSelector={false}

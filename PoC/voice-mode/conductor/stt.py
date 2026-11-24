@@ -23,6 +23,17 @@ LOCAL_MODELS = {
     "tiny": "mlx-community/whisper-tiny",
 }
 DEFAULT_SPEECH_URL = "http://127.0.0.1:8771"
+# How long an idle pooled connection to the speech service may be reused.
+# The service is uvicorn, which closes an idle keep-alive connection after
+# 5 s (its timeout_keep_alive default,
+# https://www.uvicorn.org/settings/#timeouts); aiohttp keeps one for 15 s
+# (TCPConnector keepalive_timeout,
+# https://docs.aiohttp.org/en/stable/client_reference.html#tcpconnector).
+# A request sent as the server closes the connection then fails with
+# ServerDisconnectedError: VUC-R6 lost two of 585 requests that way,
+# each exactly 5.0 s after the previous reply. Dropping idle connections
+# well before the server does removes the race.
+KEEPALIVE_SECS = 3.0
 
 
 def wav_bytes(pcm16: bytes, rate=RATE) -> bytes:
@@ -45,7 +56,7 @@ def transcriptions_url(url):
 
 
 class HttpSTT:
-    def __init__(self, url, model=None, api_key=None, language="en"):
+    def __init__(self, url, model=None, api_key=None, language="en", keepalive_secs=KEEPALIVE_SECS):
         self.url = transcriptions_url(url)
         self.model = model or os.environ.get("STT_MODEL", "whisper-1")
         self.api_key = api_key or os.environ.get("STT_API_KEY")
@@ -53,7 +64,17 @@ class HttpSTT:
             self.api_key = os.environ.get("OPENAI_API_KEY")
         self.language = language
         self.name = f"{self.url} ({self.model})"
+        self.keepalive_secs = keepalive_secs
         self._session = None
+
+    def session(self):
+        """The client session, made on first use (inside the event loop),
+        whose pool drops idle connections after `keepalive_secs`."""
+        import aiohttp
+
+        if self._session is None:
+            self._session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(keepalive_timeout=self.keepalive_secs))
+        return self._session
 
     async def warm(self):
         await self.transcribe(np.zeros(RATE // 2, dtype=np.int16).tobytes())
@@ -64,8 +85,6 @@ class HttpSTT:
         identifiers (screen.stt_prompt)."""
         import aiohttp
 
-        if self._session is None:
-            self._session = aiohttp.ClientSession()
         form = aiohttp.FormData()
         form.add_field("file", wav_bytes(pcm16), filename="turn.wav", content_type="audio/wav")
         form.add_field("model", self.model)
@@ -75,7 +94,7 @@ class HttpSTT:
         if prompt:
             form.add_field("prompt", prompt)
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        async with self._session.post(self.url, data=form, headers=headers,
+        async with self.session().post(self.url, data=form, headers=headers,
                                       timeout=aiohttp.ClientTimeout(total=60)) as r:
             if r.status != 200:
                 raise RuntimeError(f"STT {r.status}: {(await r.text())[:200]}")
