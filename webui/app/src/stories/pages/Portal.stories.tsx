@@ -23,6 +23,7 @@ import { OrgSettingsPageView } from '../../pages/portal/OrgSettingsPageView';
 import { TeamPageView } from '../../pages/portal/TeamPageView';
 import { createTeamPageVM } from '../../pages/portal/team-page-vm';
 import { TeamManagementPageView } from '../../pages/portal/TeamManagementPageView';
+import { OrgConfigPageView } from '../../pages/portal/OrgConfigPageView';
 import { PortalApiKeysPageView } from '../../pages/portal/PortalApiKeysPageView';
 import { PortalDashboardPageView } from '../../pages/portal/PortalDashboardPageView';
 import { PortalDocsPageView } from '../../pages/portal/PortalDocsPageView';
@@ -174,6 +175,17 @@ export const TeamManagement: Story = {
     <PortalPageLayout activeNav="Teams">
       <TeamManagementPageView
         vm={createOrgPlatformPageVM(platform().teamManagement, { orgId: () => STAND_IN_ORG_ID })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** The organization's roles, people and grants (version 3, grants enforced). */
+export const OrgConfig: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Org & People">
+      <OrgConfigPageView
+        vm={createOrgPlatformPageVM(platform().orgConfig, { orgId: () => STAND_IN_ORG_ID })}
       />
     </PortalPageLayout>
   ),

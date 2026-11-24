@@ -13,13 +13,14 @@
 import type { BillingApi, StripeLoader } from '@agent-harbor/platform-contract/billing';
 import type { ExecutorApi } from '@agent-harbor/platform-contract/executors';
 import type { SubscriptionApi } from '@agent-harbor/platform-contract/subscription';
+import type { OrgConfigApi, OrgSettingsApi } from '@agent-harbor/platform-contract/settings';
 import type { TeamManagementApi, TeamApi } from '@agent-harbor/platform-contract/team';
-import type { OrgSettingsApi } from '@agent-harbor/platform-contract/settings';
 
 export interface PortalPlatformServices {
   billing: BillingApi;
   subscription: SubscriptionApi;
   executors: ExecutorApi;
+  orgConfig: OrgConfigApi;
   teamManagement: TeamManagementApi;
   team: TeamApi;
   orgSettings: OrgSettingsApi;

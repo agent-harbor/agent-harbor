@@ -12,8 +12,8 @@
 import type { BillingApi } from '@agent-harbor/platform-contract/billing';
 import type { ExecutorApi } from '@agent-harbor/platform-contract/executors';
 import type { SubscriptionApi } from '@agent-harbor/platform-contract/subscription';
+import type { OrgConfigApi, OrgSettingsApi } from '@agent-harbor/platform-contract/settings';
 import type { TeamManagementApi, TeamApi } from '@agent-harbor/platform-contract/team';
-import type { OrgSettingsApi } from '@agent-harbor/platform-contract/settings';
 import type {
   Invoice,
   MachineClass,
@@ -383,12 +383,37 @@ function createStandInTeamManagementApi(): TeamManagementApi {
   };
 }
 
+function createStandInOrgConfigApi(): OrgConfigApi {
+  let fragment: Awaited<ReturnType<OrgConfigApi['getOrgConfigFragment']>> = {
+    org: {
+      roles: { lead: ['approve-merges'], engineer: ['run-agents'] },
+      people: { 'ada@acme.test': ['lead'], 'alan@acme.test': ['engineer'] },
+      grants: { 'run-agents': ['repo:acme/*'] },
+    },
+    version: 3,
+    enforced: ['grants'],
+    updatedBy: 'ada@acme.test',
+    updatedAt: '2026-11-20T10:00:00Z',
+  };
+  return {
+    getOrgConfigFragment: async () => fragment,
+    putOrgConfigFragment: async (_orgId, body) => {
+      if (body.expectedVersion !== undefined && body.expectedVersion !== fragment.version) {
+        throw Object.assign(new Error('The configuration changed meanwhile'), { status: 409 });
+      }
+      fragment = { ...fragment, org: body.org, version: fragment.version + 1 };
+      return fragment;
+    },
+  };
+}
+
 export function createStandInPortalPlatformServices(): PortalPlatformServices {
   const cards = createCardStore();
   return {
     billing: createStandInBillingApi(cards),
     subscription: createStandInSubscriptionApi(cards),
     executors: createStandInExecutorApi(),
+    orgConfig: createStandInOrgConfigApi(),
     teamManagement: createStandInTeamManagementApi(),
     team: createStandInTeamApi(),
     orgSettings: createStandInOrgSettingsApi(),
