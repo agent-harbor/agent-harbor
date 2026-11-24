@@ -33,6 +33,7 @@ import {
   type BalanceHistory,
   type BalanceSnapshot,
   type ExecutorCpuSeries,
+  type OperatorHistory,
   type Feed,
   type FleetGap,
   type RemedySummary,
@@ -167,6 +168,28 @@ export function waitingFromInbox(items: readonly InboxItem[]): WaitingNow {
     if (Number.isFinite(t) && (oldest === null || t < oldest)) oldest = t;
   }
   return { sessions: sessions.size, oldestEnteredAt: oldest };
+}
+
+/** Accepts the operator history (Fleet-Summary.md G7). */
+export function acceptOperatorHistory(body: unknown): OperatorHistory | null {
+  if (!isObject(body) || !Array.isArray(body['hours'])) return null;
+  const rows = (body['hours'] as unknown[]).filter(isObject);
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const series = (key: string) => rows.map(r => ({ t: ms(r['at']), v: num(r[key]) }));
+  return {
+    p50: series('p50_seconds'),
+    p90: series('p90_seconds'),
+    present_p50: series('present_p50_seconds'),
+    target_seconds: num(body['target_seconds']),
+    answered: Array.isArray(body['answered'])
+      ? (body['answered'] as unknown[]).filter(isObject).map(d => ({
+          day: ms(d['day']),
+          operator: num(d['operator']) ?? 0,
+          manager: num(d['manager']) ?? 0,
+          automatic: num(d['automatic']) ?? 0,
+        }))
+      : [],
+  };
 }
 
 /** Accepts the response-time statistic (Fleet-Summary.md G6). */
@@ -402,6 +425,15 @@ export function createLiveFleetPulseServices(navigate: (path: string) => void): 
         '/api/v1/inbox/response-times?window=24h',
         'response-times',
         acceptResponseTimes,
+      ),
+    // G7 is specified but not served by any server yet: its path is read so a
+    // server that adds it is shown; until then the read is the gap.
+    operatorHistory: range =>
+      readJson(
+        fetchImpl,
+        `/api/v1/fleet/operator/history?${new URLSearchParams({ range })}`,
+        'operator-history',
+        acceptOperatorHistory,
       ),
     executorCount: async () => {
       if (!hasWindow()) return { state: 'loading' };

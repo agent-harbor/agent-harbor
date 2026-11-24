@@ -1,4 +1,4 @@
-<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard -->
 
 ## WebUI — Product Requirements and UI Specification
 
@@ -122,7 +122,7 @@ The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversat
 
 Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**
 at `/` (the GUI's window loads the WebUI's root):
-the left tree sidebar, an empty chat column with the input box focused, and the
+the left tree sidebar, an empty activity-feed column with the input box focused, and the
 changes sidebar on the right. Sending the first message turns the page into
 that conversation's page (`/c/<id>`, its task-details page in the GUI view;
 [WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar));
@@ -136,9 +136,10 @@ from the sidebar (ux-home design, agreed with the operator, 2026-11-19: "most
 likely it's going to diverge from being a simple session list viewer"). Its old
 links and bookmarks keep working, and a user's setting can make `/dashboard` the
 start page (decided 2026-11-19; ☐ not built yet). The new-conversation page
-was served at `/home` while it was built; it is `/` since 2026-11-24 (the
-operator: "Is the task details page now the default screen of the WebUI and
-the Electron app?"), and `/home` redirects to `/`, its query kept.
+was served at `/home` while it was built; it is `/` since 2026-11-24 (decided
+by the coordinator, prompted by the operator's question "Is the task details
+page now the default screen of the WebUI and the Electron app?"), and `/home`
+redirects to `/`, its query kept.
 
 Operator decision (2026-11-21, Q7): "`/dashboard` uses the new one-line status
 bar (TDP-AREQ21: New Conversation left, contextual shortcuts middle, inbox
@@ -367,7 +368,9 @@ for collapsing the sidebars are there, etc."
 
 ### WHOME-AREQ8: A sidebar row is a pie, a title and a sub-session count
 
-☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "Something
+✓ Implemented (`ProgressDot`, the home tree and the top bar; deliverable
+counting and both ratios since 2026-11-24, 47451327df). Operator requests of
+2026-11-18 and 2026-11-19. The operator: "Something
 else we can try is circular progress bar that also double as activity
 indicators (the green/yellow bullet-like circles in left sidebar). A subtle
 difference in the main color can be used to render a pie chart indicator."; "I
@@ -391,8 +394,11 @@ sessions acts as a collapse/expand button for the entire sub-tree."
   (sidebar rows, the top bar,
   [TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)):
   a ring drawn as a colored outline with an empty center. Its color is the
-  activity state the old status dots showed (green running, yellow waiting,
-  and the other states' existing tones); the progress is an arc in a subtly
+  state's status token (Design-System.md § Status, through the one map
+  `status-tone.ts`): running `--status-active` blue, starting violet, waiting
+  `--status-waiting` amber, paused slate, stuck orange, failed red, idle and
+  done neutral grey (done is a filled disc, so the shape tells it from idle);
+  the progress is an arc in a subtly
   different shade of the same color. The arc counts **deliverables**: the
   deliverable checkboxes checked over all the deliverables of the row's plans
   (a branch: its campaigns'; a campaign: its plan's; a session: the plan it
@@ -481,6 +487,49 @@ interface. I guess the search box should use the same background."
 - _Observed by:_ the filter-language tests of the amendment above; a
   component test of the placeholder; a Playwright test that the two filter
   boxes' top edges are equal.
+
+### WHOME-AREQ10: Ctrl+Enter sends from the new-conversation page and stays there
+
+☐ Proposed (operator, 2026-11-24): "On the new task page, there should be a
+keyboard shortcut (e.g. Ctrl+Enter) that sends the tasks for executin while
+keeping the user on the same page. This is useful for rapidly firing new
+conversations/tasks".
+
+- In the new-conversation input, **Enter** (or Go) sends the message and opens
+  the conversation it started, as before; **Shift+Enter** inserts a new line.
+- **Ctrl+Enter** (**⌘+Enter** on macOS) sends the message, keeps the page, and
+  clears the input at once with the focus left in it, ready for the next
+  message. Several messages may be in flight at once: the input is not locked
+  while one is being sent. The Send to choice (WHOME-AREQ4) applies to each
+  and stays for the next: with **Coding task** each message creates a task
+  with the dialog's agent, repository, branch, account, server and schedule
+  (`POST /api/v1/tasks`, or `POST /api/v1/scheduled-tasks`); otherwise it
+  starts a Manager conversation.
+- Each message sent this way gets a row in a **Sent from this page** list
+  under the input, newest first: a spinner and "Starting…" while it is sent,
+  then a check, a link to what it started (the conversation's title, or the
+  task's page) and "Conversation started", "Task started" or "Task
+  scheduled", or an alert glyph, "Not sent", **Retry** and, on its own line,
+  the server's reason when it failed.
+  Each row has a dismiss button; **Clear started** removes the rows of the
+  messages that started. The list is a polite live region. It lives as long
+  as the page (leaving the page drops it); a failed message is never lost
+  silently.
+- In an open conversation (and on the task page) Ctrl+Enter sends as Enter
+  does: there is no page to leave.
+- With a completion menu open (WAC-AREQ4), Enter takes the highlighted
+  completion; Ctrl+Enter still sends and stays.
+- The status bar lists the shortcut while the input has the focus ("Send and
+  stay"), and the All shortcuts panel lists it under Composer
+  ([Task Launch Keyboard Shortcuts](#task-launch-keyboard-shortcuts)). It
+  conflicts with no other shortcut: the other Ctrl+Enter bindings (saving an
+  AREQ card's edit, the comment and suggestion composers, the arena prompt)
+  act only in their own fields.
+- _Observed by:_ `webui/app/src/pages/home/__tests__/home-page.test.tsx`
+  ("rapid fire"): Ctrl+Enter starts conversations without navigating, clears
+  the input, lists each with a link, shows a failure with Retry;
+  `home-gaps.test.tsx` ("fired with Ctrl+Enter"): coding tasks the same way;
+  the stories `pages-home--rapid-fire` and `pages-home--rapid-fire-coding-tasks`.
 
 ### Dashboard Layout
 
@@ -1109,38 +1158,133 @@ page (see below).
 
 ##### Autocomplete System
 
-The task description supports context-aware autocomplete following the TUI specification:
+Amended (operator, 2026-11-24): "Are all the auto-complete features of the
+instructions composer in the old dashboard page migrated to the instructions
+composer in the task details and new conversation pages? They should be. The
+spec talks about some differences in behavior between auto completion in
+running sessions and new tasks that must be honoured." and "It's quite
+possible that the auto-complete is more developed in the TUI dashboard. Most
+of its logic shuold exists in the server. The REST API related to it must be
+feature complete".
 
-**Triggers:**
+Every instructions composer of the WebUI completes the same way, following
+the TUI's ([Task-Entry-TUI-PRD.md §6.1](Task-Entry-TUI-PRD.md#61-autocomplete))
+with the token rules of [`ah autocomplete`](CLI/completion.md#ah-autocomplete).
+The completion is computed by the server
+([API.md → Composer Autocomplete](REST-Service/API.md#composer-autocomplete));
+the WebUI tokenizes, shows and edits.
 
-- **Files (`@`)**: Fuzzy search of repository files
-- **Workflows (`/`)**: Available workflows from `.agents/workflows/`
-- **Workspace terms**: Automatic suggestions from repository tokens
+###### WAC-AREQ1: One autocomplete in every composer
 
-**Visual Presentation:**
+☐ Proposed. The new-conversation page, a conversation's reply input, the task
+page's follow-up, the Manager popup and the dashboard's draft card all use
+one field (`ComposerField`), one ViewModel (`AutocompleteVM`,
+`webui/shared/src/viewmodel/autocomplete-vm.ts`) and one menu
+(`AutocompleteMenu`). A composer differs only by its **mode** and its context
+(WAC-AREQ2); no composer has a completion of its own.
 
-- **Popup menu**: Vertical list of ranked suggestions below cursor
-- **Ghost text**: Inline suggestions displayed ahead of cursor (dimmed)
-- **Immediate opening**: Opens on trigger character with cached results
-- **Live updates**: Refreshes when background indexing completes
+- _Observed by:_ `webui/shared/src/viewmodel/__tests__/autocomplete-vm.test.ts`;
+  the stories `task-details-instructionscard--autocomplete-*`.
 
-**Interaction:**
+###### WAC-AREQ2: The mode decides what is offered and what it completes against
 
-- **Tab**: Accept shared continuation or shortest completion
-- **Arrow Down/Up**: Navigate suggestions
-- **Enter**: Accept selected suggestion
-- **Escape**: Dismiss menu
+☐ Proposed. A composer is in **new-task** mode when what it sends starts
+something (the new-conversation page, the dashboard's draft card) and in
+**session** mode when it goes to a running session (the task page's follow-up,
+the Manager popup, an open Manager conversation, which goes to the fork that
+serves it).
+
+|                                | New task                                                                                                                                                                            | Running session                                                                                                            |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Completes against              | the repository the task names, at its branch (the draft's chips); with none named (the new-conversation page, WHOME-AREQ4), the workspace's, else the most recently used repository | the session's own workspace, so the files the agent added or changed are offered (`session_id`)                            |
+| `@` files                      | the repository's tracked files                                                                                                                                                      | the session workspace's files, the agent's additions marked "added in this session"                                        |
+| `/`                            | the repository's workflows (`.agents/workflows/`)                                                                                                                                   | the agent's commands (the harness's own slash commands, such as `/compact`), then the workflows                            |
+| `` ` `` shell commands         | offered (the dashboard's command palette)                                                                                                                                           | not offered: the agent is not a shell ([CLI/completion.md](CLI/completion.md#ah-autocomplete): "a dashboard-only surface") |
+| Workspace terms (a plain word) | when the deployment turns them on (`workspace-suggestions`, default off as in the TUI)                                                                                              | the same, from the session's workspace                                                                                     |
+| `/` and `~` filesystem paths   | not offered: they complete the operator's own machine, which the browser does not have; the TUI keeps them                                                                          | not offered                                                                                                                |
+| ↑ history (empty input)        | the operator's earlier task prompts in this context                                                                                                                                 | the operator's earlier messages to this session                                                                            |
+| Menu header                    | "Workflows", "Files"… "for the new task"                                                                                                                                            | "Agent commands and workflows", "Files"… "in this session"                                                                 |
+
+###### WAC-AREQ3: Token rules
+
+☐ Proposed. A trigger counts only at a token start: the line's start, or after
+whitespace, `"` or `'`; `src/lib.rs` and `user@example.com` open nothing. The
+needle runs from just after the trigger to the caret and may hold `/` and `.`.
+`@` opens from its first character; `/` and `` ` `` open on the trigger with
+the cached list; `//` opens nothing. Caret movement (arrows, Home, End, a
+click) re-evaluates the token under the caret. A completion replaces the whole
+token, trigger included, followed by a space; a directory ends with `/` and
+keeps the menu open to descend.
+
+###### WAC-AREQ4: Keys
+
+☐ Proposed. While the menu shows candidates:
+
+| Key                               | Does                                                                                                                                                             |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ↓ / ↑                             | highlight the next / previous row; the ends stop (no wrap), as the TUI's menu                                                                                    |
+| Tab                               | one candidate, or a highlighted row: insert it; else insert the shared continuation, then the shortest completion's rest; nothing to insert: Tab moves the focus |
+| Enter                             | insert the highlighted row, else the first                                                                                                                       |
+| Escape                            | close the menu; it stays closed until the text changes                                                                                                           |
+| Pointer                           | hovering highlights, a click inserts; the field keeps the focus and caret                                                                                        |
+| Ctrl+Enter / ⌘+Enter, Shift+Enter | unchanged: send (and stay, WHOME-AREQ10), new line                                                                                                               |
+
+With no menu, ↑ in an empty input recalls the previous prompt of the history
+and ↓ the next (Task-Entry-TUI-PRD §3.1 `keys:history-prev`); a recalled
+prompt that is edited leaves the history. The TUI's Right-arrow quick select
+is not taken: the TUI's own code does not implement it (its arrows move the
+caret).
+
+###### WAC-AREQ5: Ghost text
+
+☐ Proposed. At a line's end the field shows, after the caret, the shared
+continuation of every candidate (the lighter dim) then the rest of the
+shortest one (brighter); with a row highlighted, the rest of that row. Nothing
+is drawn over typed text.
+
+###### WAC-AREQ6: The server completes
+
+☐ Proposed. The composer asks `GET /api/v1/autocomplete` with the trigger, the
+needle, the mode and the context (`repository_id` and `branch`, `session_id`,
+or `workspace_id`), ~30 ms after the last keystroke, the earlier request
+aborted. The rows (label, replacement, kind, detail) and their order are the
+server's. Until the server serves that route, the composer asks the
+per-repository `GET /api/v1/repositories/{id}/autocomplete` for the repository
+the context names (a session: its `vcs.repo_url` matched to an indexed
+repository), which offers neither the session's workspace nor the agent's
+commands. The history is `GET /api/v1/prompt-history`.
+
+###### WAC-AREQ7: Every state is visible
+
+☐ Proposed. The menu says "Searching…" while the first answer is awaited (a
+repeated needle opens at once from the cache, then refreshes), "Nothing
+matches “…”." when there is nothing, and "Completion is unavailable." with
+the reason when it cannot ask (no indexed repository, the server lacks the
+route, the request failed). It never fails silently.
+
+###### WAC-AREQ8: Accessibility
+
+☐ Proposed. The field carries `aria-autocomplete="list"`, `aria-controls` the
+listbox and `aria-activedescendant` the highlighted option; each row is an
+`option` with `aria-selected`; the states of WAC-AREQ7 are `role="status"`.
+Each row shows its kind as a word and an icon, never by colour alone.
 
 ##### Task Launch Keyboard Shortcuts
 
-| Action         | Shortcut                   |
-| -------------- | -------------------------- |
-| Launch task    | Enter (in text area)       |
-| New line       | Shift+Enter                |
-| Open options   | Ctrl+Shift+O / Cmd+Shift+O |
-| Next field     | Tab                        |
-| Previous field | Shift+Tab                  |
-| Dismiss        | Escape                     |
+In the composer (every page; the status bar shows those of the focused field,
+and the All shortcuts panel lists them under Composer):
+
+| Action                      | Shortcut                                                                                |
+| --------------------------- | --------------------------------------------------------------------------------------- |
+| Send / launch task          | Enter (in the text area; Go)                                                            |
+| Send and stay on the page   | Ctrl+Enter / ⌘+Enter (new-conversation page, WHOME-AREQ10; elsewhere it sends as Enter) |
+| New line                    | Shift+Enter                                                                             |
+| Completion: choose / insert | ↑ ↓ / Tab, Enter (WAC-AREQ4)                                                            |
+| Dismiss the completion menu | Escape                                                                                  |
+| Previous / next prompt      | ↑ / ↓ in an empty text area                                                             |
+| Open options                | Ctrl+Shift+O / Cmd+Shift+O                                                              |
+| Next field                  | Tab                                                                                     |
+| Previous field              | Shift+Tab                                                                               |
 
 #### Task Details Page
 
@@ -1157,7 +1301,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
    - If the selector re-ranks while an item warms, the stale warm item is dropped and the new answer warms. Next shows the item that is warm for the current selector answer and falls back to a normal load only when none is ready (the first click after a cold start).
    - Ownership: the selector and its navigation (the status bar's bell and Next in inbox, and Alt+[ back, TDP-AREQ21) belong to the inbox work; this section specifies only the warm-cache contract that navigation relies on.
 2. **One top bar, no redundant breadcrumbs.** _"The top-bar design doesn't match the spec IMO. It has two redundant breadcrumbs."_
-   - The page has exactly **one** header row, the [Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9) of 2026-11-18/19: left sidebar toggle, hamburger menu (decision 8), workspace selector, pie, priority chevrons (decision 5), title, active-agent icons, then the Share and Open in IDE icons, search and the right sidebar toggle; the inbox is in the status bar (TDP-AREQ21). The global navbar's `workspace / task` trail and the `SessionBreadcrumbs` workspace segment are the same information twice. On this route the global navbar is **not rendered**, and `SessionBreadcrumbs` is the only breadcrumb; its first item is the workspace selector (amended 2026-11-18, TDP-AREQ2), shown once; the hamburger menu's Dashboard entry is the way back.
+   - The page has exactly **one** header row, the [Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9) of 2026-11-18/19: left sidebar toggle, hamburger menu (decision 8), workspace selector, title (title first, TOP-63), pie, priority chevrons (decision 5), active-agent icons, then the Share and Open in IDE icons, search and the right sidebar toggle; the inbox is in the status bar (TDP-AREQ21). The global navbar's `workspace / task` trail and the `SessionBreadcrumbs` workspace segment are the same information twice. On this route the global navbar is **not rendered**, and `SessionBreadcrumbs` is the only breadcrumb; its first item is the workspace selector (amended 2026-11-18, TDP-AREQ2), shown once; the hamburger menu's Dashboard entry is the way back.
 3. **The earlier Storybook design is the reference.** _"In the past I've worked on the design of the task details page in StoryBook ... see if the design I had created back then is still there."_ It is; see the departures table below.
 4. **No Instructions Card while the terminal is shown.** _"When the terminal is displayed, the agent instructions card at the bottom of the screen doesn't need to be displayed because the native TUI of the third party agent has its own input box."_
    - In the TUI and LLM views the bottom Instructions Card collapses to its bottom row (the view switch, the indicator group and, in TUI, **Watch only**; [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)) and the terminal takes the rest of the space. The GUI view keeps the whole card. For an ended or watch-only terminal the composer stays hidden too; instructions to such a session are sent from the GUI view.
@@ -1166,7 +1310,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
    - Warmth and the selector's explanation line are not priority: they stay with the inbox strip.
 6. **Portal and Account limits leave the top bar.** _"The Portal and Account limits links should not take space in the top bar."_ They live in the hamburger menu (decision 8).
 7. **The session timeline is a discreet strip on the top bar.** _"I think the timeline is interesting, but I think we can make it much more discreet by drawing it as the bottom layer of the top bar. The primary value for me is the fact that it can quickly show the moments this task was idle. Placing the mouse over the timeline can show a tooltip-like popup with the nearest event (where events are things like started sessions, compactions, commits, etc). These events can have clickable information that allows you to examine the respective item of interest."_ (This replaces the earlier request to make the control self-explanatory with a legend.)
-   - The scrubber becomes a thin strip along the top edge of the viewport, above the header row (amended 2026-11-18, TDP-AREQ7), in subtle low-contrast tones. Its main encoding is active versus idle time (idle spans drawn distinct, using the idle model of Session-Analytics.md). Hovering shows a popup with the nearest event (session started or ended, compaction, commit, question, sub-agent, turn end, recorded moment) whose links open the item: the commit's diff, the moment's screen (click-to-seek), the compaction summary, the session. Create Branch stays reachable from the popup. Details and checks: TDP-AREQ7. Two further requirements come from the operator's report that the sessions sidebar empties after rapid Next and does not follow the focused session: it keeps the last good list and says when it is stale (TDP-AREQ12), and its highlight is the route's session (TDP-AREQ13).
+   - The scrubber becomes a thin strip along the top edge of the viewport, above the header row (amended 2026-11-18, TDP-AREQ7), in subtle low-contrast tones. Its main encoding is active versus idle time (idle spans drawn distinct, using the idle model of Session-Analytics.md). Hovering shows a popup with the nearest event (session started or ended, compaction, commit, question, sub-agent, turn end, recorded moment) whose links open the item: the commit's diff, the moment's screen (click-to-seek), the compaction summary, the session. Fork here (the "Create Branch" of before, renamed by the operator on 2026-11-18) stays reachable from the popup on a snapshot moment. Details and checks: TDP-AREQ7. Two further requirements come from the operator's report that the sessions sidebar empties after rapid Next and does not follow the focused session: it keeps the last good list and says when it is stale (TDP-AREQ12), and its highlight is the route's session (TDP-AREQ13).
 8. **The brand label becomes a hamburger menu.** _"The 'Agent Harbor' label in the top bar can just be hamburger menu where everything is discoverable."_
    - The logo and label are replaced by a hamburger button opening a menu with **every navigation destination**: Dashboard, Portal (every portal page the deployment shows), Account limits, Analytics, Org & Heartbeat, Settings and any other destination the navbar carries. Only task-relevant controls remain in the top bar. The menu is built from the nav registry, so a new destination is added there, not in the bar. It is keyboard operable (Enter/Space opens, arrows move, Escape closes and returns focus) and every entry is a real link.
 
@@ -1249,7 +1393,7 @@ in this section differs from them, they win.
 
       ##### Active Agents Row & Manager Popup
 
-      Long-horizon tasks usually have several Sessions alive at once (a [Manager Agent](Manager-Agent.md), an Implementation Agent, one or more parallel Reviewers, possibly a Supervisor or Research session). The breadcrumb bar surfaces these as a compact **live-agents pill** right after the title, before the separator that precedes the Share and Open in IDE icons:
+      Long-horizon tasks usually have several Sessions alive at once (a [Manager Agent](Manager-Agent.md), an Implementation Agent, one or more parallel Reviewers, possibly a Supervisor or Research session). The breadcrumb bar surfaces these as a compact **live-agents pill** after the title, the pie and the priority chevrons, before the separator that precedes the Share and Open in IDE icons:
       - **Live count**: an `{N} live` label at the leading edge of the pill (e.g., `4 live`).
       - ☐ Amended (operator, 2026-11-18): the active-agent icons sit right of the title, before the separator, smaller and simpler than below (TDP-AREQ18).
       - **Leaf avatars**: one icon per non-Manager active session, no larger than the header's other icons (default 16 px). Each is a plain glyph in the same role color palette as the [Session Graph](#session-data-model-for-navigation) (cyan implementation, green reviewer, orange coordinator, yellow supervisor, pink research, blue planning): a 2–3 character glyph (`</>`, `RV`, `CO`, `SV`, `RS`, `PL`), without a ring or a pulsing status dot. Clicking a leaf avatar re-points the bottom Instructions Card and the activity timeline at that session — the same effect users get from the Session Navigator, but one click away.
@@ -1332,7 +1476,7 @@ in this section differs from them, they win.
       - **Click-to-Branch**: Clicking the branch indicator moves the InstructionsCard inline into the timeline at that position (with fork mode styling — yellow accent border and "Fork Point" label). The bottom InstructionsCard is hidden. Entering a new prompt starts a sub-session from that moment.
       - **Edit-to-Branch**: Previously sent instructions/prompts feature an edit button turning them into the standard chat box, allowing the prompt to be edited and resent. This is another way to start a sub-session.
       - **Scroll Shadows**: Gradient overlays at top/bottom of the scrollable timeline area, fading in/out based on scroll position to indicate more content above/below
-      - **Activity Card Types**: Cards use a cardless chat-style layout with a leading sender avatar and name (e.g., "Opus 4.7", "You", "Alice"); an agent's avatar is the logo of its model's family, with the model's full name and size in a tooltip ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)). No visible borders between cards — alternating subtle background tints provide visual rhythm. Controls (copy, expand, timestamp) appear on hover.
+      - **Activity Card Types**: Cards use the cardless activity-feed layout: an avatar only where the author or the model changes, at the entry's top-right with the text wrapping around it, and no leading sender name ([activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) FST-B-36, FST-B-40); an agent's avatar is the mark of its model's family, with the model's full name and size in a tooltip ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)). No visible borders between entries and no alternating tints: the feed is on the shell's one background, and spacing gives the rhythm. Controls (copy, expand, timestamp) appear on hover.
         - **THOUGHT Card**: Agent thinking, markdown-rendered, neutral style
         - **RAN Card (Tool Execution)**: "RAN" label header, single unified command display with `$` prefix, truncated/expandable output
           - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines
@@ -1428,11 +1572,10 @@ in this section differs from them, they win.
         - **Message Composer** (lower right corner): Advanced message input with rich features
           - **Multi-line Editor**: Auto-expanding text area with syntax highlighting
             - **Code Blocks**: Syntax highlighting for code snippets
-            - **Auto-complete**: Intelligent suggestions for file paths, function names, APIs
+            - **Auto-complete**: the composer's one completion, in session mode ([Autocomplete System](#autocomplete-system), WAC-AREQ1..WAC-AREQ8): `@` the session workspace's files, `/` the agent's commands and the workflows
               - Escape hides the menu until another character is entered in the composer
-              - Popover uses rounded borders consistent with task cards
-              - Popover background inherits the application theme and supports user customization
-              - Caret movement re-evaluates completions using only the text from the trigger character (`@` or `/`) to the caret on the same line. If no trigger is found, no fuzzy matches exist, or the only match equals the typed token, the menu stays hidden
+              - The menu is the shared popup surface (rounded, the overlay surface of the theme), opening upward over the field
+              - Caret movement re-evaluates completions using only the text from the trigger character to the caret on the same line. If no trigger is found, no match exists, or the only match equals the typed token, the menu stays hidden
           - **File Integration**: Seamless file referencing and inclusion
             - **File Path Completion**: Type `@` to trigger file path autocomplete
             - **File Preview Popup**: Hover over file references to see content
@@ -1443,7 +1586,7 @@ in this section differs from them, they win.
             - **Screenshot Tool**: Built-in screenshot capture for visual context
           - **Send Controls**: Advanced message submission options
             - **Send Button**: Primary send action with loading states
-            - **Keyboard Shortcuts**: Enter (send), Shift+Enter (new line), Ctrl+Enter (send without formatting)
+            - **Keyboard Shortcuts**: Enter (send), Shift+Enter (new line), Ctrl+Enter / ⌘+Enter (send; on the new-conversation page, send and stay, WHOME-AREQ10)
             - **Draft Mode**: Anything typed in the chat box is auto-saved for later completion
         - **Real-time Features**: Streaming and interactive response handling
           - **Streaming Responses**: Real-time token-by-token response display
@@ -1952,7 +2095,7 @@ allowing users to see and change the active workspace context.
 > that it stays in the account-limits campaign; the rules below hold whoever
 > owns them.
 
-The tasks view (`/`) is the app's home screen, in the browser (a WebUI
+The new-conversation page (`/`, WHOME-AREQ1) is the app's home screen, in the browser (a WebUI
 served by `ah webui`, a daemon or a hub) and in the desktop app
 ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) § Window Management). Its top bar
 **must** reach every portal page (`/portal/*`) that the current deployment
@@ -2370,7 +2513,8 @@ the reserved prefixes that names no WebUI file is answered with the
 application (missing build assets, such as files under `assets/` and the
 manifest and icon files, are a `404` instead), so a path that names no page (a
 guessed `/webui/`, a stale bookmark) reaches the client router. The router
-shows a "Page not found" page with a link to the dashboard (`/`) and, once the
+shows a "Page not found" page with a link to the home page (`/`, "Open Agent
+Harbor"), one to the dashboard (`/dashboard`) and, once the
 server has reported its capabilities, a link to sign-in: `/auth/login` where
 hosted sign-in is on, otherwise the password form `/auth/password`. It is
 never an empty page. The page shows no internal data, so it needs no session.
@@ -2946,7 +3090,7 @@ Direction for the campaign's briefs (operator, 2026-11-19):
   screenshots of comparable products.
 - **One background is a preference, not a hard rule.** The single background
   with subtle borders
-  ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background))
+  ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background))
   stays the direction: "I like the new design
   better than the previous one, as it makes the whole screen much calmer and
   the content pops out of the surrounding scaffolding, but perhaps it's going

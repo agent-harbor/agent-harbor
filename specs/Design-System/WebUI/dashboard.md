@@ -74,7 +74,9 @@ Users: a professional developer supervising 3–50 concurrent agent sessions.
   of the shell.
 - **DASH-2** Order inside the scroll area, top to bottom: fleet launch notices
   (only when present), draft card(s) (full width, never gridded), the filter
-  bar, the task cards grid, then the session cards grid, then the paging line
+  bar 16 px under the draft card (a section gap: its frame and the filter
+  selects' edges were 4 px apart), the task cards grid, then the session
+  cards grid, then the paging line
   ([Filter Bar](../../WebUI-PRD.md#filter-bar),
   [Sessions beside tasks](../../WebUI-PRD.md#sessions-beside-tasks)).
 - **DASH-3** Page padding 16 px at 900/1280, 24 px at ≥ 1600; the content
@@ -297,6 +299,12 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   text's start, 20 px), as today's `pl-5`; the glyph hangs in the gutter.
 - **DASH-48** The filter bar's left edge aligns with the grid's left edge and
   the draft card's; its height 28–32 px.
+- **DASH-81 The launcher is an input.** The draft card (the launcher) is the
+  page's main input, drawn as the task page's composer is: the input fill
+  and the ≥ 3:1 control edge, brand while typing or selected (CARD-1). Its
+  repository and branch selects, the agent picker, Arena at rest and the
+  options button are ghost controls (a hover fill and a focus ring, no edge
+  of their own); the one rule between the prompt and its toolbar stays.
 - **DASH-49** No text clipping or overlap at 900 px in any card state;
   long branch/repo names truncate with ellipsis and keep a `title`.
 
@@ -336,9 +344,10 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   1.2–1.7:1; Design-System.md, "Borders"): a card is identified by its
   raised fill, its title and its hairline, and its bordered buttons stay
   the only strong edges inside it.
-- **DASH-57** Colour semantics, one meaning each: green/emerald running or
-  done (with glyph), amber blocked/paused, cyan feedback, red failed, blue
-  progress, violet research. A colour is never the only carrier: every state
+- **DASH-57** Colour semantics, one meaning each, from the status tokens
+  (Design-System.md § Status, through `status-tone.ts`): running blue
+  (`--status-active`), queued or starting violet, waiting or blocked amber,
+  paused slate, stalled orange, failed red, done green (with glyph). A colour is never the only carrier: every state
   has text or a glyph.
 - **DASH-58** Status pill text on its tinted fill ≥ 4.5:1 (e.g. `emerald-300`
   on `emerald-500/10` over the dark card passes; in light it must switch to

@@ -12,6 +12,7 @@
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
 import type { NavSection } from '../../lib/nav-registry';
+import type { ComposerAutocompleteService } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 
 import type { CreateTaskRequest, FeedbackResponseItem } from '@agent-harbor/rest-client';
@@ -95,6 +96,11 @@ export interface HomeServices {
   navigate: (path: string, state?: Record<string, unknown>) => void;
   /** How often the open conversation is re-read; 0 never (the sidebar polls on its own). */
   pollMs: number;
+  /**
+   * The composer's completion (WAC-AREQ6): production, the REST routes;
+   * stories, the stand-in. Absent: no completion.
+   */
+  autocomplete?: ComposerAutocompleteService;
   /** Models the Advanced Launch Task dialog offers. */
   models?: () => string[];
   /**

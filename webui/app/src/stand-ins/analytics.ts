@@ -2,25 +2,20 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The promotion panel on the Analytics screen as the route lays it out
- * (`routes/(app)/analytics/index.tsx`): the real `AnalyticsScreen` tiles, then
- * the plugin-panel section of `LivePluginPanels` with the panel's box. The
- * tiles are the reference the panel must look like it belongs with (PMON-P1
- * round 2); without a `state` only the tiles are drawn.
- *
- * The tiles' figures are HAND-MADE (an Analytics rollup with no meaning beyond
- * filling the tiles); the panel is the plugin's own `renderWeb` frame, as in
- * PromotionPanelBox.
+ * The global Analytics page's stand-in services (WTA-AREQ10): a hand-made
+ * rollup that fills every Analytics tile (its figures mean nothing beyond
+ * that), a local deployment's capabilities (the experimental plugins on when
+ * a plugin panel transport is given), and no viewer.
  */
 
-import { Show } from 'solid-js';
 import type { AnalyticsRollup } from '@agent-harbor/rest-client';
-import { AnalyticsScreen } from '@agent-harbor/webui-shared/components/analytics/AnalyticsScreen';
-import { buildAnalyticsView } from '~/viewmodel/analytics-view-vm';
-import { PromotionPanelGrid, type PromotionPanelBoxProps } from './PromotionPanelBox';
+
+import type { PluginPanelTransport } from '../components/plugins/LivePluginPanels';
+import type { AnalyticsServices } from '../pages/analytics/services';
+import { LOCAL_CAPABILITIES } from './capabilities';
 
 /** HAND-MADE: a global rollup that fills every Analytics tile. */
-const HAND_ROLLUP: AnalyticsRollup = {
+export const HAND_ROLLUP: AnalyticsRollup = {
   scope: 'global',
   scopeId: 'global',
   counters: [
@@ -62,25 +57,22 @@ const HAND_ROLLUP: AnalyticsRollup = {
   },
 };
 
-export type PromotionInContextProps = Partial<PromotionPanelBoxProps>;
+const notInStandIn = () => Promise.reject(new Error('Not in the Analytics stand-in.'));
 
-export function PromotionInContext(props: PromotionInContextProps) {
-  return (
-    <div class="flex min-h-screen flex-col bg-surface-page text-primary">
-      <AnalyticsScreen
-        view={buildAnalyticsView(HAND_ROLLUP)}
-        scopes={[{ tier: 'global', label: 'Global' }]}
-        onSelectScope={() => undefined}
-      />
-      <Show when={props.state}>
-        {state => (
-          // LivePluginPanels' section (its scope tabs need the frame stream, so
-          // they are left out).
-          <section class="flex flex-col gap-3 px-6 pb-6" data-testid="plugin-panels">
-            <PromotionPanelGrid state={state()} {...(props.span ? { span: props.span } : {})} />
-          </section>
-        )}
-      </Show>
-    </div>
-  );
+export function createStandInAnalyticsServices(
+  options: { rollup?: AnalyticsRollup; pluginPanels?: PluginPanelTransport } = {},
+): AnalyticsServices {
+  return {
+    api: {
+      getAnalytics: async () => options.rollup ?? HAND_ROLLUP,
+      getPlatformAnalytics: notInStandIn,
+      getPromptFeed: notInStandIn,
+    },
+    capabilities: () => ({
+      ...LOCAL_CAPABILITIES,
+      experimentalPlugins: options.pluginPanels !== undefined,
+    }),
+    user: () => null,
+    ...(options.pluginPanels ? { pluginPanels: options.pluginPanels } : {}),
+  };
 }

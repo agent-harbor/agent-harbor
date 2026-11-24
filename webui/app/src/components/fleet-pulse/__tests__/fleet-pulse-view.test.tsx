@@ -220,6 +220,65 @@ describe('the dialog', () => {
   });
 });
 
+describe('the balance square', () => {
+  it('replaces the bars: the square and four factor rows, the operator among them', async () => {
+    render(() => {
+      const vm = createFleetPulseVM(
+        createStandInFleetPulseServices({ scenario: 'onTarget', balance: 'operatorBound' }),
+      );
+      vm.open();
+      return (
+        <Show when={vm.isOpen()}>
+          <FleetDialog vm={vm} />
+        </Show>
+      );
+    });
+    const square = await screen.findByTestId('fleet-balance-square');
+    await waitFor(() => expect(square.dataset['state']).toBe('operator'));
+    expect(square.querySelectorAll('[data-corner]')).toHaveLength(4);
+    expect(square.querySelector('[data-corner="operator"]')?.hasAttribute('data-binding')).toBe(
+      true,
+    );
+    expect(screen.getByTestId('fleet-headline').textContent).toBe(
+      'Limited by operator: 4 of 12 sessions',
+    );
+    expect(screen.getByTestId('fleet-factor-operator').textContent).toContain('limiting');
+    // A corner is a control: it opens the operator's drill-down.
+    fireEvent.click(square.querySelector('[data-corner="operator"]')!);
+    await screen.findByTestId('fleet-plot-operator-latency');
+    expect(screen.getByTestId('fleet-chart-operator-latency')).toBeTruthy();
+    expect(screen.getByTestId('fleet-operator-answered').textContent).toContain('Fleet manager');
+    expect(screen.getAllByTestId('fleet-unavailable').map(e => e.dataset['gap'])).toContain(
+      'attention',
+    );
+  });
+
+  it('says nothing can run when T = 0, and draws the outline alone without a balance', async () => {
+    render(() => {
+      const vm = createFleetPulseVM(
+        createStandInFleetPulseServices({ scenario: 'onTarget', balance: 'zero' }),
+      );
+      vm.open();
+      return <FleetDialog vm={vm} />;
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-headline').textContent).toBe(
+        'Nothing can run: limited by backlog',
+      ),
+    );
+    cleanup();
+    render(() => {
+      const vm = createFleetPulseVM(createStandInFleetPulseServices({ scenario: 'today' }));
+      vm.open();
+      return <FleetDialog vm={vm} />;
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-balance-square').dataset['state']).toBe('unavailable'),
+    );
+    expect(screen.getByTestId('fleet-factor-operator')).toBeTruthy();
+  });
+});
+
 describe('the sidebar top row', () => {
   it('is the strip and + New, whose name is New Conversation', async () => {
     const navigate = vi.fn();

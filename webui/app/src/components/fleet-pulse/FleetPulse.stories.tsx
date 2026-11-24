@@ -28,8 +28,12 @@ import type { DialogView } from './fleet-pulse-vm';
 import { createFleetPulseVM } from './fleet-pulse-vm';
 import { FleetPulseStrip, NewConversationButton } from './FleetPulseStrip';
 import { stripOverflows } from './strip-fit';
+import { BalanceSquare } from '@agent-harbor/webui-shared/components/charts/BalanceSquare';
+import { balanceHeadline } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
+import { standInBalance } from '../../stand-ins/fleet-pulse';
 import {
   createStandInFleetPulseServices,
+  type StandInBalanceShape,
   type StandInCpu,
   type StandInFleetOptions,
   type StandInScenario,
@@ -53,6 +57,7 @@ function sidebar(
     live?: boolean;
     cpu?: StandInCpu;
     noResponseTimes?: boolean;
+    balance?: StandInBalanceShape;
   } = {},
 ) {
   const vm = createWorkspaceSidebarVM(
@@ -62,6 +67,7 @@ function sidebar(
         ...(options.live ? { live: true, now: () => Date.now() } : {}),
         ...(options.cpu ? { cpu: options.cpu } : {}),
         ...(options.noResponseTimes ? { noResponseTimes: true } : {}),
+        ...(options.balance ? { balance: options.balance } : {}),
       },
     }),
     { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
@@ -297,5 +303,97 @@ export const StripFits: Story = {
     // Let the stand-ins answer and the container queries settle.
     await new Promise(resolve => setTimeout(resolve, 300));
     await expect(stripOverflows(canvasElement)).toEqual([]);
+  },
+};
+
+// ---- The balance square --------------------------------------------------------
+
+/** Balanced: every supply within the tolerance of the throughput, the dashed square itself. */
+export const SquareBalanced: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', balance: 'balanced' }),
+};
+
+/** Operator-bound: the top-left corner pinned to the dashed square, a kite. */
+export const SquareOperatorBound: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', balance: 'operatorBound' }),
+};
+
+/** Two binding factors (backlog and compute): the bottom side pinned. */
+export const SquareTwoBinding: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', balance: 'twoBinding' }),
+};
+
+/** The operator not measured: a hollow "?" corner, the sides reaching it dashed. */
+export const SquareUnknownOperator: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', balance: 'unknownOperator' }),
+};
+
+/** T = 0: no ready work, nothing can run; the limit at the centre, the rest at the edge. */
+export const SquareZero: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', balance: 'zero' }),
+};
+
+/** Inference and a capped operator past 2.5 T: on the edge, with chevrons and their values. */
+export const SquareOverEdge: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', balance: 'overEdge' }),
+};
+
+/** The operator's drill-down: supply, response latency, waiting, capacity waiting on you, who answered. */
+export const DrillOperator: Story = {
+  render: () => sidebar('onTarget', { open: 'operator', balance: 'operatorBound' }),
+};
+
+/** Every square shape at the tray's 96 px and the dialog's 152 px, with the unavailable outline. */
+export const SquareSizes: Story = {
+  render: () => {
+    const shapes: StandInBalanceShape[] = [
+      'balanced',
+      'operatorBound',
+      'twoBinding',
+      'unknownOperator',
+      'zero',
+      'overEdge',
+    ];
+    const input = (shape: StandInBalanceShape) => {
+      const snap = standInBalance('onTarget', undefined, shape);
+      const p = snap.pools[0]!;
+      return {
+        label: balanceHeadline(p),
+        value: {
+          supplies: {
+            operator: p.operator ?? null,
+            inference: p.inference,
+            compute: p.compute,
+            backlog: p.backlog,
+          },
+          state: p.state,
+          capped: { operator: snap.operator?.capped === true },
+        },
+      };
+    };
+    return (
+      <StorybookProviders>
+        <div class="flex flex-wrap gap-6 bg-surface-popup p-6" data-testid="square-sizes">
+          <For each={shapes}>
+            {shape => (
+              <div class="space-y-2">
+                <div class="text-[11px] text-secondary">{input(shape).label}</div>
+                <div class="flex items-end gap-4">
+                  <BalanceSquare input={input(shape).value} size={96} />
+                  <BalanceSquare input={input(shape).value} size={152} />
+                </div>
+              </div>
+            )}
+          </For>
+          <div class="space-y-2">
+            <div class="text-[11px] text-secondary">Not reported</div>
+            <div class="flex items-end gap-4">
+              <BalanceSquare input={null} size={96} />
+              <BalanceSquare input={null} size={152} />
+            </div>
+          </div>
+        </div>
+      </StorybookProviders>
+    );
   },
 };

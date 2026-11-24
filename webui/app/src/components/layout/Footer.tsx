@@ -65,7 +65,7 @@ export interface FooterProps {
 }
 
 /** The contexts the hints follow (the focused element's kind). */
-type FooterContext = 'draft-task' | 'task-feed' | 'default';
+type FooterContext = 'draft-task' | 'task-feed' | 'composer' | 'default';
 
 /** Whether the `keydown` asks for the full shortcut list: ⌘? / Ctrl+? (Shift+/ on most layouts). */
 const isAllShortcutsKey = (event: KeyboardEvent) =>
@@ -225,6 +225,11 @@ export const Footer = (props: FooterProps = {}) => {
 
   const footerContext = createMemo((): FooterContext => {
     const state = focusState();
+    // The instructions composer (ComposerField) on any page (WAC-AREQ1).
+    const target = focusTarget();
+    if (target?.isConnected && target.closest('[data-composer-field]')) {
+      return state.focusedElement === 'draft-textarea' ? 'draft-task' : 'composer';
+    }
 
     switch (state.focusedElement) {
       case 'draft-textarea':
@@ -244,6 +249,8 @@ export const Footer = (props: FooterProps = {}) => {
       }
       case 'task-feed':
         return 'View details';
+      case 'composer':
+        return focusTarget()?.closest('[data-send-and-stay]') ? 'Send and open' : 'Send';
       default:
         return 'Go';
     }
@@ -313,8 +320,29 @@ export const Footer = (props: FooterProps = {}) => {
       pressKey(document.body, { key: 'm', code: 'KeyM', ctrlKey: !isMac(), metaKey: isMac() }),
   };
 
+  // Ctrl+Enter / ⌘+Enter on the new-conversation page: send and stay (WHOME-AREQ10).
+  const sendAndStay: StatusBarShortcut = {
+    id: 'send-and-stay',
+    get keys() {
+      return `${modKey()}Enter`;
+    },
+    get ariaKeys() {
+      return `${modAria()}+Enter`;
+    },
+    label: 'Send and stay',
+    run: () => press({ key: 'Enter', code: 'Enter', ctrlKey: !isMac(), metaKey: isMac() })(),
+    enabled: () => !!focusTarget()?.closest('[data-send-and-stay]'),
+    keepsFocus: true,
+  };
+
   const contextHints = (context: FooterContext): StatusBarShortcut[] => {
     switch (context) {
+      case 'composer':
+        return [
+          enter(context),
+          ...(focusTarget()?.closest('[data-send-and-stay]') ? [sendAndStay] : []),
+          newline,
+        ];
       case 'task-feed':
         return [navigate, enter(context)];
       case 'draft-task':
@@ -343,6 +371,19 @@ export const Footer = (props: FooterProps = {}) => {
     {
       title: 'Draft',
       rows: contextHints('draft-task').map(({ keys, label }) => ({ keys, label })),
+    },
+    {
+      // The instructions composer on every page (WebUI-PRD "Task Launch Keyboard Shortcuts").
+      title: 'Composer',
+      rows: [
+        { keys: 'Enter', label: 'Send (with a completion menu open: insert the row)' },
+        { keys: sendAndStay.keys, label: 'Send and stay (new conversation page)' },
+        { keys: 'Shift+Enter', label: 'Insert newline' },
+        { keys: '↑ ↓', label: 'Choose a completion; in an empty composer, earlier prompts' },
+        { keys: 'Tab', label: 'Complete (shared part, then the shortest)' },
+        { keys: 'Esc', label: 'Close the completion menu' },
+        { keys: '@ / `', label: 'Complete files, workflows or commands, shell commands' },
+      ],
     },
     {
       title: 'Task page',

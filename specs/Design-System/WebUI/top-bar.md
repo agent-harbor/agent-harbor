@@ -71,6 +71,19 @@ conversation and the new-conversation page show only the "every page" slots
   ≥ 360 px; the title is the only `flex-1 min-w-0` element and truncates
   first; no absolute positioning in the row
   ([TDP-AREQ9](../../WebUI-Task-Details-Page.md#tdp-areq9-header-controls-never-overlap)).
+- **TOP-67 Spacing and edges.** The bar follows the border rule
+  ([Design-System.md, "Borders"](../Design-System.md#borders)): its one
+  bottom rule (TOP-1) is the only line between the bar and the page — no
+  column header, tab bar or toolbar under it draws a second rule or frame
+  edge within 8 px of it. The trailing controls (`PageTopBar`'s `actions`
+  slot and the `Navbar`'s primary nav) sit **8 px apart**, so two bordered
+  controls (Settle or Reopen and the search box on the conversation page,
+  the executor-fleet button and the search box on the `Navbar` pages) never
+  draw edges 2–4 px apart; the search box to the right separator is 8 px
+  too. Icon buttons without a frame (Share and Open in IDE, the crumb
+  buttons) keep their tight 2 px clusters. Key caps — the search box's
+  `⌘K` / `Ctrl K` and every status-bar hint key — are the one `.kbd` style:
+  a 11 px mono label on a tonal fill, no edge.
 - **TOP-4** Every control's vertical centre is on the row's axis (± 0.5 px);
   icon glyphs are 16 px in 28 px buttons and 14 px in 24 px crumb buttons;
   stroke width 2 px everywhere in the bar (the priority chevrons may be
@@ -221,7 +234,7 @@ implementation) and taking the chip fill off the counters:
 ```
 
 - **TOP-60 Counters in the crumb.** The selected workspace's live issues and
-  outstanding AREQs ([Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed))
+  outstanding AREQs ([Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved))
   sit after the workspace name (its ▾ leads the label, TOP-65) on every page whose switcher can
   load the counts (the shell pages' crumb and the secondary pages' `Navbar`),
   drawn by the switcher's own `WorkspaceIndexCounters` (glyphs, tabular mono
@@ -260,8 +273,9 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 - **TOP-12** The pie is the one progress/activity ring of
   [WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count):
-  a 10 px coloured outline with an empty centre, the activity colour (green
-  running, yellow waiting, the other states' tones) with the progress arc in
+  a 10 px coloured outline with an empty centre, the state's status token
+  (running `--status-active` blue, waiting `--status-waiting` amber, the
+  other states' tones as in LSB-13) with the progress arc in
   a subtly different shade; in a 24 px button with the crumb icon-button
   states. The arc counts the plan's deliverables checked over all its
   deliverables, falling back to its milestones when no deliverable is known
@@ -294,8 +308,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.6 Priority chevrons
 
-- **TOP-16** Three chevrons side by side in a 24 px crumb button between the
-  pie and the title; lit count = level (`urgent` 3, `high` 2, `normal` 1,
+- **TOP-16** Three chevrons side by side in a 24 px crumb button right after
+  the pie, which follows the title (TOP-63); lit count = level (`urgent` 3, `high` 2, `normal` 1,
   `low` 0); unlit chevrons visible at ≥ 3:1 against the bar so the control is
   recognizable at `low`; one small level-coloured dot as the only accent;
   `aria-label="Priority: <level>"`
@@ -341,8 +355,11 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   dimmed non-mouse over state"). Share shows "pressed" while a link is active
   or its popup is open; a small viewer badge (≥ 11 px number) never overlaps
   a neighbour. Open in IDE uses a glyph that reads "open in an editor".
-- **TOP-23** Share popup: shared popup, 320 px, anchored below (left-aligned
-  for the crumb trigger, full-width minus 16 px on phones), sections Mode
+- **TOP-23** Share popup: shared popup, 320 px, placed by the shared popup
+  helper below its trigger (left-aligned for the crumb trigger, clamped 8 px
+  inside the viewport, so full-width minus 16 px on phones) with its edges
+  settled against the columns and cards under it (POP-54: its top edge on
+  the bar's bottom rule, a side never 1–7 px beside a card edge), sections Mode
   (View only / Can suggest / Can drive as a segmented control, only View for
   a completed session with a note), Scope, TTL, **Copy link** as the primary
   button (brand token, not `bg-cyan-500/80 text-black`), Manage (active links
@@ -385,11 +402,14 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.11 Activity strip (session timeline)
 
-- **TOP-29** A thin strip flush with the viewport's top edge, above the row,
+- **TOP-29** A thin strip flush with the viewport's top edge, above the row
+  (operator, 2026-11-18: "a setting, easy to flip back": `PageTopBar`'s
+  `edgePlacement`, `top` by default, `bottom` puts it under the row),
   full width less the row's padding
   ([TDP-AREQ7](../../WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)):
-  at rest a 1–2 px bar in low-contrast theme tones (active a muted cyan fill,
-  idle a fainter hatch, gaps outside sessions), ticks dimmer than the bar;
+  at rest a 2 px bar in low-contrast theme tones (active a brand tint, idle a
+  muted hatch, both on an interactive-border track; gaps outside sessions),
+  ticks dimmer than the bar;
   on hover or focus it grows (≤ 4 px drawn, ≥ 16 px hit area) in ≤ 200 ms.
   It never carries text. The viewing position is a bright marker; a live
   session shows a "now" end marker that does **not** ping infinitely (today
@@ -401,7 +421,7 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   with the event's label (13 px, 500), time and relative time (11 px,
   tabular), the active/idle state at that instant ("Idle for 12 min: waiting
   for your answer"; "approximate" marked), its links (brand text, underline on
-  hover/focus), and for a snapshot moment **Create Branch** with its one-line
+  hover/focus), and for a snapshot moment (a fork point) **Fork here** with its one-line
   explanation; the scrub-mode switch (click / hover) in its footer. It stays
   open while the pointer moves into it. No `backdrop-blur` on the popup.
 - **TOP-32** Keyboard: the strip is focusable; ←/→ step between events,

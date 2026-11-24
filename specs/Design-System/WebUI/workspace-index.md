@@ -20,13 +20,13 @@ in the right sidebar, the page-level states, and the switcher's counters.
 
 **Implements:**
 [Workspace-Index.md](../../Workspace-Index.md):
-[WSIX-AREQ1](../../Workspace-Index.md#wsix-areq1-each-workspace-in-the-selector-popup-shows-its-issue-count-and-its-outstanding-areq-count-statusproposed)
+[WSIX-AREQ1](../../Workspace-Index.md#wsix-areq1-each-workspace-in-the-selector-popup-shows-its-issue-count-and-its-outstanding-areq-count-statusapproved)
 (the counters),
-[WSIX-AREQ2](../../Workspace-Index.md#wsix-areq2-a-count-that-is-not-known-is-not-shown-statusproposed)
+[WSIX-AREQ2](../../Workspace-Index.md#wsix-areq2-a-count-that-is-not-known-is-not-shown-statusapproved)
 (unknown counts),
-[WSIX-AREQ3](../../Workspace-Index.md#wsix-areq3-clicking-a-counter-opens-the-browse-page-on-the-matching-tab-and-closes-the-popup-statusproposed)
+[WSIX-AREQ3](../../Workspace-Index.md#wsix-areq3-clicking-a-counter-opens-the-browse-page-on-the-matching-tab-and-closes-the-popup-statusapproved)
 (counter links),
-[WSIX-AREQ4](../../Workspace-Index.md#wsix-areq4-the-browse-page-lists-filters-sorts-and-shows-one-item-in-detail-statusproposed)
+[WSIX-AREQ4](../../Workspace-Index.md#wsix-areq4-the-browse-page-lists-filters-sorts-and-shows-one-item-in-detail-statusapproved)
 (the page),
 [WSIX-AREQ5](../../Workspace-Index.md#wsix-areq5-the-issue-status-rule-statusproposed)
 and
@@ -162,9 +162,11 @@ Harbor`; the `<h1>` is the tab's title in the bar, not repeated in the
   row and row two's top edge equals the left filter box's top edge (±0 px at
   1280 and 1920, ±1 px at 900 and 1600; the `sidebars` rule LSB-53 applied
   to the centre); the toolbar's bottom rule continues the left header's
-  rule on one y. Today the toolbar is one row that wraps to two at 1280 and
-  three at 900, its rule at 107/139/177 px against the left rule at 149 px,
-  and its filter box sits at New Conversation's y. Fails.
+  rule on one y. The toolbar and the card grid under it share one inset,
+  `inset-panel` (8 px, the sidebars'; Design-System.md, "Insets and
+  gutters"): the filter box's left and right edges and the grid's outer card
+  edges are on the same x (the border rule, point 5 — they were 4 px apart
+  on both sides with a 12 px grid padding under an 8 px toolbar).
 - **WSI-8** **Tabs** `Issues` · `AREQs`: a `tablist` of two tabs, ≥ 28 px
   tall (today 24 px), the selected one marked by a fill step **and** a
   ≥ 3:1 cue (brand underline or border), the rest label at ≥ 4.5:1. `[` and
@@ -183,8 +185,9 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
 - **WSI-11** **The default query is visible and editable:** the issues tab
   opens on `!filed,provisional,open,in_progress`, the AREQs tab on
   `!proposed,approved,planned`, rendered as the filter language's token
-  chip(s), never clipped mid-token (today the chip is cut at 900 px), with
-  a clear (×) control ≥ 24 × 24 px.
+  chip(s): a neutral tonal fill (the `.chip-neutral` tint) with no edge of
+  its own inside the bordered box, never clipped mid-token, with a clear
+  (×) control ≥ 24 × 24 px.
 - **WSI-12** **The count** reads `45 of 60 issues` / `63 of 80 AREQs` (shown
   of listed, with the noun), tabular mono 11–12 px at ≥ 4.5:1 (today
   `text-muted`, 2.6:1 in dark). While the listing loads, or when it failed,
@@ -215,11 +218,13 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
   pill (e.g. `fixed in 4989e26d95`), muted at ≥ 4.5:1, one line — the reason
   it is listed (WSIX-AREQ5: listed "with its full `:status:` text"). A card
   with no `:status:` property says `no :status:`.
-- **WSI-18** **Card box:** 6–8 px radius, 12 px horizontal / 8–10 px
-  vertical padding, `--surface-card` with a `--border-subtle` boundary
-  that is visible in light (≥ 1.3:1 decorative is acceptable only because the
-  card is also separated by the 8 px gap), 8 px gap between cards. Row
-  rhythm inside: pill row 20 px, title 18 px lines, meta 16 px.
+- **WSI-18** **Card box:** the one card surface (`SESSION_CARD_SURFACE`:
+  `--surface-elevated` with the structural hairline `--border-default`,
+  never the control edge), 6 px radius, `inset-card` padding (10 px), and
+  the `gutter-grid` gap (8 px) between cards, rows and columns alike; the
+  loading skeletons use the same box. The selected card's edge is the brand
+  colour (a state, not a frame). Row rhythm inside: pill row 20 px, title
+  18 px lines, meta 16 px.
 - **WSI-19** **Density:** at 1600 × 1000 with both sidebars shown, the
   issues tab shows ≥ 8 whole cards without scrolling (today 9; keep it).
 
@@ -231,7 +236,9 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
   (`specs/Workspace-Index.md:54`, mono, the file part truncating from the
   left so the name and line stay visible), and one chip per citing milestone
   (`M5 · partially completed`). Nothing else.
-- **WSI-21** **Milestone chips** use words, not identifiers
+- **WSI-21** **Milestone chips** are `.chip-neutral`: a tonal fill with no
+  edge (the border rule: chips are fills; a card with four outlined chips
+  drew forty rings on a screen). They use words, not identifiers
   (`partially_completed` → `partially completed`), 10–11 px at ≥ 4.5:1,
   ≥ 20 px tall, the milestone's title and file in the tooltip; more than
   three chips collapse to `+N`.
@@ -302,7 +309,9 @@ specs/<file>.md:<line>`, the card text rendered as Markdown, **Milestones**
   (id, title, status in words; one line each, status next to the title, not
   pushed to the far edge of a wide sidebar), then the spec section.
 - **WSI-34** **The spec section** is a disclosure (`Spec section: <heading>
-(line N)`) that is **collapsed by default**, so the card's own text is not
+(line N)`) without a frame of its own inside the sidebar (no nested frame:
+  one hairline rule above it, as above an issue's text, and its body under
+  the summary) that is **collapsed by default**, so the card's own text is not
   read twice above the fold (today it is open and repeats the card verbatim
   under its own heading). Its `truncated` notice ("The section continues in
   the spec file.") is ≥ 12 px at ≥ 4.5:1.
@@ -403,7 +412,7 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
 
 - **WSI-73** **In the breadcrumb.** The selected workspace's two counters
   also show in its breadcrumb item ([top-bar.md](top-bar.md) TOP-60..TOP-63;
-  [WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed)),
+  [WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved)),
   the same component as WSI-48..WSI-53, asked for when the page shows the
   item. The operator, 2026-11-24 (verbatim): "I'd like to see a version where
   the issue counts and the areqs count are visibile right in the breadcrumps

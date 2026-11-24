@@ -148,6 +148,25 @@ describe('waiting and CPU', () => {
     expect(vm.responseStat()).toMatchObject({ kind: 'oldest', text: '12m' });
   });
 
+  it('shows no executor count when the summary read fails, and the rest of the strip', async () => {
+    // A server that refuses or lacks GET /api/v1/executors/summary (404, 401)
+    // and reports no fleet CPU: the strip draws without a count, no prompt.
+    const today = createStandInFleetPulseServices({ scenario: 'today' });
+    const vm = vmFor({
+      ...today,
+      executorCount: () =>
+        Promise.resolve<Feed<{ available: number; total: number }>>({
+          state: 'error',
+          message: 'HTTP 404',
+        }),
+    });
+    await settle();
+    expect(vm.activityState()).toBe('live');
+    expect(vm.executorCounts()).toBeNull();
+    expect(vm.executorLabel()).toBeNull();
+    expect(vm.stripLabel()).toContain('fleet CPU not reported');
+  });
+
   it('summarises the fleet CPU and counts the overloaded machines', async () => {
     const vm = vmFor(createStandInFleetPulseServices({ scenario: 'onTarget', cpu: 'overloaded' }));
     await settle();
