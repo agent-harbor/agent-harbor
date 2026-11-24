@@ -99,6 +99,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM17: Manager Conversations: Start, Settle, Hide, Summarize
 - [ ] FM18: WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router
 - [ ] FM19: TUI Home Parity
+- [ ] FM20: The Seed's Scripted Tool-Call Turns in the Proxy's Feed Stage
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -1886,3 +1887,39 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Snapshot at 160 and 100 columns: tree, conversation, changes pane; overlays below 120 columns; `A` on a proposed AREQ approves it through the REST mock.
       status: pending
       allowed_mocks: REST mock server of the TUI test harness
+
+** FM20: The Seed's Scripted Tool-Call Turns in the Proxy's Feed Stage
+   :PROPERTIES:
+   :status: in_progress
+   :executor: mgr-seed-proxy@agent-upgrades (high-mem-server)
+   :depends_on: FM21
+   :external_prereqs: dotfiles milestones/2026-11-24-Bridge-Manager.milestones.org#BRM5a
+   :complexity: medium
+   :END:
+
+   The seeded start, the proxy's side (operator, 2026-11-24; =specs/Manager-Agent.md= =FM-AREQ36=, =specs/Active-Proxy.md= § Journal-feed turns). Today the feed stage (=crates/llm-api-proxy/src/manager_feed.rs=) answers every turn of a baseline with the fixed reply. A baseline launched with a **seed script** is instead answered with the script's assistant turns, which carry Claude Code tool calls the real agent executes, one turn per request, until the script's hand-off turn; from then on the baseline is an ordinary one (its turns get the fixed reply), and its forks, the operator's conversation and every event fork, are forwarded upstream. The script format is defined by FM21 (the seeded launch, =mgr-seed-launch=; =ah_domain_types::manager_seed=), agreed 2026-11-24. The bridge plan is dotfiles =docs/manager-bridge.md= § 2.2 (BRM5a).
+
+*** Spec Changes
+    - =specs/Active-Proxy.md= (§ Journal-feed turns: the seed script, the step rule, failure and hand-off, the ledger records)
+    - =specs/Manager-Agent.md= (=FM-AREQ36= § The seeded start: a pointer to the proxy's rules)
+
+*** Deliverables
+    - [ ] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch.
+    - [ ] Scripted turns on the Anthropic Messages wire, streamed and not: text, then =tool_use= blocks with ids derived from their position (=toolu_ahseed_<step>_<call>=), so one script gives byte-identical turns; =stop_reason: tool_use=, zero usage, a =msg_agentharbor_seed_= id.
+    - [ ] The step is read from the request, never from a counter: the first main-loop turn gets step 1, and a turn whose last user message answers step k's calls gets step k+1, so a retried request gets the same answer. A step whose tool the request does not offer fails the seed.
+    - [ ] A step fails when any of its calls' results is an error or missing: the stage records it, never plays further steps, and refuses the baseline's later turns, so a session that believes something false is never handed off.
+    - [ ] The hand-off: after the last step's results, the script's text-only hand-off turn (=end_turn=) closes the tool loop; later baseline turns get the fixed reply, and the cache record's fed blocks are set to the seeded history.
+    - [ ] The script's =watches= are refused in v1 (a fork's watch is the monitor bootstrap's); playing a list as each fork's first turn is a follow-up if BRM10's watch set needs more than one reader.
+    - [ ] Ledger records in =synthesized-turns.jsonl=: =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed= (conversation, step, call, tool, a bounded error text, never file contents or credentials); the launcher waits on them.
+
+*** Verification
+    - test_name: e2e_claude_code_seed_reads_current_bytes_and_hands_off
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs
+      description: The real Claude Code through =ah claude --manager-feed= with a seed script: a scripted Read of a file the test rewrote just before the launch puts the new bytes in the session (its transcript's tool_result holds them, and nothing of S reached the mock); a fork of S then sends its first turn upstream, and its Edit of that file applies to the file on disk.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      negative_control: The same seed whose Read names a missing file records manager_seed_failed, forwards nothing and refuses the next turn
+    - test_name: seed script stage unit tests
+      file: crates/llm-api-proxy/src/manager_seed_tests.rs
+      description: Step selection from the request (first turn, step k results, retries, side requests), failure on an error or missing result or an absent tool or an interruption, hand-off then the fixed reply, strict id parsing, wire bytes stable and the stream reassembling to the JSON turn.
+      status: pending
