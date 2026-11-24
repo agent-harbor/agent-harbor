@@ -274,8 +274,9 @@ the actual surface the element sits on (the chrome surface
   (no hover, `cursor-not-allowed`).
 
 - **WUI-HF-5 Non-text contrast.** The boundary that identifies a control
-  (input outline, an unfilled button's border, a toggle/segmented control's
-  edge, a checkbox, a popup's edge against what it overlaps) and every focus
+  (input outline, an unfilled button's border, a toggle's track, a
+  segmented control's selected segment, a checkbox, a popup's edge against
+  what it overlaps) and every focus
   indicator reach ≥ 3:1 against the adjacent colour. Section dividers between
   regions are decorative and exempt — they stay subtle (TDP-AREQ23). Measured
   today: dark `--border-popup` #34476d on the chrome surface 1.87:1 (popup
@@ -285,6 +286,14 @@ the actual surface the element sits on (the chrome surface
   combination that a reviewer can see at a glance; a control boundary token
   around #5a6f9c (dark, ≥ 3.0:1 on every chrome surface) and #7f8a9c (light,
   ≥ 3.1:1) is the reference.
+- **WUI-HF-5a One boundary per separation** (the operator, 2026-11-24:
+  "too heavy on high-contrast borders … particularly bad when they are close
+  to each other, but not aligned"). The ≥ 3:1 edge of WUI-HF-5 is for
+  controls and popups only. Cards, panels, tables and section rules use the
+  structural hairline (`--border-default`, 1.2–1.7:1) or no border; chips,
+  tags, badges and key caps are fills. No nested or doubled frames; two
+  close parallel edges share one inset/gutter token or one of them goes.
+  The rule and the tokens are in [Design-System.md](Design-System.md#borders).
 - **WUI-HF-6 Colour is never the only signal.** Status, author, priority,
   active/idle, selection and error each pair colour with a shape, icon, text,
   weight or position. Colour-blind check: the dark and light status pairs

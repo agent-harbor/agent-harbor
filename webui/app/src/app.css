@@ -68,7 +68,12 @@
   --text-heading: #f7f5fd;
   --text-inverse: #05070d;
 
-  /* Borders — subtle but perceptible, content-first */
+  /* Borders: three tiers (Design-System.md, "Borders"; the operator,
+     2026-11-24: "too heavy on high-contrast borders"). --border-default
+     (`border-bdr`) is the structural hairline of cards, panels, tables and
+     section rules, 1.2-1.7:1 on the section and elevated fills; the control
+     edge (--border-interactive) and the popup edge (--border-popup) are the
+     >= 3:1 tiers. */
   --border-default: #243049;
   --border-subtle: #0c1220;
   --border-active: rgba(143, 245, 255, 0.5);
@@ -292,8 +297,9 @@
   --text-heading: #000000;
   --text-inverse: #ffffff;
 
-  /* Borders */
-  --border-default: #e2e8f0;
+  /* Borders: the structural hairline, >= 1.2:1 on the elevated card fill
+     (#e2e8f0 was 1.18:1, so a card on white lost its edge). */
+  --border-default: #d9dfe8;
   --border-subtle: #dcdcdc;
   --border-active: #0044ff;
 
@@ -1136,6 +1142,19 @@
     Manrope, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-headline: 'Space Grotesk', var(--font-manrope);
   --font-jetbrains-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
+
+  /* Shared insets and gutters (Design-System.md, "Insets and gutters"): two
+     edges that are close share one of these, so they align exactly.
+     - inset-panel: a side column's controls, lists, rules and tab bar from
+       the column edge (both sidebars): `p-inset-panel`, `px-inset-panel`;
+     - inset-card: a compact card's padding (AREQ, approval, session cards);
+     - gutter-page: a full-page route's side gutter (dashboard, settings,
+       portal, arena, leaderboard), tab bar and content alike;
+     - gutter-grid: every card or chip grid, rows and columns. */
+  --spacing-inset-panel: 0.5rem;
+  --spacing-inset-card: 0.625rem;
+  --spacing-gutter-page: 1.5rem;
+  --spacing-gutter-grid: 0.5rem;
 
   /* Semantic color tokens — values come from :root / :root.light and the
      :root[data-theme] blocks */
@@ -2287,14 +2306,16 @@ select option {
     margin: 0.25rem;
     border-top: 1px solid var(--border-subtle);
   }
-  /* A key cap (WUI-HF-2: 11 px mono in a 16 px box with a visible edge). */
+  /* A key cap (WUI-HF-2: 11 px mono in a 16 px box): a fill, no edge. It is
+     a label, not a control, and sits inside bordered fields (the search's
+     Ctrl K) and in rows of six (the status bar), where frames only add lines. */
   .kbd {
     display: inline-flex;
     align-items: center;
     min-height: 1rem;
     padding: 0 0.25rem;
-    border: 1px solid var(--border-interactive);
     border-radius: 0.25rem;
+    background-color: color-mix(in oklab, var(--text-primary) 9%, transparent);
     font-family: var(--font-jetbrains-mono);
     font-size: 0.6875rem;
     font-weight: 500;
@@ -2304,16 +2325,17 @@ select option {
   }
 
   /* The one segmented control (Share mode, history kind/origin, the centre
-     view switch, Milestones | Sessions): a framed track; the selected segment
-     is a brand-tinted fill with heading text and a brand edge, readable in
-     both themes. Selection comes from aria-pressed/-selected/-checked (or
+     view switch, Milestones | Sessions): an inset track with a hairline (not
+     the control edge: a strong track around a ringed segment drew two edges
+     3 px apart); the selected segment is a brand-tinted fill with heading
+     text and a brand edge, readable in both themes. Selection comes from aria-pressed/-selected/-checked (or
      data-selected on a segment that wraps two controls). */
   .segmented {
     display: inline-flex;
     align-items: stretch;
     gap: 2px;
     padding: 2px;
-    border: 1px solid var(--border-interactive);
+    border: 1px solid var(--border-default);
     border-radius: 0.5rem;
     background-color: var(--surface-inset);
   }
