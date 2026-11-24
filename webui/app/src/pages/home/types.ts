@@ -81,6 +81,13 @@ export interface Campaign {
   state: CampaignState;
   milestonesCompleted: number;
   milestonesTotal: number;
+  /**
+   * The plan's deliverable checkboxes, checked and in all (WHOME-AREQ8: the
+   * pie counts deliverables). Absent while the server does not send them:
+   * the pie then counts milestones.
+   */
+  deliverablesCompleted?: number;
+  deliverablesTotal?: number;
   currentMilestone: string | null;
   /** The plan's `:manager:` alias (`@fm-mgr`), not a session id. */
   manager: string | null;
@@ -117,8 +124,11 @@ export interface TreeSession {
   kind?: 'session' | 'fork' | 'observed';
   /** The handle the server sent, as sent (WSID-AREQ1); absent: none is shown. */
   handle?: { text: string; superseded: boolean };
-  /** Milestones done of the session's plan, when it works through one: its dot draws a pie. */
-  progress?: { completed: number; total: number };
+  /**
+   * Milestones done of the session's plan, when it works through one, and its
+   * deliverables checked when known: its dot draws a pie (WHOME-AREQ8).
+   */
+  progress?: { completed: number; total: number; deliverables?: { done: number; total: number } };
   /**
    * The workspace branch the session works on (`vcs.branch`), and its
    * repository (`vcs.repo_url`, or a plan's repo name): the sidebar groups

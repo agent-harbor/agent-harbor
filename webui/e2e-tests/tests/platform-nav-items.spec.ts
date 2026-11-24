@@ -22,8 +22,9 @@
  * items are hidden while the core nav (Dashboard, Usage, …) still renders.
  *
  * The capabilities + `/user/me` endpoints are served by in-test doubles
- * (`page.route`), the same harness M2's auth specs use. The portal sidebar is
- * `hidden md:block`, so these run on the desktop `browser-tests` project.
+ * (`page.route`), the same harness M2's auth specs use. The portal's nav is
+ * its section tab row in the app frame (it was a left sidebar until the
+ * operator's decision of 2026-11-24, specs/Design-System/WebUI/portal-and-admin.md).
  */
 
 import { test, expect, type Page } from '@playwright/test';
@@ -39,9 +40,9 @@ async function routeCapabilities(page: Page, caps: Record<string, unknown>): Pro
   });
 }
 
-/** The portal sidebar (desktop) — scope nav assertions to it. */
+/** The portal's section tabs (its nav) — scope nav assertions to them. */
 function sidebar(page: Page) {
-  return page.locator('aside nav');
+  return page.locator('[data-testid="section-tabs"]');
 }
 
 test.describe('e2e_platform_nav_items_visible', () => {

@@ -5543,6 +5543,8 @@ planned campaign or a live session. `200`:
           "state": "running",
           "milestonesCompleted": 7,
           "milestonesTotal": 19,
+          "deliverablesCompleted": 61,          // proposed (2026-11-24), not sent yet: checked
+          "deliverablesTotal": 118,             //   and all deliverable checkboxes of the plan
           "currentMilestone": "FM1",            // :current_milestone:, else the first not completed
           "manager": "@fm-mgr",                 // the plan's :manager:, or null
           "sessionIds": []                      // sessions working on its milestones
@@ -5552,6 +5554,13 @@ planned campaign or a live session. `200`:
   ]
 }
 ```
+
+`deliverablesCompleted` and `deliverablesTotal` are ☐ proposed (operator,
+2026-11-24: "We can count the deliverables for the circles"): the sidebar's
+pies count deliverables
+([WebUI-PRD.md → WHOME-AREQ8](../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)).
+The server does not send them yet; while a campaign lacks them the WebUI counts
+its milestones.
 
 Sessions under a campaign beyond `sessionIds` come from `GET /api/v1/sessions` as
 ux-home planned; every live session goes under its branch (no "Other sessions" group).
@@ -8292,6 +8301,13 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   A `scope=fleet` request against a server with no fleet returns the same shape
   with `scope: "local"`, not an error: asking a single-host server about its
   fleet is a reasonable question with a truthful one-machine answer.
+
+- ☐ Proposed 2026-11-24: `GET /api/v1/metrics/tokens/history?from=&to=&step=&scope=`
+  returns the activity frames' three numbers sampled every 15 s for the last
+  24 h, so the WebUI fleet pulse strip and the tray popup draw the hour before
+  they opened. Shape and rules:
+  [Fleet-Balance/Fleet-Summary.md → Data sources and gaps](../Fleet-Balance/Fleet-Summary.md#data-sources-and-gaps)
+  (G1). Not implemented: a client treats `404` as "no history".
 
 - Tracing: provision → run → delivery spans with session id.
 

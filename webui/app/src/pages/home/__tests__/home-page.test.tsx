@@ -160,8 +160,9 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
       if (!d) throw new Error('no dot yet');
       return d;
     });
-    // Manager UX: 9/19 + 12/16 = 21/35 milestones.
-    expect(pct(dot)).toBe(60);
+    // The pie counts deliverables (the operator, 2026-11-24): Manager UX has
+    // 71/132 + 58/70 = 129/202 checked (9/19 + 12/16 = 21/35 milestones).
+    expect(pct(dot)).toBe(64);
     expect(dot.querySelector('[data-testid="progress-dot-wedge"]')).not.toBeNull();
     expect(tree.querySelector('[data-testid="progress-fill"]')).toBeNull();
     expect(tree.querySelector('.milestone-progress-bar')).toBeNull();
@@ -171,7 +172,7 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
         '[data-block="initiative"][data-id="initiative:Manager UX"] [data-testid="campaign-progress-dot"]',
       ),
     ];
-    expect(campaignDots.map(pct)).toEqual([47, 75]);
+    expect(campaignDots.map(pct)).toEqual([54, 83]);
     expect(campaignDots.map(d => d.getAttribute('data-tone'))).toEqual(['running', 'running']);
     expect(tree.querySelector('[data-testid="tree-toggle"]')).toBeNull();
   });
@@ -396,12 +397,15 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
     setup({ conversationId: 'conv-areq-ledger' });
     fireEvent.click(await screen.findByTestId('home-conversation-settle'));
     expect((await screen.findByRole('alert')).textContent).toContain('proposal:areq-ledger-in-tui');
-    expect(
-      screen
-        .getByTestId('left-sidebar')
-        .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
-        ?.getAttribute('data-state'),
-    ).toBe('active');
+    // The tree may still be loading when the refusal shows: wait for the row.
+    await waitFor(() =>
+      expect(
+        screen
+          .getByTestId('left-sidebar')
+          .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
+          ?.getAttribute('data-state'),
+      ).toBe('active'),
+    );
   });
 
   it('marks an unread conversation read when it is opened', async () => {

@@ -900,7 +900,11 @@ other popup dialogs triggered from the top bar."
   For a page with no branch (a Manager conversation) the row holds only the
   switch.
 - **Milestones** shows the branch's milestone progress (the campaigns, their
-  milestones and states). This popup is the only place the sidebar's pages show
+  milestones and states), under an **Overall Progress** bar whose percentage
+  is the pie's (deliverables checked over all, else milestones; WHOME-AREQ8)
+  with both ratios under it, "9 of 19 deliverables · 0 of 3 milestones"
+  (operator, 2026-11-24: "We should probably print both milestones and
+  deliverable rations in tooltips and detailed progress popups."). This popup is the only place the sidebar's pages show
   milestone progress (no sidebar section, WHOME-AREQ2). **Sessions** shows the
   branch's sessions; choosing one opens it.
 - _Observed by:_ a component test (anchored, not full screen, the branch name

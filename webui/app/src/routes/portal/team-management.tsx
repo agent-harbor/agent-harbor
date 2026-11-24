@@ -35,7 +35,7 @@ function TeamManagementContent() {
       when={orgId()}
       fallback={
         <div class="mx-auto max-w-3xl px-4 py-8">
-          <h1 class="text-xl font-semibold text-heading">Teams</h1>
+          <h2 class="text-xl font-semibold text-heading">Teams</h2>
           <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
         </div>
       }

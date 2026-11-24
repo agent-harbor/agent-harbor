@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -53,5 +53,31 @@ describe('ModelsDropdown, the one agent picker', () => {
     setSelected([{ model: 'Claude sonnet 4 6', count: 3 }]);
     expect(screen.getByText('Sonnet 4.6')).toBeTruthy();
     expect(screen.queryByText('Opus 4.6')).toBeNull();
+  });
+
+  it("names the list rows' − and + like the chip's, by the display name", () => {
+    const onSelectionChange = vi.fn();
+    render(() => (
+      <ModelsDropdown
+        availableModels={['Claude opus 4 6', 'Claude sonnet 4 6']}
+        selectedModels={[{ model: 'Claude opus 4 6', count: 1 }]}
+        onSelectionChange={onSelectionChange}
+      />
+    ));
+    const chips = screen.getByRole('group', { name: 'Selected models' });
+    expect(within(chips).getByRole('button', { name: 'Fewer Opus 4.6 agents' })).toBeTruthy();
+    expect(within(chips).getByRole('button', { name: 'More Opus 4.6 agents' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open model list' }));
+    const list = screen.getByRole('listbox');
+    for (const name of ['Opus 4.6', 'Sonnet 4.6']) {
+      expect(within(list).getByRole('button', { name: `Fewer ${name} agents` })).toBeTruthy();
+      expect(within(list).getByRole('button', { name: `More ${name} agents` })).toBeTruthy();
+    }
+    fireEvent.click(within(list).getByRole('button', { name: 'More Sonnet 4.6 agents' }));
+    expect(onSelectionChange).toHaveBeenLastCalledWith([
+      { model: 'Claude opus 4 6', count: 1 },
+      { model: 'Claude sonnet 4 6', count: 1 },
+    ]);
   });
 });

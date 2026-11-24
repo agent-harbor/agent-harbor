@@ -32,7 +32,7 @@ export default function TenantsListPage() {
       <div class="space-y-6">
         {/* Page Header */}
         <div>
-          <h1 class="text-xl font-semibold text-heading">Tenants</h1>
+          <h2 class="text-xl font-semibold text-heading">Tenants</h2>
           <p class="mt-1 text-sm text-secondary">
             Manage tenant organizations and their configurations.
           </p>

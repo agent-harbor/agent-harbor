@@ -5,6 +5,8 @@
 
 import { expect, test } from '@playwright/test';
 
+import { ModelsDropdownDriver } from '../test-helpers/models-dropdown';
+
 const submittedPrompt = 'Validate the selected Codex executor path';
 
 test.describe('Model selection task payload', () => {
@@ -45,7 +47,7 @@ test.describe('Model selection task payload', () => {
 
     // TaskFeed requests a fresh durable collection on mount. Hold that exact
     // browser-side GET so the test can release a newly deserialized same-ID
-    // DraftTask while the public model combobox is actively open. The route
+    // DraftTask while the public model list is actively open. The route
     // does not alter the response and never touches the model control itself.
     await page.route('**/api/v1/drafts*', async route => {
       const requestUrl = new URL(route.request().url());
@@ -156,7 +158,8 @@ test.describe('Model selection task payload', () => {
     page.on('pageerror', error => browserErrors.push(error.message));
 
     const draftCard = page.locator(`#draft-task-${draftId}`);
-    const modelSelector = draftCard.locator('[data-testid="model-selector"]');
+    const models = new ModelsDropdownDriver(draftCard);
+    const modelSelector = models.root;
 
     await expect(draftCard).toHaveCount(1);
     await expect(
@@ -199,22 +202,16 @@ test.describe('Model selection task payload', () => {
       'Repository: No repository',
     );
 
-    const modelInput = modelSelector.getByRole('combobox', { name: 'Models', exact: true });
-    await expect(modelInput).toBeVisible();
-    await modelInput.fill('Codex latest');
+    // The agent "Codex latest" is listed by its display name, "Codex".
+    await expect(models.toggle).toBeVisible();
+    await models.open();
+    await models.filter.fill('Codex latest');
 
-    const codexOption = page
-      .getByRole('option', {
-        name: 'Codex latest Decrease Codex latest instances 0 Increment Codex latest instances',
-        exact: true,
-      })
-      .filter({ visible: true });
-    await expect(codexOption).toHaveCount(1);
+    const codexOption = models.option('Codex');
+    await expect(models.options).toHaveCount(1);
     await expect(codexOption).toBeVisible();
-    const increment = codexOption.getByRole('button', {
-      name: 'Increment Codex latest instances',
-      exact: true,
-    });
+    await expect(models.count(codexOption)).toHaveText('0');
+    const increment = models.optionIncrement(codexOption);
     await expect(increment).toBeVisible();
 
     const originalCard = await draftCard.elementHandle();
@@ -252,8 +249,9 @@ test.describe('Model selection task payload', () => {
     expect(
       await modelSelector.evaluate((current, original) => current === original, originalSelector!),
     ).toBe(true);
-    await expect(modelInput).toBeFocused();
-    await expect(modelInput).toHaveAttribute('aria-expanded', 'true');
+    await expect(models.filter).toBeFocused();
+    await expect(models.filter).toHaveValue('Codex latest');
+    await expect(models.toggle).toHaveAttribute('aria-expanded', 'true');
     await expect(codexOption).toBeVisible();
     await expect(increment).toBeVisible();
 
@@ -282,14 +280,12 @@ test.describe('Model selection task payload', () => {
     });
     await increment.click();
 
-    await expect(
-      modelSelector.getByRole('button', { name: 'Remove Codex latest', exact: true }),
-    ).toBeVisible();
-    await expect(modelSelector.getByText('×1', { exact: true })).toBeVisible();
+    await expect(models.chips).toHaveCount(1);
+    await expect(models.chipRemove('Codex')).toBeVisible();
+    await expect(models.count(models.chip('Codex'))).toHaveText('1');
     expect((await selectionSaveResponse).status()).toBe(200);
     expect(selectionUpdates).toEqual([expectedSelectionUpdate]);
-    await modelInput.press('Escape');
-    await expect(modelInput).toHaveAttribute('aria-expanded', 'false');
+    await models.close();
 
     // A badge is not sufficient proof: submission is enabled only after the
     // connected DraftCardState has received the same selection.
@@ -542,19 +538,12 @@ test.describe('Draft prompt post-create refresh', () => {
       ).toBeVisible();
       await expect(promptInput).toHaveValue(localPrompt);
 
-      const modelSelector = draftCard.locator('[data-testid="model-selector"]');
-      const modelInput = modelSelector.getByRole('combobox', { name: 'Models', exact: true });
-      await modelInput.fill('Codex latest');
-      const codexOption = page
-        .getByRole('option', {
-          name: 'Codex latest Decrease Codex latest instances 0 Increment Codex latest instances',
-          exact: true,
-        })
-        .filter({ visible: true });
-      const increment = codexOption.getByRole('button', {
-        name: 'Increment Codex latest instances',
-        exact: true,
-      });
+      const models = new ModelsDropdownDriver(draftCard);
+      await models.open();
+      await models.filter.fill('Codex latest');
+      const codexOption = models.option('Codex');
+      await expect(models.options).toHaveCount(1);
+      const increment = models.optionIncrement(codexOption);
       await expect(increment).toBeVisible();
 
       const expectedSelectionUpdate = {
@@ -575,7 +564,8 @@ test.describe('Draft prompt post-create refresh', () => {
       await increment.click();
       expect((await selectionSaveResponse).status()).toBe(200);
       expect(draftUpdates).toEqual([expectedPromptUpdate, expectedSelectionUpdate]);
-      await modelInput.press('Escape');
+      await expect(models.count(models.chip('Codex'))).toHaveText('1');
+      await models.close();
 
       const submit = draftCard.getByRole('button', { name: 'Create task', exact: true });
       await expect(submit).toBeEnabled();

@@ -1,6 +1,6 @@
 ---
 status: Approved
-last_updated: 2026-11-09
+last_updated: 2026-11-24
 ---
 
 # Fleet Popup
@@ -9,6 +9,15 @@ last_updated: 2026-11-09
 > [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup) and
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
+>
+> ☐ **Amended (proposed 2026-11-24, awaiting the operator).** This popup
+> becomes one presentation of the [fleet summary](Fleet-Summary.md), which
+> now owns the content (vital signs, balance, fleet rows, remedies, the
+> per-factor drill-downs) and its data feed; the WebUI's fleet pulse strip
+> and dialog are the other. The operator, 2026-11-24: "BTW, what I'm
+> describing here shuold be specified once in the spec and it should govern
+> both the tray icon popup and this popup." The approved text below is kept;
+> the amended passages are marked _Amended 2026-11-24_.
 
 ## Summary
 
@@ -21,6 +30,11 @@ waste, and what to do about it. It shows the [balance](Balance-Model.md), the
 fleet's vital statistics, and at most two [remedies](Remedies.md). It is a
 glance surface, not a dashboard. Every row links to the page of the app that
 owns the detail.
+
+_Amended 2026-11-24:_ what the popup shows is defined by
+[Fleet-Summary.md → Content](Fleet-Summary.md#content); this document keeps
+the popup's window, layout, platform behaviour and footprint. Where the two
+differ, Fleet-Summary.md's content and this document's presentation hold.
 
 ## Opening and closing
 
@@ -94,6 +108,11 @@ The same numbers as the tooltip, with the same scope rules and the same
 ([Agent-Harbor-GUI.md → Fleet scope](../Agent-Harbor-GUI.md#fleet-scope)). The
 popup and the icon never disagree.
 
+_Amended 2026-11-24:_ under the header line, a 24 px sparkline of the last
+hour's burn rate with the target dashed
+([Fleet-Summary.md → Vital signs](Fleet-Summary.md#vital-signs)), from the
+frames the Background Process receives while the popup is open.
+
 ### Balance
 
 - **Headline.** It names the state of the pool `any` from the
@@ -107,6 +126,11 @@ popup and the icon never disagree.
   is drawn light. Bars of equal length are chosen over a triangle or radar
   chart because lengths on a common axis can be compared at a glance, and the
   slack reads directly as the part past the rule.
+- _Amended 2026-11-24:_ **Factors drill down.** Each bar is a control
+  (Tab, Enter): it opens the app on the fleet dialog's drill-down for that
+  factor (`agent-harbor://fleet/<factor>`,
+  [Fleet-Summary.md → Drill-downs](Fleet-Summary.md#drill-downs)), whose
+  plots need more room than this window. The popup closes after it opens.
 - **Other pools.** One line per other pool in deficit, worst first, up to two,
   each linking to the WebUI capacity panel filtered to that pool.
 - **Perishable surplus.** The largest
@@ -141,6 +165,11 @@ Open Agent Harbor, Account limits, and Health
 ([Agent-Harbor-GUI.md → Health Page](../Agent-Harbor-GUI.md#health-page-proposed)).
 
 ## Data feed
+
+_Amended 2026-11-24:_ the reads, their sources and the backend gaps are
+listed once in [Fleet-Summary.md → Data sources and gaps](Fleet-Summary.md#data-sources-and-gaps);
+the rules below (local daemon only, subscribe while open, never wake the
+daemon) still govern the popup.
 
 - The daemon serves the balance on its local loopback API, as it does for the
   tray: `GET /api/v1/fleet/balance` and its `balance` SSE event. It aggregates
@@ -181,6 +210,10 @@ Process's resident memory stays within its budget when the popup is not used
   the headline, and perishable surplus carries a warning glyph.
 
 ## Other surfaces
+
+_Amended 2026-11-24:_ the WebUI's fleet pulse strip (the left sidebar's top
+row) and its fleet dialog present the same summary
+([Fleet-Summary.md → WebUI presentation](Fleet-Summary.md#webui-presentation)).
 
 The WebUI capacity panel
 ([Fleet-Capacity.md → Surfaces](../Fleet-Capacity.md#surfaces)) shows the same
