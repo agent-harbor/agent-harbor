@@ -726,6 +726,15 @@ fn read_request(stream: &UnixStream) -> Result<ControlRequest, String> {
     if peer != own {
         return Err("the background control endpoint serves only its own user".to_string());
     }
+    // A socket `accept`ed from a non-blocking listener is itself non-blocking
+    // on macOS and the BSDs (Linux resets the flag): without this, a request
+    // that has not arrived by the time the read starts fails with `EAGAIN`
+    // and a valid command is refused, at random. The read is bounded by the
+    // timeout below instead.
+    // https://man.freebsd.org/cgi/man.cgi?query=accept&sektion=2
+    stream
+        .set_nonblocking(false)
+        .map_err(|error| format!("the connection could not be made blocking: {error}"))?;
     let _ = stream.set_read_timeout(Some(READ_DEADLINE));
     let mut reader = BufReader::new(stream.take(MAX_REQUEST_BYTES));
     let mut line = String::new();
@@ -1008,15 +1017,47 @@ mod tests {
         });
         let _endpoint = ControlEndpoint::bind_in(socket.parent().expect("dir"), session, handler)
             .expect("bind in the directory the path names");
-        assert!(matches!(
-            request(&socket, ControlOp::ListBackground {}).expect("answered"),
-            ControlAnswer::Background { .. }
-        ));
+        let answer = request(&socket, ControlOp::ListBackground {});
+        assert!(
+            matches!(answer, Ok(ControlAnswer::Background { .. })),
+            "{answer:?}"
+        );
         // A shallow state base keeps the documented location.
         let shallow = Path::new("/s/run/background");
         assert_eq!(
             socket_path_with(shallow, short.path(), "ses_a"),
             Some(shallow.join("ses_a.sock"))
+        );
+    }
+
+    /// A request that arrives after the endpoint has accepted the connection
+    /// is still read. On macOS an accepted socket inherits the listener's
+    /// `O_NONBLOCK`, so a read that started before the bytes arrived failed
+    /// with `EAGAIN` and the command was refused.
+    #[test]
+    fn a_request_sent_after_the_connection_is_accepted_is_answered() {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::tempdir().expect("scratch");
+        let handler = Arc::new(Recorded {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let endpoint = ControlEndpoint::bind_in(dir.path(), "ses_late", handler).expect("bind");
+        let mut stream = UnixStream::connect(endpoint.socket_path()).expect("connect");
+        // Long enough for the accept loop to take the connection and start
+        // reading before there is anything to read.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut line = serde_json::to_vec(&ControlRequest::new(ControlOp::ListBackground {}))
+            .expect("serialize");
+        line.push(b'\n');
+        stream.write_all(&line).expect("send");
+        let mut answer = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut answer)
+            .expect("read the answer");
+        let response: ControlResponse = serde_json::from_str(answer.trim_end()).expect("response");
+        assert!(
+            matches!(response.answer, ControlAnswer::Background { .. }),
+            "{response:?}"
         );
     }
 
