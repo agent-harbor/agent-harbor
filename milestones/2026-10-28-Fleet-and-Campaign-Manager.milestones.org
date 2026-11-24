@@ -1890,7 +1890,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM24: Sessions Consent to the Manager from the CLI (Bridge Manager BRM6)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
+   :landed: 50fcc5ded9 (Merge mgr-consent-brm6 (0e22550ad75d); feature commit 0b6473c078), 2026-11-24; rides pin 25
    :executor: mgr-consent@agent-upgrades (high-mem-server)
    :depends_on: inbox7's POST /api/v1/sessions manager block (9e9d7b0ff1)
    :complexity: small
@@ -1912,16 +1913,16 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - test_name: direct_launch_carries_its_manager_consent_to_the_hub
       file: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs
       description: A real =ah claude --detach= with =--auto-answer questions --auto-answer-timing earliest= stores the block on its row on the host and on the hub; a launch without consent stores none in either place.
-      status: pending
+      status: passing
       allowed_mocks: the fake agent behind AH_CLAUDE_BINARY (the suite's own)
     - test_name: a_launch_records_a_manager_block_only_when_it_consents
       file: crates/ah-cli/src/auto_answer.rs
       description: The block's JSON equals a task's; the launcher default, =none= and the empty set give no block; the default timing is left out.
-      status: pending
+      status: passing
     - test_name: database_store_get_session_reads_the_rows_manager_consent_over_the_cache
       file: crates/ah-rest-server/src/models.rs
       description: A block written to a cached session's row is the one the store answers.
-      status: pending
+      status: passing
     - The Manager answering a consenting session's native-TUI question and refusing a non-consenting one's, end to end, rides on inbox7's =manager_full_loop_e2e.rs= cases 2-3, which are ignored until a headless passthrough recording runs the question pipe (=issues/2026-11-24-a-headless-passthrough-recording-runs-no-native-tui-question-pipe.org=); the scheduler-level cases are =evaluation_scheduler_rest.rs=.
 ||||||| 3239f5a8ea
 
