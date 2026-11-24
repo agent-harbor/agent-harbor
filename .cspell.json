@@ -2284,6 +2284,7 @@
     "pdpe",
     "peekable",
     "PEERCRED",
+    "PEEREPID",
     "PEERPID",
     "PEERPIDFD",
     "PEERTOKEN",
