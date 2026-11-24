@@ -795,6 +795,19 @@
   --content-prose-line: 1.55;
   --content-code-size: 12.5px;
   --content-code-line: 1.5;
+  /* The centre column's cap (task-details.md 3.1, TDP-11: C 760–860 at 1920). */
+  --center-column-max: 860px;
+}
+
+/* One centred column for the task page's centre (TDP-11): questions, the
+   feed (rows, avatars and the sticky band together) and the composer share
+   it. The box (fill, borders, scrollbar) keeps the full width; only its
+   content is centred, by padding. `--center-column-pad` is the box's own
+   inline padding at narrow widths. */
+.center-column {
+  padding-inline: calc(
+    max(0px, (100% - var(--center-column-max)) / 2) + var(--center-column-pad, 0px)
+  );
 }
 
 /* =============================================================================

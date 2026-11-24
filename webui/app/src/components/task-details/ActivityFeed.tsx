@@ -802,7 +802,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
     >
       <div
         ref={setScroller}
-        class="min-h-0 flex-1 overflow-y-auto text-primary"
+        class="center-column min-h-0 flex-1 overflow-y-auto text-primary"
         data-testid="activity-timeline-scroll-container"
         data-activity-feed
         role="feed"

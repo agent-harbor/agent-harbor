@@ -8,7 +8,7 @@
  * (within the scroller's `scroll-padding-top`, the 32 px band + 4) is
  * shown collapsed: the bubble's geometry (its left and right edges, the
  * avatar on the right in the avatar column), tint and edge, the name, one
- * ellipsized line, its time; 32 px in all, a soft fade below it. While any
+ * ellipsized line, its time; 32 px in all, an opaque edge below it. While any
  * part of the message itself is still visible below the band no copy is
  * shown; the next human message reaching the top replaces it (sticky
  * section headers). A click or Enter scrolls to the message (smooth unless
@@ -31,11 +31,13 @@ import type { Expansion } from './expansion.js';
 
 /** The bar's band at the top of the scroller, px (≤ 32, FST-B-30). */
 export const STICKY_ZONE = 32;
+/** The band's opaque edge below the bubble: 8 px and a 1 px hairline (sticky-message.css). */
+const STICKY_EDGE = 9;
 /**
  * The scroller's `scroll-padding-top`: a jump puts a row's top 4 px under
- * the band. A human row whose top is within it counts as at the top.
+ * the band and its edge. A human row whose top is within it counts as at the top.
  */
-const SCROLL_PAD = STICKY_ZONE + 4;
+const SCROLL_PAD = STICKY_ZONE + STICKY_EDGE + 4;
 /** The cross-fade (≤ 120 ms, FST-B-30). */
 const FADE_MS = 120;
 

@@ -10,7 +10,7 @@
  * start (12 px in), right at a drawn avatar's float (--af-sticky-reserve: the
  * 24 px avatar + 8 px gap, FST-B-34/36), the avatar at the x of every
  * drawn avatar.
- * A 12 px fade below the band softens the row scrolling under it. Tokens
+ * An 8 px opaque edge and a hairline below the band cut the row under it. Tokens
  * only.
  */
 
@@ -57,15 +57,20 @@
   transition: background-color var(--af-d-fade, 120ms) ease-out;
 }
 
-/* The row scrolling under the band fades out instead of peeking as a half line. */
+/*
+ * The band's opaque edge: 8 px more of the surface below the bubble, closed
+ * by a hairline, so the row scrolling under it is cut cleanly instead of
+ * peeking out as a half-faded line.
+ */
 .af-sticky-bar::after {
   content: '';
   position: absolute;
   top: 100%;
   left: 0;
   right: 0;
-  height: 12px;
-  background: linear-gradient(var(--surface-section), transparent);
+  height: 8px;
+  background: var(--surface-section);
+  border-bottom: 1px solid var(--border-subtle);
   pointer-events: none;
 }
 
