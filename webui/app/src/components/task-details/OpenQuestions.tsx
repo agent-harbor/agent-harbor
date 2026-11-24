@@ -49,7 +49,7 @@ export function OpenQuestions(props: OpenQuestionsProps): JSX.Element {
           <>
             <Show when={props.error?.id === item().id}>
               <p
-                class="m-0 border-b border-l-[3px] border-b-bdr-subtle border-l-status-error px-4 py-2 text-xs text-status-error-text"
+                class="m-0 border-b border-b-bdr-subtle bg-status-error-bg px-4 py-2 text-xs text-status-error-text"
                 role="alert"
                 data-testid="feedback-request-error"
               >

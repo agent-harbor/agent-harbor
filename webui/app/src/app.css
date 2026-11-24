@@ -2292,17 +2292,19 @@ select option {
     background-color: color-mix(in oklab, var(--text-primary) 9%, transparent);
     outline: none;
   }
-  /* The keyboard highlight differs from pointer hover: a leading brand bar. */
+  /* The keyboard highlight differs from pointer hover: a 1 px brand outline
+     round the filled row (no left-edge bar: Design-System.md, "No left-edge
+     accent bars"). */
   .popup-item[data-highlighted],
   .popup-item:focus-visible {
-    box-shadow: inset 2px 0 0 var(--brand-primary);
+    box-shadow: inset 0 0 0 1px var(--brand-primary);
   }
   .popup-item:is(:disabled, [aria-disabled='true']) {
     color: var(--text-muted);
     cursor: not-allowed;
   }
   /* A row of an item and its trailing links (the workspace switcher's
-     counters): the item's fill and keyboard bar span the whole row. */
+     counters): the item's fill and keyboard outline span the whole row. */
   .popup-row {
     display: flex;
     align-items: center;
@@ -2323,7 +2325,7 @@ select option {
     background-color: color-mix(in oklab, var(--text-primary) 9%, transparent);
   }
   .popup-row:has(> .popup-item:is([data-highlighted], :focus-visible)) {
-    box-shadow: inset 2px 0 0 var(--brand-primary);
+    box-shadow: inset 0 0 0 1px var(--brand-primary);
   }
   .popup-row > .popup-item {
     flex: 1;

@@ -697,24 +697,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           aria-label="Center panel view"
           data-testid="center-view-tabs"
         >
-          {/* GUI and its GUI style (activity-feed-gui.md FST-B-25): the box beside
-              "GUI" opens the style menu; "GUI" itself switches views. */}
+          {/* GUI and its GUI style (activity-feed-gui.md FST-B-25), `[[E] GUI]`:
+              the style box in front of "GUI" opens the style menu; "GUI"
+              itself switches views. */}
           <span
             class={`${CENTER_TAB_CLASS} gap-0 p-0`}
             data-selected={centerView() === 'activity'}
             role="presentation"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={centerView() === 'activity'}
-              data-testid="center-view-tab-activity"
-              title="GUI: the conversation and the agent's activity, rendered"
-              onClick={() => switchCenterView('activity')}
-              class="self-stretch py-0.5 pl-2.5 pr-1"
-            >
-              GUI
-            </button>
             <GuiStyleMenuButton
               level={verbosity()}
               saved={savedVerbosity()}
@@ -726,6 +716,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               guiShown={centerView() === 'activity'}
               onShowGui={() => switchCenterView('activity')}
             />
+            <button
+              type="button"
+              role="tab"
+              aria-selected={centerView() === 'activity'}
+              data-testid="center-view-tab-activity"
+              title="GUI: the conversation and the agent's activity, rendered"
+              onClick={() => switchCenterView('activity')}
+              class="self-stretch py-0.5 pl-1 pr-2.5"
+            >
+              GUI
+            </button>
           </span>
           <button
             type="button"

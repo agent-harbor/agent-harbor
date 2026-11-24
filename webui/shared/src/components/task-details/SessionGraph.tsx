@@ -88,7 +88,7 @@ function SessionRow(props: { row: GraphRow; onNavigate: (id: string) => void }):
   const isRunning = () => r.status === 'running';
 
   // The shared popup row (.popup-item: 13 px sans, the hover fill; the current
-  // session is aria-current, with a leading brand bar), indented by the tree.
+  // session is aria-current, with the selected fill), indented by the tree.
   return (
     <button
       onClick={() => props.onNavigate(r.segmentIds?.[r.segmentIds.length - 1] ?? r.sessionId ?? '')}
@@ -102,11 +102,6 @@ function SessionRow(props: { row: GraphRow; onNavigate: (id: string) => void }):
       title={`${r.name} (${r.status ?? 'unknown'})${r.isMerge ? ` — merges: ${r.mergeParentNames?.join(', ')}` : ''}`}
       data-testid={`graph-node-${r.sessionId}`}
     >
-      {/* Current session indicator — left accent bar */}
-      {r.isCurrent && (
-        <span class="absolute left-0 top-1 bottom-1 w-[3px] rounded-r bg-brand-primary" />
-      )}
-
       {/* Spine rail — always visible for continuity */}
       <span class="absolute top-0 bottom-0 w-px bg-bdr-subtle" style={{ left: `${SPINE_X}px` }} />
 

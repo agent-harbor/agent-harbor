@@ -24,8 +24,8 @@
  *    Cyan and Figma Clean; operators are told apart by hue AND lightness
  *    tier, since five chromatic hues do not fit 235..350 at one lightness;
  *  - the sub-agent is desaturated (a greyed violet): it always carries its
- *    own model mark and a dashed rail, which frees the violet band for
- *    operators.
+ *    own model mark and its indented strip under the neutral guide (no
+ *    coloured rail), which frees the violet band for operators.
  * Operators take index fnv1a(id) % 4 (the next free one on a collision),
  * so the first four operators of a session use 0..3; 4..7 only serve a
  * fifth operator and up (feed-items.ts).

@@ -213,14 +213,13 @@ Top workflows:
   themes) without moving anything; a hovered or focused row never
   re-orders (WHOME-AREQ2 stability).
 - **LSB-20** **Selected** (`aria-current="page"`, the route's session,
-  TDP-AREQ13): identifiable at a glance by a cue of ≥ 3:1 against the
-  sidebar, e.g. a 2–3 px brand bar on the row's left edge or a clearly
-  stepped fill, plus primary-coloured title. Today's `brand/30` border
-  (2.4:1 dark, 1.4:1 light) on `--surface-hover` (1.15:1) is too weak.
-  Fails.
+  TDP-AREQ13): identifiable at a glance by a brand-tinted fill edged all
+  round by a 1 px brand outline (≥ 3:1 against the sidebar) plus
+  heading-coloured title, never a bar on the row's left edge
+  (Design-System.md, "Borders", rule 7).
 - **LSB-21** **Holds the selection** (a collapsed row whose hidden sub-tree
-  holds the selected session): a lighter version of the selected cue
-  (outline or hollow bar), visibly different from both selected and rest
+  holds the selected session): a lighter version of the selected cue (a
+  fainter brand tint, no outline, no bar), visibly different from both selected and rest
   (`components-workspacesidebar--collapsed-sub-tree`).
 - **LSB-22** **History rows:** pie (done tone) or a chat marker (filled
   brand dot for chats), the title (mono), and the relative date at the end

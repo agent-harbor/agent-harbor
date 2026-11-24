@@ -176,10 +176,11 @@ Its default is Compact (default; the operator may revise).
 | Full      | technical events inline as quiet rows; full outputs                                                                                                                                                                      |
 
 - **Where the knob is.**
-  - In the WebUI, the knob is the `[GUI [E]]` control: a tinted box with
-    the style's initial nested in the view switch's **GUI** choice, which
+  - In the WebUI, the knob is the `[[E] GUI]` control: a tinted box with
+    the style's initial nested in the view switch's **GUI** choice, in
+    front of the label, which
     opens the GUI style menu
-    ([Executive-Turn-Summary.md → ETS-AREQ2](Executive-Turn-Summary.md#ets-areq2-the-gui-e-control)).
+    ([Executive-Turn-Summary.md → ETS-AREQ2](Executive-Turn-Summary.md#ets-areq2-the-e-gui-control)).
     It replaces the level glyph of the operator's 2026-11-21 amendment ("I
     think the verbosity picker can be shown as a popup menu that can be
     opened by clicking at appropriate control/symbol within the GUI
