@@ -19,6 +19,7 @@ import {
   groupExecutorsByOs,
   getRoleLabel,
 } from '~/viewmodel/account-menu-vm';
+import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { ChannelOnboardingWizard } from './ChannelOnboardingWizard';
 
 // =============================================================================
@@ -195,7 +196,7 @@ export function AccountMenu(props: AccountMenuProps) {
           stretching flex parent would push the menu down), so the menu opens
           4 px under it, end-aligned (POP-11). */}
       <button
-        class="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 aria-expanded:bg-brand/15 aria-expanded:text-heading"
+        class={`flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm ${barIconToneClass(isOpen())}`}
         onClick={() => setIsOpen(v => !v)}
         aria-expanded={isOpen()}
         aria-haspopup="menu"

@@ -15,6 +15,7 @@ import { createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js'
 import type { SessionInfo, SessionGraphData } from '../../viewmodel/session-breadcrumbs-vm.js';
 import { SessionGraph } from './SessionGraph.js';
 import { AgentAvatar } from './AgentAvatar.js';
+import { BAR_ICON_TONE_CLASS } from './bar-icon-button.js';
 import { ROLE_LABEL, type ActiveAgent } from './agent-roles.js';
 
 // =============================================================================
@@ -217,7 +218,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                           : 'text-xs text-secondary'
                       }
                       hover:bg-surface-hover cursor-pointer aria-expanded:bg-brand/15
-                      focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60
+                      ${BAR_ICON_TONE_CLASS}
                     `}
                     title={SESSIONS_OF_THIS_TASK}
                     aria-label={`${session.name}: ${SESSIONS_OF_THIS_TASK.toLowerCase()}`}
