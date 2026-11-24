@@ -316,7 +316,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
         fixed inset-0 z-50
         flex items-start justify-center
         pt-20
-        bg-black/50 backdrop-blur-sm
+        modal-backdrop
       `}
       onClick={() => props.onClose()}
       data-testid="conversation-search-overlay"
