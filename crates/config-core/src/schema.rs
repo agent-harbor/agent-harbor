@@ -250,6 +250,16 @@ pub struct SchemaRoot {
     #[schemars(with = "ah_config_types::repository_fetcher::RepositoryFetcherConfig")]
     pub repository_fetcher: Option<ah_config_types::repository_fetcher::RepositoryFetcherConfig>,
 
+    /// `[badges]`: the periodic git merge detector of the daemon
+    /// (`specs/Configuration.md` § "`[badges]` Section", badge M6). Both keys
+    /// are security-critical (`TrustedScopesOnly`), and the daemon reads the
+    /// section only from the system, managed and user files; see
+    /// `ah_config_types::badges`. The section's own schema (not
+    /// `anyOf [section, null]`), so a misspelled key is reported by name.
+    #[serde(default)]
+    #[schemars(with = "ah_config_types::badges::BadgesConfig")]
+    pub badges: Option<ah_config_types::badges::BadgesConfig>,
+
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.
     /// See `specs/Plugin-Framework.md`.

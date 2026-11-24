@@ -2,6 +2,30 @@
   "$schema": "https://json-schema.org/draft/2019-09/schema",
   "description": "The root configuration schema",
   "properties": {
+    "badges": {
+      "additionalProperties": false,
+      "description": "Minimal badges section for schema generation (mirrors `ah_config_types::badges::BadgesConfig`, field for field and with the same descriptions). Both keys are security-critical (`TrustedScopesOnly`).",
+      "properties": {
+        "merge-detector-interval": {
+          "description": "How often the periodic merge detector folds its candidates again, runs a full pass and retries undelivered observations; at least 10s (default 1m). A fetch that moves a watched remote is judged at once.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merge-detector-lookback": {
+          "description": "The oldest request the periodic merge detector watches, by when a session first opened it; positive and at most 90d (default 90d).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "breakage-reports": {
       "additionalProperties": false,
       "description": "Minimal breakage reports section for schema generation (mirrors `ah_config_types::breakage_reports::BreakageReportsConfig`). Every key is security-critical: a repository scope may turn reporting off, never on, and its endpoint is ignored.",
