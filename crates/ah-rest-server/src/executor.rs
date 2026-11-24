@@ -1919,7 +1919,11 @@ fn rest_provider_credential_transport(
         // ZCode reads no key variable (its endpoint and key live in
         // `provider_config.json`, which the adapter writes); its REST launch
         // contract arrives with the ZCode campaign's M19.
+        // MiniMax Code's endpoint and key live in `config.yaml`, which the
+        // adapter writes; its REST launch contract arrives with its campaign's
+        // M19.
         AgentSoftware::Zcode
+        | AgentSoftware::MinimaxCode
         | AgentSoftware::Cursor
         | AgentSoftware::Antigravity
         | AgentSoftware::Acp
