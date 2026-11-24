@@ -260,8 +260,33 @@ if [ -e "$GIT_DIR/move-to" ]; then
   env -u GIT_QUARANTINE_PATH git update-ref refs/heads/agents "$(cat "$GIT_DIR/move-to")" || exit 1
   rm -f "$GIT_DIR/move-to"
 fi
+# `reject` holds how many more pushes of agents the remote refuses after the
+# pre-push hooks passed, as GitHub did on 2026-11-24 ("[remote rejected] (failed)").
+if [ -e "$GIT_DIR/reject" ]; then
+  left=$(cat "$GIT_DIR/reject")
+  if [ "$left" -gt 0 ]; then
+    echo $((left - 1)) > "$GIT_DIR/reject"
+    echo "internal server error" >&2
+    exit 1
+  fi
+fi
 exit 0
 """
+
+#: The end of the gate log of 2026-11-24 (20261124T065025Z-a88b843be192): every
+#: hook passed and the check said OK, then GitHub refused the update.
+REMOTE_REJECTION = (
+    "repro check: mode=pre-push project=agent-harbor branch=landing-queue-host\n"
+    "repro check: OK\n"
+    "repro hooks: pre-push above was produced by /nix/store/b46a-reprobuild-0.2.31/bin/.reprobuild-wrapped (resolved from installing-build).\n"
+    "remote: \n"
+    "remote: GitHub found 725 vulnerabilities on agent-harbor/agent-harbor's default branch (24 critical, 310 high).\n"
+    "remote: \n"
+    "error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'\n"
+    "To https://github.com/agent-harbor/agent-harbor\n"
+    "!\ta88b843be192da66c7acdfccd1d85f8547f54c60:refs/heads/agents\t[remote rejected] (failed)\n"
+    "Done\n"
+)
 
 
 class Harness:
@@ -1409,8 +1434,44 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNone(self.bounce("one", one))
         self.assertEqual(q.suspect, 0, "not a candidate's red")
         self.assertEqual(q.state["queue_error"]["codes"], ["hook_contract_mismatch"])
+        self.assertEqual(len(self.gate_log()), 1, "only a push the remote rejected is pushed again at once")
         [alert] = self.sent("ops-host:ops@mgr")
         self.assertIn("hooks ensure --vcs", alert, "the alert carries the dispatcher's own remedy")
+
+    def test_a_push_the_remote_rejected_once_is_pushed_again_not_bounced(self) -> None:
+        """2026-11-24: GitHub refused the queue's push of a88b843be192 with
+        "[remote rejected] (failed)" after every hook passed, while agents
+        stayed put; the queue bounced m12c-account-stories as red."""
+
+        (self.origin / "reject").write_text("1")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertIsNone(self.bounce("one", one), "a remote rejection is no red")
+        self.assertEqual(self.landed_snapshots(self.base), [one], "the same tip is pushed again and lands")
+        self.assertEqual(q.metrics["landing_push_rejections_total"], 1)
+        self.assertEqual(q.metrics["landing_lost_races_total"], 0)
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEqual(self.sent("ops-host:ops@mgr"), [], "a rejection the retry cured alerts no one")
+        self.assertEveryTipGated()
+
+    def test_a_push_the_remote_keeps_rejecting_is_a_queue_error(self) -> None:
+        (self.origin / "reject").write_text("99")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertIsNone(self.bounce("one", one))
+        self.assertEqual(self.agents(), self.base)
+        self.assertEqual(q.suspect, 0)
+        self.assertEqual(q.state["queue_error"]["codes"], ["remote_rejected"])
+        [alert] = self.sent("ops-host:ops@mgr")
+        self.assertIn("[remote rejected]", alert, "the alert names the remote's refusal")
+
+        (self.origin / "reject").write_text("0")
+        q.suspect_until = 0.0
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one], "it lands once the remote accepts again")
+        self.assertIsNone(q.state.get("queue_error"))
 
     def test_a_gate_hook_failure_stays_red_even_beside_an_own_refusal(self) -> None:
         (self.control / "refuse-own").write_text(OWN_REFUSAL)
@@ -1732,6 +1793,19 @@ class DiagnosticsTests(unittest.TestCase):
 
     def test_a_failed_hook_beside_a_dispatcher_refusal_is_a_red(self) -> None:
         self.assertIsNone(lq.own_refusal(self.LOG + HOOK_CONTRACT_REFUSAL))
+
+    def test_a_remote_rejection_after_a_passing_check_is_the_queues_own(self) -> None:
+        codes, detail = lq.own_refusal(REMOTE_REJECTION)
+        self.assertEqual(codes, ["remote_rejected"])
+        self.assertIn("[remote rejected] (failed)", detail)
+        self.assertNotIn("vulnerabilities", detail, "the remote's banner is no reason")
+
+    def test_a_rejection_in_gits_human_format_is_recognised(self) -> None:
+        log = " ! [remote rejected]   a88b843be192 -> agents (pre-receive hook declined)\nerror: failed to push some refs\n"
+        self.assertEqual(lq.own_refusal(log)[0], ["remote_rejected"])
+
+    def test_a_failed_hook_beside_a_remote_rejection_is_a_red(self) -> None:
+        self.assertIsNone(lq.own_refusal(self.LOG + REMOTE_REJECTION))
 
     def test_a_passing_check_is_no_refusal(self) -> None:
         log = "repro check: mode=pre-push project=agent-harbor branch=b\nrepro check: OK\nerror: failed to push some refs\n"

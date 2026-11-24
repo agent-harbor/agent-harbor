@@ -794,6 +794,9 @@ class Config:
     suspect_after: int = 2
     #: How long a suspected gate pauses landing before the next attempt.
     suspect_pause_seconds: float = 10 * 60
+    #: How many times a push the remote rejected after every hook passed is
+    #: pushed again at once before it counts as the queue's own error (§3.5).
+    push_rejection_retries: int = 1
     clock: Callable[[], float] = _now
     #: The hold (§3.9): while a gate runs, a ref on the remote that makes the
     #: pre-push hook fail direct pushes to the target fast instead of racing.
@@ -858,6 +861,7 @@ class Queue:
             "landing_gate_runs_total": 0,
             "landing_landed_total": 0,
             "landing_lost_races_total": 0,
+            "landing_push_rejections_total": 0,
             "landing_lease_reclaims_total": 0,
             "landing_notify_failures_total": 0,
             "landing_queue_errors_total": 0,
@@ -1237,30 +1241,44 @@ class Queue:
         ``base``. A refusal while the target moved is a lost race, not a red.
         """
 
-        self.metrics["landing_gate_runs_total"] += 1
-        log = self.c.log_dir / f"{_dt.datetime.now(_dt.timezone.utc):%Y%m%dT%H%M%SZ}-{tip[:12]}.log"
         started = time.monotonic()
         env = self.push_env()
         # The hook lets the holder's own push through its hold (§3.9).
         env = {**(env if env is not None else os.environ), "AH_LANDING_HOLD_INSTANCE": self.hold_instance}
-        self.take_hold(base)
-        try:
-            process, timed_out = self._run_gate(tip, log, env, started)
-        finally:
-            self.release_hold()
-        self.last_gate_seconds = time.monotonic() - started
-        output = log.read_text(encoding="utf-8", errors="replace")
-        if process.returncode == 0 and not timed_out:
-            return GateResult("landed", output, log)
-        now = self._remote_target()
-        if now == tip:
-            return GateResult("landed", output, log)
-        if now != base:
-            self.metrics["landing_lost_races_total"] += 1
-            return GateResult("lost", output, log)
-        if not timed_out and own_refusal(output) is not None:
-            return GateResult("error", output, log)
-        return GateResult("timeout" if timed_out else "red", output, log)
+        # A push the remote itself rejected after every hook passed, while the
+        # target stayed put, is pushed once more at once: GitHub answers a
+        # transient failure with "[remote rejected] (failed)" (§3.5). The same
+        # tip is pushed, so nothing is merged again; its hooks run again, and
+        # the clippy gate reuses its pass for the same tree.
+        for attempt in range(1 + self.c.push_rejection_retries):
+            self.metrics["landing_gate_runs_total"] += 1
+            suffix = f"-retry{attempt}" if attempt else ""
+            log = self.c.log_dir / f"{_dt.datetime.now(_dt.timezone.utc):%Y%m%dT%H%M%SZ}-{tip[:12]}{suffix}.log"
+            self.take_hold(base)
+            try:
+                process, timed_out = self._run_gate(tip, log, env, started)
+            finally:
+                self.release_hold()
+            self.last_gate_seconds = time.monotonic() - started
+            output = log.read_text(encoding="utf-8", errors="replace")
+            if process.returncode == 0 and not timed_out:
+                return GateResult("landed", output, log)
+            now = self._remote_target()
+            if now == tip:
+                return GateResult("landed", output, log)
+            if now != base:
+                self.metrics["landing_lost_races_total"] += 1
+                return GateResult("lost", output, log)
+            if timed_out:
+                return GateResult("timeout", output, log)
+            refusal = own_refusal(output)
+            if refusal is None:
+                return GateResult("red", output, log)
+            if refusal[0] != [REMOTE_REJECTED]:
+                return GateResult("error", output, log)
+            self.metrics["landing_push_rejections_total"] += 1
+            self.log(f"the remote rejected the push of {tip[:12]} after every hook passed: {refusal[1].splitlines()[0]}")
+        return GateResult("error", output, log)
 
     def _run_gate(self, tip: str, log: Path, env: dict[str, str], started: float) -> tuple[subprocess.Popen[str], bool]:
         """Runs the gate's push to completion or timeout, renewing the lease and the hold."""
@@ -2094,6 +2112,16 @@ _HOOKS_PROVENANCE = re.compile(r"^repro hooks: \S+ above was produced by ")
 _HOOK_CONTRACT = re.compile(r"^repro hooks:\s+hook contract:", re.MULTILINE)
 
 
+#: The code of a push the remote refused after the pre-push hooks passed.
+REMOTE_REJECTED = "remote_rejected"
+#: git's line for a ref the remote refused, in ``--porcelain`` form
+#: (``!<TAB><src>:<dst><TAB>[remote rejected] (<reason>)``) or the human one
+#: (`` ! [remote rejected] <src> -> <dst> (<reason>)``); see git-push(1), OUTPUT.
+_REMOTE_REJECTED_LINE = re.compile(r"^\s*!\s.*\[remote rejected\].*$", re.MULTILINE)
+#: What the remote said (``remote: …``): a refusal's reason, when it gives one.
+_REMOTE_SAID = re.compile(r"^remote: (?!.*\bvulnerabilit)(\S.*)$", re.MULTILINE)
+
+
 def own_refusal(output: str) -> tuple[list[str], str] | None:
     """The queue's own refusal in a gate log: ``(codes, lines)``, or None (§3.5).
 
@@ -2107,6 +2135,12 @@ def own_refusal(output: str) -> tuple[list[str], str] | None:
 
     if _HOOK_FAILED.search(output):
         return None
+    rejected = _REMOTE_REJECTED_LINE.findall(output)
+    if rejected:
+        # git asks the remote to update a ref only after the pre-push hook
+        # passed, so the gate passed; the remote refused the queue's update.
+        said = [f"remote: {line}" for line in _REMOTE_SAID.findall(output)][-10:]
+        return [REMOTE_REJECTED], "\n".join([line.strip() for line in rejected] + said)
     dispatcher = [line for line in _HOOKS_LINE.findall(output) if not _HOOKS_PROVENANCE.match(line)]
     if dispatcher and not _REPRO_OK.search(output):
         # The managed dispatcher refused before or around the check: it could
