@@ -229,7 +229,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                       {formatMomentTime(moment.timestamp, startTime())}
                     </div>
                     <Show when={moment.isBranchPoint}>
-                      <div class="text-xs text-cyan-400 mt-1">Fork point</div>
+                      <div class="mt-1 text-xs text-brand">Fork point</div>
                     </Show>
                     {/* Tooltip arrow */}
                     <div

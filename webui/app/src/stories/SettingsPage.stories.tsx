@@ -23,7 +23,7 @@ import Settings from '../routes/(app)/settings';
 /** The page in the app frame with the Navbar, as routes/(app).tsx renders it. */
 const AppPageLayout = (props: { children: JSX.Element }) => (
   <StorybookProviders>
-    <AppPageFrame>{props.children}</AppPageFrame>
+    <AppPageFrame title="Settings">{props.children}</AppPageFrame>
   </StorybookProviders>
 );
 

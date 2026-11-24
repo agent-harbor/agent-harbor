@@ -167,6 +167,10 @@
      #56688f was 2.9:1 on the popup fill, so a select in a dialog fell short.
      Now 3.4:1 on --surface-popup, 3.8:1 on --surface-input. */
   --border-interactive: #5f73a0;
+  /* The track under a large progress ring or bar (the context window ring,
+     the instruction card's pies, the milestone bar): quieter than the arc
+     it carries. In dark the control boundary already is. */
+  --ring-track: var(--border-interactive);
 
   /* Extended text */
   --text-ghost: rgba(255, 255, 255, 0.3);
@@ -218,6 +222,10 @@
   /* A count pill's numeral on the amber waiting fill: dark in both themes
      (white on the light theme's amber is ~4.2:1). */
   --text-on-waiting: #05070d;
+  /* A count badge's waiting fill (the bell's): the bright amber in both
+     themes, so light's darker waiting tone does not turn it brown; its
+     numeral is --text-on-waiting (~11:1). */
+  --status-waiting-fill: #fbbf24;
 }
 
 /* =============================================================================
@@ -325,6 +333,9 @@
   /* Extended borders (>= 3:1 on white and on the input fill, WUI-HF-5:
      #8b95a5 was 2.9:1 on --surface-input) */
   --border-interactive: #7f8a9c;
+  /* A light track, so a 30 % arc dominates its ring (the mid-grey control
+     boundary was as heavy as the arc). */
+  --ring-track: #d5d9e0;
 
   /* Extended text */
   --text-ghost: rgba(0, 0, 0, 0.3);
@@ -568,6 +579,7 @@
   --color-status-waiting: var(--status-waiting);
   --color-status-waiting-text: var(--status-waiting-text);
   --color-status-waiting-bg: color-mix(in oklab, var(--status-waiting) 14%, transparent);
+  --color-status-waiting-fill: var(--status-waiting-fill);
   --color-status-warning: var(--status-warning);
   --color-status-warning-text: var(--status-warning-text);
   --color-status-warning-bg: color-mix(in oklab, var(--status-warning) 14%, transparent);
@@ -795,6 +807,19 @@
   --content-prose-line: 1.55;
   --content-code-size: 12.5px;
   --content-code-line: 1.5;
+  /* The centre column's cap (task-details.md 3.1, TDP-11: C 760–860 at 1920). */
+  --center-column-max: 860px;
+}
+
+/* One centred column for the task page's centre (TDP-11): questions, the
+   feed (rows, avatars and the sticky band together) and the composer share
+   it. The box (fill, borders, scrollbar) keeps the full width; only its
+   content is centred, by padding. `--center-column-pad` is the box's own
+   inline padding at narrow widths. */
+.center-column {
+  padding-inline: calc(
+    max(0px, (100% - var(--center-column-max)) / 2) + var(--center-column-pad, 0px)
+  );
 }
 
 /* =============================================================================

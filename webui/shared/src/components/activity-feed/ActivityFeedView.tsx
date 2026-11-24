@@ -923,7 +923,15 @@ function ThoughtRow(props: { item: FeedItem; ctx: Ctx }) {
             <Spark />
           </Glyph>
         }
-        right={<Detail parts={[{ text: !full() && rest() > 0 ? `+${rest()} lines` : '' }]} />}
+        right={
+          <Detail
+            parts={[
+              {
+                text: !full() && rest() > 0 ? `+${rest()} ${rest() === 1 ? 'line' : 'lines'}` : '',
+              },
+            ]}
+          />
+        }
       >
         <span class="min-w-0 truncate italic" title={first()}>
           <Show when={!full()} fallback="Thinking">

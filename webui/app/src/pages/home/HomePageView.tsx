@@ -208,7 +208,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 fallback={
                   <button
                     type="button"
-                    class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                    class="btn btn-secondary h-7 px-2 text-xs"
                     data-testid="home-conversation-settle"
                     onClick={() => vm.settle()}
                   >
@@ -218,7 +218,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               >
                 <button
                   type="button"
-                  class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                  class="btn btn-secondary h-7 px-2 text-xs"
                   data-testid="home-conversation-reopen"
                   onClick={() => vm.reopen()}
                 >

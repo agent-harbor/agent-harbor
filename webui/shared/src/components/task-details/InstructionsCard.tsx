@@ -270,7 +270,9 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               : 'border-yellow-500/50 ring-1 ring-yellow-500/20'
             : props.flush
               ? ''
-              : 'border-bdr'
+              : // The card frame: the >= 3:1 boundary of the session cards, in
+                // both themes (border-bdr vanished on the dark surface).
+                'border-bdr-interactive'
         }
       `}
       data-testid="instructions-card"

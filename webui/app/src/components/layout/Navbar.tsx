@@ -4,42 +4,45 @@
  */
 
 import { useLocation } from '@solidjs/router';
-import { Show } from 'solid-js';
+import { Show, type JSX } from 'solid-js';
 
-import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import {
+  PageTopBar,
+  TopBarSearch,
+  type SearchCompletion,
+} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 
-import { Breadcrumbs } from './Breadcrumbs';
-import { WorkspaceSwitcher } from './WorkspaceSwitcher';
-import type { Workspace } from '@agent-harbor/rest-client';
+import { PageTitleCrumbs, PageWorkspaceSwitcher } from './PageWorkspaceSwitcher';
 import { ExecutorSummary } from './ExecutorSummary';
 import { usePlatform } from '../../contexts/PlatformContext';
-import { getAppMenuSections } from '../../lib/nav-registry';
+import { getAppMenuSections, type NavSection } from '../../lib/nav-registry';
+import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import { HamburgerMenu } from './HamburgerMenu';
-import type { WorkspaceSwitcherProps } from './WorkspaceSwitcher';
-
-/** Default workspace shown when no workspace data is loaded yet. */
-const defaultWorkspace: Workspace = {
-  id: 'default',
-  name: 'Agent Harbor',
-  slug: 'agent-harbor',
-  repoCount: 0,
-  createdAt: '',
-  isDefault: true,
-};
 
 export interface NavbarProps {
-  /** Available workspaces for the switcher. Falls back to a single default. */
-  workspaces?: Workspace[];
-  /** Currently active workspace. Falls back to defaultWorkspace. */
-  currentWorkspace?: Workspace;
-  /** Called when the user selects a different workspace. */
-  onSwitchWorkspace?: (workspace: Workspace) => void;
-  /** Called when the user clicks "Create Workspace". */
-  onCreateWorkspace?: () => void;
-  /** The New Workspace template picker; see `WorkspaceSwitcherProps.templatePicker`. */
-  templatePicker?: WorkspaceSwitcherProps['templatePicker'];
-  /** The switcher rows' issue and AREQ counts; see `WorkspaceSwitcherProps.loadIndexSummary`. */
-  loadIndexSummary?: WorkspaceSwitcherProps['loadIndexSummary'];
+  /**
+   * The workspace item that leads the crumbs, as on the task, home and
+   * conversation pages (TDP-AREQ2); absent: the default workspace.
+   */
+  workspaceSwitcher?: WorkspaceSwitcherServices;
+  /** The page's title, the crumb after the workspace; absent: the menu entry of the route. */
+  title?: JSX.Element;
+  /** The shell bar's search (TDP-AREQ20): its completions and opening one. */
+  search?: {
+    complete: (query: string) => Promise<SearchCompletion[]>;
+    onSelect: (completion: SearchCompletion) => void;
+  };
+}
+
+/** The app menu's entry for a path: the page's title in the crumbs. */
+function menuTitle(sections: NavSection[], pathname: string): string | undefined {
+  for (const section of sections) {
+    for (const item of section.items) {
+      if (item.exact || item.href === '/' ? pathname === item.href : pathname.startsWith(item.href))
+        return item.name;
+    }
+  }
+  return undefined;
 }
 
 export const Navbar = (props: NavbarProps) => {
@@ -54,14 +57,6 @@ export const Navbar = (props: NavbarProps) => {
       signedInToHub: platform.webSession() !== null,
     });
 
-  const workspaces = () => props.workspaces ?? [defaultWorkspace];
-  const current = () => props.currentWorkspace ?? defaultWorkspace;
-  const shouldShowWorkspaceSwitcher = () =>
-    workspaces().length > 1 ||
-    Boolean(props.onCreateWorkspace) ||
-    Boolean(props.templatePicker) ||
-    !current().isDefault;
-
   return (
     // The shell's one top bar (PageTopBar: the task, home and conversation
     // pages' bar; WUI-SH-3): its chrome surface, its 28 px controls and its
@@ -69,22 +64,18 @@ export const Navbar = (props: NavbarProps) => {
     <PageTopBar
       testId="navbar"
       left={
-        <>
-          {/* The brand label is the hamburger menu (TDP-AREQ8). */}
-          <HamburgerMenu sections={menuSections()} isActive={isActive} />
-          <Show when={shouldShowWorkspaceSwitcher()}>
-            <WorkspaceSwitcher
-              workspaces={workspaces()}
-              currentWorkspace={current()}
-              {...(props.onSwitchWorkspace ? { onSwitch: props.onSwitchWorkspace } : {})}
-              {...(props.onCreateWorkspace ? { onCreate: props.onCreateWorkspace } : {})}
-              {...(props.templatePicker ? { templatePicker: props.templatePicker } : {})}
-              {...(props.loadIndexSummary ? { loadIndexSummary: props.loadIndexSummary } : {})}
-            />
-          </Show>
-        </>
+        // The brand label is the hamburger menu (TDP-AREQ8).
+        <HamburgerMenu sections={menuSections()} isActive={isActive} />
       }
-      crumbs={<Breadcrumbs />}
+      crumbs={
+        // The shell bar's crumbs: the workspace item, then the page's title.
+        <Show
+          when={props.title ?? menuTitle(menuSections(), location.pathname)}
+          fallback={<PageWorkspaceSwitcher services={props.workspaceSwitcher} />}
+        >
+          {title => <PageTitleCrumbs services={props.workspaceSwitcher} title={title()} />}
+        </Show>
+      }
       actions={
         <nav class="flex min-w-0 items-center gap-1" aria-label="Primary">
           {/* No inbox controls here: the inbox (its bell and Next in inbox)
@@ -92,6 +83,16 @@ export const Navbar = (props: NavbarProps) => {
               footer draws it when the page has no bar of its own); Prev and
               Next in a top bar were task navigation on pages with no task. */}
           <ExecutorSummary />
+          <Show when={props.search}>
+            {search => (
+              <TopBarSearch
+                complete={search().complete}
+                onSelect={search().onSelect}
+                bindShortcut
+                testId="navbar-search"
+              />
+            )}
+          </Show>
           {/*
             The standalone /remote-view route was retired with the globally
             reachable ad-hoc remote-view session (Interactive-Login-Requests M6).

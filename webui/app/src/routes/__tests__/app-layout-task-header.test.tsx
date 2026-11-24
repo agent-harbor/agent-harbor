@@ -29,6 +29,7 @@ vi.mock('@solidjs/router', () => ({
       return routerState.pathname;
     },
   }),
+  useNavigate: () => () => {},
 }));
 
 vi.mock('../../components/layout/Navbar', () => ({
