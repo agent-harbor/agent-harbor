@@ -27,13 +27,29 @@
  *
  * The entries are the caller's: `Navbar` passes the nav registry's
  * `getAppMenuSections`, already gated by the deployment's capabilities.
+ *
+ * Below them is the theme picker (top-bar.md TOP-64): a "Theme" row that
+ * shows the current choice and expands, in place, the list of themes
+ * (specs/Design-System/Themes.md) after "System (dark/light)", the default;
+ * the chosen one is checked (`aria-pressed`). A pick applies and saves the
+ * personal setting `ui.theme` at once and keeps the menu open, so the next
+ * theme can be tried. The row and the themes are in the same arrow-key order
+ * as the links.
  */
 
 import { A, useLocation } from '@solidjs/router';
 import { createEffect, createSignal, createUniqueId, For, on, onCleanup, Show } from 'solid-js';
 
 import type { NavSection } from '../../lib/nav-registry';
+import { useTheme } from '../../contexts/ThemeContext';
 import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
+import {
+  SYSTEM_THEME_LABEL,
+  THEMES,
+  themeInfo,
+  themeLabel,
+  type ThemeSetting,
+} from '@agent-harbor/webui-shared/lib/themes';
 
 export interface HamburgerMenuProps {
   /** The sections to list, already filtered for the current capabilities. */
@@ -54,8 +70,20 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
   let button: HTMLButtonElement | undefined;
   let panel: HTMLDivElement | undefined;
 
-  const links = (): HTMLAnchorElement[] =>
-    panel ? Array.from(panel.querySelectorAll<HTMLAnchorElement>('a[href]')) : [];
+  const { setting, setSetting } = useTheme();
+  const [themesOpen, setThemesOpen] = createSignal(false);
+  const themeChoices: { value: ThemeSetting; label: string }[] = [
+    { value: 'system', label: SYSTEM_THEME_LABEL },
+    ...THEMES.map(theme => ({ value: theme.id, label: themeLabel(theme) })),
+  ];
+  const settingName = () => {
+    const current = setting();
+    return current === 'system' ? 'System' : themeInfo(current).name;
+  };
+
+  /** The panel's entries in arrow-key order: the links, the Theme row and its themes. */
+  const links = (): HTMLElement[] =>
+    panel ? Array.from(panel.querySelectorAll<HTMLElement>('a[href], button.popup-item')) : [];
 
   // Closes on a pointer press outside the menu. Registered only while the
   // panel is open, so a closed menu costs no document listener.
@@ -72,6 +100,7 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
   const close = (options: { focusButton?: boolean } = {}) => {
     if (isOpen()) {
       setIsOpen(false);
+      setThemesOpen(false);
       document.removeEventListener('pointerdown', onDocumentPointerDown);
     }
     if (options.focusButton) button?.focus();
@@ -111,7 +140,7 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
 
   const onPanelKeyDown = (event: KeyboardEvent) => {
     const all = links();
-    const current = all.indexOf(document.activeElement as HTMLAnchorElement);
+    const current = all.indexOf(document.activeElement as HTMLElement);
     switch (event.key) {
       case 'ArrowDown':
         event.preventDefault();
@@ -235,6 +264,85 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
               );
             }}
           </For>
+          <div class="popup-divider mx-0">
+            <button
+              type="button"
+              class="popup-item"
+              aria-expanded={themesOpen()}
+              data-testid="nav-menu-theme"
+              onClick={() => setThemesOpen(!themesOpen())}
+            >
+              <svg
+                class="h-4 w-4 shrink-0"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01"
+                />
+              </svg>
+              <span class="flex-1 truncate">Theme</span>
+              <span class="popup-item-meta truncate" data-testid="nav-menu-theme-current">
+                {settingName()}
+              </span>
+              <svg
+                class={`h-3.5 w-3.5 shrink-0 text-secondary transition-transform ${themesOpen() ? 'rotate-90' : ''}`}
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M9 5l7 7-7 7"
+                />
+              </svg>
+            </button>
+            <Show when={themesOpen()}>
+              <ul aria-label="Theme" data-testid="nav-menu-theme-list">
+                <For each={themeChoices}>
+                  {choice => (
+                    <li>
+                      <button
+                        type="button"
+                        class="popup-item pl-8"
+                        aria-pressed={setting() === choice.value}
+                        data-testid={`nav-menu-theme-${choice.value}`}
+                        onClick={() => setSetting(choice.value)}
+                      >
+                        <span class="flex-1 truncate">{choice.label}</span>
+                        <span class="flex h-4 w-4 flex-none items-center justify-center">
+                          <Show when={setting() === choice.value}>
+                            <svg
+                              class="h-4 w-4 text-brand-primary"
+                              fill="none"
+                              viewBox="0 0 24 24"
+                              stroke="currentColor"
+                              stroke-width="2"
+                              aria-hidden="true"
+                            >
+                              <path
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                                d="M5 13l4 4L19 7"
+                              />
+                            </svg>
+                          </Show>
+                        </span>
+                      </button>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </Show>
+          </div>
         </div>
       </Show>
     </div>

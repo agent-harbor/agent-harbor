@@ -4,8 +4,20 @@
 
 This document is the canonical design system reference for all Agent Harbor products. It defines structural patterns, semantic tokens, typography, spacing, and component conventions that are **theme-agnostic**. Concrete color values live in theme-specific files:
 
-- [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (current default)
-- [Theme-Light-Figma.md](Theme-Light-Figma.md) — light theme (Figma Clean)
+- [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (Neon Cyan, the default in a dark OS)
+- [Theme-Light-Figma.md](Theme-Light-Figma.md) — light theme (Figma Clean, the default in a light OS)
+- [Themes.md](Themes.md) — every WebUI theme: the six added ones inspired by
+  editor colour schemes (Nocturne/Dracula, Fjord/Nord, Onyx/One Dark, Solar
+  Dark and Solar Light/Solarized, Daylight/GitHub Light; all MIT), their token
+  values, the `data-theme` mechanism, the `ui.theme` setting and the contrast
+  rules every theme must pass
+
+A theme is a set of values for the tokens below and nothing else: no
+component has styles of its own for a theme. The user picks one in the top
+bar's hamburger menu or in Settings; "System (dark/light)", the default,
+follows the OS between Neon Cyan and Figma Clean ([Themes.md](Themes.md)
+THM-4, THM-5). Every theme meets the same contrast rules (THM-6), checked by
+a test for every theme.
 
 Visual review sub-agents read this file plus the active theme file to evaluate screenshots.
 
