@@ -274,22 +274,25 @@ export const EmptyOutput: Story = {
 };
 
 /**
- * Binary-like content.
- * Shows hex view for non-text content.
+ * Binary output (the bytes of an ELF header): opens in the Hex view
+ * (offset | hex | ASCII), the Text view says it is binary.
  */
 export const BinaryContent: Story = {
   args: {
     isOpen: true,
     onClose: () => {},
-    command: 'hexdump -C file.bin',
-    lines:
-      createLines(`00000000  7f 45 4c 46 02 01 01 00  00 00 00 00 00 00 00 00  |.ELF............|
-00000010  03 00 3e 00 01 00 00 00  40 10 00 00 00 00 00 00  |..>.....@.......|
-00000020  40 00 00 00 00 00 00 00  98 39 00 00 00 00 00 00  |@........9......|
-00000030  00 00 00 00 40 00 38 00  0d 00 40 00 1f 00 1e 00  |....@.8...@.....|
-00000040  06 00 00 00 04 00 00 00  40 00 00 00 00 00 00 00  |........@.......|
-00000050  40 00 00 00 00 00 00 00  40 00 00 00 00 00 00 00  |@.......@.......|`),
-    totalBytes: 512,
+    command: 'cat build/app.bin',
+    lines: [],
+    bytes: Uint8Array.from(
+      (
+        '7f454c4602010100000000000000000003003e0001000000401000000000000040000000000000009839000000000000' +
+        '0000000040003800 0d0040001f001e000600000004000000400000000000000040000000000000004000000000000000'
+      )
+        .replace(/ /g, '')
+        .match(/../g)!
+        .map(byte => parseInt(byte, 16)),
+    ),
+    totalBytes: 96,
     exitCode: 0,
   },
 };
