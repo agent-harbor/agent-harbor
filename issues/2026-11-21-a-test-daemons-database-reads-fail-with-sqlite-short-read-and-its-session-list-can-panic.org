@@ -263,7 +263,11 @@
 
   Found in the same runs and recorded elsewhere: the operator's stop left
   =running= (=e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop=,
-  3 of 3 on Linux, no database error) belongs to
-  =2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution=; a
+  3 of 3 on Linux, no database error) was attributed to
+  =2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution=,
+  but measured on 2026-11-24 it is this issue's mode 2: the daemon had lost
+  its lock on =daemon.sqlite= and wrote the stop into a =-wal= another
+  process had already deleted (no error is logged for that); the evidence is
+  in that issue's "Observed (2026-11-24)"; a
   task created with =AH_PRIORITY=low= stored as =normal= is
   [[file:2026-11-24-a-local-task-created-with-ah-priority-low-is-intermittently-stored-as-normal-on-linux.org]].
