@@ -1275,9 +1275,11 @@ select option {
     text-transform: uppercase;
     white-space: nowrap;
   }
+  /* Neutral: the base tint of the secondary text plus a hairline, so it
+     reads as a chip on any surface (a grey card in light included). */
   .chip-neutral {
-    background-color: var(--surface-hover);
-    color: var(--text-secondary);
+    --chip-fg: var(--text-secondary);
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--text-secondary) 28%, transparent);
   }
   .chip-brand {
     --chip-tone: var(--brand-primary);

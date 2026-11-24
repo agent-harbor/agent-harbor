@@ -419,7 +419,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     sessionFileBrowsingAvailable,
     sessionFilesComparisonNote,
     sessionFootprint,
-    sessionGraph,
     sessionInfos,
     sessionOptions,
     setFilesVisible,
@@ -1177,7 +1176,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       },
                     ]}
                     sessions={sessionInfos()}
-                    sessionGraph={sessionGraph()}
                     currentSessionId={focusedSessionId() ?? taskId() ?? ''}
                     onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
                   />
