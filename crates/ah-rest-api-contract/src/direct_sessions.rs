@@ -311,6 +311,14 @@ pub struct DirectSessionRegistration {
     /// when true, and only for a running session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_upgrade_pending: bool,
+    /// The session's consent to the Manager, as its launch recorded it
+    /// (`ah <agent> --auto-answer`): the block a task and `POST
+    /// /api/v1/sessions` carry, stored with the session and enforced the same
+    /// way (`specs/Manager-Agent.md` FM-AREQ8), so a Manager on another
+    /// machine may answer what this one consented to. Sent only when the
+    /// session has one; a re-registration without it withdraws it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<crate::types::ManagerRequest>,
 }
 
 impl DirectSessionRegistration {
@@ -331,6 +339,7 @@ impl DirectSessionRegistration {
             daemon: DirectSessionDaemon::default(),
             runner_behind: false,
             agent_upgrade_pending: false,
+            manager: None,
         }
     }
 

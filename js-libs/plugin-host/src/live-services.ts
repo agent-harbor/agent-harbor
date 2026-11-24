@@ -86,6 +86,8 @@ export interface CollectedSlotUpsert {
   visible: boolean;
   forms: { text: string; style?: string }[];
   action?: Record<string, unknown>;
+  /** Protocol 1.4: the viewer the content is addressed to. */
+  viewer?: string;
 }
 
 /** A collected inbox upsert from a consumer worker. */
@@ -693,6 +695,7 @@ export class LiveServiceHost {
           visible: m.visible,
           forms: m.forms,
           ...(m.action !== undefined ? { action: m.action as Record<string, unknown> } : {}),
+          ...(typeof m.viewer === 'string' ? { viewer: m.viewer } : {}),
         };
         if (rec.role === 'consumer') {
           this.onConsumerSlotUpsert?.(rec.pluginId, upsert, originOf(rec));

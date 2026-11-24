@@ -1186,6 +1186,26 @@ applies the first rule to steering: `InjectInput`, `Signal`, `PtyResize` and
 `DeliverQuestionAnswer` are obeyed only from a connection the kernel attests
 unsandboxed; a sandboxed connection may follow the output and nothing more.
 
+The recorder attests a connection when it accepts it, and on macOS the kernel
+reports a peer's pid only while the peer is connected (`LOCAL_PEEREPID` fails
+with `ENOTCONN` once it has closed). So a command-only client, one that
+connects to send such frames and go, keeps the connection until the recorder
+has answered for them: after its frames it sends `SessionControlAckRequest(id)`
+and reads, discarding any output, until `SessionControlAck` with that id. The
+answer is _applied_ (the connection may steer, and every frame since its
+previous request reached the session), _refused_ (it may not steer; its frames
+were dropped) or _not applied_ (a frame was not, with the reason). A
+connection that cannot be attested is still refused: holding the connection is
+what lets an unsandboxed client be attested, not a way around the
+attestation. The recorder sends the answer only to the connection that asked,
+and only when asked, so a follower that predates it never receives it.
+A recorder that predates the request cannot decode it. The PTY recorder then
+closes the connection, having obeyed the frames, and the passthrough recorder
+(which attests nothing) ignores it; the client sends a `PassthroughPing` just
+before the request, so that recorder's pong without an answer ends the wait.
+Every wait is bounded (5 s); a command nothing answered for is reported as
+unconfirmed, a refused one as an error.
+
 Terminal frames (`PtyData`, `PtyResize`, `PtyExit`) reach a session's followers
 only from its authorised control connection, never from an event producer's
 connection. After a daemon restart the recorder reconnects, announces with
@@ -2186,6 +2206,14 @@ Because a user can be connected to multiple independent servers simultaneously (
 - Older GUI clients reading only the top-level numbers continue to work without modification. Full shape details are in [`Agent-Harbor-GUI.md`](Agent-Harbor-GUI.md) §_Data source_.
 
 ## Memory footprint and idle strategy
+
+> **Memory bound.** Whatever its idle strategy, the daemon may not grow
+> without bound and may not take its host down
+> ([Process-Memory-Bounds.md](Process-Memory-Bounds.md), PMB-AREQ1 and
+> PMB-AREQ2, operator 2026-11-23): `ah daemon serve` runs a memory guard
+> that stops it cleanly (`SIGTERM`, the shutdown phases below) when it
+> stays over its cap (`AH_MEMORY_CAP`), and the next `ah` that needs a
+> daemon starts a fresh one.
 
 The 24 h idle-shutdown default above is borrowed from `ah acp` without
 empirical justification. The right policy depends on the daemon's

@@ -23,7 +23,7 @@ import {
   type BackedOffPoll,
 } from '../lib/backed-off-poll';
 import { apiClient } from '~/lib/api';
-import { ApprovalRequestVM } from '~/viewmodel/approval-request-vm';
+import { ApprovalRequestVM } from '@agent-harbor/webui-shared/viewmodel/approval-request-vm';
 import type { ApprovalDecisionRequest, ApprovalRequest } from '@agent-harbor/rest-client';
 
 export interface UseApprovalRequestsOptions {

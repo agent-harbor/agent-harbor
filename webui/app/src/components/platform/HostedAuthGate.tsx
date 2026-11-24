@@ -8,6 +8,7 @@ import { createEffect, Show, type JSX } from 'solid-js';
 
 import { usePlatform } from '~/contexts/PlatformContext';
 import { getLoginRoute, redirectToLogin } from '~/lib/auth-redirect';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 interface HostedAuthGateProps {
   children: JSX.Element;
@@ -44,7 +45,7 @@ function HostedAuthDenied(props: { authenticated: boolean; requireAdmin: boolean
   return (
     <div class="flex min-h-screen items-center justify-center bg-surface-page p-6">
       <section
-        class="w-full max-w-md rounded-lg border border-bdr bg-surface-card p-6 text-center shadow-sm"
+        class={`w-full max-w-md rounded-lg border ${SESSION_CARD_SURFACE} p-6 text-center`}
         data-testid="hosted-auth-denied"
         role="alert"
       >

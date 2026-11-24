@@ -15,7 +15,7 @@ import {
   getChannelStatusLabel,
   formatLastUsed,
   validateChannelConfig,
-} from '../channels-vm';
+} from '@agent-harbor/webui-shared/viewmodel/channels-vm';
 
 // =============================================================================
 // getChannelIcon

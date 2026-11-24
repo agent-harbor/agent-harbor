@@ -53,7 +53,7 @@ import {
   toPendingDashboardModel,
   type DashboardModel,
   type TablePlaceholderKind,
-} from '../viewmodel/account-limits-vm';
+} from '@agent-harbor/webui-shared/viewmodel/account-limits-vm';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;

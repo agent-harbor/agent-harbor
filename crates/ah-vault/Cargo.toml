@@ -11,6 +11,9 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Reads a server secret through `server_secrets::var`, which survives the
+# server taking its secrets out of its environment at start-up.
+ah-proc-contain = { workspace = true }
 # Reuse the M0 crypto foundation for ALL AEAD / wrap / KDF / sign primitives.
 ah-vault-crypto = { workspace = true }
 

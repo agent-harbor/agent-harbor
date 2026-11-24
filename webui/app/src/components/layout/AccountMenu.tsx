@@ -18,7 +18,8 @@ import {
   type ManagerChannel,
   groupExecutorsByOs,
   getRoleLabel,
-} from '~/viewmodel/account-menu-vm';
+} from '@agent-harbor/webui-shared/viewmodel/account-menu-vm';
+import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { ChannelOnboardingWizard } from './ChannelOnboardingWizard';
 
 // =============================================================================
@@ -86,7 +87,7 @@ function ManagerSection(props: { manager: ManagerStatus; onOnboard?: () => void 
         aria-expanded={isExpanded()}
       >
         <span
-          class={`w-1.5 h-1.5 rounded-full ${props.manager.isOnline ? 'bg-green-400' : 'bg-gray-500'}`}
+          class={`w-1.5 h-1.5 rounded-full ${props.manager.isOnline ? 'bg-status-success' : 'bg-status-neutral'}`}
         />
         <span>Manager Agent</span>
         <span class="popup-item-meta">{props.manager.isOnline ? 'online' : 'offline'}</span>
@@ -98,7 +99,7 @@ function ManagerSection(props: { manager: ManagerStatus; onOnboard?: () => void 
               <div class="flex min-h-7 items-center justify-between gap-2 px-2.5 text-xs">
                 <div class="flex items-center gap-1.5">
                   <span
-                    class={`w-1 h-1 rounded-full ${channel.status === 'online' ? 'bg-green-400' : 'bg-gray-600'}`}
+                    class={`w-1 h-1 rounded-full ${channel.status === 'online' ? 'bg-status-success' : 'bg-status-neutral'}`}
                   />
                   <span class="text-secondary">{channel.network}</span>
                 </div>
@@ -190,10 +191,12 @@ export function AccountMenu(props: AccountMenuProps) {
   const isLocal = () => props.data.mode === 'local';
 
   return (
-    <div class="relative z-50">
-      {/* Trigger button */}
+    <div class="relative z-50 h-fit">
+      {/* Trigger button. The wrapper is as tall as the trigger (h-fit: a
+          stretching flex parent would push the menu down), so the menu opens
+          4 px under it, end-aligned (POP-11). */}
       <button
-        class="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+        class={`flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm ${barIconToneClass(isOpen())}`}
         onClick={() => setIsOpen(v => !v)}
         aria-expanded={isOpen()}
         aria-haspopup="menu"
@@ -221,17 +224,19 @@ export function AccountMenu(props: AccountMenuProps) {
       {/* Dropdown */}
       <Show when={isOpen()}>
         <div class="fixed inset-0 z-40" onClick={() => setIsOpen(false)} aria-hidden="true" />
-        <div class="popup-surface absolute right-0 top-full z-50 mt-1 w-64 max-w-[calc(100vw-1rem)] overflow-hidden">
+        {/* The whole menu is at most 70 vh (POP-8): the user header and the
+            footer links stay, and the teams scroll between them. */}
+        <div class="popup-surface absolute right-0 top-full z-50 mt-1 flex max-h-[70vh] w-64 max-w-[calc(100vw-1rem)] flex-col overflow-hidden">
           {/* User info (platform mode) */}
           <Show when={!isLocal() && props.data.user}>
-            <div class="px-3.5 py-2 border-b border-bdr-subtle">
+            <div class="flex-none px-3.5 py-2 border-b border-bdr-subtle">
               <div class="text-[13px] font-medium text-heading">{props.data.user!.name}</div>
               <div class="popup-item-meta">{props.data.user!.email}</div>
             </div>
           </Show>
 
           {/* Team sections */}
-          <div class="max-h-80 overflow-y-auto">
+          <div class="popup-scroll flex-1">
             <For each={props.data.teams}>
               {(team, index) => (
                 <div classList={{ 'border-t border-bdr-subtle': index() > 0 }}>
@@ -249,7 +254,7 @@ export function AccountMenu(props: AccountMenuProps) {
           </div>
 
           {/* Footer links */}
-          <div class="popup-list border-t border-bdr-subtle">
+          <div class="popup-list flex-none border-t border-bdr-subtle">
             <Show
               when={!isLocal()}
               fallback={

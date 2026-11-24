@@ -26,8 +26,12 @@
 //! the registry uses only `AttachOnly` and `ResumeWithPrompt` and no entry
 //! combines every transport with every wake behavior; the ACP clone is also
 //! marked `Supported` so that SS-9's continuation of a remote session is
-//! reachable (no ACP entry is `Supported` today). The real entries
-//! unmodified are exercised by `test_session_supervision_recovery_message_selection`.
+//! reachable (no ACP entry is `Supported` today), and its completion
+//! predicate is the cloud entries' (a provider terminal job), because no ACP
+//! entry accepts a completion proof since 2026-11-23 (SS-16: an ACP session
+//! ends only by an authorized terminal action) and the table must still reach
+//! a proof the revision accepts. The real entries unmodified are exercised by
+//! `test_session_supervision_recovery_message_selection`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -46,8 +50,8 @@ use ah_recovery_capability::{
     RemoteStateReport, TestDisposition, registry,
 };
 use ah_session_supervision::{
-    BootObservation, ContinuationInput, ExecutionLiveness, NoInstructionReason, ObligationSnapshot,
-    OpenRecoveryClaim, OpenSpecDecision, RecoveryAction, RecoveryDecision, RecoveryDecisionInput,
+    BlockReason, BootObservation, ContinuationInput, ExecutionLiveness, NoInstructionReason,
+    ObligationSnapshot, OpenRecoveryClaim, RecoveryAction, RecoveryDecision, RecoveryDecisionInput,
     SupervisionObservations, decide_recovery, render_recovery_instruction,
 };
 use proptest::prelude::*;
@@ -143,9 +147,9 @@ struct EvidenceShape {
 fn evidence(shape: EvidenceShape) -> RecoveryEvidence {
     let record = match shape.class {
         RecoveryEvidenceClass::CompletionProof => RecoveryEvidenceRecord::CompletionProof {
-            proof: CompletionProof::ProtocolTerminal {
+            proof: CompletionProof::ProviderTerminalJob {
                 proof_id: "proof-1".to_string(),
-                session_identity: REMOTE_ID.to_string(),
+                job_identity: REMOTE_ID.to_string(),
                 execution_epoch: shape.epoch,
             },
         },
@@ -263,6 +267,7 @@ fn capability(remote: bool, wake: WakeBehavior, transport: PromptTransport) -> R
         acp.disposition = TestDisposition::Supported {
             evidence_test: "synthetic: decision table".to_string(),
         };
+        acp.completion = entry(AgentSoftware::CloudCodex, Backend::Cloud).completion.clone();
         acp
     } else {
         entry(AgentSoftware::Claude, Backend::NativeCli).clone()
@@ -323,7 +328,8 @@ impl Case<'_> {
         format!(
             "desired={:?} class={:?}/{:?} epoch={} wake={:?} transport={:?} remote={} \
              report={:?} identity={:?} liveness={:?} capture={} boot={:?} claim={:?} \
-             now={} backoff={:?} salvage={} committed={:?} input_after={}",
+             now={} backoff={:?} salvage={} committed={:?} input_after={} \
+             ambiguous_generation={:?}",
             self.obligation.desired,
             self.shape.class,
             self.shape.ambiguity,
@@ -342,6 +348,7 @@ impl Case<'_> {
             self.observations.salvage_ends_at_ms,
             self.observations.committed_maintenance_ids,
             self.observations.input_accepted_after_evidence,
+            self.observations.ambiguous_instruction_generation,
         )
     }
 }
@@ -376,6 +383,7 @@ fn base_observations(
         remote_state,
         committed_maintenance_ids: vec![MAINTENANCE_ID.to_string()],
         input_accepted_after_evidence: false,
+        ambiguous_instruction_generation: None,
     }
 }
 
@@ -478,7 +486,7 @@ fn violations(case: &Case<'_>, decision: &RecoveryDecision) -> Vec<String> {
                     "a completion proof closes only for the current epoch",
                 );
                 require(
-                    case.capability.completion.accepts(CompletionProofKind::ProtocolTerminal),
+                    case.capability.completion.accepts(CompletionProofKind::ProviderTerminalJob),
                     "a completion proof closes only when the revision accepts its kind",
                 );
             }
@@ -620,21 +628,49 @@ fn violations(case: &Case<'_>, decision: &RecoveryDecision) -> Vec<String> {
         );
     }
 
-    // The zero exit is held: neither completion nor recovery.
-    if class == RecoveryEvidenceClass::ZeroExitWithoutProof {
+    // An exit 0 without a completion proof is a wait for the manager
+    // (SS-15): dormant awaiting input (or still suspended), never completed,
+    // never restarted, with no instruction.
+    if class == RecoveryEvidenceClass::ZeroExitWithoutProof && open {
+        let waits = if desired == DesiredProgress::Suspended {
+            DesiredProgress::Suspended
+        } else {
+            DesiredProgress::AwaitingInput
+        };
         require(
-            !decision.closes_obligation() && !decision.resumes() && instruction.is_none(),
-            "a zero exit neither completes nor recovers",
+            decision.action == RecoveryAction::KeepDormant { desired: waits }
+                && decision.next_desired == waits
+                && decision.continuation == ContinuationInput::AwaitAuthorizedInput,
+            "a zero exit without proof waits for the manager, dormant and open",
         );
-        if desired == DesiredProgress::Progressing && !foreign_live_claim(case) {
+    }
+
+    // No generation resumes while an earlier generation's instruction was
+    // reconciled as ambiguous (SS-12), and the block names that generation.
+    if let Some(generation) = case.observations.ambiguous_instruction_generation {
+        require(
+            !decision.resumes(),
+            "no generation resumes after an ambiguous delivery",
+        );
+        if let RecoveryAction::Blocked {
+            reason: BlockReason::AmbiguousInstructionDelivery { generation: named },
+        } = &decision.action
+        {
             require(
-                decision.action
-                    == RecoveryAction::Held {
-                        open_decision: OpenSpecDecision::ZeroExitWithoutProof,
-                    },
-                "a progressing zero exit is held on the open decision",
+                *named == generation,
+                "the block names the ambiguous generation",
             );
         }
+    } else {
+        require(
+            !matches!(
+                decision.action,
+                RecoveryAction::Blocked {
+                    reason: BlockReason::AmbiguousInstructionDelivery { .. }
+                }
+            ),
+            "nothing is blocked on an ambiguous delivery that is not there",
+        );
     }
 
     // Continuation input (§5, SS-10).
@@ -748,14 +784,13 @@ fn expected_row(
             ("preserve_and_reconcile:completion_proof_not_accepted", None)
         }
         (C::CompletionProof, true) | (C::AuthorizedTerminalAction, _) => ("commit_terminal", None),
-        (C::AwaitingInput | C::Suspended, _) => ("keep_dormant", None),
+        (C::AwaitingInput | C::Suspended | C::ZeroExitWithoutProof, _) => ("keep_dormant", None),
         (C::SameEpochReconnect, _) => ("adopt_same_epoch", None),
         (C::PlannedUpgradeSurvivingExecution, _) => ("adopt_through_upgrade_handoff", None),
         (C::ProviderActiveRemoteIdentity, false) => {
             ("preserve_and_reconcile:remote_identity_mismatch", None)
         }
         (C::ProviderActiveRemoteIdentity | C::Ambiguous, true) => ("continue_remote", None),
-        (C::ZeroExitWithoutProof, _) => ("held:zero_exit_without_proof", None),
         (C::Ambiguous, false) => ("preserve_and_reconcile:ambiguous", None),
         (C::HostBootIdentityChanged, r) => (resume(r), Some(RecoveryCause::SystemRestart)),
         (C::ConfirmedOom, r) => (resume(r), Some(RecoveryCause::ConfirmedOom)),
@@ -892,7 +927,6 @@ fn test_session_supervision_decision_table_exhaustive() {
         "blocked:remote_recovery_refused",
         "blocked:attach_only_cannot_restart",
         "blocked:instruction_undeliverable",
-        "held:zero_exit_without_proof",
         "held:capture_summary_without_recovery_cause",
     ] {
         log.check(
@@ -1088,7 +1122,13 @@ fn test_session_supervision_decision_table_exhaustive() {
             0..4usize,
             0..3u64,
         ),
-        (0..3u64, any::<bool>(), any::<bool>(), any::<bool>()),
+        (
+            0..3u64,
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            0..4u64,
+        ),
     );
     // A deterministic generator: the vacuity guard below names outcomes some
     // of which only a few percent of the cases reach, and a random seed would
@@ -1108,7 +1148,7 @@ fn test_session_supervision_decision_table_exhaustive() {
         |(
             (desired, class, request_ambiguity, wake, transport, remote, report, identity),
             (liveness, with_capture, now, backoff, salvage, boot, claim, claim_delta),
-            (epoch_delta, committed, input_after, remote_id_matches),
+            (epoch_delta, committed, input_after, remote_id_matches, ambiguous),
         )| {
             proptest_cases.set(proptest_cases.get() + 1);
             let capability = capability(remote, WakeBehavior::ALL[wake], TRANSPORTS[transport]);
@@ -1165,6 +1205,10 @@ fn test_session_supervision_decision_table_exhaustive() {
                 observations.committed_maintenance_ids.clear();
             }
             observations.input_accepted_after_evidence = input_after;
+            // One case in four has an earlier generation whose instruction
+            // was reconciled as ambiguous (SS-12).
+            observations.ambiguous_instruction_generation =
+                (ambiguous == 3).then_some(GENERATION - 1);
             let case = Case {
                 shape,
                 evidence: evidence(shape),
@@ -1217,6 +1261,7 @@ fn test_session_supervision_decision_table_exhaustive() {
         "fence_restore_resume:UnexpectedTermination:deferred",
         "fence_restore_resume:AgentCrash:deferred",
         "commit_terminal",
+        "blocked:ambiguous_instruction_delivery",
     ] {
         log.check(
             proptest_outcomes

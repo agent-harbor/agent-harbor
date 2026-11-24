@@ -55,6 +55,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
         TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
+        TaskManagerMessage::DeliverManagerQuestionAnswer(_) => "DeliverManagerQuestionAnswer",
         TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
         TaskManagerMessage::RegisterPromptSubscriber(_) => "RegisterPromptSubscriber",
         TaskManagerMessage::SendPromptOperation(_) => "SendPromptOperation",
@@ -70,6 +71,8 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
         TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
+        TaskManagerMessage::SessionControlAckRequest(_) => "SessionControlAckRequest",
+        TaskManagerMessage::SessionControlAck(_) => "SessionControlAck",
     }
 }
 
@@ -3056,6 +3059,17 @@ impl GenericLocalTaskManager {
                         "Ignoring a PtyExitSignal frame on local task manager socket"
                     );
                 }
+                Ok(
+                    TaskManagerMessage::SessionControlAckRequest(_)
+                    | TaskManagerMessage::SessionControlAck(_),
+                ) => {
+                    // Acknowledgements of session-socket commands travel
+                    // between a recorder and its followers only.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring a session-socket acknowledgement frame on local task manager socket"
+                    );
+                }
                 Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {
                     // A registration is only valid as the opening frame.
                     tracing::trace!(
@@ -3091,7 +3105,10 @@ impl GenericLocalTaskManager {
                         "Ignoring passthrough latency probe on local task manager socket"
                     );
                 }
-                Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
+                Ok(
+                    TaskManagerMessage::DeliverQuestionAnswer(_)
+                    | TaskManagerMessage::DeliverManagerQuestionAnswer(_),
+                ) => {
                     // M14 human-answer delivery is a task-manager → recorder control
                     // message consumed by the recorder's session-socket handler
                     // (record.rs setup_session_socket), not by the event stream.

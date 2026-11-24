@@ -2563,7 +2563,7 @@
 
 ** EWS10: The WebUI shows whether the expiry ordering decided a binding (Option A: two optional wire fields)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EWS5
    :complexity: medium
    :requires: os.linux
@@ -2583,76 +2583,76 @@
    proposal and are unverified: the executor audits them against the code before using them.
 
 *** Deliverables
-    - [ ] Upload: =AccountLimitObservationsBatch.bindings: Vec<AccountBindingUpload>= (=account_id= and the three
+    - [X] Upload: =AccountLimitObservationsBatch.bindings: Vec<AccountBindingUpload>= (=account_id= and the three
       =LatestBinding= members), =#[serde(default, skip_serializing_if = "Vec::is_empty")]=, accepted only from a
       proxy credential (a batch from any other sender that carries one is refused), at most one element per
       account, the newest =at_ms= wins. The proxy host sends the records it wrote since the hub last
       acknowledged them (it already has the batch plumbing: =account-limits:write= service token).
-    - [ ] Serve: an optional =latest_binding: Option<LatestBinding>= on the account entry of
+    - [X] Serve: an optional =latest_binding: Option<LatestBinding>= on the account entry of
       =GET /api/v1/account-limits= (and the single-account route), beside =five_hour_limit=, same =serde(default,
       skip_serializing_if)= rule; omitted by a hub that predates it and for an account never bound through a
       proxy. The SSE stream is unchanged (the dashboard refetches the snapshot, as it does for pacing).
-    - [ ] Hub: one stored row per account (the latest binding only, no history, no account names beyond the
+    - [X] Hub: one stored row per account (the latest binding only, no history, no account names beyond the
       existing account id), with its migration; the =account_limit_observations= history is untouched.
-    - [ ] WebUI: the view model shows "ordering decided this binding" (and the reason) next to the weekly
+    - [X] WebUI: the view model shows "ordering decided this binding" (and the reason) next to the weekly
       reset and the unspent share; nothing is shown when the field is absent.
-    - [ ] Mixed versions degrade silently: an older hub ignores the unknown batch field (the batch type has
+    - [X] Mixed versions degrade silently: an older hub ignores the unknown batch field (the batch type has
       no =deny_unknown_fields=); an older client ignores the new answer field; a newer WebUI on an older hub
       shows nothing for it.
-    - [ ] Specs and contract: =specs/Account-Limits-Dashboard.md= (Push and REST API, one paragraph each, added
+    - [X] Specs and contract: =specs/Account-Limits-Dashboard.md= (Push and REST API, one paragraph each, added
       with this entry), =specs/REST-Service/API.md= (Account Limits, the two fields, added with this entry),
       =public-repo/api/openapi.json= regenerated from the contract crate, =js-libs/rest-client/src/types.ts=
       mirrored, the contract round-trip test and an old-payload test (a body without the field parses).
-    - [ ] Deploy order, stated in the final report and in the milestone Notes: hub, then the proxy host, then
+    - [X] Deploy order, stated in the final report and in the milestone Notes: hub, then the proxy host, then
       the WebUI (the manager passes it to agent-upgrades, who do the pin rollout).
 
 *** Verification
     - test_name: test_binding_fields_round_trip_and_an_old_payload_parses
       file: crates/ah-rest-api-contract/tests/account_limits_bindings.rs
       description: A batch with =bindings= and an answer with =latest_binding= round-trip through serde; a batch body and an answer body written without the fields parse (the old shapes).
-      status: pending
+      status: passing
       allowed_mocks: none
-      falsifying_mutation: =#[serde(default)]= is removed from =bindings= or =latest_binding=: the old-payload half is red.
+      falsifying_mutation: =#[serde(default)]= is removed from =bindings= (the old batch no longer parses), or =skip_serializing_if= is removed from =latest_binding= (a never-bound account is served =null= and the old answer re-encodes differently): red. (Removing =default= from =latest_binding= alone cannot go red: serde reads a missing =Option= member as =None=; amended 2026-11-23, see Notes.)
       vacuity_guard: the test holds one old-shape and one new-shape fixture per type and asserts both were parsed.
     - test_name: test_bindings_are_accepted_only_from_a_proxy_credential
       file: crates/ah-rest-server/tests/account_limits_bindings.rs
       description: A batch carrying =bindings= from a proxy service token with =account-limits:write= is accepted; the same batch from a device credential, a user session or a token without the scope is refused and stores nothing.
-      status: pending
+      status: passing
       allowed_mocks: none (the real route and credential check)
       falsifying_mutation: the sender check is dropped (any authenticated sender may upload): red.
       vacuity_guard: at least one accepted and three refused senders per run.
     - test_name: test_hub_keeps_one_row_per_account_and_the_newest_wins
       file: crates/ah-account-limits-hub/tests/latest_binding.rs
       description: Uploads for several accounts in several orders (including a replay of an older =at_ms=) leave exactly one row per account holding the newest record; no history table grows.
-      status: pending
+      status: passing
       allowed_mocks: none (the real store and migration)
       falsifying_mutation: the oldest wins, or a row is appended per upload: red.
       vacuity_guard: at least three accounts, three uploads each, at least one out of order.
     - test_name: test_answer_carries_latest_binding_only_for_a_bound_account
       file: crates/ah-rest-server/tests/account_limits_bindings.rs
       description: The list and the single-account answers carry =latest_binding= for an account with a stored row and omit it for an account never bound; the SSE snapshot event matches the list.
-      status: pending
+      status: passing
       allowed_mocks: none
       falsifying_mutation: the field is always serialized as null, or served for the wrong account: red.
       vacuity_guard: one bound and one never-bound account in the same answer.
     - test_name: test_mixed_version_matrix_degrades_silently
       file: crates/ah-account-limits-hub/tests/binding_version_matrix.rs
       description: New proxy to old hub (the old batch type, unknown field ignored, the rest of the batch stored), old proxy to new hub (no field, nothing stored), new WebUI view model on an old answer (nothing shown), old client on a new answer (field ignored).
-      status: pending
+      status: passing
       allowed_mocks: the old shapes are the committed pre-change fixtures, not rebuilt from the new types
       falsifying_mutation: =deny_unknown_fields= on the batch type: the new-proxy-to-old-hub row is red.
       vacuity_guard: all four rows run and each asserts the outcome it names.
     - test_name: test_proxy_sends_the_unacknowledged_bindings
       file: crates/llm-api-proxy/tests/remote_binding_upload.rs
       description: The proxy host sends the bindings it wrote since the last acknowledged batch, at most one per account, none already acknowledged, and nothing when none is new.
-      status: pending
+      status: passing
       allowed_mocks: none (the real proxy sender over a fake hub that records batches)
       falsifying_mutation: the sender resends every record on every batch, or sends two for one account: red.
       vacuity_guard: at least two accounts, one acknowledged round, one new record after it.
     - test_name: test_webui_shows_the_ordering_decision_beside_the_weekly_reset
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts and webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
       description: The view model and the dashboard cell show "ordering decided this binding" and its reason next to the weekly reset and the unspent share for an account whose answer carries the field with =reset_ordering_decided= true, show the reason alone when false, and show nothing when the field is absent.
-      status: pending
+      status: passing
       allowed_mocks: none (the real view model and component over contract-typed fixtures)
       falsifying_mutation: the cell is shown whenever the field is present regardless of =reset_ordering_decided=, or shown for an absent field: red.
       vacuity_guard: three fixtures (true, false, absent) per run.
@@ -2670,6 +2670,38 @@
       =GET /api/v1/account-limits/bindings= (strictly more surface for the same data: the same upload and table,
       plus a route, a second request per refresh and an access grant on every client), and the WebUI reading the
       proxy host directly (a new trust boundary).
+    - 2026-11-23, completed (=ews10@selection-and-accounts=, nixos-ci-bare-002). Four slices, each reviewed by a
+      second agent and committed separately: (1+2) the contract fields, the hub table
+      =account_limit_latest_bindings= with its SQLite and Postgres migrations =20261124000100= (renumbered from =20261121000100= at the 2026-11-23 merge, where upstream took that version for =repository_fetcher_interests_keeps= and added =20261122000100=, and again from =20261123000100= at the 2026-11-24 merge, where upstream took that version for =workspace_breaker_states=), the
+      proxy-credential-only ingest and =latest_binding= on the list and single-account answers; (3) the remote
+      proxy's sender (=llm-api-proxy= =IngestBufferSink::with_binding_store=), which keeps the bindings the
+      hub has not acknowledged and sends them, one per account and the newest, until an answer's =accepted=
+      names =bindings=; (4) the WebUI line "ordering decided this binding, reason: ..." in the weekly-reset
+      cell of the account-limits dashboard. All seven named tests pass, and each falsifying mutation was
+      applied and turned its test red, except the one amended above. Beyond the named tests: an older hub
+      gets the bindings again until one acknowledges them; 507 accounts go out as 500 + 7; a restarted proxy
+      sends its records once more; a network error, 408, 429 or 5xx settles nothing, a permanent 4xx settles
+      the bindings as it drops the observations. =public-repo/api/openapi.json= regenerates byte-identical.
+      The mixed-version matrix runs rows (a), (b) and (d) in Rust; row (c), a new WebUI on an old answer, is
+      the "absent" fixture of =test_webui_shows_the_ordering_decision_beside_the_weekly_reset=.
+    - Spec amendments made with this work (refinements of the approved text, none widens it):
+      =specs/Account-Limits-Dashboard.md= § "Push: every collection point to the hub", Bindings: a batch naming
+      one account twice is refused (=400=) and stores nothing; at most 500 bindings per batch (more is =400=);
+      a sender other than a proxy service token with =account-limits:write= is refused (=403=) and nothing is
+      stored; an equal =at_ms= changes nothing; =at_ms= is not corrected for clock skew; =accepted= names
+      =bindings= once stored; the proxy keeps what the hub acknowledged in memory only (a restarted proxy
+      host sends every record once more, a no-op under newest-wins), and a batch the hub refuses for good
+      settles the bindings it carried. =specs/REST-Service/API.md= § Account Limits: the same rules in short.
+      =specs/Remote-LLM-Proxy.md= (=account_bindings_total=): =account-bindings.json= is now uploaded to the hub.
+    - Found on the way: =crates/ah-local-db/tests/migration_back_dated_allowance.rs= built its "older" database
+      with every migration after the spend ledger, so any newer migration made the upgrade see
+      =20261120000500= as back-dated; fixed in the test harness (the older build now also drops the later
+      migrations). Package suites were compared with a clean =origin/agents= tree on the same host by
+      failing-test name sets: no failure in =ah-rest-server=, =ah-tui=, =llm-api-proxy=, =ah-cli= or the
+      WebUI unit suite is caused by this work.
+    - Deploy order (for the manager and agent-upgrades, who do the pin rollout): the hub first, then the
+      proxy host, then the WebUI. Each step is safe alone: an older hub ignores =bindings= (the proxy keeps
+      resending until a new hub acknowledges them) and a WebUI on an older hub shows nothing.
 
 ** EWS11: Selection and admission counters on the remote proxy (OBS-AREQ17 § 4.9)
    :PROPERTIES:
@@ -2893,7 +2925,7 @@
 
 ** EWS12: Usage metrics on the remote proxy (OBS-AREQ16, RUM-AREQ1 to RUM-AREQ5)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EWS11
    :complexity: medium
    :requires: os.linux
@@ -2930,7 +2962,7 @@
    =price_table= dollar series are created at their first increment.
 
 *** Deliverables
-    - [ ] *S1, tokens and coverage (RUM-AREQ1, RUM-AREQ2, RUM-AREQ5).*
+    - [X] *S1, tokens and coverage (RUM-AREQ1, RUM-AREQ2, RUM-AREQ5).*
       =usage_tokens_total{agent,provider,account,model,type}=, =type= in =input=, =cache_read=,
       =cache_write_5m=, =cache_write_1h=, =cache_write=, =output=, from =normalize_usage= and
       =UsageBreakdown::from_usage= per the spec's table (a count the response does not carry adds nothing);
@@ -2938,9 +2970,14 @@
       =usage_exchanges_total{agent,provider,account,model,usage}=, =usage= in =reported=, =estimated= (a
       stream cut before its final usage event: its wire-reported counts are added, an output estimated from
       streamed text is not) and =absent= (a non-2xx answer, a body with no usage object, or a body that fails
-      to parse). RUM-Q3 is answered here: the stream reading in =ah_llm_cost::live_usage= returns which fields
-      are wire-reported, so the ledger never reads an estimate. The model allow-list and the =provider= mapping.
-    - [ ] *S2, list-price dollars (RUM-AREQ3, RUM-AREQ5 zero-born).*
+      to parse). RUM-Q3 is answered here: the counts come from =ah_llm_cost::response_usage=, which merges only
+      the usage pieces on the wire, and =live_usage::stream_usage= is read only for whether the stream was cut,
+      so the ledger never reads an estimate and =live_usage= is unchanged. A fault answer the replay loop
+      replays or detours (a =401= detoured to another account) is an exchange too: =absent=, under the
+      account it was sent on, through a new =UpstreamRequestHooks::record_replayed_fault= call in the loop
+      (manager, 2026-11-23); the usage feed is not touched. The model allow-list and the =provider= mapping;
+      =promtool= joins the dev shell for RUM-T-7.
+    - [X] *S2, list-price dollars (RUM-AREQ3, RUM-AREQ5 zero-born).*
       =usage_list_price_cost_usd_total{agent,provider,account,model,source}=, =source= =provider_reported=
       (=reported_cost_usd=, verbatim) or =price_table= (=PriceTable::builtin_shared()=, the UTC day of the
       response), computed by the code =session_cost::request_cost= uses, factored to take the model,
@@ -2948,12 +2985,12 @@
       =usage_unpriced_exchanges_total{agent,provider,account,model}= for an exchange with usage that cannot be
       priced, adding nothing to the dollars; the zero-born series of the two rare families. Never
       =RealCostBasis= or =plan_real_cost=.
-    - [ ] *S3, rate-limit headroom (RUM-AREQ4).* =account_ratelimit_limit=, =account_ratelimit_remaining= and
+    - [X] *S3, rate-limit headroom (RUM-AREQ4).* =account_ratelimit_limit=, =account_ratelimit_remaining= and
       =account_ratelimit_reset_timestamp_seconds{agent,account,resource}=, gauges, =resource= in =requests=,
       =tokens=, =input_tokens=, =output_tokens=, from the =anthropic-ratelimit-*= and =x-ratelimit-*= response
       headers of API-key accounts (a reset as an RFC 3339 time or a duration becomes a Unix timestamp);
       subscription accounts set none. The family may be empty on today's fleet.
-    - [ ] [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics lists the families, each with the
+    - [X] [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics lists the families, each with the
       slice that implements it; =tests/admin_surface.rs= pins the new family set.
 
 *** Verification
@@ -2963,65 +3000,106 @@
     - test_name: test_usage_tokens_by_type_per_dialect
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
       description: RUM-T-1 (S1): one recorded exchange per dialect (Anthropic with cache read and both write tiers, OpenAI Chat, OpenAI Responses, Gemini) gives the table's counters for every type; the same underlying request in Anthropic and OpenAI form gives equal input; reasoning tokens are counted apart and not added to output.
-      status: planned
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M1a, map OpenAI input to prompt_tokens (cache included): red; M1b, add reasoning tokens to output: red; M1c, drop the untiered cache_creation_input_tokens fallback to cache_write_5m: red
-      vacuity_guard: every one of the six types is non-zero in at least one dialect, and cache_read is non-zero for both Anthropic and OpenAI
+      vacuity_guard: every one of the six types is non-zero in at least one dialect, and cache_read is non-zero for both Anthropic and OpenAI; an Anthropic write with no tier split is a fixture of its own (the S1 review found M1c survived the tiered fixture alone)
     - test_name: test_usage_coverage_reported_estimated_absent
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
-      description: RUM-T-2 (S1): a complete stream counts reported; a stream cut before its final usage counts estimated and adds message_start's counts but no estimated output; a 429 and a 200 body with no usage count absent and add no tokens.
-      status: planned
+      description: RUM-T-2 (S1): a complete stream counts reported; a stream cut before its final usage counts estimated and adds message_start's counts but no estimated output; a 429, a 500 whose body carries usage and a 200 body with no usage count absent and add no tokens; a Gemini stream whose last chunk has no finishReason is estimated with its wire counts, the same stream ended is reported.
+      status: passed
       allowed_mocks: none
-      falsifying_mutation: M2a, add the stream's estimated output to output: red; M2b, count a 429 as reported: red
+      falsifying_mutation: M2a, add the stream's estimated output to output: red; M2b, drop the non-2xx check: red; M2c, read only stream_usage for a cut (no Gemini rule): red
       vacuity_guard: the cut stream streamed enough text that the estimate is non-zero and larger than message_start's output
     - test_name: test_usage_model_label_is_bounded_and_account_joins
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
       description: RUM-T-5 (S1): a thousand distinct model strings outside the allow-list add one model="other" series per family; every account value on the usage series equals the value the account_* series carry for the same account; no label value is a session, request or device id.
-      status: planned
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M5a, label by the raw model string: red; M5b, write a hashed or prefixed account value: red; M5c, allow every table id on every provider: red
       vacuity_guard: at least one allow-listed model is also recorded and keeps its own series, and an OpenAI model id sent on a Claude account is recorded as other
     - test_name: test_usage_counting_never_changes_the_relayed_response
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
-      description: RUM-T-6 (S1): through the real serve-remote binary over the loopback provider simulator, a response whose body fails to parse is relayed byte-for-byte and counts absent; a well-formed one is relayed unchanged and counts reported with its tokens.
-      status: planned
+      description: RUM-T-6 (S1): through the real serve-remote binary over the loopback provider simulator, a response whose body fails to parse is relayed byte-for-byte and counts absent; a well-formed one is relayed unchanged and counts reported with its tokens; a 401 the proxy detours counts absent on the account it was sent on and the detoured attempt reported on the other.
+      status: passed
       allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs (no call to a real provider)
-      falsifying_mutation: M6, propagate the parse error to the exchange (or skip the relay on it): red
+      falsifying_mutation: M6, propagate the parse error to the exchange (or skip the relay on it): red; M6b, drop the record_replayed_fault call: red
+    - test_name: test_usage_switch_counts_the_fault_on_the_account_it_was_sent_on
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: S1 review fix (RUM-AREQ2, each under its own account): through the real serve-remote binary, an organization refusal on account-A switches the session to account-B, which answers; the refused attempt is account-A's absent exchange and account-B has none.
+      status: passed
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
+      falsifying_mutation: M6c, resolve the attempt's account after the replay decision (the switch): red
+      vacuity_guard: the request is answered 200 and counted reported on account-B, so the switch happened
+    - test_name: test_usage_non_inference_faults_are_not_exchanges
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: S1 review fix: a count_tokens request whose 401 is detoured adds no exchange, as its answer adds none (only inference requests are exchanges, as for the usage record).
+      status: passed
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
+      falsifying_mutation: M6d, drop the inference guard of the replay loop's hook call: red
+      vacuity_guard: the simulator saw both accounts asked, so the 401 was detoured
+    - test_name: a_local_answer_is_marked_and_an_upstream_one_is_not
+      file: crates/llm-api-proxy/src/mitm.rs
+      description: S1 review fix (manager, 2026-11-24): a switch's local answer is marked, so its capture's local_answer is set and the usage metrics skip it (the fault it replaced is counted under the old account); a response from upstream is not marked.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M6e, never set the mark in LocalAnswer::into_response: red
+      vacuity_guard: the unmarked response is checked in the same test
+    - test_name: the_usage_feed_record_ignores_local_answer
+      file: crates/llm-api-proxy/src/mitm.rs
+      description: S1 review fix: the usage feed reads MitmCapture, and its record for an exchange is byte-for-byte the same whether local_answer is set or not.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M6f, make the feed record depend on local_answer: red
+      vacuity_guard: the feed record does change with the capture's origin host (its receipt time, the clock's, is set aside)
       vacuity_guard: the well-formed exchange is seen on /metrics with non-zero tokens in the same run
     - test_name: test_usage_exposition_passes_promtool
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
       description: RUM-T-7 (S1, extended by S2 and S3): the real promtool check metrics accepts the rendered exposition, both before any exchange (empty families) and after one per dialect.
-      status: planned
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M7, render one usage family without its # TYPE line: red
-      vacuity_guard: the test fails, not skips, when promtool is missing from the dev shell; both expositions name every usage family
+      vacuity_guard: the test fails, not skips, when promtool is missing from the dev shell; both expositions name every usage family. promtool 3.11.3 accepts an exposition with no # TYPE line (found by the S1 review), so M7 is caught by the test's own check of each # TYPE line
     - test_name: test_usage_list_price_dollars_match_request_cost
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
       description: RUM-T-3 (S2): for one exchange per dialect the dollar counter equals request_cost(...).api_equivalent of the same usage and day, with source="price_table"; an unknown model raises usage_unpriced_exchanges_total and not the dollars; a usage.cost is counted verbatim with source="provider_reported".
-      status: planned
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M3a, price with a stale table (a fixed older version, or the request's day ignored): red; M3b, add 0 dollars for an unpriced exchange (or skip the unpriced count): red; M3c, price a provider-reported exchange from the table: red
       vacuity_guard: the dialects' expected dollars are pairwise different and non-zero, and the stale table of M3a prices the fixture differently
     - test_name: test_usage_rare_counters_are_zero_born
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
-      description: RUM-T-8 (S2): through the real serve-remote binary, before any exchange, usage_unpriced_exchanges_total and the source="provider_reported" dollar series exist at 0 for every configured account and every allow-listed model and other; one unpriced exchange then reads as 1 on the series that was 0; a pair first seen later is at 0 before its first increment.
-      status: planned
+      description: RUM-T-8 (S2): through the real serve-remote binary, before any exchange, usage_unpriced_exchanges_total and the source="provider_reported" dollar series exist at 0 for every configured account and every allow-listed model and other; one unpriced exchange then reads as 1 on the one series (agent, provider, account, model) that was 0, and nothing else moved.
+      status: passed
       allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
       falsifying_mutation: M8, create the rare series at their first increment: red
       vacuity_guard: the configured fleet has at least two accounts of two agents, and the series count per family equals the sum over accounts of (the account provider's allow-listed ids + 1)
+    - test_name: test_usage_rare_series_of_a_new_account_are_zero_born
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: S2 review fix (RUM-AREQ5): an account the proxy had not seeded gets, with its first exchange, the rare series of every other model of that exchange's provider at 0; the counted one reads 1.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M8c, drop the seeding in UsageCounters::add (keep the scrape-time seeding): red
+      vacuity_guard: the provider has more allow-listed models than the one counted
     - test_name: test_usage_ratelimit_headroom_gauges
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
       description: RUM-T-4 (S3): a recorded API-key response with the anthropic-ratelimit-* headers, and one with the x-ratelimit-* headers, set limit, remaining and reset_timestamp_seconds per resource (an RFC 3339 reset and a duration reset both as Unix timestamps); a subscription response sets none of them.
-      status: planned
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M4a, drop the reset conversion (export the raw duration or 0): red; M4b, set the gauges from a subscription response: red
-      vacuity_guard: both header families and both reset formats are present in the fixtures, and the subscription response carries the usage-window headers the account_window_* families read
+      vacuity_guard: both header families and both reset formats are present in the fixtures, and the subscription response carries the usage-window headers the account_window_* families read; the end-to-end test_usage_counting_never_changes_the_relayed_response sees the gauges set through the replay loop's response hook
 
 *** Notes
     - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch =selmetrics=, assigned
       2026-11-23. Slices: S1 (tokens, coverage, labels), S2 (dollars, unpriced, zero-born), S3 (rate-limit
       gauges); one reviewed commit each, the mutations run by an independent review agent; this docs slice
       lands first.
+    - *Gemini thinking (manager, 2026-11-23).* The spec's table assumed =UsageBreakdown= counted
+      =thoughtsTokenCount= as output; it did not, so Gemini thinking was never priced. Fixed in =ah-llm-cost= in
+      a commit of its own before S1
+      (issues/2026-11-23-gemini-thinking-tokens-are-left-out-of-the-usage-breakdown-so-gemini-thinking-is-never-priced.org),
+      which also corrects the session viewer's Gemini cost; Gemini thoughts count in
+      =usage_reasoning_tokens_total= too.
     - *The account label.* The usage series write =account= as the =account_*= families do (EWS11, decision A);
       the spec says the same since 4ca2587178.
     - *The model allow-list and the series bound (manager, 2026-11-23).* The whole builtin price table, not the
@@ -3037,7 +3115,29 @@
       only, as =reported_cost_usd= does; xAI's =cost_in_usd_ticks= is not read. RUM-Q2 (other entry points):
       =serve-remote= only, as the spec's "Where it is produced" says until the owner confirms. RUM-Q3: answered
       by S1.
-    - *Honest limits.* Proxy-hosted traffic only; a stream cut before any usage event, or an OpenAI stream cut
+    - *The S1 review (independent agent, 2026-11-24).* 10 of the 12 listed mutations red; M1c and M2b survived
+      (no untiered-write fixture, no non-2xx-with-usage fixture), now red with the fixtures added to RUM-T-1 and
+      RUM-T-2. Its probes found three defects, fixed in the review-fix commit: a fault the replay decision answered
+      by switching the session was counted under the new account (the attempt's account is now read before the
+      decision, =UpstreamRequestHooks::attempt_account=); a non-inference request's fault (=count_tokens=) was
+      counted (the hook call is now guarded as =publish_usage= is); a cut Gemini stream counted =reported=
+      (=stream_usage= knows only Anthropic's stream; a Gemini answer whose last chunk has no =finishReason= is now
+      =estimated=). The switch's locally synthesized answer was counted as an exchange of the new account; it is
+      now marked (=MitmCapture::local_answer=, the manager's decision of 2026-11-24) and skipped. ah-status-row's
+      M2e (the usage feed) is not pushed and its working tree does not touch =MitmCapture= or the replay loop.
+    - *The S2 and S3 review (independent agent, 2026-11-24).* Every named mutation red except M7 on a rate-limit
+      family (RUM-T-7 checked only the usage families' # TYPE lines and carried no gauge sample; it now does). Fixed
+      in the review-fix commit: RUM-T-8 checked the increment as a sum over account and model only (now the whole
+      label set, and that nothing else moved); nothing checked a newly seen account's other models (new test, M8c);
+      two huge provider dollar figures made the counter infinite (a sum leaving the finite range is now not added);
+      a rate-limit field missing from a response kept an older response's value (each resource's reading is now
+      replaced whole). Spec wording amended: the rare series exist from the first scrape, not "at start".
+    - *Honest limits.* An account served through another provider's host (a Claude account on Vertex) is seeded
+      under its agent's provider and counted under the host's: its first exchange there seeds that provider's
+      series, and that first increment is lost to =increase()=. The rate-limit gauges of an account that stops
+      sending the headers keep its last response's values. The Codex overload retries (=send_upstream_absorbing_overload=) are upstream responses
+      the metrics do not count (issues/2026-11-24-the-remote-proxy-usage-metrics-do-not-count-the-codex-overload-retries.org;
+      the manager kept that loop out of EWS12). Proxy-hosted traffic only; a stream cut before any usage event, or an OpenAI stream cut
       before =response.completed=, carries no usage object and counts =absent=. Counters restart at 0 with the
       proxy.
     - *Deploy.* No configuration and no new endpoint: the families appear on =/metrics= of =serve-remote= with the

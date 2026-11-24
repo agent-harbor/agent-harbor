@@ -4,96 +4,100 @@
  *
  * The activity feed's tokens (specs/Design-System/WebUI/activity-feed-gui.md
  * §1.1, FST-2/FST-3), scoped to the feed's scroller ([data-activity-feed]).
+ * Defined once for every theme (Themes.md): each colour derives from the
+ * theme's semantic tokens, nothing here is keyed on `.light`.
  *
- * Author palette (round 3, iteration 2). Rules:
- *  - no author hue within ~25° of a status hue (error ~25, running ~50,
+ * Author palette (round 5: derived from the theme). An author colour takes
+ * its LIGHTNESS from the theme's text, a point between --text-muted and
+ * --text-primary (`color-mix(in oklab, var(--text-primary) s%,
+ * var(--text-muted))`), and keeps its own hue and chroma. Since the theme
+ * holds --text-muted and --text-primary at >= 4.5:1 on the page, section,
+ * card and hover surfaces (THM-6), every author name is >= 4.6:1 there in
+ * every theme. The chroma is capped by the sRGB gamut at that lightness
+ * (`min(C, (1 - l) * a, l * b)`, a/b the hue's gamut slopes above/below its
+ * cusp), so no theme asks the browser to clip or gamut-map a colour.
+ * Rules:
+ *  - no author hue within ~35° of a status hue (error ~25, running ~50,
  *    warning ~90, success ~145) or the brand cyan (~200): the chromatic
- *    authors live in 230..355;
- *  - self, the sub-agent and operator-0..3 pairwise ΔE OK ≥ 0.08 in each
- *    theme; operators are told apart by hue AND lightness tier, since five
- *    chromatic hues do not fit 230..355 at one lightness;
- *  - the sub-agent is desaturated (C 0.05, a greyed violet): it always
- *    carries its own model mark and a dashed rail, which frees the violet
- *    band for operators;
- *  - name text ≥ 4.5:1 on --surface-page.
+ *    authors live in 235..350;
+ *  - self, the sub-agent and operator-0..3 pairwise ΔE OK >= 0.08 in Neon
+ *    Cyan and Figma Clean; operators are told apart by hue AND lightness
+ *    tier, since five chromatic hues do not fit 235..350 at one lightness;
+ *  - the sub-agent is desaturated (a greyed violet): it always carries its
+ *    own model mark and its indented strip under the neutral guide (no
+ *    coloured rail), which frees the violet band for operators.
  * Operators take index fnv1a(id) % 4 (the next free one on a collision),
- * so the first four operators of a session use 0..3; 4..7 (the same hues
- * at the other lightness) only serve a fifth operator and up (feed-items.ts).
+ * so the first four operators of a session use 0..3; 4..7 only serve a
+ * fifth operator and up (feed-items.ts).
  *
- *               hue  dark L/C    light L/C   contrast d/l   name
- *   self        262  0.78/0.13   0.52/0.15    9.8 / 5.6     blue (the viewer)
- *   agent       250  0.78/0.03   0.52/0.03   10.1 / 5.5     grey-blue
- *   subagent    290  0.74/0.05   0.48/0.05    8.6 / 6.6     greyed violet
- *   system        -  0.78/0      0.52/0      10.1 / 5.5     grey
- *   operator-0  350  0.76/0.15   0.54/0.18    8.8 / 5.6     rose
- *   operator-1  312  0.72/0.17   0.48/0.19    7.6 / 7.3     orchid
- *   operator-2  295  0.87/0.07   0.40/0.15   13.4 / 9.9     lilac (pale / deep)
- *   operator-3  235  0.70/0.11   0.44/0.09    7.7 / 7.6     steel blue
- *   operator-4  350  0.64/0.15   0.42/0.15    5.5 / 9.2
- *   operator-5  312  0.62/0.16   0.32/0.13    5.1 / 13.5
- *   operator-6  290  0.66/0.13   0.56/0.13    6.2 / 4.9
- *   operator-7  235  0.58/0.09   0.34/0.07    4.8 / 11.6
- * Min ΔE OK over {self, subagent, operator-0..3}: dark 0.098 (self ~
- * subagent), light 0.084 (subagent ~ operator-3); every operator-0..3 pair
- * ≥ 0.11 (dark) / 0.10 (light); rose ~ steel blue (the synthetic session's
- * Bogdan ~ Alice) 0.23 / 0.25. Tier 4..7 vs self/subagent ≥ 0.08, among
- * themselves ≥ 0.07. (sRGB contrast, OKLab ΔE; computed by script.)
- * Retired: olive 115 (read as warning beside the question callout), violet
- * 305 for the sub-agent, teal 175 (between success and brand cyan).
+ *               s    C      hue  Neon Cyan L/C  Figma L/C   name
+ *   self        22   0.14   262  0.73/0.13      0.46/0.14   blue (the viewer)
+ *   agent       37   0.03   251  0.77/0.03      0.41/0.03   grey-blue
+ *   subagent    18   0.026  298  0.71/0.03      0.47/0.03   greyed violet
+ *   system      39   0      -    0.78/0         0.40/0      grey
+ *   operator-0  44   0.213  350  0.80/0.12      0.39/0.16   rose
+ *   operator-1  15   0.187  317  0.70/0.19      0.48/0.19   orchid
+ *   operator-2  66   0.151  296  0.87/0.07      0.32/0.15   lilac (pale / deep)
+ *   operator-3  54   0.22   235  0.83/0.10      0.36/0.08   steel blue
+ *   operator-4  12   0.151  350  0.69/0.15      0.49/0.15
+ *   operator-5  40   0.141  313  0.78/0.14      0.40/0.14
+ *   operator-6   7   0.13   292  0.68/0.13      0.50/0.13
+ *   operator-7   0   0.109  235  0.65/0.11      0.53/0.11
+ * Min ΔE OK over {self, subagent, operator-0..3}: 0.095 Neon Cyan, 0.121
+ * Figma Clean, 0.093..0.111 Solar Dark / Solar Light / Daylight, 0.074..0.078
+ * Nocturne / Fjord / Onyx (their text spans a shorter lightness range); tier
+ * 4..7 against the others >= 0.08 (Neon Cyan, Figma), >= 0.064 elsewhere.
+ * Name text on page / section / card / hover >= 4.61:1 in all eight themes.
+ * (sRGB contrast, OKLab ΔE; computed by script.)
  *
  * Tints: color-mix(in oklch, var(--author-x) 6%, transparent) and so on
- * (≤ 8 % behind text, FEED-8; 14 % for a person mark's disc, FST-10).
- * The theme follows app.css: dark by default, light under :root.light.
+ * (<= 8 % behind text, FEED-8; 14 % for a person mark's disc, FST-10).
  */
 
 [data-activity-feed] {
-  --author-self: oklch(0.78 0.13 262);
-  --author-agent: oklch(0.78 0.03 250);
-  --author-subagent: oklch(0.74 0.05 290);
-  --author-system: oklch(0.78 0 0);
-  --author-operator-0: oklch(0.76 0.15 350);
-  --author-operator-1: oklch(0.72 0.17 312);
-  --author-operator-2: oklch(0.87 0.07 295);
-  --author-operator-3: oklch(0.7 0.11 235);
-  --author-operator-4: oklch(0.64 0.15 350);
-  --author-operator-5: oklch(0.62 0.16 312);
-  --author-operator-6: oklch(0.66 0.13 290);
-  --author-operator-7: oklch(0.58 0.09 235);
+  --author-self: oklch(
+    from color-mix(in oklab, var(--text-primary) 22%, var(--text-muted)) l
+      min(0.14, (1 - l) * 0.47, l * 0.46) 262
+  );
+  --author-agent: oklch(
+    from color-mix(in oklab, var(--text-primary) 37%, var(--text-muted)) l 0.03 251
+  );
+  --author-subagent: oklch(
+    from color-mix(in oklab, var(--text-primary) 18%, var(--text-muted)) l 0.026 298
+  );
+  --author-system: oklch(
+    from color-mix(in oklab, var(--text-primary) 39%, var(--text-muted)) l 0 0
+  );
+  --author-operator-0: oklch(
+    from color-mix(in oklab, var(--text-primary) 44%, var(--text-muted)) l
+      min(0.213, (1 - l) * 0.57, l * 0.41) 350
+  );
+  --author-operator-1: oklch(
+    from color-mix(in oklab, var(--text-primary) 15%, var(--text-muted)) l
+      min(0.187, (1 - l) * 0.71, l * 0.48) 317
+  );
+  --author-operator-2: oklch(
+    from color-mix(in oklab, var(--text-primary) 66%, var(--text-muted)) l
+      min(0.151, (1 - l) * 0.53, l * 0.54) 296
+  );
+  --author-operator-3: oklch(
+    from color-mix(in oklab, var(--text-primary) 54%, var(--text-muted)) l
+      min(0.22, (1 - l) * 0.55, l * 0.21) 235
+  );
+  --author-operator-4: oklch(
+    from color-mix(in oklab, var(--text-primary) 12%, var(--text-muted)) l
+      min(0.151, (1 - l) * 0.57, l * 0.41) 350
+  );
+  --author-operator-5: oklch(
+    from color-mix(in oklab, var(--text-primary) 40%, var(--text-muted)) l
+      min(0.141, (1 - l) * 0.66, l * 0.49) 313
+  );
+  --author-operator-6: oklch(
+    from color-mix(in oklab, var(--text-primary) 7%, var(--text-muted)) l
+      min(0.13, (1 - l) * 0.51, l * 0.55) 292
+  );
+  --author-operator-7: oklch(from var(--text-muted) l min(0.109, (1 - l) * 0.55, l * 0.21) 235);
 
-  /* Diffs: the status hues, a quiet background and a readable sign/text. */
-  --af-diff-add-fg: oklch(0.8 0.15 150);
-  --af-diff-add-bg: oklch(0.8 0.15 150 / 0.1);
-  --af-diff-del-fg: oklch(0.75 0.15 25);
-  --af-diff-del-bg: oklch(0.75 0.15 25 / 0.1);
-  --af-diff-ctx-fg: var(--text-secondary);
-
-  /* Questions (warning) and the model mark's glyph. */
-  --af-question: var(--status-warning);
-  --af-question-bg: color-mix(in oklch, var(--status-warning) 6%, transparent);
+  /* The model mark's glyph. */
   --af-mark-glyph: var(--text-secondary);
-
-  /* The placeholder sidebars of the frame (FST-15): quiet. */
-  --af-placeholder-bg: var(--surface-section);
-  --af-placeholder-fg: var(--text-muted);
-  --af-rule: var(--border-default);
-}
-
-:root.light [data-activity-feed] {
-  --author-self: oklch(0.52 0.15 262);
-  --author-agent: oklch(0.52 0.03 250);
-  --author-subagent: oklch(0.48 0.05 290);
-  --author-system: oklch(0.52 0 0);
-  --author-operator-0: oklch(0.54 0.18 350);
-  --author-operator-1: oklch(0.48 0.19 312);
-  --author-operator-2: oklch(0.4 0.15 295);
-  --author-operator-3: oklch(0.44 0.09 235);
-  --author-operator-4: oklch(0.42 0.15 350);
-  --author-operator-5: oklch(0.32 0.13 312);
-  --author-operator-6: oklch(0.56 0.13 290);
-  --author-operator-7: oklch(0.34 0.07 235);
-
-  --af-diff-add-fg: oklch(0.5 0.15 150);
-  --af-diff-add-bg: oklch(0.6 0.15 150 / 0.1);
-  --af-diff-del-fg: oklch(0.52 0.18 25);
-  --af-diff-del-bg: oklch(0.6 0.18 25 / 0.1);
 }

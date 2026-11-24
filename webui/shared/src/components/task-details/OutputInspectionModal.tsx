@@ -13,9 +13,11 @@
  * **PRD Reference**: Agent-Activity-TUI-PRD.md - Output Inspection Modal section.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Background: gray-900 (modal body)
- * - Stderr gutter: red-500/20 background
+ * - stderr rows: the error status tint (8 % row, 15 % gutter) with the
+ *   status text colour and a `!` glyph in the gutter; a stderr warning line
+ *   ([WARN], npm WARN, warning:) takes the warning status and a `▲` glyph
  * - Typography: JetBrains Mono for output content
  * - Animations: 0.2s for interactions
  */
@@ -128,53 +130,90 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
 // Sub-components
 // =============================================================================
 
+/** A stderr line that is a warning, not an error ([WARN], npm WARN, warning:). */
+const WARNING_LINE = /^\s*(\[warn(ing)?\]|npm warn\b|warn(ing)?(:|\s))/i;
+
+/** How a line reads: stdout, a stderr warning or other stderr. */
+function lineKind(line: OutputLine): 'stdout' | 'warning' | 'stderr' {
+  if (!line.isStderr) return 'stdout';
+  return WARNING_LINE.test(line.content) ? 'warning' : 'stderr';
+}
+
+/** Row tint, gutter tint and edge, text colour and gutter glyph of each kind (the status tokens). */
+const LINE_STYLE = {
+  stdout: { row: '', gutter: 'border-bdr', text: 'text-primary', glyph: '', label: '' },
+  warning: {
+    row: 'bg-[var(--output-warning-bg)]',
+    gutter: 'bg-[var(--output-warning-gutter)] border-status-warning/40',
+    text: 'text-status-warning-text',
+    glyph: '▲',
+    label: 'stderr warning',
+  },
+  stderr: {
+    row: 'bg-[var(--output-error-bg)]',
+    gutter: 'bg-[var(--output-error-gutter)] border-status-error/40',
+    text: 'text-status-error-text',
+    glyph: '!',
+    label: 'stderr',
+  },
+} as const;
+
+/** The shell's 128 + n exit codes of the usual terminating signals. */
+const SIGNALS: Record<number, string> = {
+  129: 'SIGHUP',
+  130: 'SIGINT',
+  131: 'SIGQUIT',
+  134: 'SIGABRT',
+  137: 'SIGKILL',
+  139: 'SIGSEGV',
+  141: 'SIGPIPE',
+  143: 'SIGTERM',
+};
+
+/** The signal an exit code reports, if it is one of the usual ones. */
+function signalOf(exitCode: number | null): string | undefined {
+  return exitCode === null ? undefined : SIGNALS[exitCode];
+}
+
 /**
  * Text view component for displaying output lines.
  */
 function TextView(props: { lines: OutputLine[] }): JSX.Element {
   return (
-    <div class="font-mono text-sm overflow-auto max-h-[60vh]" data-testid="text-view">
+    <div
+      class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh] [font-variant-ligatures:none]"
+      data-testid="text-view"
+    >
       <For each={props.lines}>
-        {(line, index) => (
-          <div
-            class={`
-              flex
-              ${line.isStderr ? 'bg-red-500/10' : ''}
-            `}
-            data-testid={`output-line-${index()}`}
-          >
-            {/* Line number */}
+        {(line, index) => {
+          const kind = lineKind(line);
+          const style = LINE_STYLE[kind];
+          return (
             <div
-              class={`
-                w-12 flex-shrink-0 px-2 py-0.5
-                text-right text-muted
-                select-none
-                border-r
-                ${line.isStderr ? 'bg-red-500/20 border-red-500/30' : 'border-bdr'}
-              `}
+              class={`flex ${style.row}`}
+              data-testid={`output-line-${index()}`}
+              data-kind={kind}
             >
-              {index() + 1}
+              {/* Line number and the stderr glyph: the gutter */}
+              <div
+                class={`flex w-14 flex-shrink-0 select-none items-baseline gap-1 border-r py-0.5 pl-1 pr-2 text-secondary ${style.gutter}`}
+                title={style.label || undefined}
+              >
+                <span
+                  class={`w-3 flex-none text-center text-[11px] font-bold ${style.text}`}
+                  aria-label={style.label || undefined}
+                >
+                  {style.glyph}
+                </span>
+                <span class="flex-1 text-right">{index() + 1}</span>
+              </div>
+              {/* Content */}
+              <pre class={`flex-1 px-3 py-0.5 whitespace-pre-wrap break-all ${style.text}`}>
+                {line.content || ' '}
+              </pre>
             </div>
-            {/* Stderr gutter indicator */}
-            <div
-              class={`
-                w-1 flex-shrink-0
-                ${line.isStderr ? 'bg-red-500' : ''}
-              `}
-              title={line.isStderr ? 'stderr' : undefined}
-            />
-            {/* Content */}
-            <pre
-              class={`
-                flex-1 px-3 py-0.5
-                whitespace-pre-wrap break-all
-                ${line.isStderr ? 'text-status-error' : 'text-primary'}
-              `}
-            >
-              {line.content || ' '}
-            </pre>
-          </div>
-        )}
+          );
+        }}
       </For>
     </div>
   );
@@ -197,7 +236,7 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
   const rows = () => chunkArray(allBytes(), 16);
 
   return (
-    <div class="font-mono text-sm overflow-auto max-h-[60vh]" data-testid="hex-view">
+    <div class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh]" data-testid="hex-view">
       <For each={rows()}>
         {(row, rowIndex) => (
           <div class="flex hover:bg-surface-hover/50" data-testid={`hex-row-${rowIndex()}`}>
@@ -211,7 +250,7 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
               <For each={row}>
                 {(byte, byteIndex) => (
                   <>
-                    <span class={byte.isStderr ? 'text-status-error' : 'text-cyan-400'}>
+                    <span class={byte.isStderr ? 'text-status-error-text' : 'text-brand'}>
                       {byte.hex}
                     </span>
                     {/* Add extra space after 8 bytes */}
@@ -237,7 +276,7 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
             <div class="flex-1 px-2 py-0.5">
               <For each={row}>
                 {byte => (
-                  <span class={byte.isStderr ? 'text-status-error' : 'text-primary'}>
+                  <span class={byte.isStderr ? 'text-status-error-text' : 'text-primary'}>
                     {byte.char}
                   </span>
                 )}
@@ -269,7 +308,7 @@ function BytesHexView(props: { bytes: Uint8Array }): JSX.Element {
   );
   return (
     <div
-      class="font-mono text-sm overflow-auto max-h-[60vh] py-1"
+      class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh] py-1"
       data-testid="hex-view"
       data-hex-source="bytes"
     >
@@ -344,7 +383,8 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
           .join('\n');
 
   // Statistics
-  const stderrLineCount = () => lines().filter(l => l.isStderr).length;
+  const warningLineCount = () => lines().filter(l => lineKind(l) === 'warning').length;
+  const stderrLineCount = () => lines().filter(l => lineKind(l) === 'stderr').length;
 
   // Handle copy
   const handleCopy = async () => {
@@ -361,7 +401,7 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
     <Modal
       title={
         <code
-          class="block truncate font-mono text-[13px] font-medium"
+          class="block truncate font-mono text-[13px] font-medium [font-variant-ligatures:none]"
           title={props.command}
           data-testid="output-inspection-title"
         >
@@ -381,11 +421,17 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
           <span
             class={`flex-none rounded px-2 py-0.5 font-mono text-xs font-medium ${
               props.exitCode === 0
-                ? 'bg-status-success/15 text-status-success'
-                : 'bg-status-error/15 text-status-error'
+                ? 'bg-status-success/15 text-status-success-text'
+                : signalOf(props.exitCode)
+                  ? 'bg-status-warning/15 text-status-warning-text'
+                  : 'bg-status-error/15 text-status-error-text'
             }`}
+            title={props.exitCode === 0 ? undefined : `exit code ${props.exitCode}`}
+            data-testid="output-exit-chip"
           >
-            {props.exitCode === 0 ? 'SUCCESS' : `EXIT ${props.exitCode}`}
+            {props.exitCode === 0
+              ? 'SUCCESS'
+              : (signalOf(props.exitCode) ?? `EXIT ${props.exitCode}`)}
           </span>
         </Show>
       }
@@ -469,8 +515,13 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
             </span>
           </Show>
           <Show when={stderrLineCount() > 0}>
-            <span class="text-status-error">
+            <span class="text-status-error-text">
               {stderrLineCount()} stderr {stderrLineCount() === 1 ? 'line' : 'lines'}
+            </span>
+          </Show>
+          <Show when={warningLineCount() > 0}>
+            <span class="text-status-warning-text">
+              {warningLineCount()} {warningLineCount() === 1 ? 'warning' : 'warnings'}
             </span>
           </Show>
         </div>

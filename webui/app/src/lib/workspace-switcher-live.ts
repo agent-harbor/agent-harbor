@@ -18,7 +18,7 @@ import type {
 import type { WorkspaceSwitcherServices } from '../viewmodel/workspace-switcher-services';
 
 /** The template catalog: `GET /api/v1/extensions?category=workspace-template`. */
-export const loadWorkspaceTemplates: LoadTemplates = () => apiClient.listWorkspaceTemplates();
+const loadWorkspaceTemplates: LoadTemplates = () => apiClient.listWorkspaceTemplates();
 
 /**
  * Submitting the New Workspace dialog creates the workspace record
@@ -27,7 +27,7 @@ export const loadWorkspaceTemplates: LoadTemplates = () => apiClient.listWorkspa
  * checkout it hosts, so a refusal is reported with the CLI command instead
  * (see `createWorkspaceAndApplyTemplate`).
  */
-export const submitWorkspaceTemplate: SubmitWorkspaceTemplate = request =>
+const submitWorkspaceTemplate: SubmitWorkspaceTemplate = request =>
   createWorkspaceAndApplyTemplate(apiClient, request);
 
 /**
@@ -35,7 +35,7 @@ export const submitWorkspaceTemplate: SubmitWorkspaceTemplate = request =>
  * A server that does not host the checkout answers `409`, and one without the
  * route `404`; either rejects, and the row shows no counters (WSIX-AREQ2).
  */
-export const loadWorkspaceIndexSummary = (workspace: Workspace) =>
+const loadWorkspaceIndexSummary = (workspace: Workspace) =>
   apiClient.getWorkspaceIndex(workspace.id);
 
 export function createLiveWorkspaceSwitcherServices(): WorkspaceSwitcherServices {

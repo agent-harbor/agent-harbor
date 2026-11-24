@@ -2319,3 +2319,95 @@ async fn a_resumed_transcript_the_recorder_does_not_follow_reports_its_classes_u
     };
     launch.end(vec![reported]).await
 }
+
+/// The Manager block stored in the `runtime_config` of session `id` in the
+/// SQLite database at `db_path` (`manager_request`, the key a task's is stored
+/// under); `None` when the row has none, `Err` when there is no row.
+async fn stored_manager_block(db_path: &Path, id: &str) -> Result<Option<serde_json::Value>> {
+    use sqlx::Row;
+    let pool = oss_hub_harness::server_db(db_path).await?;
+    let row = sqlx::query("SELECT runtime_config FROM sessions WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&pool)
+        .await?
+        .with_context(|| format!("no session row {id} in {}", db_path.display()))?;
+    let config: Option<String> = row.try_get("runtime_config")?;
+    let config: serde_json::Value = match config {
+        Some(text) => serde_json::from_str(&text)?,
+        None => serde_json::Value::Null,
+    };
+    Ok(config.get("manager_request").filter(|block| !block.is_null()).cloned())
+}
+
+/// BRM6 (operator decision 2026-11-24, `specs/Manager-Agent.md` FM-AREQ8): a
+/// direct launch that consents to the Manager (`--auto-answer`,
+/// `--auto-answer-timing`) carries the same block a task does, on its row on
+/// the machine that runs it and on the hub its daemon registers it with,
+/// where the evaluation scheduler enforces it. A launch that consents to
+/// nothing carries no block in either place, so the Manager there may only
+/// draft.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_launch_carries_its_manager_consent_to_the_hub() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "manager_consent")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20c")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+    let host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.add_server("hub", &hub, &mut log)?;
+
+    let (consenting, _) = host.launch_detached_with(
+        &[
+            "--auto-answer",
+            "questions",
+            "--auto-answer-timing",
+            "earliest",
+        ],
+        &mut log,
+    )?;
+    let (silent, _) = host.launch_detached(&mut log)?;
+    for id in [&consenting, &silent] {
+        wait_for_hub(
+            &hub,
+            &format!("/api/v1/sessions/{id}"),
+            "the hub records the launch",
+            DEADLINE,
+            &mut log,
+            |body| body["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION),
+        )
+        .await?;
+    }
+
+    let expected = serde_json::json!({
+        "autoAnswer": ["questions"],
+        "autoAnswerTiming": "earliest",
+    });
+    let host_db = host.ah_home.join("daemon.sqlite");
+    for (place, db) in [
+        ("the host", host_db.as_path()),
+        ("the hub", hub.db_path.as_path()),
+    ] {
+        let block = stored_manager_block(db, &consenting).await?;
+        log.record(format!("{place}: consenting launch's block {block:?}"));
+        ensure!(
+            block.as_ref() == Some(&expected),
+            "{place} must store the consenting launch's Manager block {expected}, not {block:?}; {}",
+            log.context()
+        );
+        let block = stored_manager_block(db, &silent).await?;
+        ensure!(
+            block.is_none(),
+            "{place} must store no Manager block for a launch without consent, not {block:?}; {}",
+            log.context()
+        );
+    }
+
+    end_sessions(
+        &host,
+        &hub,
+        &[consenting.as_str(), silent.as_str()],
+        &mut log,
+    )
+    .await?;
+    hub_process.stop();
+    Ok(())
+}

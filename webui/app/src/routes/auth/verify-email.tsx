@@ -12,44 +12,22 @@
  * enabled.
  */
 
-import { createSignal, onMount } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { useSearchParams } from '@solidjs/router';
-import {
-  VerifyEmailView,
-  type VerifyEmailViewState,
-} from '@agent-harbor/webui-shared/components/sign-in/index';
-import { submitVerifyEmail } from '@agent-harbor/platform-contract/viewmodel/auth-vm';
-import { apiClient } from '~/lib/api';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
 
-function VerifyEmailContent() {
-  const [searchParams] = useSearchParams();
-  const [state, setState] = createSignal<VerifyEmailViewState>('idle');
-  const [message, setMessage] = createSignal('');
-
-  onMount(async () => {
-    const token = typeof searchParams['token'] === 'string' ? searchParams['token'] : '';
-    setState('submitting');
-    const next = await submitVerifyEmail(apiClient, token);
-    setState(next.status);
-    setMessage(
-      next.status === 'success'
-        ? (next.result?.message ?? '')
-        : next.serverError || next.fieldErrors['token'] || '',
-    );
-  });
-
-  return <VerifyEmailView state={state()} message={message()} />;
-}
+import { VerifyEmailPageView } from '../../pages/auth/VerifyEmailPageView';
+import { useAuthPageServices } from '../../pages/auth/services-context';
+import { createVerifyEmailPageVM } from '../../pages/auth/verify-email-page-vm';
 
 export default function VerifyEmailRoute() {
+  const [searchParams] = useSearchParams();
+  const vm = createVerifyEmailPageVM(useAuthPageServices(), () =>
+    typeof searchParams['token'] === 'string' ? searchParams['token'] : '',
+  );
   return (
     <>
       <Title>Verify your email - Agent Harbor</Title>
-      <PlatformOnly feature="auth" featureLabel="Authentication">
-        <VerifyEmailContent />
-      </PlatformOnly>
+      <VerifyEmailPageView vm={vm} />
     </>
   );
 }

@@ -266,7 +266,7 @@ fn resolve_bootstrap_token(args: &OperatorEnrollmentArgs) -> Result<Option<Strin
 
 /// [`BOOTSTRAP_TOKEN_ENV`], when set to something other than whitespace.
 fn bootstrap_token_from_env() -> Option<String> {
-    std::env::var(BOOTSTRAP_TOKEN_ENV)
+    ah_proc_contain::server_secrets::var(BOOTSTRAP_TOKEN_ENV)
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())

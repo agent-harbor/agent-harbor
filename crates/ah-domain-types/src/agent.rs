@@ -56,6 +56,11 @@ pub enum AgentSoftware {
     /// (`muse serve`); no ACP endpoint (specs/3rd-Party-Agents/Muse.md).
     #[cfg_attr(feature = "clap", value(alias = "muse-code"))]
     Muse,
+    /// Z.ai ZCode CLI agent (`zcode`): native TUI plus headless `--prompt`
+    /// runs; no ACP endpoint (upstream removed its `acp` command,
+    /// specs/3rd-Party-Agents/Zai-ZCode.md § Integration Path Decision).
+    #[cfg_attr(feature = "clap", value(alias = "z-code", alias = "zai-zcode"))]
+    Zcode,
     /// AntiGravity CLI agent
     #[cfg_attr(feature = "clap", value(name = "agy", alias = "anti-gravity"))]
     AntiGravity,
@@ -229,6 +234,19 @@ const AGENT_SOFTWARE_ALIASES: &[AgentSoftwareAlias] = &[
         software: AgentSoftware::Muse,
         match_rule: AgentSoftwareAliasMatch::Normalized,
     },
+    // `z-code` normalizes to `zcode`. `zai` and `glm` are deliberately not
+    // aliases: they name the provider and its models, which OpenCode serves
+    // too (specs/3rd-Party-Agents/Zai-ZCode.md § Integration Path Decision).
+    AgentSoftwareAlias {
+        alias: "zcode",
+        software: AgentSoftware::Zcode,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "zaizcode",
+        software: AgentSoftware::Zcode,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
     AgentSoftwareAlias {
         alias: "agy",
         software: AgentSoftware::AntiGravity,
@@ -347,6 +365,7 @@ impl AgentSoftware {
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
             AgentSoftware::Muse => "muse",
+            AgentSoftware::Zcode => "zcode",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp",
@@ -406,6 +425,7 @@ impl AgentSoftware {
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",         // Amp CLI binary
             AgentSoftware::Muse => "muse",       // No ACP mode; see supports_acp().
+            AgentSoftware::Zcode => "zcode",     // No ACP mode; see supports_acp().
             AgentSoftware::AntiGravity => "agy", // AntiGravity CLI binary
             AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp-client", // Generic ACP client
@@ -434,6 +454,8 @@ impl AgentSoftware {
             AgentSoftware::Amp => &[],   // Amp uses --execute for non-interactive mode
             // Muse has no ACP endpoint (MSP over `muse serve` instead).
             AgentSoftware::Muse => &[],
+            // ZCode removed its `acp` command; `app-server` is its own RPC.
+            AgentSoftware::Zcode => &[],
             // agy has no ACP mode; see supports_acp().
             AgentSoftware::AntiGravity => &[],
             AgentSoftware::Antigravity => &[],
@@ -453,7 +475,8 @@ impl AgentSoftware {
     pub fn has_direct_launcher(&self) -> bool {
         // The task executor and the REST server launch a direct-launcher
         // agent as `ah <cli_arg>`, so an agent belongs here only once that
-        // subcommand exists (Muse joined with `ah muse`, Muse campaign M4).
+        // subcommand exists (Muse joined with `ah muse`, Muse campaign M4;
+        // ZCode with `ah zcode`, ZCode campaign M6).
         matches!(
             self,
             AgentSoftware::Codex
@@ -463,6 +486,7 @@ impl AgentSoftware {
                 | AgentSoftware::Goose
                 | AgentSoftware::Grok
                 | AgentSoftware::Muse
+                | AgentSoftware::Zcode
                 | AgentSoftware::Amp
                 | AgentSoftware::CursorCli
                 | AgentSoftware::Cursor
@@ -491,7 +515,9 @@ impl AgentSoftware {
     ///
     /// Muse is absent on purpose: it has no ACP endpoint (its structured
     /// surface is MSP over `muse serve`); an MSP→ACP bridge is a separate,
-    /// optional decision (Muse campaign M13).
+    /// optional decision (Muse campaign M13). ZCode is absent too: upstream
+    /// removed its `acp` command (`Unknown command: acp`), and `app-server`
+    /// speaks ZCode's own RPC protocol, not ACP.
     pub fn supports_acp(&self) -> bool {
         matches!(
             self,
@@ -550,6 +576,7 @@ impl AgentSoftware {
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
             AgentSoftware::Muse => "muse",
+            AgentSoftware::Zcode => "zcode",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp",
@@ -587,6 +614,7 @@ impl AgentSoftware {
             AgentSoftware::Grok => "Grok Build",
             AgentSoftware::Amp => "Amp Code",
             AgentSoftware::Muse => "Muse Code",
+            AgentSoftware::Zcode => "ZCode (Z.ai)",
             AgentSoftware::AntiGravity => "AntiGravity CLI",
             AgentSoftware::Antigravity => "Antigravity",
             AgentSoftware::Acp => "ACP Client",
@@ -618,6 +646,7 @@ impl AgentSoftware {
             | AgentSoftware::Grok
             | AgentSoftware::Amp
             | AgentSoftware::Muse
+            | AgentSoftware::Zcode
             | AgentSoftware::AntiGravity
             | AgentSoftware::Antigravity
             | AgentSoftware::Acp
@@ -709,6 +738,10 @@ impl AgentSoftware {
             // campaign's M10 (credentials parity), so a Muse account satisfies
             // no provider restriction.
             AgentSoftware::Muse => None,
+            // Z.ai is not modelled as an upstream provider until the ZCode
+            // campaign's M18 (credentials parity); until then a ZCode account
+            // satisfies no provider restriction.
+            AgentSoftware::Zcode => None,
         }
     }
 
@@ -727,6 +760,7 @@ impl AgentSoftware {
             AgentSoftware::Grok,
             AgentSoftware::Amp,
             AgentSoftware::Muse,
+            AgentSoftware::Zcode,
             AgentSoftware::AntiGravity,
             AgentSoftware::Antigravity,
             AgentSoftware::Acp,
@@ -974,7 +1008,9 @@ impl AgentSoftware {
                 last_verified: "2026-05-20",
             },
             // Muse: no credential path is classified until the campaign's M10.
-            Self::Amp | Self::Muse => CredentialSwitchingCapability {
+            // ZCode: unmeasured until the ZCode campaign's M18 runs the
+            // credential-switch probe (spec § Credential switching).
+            Self::Amp | Self::Muse | Self::Zcode => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::FailClosed,
                 subscription_strategy: CredentialSwitchStrategy::FailClosed,
                 fallback_strategy: None,
@@ -1125,6 +1161,7 @@ impl AgentSoftware {
             | Self::Grok
             | Self::Amp
             | Self::Muse
+            | Self::Zcode
             | AgentSoftware::AntiGravity => ExtraTranslationCapability {
                 skills: ExtraPieceSupport::Unverified,
                 mcp: ExtraPieceSupport::Unverified,
@@ -1287,6 +1324,19 @@ impl AgentSoftware {
             ProviderHost::new("api.meta.ai", TestOnly),
             ProviderHost::forward_only("auth.meta.com", TestOnly),
         ];
+        // ZCode's model endpoints (specs/3rd-Party-Agents/Zai-ZCode.md
+        // § Credentials): the Z.ai and BigModel Coding Plan APIs an API-key
+        // provider reaches, and ZCode's own plan gateway on `zcode.z.ai`
+        // that a membership login reaches. `chat.z.ai` is the OAuth
+        // authorize host and is never redirected to a scripted backend.
+        // Production does not connect-redirect ZCode until the campaign's
+        // M17, so every host is `HermeticTestOnly`.
+        const ZCODE: &[ProviderHost] = &[
+            ProviderHost::new("api.z.ai", TestOnly),
+            ProviderHost::new("open.bigmodel.cn", TestOnly),
+            ProviderHost::new("zcode.z.ai", TestOnly),
+            ProviderHost::forward_only("chat.z.ai", TestOnly),
+        ];
         // GitHub Copilot CLI's model API (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`
         // § GitHub Copilot CLI, decision Q55), where it presents its GitHub
         // token. In remote mode it is session-scoped
@@ -1326,6 +1376,7 @@ impl AgentSoftware {
             AgentSoftware::Grok => ProviderModel::HostedSubscription { hosts: GROK },
             AgentSoftware::Amp => ProviderModel::HostedSubscription { hosts: AMP },
             AgentSoftware::Muse => ProviderModel::HostedSubscription { hosts: MUSE },
+            AgentSoftware::Zcode => ProviderModel::HostedSubscription { hosts: ZCODE },
             AgentSoftware::Copilot => ProviderModel::HostedSubscription { hosts: COPILOT },
             AgentSoftware::AntiGravity => ProviderModel::HostedSubscription { hosts: ANTIGRAVITY },
             AgentSoftware::Antigravity => ProviderModel::HostedSubscription { hosts: ANTIGRAVITY },
@@ -2900,6 +2951,10 @@ mod tests {
             vec!["api.meta.ai", "auth.meta.com"]
         );
         assert_eq!(
+            host_names(AgentSoftware::Zcode.provider_model().connect_redirect_hosts()),
+            vec!["api.z.ai", "open.bigmodel.cn", "zcode.z.ai", "chat.z.ai"]
+        );
+        assert_eq!(
             host_names(AgentSoftware::Copilot.provider_model().connect_redirect_hosts()),
             vec!["api.githubcopilot.com", "api.openai.com"]
         );
@@ -3003,6 +3058,11 @@ mod tests {
         // Muse is not connect-redirected in production until its campaign's M9.
         assert_eq!(
             prod_host_names(&AgentSoftware::Muse.provider_model()),
+            Vec::<&str>::new()
+        );
+        // ZCode is not connect-redirected in production until its campaign's M17.
+        assert_eq!(
+            prod_host_names(&AgentSoftware::Zcode.provider_model()),
             Vec::<&str>::new()
         );
         assert_eq!(
@@ -3734,6 +3794,104 @@ mod tests {
                 <AgentSoftware as ValueEnum>::from_str("muse-code", false),
                 Ok(muse)
             );
+        }
+    }
+
+    /// ZCode campaign M5/M6: `AgentSoftware::Zcode` answers every helper with
+    /// the value specs/3rd-Party-Agents/Zai-ZCode.md gives for this stage: no
+    /// ACP, a direct launcher (`ah zcode`, M6), and no session pipeline, hooks
+    /// or credential flow until their milestones (M8, M10, M18).
+    #[test]
+    // Pins the deprecated booleans' values too.
+    #[allow(deprecated)]
+    fn test_zcode_agent_software_helpers() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-domain-zcode-agent-software-helpers-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, "checking ZCode AgentSoftware helpers\n")
+            .expect("test log should be written");
+
+        let zcode = AgentSoftware::Zcode;
+        assert_eq!(zcode.cli_arg(), "zcode");
+        assert_eq!(zcode.to_string(), "zcode");
+        assert_eq!(zcode.display_name(), "ZCode (Z.ai)");
+        assert_eq!(zcode.short_display_name(), "ZCode (Z.ai)");
+        assert_eq!(zcode.proxy_agent_type(), "zcode");
+        assert_eq!(zcode.acp_binary_name(), "zcode");
+        assert!(zcode.acp_args().is_empty());
+        assert_eq!(zcode.to_acp_command_string(), "zcode");
+
+        assert!(!zcode.supports_acp());
+        assert!(!AgentSoftware::acp_capable_variants().contains(&zcode));
+        assert!(zcode.has_direct_launcher());
+        assert!(!zcode.supports_resume());
+        assert!(!zcode.supports_credentials());
+        assert!(!AgentSoftware::credential_capable_variants().contains(&zcode));
+        assert!(!zcode.has_session_writer());
+        assert!(!zcode.has_session_watcher());
+        assert!(!zcode.has_snapshot_hooks());
+        assert!(!zcode.supports_sub_agents());
+        assert!(!zcode.supports_append_system_prompt());
+        assert!(!zcode.supports_replace_system_prompt());
+        assert!(!zcode.supports_tool_allow_list());
+        assert_eq!(zcode.upstream_provider_id(), None);
+        assert_eq!(
+            zcode.interrupted_subagent_resume_behavior(),
+            InterruptedSubAgentResumeBehavior::NotApplicable
+        );
+        let credentials = zcode.credential_switching_capability();
+        assert_eq!(
+            credentials.preferred_strategy,
+            CredentialSwitchStrategy::FailClosed
+        );
+        assert_eq!(credentials.verified_version, "unclassified");
+        assert_eq!(zcode.supports_mcp(), ExtraPieceSupport::Unverified);
+        assert_eq!(zcode.supports_skills(), ExtraPieceSupport::Unverified);
+        assert_eq!(zcode.supports_plugins(), ExtraPieceSupport::Unverified);
+        let ProviderModel::HostedSubscription { hosts } = zcode.provider_model() else {
+            panic!("ZCode ships its own hosted provider (Z.ai)");
+        };
+        assert!(hosts.iter().all(|h| h.scope == ProviderHostScope::HermeticTestOnly));
+        assert!(hosts.iter().any(|h| h.host == "chat.z.ai" && h.forward_only));
+
+        // Registry membership and every spelling; `zai` and `glm` name the
+        // provider, not this agent.
+        assert!(AgentSoftware::all().contains(&zcode));
+        for spelling in [
+            "zcode",
+            "z-code",
+            "ZCode",
+            "Z_Code",
+            "zai-zcode",
+            "ZaiZcode",
+        ] {
+            assert_eq!(
+                AgentSoftware::from_str_flexible(spelling),
+                Some(zcode),
+                "{spelling}"
+            );
+        }
+        for not_zcode in ["zai", "glm", "zcodee"] {
+            assert_eq!(
+                AgentSoftware::from_str_flexible(not_zcode),
+                None,
+                "{not_zcode}"
+            );
+        }
+        assert_eq!("z-code".parse::<AgentSoftware>(), Ok(zcode));
+        assert_eq!(AgentSoftware::from_config_spelling("Zcode"), Some(zcode));
+        assert_eq!(AgentSoftware::from_config_spelling("zcode"), Some(zcode));
+        #[cfg(feature = "clap")]
+        {
+            use clap::ValueEnum;
+            for spelling in ["zcode", "z-code", "zai-zcode"] {
+                assert_eq!(
+                    <AgentSoftware as ValueEnum>::from_str(spelling, false),
+                    Ok(zcode),
+                    "{spelling}"
+                );
+            }
         }
     }
 

@@ -6,7 +6,7 @@
 import { test, expect } from '@playwright/test';
 
 test('simple test for reporter validation', async ({ page }) => {
-  await page.goto('/');
+  await page.goto('/dashboard');
 
   // Wait for client-side JavaScript to load and hydrate the header
   await page.waitForFunction(() => !!document.querySelector('header h1'), { timeout: 15000 });

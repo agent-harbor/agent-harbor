@@ -9,6 +9,18 @@ last_updated: 2026-04-24
 
 # Feature Catalog — WebUI and CLI Integration
 
+> **WebUI design (2026-11-24).** The catalog's WebUI is the Feature Catalog
+> renderer of [Specialized-Spec-Renderers.md](Specialized-Spec-Renderers.md)
+> (SSR-AREQ9..SSR-AREQ13): a session's catalog opens in the right sidebar's
+> Specs tab with List, Graph and Milestones views and one detail, the
+> session's changes marked. That spec governs where it differs from the
+> sections below; it amends three of them: priority changes are **staged**
+> and sent to the Manager as one turn rather than written immediately
+> (§ Inline Priority Control), the detail is inline when narrow and a column
+> when wide rather than behind a draggable divider (§ Detail Sidebar), and
+> the graph is a layered DAG with an upstream/downstream trace (§ WebUI
+> Integration).
+
 ## Goals
 
 - Capture all features a project needs with their dependencies
@@ -172,6 +184,7 @@ user sees what to do rather than a broken panel.
 
 ## References
 
+- [Specialized-Spec-Renderers.md](Specialized-Spec-Renderers.md)
 - [Extensions.md](Extensions.md)
 - [Extensions-Marketplace-WebUI.md](Extensions-Marketplace-WebUI.md)
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)

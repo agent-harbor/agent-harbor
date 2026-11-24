@@ -614,6 +614,11 @@ pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<Launche
             extra_args: &[],
             max_default_concurrent: None,
         },
+        AgentSoftware::Zcode => LauncherCommand {
+            subcommand: "zcode",
+            extra_args: &[],
+            max_default_concurrent: None,
+        },
         AgentSoftware::AntiGravity => LauncherCommand {
             subcommand: "agy",
             extra_args: &[],

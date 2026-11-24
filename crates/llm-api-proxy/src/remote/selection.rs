@@ -633,6 +633,27 @@ impl LimitBook {
         });
     }
 
+    /// Tell the reporter that the proxy host recorded a binding in its store
+    /// (milestone EWS10), off the binding path, so a reporter that uploads
+    /// bindings sends it even when no observation follows. A failure is
+    /// logged at debug level and never affects the session.
+    pub fn report_binding_recorded(&self) {
+        let Some(reporter) = self.reporter.get().cloned() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            if let Err(error) = reporter.bindings_recorded().await {
+                tracing::debug!(
+                    error = %format!("{error:#}"),
+                    "remote proxy: the latest binding was not reported to the server"
+                );
+            }
+        });
+    }
+
     /// Record the limit headers of one response presented as `name` of
     /// `agent` (the AL2 header table), and return the observations recorded.
     /// Only numbers, statuses and window names are kept.

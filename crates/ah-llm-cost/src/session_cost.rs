@@ -40,6 +40,8 @@ use chrono::{DateTime, NaiveDate};
 
 use crate::live_usage::{RequestRole, UsageLedger, UsageRecord, UsageSource};
 use crate::prices::{CostBreakdown, PriceTable, PricingModifiers, reported_cost_usd};
+use crate::usage::UsageBreakdown;
+use ah_domain_types::TokenUsage;
 
 /// Milliseconds in one minute.
 const MINUTE_MS: u64 = 60_000;
@@ -489,6 +491,34 @@ fn billing_day(record: &UsageRecord) -> Option<NaiveDate> {
     DateTime::from_timestamp_millis(ms).map(|stamp| stamp.date_naive())
 }
 
+/// The API-equivalent dollars of one request of `model` that reported
+/// `usage`, billed on `day`: the provider's dollars verbatim when it reported
+/// them ([`reported_cost_usd`]), else the price table's with every multiplier
+/// of § Pricing parity; `None` for a model the table does not price on that
+/// day. The one computation [`request_cost`] and the remote proxy's usage
+/// metrics share, so the session viewer and the proxy cannot differ
+/// (`specs/Remote-LLM-Proxy-Usage-Metrics.md` RUM-AREQ3).
+pub fn api_equivalent_cost(
+    model: &str,
+    usage: &TokenUsage,
+    day: Option<NaiveDate>,
+    table: &PriceTable,
+) -> (Option<f64>, CostBreakdown, ApiCostSource) {
+    if let Some(usd) = reported_cost_usd(usage) {
+        return (
+            Some(usd),
+            CostBreakdown::default(),
+            ApiCostSource::ProviderReported,
+        );
+    }
+    let tokens = UsageBreakdown::from_usage(usage);
+    let modifiers = PricingModifiers::from_usage(usage);
+    match table.cost_with(model, &tokens, &modifiers, day) {
+        Some((_, cost)) => (Some(cost.total()), cost, ApiCostSource::PriceTable),
+        None => (None, CostBreakdown::default(), ApiCostSource::PriceTable),
+    }
+}
+
 /// The cost of one usage record: the provider's dollars verbatim when it
 /// reported them, else the price table's with every multiplier of § Pricing
 /// parity; a request without usage, or of a model the table does not price,
@@ -496,21 +526,7 @@ fn billing_day(record: &UsageRecord) -> Option<NaiveDate> {
 pub fn request_cost(record: &UsageRecord, table: &PriceTable) -> RequestCost {
     let basis = RealCostBasis::of(record);
     let (api_equivalent, breakdown, api_source) = match record.usage.as_ref() {
-        Some(usage) => match reported_cost_usd(usage) {
-            Some(usd) => (
-                Some(usd),
-                CostBreakdown::default(),
-                ApiCostSource::ProviderReported,
-            ),
-            None => {
-                let tokens = record.breakdown();
-                let modifiers = PricingModifiers::from_usage(usage);
-                match table.cost_with(&record.model, &tokens, &modifiers, billing_day(record)) {
-                    Some((_, cost)) => (Some(cost.total()), cost, ApiCostSource::PriceTable),
-                    None => (None, CostBreakdown::default(), ApiCostSource::PriceTable),
-                }
-            }
-        },
+        Some(usage) => api_equivalent_cost(&record.model, usage, billing_day(record), table),
         None => (None, CostBreakdown::default(), ApiCostSource::PriceTable),
     };
     RequestCost {

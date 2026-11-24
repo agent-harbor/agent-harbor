@@ -39,7 +39,7 @@ import { ToastProvider } from '../contexts/ToastContext';
 import { TokenUsageProvider } from '../contexts/TokenUsageContext';
 import { resetLoginRedirectLatch } from '../lib/auth-redirect';
 import AppLayout from '../routes/(app)';
-import Dashboard from '../routes/(app)/index.csr';
+import Dashboard from '../routes/(app)/dashboard.csr';
 
 const UNAUTHORIZED_BODY = {
   type: 'https://agent-harbor.com/problems/unauthorized',

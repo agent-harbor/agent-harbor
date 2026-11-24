@@ -48,13 +48,21 @@ pub fn opencode_model_for_provider(config: &AgentLaunchConfig, provider: &str) -
 
 /// `<provider>/<policy model>` for the OpenCode providers Agent Harbor has a
 /// policy model for; `None` for the gateways and Copilot.
+///
+/// The Z.ai providers (`zai-coding-plan`, the member a sealed GLM Coding Plan
+/// key is filed under, and the pay-as-you-go `zai`) take the GLM default of
+/// the `zai` family, which both serve on models.dev
+/// (specs/3rd-Party-Agents/Zai-ZCode.md § "OpenCode provider-mapping path").
 fn opencode_policy_model_for_provider(provider: &str) -> Option<String> {
-    matches!(provider, "openai" | "anthropic" | "google" | "xai").then(|| {
-        format!(
-            "{provider}/{}",
-            ah_domain_types::model_defaults::provider_model(provider)
-        )
-    })
+    let family = match provider {
+        "openai" | "anthropic" | "google" | "xai" => provider,
+        "zai-coding-plan" | "zai" => "zai",
+        _ => return None,
+    };
+    Some(format!(
+        "{provider}/{}",
+        ah_domain_types::model_defaults::provider_model(family)
+    ))
 }
 
 /// The provider part of an OpenCode `provider/model` id.

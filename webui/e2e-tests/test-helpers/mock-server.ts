@@ -25,7 +25,7 @@ import { randomUUID } from 'node:crypto';
  *   },
  * ]);
  *
- * await page.goto(`/?org_id=${context.tenantId}`);
+ * await page.goto(`/dashboard?org_id=${context.tenantId}`);
  * // ... assertions ...
  * await context.cleanup();
  * ```
@@ -754,9 +754,9 @@ export class TestContext {
    * @example
    * ```typescript
    * const params = context.getQueryParams();
-   * await page.goto(`/?${new URLSearchParams(params)}`);
+   * await page.goto(`/dashboard?${new URLSearchParams(params)}`);
    * // or
-   * await page.goto(`/?org_id=${params.org_id}&project_id=${params.project_id}`);
+   * await page.goto(`/dashboard?org_id=${params.org_id}&project_id=${params.project_id}`);
    * ```
    */
   getQueryParams(): Record<string, string> {

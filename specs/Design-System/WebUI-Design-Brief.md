@@ -40,7 +40,7 @@ professional developers with a slight bias towards power users". In practice:
   criterion ([Evaluation criteria](#evaluation-criteria), item 7).
 - **One calm background is a direction, not a rule.** The shell's sections
   share one background with very subtle 1 px section borders
-  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)).
+  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)).
   Tonal separation (a slightly different fill for an input, a selected row, a
   popup, the instruction card) is allowed wherever it makes an element or an
   affordance recognizable. Borders still never dominate the content.
@@ -81,9 +81,9 @@ One row shared by every page of the shell
 ([TDP-AREQ18](../WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page),
 [Header model](../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9-18)),
 left to right: left sidebar toggle, hamburger menu, workspace switcher (the
-first breadcrumb), pie (progress + activity; opens the progress popup),
-priority chevrons, the title (the only element that shrinks), active-agent
-icons, a separator, Share and Open in IDE, the search box with its completion
+first breadcrumb, with its issue and AREQ counters), the title (the only
+element that shrinks; title first, TOP-63), pie (progress + activity; opens
+the progress popup), priority chevrons, active-agent icons, a separator, Share and Open in IDE, the search box with its completion
 dropdown, the right sidebar toggle. The session timeline is a thin activity
 strip on the viewport's top edge
 ([TDP-AREQ7](../WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)).
@@ -99,18 +99,29 @@ A Manager conversation and the new-conversation page show only the
 - **WUI-SH-3** The dashboard and secondary pages' `Navbar` matches the shell
   top bar's height, padding, hamburger position and icon-button style (today
   it is a taller, blurred, wrapping header).
-- **WUI-SH-9** In the desktop app on macOS the OS window controls (the
-  traffic lights) are drawn over the WebUI's top-left corner
-  ([Agent-Harbor-GUI.md § Window Management](../Agent-Harbor-GUI.md#window-management)).
-  The WebUI marks that case `data-window-controls="macos-inset"` on the root
-  element; every top bar then starts its first control after the lights
-  (`--window-controls-inset-start`, 80 px), centres its row on them
-  (`--window-controls-center-y`, 32 px), and is the window's drag area with
-  every control in it still clickable. No control, text or popup trigger
-  sits under the lights; a page frame without a top bar draws a blank
-  54 px drag band instead. In a browser and in the Windows/Linux app
-  (native frame) nothing changes. Storybook previews it with the
-  `windowControls` global; the capture tool with `--window-controls macos`
+- **WUI-SH-9** In the desktop app the WebUI draws the whole window and
+  the OS window controls are drawn over its top bar, on every OS: "we draw
+  the entire window, but we leave room for the window control buttons and
+  we let the desktop system to draw them" (the operator, 2026-11-24;
+  [Agent-Harbor-GUI.md § Window Management](../Agent-Harbor-GUI.md#window-management)).
+  macOS's traffic lights sit at the top-left, Windows' and Linux's
+  minimize / maximize / close at the top-right (Linux: drawn by Electron).
+  The WebUI learns where they are from the Window Controls Overlay
+  (`navigator.windowControlsOverlay`, its titlebar area and
+  `geometrychange`), one code path for every OS, and marks the root element
+  `data-window-controls="start|end|both"` with the room they take
+  (`--window-controls-inset-start`, `--window-controls-inset-end`), their
+  vertical centre (`--window-controls-center-y`) and the overlay's height
+  (`--window-titlebar-height`). Every top bar then keeps its controls clear
+  of both insets and is the window's drag area with every control in it
+  still clickable. No control, text, strip tick or popup trigger sits under
+  the window controls; a page frame without a top bar draws a blank drag
+  band as tall as the overlay instead. In a browser, with the native frame
+  (the `gui.windowFrame` setting, a Linux tiling WM) and in full screen
+  nothing changes. Storybook previews every OS with the `windowControls`
+  global (`macos`, `windows`, `linux-right`, `linux-left`), which feeds a
+  simulated overlay to the production code; the capture tool takes the
+  same values with `--window-controls`
   ([top-bar.md](WebUI/top-bar.md) TOP-57 to TOP-59).
 
 ### Three-column layout, resizable and maximizable
@@ -134,6 +145,47 @@ A Manager conversation and the new-conversation page show only the
   dashboard. A maximized right sidebar reflows its prose cards by
   `--card-split`/`--card-min` (no empty band beside or inside the cards).
 
+### One layout on every page (WUI-SH-10, WUI-SH-11)
+
+Decided (operator, 2026-11-24, verbatim, typo kept):
+
+> As a general rule, I think most pages should keep the left sidebar open.
+> Where appropriate they can also have a right sidebar as a content area for
+> loading stuff clicked in the central column. THis would keep the design
+> consistent. The sidebar buttons should remain drawn in the top bar, so the
+> top bar contents don't move around when the user moves between screens.
+> When a particular page doesn't have a right sidebar, we can gray its button
+> out.
+
+- **WUI-SH-10 The left sidebar is open by default on every page.** The
+  workspace tree (the left sidebar of WHOME-AREQ2) is the left column of
+  every page in the shell, not only of the home, conversation, task and
+  workspace-index pages: settings, arena, leaderboard, marketplace,
+  dashboard, org chart, analytics, traffic, plan, the portal and the admin
+  pages draw it too, with the same toggle, resize handle and maximize
+  (WUI-SH-4..WUI-SH-7). It is open unless the user closed it; the user's
+  choice is one setting per sidebar (`ui.sidebar.left`, `ui.sidebar.right`)
+  that holds on every page, saved in the browser. A phone-sized window
+  (< 768 px) starts with both sidebars hidden, the page alone. The rule is
+  implemented once, in the shell (`AppShellView` for the pages in the
+  shell's `Navbar`; the task, home, conversation and workspace-index pages
+  draw the same `TaskDetailsShell` in their own bars). **Exceptions** — pages
+  with no shell, where the tree's content makes no sense: the sign-in,
+  sign-up, password, passkey, device and invite pages (`/auth/*`: signed out,
+  there is no workspace to show), onboarding (no workspace yet) and the
+  not-found page. No page in the shell is an exception.
+- **WUI-SH-11 The right sidebar is the page's side panel.** A page whose
+  centre column opens things (a role, a person, a row's details) shows them
+  in the right sidebar, as the task page's files and the workspace index's
+  selected item do: the page declares its panel (`ShellSidePanel`), the
+  shell draws it in the right column, and opening something in the centre
+  shows the panel if it was hidden. A page without one draws no right column
+  and its right toggle disabled (TOP-66). Forms and confirmations (create an
+  API key, invite a member, change the plan, revoke) stay modals. Today's
+  side panels: task (files and changes), home and conversation (changes),
+  workspace index (the selected issue or AREQ), org chart (the role or
+  person inspector).
+
 ### Left sidebar — brief: [WebUI/left-sidebar.md](WebUI/left-sidebar.md)
 
 The tree
@@ -154,10 +206,10 @@ box at the top speaks the filter language and ends its placeholder with
   written HTML) downward as an overlay, the feed and card not moving; every
   attachment opens in a lightbox
   ([TDP-AREQ22](../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
-- **The cardless feed** (GUI view): a chat on the shell background, no card
+- **The cardless feed** (GUI view): the activity feed on the shell background, no card
   borders, unified command display for shell runs, hidden/coalesced events
   and a verbosity knob
-  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background),
+  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background),
   [Activity-Feed-Presentation.md](../Activity-Feed-Presentation.md)). The
   operator's 2026-11-21 direction applies: the model is **not a row of its
   own** but an avatar-like provider/model mark at the event's top-right (name
@@ -194,7 +246,7 @@ prose cards at a reading measure, the diff viewer in Code, range comments
 ### Pages
 
 - **Home** — brief: [WebUI/home.md](WebUI/home.md). The app opens on the
-  new-conversation page: tree on the left, an empty chat column with the
+  new-conversation page: tree on the left, an empty activity-feed column with the
   input focused (no model or repository named; a settings icon opens the
   Advanced Launch dialog), the changes sidebar on the right
   ([WHOME-AREQ1](../WebUI-PRD.md#whome-areq1-the-app-opens-on-the-new-conversation-page-the-dashboard-is-a-page-of-its-own),
@@ -274,8 +326,9 @@ the actual surface the element sits on (the chrome surface
   (no hover, `cursor-not-allowed`).
 
 - **WUI-HF-5 Non-text contrast.** The boundary that identifies a control
-  (input outline, an unfilled button's border, a toggle/segmented control's
-  edge, a checkbox, a popup's edge against what it overlaps) and every focus
+  (input outline, an unfilled button's border, a toggle's track, a
+  segmented control's selected segment, a checkbox, a popup's edge against
+  what it overlaps) and every focus
   indicator reach ≥ 3:1 against the adjacent colour. Section dividers between
   regions are decorative and exempt — they stay subtle (TDP-AREQ23). Measured
   today: dark `--border-popup` #34476d on the chrome surface 1.87:1 (popup
@@ -285,6 +338,14 @@ the actual surface the element sits on (the chrome surface
   combination that a reviewer can see at a glance; a control boundary token
   around #5a6f9c (dark, ≥ 3.0:1 on every chrome surface) and #7f8a9c (light,
   ≥ 3.1:1) is the reference.
+- **WUI-HF-5a One boundary per separation** (the operator, 2026-11-24:
+  "too heavy on high-contrast borders … particularly bad when they are close
+  to each other, but not aligned"). The ≥ 3:1 edge of WUI-HF-5 is for
+  controls and popups only. Cards, panels, tables and section rules use the
+  structural hairline (`--border-default`, 1.2–1.7:1) or no border; chips,
+  tags, badges and key caps are fills. No nested or doubled frames; two
+  close parallel edges share one inset/gutter token or one of them goes.
+  The rule and the tokens are in [Design-System.md](Design-System.md#borders).
 - **WUI-HF-6 Colour is never the only signal.** Status, author, priority,
   active/idle, selection and error each pair colour with a shape, icon, text,
   weight or position. Colour-blind check: the dark and light status pairs
@@ -411,8 +472,8 @@ The `shell` group itself (owned by this brief): `pages-home--new-conversation`,
 `pages-dashboard--default`, `pages-home--left-sidebar-maximized`,
 `pages-home--changes-sidebar-maximized`, at 900, 1280, 1600 and 1920, dark
 and light. It checks WUI-SH-1 to WUI-SH-8 and that the four pages read as one
-product; the same stories at 1280 dark with `--window-controls macos` check
-WUI-SH-9.
+product; the same stories at 1280 dark with `--window-controls` `macos`,
+`windows`, `linux-right` and `linux-left` check WUI-SH-9.
 
 Exit (per group): rating ≥ 8/10, only minor or subjective notes left, every
 state intentional, both themes; at most 4 rounds before escalating to the

@@ -324,6 +324,7 @@ for line in sys.stdin:
                         priority: Default::default(),
                         description: None,
                         name: None,
+                        manager: None,
                     })
                     .await;
             });
@@ -987,6 +988,7 @@ mod settlement {
                     priority: Default::default(),
                     description: None,
                     name: None,
+                    manager: None,
                 })
                 .await;
             ah_cli::session_report::start_report(

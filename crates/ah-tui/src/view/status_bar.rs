@@ -294,6 +294,14 @@ impl StatusView {
             Self::Activity => "template-activity",
         }
     }
+
+    /// The view's name on the wire, as a status row widget's plugin is told
+    /// it (`contribution/open`'s `view`, protocol 1.4,
+    /// `specs/Plugin-Framework.md` § Per-viewer slot content): the template
+    /// key's suffix.
+    pub fn wire_name(self) -> &'static str {
+        self.template_key().trim_start_matches("template-")
+    }
 }
 
 pub use ah_config_types::status_bar_template::{TemplateEntry, TemplateError};

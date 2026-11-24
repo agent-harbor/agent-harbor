@@ -591,6 +591,11 @@ pub struct SwitchableSession {
     /// The status row widgets Extensions contribute, whose panels open as
     /// status-row popups (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ9).
     status_widgets: crate::status_widgets::StatusWidgetHost,
+    /// The id of the session this viewer shows, which each contributed
+    /// widget's plugin is told with the view (protocol 1.4,
+    /// `specs/Plugin-Framework.md` § Per-viewer slot content); `None` until
+    /// the launcher names it, and then no plugin is told anything.
+    viewed_session: Option<String>,
     /// The attached inbox order (LRK-AREQ7); `None` until `ah inbox` ships.
     inbox: Option<Box<dyn InboxSource>>,
     /// What brings an inbox item's own pane to the front before Next
@@ -815,6 +820,7 @@ impl SwitchableSession {
             account_switch_layout: None,
             versions: crate::view_model::version_popup::VersionPopupModel::default(),
             status_widgets: crate::status_widgets::StatusWidgetHost::from_env(),
+            viewed_session: None,
             inbox: None,
             navigator: None,
             frame_cursor: FrameCursor::default(),
@@ -1231,9 +1237,17 @@ impl SwitchableSession {
         &mut self.status_widgets
     }
 
+    /// Name the session this viewer shows (`None`: none), which each
+    /// contributed widget's plugin is told with the view from the next frame
+    /// on (`specs/Session-Viewer-Status-Bar.md` § Contributed widgets).
+    pub fn set_viewed_session(&mut self, session: Option<String>) {
+        self.viewed_session = session.filter(|s| !s.is_empty());
+    }
+
     /// Apply what the plugin host sent since the last frame and give both
-    /// views the widgets their rows may show. Returns whether anything
-    /// changed.
+    /// views the widgets their rows may show, then tell the host which
+    /// widgets the active view shows, for which session and in which view
+    /// (protocol 1.4). Returns whether anything changed.
     pub fn pump_status_widgets(&mut self) -> bool {
         let open_panel = match self.status_popup.as_ref().map(StatusPopup::kind) {
             Some(StatusPopupKind::Panel {
@@ -1241,11 +1255,49 @@ impl SwitchableSession {
             }) => Some(contribution_id.as_str()),
             _ => None,
         };
-        let changed = self.status_widgets.pump(std::time::Instant::now(), open_panel);
+        let now = std::time::Instant::now();
+        let changed = self.status_widgets.pump(now, open_panel);
         if changed {
             self.sync_status_widgets();
         }
+        let (template, view) = self.active_status_template(now);
+        self.status_widgets.sync_viewer(
+            self.viewed_session.as_deref(),
+            view,
+            &template,
+            self.native.terminal_cols,
+        );
         changed
+    }
+
+    /// The template the active view lays its row out from now, and the view.
+    fn active_status_template(
+        &self,
+        now: std::time::Instant,
+    ) -> (
+        crate::view::status_bar::StatusTemplate,
+        crate::view::status_bar::StatusView,
+    ) {
+        match self.active {
+            ActiveUi::Native => {
+                let view = self.native.status_view();
+                let template = self
+                    .native
+                    .status_template()
+                    .resolve(view, self.native.contributed_widgets(), now)
+                    .0;
+                (template, view)
+            }
+            ActiveUi::Activity => {
+                let view = crate::view::status_bar::StatusView::Activity;
+                let template = self
+                    .activity
+                    .status_template()
+                    .resolve(view, self.activity.contributed_widgets(), now)
+                    .0;
+                (template, view)
+            }
+        }
     }
 
     fn sync_status_widgets(&mut self) {
@@ -1258,29 +1310,7 @@ impl SwitchableSession {
     /// view's template (SVSB-AREQ9); a panel opens as the status-row popup
     /// anchored to the widget.
     fn activate_contributed_widget(&mut self, index: usize) {
-        let now = std::time::Instant::now();
-        let template = match self.active {
-            ActiveUi::Native => {
-                self.native
-                    .status_template()
-                    .resolve(
-                        self.native.status_view(),
-                        self.native.contributed_widgets(),
-                        now,
-                    )
-                    .0
-            }
-            ActiveUi::Activity => {
-                self.activity
-                    .status_template()
-                    .resolve(
-                        crate::view::status_bar::StatusView::Activity,
-                        self.activity.contributed_widgets(),
-                        now,
-                    )
-                    .0
-            }
-        };
+        let (template, _) = self.active_status_template(std::time::Instant::now());
         match self.status_widgets.activate(&template, index) {
             crate::status_widgets::WidgetActionOutcome::PanelOpened(contribution_id) => {
                 self.status_popup = Some(crate::status_widgets::StatusWidgetHost::panel_popup(

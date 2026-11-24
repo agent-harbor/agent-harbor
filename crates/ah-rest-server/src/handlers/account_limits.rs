@@ -172,6 +172,10 @@ struct AccountRows {
         ah_rest_api_contract::AccountLastRefresh,
         Option<ah_rest_api_contract::AccountLastRefresh>,
     )>,
+    /// Milestone EWS10: the account's latest binding decision a remote proxy
+    /// pushed to this hub (`account_limit_latest_bindings`), served as
+    /// `latest_binding`; `None` for an account never bound through a proxy.
+    latest_binding: Option<ah_rest_api_contract::AccountLatestBinding>,
 }
 
 /// `(agent, name)` of an `<agent>:<name>` id with no registry entry.
@@ -317,6 +321,7 @@ async fn read_accounts_from(
     let facts = store.credential_facts(org_id, None).await?;
     let collectors = store.collector_states(org_id).await?;
     let statuses = store.device_statuses(org_id, now).await?;
+    let bindings = store.latest_bindings(org_id, None).await?;
 
     for row in windows {
         // A `load` report (Q86 of `specs/Vault-Account-Credentials-Operations.md`)
@@ -347,6 +352,18 @@ async fn read_accounts_from(
     }
     for status in statuses {
         add_device_status(&mut accounts, &status, registry_only);
+    }
+    // Milestone EWS10: a binding is attached to a listed account only; it
+    // adds no account to the list (the proxy that bound a session reports
+    // the account's windows too).
+    for row in bindings {
+        if let Some(entry) = accounts.get_mut(&row.account_id) {
+            entry.latest_binding = Some(ah_rest_api_contract::AccountLatestBinding {
+                reason: row.reason,
+                reset_ordering_decided: row.reset_ordering_decided,
+                at_ms: row.at_ms,
+            });
+        }
     }
     // AL-AREQ13: the fleet's recent observations of the two windows the
     // runway reads, read once per account that reports the window.
@@ -1005,6 +1022,9 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
             .max_by_key(|fallback| fallback.finished_at_ms)
             .cloned(),
         vault_credentials: rows.vault_credentials.clone(),
+        // Milestone EWS10: the stored row a proxy pushed, left out of the
+        // answer for an account with none.
+        latest_binding: rows.latest_binding.clone(),
         // The routes set the one-account answer's view (milestone AL40).
         view: None,
     }
@@ -1241,6 +1261,9 @@ fn keep_own_device(accounts: &mut BTreeMap<String, AccountRows>, device_id: Opti
         rows.device_collectors.clear();
         rows.device_refreshing.clear();
         rows.device_records.clear();
+        // Milestone EWS10: a binding is a proxy's report, never this
+        // device's observation.
+        rows.latest_binding = None;
     }
 }
 
@@ -2737,20 +2760,29 @@ pub(crate) struct IngestTarget {
     members: MemberPolicy,
 }
 
-/// Which optional batch members (`facts`, `roster`, `device_status`;
-/// milestone AL39) a sender may push (`specs/Account-Limits-Dashboard.md`
-/// § "Authorization and scope", "Who may push what").
+/// Which optional batch members (`facts`, `roster`, `device_status`,
+/// milestone AL39; `bindings`, milestone EWS10) a sender may push
+/// (`specs/Account-Limits-Dashboard.md` § "Authorization and scope", "Who may
+/// push what", and § "Push: every collection point to the hub", "Bindings
+/// (EWS10 …)").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MemberPolicy {
     /// A credential bound to a device (a named key with its
-    /// `X-AH-Device-Id`): every member.
+    /// `X-AH-Device-Id`): `facts`, `roster` and `device_status`, never
+    /// `bindings` (a device binds no session through a remote proxy).
     Device,
     /// An enrolled executor's SVID identity: `facts` only. It holds no
     /// registry and shows no dashboard, so a `roster` or `device_status` is
-    /// a malformed report (`bad_request`).
+    /// a malformed report (`bad_request`); `bindings` are a proxy's only
+    /// (`403`).
     Executor,
-    /// A proxy (its service token, or a session's token on the daemon): none.
-    /// It observes windows only, so a batch carrying any member is refused
+    /// A remote proxy's service token with `account-limits:write`: windows
+    /// and `bindings` (milestone EWS10), the only sender that may push
+    /// bindings. It holds no registry, so a batch carrying `facts`, a
+    /// `roster` or a `device_status` is refused `403` and stores nothing.
+    ProxyService,
+    /// A session's token on the daemon (the session's own proxy): windows
+    /// only, so a batch carrying any member, `bindings` included, is refused
     /// `403` and stores nothing.
     WindowsOnly,
 }
@@ -2791,13 +2823,15 @@ impl IngestTarget {
     }
 }
 
-/// Refuse a batch of more than 500 observations or refreshed rows.
+/// Refuse a batch of more than 500 observations, refreshed rows, credential
+/// facts rows or bindings, or a member list longer than its bound.
 fn check_batch_size(
     batch: &ah_rest_api_contract::AccountLimitObservationsBatch,
 ) -> ServerResult<()> {
     use ah_rest_api_contract::{
-        ACCOUNT_LIMIT_FACTS_MAX_BATCH, ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH,
-        ACCOUNT_LIMITS_DEVICE_STATUS_MAX_ENTRIES, ACCOUNT_LIMITS_ROSTER_MAX_ACCOUNTS,
+        ACCOUNT_LIMIT_BINDINGS_MAX_BATCH, ACCOUNT_LIMIT_FACTS_MAX_BATCH,
+        ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH, ACCOUNT_LIMITS_DEVICE_STATUS_MAX_ENTRIES,
+        ACCOUNT_LIMITS_ROSTER_MAX_ACCOUNTS,
     };
     let status = batch.device_status.as_ref();
     for (what, len, max) in [
@@ -2837,6 +2871,12 @@ fn check_batch_size(
             status.map_or(0, |status| status.last_refresh.len()),
             ACCOUNT_LIMITS_DEVICE_STATUS_MAX_ENTRIES,
         ),
+        // Milestone EWS10.
+        (
+            "bindings",
+            batch.bindings.len(),
+            ACCOUNT_LIMIT_BINDINGS_MAX_BATCH,
+        ),
     ] {
         if len > max {
             return Err(ServerError::BadRequest(format!(
@@ -2847,11 +2887,15 @@ fn check_batch_size(
     Ok(())
 }
 
-/// Refuse the batch's optional members (milestone AL39) that `target` may
-/// not push (`specs/Account-Limits-Dashboard.md` § "Authorization and
-/// scope"): a proxy's batch carrying any is `403`, an executor's carrying a
-/// roster or a device status is malformed. Checked before anything is
-/// stored, so a refused batch stores nothing, its windows neither.
+/// Refuse the batch's optional members (milestones AL39 and EWS10) that
+/// `target` may not push (`specs/Account-Limits-Dashboard.md` §
+/// "Authorization and scope" and § "Push: every collection point to the
+/// hub", "Bindings (EWS10 …)"): a proxy's batch carrying facts, a roster or a
+/// device status is `403`; a batch carrying bindings from any sender but a
+/// proxy service token is `403`; an executor's carrying a roster or a device
+/// status is malformed. Checked before anything is stored, so a refused
+/// batch stores nothing, its windows neither. A batch naming one account
+/// twice in its bindings is malformed (`400`) and refused whole.
 fn check_members_allowed(
     target: &IngestTarget,
     batch: &ah_rest_api_contract::AccountLimitObservationsBatch,
@@ -2859,6 +2903,26 @@ fn check_members_allowed(
     let carried = batch.carried_members();
     if carried.is_empty() {
         return Ok(());
+    }
+    // Milestone EWS10: bindings are the mirror image of facts, accepted from
+    // a proxy service token only.
+    if !batch.bindings.is_empty() && target.members != MemberPolicy::ProxyService {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "account_limits_ingest_members_refused",
+            device_id = %target.device_id,
+            members = ?carried,
+            "refused a batch carrying bindings from a sender that is not a proxy service token"
+        );
+        return Err(ServerError::Forbidden(
+            "only a remote proxy's service token pushes bindings".to_string(),
+        ));
+    }
+    if let Some(account_id) = batch.repeated_binding_account() {
+        return Err(ServerError::BadRequest(format!(
+            "bindings: {account_id} appears more than once; a batch carries at most one binding \
+             per account"
+        )));
     }
     match target.members {
         MemberPolicy::Device => Ok(()),
@@ -2872,7 +2936,14 @@ fn check_members_allowed(
             }
             Ok(())
         }
-        MemberPolicy::WindowsOnly => {
+        MemberPolicy::ProxyService
+            if batch.facts.is_empty()
+                && batch.roster.is_none()
+                && batch.device_status.is_none() =>
+        {
+            Ok(())
+        }
+        MemberPolicy::ProxyService | MemberPolicy::WindowsOnly => {
             tracing::warn!(
                 target: "ah_audit",
                 event = "account_limits_ingest_members_refused",
@@ -2882,7 +2953,7 @@ fn check_members_allowed(
             );
             Err(ServerError::Forbidden(
                 "only a device's credential pushes credential facts, a roster or a device status; \
-                 a proxy reports windows only"
+                 a proxy reports windows and its bindings only"
                     .to_string(),
             ))
         }
@@ -3051,6 +3122,37 @@ fn device_status_from_upload(
     })
 }
 
+/// A pushed binding as stored (milestone EWS10): validated and attributed to
+/// the reporting proxy `device_id`. Its `at_ms` is the proxy's clock, as the
+/// spec states it, and is not corrected by the clock skew: the newest-wins
+/// rule compares a proxy's own records.
+fn binding_from_upload(
+    upload: &ah_rest_api_contract::AccountBindingUpload,
+    device_id: &str,
+) -> ServerResult<ah_local_db::LatestBindingRow> {
+    member_account_id("bindings", &upload.account_id)?;
+    if upload.reason.is_empty() || upload.reason.len() > ah_local_db::LATEST_BINDING_REASON_MAX_LEN
+    {
+        return Err(ServerError::BadRequest(format!(
+            "bindings: a reason is 1 to {} bytes",
+            ah_local_db::LATEST_BINDING_REASON_MAX_LEN
+        )));
+    }
+    if upload.at_ms <= 0 {
+        return Err(ServerError::BadRequest(
+            "bindings: at_ms must be a positive Unix millisecond time".to_string(),
+        ));
+    }
+    Ok(ah_local_db::LatestBindingRow {
+        account_id: upload.account_id.clone(),
+        reason: upload.reason.clone(),
+        reset_ordering_decided: upload.reset_ordering_decided,
+        at_ms: upload.at_ms,
+        device_id: device_id.to_string(),
+        received_at_ms: 0,
+    })
+}
+
 /// Validate, correct and store a batch for an admitted `target`, then
 /// acknowledge it (`specs/Account-Limits-Dashboard.md` § Multi-device
 /// synchronization, "Batch payload" and "Clock skew"). The REST route and an
@@ -3075,6 +3177,7 @@ pub(crate) async fn store_ingest_batch(
         batch.facts.clear();
         batch.roster = None;
         batch.device_status = None;
+        batch.bindings.clear();
     }
     check_batch_size(&batch)?;
     check_members_allowed(target, &batch)?;
@@ -3100,6 +3203,16 @@ pub(crate) async fn store_ingest_batch(
         .as_ref()
         .map(|status| device_status_from_upload(status, &target.device_id))
         .transpose()?;
+    // Milestone EWS10: the proxy's bindings, likewise.
+    let bindings = batch
+        .bindings
+        .iter()
+        .map(|upload| {
+            let binding = binding_from_upload(upload, &target.device_id)?;
+            writable(target, &binding.account_id)?;
+            Ok(binding)
+        })
+        .collect::<ServerResult<Vec<_>>>()?;
     let accepted: Vec<String> = batch.carried_members().into_iter().map(str::to_string).collect();
 
     // The device's clock skew: none for this device; otherwise the smoothed
@@ -3192,6 +3305,7 @@ pub(crate) async fn store_ingest_batch(
         facts: &facts,
         roster: roster.as_deref(),
         device_status: device_status.as_ref(),
+        bindings: &bindings,
         device_id: &target.device_id,
     };
     if !observations.is_empty() || !accepted.is_empty() {
@@ -3292,7 +3406,8 @@ async fn ingest_target(
                 device_id: format!("proxy:{}", service.token_id),
                 allowed_accounts: None,
                 own_device: false,
-                members: MemberPolicy::WindowsOnly,
+                // Milestone EWS10: windows and the proxy's bindings.
+                members: MemberPolicy::ProxyService,
             })
         }
         // Milestone AL16 (spec § REST API, "Access control"; § Multi-device
@@ -3603,6 +3718,74 @@ fn observation_from_upload(
 #[cfg(test)]
 mod ingest_tests {
     use super::*;
+
+    fn target(members: MemberPolicy) -> IngestTarget {
+        IngestTarget {
+            org_id: "org-ews10".to_string(),
+            device_id: "dev-ews10".to_string(),
+            allowed_accounts: None,
+            own_device: false,
+            members,
+        }
+    }
+
+    fn bindings_batch(accounts: &[&str]) -> ah_rest_api_contract::AccountLimitObservationsBatch {
+        ah_rest_api_contract::AccountLimitObservationsBatch {
+            sent_at_ms: 1,
+            observations: Vec::new(),
+            refreshed: Vec::new(),
+            facts: Vec::new(),
+            roster: None,
+            device_status: None,
+            bindings: accounts
+                .iter()
+                .map(|account_id| ah_rest_api_contract::AccountBindingUpload {
+                    account_id: account_id.to_string(),
+                    reason: "policy".to_string(),
+                    reset_ordering_decided: true,
+                    at_ms: 1,
+                })
+                .collect(),
+        }
+    }
+
+    /// Milestone EWS10: only a proxy service token may push bindings; every
+    /// other sender, an enrolled executor included (whose QUIC report the
+    /// REST tests do not reach), is refused `403`. A repeated account is a
+    /// malformed batch (`400`), and the cap is enforced like the facts cap.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_a_proxy_service_token_pushes_bindings() {
+        let one = bindings_batch(&["claude:account-A"]);
+        assert!(check_members_allowed(&target(MemberPolicy::ProxyService), &one).is_ok());
+        for policy in [
+            MemberPolicy::Device,
+            MemberPolicy::Executor,
+            MemberPolicy::WindowsOnly,
+        ] {
+            assert!(
+                matches!(
+                    check_members_allowed(&target(policy), &one),
+                    Err(ServerError::Forbidden(_))
+                ),
+                "{policy:?}"
+            );
+        }
+        let repeated = bindings_batch(&["claude:account-A", "claude:account-A"]);
+        assert!(matches!(
+            check_members_allowed(&target(MemberPolicy::ProxyService), &repeated),
+            Err(ServerError::BadRequest(_))
+        ));
+        let names: Vec<String> = (0..=ah_rest_api_contract::ACCOUNT_LIMIT_BINDINGS_MAX_BATCH)
+            .map(|n| format!("claude:account-{n}"))
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert!(matches!(
+            check_batch_size(&bindings_batch(&names)),
+            Err(ServerError::BadRequest(_))
+        ));
+        assert!(check_batch_size(&bindings_batch(&names[1..])).is_ok());
+    }
 
     #[test]
     #[serial_test::parallel(env)]

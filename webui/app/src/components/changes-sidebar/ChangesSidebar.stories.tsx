@@ -16,7 +16,7 @@ import type { JSX } from 'solid-js';
 
 import { ChangesSidebar } from './ChangesSidebar';
 import type { ChangesScope } from './changes-api';
-import { createMockChangesApi } from './changes-mock';
+import { createMockChangesApi } from '../../stand-ins/changes';
 import type { SidebarTabId } from './changes-vm';
 
 const meta = {

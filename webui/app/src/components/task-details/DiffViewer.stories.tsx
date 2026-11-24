@@ -10,7 +10,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { DiffViewer } from './DiffViewer';
+import { DiffViewer } from '@agent-harbor/webui-shared/components/task-details/DiffViewer';
 
 export default {
   title: 'Components/TaskDetails/DiffViewer',
@@ -22,7 +22,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="mx-auto w-full max-w-4xl bg-surface-card rounded-xl border border-bdr overflow-hidden">
+      <div class="mx-auto w-full max-w-4xl overflow-hidden rounded-xl border border-bdr-interactive bg-surface-elevated">
         <Story />
       </div>
     ),

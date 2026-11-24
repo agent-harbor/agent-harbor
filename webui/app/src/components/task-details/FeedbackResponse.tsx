@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { Component, Index, Show, For, createMemo, createSignal } from 'solid-js';
 import {
   FeedbackAnnotationVM,
@@ -15,6 +15,7 @@ import {
   type MockupDisclaimer,
 } from '@agent-harbor/webui-shared/viewmodel/mockup-disclaimer-vm';
 import { feedbackRequestKindLabel } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
+import { feedbackKindTextClass } from './QuestionStrip';
 import {
   feedbackPresentedItems,
   resolveFeedbackContentSrc,
@@ -326,11 +327,19 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
   };
 
   return (
-    <div class="px-4 pt-4" classList={{ 'pb-4': !hostActions() }}>
+    <div
+      class="px-4 pt-4"
+      classList={{
+        'pb-4': !hostActions(),
+        // The agent's form shrinks to the room the open form has, so its own
+        // submit row stays in view (FeedbackFormFrame, FB-28).
+        'flex min-h-0 flex-col items-start': feedbackType() === 'custom_form',
+      }}
+    >
       {/* "Question" ("Notice"), who asks, then the title (TDP-AREQ22, amended
           2026-11-19, later): the user's side of a feedback request. */}
       <p class="m-0 text-xs text-secondary" data-testid="feedback-response-kind">
-        <span class="font-semibold text-question-fg">
+        <span class={`font-semibold ${feedbackKindTextClass(props.feedbackType)}`}>
           {feedbackRequestKindLabel(props.feedbackType)}
         </span>
         <Show when={props.asker}>{asker => <span> · {asker()}</span>}</Show>
@@ -438,15 +447,14 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
             <For each={props.options}>
               {opt => (
                 <div class="py-1">
-                  <label class="block cursor-pointer text-sm text-primary">
+                  <label class="flex cursor-pointer items-center gap-2 text-sm text-primary">
                     <input
                       type="radio"
                       name={`feedback-${props.feedbackId}`}
                       value={opt.id}
                       checked={selectedOption() === opt.id}
                       onChange={() => setSelectedOption(opt.id)}
-                      class="mr-1 h-4 w-4 align-[-3px] accent-[var(--brand-primary)]"
-                    />{' '}
+                    />
                     {opt.label}
                   </label>
                   <Show when={opt.description}>
