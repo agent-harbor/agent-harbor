@@ -164,7 +164,9 @@ conversation and the new-conversation page show only the "every page" slots
   shown. Below 808 px a toggle shows its sidebar beside the centre and hides
   the other one; below 584 px it opens its sidebar as a full-screen overlay
   under the top bar (pressed while it is open; a second click, the overlay's
-  ×, or Escape closes it), never pushing or squeezing the centre
+  ×, or Escape closes it), never pushing or squeezing the centre; what the
+  width hides is not a choice: widening the window shows the sidebars the
+  user had open (only a toggle saves the open/closed choice, TOP-66)
   ([WUI-SH-12](../WebUI-Design-Brief.md#one-layout-on-every-page-wui-sh-10-wui-sh-11);
   the operator, 2026-11-24: "When the screen becomes narrow enough, the
   sidebars should autohide as they do now, but then the their buttons should

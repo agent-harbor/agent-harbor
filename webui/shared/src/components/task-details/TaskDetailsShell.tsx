@@ -62,13 +62,21 @@ export interface TaskDetailsShellProps {
   /** Called when a handle's double-click or Escape changes `expanded`. */
   onExpandedChange?: (side: 'left' | 'right' | null) => void;
   /**
-   * Hides a sidebar (the page's toggle turned off), when the resizable shell
-   * closes one itself (shell-layout.ts, WUI-SH-12): narrower than both
-   * sidebars and the centre need, opening one sidebar hides the other; an
-   * overlay's close button or Escape hides it; and the window narrowing into
-   * the overlay width hides the sidebars that were beside the centre.
+   * Hides a sidebar, when the resizable shell closes one itself
+   * (shell-layout.ts, WUI-SH-12): narrower than both sidebars and the centre
+   * need, opening one sidebar hides the other; an overlay's close button or
+   * Escape hides it; and the window narrowing into the overlay width hides
+   * the sidebars that were beside the centre. Each is `'layout'`: the width,
+   * not the user, closed it, so the page hides it without changing the
+   * user's saved choice (`createShownSidebars`), which comes back with
+   * `onSidebarsFit`.
    */
-  onSidebarHide?: (side: 'left' | 'right') => void;
+  onSidebarHide?: (side: 'left' | 'right', cause: 'layout') => void;
+  /**
+   * The window widened back to where both sidebars fit beside the centre:
+   * the sidebars the width hid show again as the user left them.
+   */
+  onSidebarsFit?: () => void;
   /** Each sidebar's name as a full-screen overlay (its dialog's name and title). */
   sidebarLabels?: { left?: string; right?: string };
 }
@@ -551,8 +559,11 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
         const [wasLeft, wasRight, wasMode] = prev ?? [left, right, mode];
         if (left && !wasLeft) setLastShown('left');
         if (right && !wasRight) setLastShown('right');
-        if (mode === 'side-by-side') return;
-        const hide = (side: 'left' | 'right') => props.onSidebarHide?.(side);
+        if (mode === 'side-by-side') {
+          if (wasMode !== 'side-by-side') props.onSidebarsFit?.();
+          return;
+        }
+        const hide = (side: 'left' | 'right') => props.onSidebarHide?.(side, 'layout');
         if (mode === 'overlay' && wasMode !== 'overlay') {
           // The window narrowed past the centre's room: the sidebars beside
           // it hide (the page alone); a toggle then opens one as an overlay.
@@ -577,7 +588,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     props.sidebarLabels?.[side] ?? OVERLAY_LABELS[side];
   const closeOverlay = (side: 'left' | 'right') => {
     if (props.expanded) props.onExpandedChange?.(null);
-    props.onSidebarHide?.(side);
+    // A look at the sidebar where it does not fit; closing it keeps the
+    // user's choice for a wider window.
+    props.onSidebarHide?.(side, 'layout');
   };
   const asides: Partial<Record<'left' | 'right', HTMLElement>> = {};
   // While an overlay is open: the page behind it does not scroll, the focus

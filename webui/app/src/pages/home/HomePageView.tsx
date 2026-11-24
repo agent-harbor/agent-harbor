@@ -529,6 +529,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         expanded={vm.fullWidth()}
         onExpandedChange={vm.setFullWidth}
         onSidebarHide={vm.hideSidebar}
+        onSidebarsFit={vm.sidebarsFit}
         sidebarLabels={{ right: 'Changes' }}
         taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={

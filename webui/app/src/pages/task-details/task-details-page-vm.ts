@@ -96,8 +96,11 @@ import {
   saveSidebarSetting,
   type ScrubMode,
 } from '@agent-harbor/webui-shared/lib/ui-settings';
-import { createSidebarPreference } from '@agent-harbor/webui-shared/lib/sidebar-preference';
-import { sidebarStartOverride } from '@agent-harbor/webui-shared/lib/shell-layout';
+import {
+  createShownSidebars,
+  createSidebarPreference,
+} from '@agent-harbor/webui-shared/lib/sidebar-preference';
+import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
 import { useSudoApprovals } from '../../hooks/useSudoApprovals';
 import { useDomainApprovals } from '../../hooks/useDomainApprovals';
 import { useSuggestions } from '../../hooks/useSuggestions';
@@ -345,7 +348,7 @@ export function createTaskDetailsViewerState(
   return {
     centerViewChoice: createSignal<CenterView | null>(services.preferences.readCenterView()),
     // As the user keeps it on every page (TOP-66, `ui.sidebar.left`).
-    taskListVisible: createSidebarPreference('left', taskListVisible ?? sidebarStartOverride()),
+    taskListVisible: createSidebarPreference('left', taskListVisible),
     sidebars: createSidebarStateStore(storage),
   };
 }
@@ -445,9 +448,8 @@ export function createTaskDetailsPageVM(
    * for the money spend").
    */
   const [composerModels, setComposerModels] = createSignal<ModelEntry[]>([]);
-  const [isTaskListVisible, setTaskListVisible] =
-    options.viewer?.taskListVisible ??
-    createSidebarPreference('left', options.taskListVisible ?? sidebarStartOverride());
+  const [wantTaskList, setWantTaskList] =
+    options.viewer?.taskListVisible ?? createSidebarPreference('left', options.taskListVisible);
   // The files sidebar is per session and lives in the store the viewer owns, above
   // the page (PLB-AREQ8): a remount or a task switch keeps it. The page option is
   // only the answer for a session the store has never seen.
@@ -456,11 +458,8 @@ export function createTaskDetailsPageVM(
   // Before the page knows its session (the id resolves after mount) a toggle is
   // still the viewer's: it is kept here and carried over once there is a key.
   const [unkeyedFilesVisible, setUnkeyedFilesVisible] = createSignal<boolean | undefined>();
-  // The page's start, read once: a window too narrow for both sidebars opens
-  // the page alone (shell-layout.ts; read on every call it would follow the
-  // window's width behind the shell's back).
-  const filesStart = options.filesVisible ?? sidebarStartOverride();
-  const isFilesVisible = (): boolean => {
+  const filesStart = options.filesVisible;
+  const wantFiles = (): boolean => {
     const stored = sidebars.entries()[sidebarSessionKey()];
     // A session the store has never seen: the user's choice on every page
     // (TOP-66, `ui.sidebar.right`).
@@ -468,13 +467,28 @@ export function createTaskDetailsPageVM(
       ? stored.filesVisible
       : (unkeyedFilesVisible() ?? filesStart ?? readSidebarSetting('right'));
   };
-  const setFilesVisible = (next: boolean | ((previous: boolean) => boolean)): void => {
+  const setWantFiles = (value: boolean): void => {
     const key = sidebarSessionKey();
-    const value = typeof next === 'function' ? next(isFilesVisible()) : next;
     if (key) sidebars.update(key, { filesVisible: value });
     else setUnkeyedFilesVisible(value);
     saveSidebarSetting('right', value);
   };
+  // What shows: the user's choices, unless the width hid a sidebar. A window
+  // too narrow for both sidebars opens the page alone (read once: on every
+  // call it would follow the window's width behind the shell's back), and the
+  // shell's width hides change nothing the user chose; widening shows the
+  // sidebars again (shell-layout.ts, WUI-SH-12).
+  const shownSidebars = createShownSidebars(
+    [wantTaskList, setWantTaskList],
+    [wantFiles, setWantFiles],
+    options.taskListVisible === undefined &&
+      options.filesVisible === undefined &&
+      sidebarsStartHidden(),
+  );
+  const isTaskListVisible = shownSidebars.left.shown;
+  const setTaskListVisible = shownSidebars.left.set;
+  const isFilesVisible = shownSidebars.right.shown;
+  const setFilesVisible = shownSidebars.right.set;
   // The sidebar widened to the full width (the shell's resizable mode, as on the
   // home page): the Files view's diff then reflows to the page's width.
   const [expandedSidebar, setExpandedSidebar] = createSignal<'left' | 'right' | null>(
@@ -2637,6 +2651,10 @@ export function createTaskDetailsPageVM(
     initialActivityEventsOwnerSessionId,
     isFilesVisible,
     isTaskListVisible,
+    /** The shell hid a sidebar for the width; the user's choice stays. */
+    hideSidebar: shownSidebars.onSidebarHide,
+    /** The window is wide enough again: what the width hid shows again. */
+    sidebarsFit: shownSidebars.onSidebarsFit,
     approvalRequests,
     loginRequests,
     managerFollowup,
