@@ -382,9 +382,16 @@ sessions acts as a collapse/expand button for the entire sub-tree."
   [TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)):
   a ring drawn as a colored outline with an empty center. Its color is the
   activity state the old status dots showed (green running, yellow waiting,
-  and the other states' existing tones); the progress (completed over total
-  milestones of the branch's campaigns) is an arc in a subtly different shade
-  of the same color. A running ring animates, slower than on 2026-11-18
+  and the other states' existing tones); the progress is an arc in a subtly
+  different shade of the same color. The arc counts **deliverables**: the
+  deliverable checkboxes checked over all the deliverables of the row's plans
+  (a branch: its campaigns'; a campaign: its plan's; a session: the plan it
+  works through), amended by the operator on 2026-11-24: "We can count the
+  deliverables for the circles. We should probably print both milestones and
+  deliverable rations in tooltips and detailed progress popups." (This
+  replaces "completed over total milestones of the branch's campaigns": a
+  branch with 9 of 19 deliverables done and no milestone completed reads
+  47 %, not 0 %.) A running ring animates, slower than on 2026-11-18
   (operator, 2026-11-18: "Let's try slightly slower pie indicators
   everywhere"; default: twice the period; operator may revise). The ring is
   smaller than the 12 px default of 2026-11-18 (operator, 2026-11-19: "The pie
@@ -393,6 +400,23 @@ sessions acts as a collapse/expand button for the entire sub-tree."
   of
   [TDP-AREQ19](WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)
   for that row.
+  - _Both ratios._ The pie's tooltip and accessible name, the top bar pie's
+    (TOP-12), the progress popup's overall progress (TDP-AREQ19), the
+    milestones viewer and a session card's progress row print the
+    deliverables first, then the milestones:
+    "9 of 19 deliverables · 0 of 3 milestones".
+  - _Edge cases._ A deliverable counts as done only when its checkbox is
+    checked; a milestone marked completed does not check its unchecked
+    boxes. When the deliverables are not known (a record that counts
+    milestones only, such as a campaign of `GET /api/v1/active-branches`
+    without `deliverablesTotal`, or a plan whose milestones list none) the
+    arc falls back to the milestones completed over total and the text
+    prints the milestones alone ("2 of 5 milestones"). A branch sums its
+    campaigns' deliverables only when every campaign knows them, otherwise
+    every campaign's milestones (the two units are never mixed in one arc).
+    A plan with neither deliverables nor milestones draws the state ring
+    with no arc. A rounded percentage reads 100 % only when everything is
+    done and 1 % once anything is.
 - _Observed by:_ a component test of a row (three items only, the count hidden
   at one session, a click on the count toggling every level of the sub-tree);
   Storybook stories of the pie in each state and progress.

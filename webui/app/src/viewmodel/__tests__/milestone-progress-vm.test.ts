@@ -6,7 +6,7 @@
  *
  * Comprehensive test suite for the milestone progress ViewModel covering:
  * - Helper functions: getStatusIcon, getStatusColor, formatDeliverableCounts, formatVerificationCounts
- * - VM class: progressPercent, progressText, currentMilestoneLabel, milestoneItems, hasData
+ * - VM class: progressPercent, progressText, progressSummary, planProgress, currentMilestoneLabel, milestoneItems, hasData
  * - Edge cases: null data, empty files array, single milestone, all completed, mixed statuses
  *
  * Pure unit tests -- no browser, DOM, or SolidJS needed.
@@ -161,7 +161,32 @@ describe('Milestone Progress ViewModel Tests', () => {
     });
 
     describe('progressPercent', () => {
-      it('test_milestone_progress_vm_percent: returns percent from primary file summary', () => {
+      it("counts the primary file's deliverables, not its completed milestones", () => {
+        // 9 of 19 deliverables checked and no milestone completed is 47 %, not 0 %.
+        const file = createFileWithMilestones([
+          {
+            id: 'M0',
+            title: 'A',
+            status: 'in_progress',
+            deliverablesDone: 6,
+            deliverablesTotal: 7,
+          },
+          {
+            id: 'M1',
+            title: 'B',
+            status: 'in_progress',
+            deliverablesDone: 3,
+            deliverablesTotal: 6,
+          },
+          { id: 'M2', title: 'C', status: 'planned', deliverablesDone: 0, deliverablesTotal: 6 },
+        ]);
+        const vm = new MilestoneProgressVM(createResponse({ files: [file] }));
+        expect(vm.progressPercent).toBe(47);
+        expect(vm.progressText).toBe('9/19 deliverables');
+        expect(vm.progressSummary).toBe('9 of 19 deliverables · 0 of 3 milestones');
+      });
+
+      it('test_milestone_progress_vm_percent: falls back to completed milestones without deliverables', () => {
         const file = createFileWithMilestones([
           { id: 'M0', title: 'Done', status: 'completed' },
           { id: 'M1', title: 'WIP', status: 'in_progress' },
@@ -192,6 +217,7 @@ describe('Milestone Progress ViewModel Tests', () => {
         ]);
         const vm = new MilestoneProgressVM(createResponse({ files: [file] }));
         expect(vm.progressText).toBe('2/5 milestones');
+        expect(vm.progressSummary).toBe('2 of 5 milestones');
       });
     });
 
@@ -377,8 +403,14 @@ describe('Milestone Progress ViewModel Tests', () => {
         const vm = new MilestoneProgressVM(createResponse({ files: [file] }));
 
         expect(vm.hasData).toBe(true);
-        expect(vm.progressPercent).toBe(0);
-        expect(vm.progressText).toBe('0/1 milestones');
+        // The deliverables count (the operator, 2026-11-24), not the milestones.
+        expect(vm.progressPercent).toBe(67);
+        expect(vm.progressText).toBe('2/3 deliverables');
+        expect(vm.progressSummary).toBe('2 of 3 deliverables · 0 of 1 milestone');
+        expect(vm.planProgress).toEqual({
+          milestones: { done: 0, total: 1 },
+          deliverables: { done: 2, total: 3 },
+        });
         expect(vm.currentMilestoneLabel).toBe('M0: Only One (2/3 deliverables)');
         expect(vm.milestoneItems).toHaveLength(1);
       });

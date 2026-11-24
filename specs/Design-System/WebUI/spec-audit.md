@@ -360,10 +360,9 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   for an area sees a page naming the area, who can grant access, and a link
   home; a non-hosted server shows 'Not available on this server' with a link
   home. Neither renders a blank page or raw JSON."
-- **PORT-4.** **Requires:** a narrow drawer for the portal and admin navs below
-  768 px. **Spec:** § Portal navigation is silent (also Platform-Commercial §3).
-  **Proposed:** "Below md the portal and admin navs open as a drawer from the
-  header's menu button."
+- **PORT-4.** Superseded (2026-11-24): the portal and admin areas render in
+  the app frame with a horizontally scrolling section tab row, so there is no
+  left nav to collapse into a drawer.
 
 ## [WebUI-Task-Details-Page.md](../../WebUI-Task-Details-Page.md)
 

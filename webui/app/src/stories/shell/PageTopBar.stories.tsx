@@ -236,10 +236,11 @@ function TaskPageBar(props: {
               <button
                 type="button"
                 class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover"
-                aria-label="2 of 5 milestones. Open the milestones and sessions"
+                aria-label="9 of 17 deliverables · 2 of 5 milestones. Open the milestones and sessions"
+                title="9 of 17 deliverables · 2 of 5 milestones — milestones and sessions"
                 onClick={() => setLast('Milestones and sessions')}
               >
-                <ProgressDot tone="running" fraction={0.4} size={10} />
+                <ProgressDot tone="running" fraction={9 / 17} size={10} />
               </button>
               <PriorityLight
                 compact

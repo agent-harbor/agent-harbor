@@ -21,6 +21,8 @@ import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { BreadcrumbProvider } from '../../../contexts/BreadcrumbContext';
 import { PlatformProvider, type PlatformCapabilities } from '../../../contexts/PlatformContext';
 import { getAppMenuSections, getPortalNavSections } from '../../../lib/nav-registry';
+import { useTheme } from '../../../contexts/ThemeContext';
+import { SYSTEM_THEME_LABEL, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
 import { Navbar } from '../Navbar';
 
 vi.mock('../ExecutorSummary', () => ({
@@ -73,6 +75,8 @@ describe('HamburgerMenu', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+    useTheme().setSetting('system');
+    localStorage.clear();
   });
 
   it('tdp_areq8_brand_label_is_replaced_by_a_collapsed_hamburger_button', () => {
@@ -143,12 +147,64 @@ describe('HamburgerMenu', () => {
     const links = within(panel()!).getAllByRole('link');
     expect(links.length).toBeGreaterThan(3);
     expect(document.activeElement).toBe(links[0]);
+    // The Theme row follows the links in the arrow-key order.
+    const themeRow = within(panel()!).getByRole('button', { name: /Theme/ });
     fireEvent.keyDown(links[0]!, { key: 'End' });
+    expect(document.activeElement).toBe(themeRow);
+    fireEvent.keyDown(themeRow, { key: 'ArrowUp' });
     expect(document.activeElement).toBe(links.at(-1));
     fireEvent.keyDown(links.at(-1)!, { key: 'ArrowDown' });
+    fireEvent.keyDown(themeRow, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(links[0]);
     fireEvent.keyDown(links[0]!, { key: 'Escape' });
     expect(panel()).toBeNull();
     expect(document.activeElement).toBe(trigger);
+  });
+
+  // top-bar.md TOP-64: the theme picker, persisted as the personal setting `ui.theme`.
+  it('top_64_theme_row_lists_system_then_every_theme_with_the_choice_checked', async () => {
+    renderHome();
+    fireEvent.click(button());
+    await waitFor(() => expect(panel()).not.toBeNull());
+    const row = screen.getByTestId('nav-menu-theme');
+    expect(row.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('System');
+    fireEvent.click(row);
+    expect(row.getAttribute('aria-expanded')).toBe('true');
+    const list = screen.getByTestId('nav-menu-theme-list');
+    const options = within(list).getAllByRole('button');
+    expect(options.map(option => option.textContent)).toEqual([
+      SYSTEM_THEME_LABEL,
+      ...THEMES.map(themeLabel),
+    ]);
+    expect(options.filter(option => option.getAttribute('aria-pressed') === 'true')).toEqual([
+      options[0],
+    ]);
+  });
+
+  it('top_64_picking_a_theme_applies_and_saves_it_and_keeps_the_menu_open', async () => {
+    renderHome();
+    fireEvent.click(button());
+    await waitFor(() => expect(panel()).not.toBeNull());
+    fireEvent.click(screen.getByTestId('nav-menu-theme'));
+    const root = document.documentElement;
+
+    fireEvent.click(screen.getByTestId('nav-menu-theme-fjord'));
+    expect(root.getAttribute('data-theme')).toBe('fjord');
+    expect(root.classList.contains('light')).toBe(false);
+    expect(localStorage.getItem('ah.ui.theme')).toBe('fjord');
+    expect(screen.getByTestId('nav-menu-theme-fjord').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('Fjord');
+    expect(panel()).not.toBeNull();
+
+    // A light-based theme carries the `light` class for the `.light` rules.
+    fireEvent.click(screen.getByTestId('nav-menu-theme-daylight'));
+    expect(root.getAttribute('data-theme')).toBe('daylight');
+    expect(root.classList.contains('light')).toBe(true);
+
+    fireEvent.click(screen.getByTestId('nav-menu-theme-system'));
+    expect(root.getAttribute('data-theme')).toBe('dark');
+    expect(root.classList.contains('light')).toBe(false);
+    expect(localStorage.getItem('ah.ui.theme')).toBe('system');
   });
 });

@@ -331,7 +331,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       // Pages.stories.tsx: the new-task, empty-state, admin and portal pages.
       { title: 'Pages' },
       { title: 'Admin/FleetDashboard' },
-      { title: 'Views/OrgChartView' },
+      { title: 'Pages/Org Chart' },
     ],
   },
 
@@ -393,6 +393,13 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       'pages-home--server-error',
       { title: 'Components/WorkspaceSidebar', sizes: ['1600'] },
     ],
+  },
+
+  // specs/Fleet-Balance/Fleet-Summary.md § WebUI presentation: the sidebar's
+  // top row in every state, the fleet dialog and each drill-down.
+  'fleet-pulse': {
+    description: 'the fleet pulse strip, the fleet dialog and its drill-downs',
+    entries: [{ title: 'Components/FleetPulse', sizes: ['1280'] }],
   },
 
   // specs/Design-System/WebUI/right-sidebar.md section 9 (abridged: its component stories by title).

@@ -1,4 +1,4 @@
-<!-- cspell:words billingpage browserprofilemanager configurationpanel credentialsmanager customerspage departmentconnectors executorfleetpage executorspage fleetdashboard marketplaceframework memberstable orgconfigeditorpage settingspage subscriptionpage uncopied usagepage -->
+<!-- cspell:words appreaciate consisten billingpage browserprofilemanager configurationpanel credentialsmanager customerspage departmentconnectors executorfleetpage executorspage fleetdashboard marketplaceframework memberstable orgconfigeditorpage settingspage subscriptionpage uncopied usagepage -->
 
 # Portal, admin fleet and marketplace (PORT)
 
@@ -14,13 +14,13 @@ Surfaces (code checked 2026-11-21):
 
 | Surface                       | Code                                            | Routed at                                   | Storybook title                                                                  |
 | ----------------------------- | ----------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------- |
-| Portal shell                  | `routes/portal.tsx`, `lib/nav-registry.ts`      | `/portal/*`                                 | (stand-in in `Pages/Portal API Keys`)                                            |
+| Portal shell                  | `routes/portal.tsx`, `lib/nav-registry.ts`      | `/portal/*`                                 | `Pages/Portal API Keys`, `Pages` (`pages--portal-*`)                             |
 | API keys                      | `PortalApiKeyManager`                           | `/portal/api-keys`                          | `Pages/Portal API Keys`                                                          |
 | Credentials & sessions        | `CredentialsManager`                            | `/portal/credentials`                       | `Components/Portal/CredentialsManager`                                           |
 | Browser profiles              | `BrowserProfileManager`                         | not routed                                  | `Components/Portal/BrowserProfileManager`                                        |
 | Configuration panel           | `ConfigurationPanel`                            | not routed                                  | `Portal/ConfigurationPanel`                                                      |
 | Fleet dashboard               | `components/admin/FleetDashboard`               | not routed                                  | `Admin/FleetDashboard`                                                           |
-| Admin shell                   | `routes/admin.tsx` (hosted only)                | `/admin/*`                                  | none                                                                             |
+| Admin shell                   | `routes/admin.tsx` (hosted only)                | `/admin/*`                                  | `Pages` (`pages--admin-*`)                                                       |
 | Marketplace (OSS framework)   | `MarketplaceFramework`                          | `/marketplace` (tab), `/portal/marketplace` | `Components/Marketplace/MarketplaceFramework`                                    |
 | Department connectors         | `DepartmentConnectors`, `ConnectorProposalCard` | `/marketplace` (tab)                        | `Components/Marketplace/DepartmentConnectors`                                    |
 | Hosted portal and admin pages | `platform/src/*`                                | hosted                                      | `Platform/Portal/*`, `Platform/Admin/*`, `Platform/Settings/*` (consistency set) |
@@ -63,30 +63,45 @@ hosted deployment, organization admins.
 
 ### 2.1 Portal and admin shell
 
-- **PORT-1 Nav.** 256 px left column on `--surface-card` with a 1 px
-  boundary; header 64 px with the Agent Harbor mark (not a stray
-  `text-teal-600` glyph: tokens only) and "Portal" / "Admin" in sans 16–18 px
-  600 (not `font-mono`, which differs from every other page title).
-- **PORT-2 Nav items.** 36 px rows, 20 px icon + 14 px 500 label, 8 px radius;
-  active: brand-tinted fill plus brand or `--text-primary` label ≥ 4.5:1 and
-  `aria-current="page"`; hover `--surface-hover`; section headings 11–12 px
-  600 uppercase `--text-secondary` (not `--text-muted`, 2.8:1 on the card).
-  Gated items follow the gating rule (hidden, or marked "Platform" when they
-  lead to an upgrade CTA).
-- **PORT-3 Back link.** The bottom "Back to Agent Harbor" link is ≥ 4.5:1
-  (today `--text-muted`), 40 px tall, with a 16 px arrow.
-- **PORT-4 Narrow.** Below `md` (768 px) the nav collapses behind a menu
-  button that opens it as a drawer (the button exists in both shells and has
-  no handler today: below 768 px the portal nav is unreachable; the 900 px
-  capture still shows the nav).
-- **PORT-5 Content.** `p-6` content with the page header per SET-2 (24 px
-  `h1`, description), the same as Account limits; stories render the real
-  shell (the API Keys story's stand-in nav uses `hover:bg-gray-800` and a
-  different item list).
-- **PORT-6 Alignment with the app.** The portal is reached from the app's
-  hamburger menu; it keeps the app's fonts, tokens, button and input styles
-  so that crossing from `/settings` to `/portal/credentials` looks like one
-  product (side-by-side check in `secondary-pages`).
+Decision (the operator, 2026-11-24): "I don't really appreaciate the fact the
+the portal pages look quite different. I can live with it, but if there is a
+way to make the design more consisten, I'm all for it." The Portal and Admin
+areas therefore have no shell of their own: they render in the app's frame,
+like Settings, Arena, Leaderboard and the dashboard. This replaces the
+former 256 px left-nav shell (its brand header, teal mark, "Back to Agent
+Harbor" link and mobile menu button are gone).
+
+- **PORT-1 Frame.** `/portal/*` and `/admin/*` render in `AppShell`
+  (`components/layout/AppShell.tsx`, the same shell `routes/(app).tsx`
+  renders): the shell's one top bar (`Navbar` on `PageTopBar`) with the
+  hamburger menu, the workspace crumb and the page's title, the status bar,
+  and the window-controls safe area (WUI-SH-9). The admin area keeps its
+  guards outside the frame (`HostedOnlyRoute`, `HostedAuthGate
+requireAdmin`); the portal keeps `HostedAuthGate`.
+- **PORT-2 Title.** The current section's name (the nav-registry entry: "API
+  Keys", "Tenants") is the top bar's title and the page's one `h1`. A page's
+  own heading in the content is an `h2`.
+- **PORT-3 Section tabs.** Below the top bar, the same header as Settings,
+  Arena and Leaderboard (SET-1): the area's label ("Portal", "Admin") as the
+  12 px uppercase `--text-secondary` `h2`, then a row of the app's underline
+  tabs (`.tab`), one link per nav-registry item filtered by capability, the
+  current one with `aria-current="page"` (brand underline, heading text). A
+  titled section (Organization, Billing, Compute, Platform) follows a 1 px
+  `--border` divider and its title in 12 px `--text-muted`. One component,
+  `SectionTabsPage` (`components/layout/SectionTabsPage.tsx`), renders both
+  areas; no icon per item, no area-specific accent colour.
+- **PORT-4 Narrow.** The tab row scrolls horizontally when it does not fit;
+  no drawer and no menu button (the app menu stays in the top bar).
+- **PORT-5 Content.** The page scrolls below the tabs with `p-6`
+  (`#portal-main` / `#admin-main`), its header per SET-2 with an `h2`.
+  Stories render the same pieces: `stories/portal-admin-layouts.tsx` is
+  `AppPageFrame` around `SectionTabsPage` with the hosted nav-registry items
+  (the route's `<A>` links; a story names its current section).
+- **PORT-6 Alignment with the app.** Crossing from `/settings` to
+  `/portal/credentials` changes only the content: the same top bar, header
+  pattern, tabs, status bar, fonts and tokens (side-by-side check in
+  `secondary-pages`). The Org & Heartbeat view (`/org-chart`) is in the same
+  frame; its stories (`Pages/Org Chart`) render in `AppPageFrame`.
 
 ### 2.2 API keys (`Pages/Portal API Keys`)
 
@@ -272,7 +287,7 @@ Team management, Members table, Usage), `Platform/Admin/*` (Customers,
 Customer detail, Executor fleet, Revenue, Breakage groups) and
 `Platform/Settings/*` follow
 [Platform-Design-Brief.md](../Platform-Design-Brief.md) and live in the
-platform repository. They share the portal shell and should share §2.1 and
+platform repository. They render in the portal frame (§2.1) and should share
 SET-1–SET-35.
 
 - **PORT-80** A reviewer lists every divergence from SET-10–SET-35 (control
@@ -321,9 +336,10 @@ SET-1–SET-35.
 
 ## 6. Interaction states
 
-- **PORT-120** Targets: row actions ≥ 24 px, primary buttons 36 px, nav
-  items 36 px, modal buttons 36 px.
-- **PORT-121** Keyboard: nav items are links in a list; tabs per SET-34;
+- **PORT-120** Targets: row actions ≥ 24 px, primary buttons 36 px, section
+  tabs 32 px (`.tab`), modal buttons 36 px.
+- **PORT-121** Keyboard: section tabs are links in a `nav` (Tab moves between
+  them, `aria-current="page"` on the current one); in-page tabs per SET-34;
   modals trap focus, Escape closes and returns focus to the opener; inline
   edits per PORT-43; destructive confirmations default focus to Cancel.
 - **PORT-122** Hover and focus-visible on every action (SET-21, SET-14); no
@@ -335,8 +351,7 @@ SET-1–SET-35.
 
 ## 7. Themes
 
-- **PORT-130 Dark.** No glow shadows on buttons; status pills legible; the
-  nav's card surface a quiet step from the content.
+- **PORT-130 Dark.** No glow shadows on buttons; status pills legible.
 - **PORT-131 Light.** Every status pill, banner and chip re-checked (the
   hard-coded dark palettes are the main light-theme risk); modal shadow and
   border visible on white.
@@ -351,7 +366,6 @@ SET-1–SET-35.
 - 10 px text anywhere; 12 px pill tabs pretending to be tabs.
 - A key, seed, token or code shown after its one-time reveal.
 - A stand-in portal nav in a story that differs from the real nav.
-- A mobile menu button that does nothing.
 - Empty states at opacity under 3:1.
 - Card grids with ragged card heights or CTAs at different heights.
 
@@ -412,7 +426,6 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
   `--edit-error`, `--no-results`;
 - `components-marketplace-marketplaceframework--catalog-error` and
   `--capability-approval-open` (once PORT-62 exists);
-- `pages-portal-shell--narrow-drawer-open` at 390 px once PORT-4 exists;
 - a `Pages/Marketplace` story rendering `routes/(app)/marketplace.tsx` with
   both tabs in the app shell.
 

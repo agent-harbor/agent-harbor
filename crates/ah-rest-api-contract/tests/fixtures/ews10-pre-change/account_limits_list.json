@@ -1,0 +1,187 @@
+{
+  "accounts": [
+    {
+      "account_id": "claude:account-A",
+      "agent": "claude",
+      "availability": {
+        "available_at_ms": null,
+        "reason": null,
+        "stale": false,
+        "state": "available"
+      },
+      "collectors": [
+        {
+          "backoff_until_ms": null,
+          "collector": "anthropic.oauth_usage",
+          "device_id": "device-001",
+          "last_outcome": "ok",
+          "last_success_at_ms": 1799999500000,
+          "last_variant": null,
+          "next_due_at_ms": 1800000400000
+        }
+      ],
+      "created_at_ms": 1790000000000,
+      "credentials": [
+        {
+          "access_expires_at_ms": 1800003600000,
+          "credential_kind": "rotating-token",
+          "device_id": "device-001",
+          "factors": [],
+          "issued_token_expires_at_ms": null,
+          "last_verified_at_ms": 1799999000000,
+          "last_verify_result": "success",
+          "observed_at_ms": 1799999000000,
+          "plan_tier": "max",
+          "refresh_expires_at_ms": null,
+          "refresh_urgency": "none",
+          "session_expires_at_ms": null,
+          "signed_in": "signed_in",
+          "source": "credential_metadata"
+        }
+      ],
+      "five_hour_limit": {
+        "state": "present",
+        "verified": true
+      },
+      "limit_provider": "anthropic",
+      "name": "account-A",
+      "no_limit_source": false,
+      "plan": {
+        "label": "Max",
+        "tier": "max"
+      },
+      "plan_tier": "max",
+      "signed_in": "signed_in",
+      "windows": [
+        {
+          "device_id": "proxy:token-001",
+          "freshness": "fresh",
+          "label": null,
+          "limit_value": null,
+          "observed_at_ms": 1800000000000,
+          "reset_at_ms": 1800010000000,
+          "scope": "",
+          "source": "proxy_header",
+          "source_detail": "anthropic-ratelimit-unified",
+          "status": "ok",
+          "unit": null,
+          "used": null,
+          "used_percent": 12.0,
+          "window_kind": "rolling_5h",
+          "window_seconds": 18000
+        },
+        {
+          "device_id": "proxy:token-001",
+          "freshness": "fresh",
+          "label": null,
+          "limit_value": null,
+          "observed_at_ms": 1800000000000,
+          "reset_at_ms": 1800300000000,
+          "scope": "",
+          "source": "proxy_header",
+          "source_detail": "anthropic-ratelimit-unified",
+          "status": "ok",
+          "unit": null,
+          "used": null,
+          "used_percent": 63.0,
+          "window_kind": "weekly",
+          "window_seconds": 604800
+        }
+      ]
+    },
+    {
+      "account_id": "claude:account-B",
+      "agent": "claude",
+      "availability": {
+        "available_at_ms": null,
+        "reason": null,
+        "stale": false,
+        "state": "available"
+      },
+      "collectors": [
+        {
+          "backoff_until_ms": null,
+          "collector": "anthropic.oauth_usage",
+          "device_id": "device-001",
+          "last_outcome": "ok",
+          "last_success_at_ms": 1799999500000,
+          "last_variant": null,
+          "next_due_at_ms": 1800000400000
+        }
+      ],
+      "created_at_ms": 1790000000000,
+      "credentials": [
+        {
+          "access_expires_at_ms": 1800003600000,
+          "credential_kind": "rotating-token",
+          "device_id": "device-001",
+          "factors": [],
+          "issued_token_expires_at_ms": null,
+          "last_verified_at_ms": 1799999000000,
+          "last_verify_result": "success",
+          "observed_at_ms": 1799999000000,
+          "plan_tier": "max",
+          "refresh_expires_at_ms": null,
+          "refresh_urgency": "none",
+          "session_expires_at_ms": null,
+          "signed_in": "signed_in",
+          "source": "credential_metadata"
+        }
+      ],
+      "five_hour_limit": {
+        "state": "present",
+        "verified": true
+      },
+      "limit_provider": "anthropic",
+      "name": "account-B",
+      "no_limit_source": false,
+      "plan": {
+        "label": "Max",
+        "tier": "max"
+      },
+      "plan_tier": "max",
+      "signed_in": "signed_in",
+      "windows": [
+        {
+          "device_id": "proxy:token-001",
+          "freshness": "fresh",
+          "label": null,
+          "limit_value": null,
+          "observed_at_ms": 1800000000000,
+          "reset_at_ms": 1800010000000,
+          "scope": "",
+          "source": "proxy_header",
+          "source_detail": "anthropic-ratelimit-unified",
+          "status": "ok",
+          "unit": null,
+          "used": null,
+          "used_percent": 12.0,
+          "window_kind": "rolling_5h",
+          "window_seconds": 18000
+        },
+        {
+          "device_id": "proxy:token-001",
+          "freshness": "fresh",
+          "label": null,
+          "limit_value": null,
+          "observed_at_ms": 1800000000000,
+          "reset_at_ms": 1800300000000,
+          "scope": "",
+          "source": "proxy_header",
+          "source_detail": "anthropic-ratelimit-unified",
+          "status": "ok",
+          "unit": null,
+          "used": null,
+          "used_percent": 18.0,
+          "window_kind": "weekly",
+          "window_seconds": 604800
+        }
+      ]
+    }
+  ],
+  "now_ms": 1800000002000,
+  "view": {
+    "as_of_ms": 1800000002000,
+    "origin": "hub"
+  }
+}

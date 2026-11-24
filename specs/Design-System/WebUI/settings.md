@@ -52,8 +52,9 @@ Top workflows the surfaces must make fast:
 - **SET-1 Shell.** `/settings`, `/arena`, `/leaderboard` and `/marketplace`
   render under the app's global `Navbar` (`routes/(app).tsx`; the task, home
   and conversation pages have their own top bar). `/portal/*` and `/admin/*`
-  render in the portal/admin shell (256 px left nav, `routes/portal.tsx`,
-  `routes/admin.tsx`). A story that renders a page must render the real
+  render in the same frame (`AppShell`), with their sections as a tab row
+  ([portal-and-admin.md PORT-1–PORT-6](portal-and-admin.md#21-portal-and-admin-shell);
+  the operator, 2026-11-24). A story that renders a page must render the real
   shell component or a faithful one; the current `Pages/Settings` stories use
   an inline stand-in header ("AH" tile + "Agent Harbor") and a 9 px footer
   that the app does not have: the review fails the capture, not the page,
