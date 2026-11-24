@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Gathering a [`LedgerInput`] from a workspace on disk: its repositories'
-//! roles, their trees at the role branches and the newest release tag, and
-//! the records under `.ah/areqs`.
+//! roles, their trees at the role branches, the active branches and the
+//! newest release tag, the AREQ writes prepared on `areq/*` branches, and
+//! the `ah agent areq track` entries of the Manager Journal.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -11,8 +12,8 @@ use std::path::{Path, PathBuf};
 use ah_rest_api_contract::areq_ledger::AreqLedgerError;
 
 use crate::active_branches::declared_branches;
+use crate::journal::read_tracking;
 use crate::ledger::{LedgerInput, PendingEdit, RefTree, RepoInput};
-use crate::record::read_records;
 use crate::source::{
     PREFERRED_REMOTE, RepoRoles, SnapshotCache, git as source_git, newest_release_tag, probe_roles,
     resolve_ref, roles_from_repro,
@@ -52,7 +53,7 @@ impl WorkspaceReader {
         }
     }
 
-    /// The workspace root, which also holds `.ah/areqs`.
+    /// The workspace root, which also holds the Manager Journal.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -142,14 +143,11 @@ impl WorkspaceReader {
         }
         self.cache.retain(&keep);
 
-        let (records, record_errors) = read_records(&self.root);
-        errors.extend(record_errors.into_iter().map(|e| AreqLedgerError {
-            repo: None,
-            message: format!("{}: {}", e.path.display(), e.message),
-        }));
+        let (tracking, journal_errors) = read_tracking(&self.root);
+        errors.extend(journal_errors);
         LedgerInput {
             repos,
-            records,
+            tracking,
             errors,
             missing,
             session_branches: self.session_branches.clone(),

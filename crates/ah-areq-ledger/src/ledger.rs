@@ -49,8 +49,8 @@ use sha2::{Digest, Sha256};
 
 use crate::active_branches::plans_of;
 use crate::card::{Approver, Card, Override, Person, Provenance, StatusTag};
+use crate::journal::Tracking;
 use crate::milestones::Milestone;
-use crate::record::{AreqRecord, RecordKey};
 use crate::source::{RepoRoles, TreeSnapshot};
 use crate::spec_edit::EditKind;
 
@@ -166,7 +166,9 @@ impl RepoInput {
 #[derive(Debug, Clone, Default)]
 pub struct LedgerInput {
     pub repos: Vec<RepoInput>,
-    pub records: Vec<AreqRecord>,
+    /// The latest `ah agent areq track` journal entry of each AREQ, by
+    /// key (`crate::journal`).
+    pub tracking: BTreeMap<String, Tracking>,
     /// What failed to read; the ledger is then incomplete, and no approval
     /// is numbered from it.
     pub errors: Vec<AreqLedgerError>,
@@ -185,7 +187,8 @@ pub struct StageClock {
 
 impl StageClock {
     /// The time `key` entered `stage`: kept when the stage is unchanged,
-    /// else `known` (a time a record states) or `now`.
+    /// else `known` (the time the write that put it there was decided) or
+    /// `now`.
     fn observe(
         &mut self,
         key: &str,
@@ -241,14 +244,6 @@ pub fn compute(
         }
     }
 
-    let tracking: HashMap<(String, String), &AreqRecord> = input
-        .records
-        .iter()
-        .filter_map(|r| match &r.key {
-            RecordKey::Tracking { repo, id } => Some(((repo.clone(), id.clone()), r)),
-            RecordKey::Proposal { .. } => None,
-        })
-        .collect();
     let mut items = Vec::new();
     for repo in &input.repos {
         // The union of the cards on the branches the ledger reads, the
@@ -284,7 +279,7 @@ pub fn compute(
 
         for (path, base, branches) in cards {
             let name = repo.roles.name.clone();
-            let record = tracking.get(&(name.clone(), base.id.clone())).copied();
+
             let pending = newest_edit(repo, base);
             // The card as its newest write leaves it.
             let card = pending.map_or(base, |p| p.card);
@@ -313,6 +308,7 @@ pub fn compute(
             let known_since = pending.filter(|p| !p.landed).map(|p| p.edit.at);
             let since = clock.observe(&key, stage, known_since, now);
             let proposal = pending.filter(|p| p.edit.kind == EditKind::Propose);
+            let sessions = tracked_sessions(input, &key, cited);
             items.push(AreqEntry {
                 key,
                 id: Some(card.id.clone()),
@@ -328,7 +324,7 @@ pub fn compute(
                 global: is_global(stage, &repo.roles, policy),
                 branches,
                 milestones: milestone_refs(cited),
-                sessions: record.map(|r| r.sessions.clone()).unwrap_or_default(),
+                sessions,
                 active_branch,
                 conversation_id: card.marks.conversation.clone(),
                 origin: card.marks.origin.clone(),
@@ -583,6 +579,15 @@ fn approval_of(repo: &RepoInput, pending: Pending<'_>) -> AreqApproval {
     }
 }
 
+/// The sessions the latest `ah agent areq track` entry names for `key`,
+/// read "until a milestones file cites the AREQ" (`FM-AREQ43`).
+fn tracked_sessions(input: &LedgerInput, key: &str, cited: &[Citation<'_>]) -> Vec<String> {
+    if !cited.is_empty() {
+        return Vec::new();
+    }
+    input.tracking.get(key).map(|t| t.sessions.clone()).unwrap_or_default()
+}
+
 /// Midnight UTC of a `YYYY-MM-DD` date.
 fn day_start(date: &str) -> Option<DateTime<Utc>> {
     chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
@@ -670,8 +675,8 @@ fn revision_of(items: &[AreqEntry], errors: &[AreqLedgerError]) -> String {
 }
 
 /// The next free number in `namespace`: one above every number used by any
-/// card on any branch read in any repository (the prepared `areq/*` writes
-/// included), or assigned to any proposal record.
+/// card on any branch read in any repository, the prepared `areq/*` writes
+/// included.
 pub fn next_number(input: &LedgerInput, namespace: &str) -> u64 {
     let from_cards = input
         .repos
@@ -687,14 +692,7 @@ pub fn next_number(input: &LedgerInput, namespace: &str) -> u64 {
         .flat_map(|t| t.cards.iter())
         .filter(|(_, c)| c.namespace == namespace)
         .map(|(_, c)| c.number);
-    let from_records = input
-        .records
-        .iter()
-        .filter_map(|r| r.assigned_id.as_deref())
-        .filter_map(crate::card::split_areq_id)
-        .filter(|(ns, _)| *ns == namespace)
-        .map(|(_, n)| n);
-    from_cards.chain(from_records).max().unwrap_or(0) + 1
+    from_cards.max().unwrap_or(0) + 1
 }
 
 /// The `GET /api/v1/areqs` filters.

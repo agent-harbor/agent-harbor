@@ -35,7 +35,7 @@ use tokio::sync::RwLock;
 use crate::error::{ServerError, ServerResult};
 
 /// `AH_AREQ_LEDGER_WORKSPACE_ROOT`: the workspace whose repositories and
-/// `.ah/areqs` records the ledger reads.
+/// Manager Journal the ledger reads.
 pub const WORKSPACE_ROOT_ENV: &str = "AH_AREQ_LEDGER_WORKSPACE_ROOT";
 /// `areq-ledger.stuck-after` (`specs/Configuration.md` § `[areq-ledger]`).
 pub const STUCK_AFTER_ENV: &str = "AH_AREQ_LEDGER_STUCK_AFTER";

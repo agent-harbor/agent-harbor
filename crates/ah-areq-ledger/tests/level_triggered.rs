@@ -149,11 +149,11 @@ fn areq_ledger_rebuild_equals_incremental() {
 }
 
 #[test]
-fn an_unreadable_record_makes_the_ledger_incomplete_not_empty() {
+fn an_unreadable_journal_makes_the_ledger_incomplete_not_empty() {
     let fx = Fixture::new();
-    let dir = fx.root().join(".ah/areqs/proposed");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("broken.org"), "not a record").unwrap();
+    // A file where the Manager Journal directory should be.
+    std::fs::create_dir_all(fx.root().join(".ah")).unwrap();
+    std::fs::write(fx.root().join(".ah/manager-journal"), "not a directory").unwrap();
     let ledger = compute(
         &fx.reader().read(),
         &LedgerPolicy::default(),

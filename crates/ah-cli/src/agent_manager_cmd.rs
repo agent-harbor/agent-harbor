@@ -6,11 +6,12 @@
 //! conversation and AREQ tools; `specs/Manager-Agent.md` `FM-AREQ41`..`FM-AREQ49`).
 //!
 //! `ah agent areq` works on the workspace directly: `list` and `show`
-//! compute the ledger from the workspace's repositories and records (the
-//! same `ah_areq_ledger` computation the server runs), and `propose`,
-//! `track` and `withdraw` write `.ah/areqs` records, then ask the local
-//! daemon to recompute so the proposal is in every session's sidebar when the
-//! command returns. `ah agent conversation` goes through the daemon's REST
+//! compute the ledger from the workspace's repositories (the same
+//! `ah_areq_ledger` computation the server runs). `propose` and `withdraw`
+//! edit the card in its spec file on an `areq/<kind>-<id>` branch and push
+//! it the way that branch takes spec edits; `track` appends a Manager
+//! Journal entry. Each then asks the local daemon to recompute, so the AREQ
+//! is in every session's sidebar when the command returns. `ah agent conversation` goes through the daemon's REST
 //! API, which keeps the conversation registry.
 //!
 //! The mutating commands run only inside an agent session, and talk to the
@@ -24,7 +25,7 @@
 use std::path::{Path, PathBuf};
 
 use ah_areq_ledger::card_edit::CardStatus;
-use ah_areq_ledger::ops::{self, TrackChanges, record_key};
+use ah_areq_ledger::ops::{self, TrackChanges};
 use ah_areq_ledger::writes::{self, Decision, NewProposal};
 use ah_areq_ledger::{AreqFilter, LedgerPolicy, RolesSource, StageClock, WorkspaceReader, compute};
 use ah_rest_api_contract::areq_ledger::{
@@ -182,9 +183,8 @@ pub struct TrackArgs {
     pub root: WorkspaceRootArg,
     #[command(flatten)]
     pub rest: RestTargetArgs,
-    /// `<repo>:<ID>` or `proposal:<slug>`
+    /// `<repo>:<ID>`
     pub key: String,
-    #[arg(long)]
     /// `<milestones file> (<ID>)`, repeatable
     #[arg(long = "milestone", value_name = "FILE#ID")]
     pub milestones: Vec<String>,
@@ -538,14 +538,6 @@ fn show_write_result(
     }
 }
 
-fn show_record_result(json: bool, key: &str, verb: &str) -> Result<()> {
-    if json {
-        print_json(&serde_json::json!({ "key": key, "result": verb }))
-    } else {
-        write_stdout_line(format!("{verb} {key}"))
-    }
-}
-
 pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Result<()> {
     match command {
         AreqCommands::List(args) => {
@@ -660,19 +652,26 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
         AreqCommands::Track(args) => {
             require_manager_session("areq track")?;
             let root = args.root.resolve()?;
-            let key = record_key(&args.key)?;
-            ops::track(
+            let (tracking, entry) = ops::track(
                 &root,
-                &key,
+                &args.key,
                 &TrackChanges {
-                    initiative: None,
                     milestones: args.milestones,
                     sessions: args.sessions,
                     remove: args.remove,
                 },
+                chrono::Utc::now(),
             )?;
             refresh_daemon(&args.rest, config).await;
-            show_record_result(json, &args.key, "tracked")
+            if json {
+                return print_json(&serde_json::json!({
+                    "key": tracking.key,
+                    "milestones": tracking.milestones,
+                    "sessions": tracking.sessions,
+                    "entry": entry,
+                }));
+            }
+            write_stdout_line(format!("tracked {} in {}", tracking.key, entry.display()))
         }
         AreqCommands::Land(args) => {
             let root = args.root.resolve()?;

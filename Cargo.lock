@@ -1103,10 +1103,10 @@ dependencies = [
 name = "ah-areq-ledger"
 version = "0.6.17"
 dependencies = [
+ "ah-domain-types",
  "ah-process-output",
  "ah-rest-api-contract",
  "chrono",
- "fs2",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -7,9 +7,9 @@
 //!
 //! The real server runs on a loopback port through [`RestHarness`], its
 //! ledger reading a real git repository in a temporary workspace, and its
-//! conversations kept in a temporary directory. No mocks: the records are
-//! written by the same `ah_areq_ledger::ops` the `ah agent areq` commands
-//! call.
+//! conversations kept in a temporary directory. No mocks: proposals and
+//! withdrawals are card writes made by the same `ah_areq_ledger::writes` the
+//! `ah agent areq` commands call.
 
 mod common;
 

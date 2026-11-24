@@ -1,20 +1,21 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The errors of every AREQ write, and the tracking records `ah agent areq
-//! track` still keeps under `.ah/areqs` until it writes journal entries
-//! (`specs/Manager-Agent.md` `FM-AREQ43`). The card writes themselves
-//! (propose, approve, reject, withdraw, edit) are `crate::writes`: there
-//! are no proposal records (`FM-AREQ41`).
+//! The errors every AREQ write reports, and `ah agent areq track`
+//! (`specs/Manager-Agent.md` `FM-AREQ43`), which appends a Manager Journal
+//! entry (`crate::journal`). The card writes (propose, approve, reject,
+//! withdraw, edit) are `crate::writes`. There is no AREQ record store
+//! (`FM-AREQ41`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ah_rest_api_contract::areq_ledger::AreqStage;
+use chrono::{DateTime, Utc};
 
-use crate::card::split_areq_id;
-use crate::record::{AreqRecord, RecordKey, RecordState, read_record, write_record};
+use crate::journal::{self, Tracking};
+use crate::writes::parse_key;
 
-/// Why a record operation was refused.
+/// Why an AREQ write was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OpError {
     #[error("no AREQ `{0}`")]
@@ -28,72 +29,44 @@ pub enum OpError {
     Io(String),
 }
 
-/// Parse a ledger key into a record key: `proposal:<slug>` or `<repo>:<ID>`.
-pub fn record_key(ledger_key: &str) -> Result<RecordKey, OpError> {
-    let (head, tail) = ledger_key.split_once(':').ok_or_else(|| {
-        OpError::Invalid(format!(
-            "`{ledger_key}` is not `<repo>:<ID>` or `proposal:<slug>`"
-        ))
-    })?;
-    if head == "proposal" {
-        if tail.is_empty() || !tail.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return Err(OpError::Invalid(format!("bad proposal slug `{tail}`")));
-        }
-        return Ok(RecordKey::Proposal {
-            slug: tail.to_string(),
-        });
-    }
-    let valid_repo = !head.is_empty()
-        && head.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        && !head.starts_with('.')
-        && head != crate::record::PROPOSED_DIR;
-    if !valid_repo || split_areq_id(tail).is_none() {
-        return Err(OpError::Invalid(format!(
-            "`{ledger_key}` is not `<repo>:<NS>-AREQ<n>`"
-        )));
-    }
-    Ok(RecordKey::Tracking {
-        repo: head.to_string(),
-        id: tail.to_string(),
-    })
-}
-
-fn lock(root: &Path) -> Result<crate::record::RecordsLock, OpError> {
-    crate::record::lock_records(root)
-        .map_err(|e| OpError::Io(format!("could not lock the AREQ records: {e}")))
-}
-
-fn save(root: &Path, record: &AreqRecord) -> Result<(), OpError> {
-    write_record(root, record).map(|_| ()).map_err(|e| OpError::Io(e.to_string()))
-}
-
 /// What `ah agent areq track` changes.
 #[derive(Debug, Clone, Default)]
 pub struct TrackChanges {
-    pub initiative: Option<String>,
+    /// Milestone coordinates, `<milestones file> (<ID>)`.
     pub milestones: Vec<String>,
     pub sessions: Vec<String>,
-    /// Remove the named milestones, sessions and initiative instead of adding them.
+    /// Remove the named milestones and sessions instead of adding them.
     pub remove: bool,
 }
 
-/// Update the tracking properties of an AREQ: a proposal's own record, or
-/// the tracking record of a committed AREQ (created on first use).
-pub fn track(root: &Path, key: &RecordKey, changes: &TrackChanges) -> Result<AreqRecord, OpError> {
-    let _lock = lock(root)?;
-    let mut record = match key {
-        RecordKey::Proposal { .. } => {
-            return Err(OpError::Invalid(format!(
-                "`{}` is a proposal record; proposals are spec-file cards now (FM-AREQ41)",
-                key.ledger_key()
-            )));
-        }
-        RecordKey::Tracking { repo, .. } => read_record(root, key)
-            .map_err(OpError::Io)?
-            .unwrap_or_else(|| AreqRecord::new(key.clone(), RecordState::Tracking, repo.clone())),
+/// Record who works on the AREQ `key` (`<repo>:<ID>`): its latest tracking
+/// with `changes` applied, appended to the journal under `root` as a new
+/// entry. Returns the new tracking and its entry file.
+pub fn track(
+    root: &Path,
+    key: &str,
+    changes: &TrackChanges,
+    now: DateTime<Utc>,
+) -> Result<(Tracking, PathBuf), OpError> {
+    let (repo, id, branch) = parse_key(key)?;
+    let key = match branch {
+        Some(branch) => format!("{repo}:{id}@{branch}"),
+        None => format!("{repo}:{id}"),
     };
+    let (latest, errors) = journal::read_tracking(root);
+    if let Some(error) = errors.first() {
+        return Err(OpError::Io(format!(
+            "the Manager Journal could not be read, so the latest tracking of `{key}` is unknown: {}",
+            error.message
+        )));
+    }
+    let mut tracking = latest.get(&key).cloned().unwrap_or_else(|| Tracking {
+        key: key.clone(),
+        ..Tracking::default()
+    });
+    // A comma would split a `:REFS:` coordinate; such a value is not taken.
     let edit = |list: &mut Vec<String>, values: &[String]| {
-        for value in values.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        for value in values.iter().map(|v| v.trim()).filter(|v| !v.is_empty() && !v.contains(',')) {
             if changes.remove {
                 list.retain(|v| v != value);
             } else if !list.iter().any(|v| v == value) {
@@ -101,22 +74,14 @@ pub fn track(root: &Path, key: &RecordKey, changes: &TrackChanges) -> Result<Are
             }
         }
     };
-    edit(&mut record.milestones, &changes.milestones);
-    edit(&mut record.sessions, &changes.sessions);
-    if let Some(initiative) = &changes.initiative {
-        if changes.remove {
-            if record.initiative.as_deref() == Some(initiative.trim()) {
-                record.initiative = None;
-            }
-        } else {
-            record.initiative = Some(initiative.trim().to_string());
-        }
-    }
-    save(root, &record)?;
-    Ok(record)
+    edit(&mut tracking.milestones, &changes.milestones);
+    edit(&mut tracking.sessions, &changes.sessions);
+    let path =
+        journal::append(root, &tracking, repo, now).map_err(|e| OpError::Io(e.to_string()))?;
+    Ok((tracking, path))
 }
 
-/// Whether `stage` lets an operator decide (approve, reword, reject).
+/// Whether `stage` lets an operator decide (approve, edit, reject).
 pub fn is_decidable(stage: AreqStage) -> bool {
     stage == AreqStage::Proposed
 }
@@ -125,29 +90,34 @@ pub fn is_decidable(stage: AreqStage) -> bool {
 mod tests {
     use super::*;
 
+    fn at(second: u32) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(&format!("2026-11-24T09:00:{second:02}Z"))
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
     #[test]
-    fn ledger_keys_parse_and_reject_path_tricks() {
+    fn track_adds_and_removes_against_the_latest_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let add = TrackChanges {
+            milestones: vec!["milestones/P.milestones.org (M1)".into()],
+            sessions: vec!["ux-ledger".into(), "fm-mgr".into()],
+            remove: false,
+        };
+        track(dir.path(), "agent-harbor:FM-AREQ39", &add, at(1)).unwrap();
+        let remove = TrackChanges {
+            milestones: vec![],
+            sessions: vec!["fm-mgr".into()],
+            remove: true,
+        };
+        let (tracking, _) = track(dir.path(), "agent-harbor:FM-AREQ39", &remove, at(2)).unwrap();
+        assert_eq!(tracking.sessions, vec!["ux-ledger"]);
         assert_eq!(
-            record_key("agent-harbor:FM-AREQ39").unwrap(),
-            RecordKey::Tracking {
-                repo: "agent-harbor".into(),
-                id: "FM-AREQ39".into()
-            }
+            tracking.milestones,
+            vec!["milestones/P.milestones.org (M1)"]
         );
-        assert_eq!(
-            record_key("proposal:a-b").unwrap(),
-            RecordKey::Proposal { slug: "a-b".into() }
-        );
-        for bad in [
-            "proposal:../x",
-            "../x:FM-AREQ1",
-            "repo:FM-AREQ",
-            "nocolon",
-            "proposal:",
-            ".git:A-AREQ1",
-            "proposed:A-AREQ1",
-        ] {
-            assert!(record_key(bad).is_err(), "{bad}");
-        }
+        let (latest, _) = journal::read_tracking(dir.path());
+        assert_eq!(latest["agent-harbor:FM-AREQ39"].sessions, vec!["ux-ledger"]);
+        assert!(track(dir.path(), "proposal:x", &add, at(3)).is_err());
     }
 }
