@@ -218,6 +218,10 @@
   /* A count pill's numeral on the amber waiting fill: dark in both themes
      (white on the light theme's amber is ~4.2:1). */
   --text-on-waiting: #05070d;
+  /* A count badge's waiting fill (the bell's): the bright amber in both
+     themes, so light's darker waiting tone does not turn it brown; its
+     numeral is --text-on-waiting (~11:1). */
+  --status-waiting-fill: #fbbf24;
 }
 
 /* =============================================================================
@@ -568,6 +572,7 @@
   --color-status-waiting: var(--status-waiting);
   --color-status-waiting-text: var(--status-waiting-text);
   --color-status-waiting-bg: color-mix(in oklab, var(--status-waiting) 14%, transparent);
+  --color-status-waiting-fill: var(--status-waiting-fill);
   --color-status-warning: var(--status-warning);
   --color-status-warning-text: var(--status-warning-text);
   --color-status-warning-bg: color-mix(in oklab, var(--status-warning) 14%, transparent);

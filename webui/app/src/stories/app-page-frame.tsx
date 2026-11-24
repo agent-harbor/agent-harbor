@@ -18,7 +18,17 @@ import { FakeInboxProvider } from './fixtures/inbox';
 export function AppPageFrame(props: { children: JSX.Element }): JSX.Element {
   return (
     <FakeInboxProvider>
-      <AppFrame navbar={<Navbar inputRequired={<InboxNavigation />} />}>{props.children}</AppFrame>
+      <AppFrame
+        navbar={
+          <Navbar
+            inputRequired={<InboxNavigation />}
+            // The shell bar's search; a story has nothing to complete.
+            search={{ complete: async () => [], onSelect: () => {} }}
+          />
+        }
+      >
+        {props.children}
+      </AppFrame>
     </FakeInboxProvider>
   );
 }
