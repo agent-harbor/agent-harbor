@@ -467,33 +467,39 @@ export const Footer = (props: FooterProps = {}) => {
       <Show when={helpOpen()}>
         <div
           ref={helpPanel}
-          class="popup-surface popup-list fixed z-50 overflow-auto"
+          class="popup-surface fixed z-50 flex flex-col overflow-hidden"
           style={helpPosition() ? anchoredPopupStyle(helpPosition()!) : undefined}
           role="dialog"
           aria-label="All shortcuts"
           data-testid="shortcut-help"
         >
-          <For each={helpGroups()}>
-            {group => (
-              <section>
-                <h3 class="popup-section-label">{group.title}</h3>
-                <dl class="grid grid-cols-[7.5rem_minmax(0,1fr)] items-baseline gap-x-3 px-2.5 pb-1">
-                  <For each={group.rows}>
-                    {row => (
-                      <>
-                        <dt class="py-1">
-                          <kbd class="kbd">{row.keys}</kbd>
-                        </dt>
-                        <dd class="min-w-0 py-1 text-[13px] leading-[1.35] text-primary">
-                          {row.label}
-                        </dd>
-                      </>
-                    )}
-                  </For>
-                </dl>
-              </section>
-            )}
-          </For>
+          {/* One grid for every group (subgrid), so the key column is as wide
+              as the widest key and the labels line up across groups; a label
+              wraps rather than running past the edge. The body scrolls with
+              a fade while rows are below (.popup-scroll). */}
+          <div class="popup-scroll popup-list grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4">
+            <For each={helpGroups()}>
+              {group => (
+                <section class="col-span-2 grid grid-cols-subgrid">
+                  <h3 class="popup-section-label col-span-2">{group.title}</h3>
+                  <dl class="col-span-2 grid grid-cols-subgrid items-baseline pb-1 pl-2.5 pr-3">
+                    <For each={group.rows}>
+                      {row => (
+                        <>
+                          <dt class="py-1">
+                            <kbd class="kbd">{row.keys}</kbd>
+                          </dt>
+                          <dd class="min-w-0 py-1 text-[13px] leading-[1.35] text-primary [overflow-wrap:anywhere]">
+                            {row.label}
+                          </dd>
+                        </>
+                      )}
+                    </For>
+                  </dl>
+                </section>
+              )}
+            </For>
+          </div>
         </div>
       </Show>
     </footer>

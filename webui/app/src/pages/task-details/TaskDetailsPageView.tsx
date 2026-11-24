@@ -907,7 +907,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   <span class="text-heading" title={modelTooltip(row.model)}>
                     {modelLabel(row.model)}
                   </span>
-                  <span class="font-mono text-heading">{row.total}</span>
+                  <span class="tabular-nums text-heading">{row.total}</span>
                 </div>
                 <For each={row.parts}>
                   {part => (
@@ -916,7 +916,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         {part.subAgent ? '↳ ' : ''}
                         {part.who}
                       </span>
-                      <span class="font-mono">{part.cost}</span>
+                      <span class="tabular-nums">{part.cost}</span>
                     </div>
                   )}
                 </For>

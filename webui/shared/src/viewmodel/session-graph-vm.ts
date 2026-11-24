@@ -52,7 +52,7 @@ export interface SessionGraphLayout {
 // Layout Constants
 // =============================================================================
 
-export const ROW_HEIGHT = 26;
+export const ROW_HEIGHT = 28;
 export const GRAPH_PADDING = 8;
 
 // =============================================================================

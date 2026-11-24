@@ -305,7 +305,8 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
     id: 'status',
     label: 'st',
     title: 'HTTP status or state',
-    width: 28,
+    // The state glyph (◐, ⚠) and three digits, whole (VIEW-23).
+    width: 40,
     priority: 6,
     align: 'right',
     sortable: true,
@@ -732,7 +733,12 @@ export function rowMatches(
   return true;
 }
 
-/** A quick chip's term toggled in the query: added when absent, removed when present. */
+/**
+ * A quick chip's term toggled in the query: added when absent, removed when
+ * present. A term that lists the chip's values among others (`!error,partial`
+ * for `!error`) holds it too: toggling it off drops just those values
+ * (`!partial`).
+ */
 export function toggleTerm(text: string, term: string): string {
   const parsed = parseTrafficQuery(text);
   const target = parseTrafficQuery(term).terms[0];
@@ -742,10 +748,21 @@ export function toggleTerm(text: string, term: string): string {
       t.type === 'filter' &&
       t.key === target.key &&
       t.negated === target.negated &&
-      t.values.join(',') === target.values.join(','),
+      target.values.every(value => t.values.includes(value)),
   );
-  if (present) {
-    return (text.slice(0, present.start) + text.slice(present.end)).replace(/ {2,}/g, ' ').trim();
+  if (present && present.type === 'filter') {
+    const rest = present.values.filter(value => !target.values.includes(value));
+    const written = text.slice(present.start, present.end);
+    const listed = present.values.join(',');
+    const replacement =
+      rest.length > 0 && written.endsWith(listed)
+        ? `${written.slice(0, written.length - listed.length)}${rest.join(',')}`
+        : '';
+    if (rest.length === 0 || replacement) {
+      return (text.slice(0, present.start) + replacement + text.slice(present.end))
+        .replace(/ {2,}/g, ' ')
+        .trim();
+    }
   }
   return text.trim() ? `${text.trim()} ${term}` : term;
 }

@@ -194,6 +194,25 @@
   --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
   --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
   --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+
+  /* Surfaces that are dark in both themes (the lightbox, POP-28): fixed
+     values, never redefined by the light theme, so the light remap cannot
+     turn their controls dark-on-dark. */
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #aab2c2;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(17 24 39 / 0.85);
+  /* >= 3:1 against the scrim (WUI-HF-5). */
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #8ff5ff;
+  --overlay-accent-text: #05070d;
+  /* A count pill's numeral on the amber waiting fill: dark in both themes
+     (white on the light theme's amber is ~4.2:1). */
+  --text-on-waiting: #05070d;
 }
 
 /* =============================================================================
@@ -546,6 +565,19 @@
 
   /* Keep existing brand colors for backward compat during migration */
   --color-brand: var(--brand-primary);
+
+  --color-overlay-scrim: var(--overlay-scrim);
+  --color-overlay-text: var(--overlay-text);
+  --color-overlay-text-muted: var(--overlay-text-muted);
+  --color-overlay-heading: var(--overlay-heading);
+  --color-overlay-control: var(--overlay-control);
+  --color-overlay-control-hover: var(--overlay-control-hover);
+  --color-overlay-nav: var(--overlay-nav);
+  --color-overlay-border: var(--overlay-border);
+  --color-overlay-divider: var(--overlay-divider);
+  --color-overlay-accent: var(--overlay-accent);
+  --color-overlay-accent-text: var(--overlay-accent-text);
+  --color-on-waiting: var(--text-on-waiting);
 
   /* Extended gray scale for backward compat */
   --color-gray-850: #1f2937;
@@ -1183,7 +1215,8 @@ select option {
  * blast radius`, `added`): a word in a tinted pill, never colour alone
  * (WUI-HF-6). `.chip` plus one tone. The text mixes the tone with the
  * theme's primary text, so it reaches 4.5:1 on its tint in both themes (a
- * light theme's 600 hues alone do not); 10 px uppercase at 600 (WUI-HF-2).
+ * light theme's 600 hues alone do not); 11 px uppercase at 600, the type
+ * floor (WUI-HF-2).
  */
 @layer components {
   .chip {
@@ -1200,7 +1233,7 @@ select option {
     background-color: color-mix(in oklab, var(--chip-tone) 14%, transparent);
     color: var(--chip-fg, color-mix(in oklab, var(--chip-tone) 62%, var(--text-primary)));
     font-family: var(--font-manrope);
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.04em;
     line-height: 1;
@@ -1267,6 +1300,61 @@ select option {
     /* Popups are UI: sans, whatever the trigger's container sets (the
        composer and the instruction card are mono). Code inside opts in. */
     font-family: var(--font-manrope);
+    /* ... and they wrap: a popup opened from a nowrap bar (the status bar)
+       must not inherit its single line and clip at its right edge. */
+    white-space: normal;
+  }
+
+  /* A popup's scrolling body (POP-8): room under the last row, and a fade at
+     the bottom edge while more rows are below, so a cut row reads as "this
+     scrolls". The fade goes once the end is reached, and never shows when
+     nothing scrolls (no active scroll timeline). */
+  .popup-scroll {
+    min-height: 0;
+    overflow-y: auto;
+    padding-bottom: 0.5rem;
+    scroll-padding-bottom: 0.5rem;
+    --popup-scroll-fade: 0px;
+    mask-image: linear-gradient(to bottom, #000 calc(100% - var(--popup-scroll-fade)), transparent);
+  }
+  @supports (animation-timeline: scroll()) {
+    .popup-scroll {
+      animation: popup-scroll-fade linear both;
+      animation-timeline: scroll(self);
+    }
+  }
+  @keyframes popup-scroll-fade {
+    0%,
+    98% {
+      --popup-scroll-fade: 1.5rem;
+    }
+    100% {
+      --popup-scroll-fade: 0px;
+    }
+  }
+
+  /* The one modal backdrop (POP-20): black at 50 % in dark, slate-900 at
+     30 % in light (the Modal frame and the search palette). */
+  .modal-backdrop {
+    background-color: rgb(0 0 0 / 0.6);
+  }
+  :root.light .modal-backdrop {
+    background-color: rgb(15 23 42 / 0.3);
+  }
+
+  /* The chrome of a surface that is dark in both themes (the lightbox bar):
+     the raw tokens the shared controls read (.segmented, .kbd) take the
+     overlay values, so they draw as on the dark theme. */
+  .overlay-chrome {
+    color: var(--overlay-text);
+    --text-primary: var(--overlay-text);
+    --text-secondary: var(--overlay-text-muted);
+    --text-heading: var(--overlay-heading);
+    --text-muted: var(--overlay-text-muted);
+    --brand-primary: var(--overlay-accent);
+    --surface-popup: #111827;
+    --surface-inset: var(--overlay-control);
+    --border-interactive: var(--overlay-border);
   }
 
   /* The inside of every popup (modals-and-popups.md POP-5, POP-6, POP-9):

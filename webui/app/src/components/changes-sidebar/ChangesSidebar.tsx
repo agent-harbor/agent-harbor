@@ -74,6 +74,8 @@ import { AreqCard, SIDEBAR_CARD, type AreqCardProps, type AreqField } from './Ar
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
 import type { SelectedRange } from './SelectionComment';
 import { SIDEBAR_HEADING } from '../sidebar/sidebar-heading';
+// One card surface for both sidebars (the left card grid's): raised above
+// the section, inside a >= 3:1 boundary, never the page's near-black.
 import {
   areqFilterItem,
   areqsInScope,
