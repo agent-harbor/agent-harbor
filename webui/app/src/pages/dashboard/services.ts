@@ -25,6 +25,7 @@ import type {
   SessionShareCreate,
   SessionEventsSubscribe,
 } from '../../contexts/SessionCardServicesContext';
+import type { PluginInboxTransport } from '../../components/plugins/LivePluginInbox';
 import type { HandoffResponseBody, RoutedNotification } from '../../viewmodel/browser-handoff-vm';
 
 /** The agents the server offers: `GET /api/v1/agents`. */
@@ -54,6 +55,8 @@ export interface DashboardPluginInbox {
   eventsUrl: () => string;
   /** The viewer's tenant, which the inbox stream is bound to. */
   tenant: () => string | undefined;
+  /** The snapshots' source and the actions' sink; absent: the live stream and endpoint. */
+  transport?: PluginInboxTransport;
 }
 
 /**

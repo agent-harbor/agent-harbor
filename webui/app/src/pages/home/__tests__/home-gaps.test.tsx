@@ -173,6 +173,34 @@ async function send(text: string) {
   fireEvent.click(screen.getByTestId('submit-button'));
 }
 
+describe('Send to: Coding task, fired with Ctrl+Enter (WHOME-AREQ10)', () => {
+  it('creates a task per Ctrl+Enter without leaving the page, keeping the choice for the next', async () => {
+    const { launch, navigate } = setup();
+    await chooseCodingTask();
+    fireEvent.change(screen.getByTestId('launch-coding-repository'), {
+      target: { value: 'repo-agent-harbor' },
+    });
+    fireEvent.click(screen.getByTestId('launch-options-apply'));
+    const input = (await screen.findByTestId('instructions-input')) as HTMLTextAreaElement;
+    for (const text of ['Fix the flaky test', 'Add the history route']) {
+      fireEvent.input(input, { target: { value: text } });
+      fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+      expect(input.value).toBe('');
+    }
+    await waitFor(() => expect(screen.getAllByTestId('home-fired-link')).toHaveLength(2));
+    expect(navigate).not.toHaveBeenCalled();
+    expect(launch!.created.map(r => r.prompt)).toEqual([
+      'Fix the flaky test',
+      'Add the history route',
+    ]);
+    for (const link of screen.getAllByTestId('home-fired-link')) {
+      expect(link.getAttribute('href')).toMatch(/^\/tasks\//);
+    }
+    expect(screen.getAllByTestId('home-fired-state')[0]!.textContent).toBe('Task started');
+    expect(screen.getByTestId('home-send-to-chip').textContent).toContain('Coding task');
+  });
+});
+
 describe('Send to: Coding task (WHOME-AREQ4, POP-29)', () => {
   it('offers the Account, Fleet and Scheduling sections only for a coding task', async () => {
     setup();

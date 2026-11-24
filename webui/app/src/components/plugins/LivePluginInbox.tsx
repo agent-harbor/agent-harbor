@@ -54,6 +54,68 @@ export interface LivePluginInboxProps {
    * sent so the server binds this
    * stream to the viewer's tenant. Absent ⇒ default single-tenant path. */
   tenant?: string | undefined;
+  /** Where the snapshots come from and the actions go; absent: the live SSE
+   * stream and event endpoint above. A story or a test supplies a stand-in. */
+  transport?: PluginInboxTransport;
+}
+
+/** The two directions of the inbox's link to the plugin host. */
+export interface PluginInboxTransport {
+  /** Starts delivering host-ordered card snapshots; returns the disconnect. */
+  connect: (handlers: {
+    onOpen: () => void;
+    onSnapshot: (cards: InboxCard[]) => void;
+  }) => () => void;
+  /** Forwards an action click to the host. */
+  act: (card: InboxCard, action: InboxCardAction) => void;
+}
+
+/** The live transport: the `plugin.inbox.state` SSE stream and the event endpoint. */
+export function createLivePluginInboxTransport(props: {
+  inboxUrl: string;
+  eventsUrl: string;
+  tenant?: string | undefined;
+}): PluginInboxTransport {
+  return {
+    act: (card, action) => {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (props.tenant) headers[TENANT_HEADER] = props.tenant;
+      void fetch(props.eventsUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          contributionId: card.contributionId,
+          itemId: card.itemId,
+          actionId: action.id,
+          surface: 'web',
+          type: 'action',
+          name: action.id,
+        }),
+        // Include the same-origin session cookie only when a tenant is known so the
+        // server can authorize it; otherwise never send credentials.
+        credentials: props.tenant ? 'include' : 'omit',
+      }).catch(() => {
+        /* a transient event-post failure must never crash the WebUI */
+      });
+    },
+    connect: handlers => {
+      if (typeof window === 'undefined' || typeof EventSource === 'undefined') return () => {};
+      const source = new EventSource(
+        withTenantParam(props.inboxUrl, props.tenant),
+        tenantEventSourceInit(props.tenant),
+      );
+      source.addEventListener('open', () => handlers.onOpen());
+      source.addEventListener(INBOX_STATE_EVENT, (ev: MessageEvent) => {
+        try {
+          const payload = JSON.parse(ev.data) as { items: InboxCard[] };
+          handlers.onSnapshot(Array.isArray(payload.items) ? payload.items : []);
+        } catch {
+          /* a malformed snapshot is dropped; the list keeps its last good state */
+        }
+      });
+      return () => source.close();
+    },
+  };
 }
 
 const URGENCY_CLASS: Record<string, string> = {
@@ -91,15 +153,10 @@ export function PluginInboxList(props: PluginInboxListProps) {
               data-plugin-inbox-attributed={card.isPlugin ? 'plugin' : 'agent'}
             >
               <div class="mb-1 flex items-center gap-1.5">
-                <span
-                  class={`chip ${URGENCY_CLASS[card.urgency] ?? URGENCY_CLASS['normal']}`}
-                >
+                <span class={`chip ${URGENCY_CLASS[card.urgency] ?? URGENCY_CLASS['normal']}`}>
                   {card.urgency}
                 </span>
-                <span
-                  class="chip chip-neutral"
-                  data-testid="plugin-inbox-source-badge"
-                >
+                <span class="chip chip-neutral" data-testid="plugin-inbox-source-badge">
                   {card.isPlugin ? `plugin · ${card.source}` : 'agent'}
                 </span>
               </div>
@@ -134,28 +191,11 @@ export function PluginInboxList(props: PluginInboxListProps) {
 export default function LivePluginInbox(props: LivePluginInboxProps) {
   const [cards, setCards] = createSignal<InboxCard[]>([]);
   const [connected, setConnected] = createSignal(false);
-  let source: EventSource | undefined;
+  const transport = props.transport ?? createLivePluginInboxTransport(props);
+  let disconnect: (() => void) | undefined;
 
   const send = (card: InboxCard, action: InboxCardAction): void => {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (props.tenant) headers[TENANT_HEADER] = props.tenant;
-    void fetch(props.eventsUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        contributionId: card.contributionId,
-        itemId: card.itemId,
-        actionId: action.id,
-        surface: 'web',
-        type: 'action',
-        name: action.id,
-      }),
-      // Include the same-origin session cookie only when a tenant is known so the
-      // server can authorize it; otherwise never send credentials.
-      credentials: props.tenant ? 'include' : 'omit',
-    }).catch(() => {
-      /* a transient event-post failure must never crash the WebUI */
-    });
+    transport.act(card, action);
     // `open` additionally follows its link (host-declared navigation semantics).
     if (action.kind === 'open' && action.href && typeof window !== 'undefined') {
       window.open(action.href, '_blank', 'noopener');
@@ -163,25 +203,12 @@ export default function LivePluginInbox(props: LivePluginInboxProps) {
   };
 
   onMount(() => {
-    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
-    source = new EventSource(
-      withTenantParam(props.inboxUrl, props.tenant),
-      tenantEventSourceInit(props.tenant),
-    );
-    source.addEventListener('open', () => setConnected(true));
-    source.addEventListener(INBOX_STATE_EVENT, (ev: MessageEvent) => {
-      try {
-        const payload = JSON.parse(ev.data) as { items: InboxCard[] };
-        setCards(Array.isArray(payload.items) ? payload.items : []);
-      } catch {
-        /* a malformed snapshot is dropped; the list keeps its last good state */
-      }
-    });
+    disconnect = transport.connect({ onOpen: () => setConnected(true), onSnapshot: setCards });
   });
 
   onCleanup(() => {
-    source?.close();
-    source = undefined;
+    disconnect?.();
+    disconnect = undefined;
   });
 
   return (

@@ -36,6 +36,7 @@ import {
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
+import type { SeriesPoint } from '@agent-harbor/webui-shared/lib/charts/series-geometry';
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 
 import type {
@@ -64,6 +65,8 @@ export interface StandInFleetOptions {
   cpu?: StandInCpu;
   /** The median answer time is not recorded (only the oldest wait shows). */
   noResponseTimes?: boolean;
+  /** The balance square's shape (balanced, operator-bound, …), overriding the scenario's. */
+  balance?: StandInBalanceShape;
 }
 
 export type StandInCpu =
@@ -207,8 +210,54 @@ interface Shape {
   rate: number;
   target: number;
   state: string;
-  supply: { compute: number; inference: number; backlog: number };
+  supply: { compute: number; inference: number; backlog: number; operator: number | null };
 }
+
+/**
+ * The balance square's stories (Fleet-Summary.md § The balance square): the
+ * four supplies and the state, overriding the scenario's.
+ */
+export type StandInBalanceShape =
+  | 'balanced'
+  | 'operatorBound'
+  | 'twoBinding'
+  | 'unknownOperator'
+  | 'zero'
+  | 'overEdge';
+
+const BALANCE_SHAPES: Record<
+  StandInBalanceShape,
+  { state: string; supply: Shape['supply']; capped?: boolean }
+> = {
+  // Every supply within the 25 % tolerance of 9: the dashed square itself.
+  balanced: {
+    state: 'balanced',
+    supply: { compute: 9, inference: 9.5, backlog: 9, operator: 10.5 },
+  },
+  // The operator binds, the rest reach out: a kite pinned at the top left.
+  operatorBound: {
+    state: 'operator',
+    supply: { compute: 14, inference: 20, backlog: 12, operator: 4 },
+  },
+  // Backlog and compute bind together: the bottom side pinned.
+  twoBinding: {
+    state: 'backlog+compute',
+    supply: { compute: 6, inference: 18, backlog: 6.2, operator: 15 },
+  },
+  // The operator is not measured: a hollow "?" corner, its sides dashed.
+  unknownOperator: {
+    state: 'unknown',
+    supply: { compute: 14, inference: 22, backlog: 6, operator: null },
+  },
+  // No ready work: T = 0, nothing can run.
+  zero: { state: 'backlog', supply: { compute: 14, inference: 22, backlog: 0, operator: 16 } },
+  // Inference and a capped operator past the 2.5 T edge.
+  overEdge: {
+    state: 'backlog',
+    supply: { compute: 14, inference: 40, backlog: 6, operator: 1000 },
+    capped: true,
+  },
+};
 
 const SHAPES: Record<'onTarget' | 'above' | 'below', Shape> = {
   onTarget: {
@@ -216,21 +265,21 @@ const SHAPES: Record<'onTarget' | 'above' | 'below', Shape> = {
     rate: 3400,
     target: 3900,
     state: 'backlog',
-    supply: { compute: 14, inference: 22, backlog: 6 },
+    supply: { compute: 14, inference: 22, backlog: 6, operator: 16 },
   },
   above: {
     sessions: 16,
     rate: 6100,
     target: 3900,
     state: 'compute',
-    supply: { compute: 9, inference: 24, backlog: 19 },
+    supply: { compute: 9, inference: 24, backlog: 19, operator: 20 },
   },
   below: {
     sessions: 5,
     rate: 1150,
     target: 3900,
     state: 'inference',
-    supply: { compute: 18, inference: 5, backlog: 15 },
+    supply: { compute: 18, inference: 5, backlog: 15, operator: 11 },
   },
 };
 
@@ -269,11 +318,20 @@ function waitingAt(scenario: StandInScenario, t: number): number {
 }
 
 /** The stand-in's synthetic balance snapshot for a scenario. */
-export function standInBalance(scenario: StandInScenario, now = STAND_IN_NOW): BalanceSnapshot {
-  const shape = shapeOf(scenario);
-  const { compute, inference, backlog } = shape.supply;
-  const throughput = Math.min(compute, inference, backlog);
-  const sorted = [compute, inference, backlog].sort((a, b) => a - b);
+export function standInBalance(
+  scenario: StandInScenario,
+  now = STAND_IN_NOW,
+  balance?: StandInBalanceShape,
+): BalanceSnapshot {
+  const base = shapeOf(scenario);
+  const override = balance ? BALANCE_SHAPES[balance] : undefined;
+  const shape = override ? { ...base, state: override.state, supply: override.supply } : base;
+  const { compute, inference, backlog, operator } = shape.supply;
+  const known = [compute, inference, backlog, ...(operator === null ? [] : [operator])];
+  const throughput = Math.min(...known);
+  const sorted = [...known].sort((a, b) => a - b);
+  const bindingCount =
+    shape.state === 'balanced' || shape.state === 'unknown' ? 0 : shape.state.split('+').length;
   const waiting = { specs: 1, plans: 2, initiatives: 0, inbox: 3, issues: 0 };
   return {
     at: new Date(now).toISOString(),
@@ -286,11 +344,17 @@ export function standInBalance(scenario: StandInScenario, now = STAND_IN_NOW): B
         compute,
         inference,
         backlog,
+        operator,
         throughput,
         state: shape.state,
-        deficit_sessions: sorted[1]! - throughput,
+        deficit_sessions:
+          bindingCount === 0 ? null : (sorted[bindingCount] ?? throughput) - throughput,
         waiting_on_operator: waiting,
-        unknown: { executors: 1, accounts: scenario === 'below' ? 0 : 1 },
+        unknown: {
+          executors: 1,
+          accounts: scenario === 'below' ? 0 : 1,
+          operator: operator === null ? 1 : 0,
+        },
       },
       {
         pool: 'macos-arm64',
@@ -298,6 +362,7 @@ export function standInBalance(scenario: StandInScenario, now = STAND_IN_NOW): B
         compute: 2,
         inference: 18,
         backlog: 5,
+        operator: 7.5,
         throughput: 2,
         state: 'compute',
         deficit_sessions: 3,
@@ -309,6 +374,7 @@ export function standInBalance(scenario: StandInScenario, now = STAND_IN_NOW): B
       compute: compute + 2,
       inference,
       backlog: backlog + 5,
+      operator: operator === null ? null : operator + 7.5,
       throughput: throughput + 2,
       waiting_on_operator: waiting,
       unknown: { executors: 1, accounts: 1 },
@@ -325,6 +391,17 @@ export function standInBalance(scenario: StandInScenario, now = STAND_IN_NOW): B
               resets_at: new Date(now + 21 * 3_600_000).toISOString(),
             },
           ],
+    operator: {
+      verdict:
+        operator === null ? 'unknown' : shape.state.includes('operator') ? 'overwhelmed' : 'ok',
+      basis: operator === null ? 'priors' : 'measured',
+      attention_per_session_minutes: operator === null ? null : 1.2,
+      attention_available_minutes_per_hour: operator === null ? null : 28.2,
+      present_latency_p50_seconds: shape.state.includes('operator') ? 1_480 : 410,
+      target_response_seconds: 900,
+      oldest_wait_seconds: 1_260,
+      capped: override?.capped === true,
+    },
     fleet: {
       machines: {
         room: scenario === 'above' ? 0 : 3,
@@ -446,15 +523,18 @@ export function standInHistory(
     const c = Math.max(1, shape.supply.compute * (1 + 0.25 * drift(t, 2)));
     const i = Math.max(0, shape.supply.inference * (1 + 0.35 * drift(t, 5) + 0.15 * day));
     const b = Math.max(0, shape.supply.backlog * (1 + 0.3 * drift(t, 8)));
-    const T = Math.min(c, i, b);
-    const binding = T === c ? 'compute' : T === i ? 'inference' : 'backlog';
-    const others = [c, i, b].filter(v => v !== T);
+    // The operator follows the day: lower overnight, when they are away.
+    const o = Math.max(0.5, (shape.supply.operator ?? 12) * (1 + 0.5 * day + 0.15 * drift(t, 11)));
+    const T = Math.min(c, i, b, o);
+    const binding = T === c ? 'compute' : T === i ? 'inference' : T === b ? 'backlog' : 'operator';
+    const others = [c, i, b, o].filter(v => v !== T);
     const state = Math.max(...others) <= T * 1.25 ? 'balanced' : binding;
     samples.push({
       t,
       compute: round1(c),
       inference: round1(i),
       backlog: round1(b),
+      operator: round1(o),
       throughput: round1(T),
       state,
       running: Math.round(T),
@@ -612,7 +692,7 @@ export function createStandInFleetPulseServices(
       scenario === 'loading'
         ? pending()
         : synthetic
-          ? ready(standInBalance(scenario, now()))
+          ? ready(standInBalance(scenario, now(), options.balance))
           : gap('balance'),
     remedies: () =>
       scenario === 'loading'
@@ -638,6 +718,49 @@ export function createStandInFleetPulseServices(
         : scenario === 'unavailable'
           ? gap('accounts')
           : ready(standInAccounts(scenario, now())),
+    operatorHistory: range => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('operator-history');
+      const to = now();
+      const from = to - RANGE_MS[range];
+      const step = range === '1h' ? 300_000 : range === '24h' ? 3_600_000 : 6 * 3_600_000;
+      const slow = scenario === 'below' || options.balance === 'operatorBound';
+      const count: SeriesPoint[] = [];
+      const p50: SeriesPoint[] = [];
+      const p90: SeriesPoint[] = [];
+      const present: SeriesPoint[] = [];
+      const byResponder: Array<{
+        t: number;
+        operator: number;
+        manager: number;
+        auto_answer: number;
+      }> = [];
+      for (let t = from; t <= to; t += step) {
+        const hour = new Date(t).getUTCHours();
+        // Away overnight: answers wait for the morning; present latency stays short.
+        const away = hour < 6 || hour >= 22;
+        const base = (slow ? 900 : 260) * (1 + 0.3 * drift(t, 13));
+        const answered = away ? 1 : slow ? 6 : 4;
+        count.push({ t, v: answered });
+        p50.push({ t, v: Math.round(away ? base * 6 : base) });
+        p90.push({ t, v: Math.round(away ? base * 14 : base * 3.2) });
+        present.push({ t, v: away ? null : Math.round(base * 0.85) });
+        byResponder.push({
+          t,
+          operator: answered,
+          manager: away ? 2 : slow ? 1 : 3,
+          auto_answer: 1,
+        });
+      }
+      return ready({
+        count,
+        p50,
+        p90,
+        present_p50: present,
+        by_responder: byResponder,
+        target_seconds: null,
+      });
+    },
     accountHistory: range =>
       scenario === 'loading'
         ? pending()

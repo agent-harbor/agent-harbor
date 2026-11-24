@@ -194,9 +194,12 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
   return (
     <div class="flex flex-none flex-col" data-testid="llm-traffic-toolbar">
       {/* Two rows as the sidebars have them (VIEW-21, VIEW-47): a 42 px bar
-          (the quick chips, live, the menu), then the filter box in the same
-          8 px inset, so the three filter boxes line up across the columns. */}
-      <div class="flex min-h-[42px] flex-none items-center gap-1.5 border-b border-bdr px-2">
+          (the quick chips, live, the menu), then the filter box, so the
+          three filter boxes line up across the columns. Both rows take the
+          centre column's 12 px gutter, the composer's below them (VIEW-21);
+          the filter row has no rule of its own: the table's header row
+          follows it, and a rule 8 px under the box doubled its edge. */}
+      <div class="flex min-h-[42px] flex-none items-center gap-1.5 border-b border-bdr px-3">
         <For each={QUICK_CHIPS}>
           {chip => {
             const on = () => hasTerm(props.query, chip.term);
@@ -244,7 +247,7 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
           ⋮
         </button>
       </div>
-      <div class="flex-none border-b border-bdr-subtle p-2">
+      <div class="flex-none px-3 py-2">
         <HistorySearch
           language={props.language}
           value={props.query}

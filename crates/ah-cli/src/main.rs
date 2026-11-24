@@ -262,6 +262,15 @@ fn main() -> Result<()> {
     {
         std::process::exit(code);
     }
+    // A daemon takes its secrets out of its own environment before anything can
+    // start a thread, so that no process it starts inherits one, whatever crate
+    // builds the command (`ah_proc_contain::server_secrets::take_at_server_start`;
+    // every later read goes through `server_secrets::var`). The command line is
+    // parsed first, here, so that its clap `env` attributes still see the
+    // variables; `run` uses this parse.
+    if ah_cli::preparse_command_line(&arguments) {
+        ah_proc_contain::server_secrets::take_at_server_start();
+    }
     let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -411,7 +420,8 @@ async fn run() -> Result<()> {
     }
 
     let command = Cli::command();
-    let matches = command.clone().get_matches();
+    // `main` parsed it already when it could (`preparse_command_line`).
+    let matches = ah_cli::take_preparsed_matches().unwrap_or_else(|| command.clone().get_matches());
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     // The built-in Extensions resolve through the ah-lib chain the global

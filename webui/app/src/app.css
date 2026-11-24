@@ -91,7 +91,9 @@
   --action-primary-hover: var(--brand-hover);
   --action-primary-text: var(--text-inverse);
   /* The one modal backdrop (POP-20): black at 60 % in dark, slate-900 at
-     30 % in light, a tint of its own surfaces in a theme (.modal-backdrop). */
+     50 % in light, a tint of its own surfaces in a theme (.modal-backdrop):
+     strong enough that the input edges behind a modal read well under the
+     modal's own edge (at 30 % in light they stayed at 2.9:1 beside it). */
   --modal-backdrop: rgb(0 0 0 / 0.6);
 
   /* Status: the one colour of each state a session, task, step or check
@@ -189,8 +191,9 @@
   /* The manager agent's accent (its popup header, its follow-up input):
      a purple apart from the status hues, >= 4.5:1 as text in both themes. */
   --manager-accent: #c084fc;
-  /* >= 3:1 against the chrome (#111a2e) and the popup fill (WUI-HF-5). */
-  --border-popup: #5a6e9a;
+  /* >= 3:1 against the chrome (#111a2e) and the popup fill (WUI-HF-5), and
+     never weaker than the control edge (--border-interactive). */
+  --border-popup: #6579a7;
   --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
 
   /* Extended borders. The boundary of a control (a button, an input, a
@@ -413,7 +416,7 @@
      reads heavier than the row's other cues; 22% is GitHub's weight. */
   --diff-add-hl: color-mix(in oklch, var(--status-success) 22%, transparent);
   --diff-del-hl: color-mix(in oklch, var(--status-error) 22%, transparent);
-  --modal-backdrop: rgb(15 23 42 / 0.3);
+  --modal-backdrop: rgb(15 23 42 / 0.5);
 }
 
 /* =============================================================================
@@ -638,7 +641,7 @@
   --lane-11: #7fb6e0;
   --lane-12: #e68fae;
   --manager-accent: #c9a5c2;
-  --border-popup: #8590a8;
+  --border-popup: #8b96b0;
   --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
   --border-interactive: #8792ab;
   --ring-track: #4c566a;
@@ -758,7 +761,7 @@
   --lane-11: #5cc2e6;
   --lane-12: #e88bb4;
   --manager-accent: #d293e5;
-  --border-popup: #7a8396;
+  --border-popup: #7f88a0;
   --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
   --border-interactive: #7a839b;
   --ring-track: #4b5263;
@@ -1033,7 +1036,7 @@
   --action-primary: var(--brand-primary);
   --action-primary-hover: var(--brand-hover);
   --action-primary-text: var(--text-inverse);
-  --modal-backdrop: rgb(0 43 54 / 0.28);
+  --modal-backdrop: rgb(0 43 54 / 0.5);
 }
 
 /* Daylight (light): inspired by GitHub Light (Primer primitives), MIT licence, https://github.com/primer/primitives.
@@ -1153,7 +1156,7 @@
   --action-primary: #1f883d;
   --action-primary-hover: #1a7f37;
   --action-primary-text: #ffffff;
-  --modal-backdrop: rgb(31 35 40 / 0.3);
+  --modal-backdrop: rgb(31 35 40 / 0.5);
 }
 
 @theme {
@@ -1629,11 +1632,25 @@ select:not([multiple], [size]) {
   padding-bottom: 0;
   padding-right: 1.75rem;
   text-overflow: ellipsis;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238b95a5' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 0.5rem center;
-  background-size: 0.875rem;
   cursor: pointer;
+}
+/* The one select chevron, the native select's and TomSelect's (whose own is a
+   fixed #343a40: 1.17-1.57:1 on the dark themes, so a borderless select read
+   as a label): two 1.5 px strokes drawn in --text-secondary, a theme token
+   (>= 4.5:1 on every surface in every theme), so it follows the theme, a
+   scoped theme preview and the overlay chrome. */
+select:not([multiple], [size]),
+.ts-wrapper:not(.form-control, .form-select).single .ts-control {
+  --chevron-stroke:
+    transparent calc(50% - 1.25px), var(--text-secondary) calc(50% - 0.5px),
+    var(--text-secondary) calc(50% + 0.5px), transparent calc(50% + 1.25px);
+  background-image:
+    linear-gradient(45deg, var(--chevron-stroke)), linear-gradient(-45deg, var(--chevron-stroke));
+  background-repeat: no-repeat;
+  background-position:
+    right calc(0.625rem + 5px) center,
+    right 0.625rem center;
+  background-size: 5px 5px;
 }
 /* A call site that draws its own chevron icon after the select keeps it (as
    specific as the rule above, or its chevron is drawn twice). */
@@ -2125,11 +2142,12 @@ select option {
     text-transform: uppercase;
     white-space: nowrap;
   }
-  /* Neutral: the base tint of the secondary text plus a hairline, so it
-     reads as a chip on any surface (a grey card in light included). */
+  /* Neutral: a fill without an edge, like every chip (the border rule): a
+     stronger tint of the secondary text, so it still reads as a chip on any
+     surface (a grey card in light included) without drawing a ring. */
   .chip-neutral {
     --chip-fg: var(--text-secondary);
-    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--text-secondary) 28%, transparent);
+    background-color: color-mix(in oklab, var(--text-secondary) 20%, transparent);
   }
   .chip-brand {
     --chip-tone: var(--brand-primary);
@@ -2348,19 +2366,23 @@ select option {
   }
 
   /* The one segmented control (Share mode, history kind/origin, the centre
-     view switch, Milestones | Sessions): an inset track with a hairline (not
-     the control edge: a strong track around a ringed segment drew two edges
-     3 px apart); the selected segment is a brand-tinted fill with heading
-     text and a brand edge, readable in both themes. Selection comes from aria-pressed/-selected/-checked (or
+     view switch, Milestones | Sessions, Send to, Arena think levels): one
+     control, one edge — a track that is a fill without a border (12 % of
+     the primary text over whatever it sits on: >= 1.2:1 against every
+     surface in every theme, so the group's extent reads), and a selected
+     segment that is a brand-tinted fill with heading text and the one
+     edge, a 1 px brand hairline (>= 3:1 against the track) plus a soft
+     shadow. The track has no edge, so no two edges run side by side
+     (Design-System.md "Borders"; theme-contrast.test.ts). Focus shows the
+     focus ring. Selection comes from aria-pressed/-selected/-checked (or
      data-selected on a segment that wraps two controls). */
   .segmented {
     display: inline-flex;
     align-items: stretch;
     gap: 2px;
     padding: 2px;
-    border: 1px solid var(--border-default);
     border-radius: 0.5rem;
-    background-color: var(--surface-inset);
+    background-color: color-mix(in srgb, var(--text-primary) 12%, transparent);
   }
   .segmented-item {
     display: inline-flex;
@@ -2398,10 +2420,15 @@ select option {
     ):hover {
     color: var(--text-heading);
     font-weight: 600;
-    background-color: color-mix(in oklab, var(--brand-primary) 18%, var(--surface-popup));
-    /* A brand-tinted edge, not the bare accent: that is the focus ring's. */
-    box-shadow: inset 0 0 0 1px
-      color-mix(in oklab, var(--brand-primary) 45%, var(--border-interactive));
+    background-color: color-mix(in oklab, var(--brand-primary) 24%, var(--surface-popup));
+    /* Its one edge (the brand hairline) and a soft lift. */
+    box-shadow:
+      inset 0 0 0 1px var(--brand-primary),
+      0 1px 2px rgb(0 0 0 / 0.25);
+  }
+  .segmented-item:focus-visible {
+    outline: 2px solid var(--border-active);
+    outline-offset: 1px;
   }
   /* A segment that cannot be chosen now (Share the code / branch with no
      branch): the muted label, still readable (>= 4.5:1), not faded. */

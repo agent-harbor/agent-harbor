@@ -187,6 +187,12 @@ import type {
   RepositoryItem,
   BranchInfo,
   RepositoryBranchesResponse,
+  RepositoryAutocompleteQuery,
+  RepositoryAutocompleteResponse,
+  ComposerAutocompleteQuery,
+  ComposerAutocompleteResponse,
+  PromptHistoryQuery,
+  PromptHistoryResponse,
   ResetPasswordConfirmRequest,
   ResetPasswordRequest,
   RecordingAppendRequest,
@@ -2242,6 +2248,85 @@ export class ApiClient {
       `/repositories/${encodeURIComponent(repositoryId)}/branches${query ? `?${query}` : ''}`,
     );
     return normalizeRepositoryBranchesResponse(response, repositoryId);
+  }
+
+  /**
+   * Completes a prompt token against one repository's checkout.
+   *
+   * `GET /api/v1/repositories/{id}/autocomplete`
+   * (`specs/REST-Service/API.md` §"Repository Autocomplete"): files,
+   * workflows, workspace terms, paths and shell commands, each list present
+   * when its type was asked for.
+   */
+  async repositoryAutocomplete(
+    repositoryId: string,
+    query: RepositoryAutocompleteQuery,
+    init?: { signal?: AbortSignal },
+  ): Promise<RepositoryAutocompleteResponse> {
+    const searchParams = new URLSearchParams();
+    if (query.q !== undefined) searchParams.set('q', query.q);
+    if (query.types?.length) searchParams.set('types', query.types.join(','));
+    if (query.limit !== undefined) searchParams.set('limit', String(query.limit));
+    if (query.includeHidden !== undefined)
+      searchParams.set('include_hidden', String(query.includeHidden));
+    if (query.currentPath !== undefined) searchParams.set('current_path', query.currentPath);
+    const qs = searchParams.toString();
+    return this.request<RepositoryAutocompleteResponse>(
+      `/repositories/${encodeURIComponent(repositoryId)}/autocomplete${qs ? `?${qs}` : ''}`,
+      init?.signal ? { signal: init.signal } : {},
+    );
+  }
+
+  /**
+   * Completes the composer's token where the prompt will go: a new task's
+   * repository (or workspace) or a running session's own workspace.
+   *
+   * `GET /api/v1/autocomplete` (`specs/REST-Service/API.md` §"Composer
+   * Autocomplete"): the server tokenizes (`line`/`cursor`) or takes the
+   * token (`trigger`/`needle`), ranks, and returns each candidate's
+   * replacement and the ghost text.
+   */
+  async composerAutocomplete(
+    query: ComposerAutocompleteQuery,
+    init?: { signal?: AbortSignal },
+  ): Promise<ComposerAutocompleteResponse> {
+    const searchParams = new URLSearchParams();
+    if (query.trigger !== undefined) searchParams.set('trigger', query.trigger);
+    if (query.needle !== undefined) searchParams.set('needle', query.needle);
+    if (query.line !== undefined) searchParams.set('line', query.line);
+    if (query.cursor !== undefined) searchParams.set('cursor', String(query.cursor));
+    if (query.mode !== undefined) searchParams.set('mode', query.mode);
+    if (query.repositoryId !== undefined) searchParams.set('repository_id', query.repositoryId);
+    if (query.branch !== undefined) searchParams.set('branch', query.branch);
+    if (query.sessionId !== undefined) searchParams.set('session_id', query.sessionId);
+    if (query.workspaceId !== undefined) searchParams.set('workspace_id', query.workspaceId);
+    if (query.limit !== undefined) searchParams.set('limit', String(query.limit));
+    return this.request<ComposerAutocompleteResponse>(
+      `/autocomplete?${searchParams.toString()}`,
+      init?.signal ? { signal: init.signal } : {},
+    );
+  }
+
+  /**
+   * The operator's earlier prompts where the composer sends, newest first.
+   *
+   * `GET /api/v1/prompt-history` (`specs/REST-Service/API.md` §"Prompt History").
+   */
+  async promptHistory(
+    query: PromptHistoryQuery,
+    init?: { signal?: AbortSignal },
+  ): Promise<PromptHistoryResponse> {
+    const searchParams = new URLSearchParams();
+    if (query.mode !== undefined) searchParams.set('mode', query.mode);
+    if (query.repositoryId !== undefined) searchParams.set('repository_id', query.repositoryId);
+    if (query.sessionId !== undefined) searchParams.set('session_id', query.sessionId);
+    if (query.workspaceId !== undefined) searchParams.set('workspace_id', query.workspaceId);
+    if (query.limit !== undefined) searchParams.set('limit', String(query.limit));
+    const qs = searchParams.toString();
+    return this.request<PromptHistoryResponse>(
+      `/prompt-history${qs ? `?${qs}` : ''}`,
+      init?.signal ? { signal: init.signal } : {},
+    );
   }
 
   /**

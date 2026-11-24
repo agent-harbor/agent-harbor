@@ -1472,8 +1472,14 @@ degrading every widget the same way:
   `{ "kind": "link", "href": "<url>" }`. A link of another scheme is no action:
   a plugin cannot make the viewer open a local file or a custom scheme.
 
-The plugin receives the viewed session's id and the view, and updates the
-widget by sending new content; the host redraws at most once per frame and
+The plugin is told the viewed session's id and the view (`native-live`,
+`post-record` or `activity`) when a viewer opens the widget, and again
+whenever either changes. It updates the widget by sending new content, which
+it may address to that viewer, and then only that viewer draws it
+([Plugin-Framework.md § Per-viewer slot content](Plugin-Framework.md#per-viewer-slot-content);
+decided by the operator on 2026-11-23). Two viewers of different sessions
+each draw the content sent for their own session and view, and a viewer of
+another session never shows it. The host redraws at most once per frame and
 drops a plugin's updates beyond 4 per second. A widget whose plugin has not
 answered, or whose plugin is unhealthy
 ([Plugin-Framework.md § Restarts, circuits and health](Plugin-Framework.md#restarts-circuits-and-health)),
@@ -1497,6 +1503,14 @@ widget, titled with the panel's `title` from the plugin's manifest (its id when
 it has none), at most 60 columns wide and 12 rows tall with its border; the
 host is told the content's box (`contribution/resize`) and the plugin renders
 the panel for it, so the panel popup never scrolls.
+
+As implemented (M9b): the viewer's feed (`StatusWidgetFeed`) names its
+viewer on the stream and opens each contributed widget its active view's
+template names and the host declares (`StatusWidgetHost::sync_viewer`, each
+frame, sending only what changed). The live recorder and `ah session view`
+name the launch's session; the `.ahr` replay viewer names the session its
+recording's `session_metadata` event names. A viewer that names no session
+opens nothing, and its plugins send it only unaddressed content.
 
 ## Not in the row
 

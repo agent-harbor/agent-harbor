@@ -88,7 +88,12 @@ impl HubDatabase {
 
     /// [`Self::from_lookup`] over the process environment.
     pub fn from_process_env(sqlite_path: PathBuf) -> Result<Self, HubDatabaseError> {
-        Self::from_lookup(|name| std::env::var(name).ok(), sqlite_path)
+        // Through `server_secrets::var`: the database URLs are secrets the
+        // daemon took out of its environment at start-up.
+        Self::from_lookup(
+            |name| ah_proc_contain::server_secrets::var(name).ok(),
+            sqlite_path,
+        )
     }
 
     /// Whether single-owner PostgreSQL mode is selected.

@@ -14,11 +14,11 @@ Surfaces (code checked 2026-11-21):
 
 | Surface                       | Code                                            | Routed at                                   | Storybook title                                                                  |
 | ----------------------------- | ----------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------- |
-| Portal shell                  | `routes/portal.tsx`, `lib/nav-registry.ts`      | `/portal/*`                                 | `Pages/Portal API Keys`, `Pages` (`pages--portal-*`)                             |
-| API keys                      | `PortalApiKeyManager`                           | `/portal/api-keys`                          | `Pages/Portal API Keys`                                                          |
+| Portal shell                  | `routes/portal.tsx`, `lib/nav-registry.ts`      | `/portal/*`                                 | `Pages/Portal` (`pages-portal--*`)                                               |
+| API keys                      | `PortalApiKeysPageView` (`PortalApiKeyManager`) | `/portal/api-keys`                          | `Pages/Portal` (`api-keys`)                                                      |
 | Credentials & sessions        | `CredentialsManager`                            | `/portal/credentials`                       | `Components/Portal/CredentialsManager`                                           |
 | Fleet dashboard               | `components/admin/FleetDashboard`               | not routed                                  | `Admin/FleetDashboard`                                                           |
-| Admin shell                   | `routes/admin.tsx` (hosted only)                | `/admin/*`                                  | `Pages` (`pages--admin-*`)                                                       |
+| Admin shell                   | `routes/admin.tsx` (hosted only)                | `/admin/*`                                  | `Pages/Admin` (`pages-admin--*`)                                                 |
 | Marketplace (OSS framework)   | `MarketplaceFramework`                          | `/marketplace` (tab), `/portal/marketplace` | `Components/Marketplace/MarketplaceFramework`                                    |
 | Department connectors         | `DepartmentConnectors`, `ConnectorProposalCard` | `/marketplace` (tab)                        | `Components/Marketplace/DepartmentConnectors`                                    |
 | Hosted portal and admin pages | `platform/src/*`                                | hosted                                      | `Platform/Portal/*`, `Platform/Admin/*`, `Platform/Settings/*` (consistency set) |
@@ -106,14 +106,21 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   Stories render the same pieces: `stories/portal-admin-layouts.tsx` is
   `AppPageFrame` (the shell's View, `AppShellView`, over the stand-ins)
   around `SectionTabsPage` with the hosted nav-registry items
-  (the route's `<A>` links; a story names its current section).
+  (the route's `<A>` links; a story names its current section), in a
+  platform context fixed to the hosted capabilities, with the stand-in admin
+  and portal APIs (`stand-ins/admin.ts`, `stand-ins/portal.ts`) that the
+  pages' components read through `AdminApiProvider` / `PortalApiProvider`.
+  Each `/portal` and `/admin` page with a story is a page View
+  (`pages/portal/*PageView.tsx`, `pages/admin/*PageView.tsx`; the admin
+  dashboard over `createAdminDashboardPageVM`) that its route and its story
+  both render.
 - **PORT-6 Alignment with the app.** Crossing from `/settings` to
   `/portal/credentials` changes only the content: the same top bar, header
   pattern, tabs, status bar, fonts and tokens (side-by-side check in
   `secondary-pages`). The Org & Heartbeat view (`/org-chart`) is in the same
   frame; its stories (`Pages/Org Chart`) render in `AppPageFrame`.
 
-### 2.2 API keys (`Pages/Portal API Keys`)
+### 2.2 API keys (`Pages/Portal`, `pages-portal--api-keys`)
 
 - **PORT-10 Header row.** Section title "Your API keys" (16 px 600) with a
   one-line description (≤ 75 ch) and a primary "Create key" button right
@@ -353,16 +360,16 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 
 ### `states-portal`
 
-| Story id                                                | Sizes                 | Notes          |
-| ------------------------------------------------------- | --------------------- | -------------- |
-| `pages-portal-api-keys--default`                        | 900, 1280, 1600, 1920 | stand-in shell |
-| `components-portal-credentialsmanager--default`         | 900, 1280             |                |
-| `components-portal-credentialsmanager--empty`           | 1280                  |                |
-| `components-portal-credentialsmanager--needs-attention` | 1280                  |                |
-| `admin-fleetdashboard--healthy-fleet`                   | 900, 1280, 1920       |                |
-| `admin-fleetdashboard--partially-offline`               | 1280                  |                |
-| `admin-fleetdashboard--syncing`                         | 1280                  |                |
-| `admin-fleetdashboard--single-host`                     | 1280                  |                |
+| Story id                                                | Sizes                 | Notes |
+| ------------------------------------------------------- | --------------------- | ----- |
+| `pages-portal--api-keys`                                | 900, 1280, 1600, 1920 |       |
+| `components-portal-credentialsmanager--default`         | 900, 1280             |       |
+| `components-portal-credentialsmanager--empty`           | 1280                  |       |
+| `components-portal-credentialsmanager--needs-attention` | 1280                  |       |
+| `admin-fleetdashboard--healthy-fleet`                   | 900, 1280, 1920       |       |
+| `admin-fleetdashboard--partially-offline`               | 1280                  |       |
+| `admin-fleetdashboard--syncing`                         | 1280                  |       |
+| `admin-fleetdashboard--single-host`                     | 1280                  |       |
 
 ### `states-marketplace`
 
@@ -383,22 +390,25 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 
 ### Missing stories (capture-tooling agent)
 
-- `pages-portal-api-keys--*` in the real portal shell (`routes/portal.tsx`
-  layout with `nav-registry` items), plus `--empty`, `--loading`, `--error`;
+- `pages-portal--api-keys` variants `--empty`, `--loading`, `--error` (the
+  page renders in the portal frame with the hosted `nav-registry` items);
 - popup-open stories ("needs a popup-open story"), also in `popups`:
-  `pages-portal-api-keys--create-modal-open` (play clicks "Create key"),
+  `pages-portal--api-keys-create-modal-open` (play clicks "Create key"),
   `--key-created-modal` (stand-in create response), `--revoke-modal-open`
   (play clicks Revoke on the first active key);
 - `components-portal-credentialsmanager--two-factor-tab` and
   `--browser-sessions-tab` (play clicks the tab), `--sign-in-required`;
 - `components-marketplace-marketplaceframework--catalog-error` and
   `--capability-approval-open` (once PORT-62 exists);
-- a `Pages/Marketplace` story rendering `routes/(app)/marketplace.tsx` with
-  both tabs in the app shell.
+- (Done 2026-11-24: `Pages/Marketplace` renders `MarketplacePageView` over
+  `createMarketplacePageVM` with both tabs in the app frame, on the stand-in
+  Extras surface and connector fixtures of `stand-ins/marketplace.ts`; the
+  `MarketplaceFramework` component stories use the same stand-in instead of a
+  `fetch()` interceptor.)
 
 ### `secondary-pages`
 
-`pages-portal-api-keys--default`, `components-portal-credentialsmanager--needs-attention`,
+`pages-portal--api-keys`, `components-portal-credentialsmanager--needs-attention`,
 `components-marketplace-marketplaceframework--with-installed` and
 `admin-fleetdashboard--healthy-fleet` at 1280 and 1600, both themes, beside
 `pages-settings--default`, the account-limits story and

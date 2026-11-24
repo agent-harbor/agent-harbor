@@ -7,10 +7,20 @@ last_updated: 2026-11-24
 
 # Fleet Summary
 
-> **Status:** ☐ Proposed, 2026-11-24. Serves
+> **Status:** ◐ The WebUI fleet pulse and its dialog are implemented
+> (`webui/app/src/components/fleet-pulse/`, 2026-11-24); the tray popup's
+> presentation of this document is ☐ planned. Serves
 > [FBAL-AREQ11](Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui),
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown)
-> and [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup).
+> and [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup);
+> ☐ amended (proposed 2026-11-24, awaiting the operator) for
+> [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity):
+> four capacities and the [balance square](#the-balance-square). The WebUI
+> dialog implements them (2026-11-24): the square
+> (`webui/shared/src/components/charts/BalanceSquare.tsx`), the four factor
+> rows and the operator's drill-down; the tray popup's 96 px square is ☐
+> planned. No server computes the balance or the operator supply yet (G2, G3,
+> G7, G8), so production shows their designed unavailable states.
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. The WebUI presentation
 > is implemented against the data the server serves today; every read below
 > marked **gap** shows its designed unavailable state until the server adds it.
@@ -20,8 +30,8 @@ last_updated: 2026-11-24
 The **fleet summary** is what Agent Harbor tells the operator about the fleet
 at a glance and one click deeper: whether the agents are working and at what
 rate against the target, what limits the fleet (the balance of inference,
-compute and backlog), what goes to waste, what to do about it, and, for each
-of the three factors, how it behaved over time. This document defines that
+compute, backlog and operator capacity), what goes to waste, what to do about
+it, and, for each of the four factors, how it behaved over time. This document defines that
 content once, and the data feed behind it. Two presentations follow it:
 
 - the **tray popup** of the Background Process
@@ -106,10 +116,10 @@ And on the CPU indicator (verbatim):
 2. **One unit for the balance.** The balance, its history and the losses are
    in sustainable sessions and session-hours
    ([Balance-Model.md → The common unit](Balance-Model.md#the-common-unit)), so
-   the three factors and their losses compare on one axis.
+   the four factors and their losses compare on one axis.
 3. **Losses are the balance's slack, measured.** "CPU-induced inference loss"
    and "idle compute with no account to use" are the same quantity seen from
-   two sides: the sessions the other two resources could have run while one
+   two sides: the sessions the other resources could have run while one
    resource bound. They are defined once ([§ Losses](#losses)) and drawn for
    every factor.
 4. **No invented numbers.** Every number and series maps to a named source
@@ -164,7 +174,10 @@ minute old; the difference is not hidden.
 #### Operator response latency
 
 The signal the operator capacity calls operator response latency (the same
-name, one definition).
+name, one definition):
+[Operator-Capacity.md → S1](Operator-Capacity.md#s1-response-latency) measures
+it this way and adds the **present latency** (the same wait counted only
+while the operator was present), which its verdict reads.
 
 For each **request**, an inbox item from the moment it enters (`enteredAt`)
 until it leaves: its **answer time** is the time between, when it leaves
@@ -263,13 +276,104 @@ presentation draws it:
 - **Headline**: "Limited by backlog: 6 of 14 sessions", "Balanced: 9
   sessions", "Balance unknown: 3 accounts not checked"
   ([Balance-Model.md → Snapshot additions](Balance-Model.md#snapshot-additions-statusproposed)).
-- **Factor bars**: one per factor on one scale of sustainable sessions, with a
-  rule at the throughput; the binding factor in the accent colour, slack past
-  the rule drawn light. **Each factor is a control that opens its
-  drill-down.**
+- _Amended 2026-11-24:_ **the balance square** and **four factor rows**. The
+  [square](#the-balance-square) is the glance graphic of the four
+  capacities (inference, compute, backlog, operator); beside it one row per
+  factor gives its name and value in sustainable sessions, the binding one
+  marked "limiting". **Each factor row, and each corner of the square, is a
+  control that opens its drill-down.** (Before 2026-11-24: one bar per
+  factor on one scale with a rule at the throughput.)
 - **Other pools** in deficit, worst first, up to two.
 - **Perishable surplus**: the first qualifying entry (quota resetting within
   24 h, rented compute idle over an hour), in the warning colour with a ⚠ glyph.
+
+#### The balance square
+
+_Proposed 2026-11-24, awaiting the operator; implemented in the WebUI dialog
+(152 px) the same day, the tray's 96 px one planned._ The operator asked:
+
+<!-- cspell:disable -->
+
+> The 4 capacities can be drawn as a diagram that ideally looks like a
+> square, but a deficit in one area or excess in another make the square
+> uneven (does this make sense?).
+
+<!-- cspell:enable -->
+
+**It does**, because the four capacities are in one unit
+([Balance-Model.md → The common unit](Balance-Model.md#the-common-unit)): four
+equal supplies are a balanced fleet, and four equal lengths drawn from one
+centre are a square. The geometry that makes the shape mean exactly that:
+
+```text
+corner of f   (±x_f, ±x_f) from the centre, in f's quadrant
+x_f         = h × min(s_f / T, 2.5)          s_f: f's supply, T = min of the four
+h           = W / 5                          W: the side of the square box
+dashed      = the square at x = h            the throughput T
+box edge    = x = 2.5 h                      2.5 T; beyond it, a chevron
+
+balanced     I 9, C 9, B 9, O 9    → T 9: all four corners on the dashed square
+example      I 22, C 14, B 6, O 16 → T 6: backlog 1.0 h (on the dashed square,
+             limiting), compute 2.33 h, operator and inference 2.5 h + chevron
+```
+
+- **Axes.** The four factors sit on the four diagonals of a square box of
+  side `W`, centred: **operator** top left, **inference** top right,
+  **compute** bottom right, **backlog** bottom left. The right half is the
+  capacity the operator buys (quota, machines); the left half is the capacity
+  people and planning make (attention, ready work). The top row pairs the two
+  that think (the operator and the model), the bottom row the two that do
+  (the work and the machines that run it).
+- **Corners.** Factor `f`'s corner is at `(±x_f, ±x_f)` from the centre, in
+  its quadrant, with `x_f = h × min(s_f / T, 2.5)` and `h = W / 5`. The polygon
+  joins the corners in the order operator, inference, compute, backlog.
+- **The throughput square** is drawn dashed at `x = h`: what the fleet
+  actually delivers. Every corner lies on it or outside it, because `T` is
+  the smallest supply. The box's edge is `2.5 T`; a supply beyond it is drawn
+  on the edge with an outward chevron and its value printed.
+- **Balanced** (every supply within the tolerance of `T`): the polygon is,
+  within the tolerance, the dashed square itself, an even square.
+- **Uneven.** A deficit in one capacity and an excess in the others are the
+  same fact seen from two sides: the binding corner stays on the dashed
+  square and the others reach out by their slack (a corner at `x = 1.5 h`
+  has half again the sessions the fleet runs). One binding factor makes a
+  kite pinned at one corner; two binding factors pin a side; three pin three
+  corners and the fourth reaches out. A shape that leans right says bought
+  capacity outruns attention and ready work; one that leans left says buy.
+- **How to read it.** Read the **corners against the dashed square**, not
+  the area: the area grows with the square of the slack and depends on which
+  factors are adjacent, so it exaggerates. The corner on the dashed square
+  is the limit (it carries the accent colour and a dot, and the headline
+  names it); the distance of every other corner beyond the dashed square is
+  that factor's slack. The printed values beside the square carry the exact
+  numbers.
+- **Special cases.** `T = 0`: the binding corners sit at the centre and every
+  factor with a supply at the box edge, under the headline "Nothing can run:
+  limited by …". An `unknown` factor's corner is hollow, drawn on the dashed
+  square with "?", and the two sides that reach it are dashed. An operator
+  supply reported `capped` ([Balance-Model.md → Operator supply](Balance-Model.md#operator-supply-o))
+  is on the edge with its chevron.
+- **Why the scale is throughput.** Scaling by the mean of the four would
+  pull a deficit inward and push an excess outward from a "balanced" square,
+  but that square would move whenever any factor changed and would stand for
+  no number. Scaling by the burn-rate target answers a different question,
+  which the burn grade already answers. The throughput is the number the
+  operator gets, so it is the square to compare against.
+- **Why a square and not bars**, which the approved popup chose over a radar
+  chart because lengths on a common axis compare at a glance
+  ([Fleet-Popup.md → Balance](Fleet-Popup.md#balance)): every corner is still
+  a length from one centre on one scale, measured against one reference, so
+  that property holds; what a radar chart loses (area, comparing axes that
+  are not adjacent) is what the dashed square and the printed values put
+  back. The square adds what four bars do not show at a glance: whether the
+  fleet is even.
+- **Initials.** Each factor's initial (O, I, C, B) sits outside the box at
+  its corner, in the secondary text colour at 9 px, so the square reads
+  without the rows beside it; the rows and the accessible name carry the
+  full names.
+- **A glance graphic.** No axes, ticks, grid lines or history in it. Its
+  sizes: 96 px in the tray popup, 152 px in the WebUI dialog. It is not in the
+  sidebar strip (the operator removed the balance cell, 2026-11-24).
 
 ### Fleet rows
 
@@ -336,13 +440,31 @@ hours is the plot's headline figure.
 | Capacity starved of ready work | [Loss](#losses) of backlog: sessions quota and executors could have run with nothing ready; total session-hours | balance history (gap **G3**)                                                |
 | Waiting on you                 | `waiting_on_operator` per sample; the inbox count now                                                           | balance history (gap **G3**); inbox (available)                             |
 
+#### Operator
+
+_Proposed 2026-11-24 ([Operator-Capacity.md](Operator-Capacity.md));
+implemented in the WebUI dialog: the plots below in this order, each showing
+its unavailable panel while its source is a gap (Attention always, until the
+local daemon's attention store exists). "Waiting for input" draws the last
+hour recorded while the page is open (A4) until the activity history (G1)
+carries `waiting`._
+
+| Plot                           | What it shows                                                                                                                                                   | Source                                                |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| Operator supply and throughput | `O` and `T` per sample; shaded where `state` includes operator, the hours the operator was away hatched                                                         | balance history (gap **G3**, field `operator`)        |
+| Response latency               | Median and 90th percentile of the [operator response latency](#operator-response-latency) per hour, present latency dashed, with the target as a reference line | G6 history (gap **G7**)                               |
+| Waiting for input              | Sessions waiting on the operator per sample, and the oldest wait                                                                                                | activity history `waiting` (G1); balance history (G3) |
+| Capacity waiting on you        | [Loss](#losses) of the operator: sessions the other three could have run while the operator bound; total session-hours, present and away                        | balance history (gap **G3**)                          |
+| Who answered                   | Operator items answered by the operator, the manager and automatic answers, per day                                                                             | gap **G7**                                            |
+| Attention                      | Active minutes per hour by surface (small multiples), input volume, and the reading estimate with its method; shown only to the operator, from their own daemon | the local daemon's attention store (gap **G8**)       |
+
 ### Losses
 
 For a factor `f` and each balance history sample where `state` names `f`
 (alone or with another):
 
 ```text
-loss_f = max(0, min(supply of the other two factors) − supply_f)     [sessions]
+loss_f = max(0, min(supply of the other factors) − supply_f)     [sessions]
 ```
 
 and 0 in the other samples. Summed over samples times the sample step, it is
@@ -356,7 +478,11 @@ over time, so:
   executors, with ready work, that no account could serve;
 - **backlog** — **capacity starved of ready work**: the `backlog_starved`
   waste of [Balance-Model.md → Balance history](Balance-Model.md#balance-history),
-  in sessions instead of hours.
+  in sessions instead of hours;
+- **operator** (_amended 2026-11-24_) — **capacity waiting on you**: quota,
+  executors and ready work that went unused because sessions waited on the
+  operator; the `operator_bound` waste in sessions, split into present and
+  away hours.
 
 ## Data sources and gaps
 
@@ -377,6 +503,8 @@ WebUI session cookie or the GUI token
 | G4  | `GET /api/v1/fleet/executors/cpu`; history `GET /api/v1/fleet/balance/history?…&detail=executors` | Per executor: `cores`, `cpu_util`, `load1`, `psi_cpu_some`, `steal`, `online`; the history adds `busy_cores` and `sessions` per sample                           | **Gap.** The heartbeat carries `load` and `free_slots` only; the `ResourceUsage` CPU counters ([Executor-Enrollment.md §6.7](../Executor-Enrollment.md#67-scheduling-hook)) are specified and not sent. No CPU measure exists anywhere today. |
 | G5  | `GET /api/v1/fleet/remedies?status=offered`                                                       | Ranked offered remedies with `summary`, `runs_inline` and `href`                                                                                                 | **Gap** (Remedies.md). The three fields are added here.                                                                                                                                                                                       |
 | G6  | `GET /api/v1/inbox/response-times?window=24h`                                                     | `window_seconds`, `count`, `median_seconds`, `p90_seconds` of answered requests                                                                                  | **Gap.** The inbox serves the items waiting now; nothing records when or why an item left.                                                                                                                                                    |
+| G7  | `GET /api/v1/inbox/response-times/history?from=&to=&step=`                                        | Per step: `count`, `median_seconds`, `p90_seconds`, `present_median_seconds`, and `by_responder` (`operator`, `manager`, `auto_answer`)                          | **Gap** (proposed 2026-11-24, [Operator-Capacity.md](Operator-Capacity.md)). Needs G6's exit records and their responder.                                                                                                                     |
+| G8  | `GET /api/v1/operator/attention?from=&to=&step=` (local daemon only)                              | Per step and surface: `active_seconds`, `input_characters` by mode, `input_events` by action, `read_words_estimated` by method                                   | **Gap** (proposed 2026-11-24). The front-ends report nothing yet. Served to the operator's own GUI token or session only ([Operator-Capacity.md → Privacy](Operator-Capacity.md#privacy-and-consent)).                                        |
 
 What the backend must add, by gap:
 
@@ -394,7 +522,8 @@ What the backend must add, by gap:
 - **G3 — balance history**, with each sample carrying `at`, `compute`,
   `inference`, `backlog`, `throughput`, `state`, and the three fields this
   document adds: `running` (running work), `ready` (ready work) and
-  `waiting_on_operator` (the sum of the snapshot's counts). Response:
+  `waiting_on_operator` (the sum of the snapshot's counts); _amended
+  2026-11-24_, also `operator` (the operator supply) and `operator_verdict`. Response:
   `{"from", "to", "step_seconds", "pool", "samples": […], "waste": [{"kind",
 "at", "session_hours" | "hours", "subject"}]}`.
 - **G4 — executor CPU.** The executor's heartbeat (every 10 s) carries the
@@ -430,6 +559,20 @@ cpu_util × cores` and `sessions` at the balance sample interval with the
 "median_seconds": 250, "p90_seconds": 1320}` (`null` medians with no
   answered request). The daemon aggregates connected servers by merging their
   answer times, not by averaging medians.
+- **G7 — response-time history** (proposed 2026-11-24). G6's exit records
+  gain `responder` (`operator`, `manager`, `auto_answer`) and the present
+  seconds of the wait; the history groups them per step. The current
+  statistic of G6 stays the glance's source. Response:
+  `{"from", "to", "step_seconds", "steps": [{"at", "count",
+"median_seconds", "p90_seconds", "present_median_seconds", "by_responder":
+{"operator", "manager", "auto_answer"}}]}` (the latencies `null` in a step
+  with no answered request); the target comes from the snapshot's `operator`
+  block. The WebUI reads it at this path today and shows its unavailable
+  panel while a server answers `404`.
+- **G8 — attention signals** (proposed 2026-11-24). Front-ends report
+  per-minute aggregates to the local daemon, which serves them here and on
+  its metrics surfaces; the hub never serves another person's
+  ([Operator-Capacity.md → Privacy](Operator-Capacity.md#privacy-and-consent)).
 - **G5 — remedy lines.** The remedy record gains `summary` (one line in the
   operator's words, no price), `runs_inline` (the action needs no money and
   no decision, [Fleet-Popup.md → Remedies](Fleet-Popup.md#remedies)) and
@@ -458,7 +601,9 @@ window):
   at two thirds of its height, from the frames the Background Process receives
   while the popup is open (G1 extends it to the hour before). The working and
   waiting lines stay in the WebUI, where there is room for two series.
-- **Balance**: the headline and the three factor bars. Each bar is a control:
+- **Balance**: the headline, the [balance square](#the-balance-square) at
+  96 px and the four factor rows beside it (_amended 2026-11-24_; before, the
+  three factor bars). Each row is a control:
   it opens the app on the WebUI fleet dialog's drill-down for that factor
   (`agent-harbor://fleet/<factor>`), because the drill-down's plots need more
   room than the window.
@@ -566,11 +711,14 @@ backdrop and × close it; focus returns to the strip.
    lines and the operator response latency in words; burn rate with the grade's glyph and
    words; fleet CPU with the profile and its counts), then the plot of the
    last hour's burn with the target line.
-2. **Balance**: the headline, the three factor bars (each a button with a `›`
-   that opens its drill-down), the throughput note, other pools, perishable
-   surplus. With the balance unavailable: the gap's sentence and the three
-   factors as dashed tracks, **still clickable**, because their drill-downs
-   show the sources that exist (account windows, sessions per machine).
+2. **Balance**: the headline, the [balance square](#the-balance-square) at
+   152 px with the four factor rows beside it (each a button with a `›` that
+   opens its drill-down; _amended 2026-11-24_, before the three factor
+   bars), the throughput note, other pools, perishable surplus. With the
+   balance unavailable: the gap's sentence, the square as its dashed outline
+   only, and the four factors as rows without values, **still clickable**,
+   because their drill-downs show the sources that exist (account windows,
+   sessions per machine, the inbox's waits).
 3. **Remedies**: up to three lines, each a button to its `href`.
 4. **Fleet**: Machines, Accounts (Open › the account limits page), Work.
 
@@ -622,6 +770,12 @@ library), in `webui/shared/src/components/charts/`:
   gradient runs from `--status-warning` to `--status-error`; an `img` with
   the fleet's numbers as its name, and in the dialog a readout per column and
   a hidden table.
+- **BalanceSquare** (_proposed 2026-11-24_): the
+  [balance square](#the-balance-square) at any size from 64 px, the polygon
+  in `--text-secondary` over a faint fill, the dashed throughput square in
+  `--text-muted`, the binding corners in `--brand-primary` with a dot;
+  each corner a focusable control in the dialog; an `img` whose name is the
+  four values and the binding factor.
 - **Small multiples** for many entities (executors, accounts): one row each,
   name, a sparkline on a shared scale, the latest value. No categorical
   palette is needed, and a ninth entity is one more row.
@@ -633,8 +787,11 @@ library), in `webui/shared/src/components/charts/`:
 ## Accessibility
 
 - The strip's name and every sparkline's name carry their values; the dialog's
-  plots have hidden tables; the factor bars expose "Inference: 22 sessions,
-  limiting" as the popup's do.
+  plots have hidden tables; the factor rows expose "Backlog: 6 sessions,
+  limiting" as the popup's do, and the balance square's name reads "Balance
+  square: inference 22, compute 14, backlog 6, operator 16 sustainable
+  sessions; limited by backlog; the others reach 3.7, 2.3 and 2.7 times the
+  throughput".
 - State is never colour alone: the burn glyph and words, the binding factor in
   the headline and the bar's weight, ⚠ on perishable surplus, dashed frames on
   unavailable data.
@@ -661,6 +818,10 @@ library), in `webui/shared/src/components/charts/`:
   load-per-core and steal pressure and their overload thresholds; sorting;
   whole-pixel bars for few machines, a column per machine, and averaged
   columns for 500 machines keeping an overloaded one's tick.
+- **Balance square** (unit): corner coordinates for each state (balanced,
+  one, two and three binding factors), the 2.5 T clip and its chevron, `T = 0`,
+  an `unknown` factor, a `capped` operator supply; a balanced snapshot draws
+  the dashed square within the tolerance.
 - **Waiting and operator response latency** (unit): distinct waiting sessions and the
   longest wait from inbox items; the median from G6, else the longest wait.
 - **Views** (component tests): the strip in each state, the cells the row
@@ -671,7 +832,10 @@ library), in `webui/shared/src/components/charts/`:
   wait instead of the median), the CPU profile (healthy with one offline,
   under-used, overloaded, 500 machines with a tenth offline, 3 machines none
   offline, all offline, unavailable), the dialog in each scenario and each
-  drill-down (compute also on 500 and on a healthy fleet), in the `dark` and
+  drill-down (compute also on 500 and on a healthy fleet; the operator's), the
+  balance square (`square-balanced`, `-operator-bound`, `-two-binding`,
+  `-unknown-operator`, `-zero`, `-over-edge`, and `square-sizes` at 96 and
+  152 px with the unavailable outline), and `strip-fits`, in the `dark` and
   `light` themes and one further theme of the registry, for the visual review
   ([left-sidebar.md § 9](../Design-System/WebUI/left-sidebar.md#9-review-groups-and-captures)).
 - **Tray**: Fleet-Popup.md's testing strategy, plus a factor bar opening the
