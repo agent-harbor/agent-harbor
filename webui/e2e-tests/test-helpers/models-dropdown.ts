@@ -15,7 +15,8 @@ import { expect, type Locator } from '@playwright/test';
  * "More <name> agents", "Remove <name>") or the placeholder; the toggle
  * (`aria-haspopup="listbox"`, "Open model list" / "Close") opens a listbox
  * whose first row is the "Type to filter..." input and whose options each
- * carry − count + and the display name. A model is shown by its display name
+ * carry − count + (named like the chip's: "Fewer <name> agents", "More <name>
+ * agents") and the display name. A model is shown by its display name
  * (model-names.json: the dashboard's "Codex latest" is "Codex", "Claude-code
  * latest" is "Claude Code"), the value it stands for in its tooltip.
  */
@@ -68,12 +69,14 @@ export class ModelsDropdownDriver {
     return row.locator('span').first();
   }
 
+  /** An option's + ("More <name> agents"). */
   optionIncrement(option: Locator): Locator {
-    return option.getByRole('button', { name: '+', exact: true });
+    return option.getByRole('button', { name: /^More .+ agents$/ });
   }
 
+  /** An option's − ("Fewer <name> agents"). */
   optionDecrement(option: Locator): Locator {
-    return option.getByRole('button', { name: '−', exact: true });
+    return option.getByRole('button', { name: /^Fewer .+ agents$/ });
   }
 
   /** The chip of the chosen agent named `label`. */
