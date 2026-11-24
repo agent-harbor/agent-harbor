@@ -1097,7 +1097,8 @@ select option {
  * blast radius`, `added`): a word in a tinted pill, never colour alone
  * (WUI-HF-6). `.chip` plus one tone. The text mixes the tone with the
  * theme's primary text, so it reaches 4.5:1 on its tint in both themes (a
- * light theme's 600 hues alone do not); 10 px uppercase at 600 (WUI-HF-2).
+ * light theme's 600 hues alone do not); 11 px uppercase at 600, the type
+ * floor (WUI-HF-2).
  */
 @layer components {
   .chip {
@@ -1114,7 +1115,7 @@ select option {
     background-color: color-mix(in oklab, var(--chip-tone) 14%, transparent);
     color: var(--chip-fg, color-mix(in oklab, var(--chip-tone) 62%, var(--text-primary)));
     font-family: var(--font-manrope);
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.04em;
     line-height: 1;
@@ -1212,6 +1213,15 @@ select option {
     100% {
       --popup-scroll-fade: 0px;
     }
+  }
+
+  /* The one modal backdrop (POP-20): black at 50 % in dark, slate-900 at
+     30 % in light (the Modal frame and the search palette). */
+  .modal-backdrop {
+    background-color: rgb(0 0 0 / 0.5);
+  }
+  :root.light .modal-backdrop {
+    background-color: rgb(15 23 42 / 0.3);
   }
 
   /* The chrome of a surface that is dark in both themes (the lightbox bar):
