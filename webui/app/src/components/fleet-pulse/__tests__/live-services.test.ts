@@ -85,7 +85,7 @@ describe('the live reads', () => {
     expect(
       acceptRemedies({
         items: [
-          { id: 'rem_1', kind: 'backlog', summary: 'Review 2 plans', href: '/home' },
+          { id: 'rem_1', kind: 'backlog', summary: 'Review 2 plans', href: '/' },
           { id: 'rem_2', kind: 'compute' },
         ],
       }),

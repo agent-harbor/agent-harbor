@@ -11,6 +11,7 @@
 
 import { createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
+import { createSidebarPreference } from '@agent-harbor/webui-shared/lib/sidebar-preference';
 
 import type {
   LaunchCodingTaskChoice,
@@ -86,8 +87,9 @@ export function createHomePageVM(
 
   // The task page's layout (TaskDetailsLayoutVM): the sidebar is its task list,
   // the changes sidebar its files column.
-  const [treeVisible, setTreeVisible] = createSignal(true);
-  const [changesVisible, setChangesVisible] = createSignal(true);
+  // Open or closed as the user keeps them on every page (TOP-66, `ui.sidebar.*`).
+  const [treeVisible, setTreeVisible] = createSidebarPreference('left');
+  const [changesVisible, setChangesVisible] = createSidebarPreference('right');
   const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(params.expanded ?? null);
   const layout = () =>
     new TaskDetailsLayoutVM({

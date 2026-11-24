@@ -78,7 +78,16 @@ export interface TaskDetailsSidebarToggleButtonProps {
    * for a second one.
    */
   onMaximizedChange?: (maximized: boolean) => void;
+  /**
+   * The page has no such sidebar: the toggle is still drawn, at its place, in
+   * the bar buttons' disabled style, with this tooltip (TOP-66: "When a
+   * particular page doesn't have a right sidebar, we can gray its button out").
+   */
+  disabledReason?: string;
 }
+
+/** The tooltip of a right toggle on a page with no side panel (TOP-66). */
+export const NO_SIDE_PANEL_REASON = 'This page has no side panel';
 
 /** How long a sidebar toggle's single click waits for a second click (a double click). */
 export const SIDEBAR_TOGGLE_DOUBLE_CLICK_MS = 220;
@@ -127,6 +136,7 @@ export function TaskDetailsSidebarToggleButton(
           ? 'normal'
           : 'hidden';
   const label = () => {
+    if (props.disabledReason) return props.disabledReason;
     if (!props.onMaximizedChange) return baseLabel();
     return state() === 'maximized'
       ? `${baseLabel()}: click to restore the normal width, double-click or Shift+Enter to hide`
@@ -220,12 +230,13 @@ export function TaskDetailsSidebarToggleButton(
       onKeyDown={onKeyDown}
       onKeyUp={onKeyUp}
       class={`
-        ${barIconButtonClass({ on: props.active })} cursor-pointer touch-manipulation select-none
+        ${barIconButtonClass({ on: props.active && !props.disabledReason })} ${props.disabledReason ? '' : 'cursor-pointer'} touch-manipulation select-none
         ${props.class ?? ''}
       `}
+      disabled={props.disabledReason !== undefined}
       title={label()}
       aria-label={label()}
-      aria-pressed={props.active && !props.otherMaximized}
+      aria-pressed={props.active && !props.otherMaximized && !props.disabledReason}
       aria-keyshortcuts={props.onMaximizedChange ? 'Shift+Enter Shift+Space' : undefined}
       data-maximized={props.maximized ? '' : undefined}
       data-testid={`task-details-${props.side}-sidebar-toggle`}

@@ -120,7 +120,8 @@ The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversat
 
 ### WHOME-AREQ1: The app opens on the new-conversation page; the dashboard is a page of its own
 
-Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**:
+Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**
+at `/` (the GUI's window loads the WebUI's root):
 the left tree sidebar, an empty chat column with the input box focused, and the
 changes sidebar on the right. Sending the first message turns the page into
 that conversation's page (`/c/<id>`, its task-details page in the GUI view;
@@ -134,9 +135,10 @@ own at `/dashboard`, reached from the hamburger menu, and evolves separately
 from the sidebar (ux-home design, agreed with the operator, 2026-11-19: "most
 likely it's going to diverge from being a simple session list viewer"). Its old
 links and bookmarks keep working, and a user's setting can make `/dashboard` the
-start page (decided 2026-11-19). The new-conversation page is served at
-`/home` until the operator switches `/` to it; until then `/` is the old route
-(☐ Open: when to switch).
+start page (decided 2026-11-19; ☐ not built yet). The new-conversation page
+was served at `/home` while it was built; it is `/` since 2026-11-24 (the
+operator: "Is the task details page now the default screen of the WebUI and
+the Electron app?"), and `/home` redirects to `/`, its query kept.
 
 Operator decision (2026-11-21, Q7): "`/dashboard` uses the new one-line status
 bar (TDP-AREQ21: New Conversation left, contextual shortcuts middle, inbox
