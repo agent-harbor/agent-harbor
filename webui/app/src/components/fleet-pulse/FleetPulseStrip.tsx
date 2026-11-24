@@ -34,9 +34,16 @@ import { STATUS_TEXT_CLASS } from '@agent-harbor/webui-shared/components/common/
 
 import type { BurnView, FleetPulseVM } from './fleet-pulse-vm';
 
-const CELL = 'flex min-w-0 flex-1 flex-col justify-center gap-[3px] px-1.5';
+/**
+ * A cell sizes to its content and shares the spare width with the others
+ * (`flex: 1 1 auto`); it never shrinks below its text, so nothing truncates
+ * (Fleet-Summary.md § The top row → Widths; the `StripFits` story checks it).
+ */
+const CELL = 'flex flex-auto flex-col justify-center gap-[3px] px-1';
 const SEP = 'my-1.5 w-px flex-none bg-bdr-subtle';
-const SPARK = 'block h-[11px] w-full';
+/** A graphic fills its cell's width without adding to it: the text sets the width. */
+const GRAPHIC_SLOT = 'relative block h-[11px]';
+const SPARK = 'absolute inset-0 block h-full w-full';
 
 /** The burn glyph: the position against the target in a shape, not a colour. */
 export function burnGlyph(position: BurnView['position']): string {
@@ -84,8 +91,8 @@ export function ResponseIcon(props: { kind: 'median' | 'oldest' }): JSX.Element 
 
 function Skeleton(): JSX.Element {
   return (
-    <span class={CELL} aria-hidden="true">
-      <span class="h-2.5 w-8 rounded-sm bg-surface-skeleton motion-safe:animate-pulse" />
+    <span class="flex min-w-0 flex-1 flex-col justify-center gap-[3px] px-1" aria-hidden="true">
+      <span class="h-2.5 w-8 max-w-full rounded-sm bg-surface-skeleton motion-safe:animate-pulse" />
       <span class="h-[6px] w-full rounded-sm bg-surface-skeleton motion-safe:animate-pulse" />
     </span>
   );
@@ -140,12 +147,15 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                 stroke-linejoin="round"
               />
             </svg>
-            <span class="truncate">Fleet activity unavailable</span>
+            <span class="whitespace-nowrap @max-[249px]/pulse:hidden">
+              Fleet activity unavailable
+            </span>
+            <span class="whitespace-nowrap @min-[250px]/pulse:hidden">Unavailable</span>
           </span>
         </Match>
         <Match when={state() === 'live'}>
-          <span class={`${CELL} flex-[1.4]`} data-cell="sessions">
-            <span class="flex items-baseline gap-1 whitespace-nowrap leading-[13px]">
+          <span class={CELL} data-cell="sessions">
+            <span class="flex items-baseline gap-0.5 whitespace-nowrap leading-[13px]">
               <span
                 class="text-xs font-semibold tabular-nums text-heading"
                 title="Working sessions"
@@ -154,7 +164,7 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
               </span>
               <Show
                 when={vm.waitingOnYou() !== null}
-                fallback={<span class="truncate text-[10px] text-secondary">working</span>}
+                fallback={<span class="text-[10px] text-secondary">working</span>}
               >
                 <span
                   class="flex-none text-[11px] font-semibold tabular-nums text-status-waiting-text"
@@ -166,7 +176,7 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
               <Show when={vm.responseStat()}>
                 {stat => (
                   <span
-                    class="ml-auto hidden truncate whitespace-nowrap text-[10px] tabular-nums text-secondary @min-[250px]/pulse:inline"
+                    class="ml-auto hidden whitespace-nowrap pl-0.5 text-[10px] tabular-nums text-secondary @min-[250px]/pulse:inline"
                     data-testid="fleet-pulse-response"
                     data-kind={stat().kind}
                   >
@@ -176,31 +186,33 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                 )}
               </Show>
             </span>
-            <Sparkline
-              class={`${SPARK} text-brand-primary`}
-              points={vm.sessionsSeries()}
-              extra={[
-                {
-                  points: vm.waitingSeries(),
-                  class: 'text-status-waiting',
-                  dashed: true,
-                  testId: 'fleet-pulse-waiting-line',
-                },
-              ]}
-              span={vm.span()}
-              step
-              fit
-              label={`Working sessions over the last hour, now ${vm.latest()!.activeAgents}${
-                vm.waitingOnYou() !== null
-                  ? `; waiting for your input, dashed, now ${vm.waitingOnYou()}`
-                  : ''
-              }`}
-              testId="fleet-pulse-sessions-spark"
-            />
+            <span class={GRAPHIC_SLOT}>
+              <Sparkline
+                class={`${SPARK} text-brand-primary`}
+                points={vm.sessionsSeries()}
+                extra={[
+                  {
+                    points: vm.waitingSeries(),
+                    class: 'text-status-waiting',
+                    dashed: true,
+                    testId: 'fleet-pulse-waiting-line',
+                  },
+                ]}
+                span={vm.span()}
+                step
+                fit
+                label={`Working sessions over the last hour, now ${vm.latest()!.activeAgents}${
+                  vm.waitingOnYou() !== null
+                    ? `; waiting for your input, dashed, now ${vm.waitingOnYou()}`
+                    : ''
+                }`}
+                testId="fleet-pulse-sessions-spark"
+              />
+            </span>
           </span>
           <span class={SEP} />
-          <span class={`${CELL} flex-[1.1]`} data-cell="burn" data-position={vm.burn()?.position}>
-            <span class="flex items-baseline gap-1 whitespace-nowrap leading-[13px]">
+          <span class={CELL} data-cell="burn" data-position={vm.burn()?.position}>
+            <span class="flex items-baseline gap-0.5 whitespace-nowrap leading-[13px]">
               <Show when={vm.burn() && burnGlyph(vm.burn()!.position)}>
                 <span
                   class={`text-[9px] ${STATUS_TEXT_CLASS[vm.burn()!.tone]}`}
@@ -215,27 +227,24 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
               </span>
               {/* The unit in full where the row has room, else "/s". */}
               <span class="text-[10px] text-secondary @min-[420px]/pulse:hidden">/s</span>
-              <span class="hidden truncate text-[10px] text-secondary @min-[420px]/pulse:inline">
-                tok/s
-              </span>
+              <span class="hidden text-[10px] text-secondary @min-[420px]/pulse:inline">tok/s</span>
             </span>
-            <Sparkline
-              class={`${SPARK} text-brand-primary`}
-              points={vm.burnSeries()}
-              span={vm.span()}
-              reference={vm.burn()?.target ?? null}
-              label={`Token burn over the last hour, now ${vm.burn()?.rateText ?? '0'} tokens per second, ${vm.burn()?.detail ?? ''}; the target is the thin line`}
-              testId="fleet-pulse-burn-spark"
-            />
+            <span class={GRAPHIC_SLOT}>
+              <Sparkline
+                class={`${SPARK} text-brand-primary`}
+                points={vm.burnSeries()}
+                span={vm.span()}
+                reference={vm.burn()?.target ?? null}
+                label={`Token burn over the last hour, now ${vm.burn()?.rateText ?? '0'} tokens per second, ${vm.burn()?.detail ?? ''}; the target is the thin line`}
+                testId="fleet-pulse-burn-spark"
+              />
+            </span>
           </span>
           <span class={`${SEP} hidden @min-[250px]/pulse:block`} />
-          <span
-            class={`${CELL} hidden flex-1 @min-[250px]/pulse:flex @min-[320px]/pulse:flex-[1.25]`}
-            data-cell="cpu"
-          >
+          <span class={`${CELL} hidden @min-[250px]/pulse:flex`} data-cell="cpu">
             {/* "N/M executors" above the box (the operator, 2026-11-24: it was the top bar's label). */}
             <span
-              class="flex items-baseline gap-1 whitespace-nowrap leading-[13px]"
+              class="flex items-baseline gap-0.5 whitespace-nowrap leading-[13px]"
               data-testid="fleet-pulse-executors"
             >
               <Show
@@ -247,7 +256,7 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                 }
               >
                 {/* "5/6" in a narrow row, "5/6 executors" from 320 px (the full words are in the name). */}
-                <span class="min-w-0 truncate text-[10px] tabular-nums text-secondary">
+                <span class="text-[10px] tabular-nums text-secondary">
                   {vm.executorCounts()
                     ? `${vm.executorCounts()!.online}/${vm.executorCounts()!.total}`
                     : ''}
@@ -274,20 +283,22 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                 )}
               </Show>
             </span>
-            <CpuProfile
-              class="h-[11px] w-full"
-              executors={(() => {
-                const f = vm.executorCpu();
-                return f.state === 'ready' ? f.value : null;
-              })()}
-              counts={vm.executorCounts()}
-              label={
-                vm.cpu()
-                  ? `Fleet CPU profile: ${vm.cpu()!.online} machines sorted by load, ${vm.cpu()!.overloaded} overloaded, ${vm.cpu()!.underused} under-used, ${vm.cpu()!.offline} offline`
-                  : 'Fleet CPU not reported'
-              }
-              testId="fleet-pulse-cpu-profile"
-            />
+            <span class={GRAPHIC_SLOT}>
+              <CpuProfile
+                class="absolute inset-0"
+                executors={(() => {
+                  const f = vm.executorCpu();
+                  return f.state === 'ready' ? f.value : null;
+                })()}
+                counts={vm.executorCounts()}
+                label={
+                  vm.cpu()
+                    ? `Fleet CPU profile: ${vm.cpu()!.online} machines sorted by load, ${vm.cpu()!.overloaded} overloaded, ${vm.cpu()!.underused} under-used, ${vm.cpu()!.offline} offline`
+                    : 'Fleet CPU not reported'
+                }
+                testId="fleet-pulse-cpu-profile"
+              />
+            </span>
           </span>
         </Match>
       </Switch>
@@ -314,7 +325,7 @@ export function NewConversationButton(props: {
       aria-label="New Conversation"
       title="New Conversation"
       data-testid="sidebar-new-conversation"
-      class={`flex h-[34px] ${props.wide ? 'flex-1' : 'flex-none'} items-center justify-center gap-1 rounded-lg border px-3 text-xs font-medium text-primary transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+      class={`flex h-[34px] ${props.wide ? 'flex-1' : 'flex-none'} items-center justify-center gap-1 rounded-lg border px-2.5 text-xs font-medium text-primary transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
         props.selected ? 'border-brand bg-brand/10' : 'border-bdr-interactive bg-transparent'
       }`}
     >

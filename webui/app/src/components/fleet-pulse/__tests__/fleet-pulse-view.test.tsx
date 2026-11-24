@@ -89,8 +89,9 @@ describe('the strip', () => {
     cleanup();
     mount('unavailable');
     await waitFor(() =>
+      // The full wording, and the short one a narrow row shows instead.
       expect(screen.getByTestId('fleet-pulse-unavailable').textContent).toBe(
-        'Fleet activity unavailable',
+        'Fleet activity unavailableUnavailable',
       ),
     );
   });
