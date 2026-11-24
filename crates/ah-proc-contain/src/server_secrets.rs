@@ -129,6 +129,26 @@ pub const CHILD_NEEDS_ENV_VARS: &[(&str, &str)] = &[
     ("OPENAI_API_KEY_FILE", "an agent's provider credential"),
     ("OPENCODE_API_KEY", "an agent's provider credential"),
     ("OPENROUTER_API_KEY", "an agent's provider credential"),
+    // ZCode's own login and key, read by the `zcode` CLI. Like the other
+    // agents' credentials they are the operator's and open nothing of the
+    // server's; `ah_agents::zcode` removes all four from every ZCode launch
+    // (`STRIPPED_ENV`), so a launch home never unlocks with the operator's.
+    (
+        "ZCODE_API_KEY",
+        "an agent's provider credential (ah_agents::zcode strips it from a launch)",
+    ),
+    (
+        "ZCODE_CREDENTIALS_FILE",
+        "an agent's provider credential (ah_agents::zcode strips it from a launch)",
+    ),
+    (
+        "ZCODE_CREDENTIAL_SECRET",
+        "an agent's provider credential (ah_agents::zcode strips it from a launch)",
+    ),
+    (
+        "ZCODE_CREDENTIAL_SECRET_FILE",
+        "an agent's provider credential (ah_agents::zcode strips it from a launch)",
+    ),
     // The operator's telemetry vendors' keys (the presets'). The exporters of
     // what a server launches read them from their own environment: the session's
     // `ah`, its recorder and its `llm-api-proxy` processes, whose table names the
