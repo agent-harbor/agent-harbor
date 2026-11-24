@@ -875,14 +875,17 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
             onClick={() => vm.newConversation()}
             aria-current={vm.newSelected() ? 'page' : undefined}
             data-testid="sidebar-new-conversation"
-            class={`flex w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors hover:border-brand/30 hover:bg-brand/10 hover:text-brand ${
+            // At rest a bordered button (LSB-2: a >= 3:1 boundary, the label in
+            // the primary text colour); on the new-conversation route the
+            // brand border and tint say it is the current page.
+            class={`flex w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium text-primary transition-colors hover:bg-surface-hover ${
               vm.newSelected()
-                ? 'border-brand/30 bg-brand/10 text-brand'
-                : 'border-brand/15 bg-transparent text-brand/60'
+                ? 'border-brand bg-brand/10'
+                : 'border-bdr-interactive bg-transparent'
             }`}
           >
             <svg
-              class="h-3.5 w-3.5"
+              class="h-3.5 w-3.5 text-brand"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
