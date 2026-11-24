@@ -10,7 +10,7 @@
  * Component structure:
  * - DraftTaskCard: Main wrapper with DraftCardStateProvider
  * - DraftPromptEditor: Textarea with auto-focus and save indicator
- * - DraftExecutionControls: Repo, branch, model selectors + Go button
+ * - The toolbar: repo and branch selectors, the agent picker (ModelsDropdown) + Go button
  * - SaveStatus: Visual indicator (unsaved, saving, saved, error)
  *
  * Key features tested:
@@ -303,7 +303,7 @@ describe('M8: Draft Card Component Tests', () => {
 
       const { container } = render(() => <DraftTaskCard draft={draft} />);
 
-      // DraftExecutionControls uses flex layout
+      // The toolbar uses flex layout
       const controlsRow = container.querySelector('.flex.flex-wrap.items-center');
       expect(controlsRow).toBeTruthy();
 
@@ -374,9 +374,8 @@ describe('M8: Draft Card Component Tests', () => {
       const modelSelector = screen.getByTestId('model-selector');
       expect(modelSelector).toBeTruthy();
 
-      // ModelMultiSelect renders multiple agent selections
-      // Verify it's present (specific implementation may vary)
-      expect(modelSelector.tagName).toBe('DIV');
+      // The agent picker (ModelsDropdown), the instructions card's
+      expect(modelSelector.tagName).toBe('SECTION');
     });
 
     it('test_draft_card_model_selector_instance_counters', () => {
@@ -394,7 +393,7 @@ describe('M8: Draft Card Component Tests', () => {
       const modelSelector = screen.getByTestId('model-selector');
       expect(modelSelector).toBeTruthy();
 
-      // ModelMultiSelect displays agent count through AgentSelection[]
+      // The picker displays agent count through AgentSelection[]
       // Component initialized with agents from draft
     });
 
@@ -408,7 +407,7 @@ describe('M8: Draft Card Component Tests', () => {
       const modelSelector = screen.getByTestId('model-selector');
       expect(modelSelector).toBeTruthy();
 
-      // ModelMultiSelect contains plus/minus buttons for agent instances
+      // The picker contains plus/minus buttons for agent instances
       // User interaction tested at integration level
     });
   });

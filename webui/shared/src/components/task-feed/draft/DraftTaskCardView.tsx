@@ -16,7 +16,7 @@ import { Show, For, createSignal } from 'solid-js';
 
 import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm.js';
 import { SaveStatus } from './SaveStatus.js';
-import { ModelMultiSelect } from './ModelMultiSelect.js';
+import { ModelsDropdown } from '../../common/ModelsDropdown.js';
 import { TomSelectComponent } from '../../common/TomSelect.js';
 import { Icon } from '../../common/Icon/index.js';
 import type { DraftRepository } from './draftCardUtils.js';
@@ -25,7 +25,7 @@ import { LaunchOptionsModal } from './LaunchOptionsModal.js';
 import { SpecSuggestionsPanel } from './SpecSuggestionsPanel.js';
 
 /**
- * A toolbar selector (repository, branch, models): a 28 px box in the look of
+ * A toolbar selector (repository, branch): a 28 px box in the look of
  * every single-line select (app.css: the input fill, the >= 3:1 interactive
  * edge, 6 px radius), an icon segment, then the control. The dashboard's
  * filter selects (`FilterSelect`) are that select look at the same height.
@@ -196,30 +196,23 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           </div>
         </Show>
 
-        {/* Model badge-style selector */}
-        <div class="flex items-center">
-          <div class={DRAFT_SELECT}>
-            <span
-              class="flex items-center gap-1 border-r border-bdr-interactive px-1.5 py-1"
-              classList={{
-                'text-brand': arenaMode(),
-                'text-status-queued-text': !arenaMode(),
-              }}
-            >
-              <Show when={arenaMode()} fallback={<Icon variant="cpu" size="xs" />}>
-                <span class="text-xs font-bold">1ST</span>
-              </Show>
-            </span>
-            <ModelMultiSelect
-              availableModels={props.availableModels}
-              selectedModels={props.agentSelections}
-              onSelectionChange={props.onAgentSelectionsChange}
-              placeholder="Models"
-              testId="model-selector"
-              class="min-w-[200px] border-0 bg-transparent text-xs"
-            />
-          </div>
-        </div>
+        {/* The agents: the instructions card's picker (one component, its
+            28 px toolbar size), the chips by display name with 24 px −, +, ×. */}
+        <ModelsDropdown
+          compact
+          testId="model-selector"
+          availableModels={props.availableModels}
+          selectedModels={props.agentSelections.map(selection => ({
+            model: selection.model,
+            count: selection.instances,
+          }))}
+          onSelectionChange={entries =>
+            props.onAgentSelectionsChange(
+              entries.map(entry => ({ model: entry.model, instances: entry.count })),
+            )
+          }
+          placeholder="Models"
+        />
 
         {/* Arena mode: VS separator and opponent placeholder */}
         <Show when={arenaMode()}>

@@ -30,7 +30,6 @@ import type {
 import { apiClient } from '../lib/api';
 import { useFocus } from './FocusContext';
 import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPromptAutoSave';
-import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect';
 import type {
   LaunchAccountChoice,
   LaunchAccountSource,
@@ -48,6 +47,7 @@ import {
   countAgents,
   selectionsToAgents,
   toRepository,
+  type AgentSelection,
   type DraftFleetTarget,
   type DraftRepository,
 } from '../components/task-feed/draft/draftCardUtils';
