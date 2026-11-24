@@ -255,7 +255,12 @@ nearby parallel edge or 8 px from it (the shared popup helper,
 
 A tab bar starts its first tab's underline at the same gutter as the
 content under it. A nested block (a diff inside a changed-files panel, a
-select above it) uses one inset for both, so their edges coincide.
+select above it) uses one inset for both, so their edges coincide; a framed
+block inside a card keeps that inset under it too (the diff box sits 12 px
+inside the changed-files card on its sides and its bottom), never a second
+line a few px under its own. A view in the centre column (the raw-LLM
+toolbar and filter) takes the centre's 12 px gutter, the composer's, and a
+filter box has no rule of its own a few px under it.
 
 ## Responsive Breakpoints
 

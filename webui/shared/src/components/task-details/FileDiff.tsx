@@ -236,8 +236,9 @@ export const FileDiff = (props: FileDiffProps) => {
 
       {/* px-3: the changed-files summary's inset above it, so the summary's
           and the diff box's edges coincide (Design-System.md, "Insets and
-          gutters"). */}
-      <div class="px-3 py-2">
+          gutters"); pb-3: the same 12 px under the box as beside it, so the
+          card's bottom edge is not a second line 8 px under the box's. */}
+      <div class="px-3 pt-2 pb-3">
         <div class={`overflow-hidden rounded-md border ${SESSION_CARD_SURFACE}`}>
           <Show
             when={props.diffContent || !props.onLoadDiff}
