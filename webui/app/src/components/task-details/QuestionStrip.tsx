@@ -304,10 +304,13 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
               <div class="flex min-w-0 items-stretch gap-1">
                 <button
                   type="button"
-                  class="flex min-h-7 w-full min-w-0 items-center gap-2 rounded border border-l-[3px] border-l-question-edge px-2 py-1 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
+                  // A tinted row with the amber accent bar as its one edge: a
+                  // full frame on every row stacked seven parallel lines in a
+                  // hundred px (Design-System.md, "Borders").
+                  class="flex min-h-7 w-full min-w-0 items-center gap-2 rounded border-l-[3px] border-l-question-edge px-2 py-1 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
                   classList={{
-                    'border-question-border bg-question-bg hover:bg-question-bg-open': !open(),
-                    'border-question-edge bg-question-bg-open': open(),
+                    'bg-question-bg hover:bg-question-bg-open': !open(),
+                    'bg-question-bg-open': open(),
                   }}
                   aria-expanded={open()}
                   data-testid={`feedback-request-${item.id}`}

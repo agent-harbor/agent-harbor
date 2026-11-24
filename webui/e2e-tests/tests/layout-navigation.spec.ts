@@ -78,7 +78,7 @@ test.describe('Layout and Navigation Tests', () => {
   test.setTimeout(60000);
 
   test('Simplified task-centric layout renders correctly', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for header to be rendered by client-side JavaScript
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
@@ -100,7 +100,7 @@ test.describe('Layout and Navigation Tests', () => {
   });
 
   test('Header contains correct branding and navigation', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and execute
     await page.waitForFunction(() => !!document.querySelector('header h1'), { timeout: 20000 });
@@ -118,7 +118,7 @@ test.describe('Layout and Navigation Tests', () => {
   });
 
   test('Task feed loads and displays content', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and execute
     await page.waitForFunction(() => !!document.querySelector('header h1'), { timeout: 20000 });
@@ -140,7 +140,7 @@ test.describe('Layout and Navigation Tests', () => {
   });
 
   test('Draft task cards are always visible at bottom', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and execute
     await page.waitForFunction(
@@ -161,7 +161,7 @@ test.describe('Layout and Navigation Tests', () => {
   });
 
   test('Layout is responsive and adapts to different screen sizes', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and execute
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
@@ -180,7 +180,7 @@ test.describe('Layout and Navigation Tests', () => {
   });
 
   test('Session cards are displayed in task feed', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and execute
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
@@ -366,7 +366,7 @@ test.describe('Layout and Navigation Tests', () => {
   });
 
   test('Content loads properly with draft tasks always visible', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and execute
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
@@ -383,7 +383,7 @@ test.describe('Layout and Navigation Tests', () => {
   });
 
   test('Session cards display status information', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and execute
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
@@ -406,7 +406,7 @@ test.describe('Layout and Navigation Tests', () => {
   });
 
   test('Status filter works correctly', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and execute
     await page.waitForFunction(

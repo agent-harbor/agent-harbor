@@ -924,7 +924,8 @@ anymore as well"
   links instead of rendered markdown), the branch insertion points
   between top-level rows and the dimming after a fork (M8), the running
   session's Stop at the end of the feed (`hero-stop-button`), Jump to
-  latest, the seek to a moment (TDP-AREQ7), a polite announcement of new
+  latest (the small round button in the bottom-right corner with the
+  unseen count, [FEED-51](activity-feed.md)), the seek to a moment (TDP-AREQ7), a polite announcement of new
   rows. The e2e test ids the feed's surfaces carry are kept
   (`activity-timeline`, `activity-timeline-scroll-container`,
   `jump-to-latest-button`, `loading-indicator`).

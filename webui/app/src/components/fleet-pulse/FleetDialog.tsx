@@ -22,6 +22,7 @@
 
 import { For, Match, Show, Switch, createMemo, type JSX } from 'solid-js';
 
+import { CpuProfile } from '@agent-harbor/webui-shared/components/charts/CpuProfile';
 import { Sparkline } from '@agent-harbor/webui-shared/components/charts/Sparkline';
 import { TimeSeriesChart } from '@agent-harbor/webui-shared/components/charts/TimeSeriesChart';
 import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
@@ -32,6 +33,10 @@ import {
 } from '@agent-harbor/webui-shared/lib/charts/series-geometry';
 import { intersectSpans, spanHours } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
 import { formatRate } from '@agent-harbor/webui-shared/lib/fleet-summary/burn-grade';
+import {
+  CPU_TARGET,
+  type ExecutorCpu,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 import {
   FACTORS,
   GAP_NEEDS,
@@ -47,7 +52,7 @@ import {
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
-import { burnGlyph } from './FleetPulseStrip';
+import { ResponseIcon, burnGlyph } from './FleetPulseStrip';
 import type { FleetPulseVM } from './fleet-pulse-vm';
 
 const FACTOR_NAME: Record<Factor, string> = {
@@ -403,6 +408,28 @@ function RemediesSection(props: { vm: FleetPulseVM }): JSX.Element {
   );
 }
 
+function cpuRows(vm: FleetPulseVM): ExecutorCpu[] | null {
+  const f = vm.executorCpu();
+  return f.state === 'ready' ? f.value : null;
+}
+
+function cpuLabel(vm: FleetPulseVM): string {
+  const c = vm.cpu();
+  return c
+    ? `Fleet CPU profile: ${c.online} machines sorted by load against the ideal ${Math.round(CPU_TARGET * 100)}%; ${c.overloaded} overloaded, ${c.underused} under-used`
+    : 'Fleet CPU not reported';
+}
+
+function cpuDetail(vm: FleetPulseVM): string {
+  const c = vm.cpu();
+  if (!c) return vm.executorCpu().state === 'loading' ? 'Reading…' : 'Not reported yet';
+  const parts: string[] = [];
+  if (c.overloaded > 0) parts.push(`▲ ${c.overloaded} overloaded`);
+  if (c.underused > 0) parts.push(`${c.underused} under-used`);
+  if (c.offline > 0) parts.push(`${c.offline} offline (hatched)`);
+  return parts.length > 0 ? parts.join(' · ') : 'At the ideal';
+}
+
 function VitalSigns(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
   const tile = 'min-w-0 rounded-lg bg-surface-inset px-3 py-2';
@@ -433,18 +460,45 @@ function VitalSigns(props: { vm: FleetPulseVM }): JSX.Element {
           <>
             <div class="grid grid-cols-3 gap-2">
               <div class={tile} data-testid="fleet-vital-sessions">
-                <div class="text-[11px] text-secondary">Active sessions</div>
-                <div class="text-lg font-semibold tabular-nums text-heading">
-                  {frame().activeAgents}
+                <div class="text-[11px] text-secondary">Sessions</div>
+                <div class="flex items-baseline gap-2">
+                  <span class="text-lg font-semibold tabular-nums text-heading">
+                    {frame().activeAgents}
+                  </span>
+                  <span class="text-[11px] text-secondary">working</span>
+                  <Show when={vm.waitingOnYou() !== null}>
+                    <span class="text-sm font-semibold tabular-nums text-status-waiting-text">
+                      {vm.waitingOnYou()}
+                    </span>
+                    <span class="text-[11px] text-secondary">waiting</span>
+                  </Show>
                 </div>
                 <Sparkline
                   class="mt-1 block h-4 w-full text-brand-primary"
                   points={vm.sessionsSeries()}
+                  extra={[
+                    { points: vm.waitingSeries(), class: 'text-status-waiting', dashed: true },
+                  ]}
                   span={vm.span()}
                   step
                   fit
-                  label={`Active sessions, ${covered()}`}
+                  label={`Working sessions, and waiting for your input dashed, ${covered()}`}
                 />
+                <div class="mt-1 text-[11px] text-secondary" data-testid="fleet-response">
+                  <Show
+                    when={vm.responseStat()}
+                    fallback={<span class="text-muted">No session waits for you.</span>}
+                  >
+                    {stat => (
+                      <span
+                        title={stat().kind === 'oldest' ? GAP_NEEDS['response-times'] : undefined}
+                      >
+                        <ResponseIcon kind={stat().kind} />
+                        {stat().kind === 'median' ? 'You answer' : 'Waiting'}: {stat().detail}
+                      </span>
+                    )}
+                  </Show>
+                </div>
               </div>
               <div class={tile} data-testid="fleet-vital-burn">
                 <div class="text-[11px] text-secondary">Burn rate</div>
@@ -462,12 +516,30 @@ function VitalSigns(props: { vm: FleetPulseVM }): JSX.Element {
                   {vm.burn()?.detail}
                 </div>
               </div>
-              <div class={tile} data-testid="fleet-vital-waiting">
-                <div class="text-[11px] text-secondary">Waiting on you</div>
-                <div class="text-lg font-semibold tabular-nums text-heading">
-                  {vm.waitingOnYou() ?? '–'}
+              <div class={tile} data-testid="fleet-vital-cpu">
+                <div class="text-[11px] text-secondary">Fleet CPU</div>
+                <Show
+                  when={vm.cpu()}
+                  fallback={<div class="text-lg font-semibold text-muted">–</div>}
+                >
+                  {c => (
+                    <div class="flex items-baseline gap-1">
+                      <span class="text-lg font-semibold tabular-nums text-heading">
+                        {Math.round(c().meanUtil * 100)}%
+                      </span>
+                      <span class="text-[11px] text-secondary">{vm.executorLabel()}</span>
+                    </div>
+                  )}
+                </Show>
+                <CpuProfile
+                  class="mt-1 h-4 w-full"
+                  executors={cpuRows(vm)}
+                  counts={vm.executorCounts()}
+                  label={cpuLabel(vm)}
+                />
+                <div class="mt-1 text-[11px] text-secondary" data-testid="fleet-cpu-detail">
+                  {cpuDetail(vm)}
                 </div>
-                <div class="text-[11px] text-secondary">in the inbox</div>
               </div>
             </div>
             <TimeSeriesChart
@@ -723,21 +795,40 @@ function ComputeView(props: { vm: FleetPulseVM }): JSX.Element {
   );
   return (
     <>
+      <Plot
+        title="Fleet CPU now"
+        blurb={`One bar per executor, most loaded first. The dashed rectangle is the ideal (${Math.round(CPU_TARGET * 100)}% of each machine's cores): a healthy fleet fills it; idle machines leave it incomplete; CPU demand the cores cannot serve (PSI CPU pressure, else load beyond the cores, or steal) rises above it, shaded toward red; offline machines are the hatched slots at the right, in proportion to their number.`}
+        figure={cpuDetail(vm)}
+        testId="fleet-plot-compute-profile"
+      >
+        <Show
+          when={cpuRows(vm)}
+          fallback={<Unavailable feed={vm.executorCpu()} what="Fleet CPU" height={96} />}
+        >
+          <CpuProfile
+            class="h-24 w-full"
+            executors={cpuRows(vm)}
+            label={cpuLabel(vm)}
+            interactive
+            testId="fleet-cpu-profile"
+          />
+        </Show>
+      </Plot>
       <SupplyPlot vm={vm} factor="compute" />
       <Plot
-        title="Executor CPU utilisation"
-        blurb="Busy cores as a share of each executor's cores. The dashed line is the 70% a host may use before it has no room (the host-room headroom rule)."
+        title="Executor CPU utilization"
+        blurb={`Busy cores as a share of each executor's cores over the range. The thin line is the ideal, ${Math.round(CPU_TARGET * 100)}%.`}
         testId="fleet-plot-compute-cpu"
       >
         <Show
           when={cpu()}
-          fallback={<Unavailable feed={vm.executorHistory()} what="Executor CPU utilisation" />}
+          fallback={<Unavailable feed={vm.executorHistory()} what="Executor CPU utilization" />}
         >
           <Multiples
             rows={cpu()!}
             span={vm.rangeSpan()}
-            reference={70}
-            label={(n, l) => `${n} CPU utilisation, now ${l}`}
+            reference={CPU_TARGET * 100}
+            label={(n, l) => `${n} CPU utilization, now ${l}`}
             testId="fleet-cpu-multiples"
           />
         </Show>

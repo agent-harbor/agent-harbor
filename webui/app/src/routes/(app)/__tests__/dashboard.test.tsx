@@ -48,7 +48,7 @@ vi.mock('../../../components/task-feed/TaskFeed', () => ({
   },
 }));
 
-import Dashboard from '../index.csr';
+import Dashboard from '../dashboard.csr';
 
 describe('Dashboard route', () => {
   beforeEach(() => {

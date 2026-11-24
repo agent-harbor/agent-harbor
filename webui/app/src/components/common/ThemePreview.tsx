@@ -12,8 +12,9 @@
  *
  * It shows the page and a card, a primary button, an input, chips in four
  * status tones, a code line in the syntax colours and an added diff line. It
- * is a picture: no focusable controls (it sits inside menu items), hidden
- * from assistive technology (the item names the theme).
+ * is a picture: no focusable controls (it sits inside ThemeList's menu items
+ * and radio cards), hidden from assistive technology (the item names the
+ * theme).
  */
 
 import { themeInfo, type ThemeId } from '@agent-harbor/webui-shared/lib/themes';

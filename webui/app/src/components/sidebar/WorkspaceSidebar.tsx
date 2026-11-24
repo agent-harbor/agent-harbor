@@ -75,7 +75,8 @@ const INDENT_PX = 14;
  * cards on the dashboard's masonry card grid (`CARD_GRID`). Rows sit flush,
  * so every row kind has the same 32 px pitch (LSB-38).
  */
-const gridClass = (vm: WorkspaceSidebarVM) => (vm.cards() ? `px-2 ${CARD_GRID}` : 'px-2');
+const gridClass = (vm: WorkspaceSidebarVM) =>
+  vm.cards() ? `px-inset-panel ${CARD_GRID}` : 'px-inset-panel';
 
 /**
  * A card that is not a session's (a conversation, an initiative, a history
@@ -253,10 +254,8 @@ function SubSessionCount(props: { count: number; open: boolean; onToggle: () => 
       }}
     >
       <span
-        class={`flex h-5 min-w-5 items-center justify-center gap-0.5 rounded-full border px-1.5 text-[11px] leading-none font-semibold tabular-nums transition-colors group-hover:border-brand ${
-          props.open
-            ? 'border-bdr-interactive text-secondary'
-            : 'border-bdr-interactive bg-bdr-interactive text-heading'
+        class={`flex h-5 min-w-5 items-center justify-center gap-0.5 rounded-full px-1.5 text-[11px] leading-none font-semibold tabular-nums transition-colors group-hover:text-brand ${
+          props.open ? 'bg-surface-hover text-secondary' : 'bg-bdr-interactive text-heading'
         }`}
       >
         {props.count}
@@ -915,7 +914,9 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
         data-testid="left-sidebar"
         data-cards={vm.cards() ? '' : undefined}
       >
-        <div class="space-y-2 border-b border-bdr-subtle p-2">
+        {/* No rule under the header: the filter box's own edge ends it (one
+            boundary per separation, Design-System.md "Borders"). */}
+        <div class="space-y-2 p-inset-panel">
           {/* The top row (specs/Fleet-Balance/Fleet-Summary.md § WebUI
               presentation): the fleet pulse strip, then + New at the right.
               The row is the strip's container, so its cells follow the

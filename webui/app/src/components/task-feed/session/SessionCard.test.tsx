@@ -770,7 +770,7 @@ describe('M7: Session Card Component Tests', () => {
       expect(card.classList.contains('shadow-[inset_3px_0_0_var(--brand-primary)]')).toBe(true);
       expect(card.classList.contains('ring-1')).toBe(false);
       // Not the resting frame.
-      expect(card.classList.contains('border-bdr-interactive')).toBe(false);
+      expect(card.classList.contains('border-bdr')).toBe(false);
     });
 
     it('test_session_card_keyboard_selected_brand_background', () => {

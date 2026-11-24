@@ -330,9 +330,12 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   including the agent name (today `text-white/40` ≈ 3.2:1 — fails), the
   timestamp (`zinc-400`), and `--text-muted` (dark `#475c85` is 2.6:1 —
   fails until the token is fixed by the WebUI brief).
-- **DASH-56** Card boundaries, filter control boundaries, progress fill vs
-  track, and the blocked amber border: ≥ 3:1 against adjacent colours in both
-  themes.
+- **DASH-56** Filter control boundaries, progress fill vs track, and the
+  waiting/failed left accents: ≥ 3:1 against adjacent colours in both themes.
+  Card boundaries are the structural hairline (`--border-default`,
+  1.2–1.7:1; Design-System.md, "Borders"): a card is identified by its
+  raised fill, its title and its hairline, and its bordered buttons stay
+  the only strong edges inside it.
 - **DASH-57** Colour semantics, one meaning each: green/emerald running or
   done (with glyph), amber blocked/paused, cyan feedback, red failed, blue
   progress, violet research. A colour is never the only carrier: every state
@@ -367,10 +370,9 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 
 - **DASH-65** Dark: cards distinguishable from the page by a border at ≥ 3:1
   or a tonal step; selected glow, if any, uses `--brand-glow` only.
-- **DASH-66** Light: white page, cards on `--surface-card` `#f3f3f3` or white
-  with `#e2e8f0`-class border that still meets 3:1 (it does not today: the
-  light `--border-default` is ~1.2:1 — the boundary must come from the tonal
-  step or a darker border token); no glow; status pills use darker text
+- **DASH-66** Light: white page, cards on `--surface-elevated` with the
+  structural hairline (`--border-default` `#d9dfe8`, ≥ 1.2:1 on the card
+  fill); no glow; status pills use darker text
   shades; amber blocked border uses `--status-warning` `#ca8a04`.
 - **DASH-67** Every story in §9 is captured in both themes; a defect seen in
   one theme only is still a fail.

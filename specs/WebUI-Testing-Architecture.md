@@ -264,16 +264,26 @@ export const getSaveStatusDisplay = (status: SaveStatusType): SaveStatusDisplay 
 
 The `viewmodel/` directory already contains pure ViewModels following this pattern:
 
-| ViewModel                  | File                                       | Purpose                                             |
-| -------------------------- | ------------------------------------------ | --------------------------------------------------- |
-| `ContextWindowIndicatorVM` | `viewmodel/context-window-indicator-vm.ts` | Token usage percentage, usage level enum, cost data |
-| `MessageComposerVM`        | `viewmodel/message-composer-vm.ts`         | Message input validation, submit state              |
-| `ResponseStreamingVM`      | `viewmodel/response-streaming-vm.ts`       | Streaming response display state                    |
-| `FileContextSelectorVM`    | `viewmodel/file-context-selector-vm.ts`    | File attachment selection state                     |
-| `ToolConfigurationVM`      | `viewmodel/tool-configuration-vm.ts`       | Tool panel configuration state                      |
-| `DraftCardVM`              | `viewmodel/draft-card-vm.ts`               | Draft save status enum, validation, prompt state    |
+| ViewModel               | File                                    | Purpose                                          |
+| ----------------------- | --------------------------------------- | ------------------------------------------------ |
+| `MessageComposerVM`     | `viewmodel/message-composer-vm.ts`      | Message input validation, submit state           |
+| `FileContextSelectorVM` | `viewmodel/file-context-selector-vm.ts` | File attachment selection state                  |
+| `ToolConfigurationVM`   | `viewmodel/tool-configuration-vm.ts`    | Tool panel configuration state                   |
+| `DraftCardVM`           | `viewmodel/draft-card-vm.ts`            | Draft save status enum, validation, prompt state |
 
 Each has unit tests in `viewmodel/__tests__/` that verify state transitions with no browser or DOM.
+(`ContextWindowIndicatorVM` and `ResponseStreamingVM` were removed on
+2026-11-24 with the components they served: the card's context pie and the
+activity feed replaced them.)
+
+The page ViewModels live with their page under `pages/`: the task details
+page (`createTaskDetailsPageVM`), home and conversation
+(`createHomePageVM`), dashboard (`createDashboardPageVM`), workspace index
+(`createWorkspaceIndexPageVM`), LLM traffic, arena (`createArenaPageVM`),
+leaderboard (`createLeaderboardPageVM`), Settings (`createSettingsPageVM`),
+`/changes` (`createChangesPageVM`) and sign-out (`createSignOutPageVM`); each has a `services.ts`, a
+`live-services.ts` and a `services-context.tsx` through which a route gets
+its services, and its stand-in in `stand-ins/`.
 
 ### Components Needing ViewModel Extraction
 
@@ -342,7 +352,12 @@ ViewModel object, a layout or a variant of a component.
   API, the sidebar, the changes sidebar, the workspace index, workspaces,
   inbox, search, the LLM traffic scenarios, the platform capabilities); its
   `index.ts` names them and `standInServices` puts a page's bundle under the
-  selected network profile (WTA-AREQ12). For a page, the stand-in is the
+  selected network profile (WTA-AREQ12). A page story frames its page with
+  `stories/app-page-frame.tsx` (`AppPageFrame`): the shell's View,
+  `AppShellView` (`components/layout/AppShell.tsx`), over the stand-in
+  workspace switcher, search and inbox, the very frame `AppShell` gives the
+  live routes. The bar stories (`Shell/Top bar`) are the task details and
+  home pages in one state of their bars, not bars assembled by the story. For a page, the stand-in is the
   page's module (WTA-AREQ3, WTA-AREQ5; `stand-ins/task-details.ts`,
   `stand-ins/dashboard.ts`), its parameters the page fixture. Recorded and
   synthetic data stay in `webui/app/src/stories/fixtures/`. No route or entry

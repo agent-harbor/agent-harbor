@@ -95,11 +95,10 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   "Filter specs…", "Filter implementation details…", "Filter tests…",
   "Filter code…"); the placeholder is not truncated at any captured size
   (shorten the noun before truncating "Type ? for help").
-- **RSB-7** The filter box's boundary is recognizable as an input: either a
-  1 px boundary at ≥ 3:1 against the sidebar background, or a fill that
-  differs perceptibly plus a leading search glyph. Today both its border
-  (`--border-subtle`, 1.08:1 dark) and its fill (1.04:1 dark) are
-  invisible; the box is identifiable only by its placeholder. Fails.
+- **RSB-7** The filter box's boundary is recognizable as an input: the
+  1 px control edge (`--border-interactive`, ≥ 3:1 against the sidebar
+  background), the left sidebar's `.input` frame. It ends the header: no
+  rule runs under it.
 - **RSB-8** The filter box's right end holds the advanced-panel toggle
   (sliders glyph), ≥ 24 × 24 px hit area, with hover, pressed
   (`aria-expanded`) and focus-visible states distinct from rest.
@@ -140,10 +139,10 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   origin line (11 px italic, 1 line), a stage chip `proposed`, and the
   footer: **Approve** (primary, filled or brand-outlined), **Reject**
   (secondary), **Comment** (tertiary), and `more ▾` right-aligned when the
-  text is clamped. The proposed card's border is brand-tinted so a pending
-  card is spotted in a column of cards; that border reaches ≥ 3:1 against
-  the sidebar background or the card carries a second cue (left accent bar
-  or the chip).
+  text is clamped. The proposed card carries a 2 px brand accent bar on its
+  left edge (and the `proposed` chip) so a pending card is spotted in a
+  column of cards; its frame is every card's structural hairline, not a
+  brand-tinted border (Design-System.md, "Borders").
 - **RSB-15** **Proposed, expanded:** the whole text, soft-wrapped paragraphs
   (no hard line breaks from the spec file), line measure 45–75 ch at every
   width (the `prose-card-grid` with `--card-min: 40ch` and a ≤ 80 ch
@@ -365,9 +364,12 @@ running`, `● waiting for review`, `● landing`, each with the word and a
 ## 3. Layout and density
 
 - **RSB-56** Horizontal rhythm: content inset 8 px from the sidebar edges
-  (the tab bar 8 px, the filter 8 px, the scroll area 8 px), card padding
-  8–10 px, gutter between cards 8 px. Card left edges, block headings and
-  empty messages share one left edge.
+  (the tab bar, the filter and the scroll area alike: the `inset-panel`
+  token), card padding 10 px (`inset-card`), gutter between cards 8 px
+  (`gutter-grid`). The "In this scope" rows use the approval cards' grid
+  (`prose-card-grid`) and gutter, so their columns line up, and are tonal
+  rows (`bg-surface-elevated`) without a frame. Card left edges, block
+  headings and empty messages share one left edge.
 - **RSB-57** Vertical economy budgets (at 12 px body):
   - tab bar: 40–44 px, filter row 50 px including its padding, so the two
     fixed rows take ≤ 96 px;
@@ -379,8 +381,8 @@ running`, `● waiting for review`, `● landing`, each with the word and a
     path fits on one line.
 - **RSB-58** **Alignment with the left sidebar** (`sidebars` group): the top
   edge of the right filter box equals the left filter box's top edge
-  (±0 px at 1280 and 1920, ±1 px elsewhere); their heights are equal; the
-  bottom borders of the two header blocks are on one y.
+  (±0 px at 1280 and 1920, ±1 px elsewhere); their heights are equal;
+  neither header has a rule under its filter box (LSB-52).
 - **RSB-59** Per size (the page stories, left sidebar at default):
   - **900:** right sidebar ≈ 220–260 px: tabs one row (RSB-3), cards one
     column, file headers wrapped (RSB-37), nothing clipped.
