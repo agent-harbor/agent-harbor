@@ -1,0 +1,58 @@
+#+TITLE: The in-VM executor passes an OpenCode session's prompt as the project directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =agents= at =e728e5b8ba9= (code), and the OpenCode =1.18.31= release binary's =--help= (measured)
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (=build_agent_arg_plan=, =execute_agent=)
+  :END:
+
+* Observed
+
+  =build_agent_arg_plan= has arms for Codex (=exec ... -=), Claude Code
+  (=--print=, prompt on stdin) and Gemini (prompt on stdin). Every other
+  agent, OpenCode included, gets the prompt as a trailing positional
+  argument: =/usr/local/bin/opencode [--model M] "<prompt>"=.
+
+  OpenCode's top-level positional is not a prompt. =opencode --help= of the
+  pinned =1.18.31= release (the archive the AWS session image bakes in, run
+  on this host through the Nix glibc loader) prints:
+
+  #+begin_example
+    opencode [project]           start opencode tui                                          [default]
+    opencode run [message..]     run opencode with a message
+  #+end_example
+
+  So an =ExecuteAgent= for =opencode= with a prompt starts the interactive
+  TUI with the prompt as its project directory, instead of running the
+  prompt. The host-side launcher does it right: =ah-agents='s =opencode.rs=
+  adds =run= for a non-interactive launch.
+
+  This is what NSP11's CLI-started cloud session would run: the cloud image
+  route (=cloud_image_task_backend.rs=) sends =agent = "opencode"=, the
+  task's prompt and no =acp_agent_cmd=.
+
+* Expected
+
+  An =ExecuteAgent= for OpenCode with a prompt runs that prompt
+  non-interactively (=opencode run "<prompt>"=), as the host-side OpenCode
+  launcher does for a non-interactive launch (=ah-agents= =opencode.rs=,
+  =prepare_launch=). Not specified for the in-VM executor beyond its
+  existing per-agent arms; proposed: an =opencode= arm in
+  =build_agent_arg_plan=.
+
+* Evidence
+
+  - =build_agent_arg_plan= in =crates/ah-cli/src/server/in_vm_local_services.rs=
+    at =e728e5b8ba9= (no =opencode= arm; the fallback pushes the prompt).
+  - =opencode --help= of =opencode-linux-x64-baseline.tar.gz= =v1.18.31=
+    (SHA-256 =b283e8dbe9e6fc224bb4b79992ce3bd2174b8b7b0c3e7d1b4e6024a1d11edc84=).
+  - Not run end to end: the NSP10 local guest test runs a test agent, not
+    OpenCode.
+
+* Related
+
+  - [[file:2026-11-24-a-session-naming-an-agent-its-cloud-guest-lacks-fails-late-with-a-bare-execvp-error.org]]
+  - specs/Cloud-VM-Base-Images.md §3.0 "Agent CLIs"
+  - milestones/2026-11-13-Named-Starting-Points.milestones.org, NSP11 ("Open before the run")
