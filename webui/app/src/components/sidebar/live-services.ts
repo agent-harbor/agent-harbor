@@ -16,6 +16,7 @@ import { stepUpRequirement } from '../../lib/data-access';
 import { apiClient } from '../../lib/api.js';
 import { subscribeToSession } from '../../lib/sse-manager.js';
 import { createAuthAwareFetch } from '../../lib/auth-redirect';
+import { createLiveFleetPulseServices } from '../fleet-pulse/live-services';
 import {
   emptyHistoryFacets,
   normalizeHistoryFacets,
@@ -198,6 +199,7 @@ export function createLiveWorkspaceSidebarServices(
       cancel: id => apiClient.cancelSession(id),
     },
     navigate,
+    fleet: createLiveFleetPulseServices(navigate),
     pollMs: HOME_POLL_MS,
     ...(inbox
       ? { inboxPriority: (id: string) => inbox.itemFor(id)?.effectivePriority ?? undefined }

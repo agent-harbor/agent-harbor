@@ -395,6 +395,13 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
     ],
   },
 
+  // specs/Fleet-Balance/Fleet-Summary.md § WebUI presentation: the sidebar's
+  // top row in every state, the fleet dialog and each drill-down.
+  'fleet-pulse': {
+    description: 'the fleet pulse strip, the fleet dialog and its drill-downs',
+    entries: [{ title: 'Components/FleetPulse', sizes: ['1280'] }],
+  },
+
   // specs/Design-System/WebUI/right-sidebar.md section 9 (abridged: its component stories by title).
   'states-right-sidebar': {
     description: 'the changes sidebar: five tabs, filters, AREQ cards, diffs, range comments',

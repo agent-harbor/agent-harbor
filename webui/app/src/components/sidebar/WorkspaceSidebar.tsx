@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The left sidebar (specs/WebUI-PRD.md, WHOME-AREQ2/3), the same on the home
- * page and the task page: New Conversation and the history search, then Manager
+ * page and the task page: the top row (the fleet pulse strip and + New, which
+ * starts a New Conversation) and the history search, then Manager
  * conversations, Active branches (every live session under its workspace
  * branch, with the branch's plans and their campaigns) and History. Every row has
  * the task list's spacing and size (`TaskListItem`: `px-3 py-2 rounded-lg`,
@@ -25,6 +26,8 @@
 import { For, Match, Show, Switch, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
+import { FleetDialog } from '../fleet-pulse/FleetDialog';
+import { FleetPulseStrip, NewConversationButton } from '../fleet-pulse/FleetPulseStrip';
 import { StepUpPrompt } from '../data-access/StepUpPrompt';
 import { LiveSessionCard } from '../task-feed/session/LiveSessionCard';
 import { SESSION_CARD_FRAME, SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
@@ -913,36 +916,27 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
         data-cards={vm.cards() ? '' : undefined}
       >
         <div class="space-y-2 border-b border-bdr-subtle p-2">
-          <button
-            type="button"
-            onClick={() => vm.newConversation()}
-            aria-current={vm.newSelected() ? 'page' : undefined}
-            data-testid="sidebar-new-conversation"
-            // At rest a bordered button (LSB-2: a >= 3:1 boundary, the label in
-            // the primary text colour); on the new-conversation route the
-            // brand border and tint say it is the current page.
-            class={`flex w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium text-primary transition-colors hover:bg-surface-hover ${
-              vm.newSelected()
-                ? 'border-brand bg-brand/10'
-                : 'border-bdr-interactive bg-transparent'
-            }`}
-          >
-            <svg
-              class="h-3.5 w-3.5 text-brand"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M12 4v16m8-8H4"
-              />
-            </svg>
-            New Conversation
-          </button>
+          {/* The top row (specs/Fleet-Balance/Fleet-Summary.md § WebUI
+              presentation): the fleet pulse strip, then + New at the right.
+              The row is the strip's container, so its cells follow the
+              sidebar's width. */}
+          <div class="@container/pulse flex items-stretch gap-2" data-testid="sidebar-top-row">
+            <Show when={vm.fleet}>
+              {fleet => (
+                <>
+                  <FleetPulseStrip vm={fleet()} />
+                  <Show when={fleet().isOpen()}>
+                    <FleetDialog vm={fleet()} />
+                  </Show>
+                </>
+              )}
+            </Show>
+            <NewConversationButton
+              onClick={() => vm.newConversation()}
+              selected={vm.newSelected()}
+              wide={!vm.fleet}
+            />
+          </div>
           <HistorySearch
             value={vm.query()}
             onChange={value => vm.setQuery(value)}

@@ -397,12 +397,15 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
     setup({ conversationId: 'conv-areq-ledger' });
     fireEvent.click(await screen.findByTestId('home-conversation-settle'));
     expect((await screen.findByRole('alert')).textContent).toContain('proposal:areq-ledger-in-tui');
-    expect(
-      screen
-        .getByTestId('left-sidebar')
-        .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
-        ?.getAttribute('data-state'),
-    ).toBe('active');
+    // The tree may still be loading when the refusal shows: wait for the row.
+    await waitFor(() =>
+      expect(
+        screen
+          .getByTestId('left-sidebar')
+          .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
+          ?.getAttribute('data-state'),
+      ).toBe('active'),
+    );
   });
 
   it('marks an unread conversation read when it is opened', async () => {
