@@ -125,13 +125,15 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       </Show>
 
       {/* Execution controls - badge-style layout */}
-      <div class="flex flex-wrap items-center gap-1.5 overflow-visible border-t border-bdr-subtle px-3 py-1.5 text-[11px]">
+      {/* The controls are UI, not code: the UI face at 12 px, the filter row's
+          select size (the prompt above stays mono). */}
+      <div class="flex flex-wrap items-center gap-1.5 overflow-visible border-t border-bdr-subtle px-3 py-1.5 font-[family-name:var(--font-manrope)] text-xs">
         {/* Arena mode toggle */}
         <button
           class={`
             self-center flex items-center gap-1
             rounded-md border px-1.5 py-1 h-7
-            text-[11px] font-bold
+            text-xs font-bold
             transition-colors duration-150 cursor-pointer
             focus-visible:ring-2 focus-visible:ring-brand
           `}
@@ -165,7 +167,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
                 return [base, ...(repository.keywords ?? [])];
               }}
               placeholder="Repository"
-              class="w-36 border-0 bg-transparent text-[11px] truncate"
+              class="w-36 border-0 bg-transparent text-xs truncate"
               testId="repo-selector"
             />
           </div>
@@ -187,7 +189,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
                 getKey={(branch: string) => branch}
                 getSearchTokens={(branch: string) => [branch.replace(/[^a-z0-9]/gi, '')]}
                 placeholder="Branch"
-                class="w-24 border-0 bg-transparent text-[11px]"
+                class="w-24 border-0 bg-transparent text-xs"
                 testId="branch-selector"
               />
             </div>
@@ -205,7 +207,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
               }}
             >
               <Show when={arenaMode()} fallback={<Icon variant="cpu" size="xs" />}>
-                <span class="text-[11px] font-bold">1ST</span>
+                <span class="text-xs font-bold">1ST</span>
               </Show>
             </span>
             <ModelMultiSelect
@@ -214,20 +216,20 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
               onSelectionChange={props.onAgentSelectionsChange}
               placeholder="Models"
               testId="model-selector"
-              class="min-w-[200px] border-0 bg-transparent text-[11px]"
+              class="min-w-[200px] border-0 bg-transparent text-xs"
             />
           </div>
         </div>
 
         {/* Arena mode: VS separator and opponent placeholder */}
         <Show when={arenaMode()}>
-          <span class="self-center text-[11px] font-bold text-secondary">VS</span>
+          <span class="self-center text-xs font-bold text-secondary">VS</span>
           <div class="flex items-center">
             <div class="flex h-7 items-center rounded-md border border-status-error/50 bg-surface-input">
-              <span class="flex items-center gap-1 border-r border-status-error/50 px-1.5 py-1 text-[11px] font-bold text-status-error-text">
+              <span class="flex items-center gap-1 border-r border-status-error/50 px-1.5 py-1 text-xs font-bold text-status-error-text">
                 🆚
               </span>
-              <span class="px-2 py-1 text-[11px] text-secondary">Select opponent...</span>
+              <span class="px-2 py-1 text-xs text-secondary">Select opponent...</span>
             </div>
           </div>
         </Show>
@@ -237,7 +239,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           {/* Options button */}
           <button
             class={`
-              text-[11px] flex items-center justify-center
+              text-xs flex items-center justify-center
               h-7 w-7
               border rounded-md
               text-secondary border-bdr-interactive
@@ -252,29 +254,21 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             ≡
           </button>
 
-          {/* Go button - styled like website */}
+          {/* Go: the one primary (the shared .btn-primary, 28 px), as on the
+              task page and in the instructions card; disabled, the neutral
+              disabled primary; while submitting, the brand fill faded. */}
           <button
+            type="button"
             onClick={() => {
               props.onSubmit();
             }}
             disabled={Boolean(!props.canSubmit || props.isSubmitting)}
-            class={`
-              text-[11px] flex items-center gap-1
-              border rounded px-2.5 h-7
-              transition-colors duration-150 cursor-pointer
-              focus-visible:ring-2 focus-visible:ring-brand
-            `}
-            classList={{
-              'text-status-success-text border-status-success/60 bg-status-success/10 hover:bg-status-success/20':
-                Boolean(props.canSubmit && !props.isSubmitting),
-              'text-muted border-bdr-interactive bg-transparent cursor-not-allowed': Boolean(
-                !props.canSubmit || props.isSubmitting,
-              ),
-            }}
+            aria-busy={props.isSubmitting ? 'true' : undefined}
+            class="btn btn-primary btn-sm h-7 px-3"
             aria-label="Create task"
           >
-            <Show when={props.isSubmitting} fallback={<>⏎ Go</>}>
-              <span class="animate-pulse">...</span>
+            <Show when={props.isSubmitting} fallback="Go">
+              <span class="animate-pulse motion-reduce:animate-none">...</span>
             </Show>
           </button>
         </div>

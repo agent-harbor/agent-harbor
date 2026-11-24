@@ -54,19 +54,21 @@ describe('M0.6: ActivityCard Component Tests', () => {
       expect(body.textContent).toContain('Test content');
     });
 
-    it('renders all card types with correct icons', () => {
-      const cardTypes: Array<{ type: ActivityCardTypeLabel; icon: string }> = [
-        { type: 'thought', icon: '💭' },
-        { type: 'ran', icon: '▶' },
-        { type: 'edited', icon: '✏️' },
-        { type: 'read', icon: '📖' },
-        { type: 'deleted', icon: '🗑️' },
-        { type: 'plan', icon: '📋' },
-        { type: 'user', icon: '👤' },
-        { type: 'completed', icon: '✅' },
+    it('renders all card types with a line icon and a sentence-case label', () => {
+      const cardTypes: Array<{ type: ActivityCardTypeLabel; label: string }> = [
+        { type: 'thought', label: 'Thought' },
+        { type: 'ran', label: 'Command' },
+        { type: 'edited', label: 'Edit' },
+        { type: 'read', label: 'Read' },
+        { type: 'deleted', label: 'Deleted' },
+        { type: 'plan', label: 'Plan' },
+        { type: 'user', label: 'Message' },
+        { type: 'completed', label: 'Completed' },
+        { type: 'agent-question', label: 'Question' },
+        { type: 'sub-agent', label: 'Sub-agent' },
       ];
 
-      cardTypes.forEach(({ type, icon }) => {
+      cardTypes.forEach(({ type, label }) => {
         render(() => (
           <ActivityCard type={type} title={`${type} title`} timestamp="10:00:00">
             <div>Content</div>
@@ -76,8 +78,10 @@ describe('M0.6: ActivityCard Component Tests', () => {
         // The header should contain the icon and type label (in fallback rendering without senderName)
         const card = screen.getByTestId('activity-card');
         const header = card.querySelector('header');
-        expect(header?.textContent).toContain(icon);
-        expect(header?.textContent).toContain(type);
+        expect(header?.querySelector(`svg[data-card-icon="${type}"]`)).toBeTruthy();
+        expect(screen.getByTestId('card-kind').textContent).toBe(label);
+        // No emoji kind icons: the header text is the label and the title only.
+        expect(header?.textContent).not.toMatch(/\p{Extended_Pictographic}/u);
 
         // Check data attribute
         expect(card.getAttribute('data-card-type')).toBe(type);
@@ -102,6 +106,8 @@ describe('M0.6: ActivityCard Component Tests', () => {
       const indicator = screen.getByTestId('dimmed-indicator');
       expect(indicator).toBeTruthy();
       expect(indicator.textContent).toContain('Forked');
+      // In the header row after the title, not laid over the kind label.
+      expect(card.querySelector('header')?.contains(indicator)).toBe(true);
     });
 
     it('does not apply dimmed styling when isDimmed is false', () => {
@@ -331,12 +337,12 @@ describe('M0.6: ActivityCard Component Tests', () => {
         ran: 'text-cyan-400',
         edited: 'text-green-400',
         read: 'text-blue-400',
-        deleted: 'text-red-400',
+        deleted: 'text-status-error-text',
         plan: 'text-yellow-400',
         user: 'text-orange-400',
-        completed: 'text-emerald-400',
+        completed: 'text-status-success-text',
         feedback: 'text-teal-400',
-        'agent-question': 'text-amber-400',
+        'agent-question': 'text-question-fg',
         'sub-agent': 'text-indigo-400',
         delegation: 'text-teal-400',
         orchestration: 'text-amber-400',

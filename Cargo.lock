@@ -1488,6 +1488,7 @@ dependencies = [
  "ah-macos-keychain",
  "ah-macos-launcher",
  "ah-manager-agent",
+ "ah-memory-guard",
  "ah-migrate",
  "ah-mux",
  "ah-mux-core",
@@ -3296,6 +3297,15 @@ dependencies = [
  "ah-mcp-egress",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ah-memory-guard"
+version = "0.6.17"
+dependencies = [
+ "libc",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -20860,7 +20870,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 [[package]]
 name = "vt100"
 version = "0.16.2"
-source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#bdca3e6f0502bed2cc3cf0e520e254c1ea84034e"
+source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#9a86ff9e45be3cf68e7b20f18f6c59362525d688"
 dependencies = [
  "itoa",
  "unicode-segmentation",

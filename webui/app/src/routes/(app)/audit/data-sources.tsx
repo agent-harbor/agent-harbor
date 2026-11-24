@@ -31,7 +31,7 @@ export default function DataSourceAuditPage(): JSX.Element {
   return (
     <main class="mx-auto max-w-5xl p-6" data-testid="data-source-audit">
       <Title>Data-source audit - Agent Harbor</Title>
-      <h1 class="text-lg font-semibold text-primary">Who read your history</h1>
+      <h1 class="text-xl font-semibold text-heading">Who read your history</h1>
       <p class="mt-1 text-sm text-secondary">
         Every read of your history, every step-up and every change to your step-up methods, newest
         first. The log is hash-chained, so an edited or removed record shows up as a broken chain.

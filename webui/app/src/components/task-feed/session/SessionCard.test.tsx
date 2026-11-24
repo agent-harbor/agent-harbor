@@ -479,7 +479,7 @@ describe('M7: Session Card Component Tests', () => {
       // literal height assertion is impossible. What IS checkable, and what actually
       // determines the height in a real browser, is that every row — blank padding row
       // or populated row — carries the SAME class set, and that the set contains the
-      // two classes that fix the box: `min-h-4` (16px floor) and `leading-4` (16px line
+      // two classes that fix the box: `min-h-5` (20px floor) and `leading-5` (20px line
       // box, overriding the card root's `leading-relaxed`). A regression that gives
       // populated rows different geometry than blank ones — the shape of the original
       // dancing-rows bug — changes one of these sets and fails here.
@@ -544,8 +544,8 @@ describe('M7: Session Card Component Tests', () => {
       // And the class set genuinely fixes the box. Without these two the rows are only
       // *consistently* unconstrained, which is not what the PRD asks for.
       for (const rowClasses of none.rows) {
-        expect(rowClasses.split(' ')).toContain('min-h-4');
-        expect(rowClasses.split(' ')).toContain('leading-4');
+        expect(rowClasses.split(' ')).toContain('min-h-5');
+        expect(rowClasses.split(' ')).toContain('leading-5');
       }
     });
 

@@ -38,7 +38,7 @@ function CoreUsageView() {
   return (
     <div class="space-y-6" data-testid="core-usage-view">
       <div>
-        <h1 class="text-2xl font-bold text-heading">Usage Statistics</h1>
+        <h1 class="text-xl font-semibold text-heading">Usage Statistics</h1>
         <p class="mt-1 text-sm text-secondary">
           Monitor your resource usage and quota consumption.
         </p>

@@ -61,6 +61,31 @@ function renderFrame(active: () => boolean = () => true) {
 }
 
 describe('the app frame and a page status bar', () => {
+  it('draws the inbox itself at its left edge on a page with no bar (no top-bar Prev/Next)', async () => {
+    const history = createMemoryHistory();
+    history.set({ value: '/settings' });
+    render(() => (
+      <StorybookProviders>
+        <FakeInboxProvider>
+          <MemoryRouter history={history}>
+            <Route
+              path="/settings"
+              component={() => (
+                <AppFrame>
+                  <div data-testid="page">Settings</div>
+                </AppFrame>
+              )}
+            />
+          </MemoryRouter>
+        </FakeInboxProvider>
+      </StorybookProviders>
+    ));
+    const own = await screen.findByTestId('app-footer-own-inbox');
+    expect(screen.getByTestId('app-footer-left').firstElementChild).toBe(own);
+    expect(own.contains(screen.getByTestId('input-required-trigger'))).toBe(true);
+    expect(screen.queryByTestId('inbox-prev')).toBeNull();
+  });
+
   it('puts the bell and the global shortcuts at the left, the hints right-aligned', async () => {
     renderFrame();
     const footer = await screen.findByTestId('app-footer');

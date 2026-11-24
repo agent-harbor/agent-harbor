@@ -242,6 +242,16 @@ const shortCommand = (item: FeedItem, max = 48) => {
 };
 
 /**
+ * A step as the summary names it: a command by its command line, any other
+ * call by its row title (`Searched … in src/`), never a bare path stub.
+ */
+const shortStep = (item: FeedItem, max = 48) => {
+  if (workKindOf(item) === 'command') return shortCommand(item, max);
+  const step = (item.title || commandOf(item)).split('\n')[0]!.trim();
+  return step.length > max ? `${step.slice(0, max - 1)}…` : step;
+};
+
+/**
  * The placeholder summary (FST-B-19): a short heading, one or two sentences
  * of outcome, a compact table of what changed and what ran (two rows or
  * more). LLM is in the entry's context menu (FST-B-27). Facts only — it never quotes
@@ -276,6 +286,8 @@ function summarize(entries: readonly FeedItem[]): string {
   const lastFailed = lastCommand !== undefined && callFailed(lastCommand);
   const names = [...files.keys()].map(baseName);
 
+  const failedCommands = commands.filter(callFailed).length;
+  // The table lists commands, so commands head the summary before reads.
   const heading =
     names.length > 0
       ? `Updated ${names.length <= 2 ? listOf(names) : plural(names.length, 'file')}`
@@ -283,10 +295,10 @@ function summarize(entries: readonly FeedItem[]): string {
         ? `\`${shortCommand(lastCommand, 32)}\` failed`
         : subagents.length > 0
           ? `Delegated: ${subagents[0]!.subagentName || subagents[0]!.subject || 'a search'}`
-          : reads.length > 0
-            ? `Looked into ${reads.length <= 2 ? listOf(reads) : plural(reads.length, 'file')}`
-            : commands.length > 0
-              ? `Ran ${plural(commands.length, 'command')}`
+          : commands.length > 0
+            ? `Ran ${plural(commands.length, 'command')}${failedCommands > 0 ? `, ${failedCommands} failed` : ''}`
+            : reads.length > 0
+              ? `Looked into ${reads.length <= 2 ? listOf(reads) : plural(reads.length, 'file')}`
               : 'Replied';
 
   const did: string[] = [];
@@ -304,7 +316,7 @@ function summarize(entries: readonly FeedItem[]): string {
   const outcome = lastFailed
     ? `The last command, \`${shortCommand(lastCommand, 40)}\`, failed — it needs a look.`
     : failed.length > 0
-      ? `${failed.length === 1 ? 'One step' : `${failed.length} steps`} failed on the way (\`${shortCommand(failed[0]!, 32)}\`) and the next run passed.`
+      ? `${failed.length === 1 ? 'One step' : `${failed.length} steps`} failed on the way (\`${shortStep(failed[0]!)}\`)${commands.length > 0 ? '; the last command passed.' : '.'}`
       : commands.length > 0
         ? commands.length === 1
           ? 'The command passed.'
@@ -314,16 +326,32 @@ function summarize(entries: readonly FeedItem[]): string {
     .filter(Boolean)
     .join(' ');
 
-  const rows: string[] = [];
-  for (const [path, f] of files) rows.push(`| \`${path}\` | +${f.added} −${f.removed} |`);
-  for (const c of commands.slice(-3)) {
-    const cmd = shortCommand(c).replace(/\|/g, '\\|');
-    rows.push(
-      `| \`${cmd}\` | ${callFailed(c) ? '✕ failed' : '✓ passed'} · ${seconds(c.durationMs)} |`,
-    );
-  }
+  // The table, at most six rows: every failed step first (the outcome
+  // names them), then the edited files (the heading names them), then the
+  // last commands that passed; files first, steps in call order. A failure
+  // is bold, which the feed draws in the error tone (activity-feed.css).
+  const MAX_ROWS = 6;
+  const failedRows = failed.slice(0, MAX_ROWS);
+  const fileEntries = [...files].slice(0, MAX_ROWS - failedRows.length);
+  const room = Math.min(3, MAX_ROWS - failedRows.length - fileEntries.length);
+  const passedRows = room > 0 ? commands.filter(c => !callFailed(c)).slice(-room) : [];
+  const stepRows = calls
+    .filter(c => failedRows.includes(c) || passedRows.includes(c))
+    .map(c => {
+      const step = shortStep(c).replace(/\|/g, '\\|');
+      const result = callFailed(c) ? '**✕ failed**' : '✓ passed';
+      const time = workKindOf(c) === 'command' ? ` · ${seconds(c.durationMs)}` : '';
+      return `| \`${step}\` | ${result}${time} |`;
+    });
+  const fileRows = fileEntries.map(([path, f]) => `| \`${path}\` | +${f.added} −${f.removed} |`);
+  const rows = [...fileRows, ...stepRows];
   const lines = [`### ${heading}`, '', paragraph, ''];
-  if (rows.length >= 2) lines.push('| Change | Result |', '| --- | --: |', ...rows.slice(0, 6));
+  if (rows.length >= 2)
+    lines.push(
+      stepRows.length > 0 ? '| Step | Result |' : '| File | Change |',
+      '| --- | --: |',
+      ...rows,
+    );
   // FST-B-27: LLM is in the entry's context menu, not a link in the summary.
   return lines.join('\n').trimEnd();
 }

@@ -23,6 +23,7 @@
  * goes (the inbox context in the app) is the caller's.
  */
 
+import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { Present } from '../../lib/Present';
 import { For, Show, createSignal, onCleanup, createUniqueId, type JSX } from 'solid-js';
 
@@ -198,7 +199,8 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
       <button
         ref={button}
         type="button"
-        class={`inline-flex ${props.compact ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded text-muted transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50`}
+        // The bar's trigger look: its pressed fill while the menu is open (POP-13).
+        class={`${barIconButtonClass({ size: props.compact ? 'sm' : 'md', on: open() })} disabled:opacity-50`}
         aria-label={light().label}
         title={`${light().label} (click to change)`}
         aria-haspopup="menu"
