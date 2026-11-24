@@ -67,10 +67,10 @@ export interface ChangedFilesPanelProps {
 }
 
 const STATUS_TONE: Record<string, string> = {
-  running: 'text-orange-400/80',
-  working: 'text-orange-400/80',
-  'waiting for review': 'text-amber-300',
-  landing: 'text-green-400',
+  running: 'text-[color-mix(in_oklab,var(--status-active)_62%,var(--text-primary))]',
+  working: 'text-[color-mix(in_oklab,var(--status-active)_62%,var(--text-primary))]',
+  'waiting for review': 'text-[color-mix(in_oklab,var(--status-warning)_62%,var(--text-primary))]',
+  landing: 'text-[color-mix(in_oklab,var(--status-success)_62%,var(--text-primary))]',
 };
 
 /** A file's status as the shared chip's letter (A / M / D / R), not a dot alone (RSB-29). */
@@ -158,7 +158,9 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
   const pinnedList = () => (
     <div class="flex min-h-0 flex-col border-b border-bdr @4xl:w-72 @4xl:flex-none @4xl:border-b-0 @4xl:border-r">
       <div class="flex items-center justify-between px-3 pt-2">
-        <span class="text-[10px] font-bold uppercase tracking-wide text-muted">Changed files</span>
+        <span class="text-[11px] font-semibold uppercase tracking-wide text-muted">
+          Changed files
+        </span>
         {pinButton()}
       </div>
       <ModifiedFiles
@@ -291,7 +293,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
               data-testid="changed-files-popup"
             >
               <div class="flex items-center justify-between border-b border-bdr px-3 py-1.5">
-                <span class="text-[10px] font-bold uppercase tracking-wide text-muted">
+                <span class="text-[11px] font-semibold uppercase tracking-wide text-muted">
                   Changed files
                 </span>
                 {pinButton()}

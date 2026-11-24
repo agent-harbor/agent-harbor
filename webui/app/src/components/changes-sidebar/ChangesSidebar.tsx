@@ -1060,10 +1060,8 @@ function FilesTab(props: {
                 commentDestination={props.commentDestination}
                 notice={
                   <Show when={wide(g.record).length > 0}>
-                    <div class="border-b border-bdr-subtle bg-amber-500/5 px-3 py-1">
-                      <div class="text-[10px] font-semibold uppercase text-amber-400">
-                        Wide blast radius
-                      </div>
+                    <div class="border-b border-bdr-subtle bg-[color-mix(in_oklab,var(--status-warning)_8%,transparent)] px-3 py-1.5">
+                      <span class="chip chip-warning">Wide blast radius</span>
                       <For each={wide(g.record)}>
                         {f => (
                           <div class="truncate font-mono text-[11px] text-secondary">{f.path}</div>
