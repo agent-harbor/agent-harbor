@@ -3763,6 +3763,12 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub muse_model: Option<String>,
 
+    /// Model to use specifically for ZCode (Z.ai) agent (overrides --model).
+    /// ZCode has no model flag; Agent Harbor selects it in the provider file
+    /// it writes for an `--llm-api` endpoint.
+    #[arg(long)]
+    pub zcode_model: Option<String>,
+
     /// Additional writable paths to bind mount
     #[arg(long)]
     pub mount_rw: Vec<PathBuf>,
@@ -8400,6 +8406,7 @@ impl AgentStartArgs {
             AgentSoftware::Gemini => self.gemini_model.clone().or_else(|| self.model.clone()),
             AgentSoftware::Grok => self.grok_model.clone().or_else(|| self.model.clone()),
             AgentSoftware::Muse => self.muse_model.clone().or_else(|| self.model.clone()),
+            AgentSoftware::Zcode => self.zcode_model.clone().or_else(|| self.model.clone()),
             _ => self.model.clone(),
         };
         model.unwrap_or_else(|| "default".to_string())
@@ -14601,6 +14608,10 @@ impl AgentStartArgs {
                 // muse-model takes precedence over model
                 self.muse_model.clone().or_else(|| self.model.clone())
             }
+            AgentSoftware::Zcode => {
+                // zcode-model takes precedence over model
+                self.zcode_model.clone().or_else(|| self.model.clone())
+            }
             AgentSoftware::AntiGravity => self.model.clone(),
             AgentSoftware::Acp => self.model.clone(),
             // For other agents, use the general model flag or None
@@ -17725,6 +17736,7 @@ impl AgentStartArgs {
                 &self.gemini_model,
                 &self.grok_model,
                 &self.muse_model,
+                &self.zcode_model,
                 &self.copilot_model,
             ]
             .iter()

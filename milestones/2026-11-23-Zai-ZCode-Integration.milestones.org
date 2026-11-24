@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 landed 2026-11-24 (96b45a5bb4) and M22 with it; M6 (ah zcode launcher, --zcode-model, tool profiles) next; M1 PoC findings are recorded in the spec (§ Measured behaviour).
+  :next_steps: M5 (96b45a5bb4), M22 and M6 (ah zcode, --zcode-model, the ZCode tool profile) landed 2026-11-24; next the remaining M1 captures with the CLI rebuilt on nixos-ci-bare-001, then M2/M4 and the M8 session watcher. M1 PoC findings are recorded in the spec (§ Measured behaviour).
   :last_updated: 2026-11-24
-  :current_milestone: M6
+  :current_milestone: M1
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard Z.ai's first-party agent ZCode (`zcode`) as a native AgentSoftware::Zcode adapter at tier-1 parity (no ACP; Native TUI path); repair the OpenCode zai-coding-plan mapping alongside.
@@ -119,7 +119,7 @@
     - [ ] Confirm the wire protocol of the built-in Z.ai provider and of the membership gateway — a custom =anthropic-messages= provider is confirmed (=POST <baseUrl>/v1/messages=); the built-in Z.ai provider and the membership gateway need an account
     - [X] Confirm the output mapping table (text/json/stream-json; initial prompt into the TUI) — measured; the TUI takes no initial prompt
     - [ ] Capture TUI output (ANSI) incl. the AskUserQuestion picker and approval prompts
-    - [ ] Capture request fixtures (=tools.json=) for =agent-requests/zcode/4.0.0/=
+    - [X] Capture request fixtures (=tools.json=) — =agent-requests/zcode/0.18.0/= (the CLI's own version of tag =v4.0.0=), captured in M6 from a rebuild on nixos-ci-bare-001
     - [ ] Dump the SQLite schema of a minimal session
     - [ ] Confirm user-scope hooks run without workspace trust; telemetry hosts contacted
 
@@ -206,20 +206,33 @@
 
 ** M6: CLI Integration and Direct Launcher
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M5
    :END:
 
 *** Deliverables
-    - [ ] =ah agent start --agent zcode=, =ah zcode=, =--zcode-model=, =SessionFileAgent::Zcode=
-    - [ ] =recording_env_vars_for_agent= and monitoring wrap
-    - [ ] =tool_profiles.rs= mapping for ZCode tool names (from M1 fixtures)
+    - [X] =ah agent start --agent zcode=, =ah zcode=, =--zcode-model= (=has_direct_launcher()= true; =ah review --agent zcode= launches through =ah zcode=; the task executor runs =ah zcode …=)
+    - [X] =recording_env_vars_for_agent= (=AH_ZCODE_BINARY=, =ZCODE_HTTP_PROXY=, =ZCODE_AGENT_CA_CERT=) and monitoring wrap (the default recorded wrap; ZCode's own MITM routes are M17)
+    - [X] =tool_profiles.rs= mapping for ZCode tool names: =ZCODE_TOOLS= from the captured =agent-requests/zcode/0.18.0/tools.json=; Claude Code's argument mapping restricted to the tools ZCode declares (no =Grep=/=Glob=/=Task=/=WebSearch=)
+    - Deviations: =SessionFileAgent::Zcode= moves to M8, because a session-file agent needs its watcher; =--zcode-model= applies only with an =--llm-api= endpoint (the adapter writes the model into the provider file it creates for that endpoint) and is otherwise reported as unapplied until M18 projects accounts.
 
 *** Verification
     - test_name: test_all_agent_launchers_exist
       description: ah zcode is registered alongside the other direct launchers
-      status: pending
-      file: crates/ah-cli/tests/launcher_recording.rs
+      status: passing
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
+    - test_name: launcher_zcode_basic_scenario
+      description: ah zcode --non-interactive runs the real CLI against the scenario LLM mock; the scripted Read runs, the reply is printed and recorded, the store lands in the managed home
+      status: passing
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
+    - test_name: test_zcode_agent_request_fixture_matches_tool_profile
+      description: The capture is redacted, tools.json is canonical, and ZCODE_TOOLS equals its first-party tools
+      status: passing
+      file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
+    - test_name: test_tool_profiles_zcode_maps_onto_its_declared_tools
+      description: Scenario events map onto ZCode's declared tools in Claude Code's shapes; undeclared targets have no mapping
+      status: passing
+      file: crates/llm-api-proxy/src/scenario/tool_profiles.rs
 
 ** M7: ACP Test Infrastructure
    :PROPERTIES:

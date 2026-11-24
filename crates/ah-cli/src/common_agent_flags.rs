@@ -205,6 +205,12 @@ pub struct CommonAgentFlags {
     #[arg(long = "muse-model")]
     pub muse_model: Option<String>,
 
+    /// Model to use specifically for ZCode (Z.ai) agent (overrides --model).
+    /// ZCode has no model flag; Agent Harbor selects it in the provider file
+    /// it writes for an `--llm-api` endpoint.
+    #[arg(long = "zcode-model")]
+    pub zcode_model: Option<String>,
+
     /// Launch the cloud-hosted variant of the agent (via browser automation).
     ///
     /// Supported by: Codex (cloud-codex), Copilot (cloud-copilot),
@@ -1092,6 +1098,7 @@ impl CommonAgentFlags {
             gemini_model: None,
             grok_model: self.grok_model,
             muse_model: self.muse_model,
+            zcode_model: self.zcode_model,
             mount_rw: self.mount_rw,
             overlay: Vec::new(),
             prompt: None, // Set by the caller (launcher macro or code.rs)
@@ -2501,6 +2508,7 @@ mod tests {
             manager_feed: None,
             grok_model: None,
             muse_model: None,
+            zcode_model: None,
             executor: None,
             requires: Vec::new(),
             server: None,
@@ -2846,6 +2854,49 @@ mod tests {
         assert!(
             args.sandbox,
             "ah muse inherits launcher semantics: sandbox on by default"
+        );
+        assert_eq!(args.sandbox_type, "local");
+    }
+
+    /// ZCode campaign M6: `--zcode-model` beats `--model` for `ah zcode`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zcode_model_flag_overrides_generic_model() {
+        let mut flags = default_flags();
+        flags.model = Some("generic-model".to_string());
+        flags.zcode_model = Some("glm-invented-model".to_string());
+        let args = flags.into_agent_start_args(AgentSoftware::Zcode).unwrap();
+        assert_eq!(args.agent, AgentSoftware::Zcode);
+        assert_eq!(args.zcode_model.as_deref(), Some("glm-invented-model"));
+        assert_eq!(args.model.as_deref(), Some("generic-model"));
+    }
+
+    /// ZCode removed its `acp` command, so `ah zcode --acp` is refused rather
+    /// than launching something else.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn acp_mode_zcode_returns_error() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let error = flags
+            .into_agent_start_args(AgentSoftware::Zcode)
+            .err()
+            .expect("ah zcode --acp must be refused")
+            .to_string();
+        assert!(
+            error.contains("--acp is not supported for ZCode (Z.ai)"),
+            "unexpected refusal: {error}"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn launcher_zcode_sandbox_on_by_default() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Zcode).unwrap();
+        assert!(
+            args.sandbox,
+            "ah zcode inherits launcher semantics: sandbox on by default"
         );
         assert_eq!(args.sandbox_type, "local");
     }
