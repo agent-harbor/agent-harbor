@@ -58,10 +58,8 @@ function EnhancedUsageContent() {
       when={orgId()}
       fallback={
         <div class="mx-auto max-w-5xl px-4 py-8" data-testid="usage-no-org">
-          <h1 class="font-mono text-2xl font-bold text-primary">Usage Statistics</h1>
-          <p class="mt-4 font-mono text-sm text-secondary">
-            You are not part of an organization yet.
-          </p>
+          <h1 class="text-xl font-semibold text-heading">Usage Statistics</h1>
+          <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
         </div>
       }
     >

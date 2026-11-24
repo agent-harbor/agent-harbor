@@ -134,11 +134,11 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       {/* Success Message */}
       <Show when={success()}>
         {ticket => (
-          <div class="rounded-lg border border-green-500/30 bg-green-900/20 p-6">
+          <div class="rounded-lg border border-status-success/40 bg-status-success/10 p-6">
             <div class="flex items-start">
-              <div class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-green-900/30">
+              <div class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-status-success/15">
                 <svg
-                  class="h-6 w-6 text-green-400"
+                  class="h-6 w-6 text-status-success-text"
                   fill="none"
                   stroke="currentColor"
                   viewBox="0 0 24 24"
@@ -152,12 +152,12 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 </svg>
               </div>
               <div class="ml-4 flex-1">
-                <h3 class="text-lg font-medium text-green-300">Ticket Submitted Successfully</h3>
-                <div class="mt-2 text-sm text-green-400">
+                <h3 class="text-lg font-medium text-heading">Ticket Submitted Successfully</h3>
+                <div class="mt-2 text-sm text-primary">
                   <p>{ticket().message}</p>
                   <p class="mt-2">
                     <strong>Ticket Number:</strong>{' '}
-                    <code class="rounded bg-green-900/30 px-1 py-0.5">
+                    <code class="rounded bg-status-success/15 px-1 py-0.5">
                       {ticket().ticket_number}
                     </code>
                   </p>
@@ -168,7 +168,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 <div class="mt-4">
                   <button
                     onClick={handleNewTicket}
-                    class="text-sm font-medium text-green-400 hover:text-green-300"
+                    class="text-sm font-medium text-status-success-text hover:underline"
                   >
                     Submit another ticket
                   </button>
@@ -182,13 +182,13 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/40 bg-status-error/10 p-4 text-sm text-primary"
           role="alert"
         >
           {error()}
           <button
             onClick={() => setError(null)}
-            class="ml-2 text-red-400 underline hover:text-red-300"
+            class="ml-2 text-status-error-text underline hover:underline"
           >
             Dismiss
           </button>
@@ -202,7 +202,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
             {/* Subject */}
             <div>
               <label for="subject" class="block text-sm font-medium text-primary">
-                Subject <span class="text-red-500">*</span>
+                Subject <span class="text-status-error-text">*</span>
               </label>
               <input
                 type="text"
@@ -292,7 +292,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
             {/* Description */}
             <div class="mt-6">
               <label for="description" class="block text-sm font-medium text-primary">
-                Description <span class="text-red-500">*</span>
+                Description <span class="text-status-error-text">*</span>
               </label>
               <textarea
                 id="description"

@@ -188,7 +188,7 @@ export default function CreateTenantPage() {
         {/* Error Message */}
         <Show when={error()}>
           <div
-            class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+            class="rounded-lg border border-status-error/40 bg-status-error/10 p-4 text-sm text-primary"
             role="alert"
           >
             {error()}
@@ -201,7 +201,7 @@ export default function CreateTenantPage() {
             {/* Name Field */}
             <div>
               <label for="name" class="block text-sm font-medium text-primary">
-                Organization Name <span class="text-red-500">*</span>
+                Organization Name <span class="text-status-error-text">*</span>
               </label>
               <input
                 type="text"
@@ -221,7 +221,7 @@ export default function CreateTenantPage() {
             {/* Slug Field */}
             <div>
               <label for="slug" class="block text-sm font-medium text-primary">
-                URL Slug <span class="text-red-500">*</span>
+                URL Slug <span class="text-status-error-text">*</span>
               </label>
               <input
                 type="text"
