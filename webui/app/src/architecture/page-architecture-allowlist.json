@@ -1,6 +1,5 @@
 {
   "route": [
-    "routes/(app)/analytics/sessions/[id].tsx",
     "routes/(app)/audit/data-sources.tsx",
     "routes/admin/customers/[orgId].tsx",
     "routes/admin/customers/index.tsx",

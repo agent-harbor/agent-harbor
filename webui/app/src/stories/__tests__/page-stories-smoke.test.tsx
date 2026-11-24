@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as marketplace from '../pages/Marketplace.stories';
 import * as plan from '../pages/Plan.stories';
 import * as scheduledTasks from '../pages/ScheduledTasks.stories';
+import * as sessionAnalytics from '../pages/SessionAnalytics.stories';
 import * as sharedSession from '../pages/SharedSession.stories';
 
 afterEach(() => {
@@ -37,6 +38,11 @@ const files: [string, Record<string, unknown>, string][] = [
     'scheduled tasks',
     scheduledTasks,
     '[data-testid="scheduled-tasks-list"], [data-testid="scheduled-task-detail"]',
+  ],
+  [
+    'session analytics',
+    sessionAnalytics,
+    '[data-testid="analytics-screen"], [data-testid="session-analytics-loading"]',
   ],
   [
     'shared session',

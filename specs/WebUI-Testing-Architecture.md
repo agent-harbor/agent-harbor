@@ -292,7 +292,10 @@ given its services through `useOrgChartPageServices`), Marketplace
 (`createPlanPageVM`; its one service, task creation, comes through
 `usePlanTaskCreation`), Scheduled Tasks (`createScheduledTasksPageVM` for
 the list, `createScheduledTaskPageVM` for one task, over
-`stand-ins/scheduled-tasks.ts`) and the read-only shared-session page
+`stand-ins/scheduled-tasks.ts`), Session Analytics
+(`createSessionAnalyticsPageVM`, the scope tiers over
+`createStandInSessionAnalyticsServices` in `stand-ins/analytics.ts`) and the
+read-only shared-session page
 (`createSharedSessionPageVM`: the session stream and the recording boundary,
 over `stand-ins/shared-session.ts`); each has a `services.ts`, a
 `live-services.ts` and a `services-context.tsx` through which a route gets
