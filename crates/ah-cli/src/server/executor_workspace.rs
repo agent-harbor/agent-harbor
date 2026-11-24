@@ -378,8 +378,8 @@ pub fn host_configuration() -> serde_json::Value {
             tracing::error!(
                 component = "executor-workspace",
                 error = %format!("{error:#}"),
-                "could not load the host configuration; enrollment.workspace-roots and the \
-                 guest-session runtime's keys read as unset"
+                "could not load the host configuration; enrollment.workspace-roots, the \
+                 guest-session runtime's keys and network.quic-handshake-timeout read as unset"
             );
             serde_json::Value::Null
         }
