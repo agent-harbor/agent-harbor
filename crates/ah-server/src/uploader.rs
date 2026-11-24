@@ -710,6 +710,17 @@ pub fn read_acknowledged_offset(recordings_dir: &std::path::Path, session_id: &s
     read_marker(&path).unwrap_or(0)
 }
 
+/// Whether the M10 upload server holds `session_id`: its upload marker
+/// exists, which the uploader writes when the server first acknowledges a
+/// batch of the session's records. The periodic badge detector delivers a
+/// request's merge observation to the `--remote-server` only when it holds
+/// one of the request's sessions (`specs/Public-Telemetry-Badges.md` §2
+/// item 2, D6).
+pub fn server_holds_session(recordings_dir: &std::path::Path, session_id: &str) -> bool {
+    ah_rest_server::ahr_events::is_safe_session_id_component(session_id)
+        && read_marker(&marker_path_for(recordings_dir, session_id)).is_some()
+}
+
 /// Initialize the uploader's per-session in-memory state from the
 /// on-disk `.uploaded` marker. The producer side calls this when
 /// adopting a partially-uploaded session after daemon restart.

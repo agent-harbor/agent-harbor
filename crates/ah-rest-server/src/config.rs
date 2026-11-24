@@ -1213,6 +1213,16 @@ pub struct ServerConfig {
     /// blob-less mirrors) and the section of the user's own configuration.
     pub repository_fetcher: ah_repository_fetcher::FetcherConfig,
 
+    /// `[badges]`: the periodic badge merge detector's cadence and lookback
+    /// (`specs/Configuration.md` § "`[badges]` Section", badge M6, D7). The
+    /// default is the built-in one (one minute, 90 days), with the section of
+    /// the server's TOML file laid over it ([`Self::load_toml_file`]); the
+    /// per-user daemon and `ah server start` lay the section of the user's
+    /// own configuration over it instead. `None` when that section was
+    /// refused: the detector does not start, and the rest of the server
+    /// runs.
+    pub badge_merge_detector: Option<crate::badge_periodic_merge::DetectorSettings>,
+
     /// `[named-starting-points]`: keep the named starting points of enrolled
     /// workspaces prepared and current on this server
     /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
@@ -1665,6 +1675,7 @@ impl Default for ServerConfig {
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
+            badge_merge_detector: Some(Default::default()),
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
@@ -2484,6 +2495,12 @@ pub struct TomlConfig {
     #[serde(default, rename = "repository-fetcher")]
     pub repository_fetcher: Option<ah_config_types::repository_fetcher::RepositoryFetcherConfig>,
 
+    /// `[badges]`: the periodic badge merge detector
+    /// (`specs/Configuration.md` § "`[badges]` Section"), the section type the
+    /// daemon's configuration uses too, unknown keys refused.
+    #[serde(default)]
+    pub badges: Option<ah_config_types::badges::BadgesConfig>,
+
     /// `[named-starting-points]`: named starting-point maintenance.
     #[serde(default, rename = "named-starting-points")]
     pub named_starting_points: Option<TomlNamedStartingPointsConfig>,
@@ -3165,6 +3182,23 @@ impl ServerConfig {
                     &settings,
                 )
                 .map_err(invalid)?;
+        }
+        // `[badges]`: a malformed or out-of-range entry stops the server, as
+        // for `[repository-fetcher]` (`specs/Configuration.md` § "`[badges]`
+        // Section", "Refusal").
+        if let Some(section) = &toml_config.badges {
+            let settings = section.validate().map_err(|error| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key: error.key,
+                message: error.message,
+            })?;
+            config.badge_merge_detector = Some(
+                config
+                    .badge_merge_detector
+                    .clone()
+                    .unwrap_or_default()
+                    .with_badges_settings(&settings),
+            );
         }
         crate::repository_fetcher::check_repository_fetcher_deployment(
             &config.repository_fetcher,
