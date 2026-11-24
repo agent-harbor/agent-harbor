@@ -518,7 +518,7 @@ export default function PortalAccountLimitsPage() {
       <Title>Account limits - Agent Harbor Portal</Title>
       <div class="space-y-6" data-testid="account-limits-page">
         <div>
-          <h1 class="text-2xl font-bold text-heading">Account limits</h1>
+          <h1 class="text-xl font-semibold text-heading">Account limits</h1>
           <p class="mt-1 text-sm text-secondary">
             Usage-limit windows, reset times and credential expiry for every agent account.
           </p>

@@ -1,0 +1,46 @@
+#+TITLE: Badge attribution's Git commands have no deadline, and can hold the wrapper's exit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor @ 3576914f62c (origin/agents)
+  :area: crates/ah-badge-attribution/src/git.rs, crates/ah-agents/src/command_trace_bridge.rs
+  :END:
+
+* Observed
+
+  Found by the AH-EXIT-HANG audit of the wrapper's exit path, by reading the
+  code; not reproduced.
+
+  - =ah_badge_attribution::git::run= waits for Git with
+    =reliable_wait_with_output= and no deadline (=git.rs= ~line 144). So do
+    the =patch_ids= and =diff_patch_id= pipelines, through =diff.wait()= (~lines
+    604-640 and 770-805). The session Git capture's own commands use
+    =ah_local_db::session_git_state::git_output=, which kills Git after 30 s.
+  - The command-trace bridge runs badge attribution jobs on Tokio's blocking
+    pool (=command_trace_bridge.rs= =BadgeAttribution::observe=). At shutdown it
+    waits for them only =BADGE_JOBS_SHUTDOWN_GRACE= (10 s) and then drops the
+    handles. Dropping a handle does not stop blocking-pool work, and
+    =crates/ah-cli/src/main.rs= dropped the runtime without =shutdown_timeout=,
+    which waits for every blocking task. A Git command that never returned
+    (a hung filesystem, for example) therefore held the wrapper's exit with
+    no bound. The AH-EXIT-HANG fix bounds that shutdown at 60 s
+    (=RUNTIME_SHUTDOWN_BOUND=). The exit is therefore bounded, but such a
+    command still costs the operator those 60 s, and its attribution is lost.
+  - The same commands run inside the session's end finalization
+    (=Inspection::badge_attribution= and =badge_merge_observations=).
+    SESSEND-AREQ1 stops those between repositories, but not inside a single
+    Git command.
+
+* Expected
+
+  specs/CLI/session.md SESSEND-AREQ1 (operator requirement, 2026-11-23): every
+  wait on every step of exit and finalization has a bound. "Bounded exit"
+  records this gap.
+
+* Next step
+
+  Give =ah_badge_attribution::git= commands a deadline, as =git_output= has:
+  kill the child when the deadline passes. It is still unreaped, so it still
+  owns its pid. Then remove the exception from "Bounded exit", § "Stopping".

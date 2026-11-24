@@ -50,9 +50,10 @@ export interface ConfigureCredentialsWizardProps {
 }
 
 function statusTone(status: WizardCredentialStatus): string {
-  if (status.kind === 'reported') return status.ready ? 'text-emerald-400' : 'text-red-400';
+  if (status.kind === 'reported')
+    return status.ready ? 'text-status-success-text' : 'text-status-error-text';
   if (status.kind === 'checking') return 'text-muted';
-  return 'text-amber-400';
+  return 'text-status-warning-text';
 }
 
 function StepView(props: { step: WizardStep; connector: string; copy: CopyText }) {
@@ -89,7 +90,7 @@ function StepView(props: { step: WizardStep; connector: string; copy: CopyText }
         <span
           class={`rounded-full px-2 py-0.5 text-[11px] ${
             step().role === 'executor'
-              ? 'bg-amber-400/15 text-amber-400'
+              ? 'bg-status-warning/10 text-primary'
               : 'bg-surface-hover text-secondary'
           }`}
           data-testid={`${testId()}-role`}
@@ -190,7 +191,7 @@ export function ConfigureCredentialsWizard(props: ConfigureCredentialsWizardProp
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            class="rounded bg-cyan-500/20 px-2 py-1 text-xs text-cyan-300 hover:bg-cyan-500/30 focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:opacity-50"
+            class="btn btn-secondary btn-sm"
             disabled={props.rechecking}
             onClick={() => props.onRecheck()}
             data-testid={`configure-credentials-recheck-${props.card.name}`}

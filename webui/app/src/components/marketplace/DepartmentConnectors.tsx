@@ -98,8 +98,8 @@ const BADGE_CLASS: Record<CredentialHealthBadge, string> = {
 function CredentialHealthView(props: {
   name: string;
   health: CredentialHealth | undefined;
-  /** How many executor credentials the manifest declares (the status reports none). */
-  executorCredentials: number;
+  /** The executor credentials the catalog declares, by name. */
+  executorCredentials: string[];
 }) {
   const badge = () => (props.health?.kind === 'badge' ? props.health.badge : undefined);
   const reason = () => (props.health?.kind === 'unavailable' ? props.health.reason : undefined);
@@ -107,21 +107,31 @@ function CredentialHealthView(props: {
     props.health?.kind === 'badge' || props.health?.kind === 'unavailable'
       ? props.health.credentials
       : [];
+  // A server from before `role` reports session credentials only: the
+  // executor credentials the catalog declares and its answer omits.
+  const unreported = () =>
+    props.health?.kind === 'badge'
+      ? props.executorCredentials.filter(
+          name => !rows().some(row => row.role === 'executor' && row.name === name),
+        )
+      : [];
   return (
     <div class="mt-2 text-xs" data-testid={`credential-health-${props.name}`}>
       <Show when={props.health === undefined || props.health.kind === 'loading'}>
         <span class="text-muted">Checking credentials…</span>
       </Show>
-      {/* The status lists session credentials only, so an empty answer is
-          "nothing to set up" only when no executor credential is declared
-          either (QuickBooks, operator option 4, declares only one). */}
-      <Show when={props.health?.kind === 'none-declared' && props.executorCredentials === 0}>
+      {/* A current server lists the executor credentials too, so an empty
+          answer is "nothing to set up". A server from before `role` lists
+          session credentials only: a connector with only executor
+          credentials (QuickBooks, operator option 4) then still has some to
+          seal. */}
+      <Show when={props.health?.kind === 'none-declared' && props.executorCredentials.length === 0}>
         <span class="text-muted">No credentials needed</span>
       </Show>
-      <Show when={props.health?.kind === 'none-declared' && props.executorCredentials > 0}>
+      <Show when={props.health?.kind === 'none-declared' && props.executorCredentials.length > 0}>
         <span class="text-muted" data-testid={`credential-executor-only-${props.name}`}>
-          No session credentials; executor credentials to seal (status not reported): see Configure
-          Credentials
+          No session credentials; executor credentials to seal (this server does not report their
+          status): see Configure Credentials
         </span>
       </Show>
       <Show when={badge()}>
@@ -146,7 +156,7 @@ function CredentialHealthView(props: {
           <For each={rows()}>
             {row => (
               <li>
-                {row.name} ({row.kind}): {row.state}
+                {row.name} ({row.kind}, {row.role}): {row.state}
                 <Show when={row.service}>{service => <span> · service {service()}</span>}</Show>
                 <Show when={row.expiresAt}>
                   {expiry => <span> · token expires {expiry()}</span>}
@@ -161,6 +171,15 @@ function CredentialHealthView(props: {
             )}
           </For>
         </ul>
+      </Show>
+      <Show when={unreported().length > 0}>
+        <p
+          class="mt-1 text-[11px] text-amber-400"
+          data-testid={`credential-executor-unreported-${props.name}`}
+        >
+          This server does not report the executor credentials ({unreported().join(', ')}): see
+          Configure Credentials
+        </p>
       </Show>
     </div>
   );
@@ -211,11 +230,11 @@ function ConnectorCardView(props: {
       <CredentialHealthView
         name={card().name}
         health={health.latest}
-        executorCredentials={card().executorCredentials.length}
+        executorCredentials={card().executorCredentials.map(credential => credential.name)}
       />
       <button
         type="button"
-        class="mt-2 rounded border border-cyan-400/40 px-2 py-1 text-xs text-cyan-300 hover:bg-cyan-500/10 focus-visible:ring-2 focus-visible:ring-cyan-400"
+        class="btn btn-secondary btn-sm mt-2"
         aria-expanded={wizardOpen()}
         aria-controls={`configure-credentials-${card().name}`}
         onClick={() => setWizardOpen(open => !open)}

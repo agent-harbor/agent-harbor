@@ -21,18 +21,24 @@
  *
  * M5: Also displays token usage from TurnComplete events when a session
  * is being viewed. Shows "Context: X%" with color coding:
- * - Green (text-green-400): 0-79% (low usage)
- * - Yellow (text-yellow-400): 80-94% (approaching limit)
- * - Red (text-red-400): 95-100% (near/at limit)
+ * - success (green): 0-79% (low usage)
+ * - warning (orange): 80-94% (approaching limit)
+ * - error (red): 95-100% (near/at limit)
  * Token details (input/output breakdown) are shown in a title tooltip on hover.
  */
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import {
+  anchoredPopupPosition,
+  anchoredPopupStyle,
+  followAnchor,
+  type AnchoredPopupPosition,
+} from '@agent-harbor/webui-shared/lib/popup-position';
 import { useLocation } from '@solidjs/router';
 
-import { useDrafts } from '../../contexts/DraftContext';
+import { BLANK_DRAFT, useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
 import { useTokenUsageContext } from '../../contexts/TokenUsageContext';
-import { keyLabel } from '../common/InboxNavigation';
+import { StatusBarInbox, keyLabel } from '../common/InboxNavigation';
 import { verbosityKeyLabel } from '../task-details/VerbosityControl';
 import {
   ShortcutButton,
@@ -92,18 +98,28 @@ export const Footer = (props: FooterProps = {}) => {
       console.log('[Footer] New Task button clicked');
     }
 
-    const created = await createDraft({
-      prompt: '',
-      repo: { mode: 'none' },
-      agents: [],
-      runtime: { type: 'local' },
-      delivery: { mode: 'patch' },
-    });
+    const created = await createDraft(BLANK_DRAFT);
 
     if (!import.meta.env.PROD) {
       console.log('[Footer] Draft creation result:', created);
     }
   };
+
+  // The panel opens above its trigger (or the bar, when the trigger is
+  // hidden at this width), 448 px wide (POP-7, POP-11).
+  const [helpPosition, setHelpPosition] = createSignal<AnchoredPopupPosition>();
+  const helpAnchor = () =>
+    helpButton && helpButton.getClientRects().length > 0 ? helpButton : footer;
+  createEffect(() => {
+    if (!helpOpen()) return;
+    const placeHelp = () => {
+      const anchor = helpAnchor();
+      if (anchor)
+        setHelpPosition(anchoredPopupPosition(anchor, 448, { side: 'above', bar: footer }));
+    };
+    placeHelp();
+    onCleanup(followAnchor(helpAnchor, placeHelp));
+  });
 
   const closeHelp = (restoreFocus: boolean) => {
     setHelpOpen(false);
@@ -347,7 +363,7 @@ export const Footer = (props: FooterProps = {}) => {
    *
    * Thresholds (from M5 spec):
    * - low (0-79%):    green — safe usage
-   * - medium (80-94%): yellow — approaching limit
+   * - medium (80-94%): orange — approaching limit
    * - high (95-100%):  red — near/at limit
    */
   const tokenUsageColorClass = createMemo(() => {
@@ -356,12 +372,12 @@ export const Footer = (props: FooterProps = {}) => {
 
     switch (usage.usageLevel) {
       case 'high':
-        return 'text-status-error';
+        return 'text-status-error-text';
       case 'medium':
-        return 'text-status-warning';
+        return 'text-status-warning-text';
       case 'low':
       default:
-        return 'text-status-success';
+        return 'text-status-success-text';
     }
   });
 
@@ -378,13 +394,26 @@ export const Footer = (props: FooterProps = {}) => {
       data-page-bar={props.pageBar ? '' : undefined}
     >
       {/* Left: the global group. The inbox (the bell and Next in inbox) is the
-          page's bar's; it stays to the last as the window narrows. */}
+          page's bar's, or the footer's own on a page with no bar; it stays to
+          the last as the window narrows. */}
       <div
         role="toolbar"
         aria-label="Global shortcuts"
         class="flex h-full min-w-0 flex-none items-center gap-3"
         data-testid="app-footer-left"
       >
+        {/* A page with no bar of its own (Settings, Arena, Leaderboard...)
+            still has the inbox here, at the same place as on every other
+            page: no top bar carries inbox controls (one inbox, in the status
+            bar, on every page). */}
+        <Show when={!props.pageBar}>
+          <div
+            class="flex h-full flex-none items-center font-sans text-[11px]"
+            data-testid="app-footer-own-inbox"
+          >
+            <StatusBarInbox />
+          </div>
+        </Show>
         <div
           ref={element => props.inboxSlotRef?.(element)}
           class="flex h-full flex-none items-center font-sans empty:hidden"
@@ -397,6 +426,7 @@ export const Footer = (props: FooterProps = {}) => {
         <ShortcutButton
           shortcut={allShortcuts}
           display={props.pageBar ? 'hidden sm:inline-flex' : 'inline-flex'}
+          on={helpOpen()}
           ref={element => (helpButton = element)}
         />
         <div
@@ -444,30 +474,39 @@ export const Footer = (props: FooterProps = {}) => {
       <Show when={helpOpen()}>
         <div
           ref={helpPanel}
-          class="popup-surface fixed bottom-9 left-2 z-50 max-h-[calc(100vh-3rem)] w-[22rem] max-w-[calc(100vw-1rem)] overflow-auto p-2 font-sans"
+          class="popup-surface fixed z-50 flex flex-col overflow-hidden"
+          style={helpPosition() ? anchoredPopupStyle(helpPosition()!) : undefined}
           role="dialog"
           aria-label="All shortcuts"
           data-testid="shortcut-help"
         >
-          <For each={helpGroups()}>
-            {group => (
-              <section class="py-1">
-                <h3 class="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-                  {group.title}
-                </h3>
-                <dl class="grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1 px-2 text-xs">
-                  <For each={group.rows}>
-                    {row => (
-                      <>
-                        <dt class="font-mono font-bold text-secondary">{row.keys}</dt>
-                        <dd class="text-primary">{row.label}</dd>
-                      </>
-                    )}
-                  </For>
-                </dl>
-              </section>
-            )}
-          </For>
+          {/* One grid for every group (subgrid), so the key column is as wide
+              as the widest key and the labels line up across groups; a label
+              wraps rather than running past the edge. The body scrolls with
+              a fade while rows are below (.popup-scroll). */}
+          <div class="popup-scroll popup-list grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4">
+            <For each={helpGroups()}>
+              {group => (
+                <section class="col-span-2 grid grid-cols-subgrid">
+                  <h3 class="popup-section-label col-span-2">{group.title}</h3>
+                  <dl class="col-span-2 grid grid-cols-subgrid items-baseline pb-1 pl-2.5 pr-3">
+                    <For each={group.rows}>
+                      {row => (
+                        <>
+                          <dt class="py-1">
+                            <kbd class="kbd">{row.keys}</kbd>
+                          </dt>
+                          <dd class="min-w-0 py-1 text-[13px] leading-[1.35] text-primary [overflow-wrap:anywhere]">
+                            {row.label}
+                          </dd>
+                        </>
+                      )}
+                    </For>
+                  </dl>
+                </section>
+              )}
+            </For>
+          </div>
         </div>
       </Show>
     </footer>

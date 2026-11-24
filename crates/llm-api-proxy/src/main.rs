@@ -2299,6 +2299,9 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         "serve-remote injects credentials from this host's registry"
     );
     let first_public_name = args.public_names.first().cloned();
+    // LRC-AREQ1: the usage feed keeps what the hub has not taken in this
+    // directory while the hub is down, so a restart keeps it too.
+    let usage_backlog_dir = state_dir.clone();
     let server = RemoteProxyServer::bind(RemoteProxyConfig {
         listen_addr: args.listen,
         state_dir,
@@ -2365,9 +2368,17 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         // LRC-AREQ1: the usage record of every request it serves goes to the
         // same server, which forwards it on the session's event stream; the
         // service token needs the `llm-usage:write` scope for them.
-        server.set_usage_sink(llm_api_proxy::remote::UsageForwarder::start(
+        // What the hub does not take waits in a bounded backlog, kept in the
+        // state directory during an outage (REST-Service/API.md, "The
+        // proxy's backlog", "Kept across a restart").
+        server.set_usage_sink(llm_api_proxy::remote::UsageForwarder::start_configured(
             client.clone(),
-            llm_api_proxy::remote::usage_feed::USAGE_QUEUE_CAPACITY,
+            llm_api_proxy::remote::UsageFeedConfig {
+                state_dir: Some(usage_backlog_dir),
+                ..llm_api_proxy::remote::UsageFeedConfig::new(
+                    llm_api_proxy::remote::usage_feed::USAGE_QUEUE_CAPACITY,
+                )
+            },
         ));
         // LRC-AREQ4: the latest request bodies of each capture session stay in
         // this process's memory, and the hub's asks for a session's context
@@ -5826,6 +5837,12 @@ async fn run_proxy_server(
         guard.set_exchange_monitors(monitors);
     }
 
+    // `llm_proxy_request_completed` / `llm_proxy_upstream_failed`: each
+    // request is logged once its handler has chosen the client's status.
+    let app = app.layer(axum::middleware::from_fn(
+        llm_api_proxy::request_log::log_request_outcomes,
+    ));
+
     // HD-AREQ5 and HD-AREQ2: observe every exchange — capture it, redacted,
     // for the session's AHR file, and watch for the session going silent.
     let monitors = proxy.read().await.exchange_monitors().clone();
@@ -6182,6 +6199,9 @@ async fn run_test_server(
         request_log_path.as_deref(),
         &notification_event_tx,
     );
+    let app = app.layer(axum::middleware::from_fn(
+        llm_api_proxy::request_log::log_request_outcomes,
+    ));
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
@@ -12987,6 +13007,7 @@ timeline:
                 response_body_bytes: 34,
                 timing: llm_api_proxy::mitm::RequestTiming::default(),
                 usage_headers: Default::default(),
+                local_answer: false,
             })
             .expect("capture receiver must be live");
 

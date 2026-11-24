@@ -11,6 +11,7 @@
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import type { MilestoneProgressResponse } from '~/lib/api';
 import { MilestoneProgressBar, MilestoneDetailView } from './MilestoneProgress';
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
 
 // =============================================================================
 // Mock Data Fixtures
@@ -192,6 +193,13 @@ const blockedMilestoneResponse: MilestoneProgressResponse = {
 // Progress Bar Stories
 // =============================================================================
 
+/**
+ * The one card the bar and the list sit in: a session card's surface (the
+ * shared card surface, white in light with its rows as sections), not the
+ * grey `--surface-card` that read as an inverted layer on a light page.
+ */
+const CARD = `w-96 rounded-lg border p-4 ${SESSION_CARD_SURFACE}`;
+
 export default {
   title: 'Components/TaskDetails/MilestoneProgressBar',
   component: MilestoneProgressBar,
@@ -202,17 +210,11 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="w-80 bg-[#0d1117] p-4 rounded-xl border border-gray-800">
+      <div class={CARD}>
         <Story />
       </div>
     ),
   ],
-
-  globals: {
-    backgrounds: {
-      value: 'dark',
-    },
-  },
 } satisfies Meta<typeof MilestoneProgressBar>;
 
 type BarStory = StoryObj<typeof MilestoneProgressBar>;
@@ -257,46 +259,26 @@ export const BlockedMilestone: BarStory = {
 // =============================================================================
 
 export const DetailEmpty: StoryObj<typeof MilestoneDetailView> = {
-  render: () => (
-    <div class="w-96 bg-[#0d1117] p-4 rounded-xl border border-gray-800">
-      <MilestoneDetailView data={emptyResponse} />
-    </div>
-  ),
+  render: () => <MilestoneDetailView data={emptyResponse} />,
   name: 'Detail: Empty',
 };
 
 export const DetailSingleMilestone: StoryObj<typeof MilestoneDetailView> = {
-  render: () => (
-    <div class="w-96 bg-[#0d1117] p-4 rounded-xl border border-gray-800">
-      <MilestoneDetailView data={singleMilestoneResponse} />
-    </div>
-  ),
+  render: () => <MilestoneDetailView data={singleMilestoneResponse} />,
   name: 'Detail: Single Milestone',
 };
 
 export const DetailPartialProgress: StoryObj<typeof MilestoneDetailView> = {
-  render: () => (
-    <div class="w-96 bg-[#0d1117] p-4 rounded-xl border border-gray-800">
-      <MilestoneDetailView data={partialProgressResponse} />
-    </div>
-  ),
+  render: () => <MilestoneDetailView data={partialProgressResponse} />,
   name: 'Detail: Partial Progress',
 };
 
 export const DetailFullyCompleted: StoryObj<typeof MilestoneDetailView> = {
-  render: () => (
-    <div class="w-96 bg-[#0d1117] p-4 rounded-xl border border-gray-800">
-      <MilestoneDetailView data={fullyCompletedResponse} />
-    </div>
-  ),
+  render: () => <MilestoneDetailView data={fullyCompletedResponse} />,
   name: 'Detail: Fully Completed',
 };
 
 export const DetailBlockedMilestone: StoryObj<typeof MilestoneDetailView> = {
-  render: () => (
-    <div class="w-96 bg-[#0d1117] p-4 rounded-xl border border-gray-800">
-      <MilestoneDetailView data={blockedMilestoneResponse} />
-    </div>
-  ),
+  render: () => <MilestoneDetailView data={blockedMilestoneResponse} />,
   name: 'Detail: Blocked Milestone',
 };

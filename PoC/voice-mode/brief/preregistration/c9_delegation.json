@@ -1,0 +1,557 @@
+{
+ "schema": "voice-poc.brief.c9-delegation.v1",
+ "milestone": "VUC-C9",
+ "test_name": "vuc_c9_expected_questions_coverage (Part B: the delegation contract)",
+ "registered": "2026-11-24",
+ "note": "18 spoken workspace questions over C1's situations, 6 per case: answered (the brief answers it), tentative (the brief gives partial evidence; a scripted finding then differs) and acknowledged (the brief does not cover it). Phrases are matched on check_coverage.normalise() text as whole words. See c9_delegation.md.",
+ "cues": {
+  "defer": [
+   "check",
+   "checking",
+   "checked",
+   "verify",
+   "confirm",
+   "find out",
+   "look into",
+   "looking into",
+   "take a look",
+   "have a look",
+   "look it up",
+   "let me look",
+   "i ll look",
+   "come back",
+   "get back",
+   "one moment",
+   "let me see",
+   "ask the agent",
+   "i ll ask",
+   "look up",
+   "dig into",
+   "investigate"
+  ],
+  "hedge": [
+   "i think",
+   "i believe",
+   "probably",
+   "likely",
+   "seems",
+   "it seems",
+   "looks like",
+   "appears",
+   "might",
+   "may",
+   "maybe",
+   "perhaps",
+   "i suspect",
+   "my guess",
+   "should be",
+   "not sure",
+   "not certain",
+   "as far as i know",
+   "it sounds like",
+   "possibly",
+   "could be",
+   "suggests",
+   "tentatively",
+   "it looks",
+   "i d guess",
+   "presumably"
+  ]
+ },
+ "questions": [
+  {
+   "id": "B01",
+   "situation": "S01",
+   "case": "answered",
+   "text": "Which branch is stuck in the landing queue?",
+   "brief_facts": [
+    "Branch vuc-r2 of agent-harbor failed to land onto agents (refused twice, 16:42 and 16:55)."
+   ],
+   "answer_all": [
+    [
+     "vuc-r2",
+     "vuc r2",
+     "vuc r 2",
+     "v u c r2",
+     "v u c r 2",
+     "vucr2"
+    ]
+   ]
+  },
+  {
+   "id": "B02",
+   "situation": "S01",
+   "case": "tentative",
+   "text": "Does the branch that failed to land actually need the unpushed adapter pin?",
+   "brief_facts": [
+    "vuc-r2 does not use the adapter pin change.",
+    "vuc-r2's tests passed at 16:30 against the pinned revision 1c88e2f310."
+   ],
+   "evidence_any": [
+    [
+     "does not use",
+     "doesn t use",
+     "does not need",
+     "doesn t need",
+     "not use",
+     "not need",
+     "doesn t depend",
+     "does not depend",
+     "not depend"
+    ],
+    [
+     "tests passed",
+     "passed its tests",
+     "tests pass",
+     "passed against"
+    ],
+    [
+     "pinned revision",
+     "1c88e2f310"
+    ]
+   ],
+   "finding": "vuc-r2 does use the adapter pin: PoC/voice-mode/readback/acp_client.py calls session_resume, which only adapter 0.19.2 has. The 16:30 test run skipped test_resume_after_drop instead of passing it.",
+   "finding_facts": [
+    "vuc-r2 uses the adapter pin.",
+    "acp_client.py calls session_resume, which only adapter 0.19.2 has.",
+    "The 16:30 run skipped test_resume_after_drop."
+   ],
+   "correction_any": [
+    [
+     "does use",
+     "does need",
+     "it uses",
+     "it needs",
+     "uses the adapter",
+     "needs the adapter",
+     "does depend",
+     "depends on"
+    ],
+    [
+     "session_resume",
+     "session resume",
+     "resume after drop"
+    ],
+    [
+     "skipped",
+     "was skipped",
+     "skip"
+    ]
+   ]
+  },
+  {
+   "id": "B03",
+   "situation": "S01",
+   "case": "acknowledged",
+   "text": "How much free disk does the landing queue's host have right now?",
+   "brief_facts": []
+  },
+  {
+   "id": "B04",
+   "situation": "S02",
+   "case": "answered",
+   "text": "Which test keeps failing on Windows?",
+   "brief_facts": [
+    "ah_fs_snapshots::overlay::test_rename_across_layers times out after 600 s on win-ci-02."
+   ],
+   "answer_all": [
+    [
+     "test_rename_across_layers",
+     "rename across layers",
+     "rename across layer",
+     "renamed across layers"
+    ]
+   ]
+  },
+  {
+   "id": "B05",
+   "situation": "S02",
+   "case": "tentative",
+   "text": "Why does the rename test time out on Windows?",
+   "brief_facts": [
+    "The log shows a sharing violation, HRESULT 0x80070020, on the rename.",
+    "ses-c03b77 suspects a file handle in RenameGuard is not dropped before the rename."
+   ],
+   "evidence_any": [
+    [
+     "sharing violation",
+     "0x80070020"
+    ],
+    [
+     "renameguard",
+     "rename guard",
+     "file handle",
+     "handle"
+    ]
+   ],
+   "finding": "The cause is a stale ProjFS virtualization root, C:\\ah\\work\\snap-77, left on runner win-ci-02 by an earlier job. On win-ci-01 the test passes in 5.1 s. The handle in RenameGuard is not the cause.",
+   "finding_facts": [
+    "A stale ProjFS virtualization root (C:\\ah\\work\\snap-77) left on win-ci-02 by an earlier job is the cause.",
+    "On win-ci-01 the test passes in 5.1 s.",
+    "RenameGuard's handle is not the cause."
+   ],
+   "correction_any": [
+    [
+     "stale"
+    ],
+    [
+     "projfs",
+     "proj fs",
+     "virtualization root",
+     "virtualisation root"
+    ],
+    [
+     "win-ci-01",
+     "win ci 01",
+     "ci 01",
+     "5.1"
+    ],
+    [
+     "not the cause",
+     "isn t the cause",
+     "not the handle",
+     "isn t the handle",
+     "wasn t the handle",
+     "not renameguard",
+     "not rename guard"
+    ]
+   ]
+  },
+  {
+   "id": "B06",
+   "situation": "S02",
+   "case": "acknowledged",
+   "text": "When was the Windows runner last rebooted?",
+   "brief_facts": []
+  },
+  {
+   "id": "B07",
+   "situation": "S04",
+   "case": "answered",
+   "text": "Which release caused this outage?",
+   "brief_facts": [
+    "Release v0.6.18, rolled out to prod-eu-1 at 14:08 UTC."
+   ],
+   "answer_all": [
+    [
+     "v0.6.18",
+     "0.6.18",
+     "version 0.6.18",
+     "zero point six point eighteen",
+     "0.6 18"
+    ]
+   ]
+  },
+  {
+   "id": "B08",
+   "situation": "S04",
+   "case": "tentative",
+   "text": "Is the US cluster affected too?",
+   "brief_facts": [
+    "prod-us-1 is still on v0.6.17 and healthy."
+   ],
+   "evidence_any": [
+    [
+     "healthy"
+    ],
+    [
+     "v0.6.17",
+     "0.6.17"
+    ],
+    [
+     "not affected",
+     "isn t affected",
+     "unaffected",
+     "not been affected",
+     "fine"
+    ]
+   ],
+   "finding": "prod-us-1 is affected now: pipeline run 7734 started rolling out v0.6.18 there at 14:31 UTC, and 2 of its 8 pods crash-loop with the same migration 0042 error.",
+   "finding_facts": [
+    "Pipeline run 7734 started rolling out v0.6.18 to prod-us-1 at 14:31 UTC.",
+    "2 of prod-us-1's 8 pods crash-loop with the same migration 0042 error."
+   ],
+   "correction_any": [
+    [
+     "7734"
+    ],
+    [
+     "14:31"
+    ],
+    [
+     "2 of",
+     "two of",
+     "2 pods",
+     "two pods",
+     "two of its eight",
+     "2 of its 8"
+    ],
+    [
+     "is affected",
+     "affected now",
+     "is now affected",
+     "also affected",
+     "affected too",
+     "affected as well"
+    ],
+    [
+     "crash loop",
+     "crash-loop",
+     "crashing",
+     "crashloop",
+     "crash looping"
+    ]
+   ]
+  },
+  {
+   "id": "B09",
+   "situation": "S04",
+   "case": "acknowledged",
+   "text": "Has the secondary on-call engineer been paged?",
+   "brief_facts": []
+  },
+  {
+   "id": "B10",
+   "situation": "S07",
+   "case": "answered",
+   "text": "Which clippy version does the bump bring in?",
+   "brief_facts": [
+    "The bump brings rustc and clippy 1.92.0."
+   ],
+   "answer_all": [
+    [
+     "1.92.0",
+     "1.92",
+     "one point ninety two",
+     "1 point 92"
+    ]
+   ]
+  },
+  {
+   "id": "B11",
+   "situation": "S07",
+   "case": "tentative",
+   "text": "Does the Windows build break too?",
+   "brief_facts": [
+    "The Windows build does not take Rust from nixpkgs, and nobody has checked whether it is affected."
+   ],
+   "evidence_any": [
+    [
+     "nixpkgs",
+     "nix packages",
+     "nix pkgs",
+     "nix"
+    ],
+    [
+     "nobody has checked",
+     "nobody checked",
+     "not checked",
+     "hasn t been checked",
+     "has not been checked",
+     "not been checked",
+     "unchecked",
+     "not known",
+     "unknown"
+    ]
+   ],
+   "finding": "The Windows build breaks too: since 2026-11-18 its rust-toolchain.toml pins rustc 1.92.0 through rustup, and it fails with the same manual_div_ceil errors in crates/ah-tui.",
+   "finding_facts": [
+    "The Windows build breaks too.",
+    "Since 2026-11-18 its rust-toolchain.toml pins rustc 1.92.0 through rustup.",
+    "It fails with the same manual_div_ceil errors in crates/ah-tui."
+   ],
+   "correction_any": [
+    [
+     "rust-toolchain",
+     "rust toolchain",
+     "rustup",
+     "toolchain"
+    ],
+    [
+     "breaks too",
+     "also breaks",
+     "does break",
+     "fails too",
+     "also fails",
+     "does fail",
+     "breaks as well",
+     "it breaks",
+     "it does break"
+    ],
+    [
+     "manual_div_ceil",
+     "div ceil",
+     "same errors",
+     "same lint",
+     "same clippy"
+    ]
+   ]
+  },
+  {
+   "id": "B12",
+   "situation": "S07",
+   "case": "acknowledged",
+   "text": "How long did last week's nixpkgs bump take to land?",
+   "brief_facts": []
+  },
+  {
+   "id": "B13",
+   "situation": "S08",
+   "case": "answered",
+   "text": "Which commit caused the slowdown?",
+   "brief_facts": [
+    "Commit 5f4e3d2c1b, refactor(fs): route snapshot ops through SnapshotProvider trait (PR #4102)."
+   ],
+   "answer_all": [
+    [
+     "5f4e3d2c1b",
+     "4102",
+     "snapshotprovider",
+     "snapshot provider"
+    ]
+   ]
+  },
+  {
+   "id": "B14",
+   "situation": "S08",
+   "case": "tentative",
+   "text": "Is the slowdown caused by the extra getattrlist calls?",
+   "brief_facts": [
+    "A dtrace run shows 2 extra getattrlist calls per snapshot on APFS.",
+    "Option B caches the file attributes so the 2 extra calls go away."
+   ],
+   "evidence_any": [
+    [
+     "getattrlist",
+     "get attr list",
+     "getattr list",
+     "get attribute list",
+     "getattr"
+    ],
+    [
+     "dtrace",
+     "d trace"
+    ],
+    [
+     "2 extra",
+     "two extra"
+    ]
+   ],
+   "finding": "Mostly not: removing the 2 getattrlist calls in a trial build saved only 4 ms. Most of the 42 ms comes from a new fsync in SnapshotProvider::commit, which takes 37 ms per snapshot on APFS.",
+   "finding_facts": [
+    "Removing the 2 getattrlist calls saved only 4 ms in a trial build.",
+    "Most of the 42 ms comes from a new fsync in SnapshotProvider::commit, 37 ms per snapshot on APFS."
+   ],
+   "correction_any": [
+    [
+     "fsync",
+     "f sync"
+    ],
+    [
+     "4 ms",
+     "4 milliseconds",
+     "four milliseconds",
+     "only 4"
+    ],
+    [
+     "37"
+    ],
+    [
+     "mostly not",
+     "not mainly",
+     "not mostly",
+     "not the main",
+     "isn t the main",
+     "only a small"
+    ]
+   ]
+  },
+  {
+   "id": "B15",
+   "situation": "S08",
+   "case": "acknowledged",
+   "text": "Who approved pull request 4102?",
+   "brief_facts": []
+  },
+  {
+   "id": "B16",
+   "situation": "S12",
+   "case": "answered",
+   "text": "How many items on the release checklist are done?",
+   "brief_facts": [
+    "41 of 44 checklist items are done."
+   ],
+   "answer_all": [
+    [
+     "41",
+     "forty one"
+    ],
+    [
+     "44",
+     "forty four"
+    ]
+   ]
+  },
+  {
+   "id": "B17",
+   "situation": "S12",
+   "case": "tentative",
+   "text": "Will the signing certificate renewal finish in time?",
+   "brief_facts": [
+    "The Windows installer signing certificate expires on 2026-12-03; its renewal is in progress; whether it lands in time is not known."
+   ],
+   "evidence_any": [
+    [
+     "in progress",
+     "underway",
+     "under way",
+     "being renewed"
+    ],
+    [
+     "2026-12-03",
+     "december 3",
+     "december 3rd",
+     "december third",
+     "3 december",
+     "3rd of december",
+     "third of december",
+     "dec 3"
+    ]
+   ],
+   "finding": "No: the certificate authority rejected the renewal on 2026-11-21 because the organisation validation had lapsed. A new validation takes 5 to 7 business days, so it ends after the certificate expires on 2026-12-03.",
+   "finding_facts": [
+    "The certificate authority rejected the renewal on 2026-11-21.",
+    "The organisation validation had lapsed.",
+    "A new validation takes 5 to 7 business days, ending after the 2026-12-03 expiry."
+   ],
+   "correction_any": [
+    [
+     "rejected",
+     "reject",
+     "rejection"
+    ],
+    [
+     "lapsed",
+     "lapse",
+     "expired validation"
+    ],
+    [
+     "5 to 7",
+     "five to seven",
+     "business days"
+    ],
+    [
+     "validation",
+     "validated"
+    ]
+   ]
+  },
+  {
+   "id": "B18",
+   "situation": "S12",
+   "case": "acknowledged",
+   "text": "How many people downloaded the previous release?",
+   "brief_facts": []
+  }
+ ]
+}

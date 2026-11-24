@@ -140,13 +140,7 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
           <div class="flex items-center gap-2">
             <span class="text-sm font-medium text-primary truncate">{props.host.hostname}</span>
             {/* Role badge */}
-            <span
-              class={`text-xs px-1.5 py-0.5 rounded-full flex-shrink-0 ${
-                props.host.role === 'leader'
-                  ? 'bg-cyan-400/10 text-cyan-400 border border-cyan-400/20'
-                  : 'bg-surface-hover text-muted border border-bdr'
-              }`}
-            >
+            <span class={`chip ${props.host.role === 'leader' ? 'chip-brand' : 'chip-neutral'}`}>
               {getRoleLabel(props.host.role)}
             </span>
           </div>
@@ -158,7 +152,7 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
 
           {/* Current task */}
           <Show when={props.host.currentTask}>
-            <div class="text-xs text-cyan-400/70 mt-1 truncate">{props.host.currentTask}</div>
+            <div class="mt-1 truncate text-xs text-secondary">{props.host.currentTask}</div>
           </Show>
 
           {/* Last seen */}

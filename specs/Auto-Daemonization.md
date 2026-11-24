@@ -2187,6 +2187,14 @@ Because a user can be connected to multiple independent servers simultaneously (
 
 ## Memory footprint and idle strategy
 
+> **Memory bound.** Whatever its idle strategy, the daemon may not grow
+> without bound and may not take its host down
+> ([Process-Memory-Bounds.md](Process-Memory-Bounds.md), PMB-AREQ1 and
+> PMB-AREQ2, operator 2026-11-23): `ah daemon serve` runs a memory guard
+> that stops it cleanly (`SIGTERM`, the shutdown phases below) when it
+> stays over its cap (`AH_MEMORY_CAP`), and the next `ah` that needs a
+> daemon starts a fresh one.
+
 The 24 h idle-shutdown default above is borrowed from `ah acp` without
 empirical justification. The right policy depends on the daemon's
 actual resident-set size when nothing is running, which we do not yet

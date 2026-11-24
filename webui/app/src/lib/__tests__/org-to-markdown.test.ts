@@ -10,7 +10,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { orgToMarkdown, plainProse, prepareProse } from '../org-to-markdown';
+import { orgInlineText, orgToMarkdown, plainProse, prepareProse } from '../org-to-markdown';
 import { AGENT_HARBOR_INDEX } from '../../stories/fixtures/workspace-index';
 
 const ISSUE = `#+TITLE: A reviewer exits =nonzero= and the run waits
@@ -93,5 +93,16 @@ describe('prepareProse', () => {
     expect(plainProse('A **bold** `code` and [link](Spec.md).\n- item\nwraps')).toBe(
       'A bold code and link. item wraps',
     );
+  });
+
+  it('wsi_16_an_area_line_shows_no_org_markers', () => {
+    expect(
+      orgInlineText(
+        '=crates/ah-voice/src/correction.rs=; crates/ah-cli/src/agent/start.rs (its call with =cfg!(unix)=)',
+      ),
+    ).toBe(
+      'crates/ah-voice/src/correction.rs; crates/ah-cli/src/agent/start.rs (its call with cfg!(unix))',
+    );
+    expect(orgInlineText('the ~ah session list~ id')).toBe('the ah session list id');
   });
 });

@@ -1541,6 +1541,16 @@
           pkgs.jq
         ];
 
+        # Metrics exposition validators: `promtool check metrics` reads the
+        # proxy's Prometheus exposition the way the fleet's scraper does
+        # (`specs/Remote-LLM-Proxy-Usage-Metrics.md` RUM-T-7,
+        # crates/llm-api-proxy/tests/remote_usage_metrics.rs).
+        # https://prometheus.io/docs/prometheus/latest/command-line/promtool/
+        metricsValidators = [
+          # promtool is in the `cli` output, not the server's `out`.
+          pkgs.prometheus.cli
+        ];
+
         # Native build tooling for Rust crates needing system libs
         nativeBuildTools = [
           pkgs.pkg-config

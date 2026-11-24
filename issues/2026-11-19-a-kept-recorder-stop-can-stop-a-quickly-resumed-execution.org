@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-24), pending landing
   :recorded: 2026-11-14
   :observed_in: agent-harbor =agents=; source read, not run
   :area: =crates/ah-rest-server/src/executor.rs= (=undelivered_recorder_stops=, =deliver_undelivered_stop=)
@@ -32,10 +32,143 @@
   The row's status is the only check, so a resume whose recorder attaches
   before the resume moves the row on is stopped again.
 
-* Why it is not fixed yet
+* Why it was not fixed at first
 
   The kept stop cannot be tied to the recorder it was meant for. The
   recorder mints its own identity (=RecorderControlCapability=), and the
   daemon first learns it when the recorder attaches. Every resume path is
   specified to record a start before the row runs again, so this happens
   only with a resume that writes the row after its recorder connects.
+
+* Observed (2026-11-24): not the cause of the operator's-stop e2e failure
+
+  =launcher-commands-e2e= =e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop=
+  fails with "the operator's stop settled the row: (\"running\", None)"
+  (Linux 3 of 3, m3 intermittently) and was attributed to this issue in
+  =2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic=
+  (§ Hand-over). It is not this defect:
+
+  - The test resumes nothing, and a kept stop never writes the row: its
+    delivery only sends the recorder a =TaskManagerMessage::Signal=.
+  - In two of the three Linux runs (=…-1237185=, =…-1114349=, 2026-11-23,
+    =~/ah-nsm-linux=) and in the m3 run =…-74224= the recorder's control
+    link had attached before the stop, so no stop was kept at all; the stop
+    reached the recorder directly (its =stopped= is in each daemon log).
+  - In every failing run (m3 and Linux) the daemon logged its own terminal
+    write of the row ("the session reached a terminal status ...
+    status=stopped writer=...stop_task <- stop_session") before the handler
+    returned, and =ah session stop= waited for it (the fixture's daemon
+    stop follows the failed read by 65-150 ms). A fresh reader of
+    =daemon.sqlite= then saw the row as it was before the stop: the
+    daemon's committed writes of =stopping= and =stopped= were lost.
+  - The failures began when SDS3 step 4 (=0b0ab693916=) reached this
+    worktree (2026-11-20 22:49 +0200): about 37 runs of the test logged in
+    =target/test-logs= before it, none failed; after it, 6 of the logged runs
+    failed, either this way or with =ah session stop= answering 500 over
+    =(code: 522) disk I/O error= (=SQLITE_IOERR_SHORT_READ=) logged 11 ms
+    after the launch exited (=…-95694=, this investigation's run on the
+    unmodified =d3c1cdb2dfa=).
+
+  Measured on Linux on 2026-11-24 at =d3c1cdb2dfa= with this fix (a
+  temporary probe in the test listed =/proc/locks= and every process's
+  descriptors of the fixture's =daemon.sqlite=; not committed): in both
+  failing runs, before the stop, the daemon and the launch held descriptors
+  on =daemon.sqlite-wal (deleted)= and =daemon.sqlite-shm (deleted)= while a
+  new =-wal= and =-shm= existed at the path, and no process held a lock on
+  the main file. In a passing run (the installed =ah=) both held the
+  =SHARED= range (offset 1073741826) of the main file. So the daemon had
+  lost its lock on =daemon.sqlite=, another process's last close took the
+  exclusive lock, checkpointed and deleted =-wal= and =-shm=, and the
+  daemon's later commits (the stop's =stopping= and =stopped=) went into the
+  deleted log, which no other process can read.
+
+  Lost committed writes with no error, short reads and =SQLITE_CORRUPT= are
+  the signature of a WAL database whose =-wal= and =-shm= another process
+  deleted while this one still used them, which a process that drops its
+  POSIX locks allows (<https://www.sqlite.org/howtocorrupt.html> § 2.2). That
+  is the database issue's modes 1 and 2, handed to SDS3's owner. The
+  2026-11-24 Linux runs did not have that hand-over's header-read fix
+  (=session-migration-sds3-handover=), whose header read through
+  =std::fs::File= is in every unkeyed open of the file and drops exactly
+  this lock; whether the "second cause" that issue reports also fails this
+  test was not measured here. (Caution for
+  whoever re-runs it there: a login shell on =nixos-ci-bare-001= exports
+  =AH_BIN= as the installed =ah=, which =launcher-commands-e2e= runs instead
+  of the build under test unless =AH_BIN= is set to it. The first four
+  Linux runs of 2026-11-24 ran that installed =ah= and passed; they are
+  excluded from the results below. Set =AH_BIN= to the build under test,
+  or unset it, in every Linux test command.)
+
+  E2E results with this fix (=d3c1cdb2dfa= plus it): m3 3 runs, 3 failed (two
+  =HTTP 500= over =code: 522=, one =("running", None)= with =code: 522= in
+  the daemon log); Linux 3 runs of the build under test, 2 failed
+  (=("running", None)=, deleted =-wal= as above), 1 passed. The test stays
+  red until the database cause is fixed; this fix does not touch that path.
+
+* Resolution (2026-11-24)
+
+  A kept stop is now tied to the execution it was made for through the
+  session's log, which the spec already makes every resume write before the
+  session runs again. The stop is kept with its wall-clock time
+  (=KeptRecorderStop=, =crates/ah-rest-server/src/executor.rs=); when a
+  recorder attaches, the stop is delivered only if the row still holds it
+  *and* no resume record (a =resuming= status, a =session_resumed= event, a
+  local fork's resume attempt-started marker: =records_a_resume=) carries a
+  timestamp at or after the stop. A =running= status is not a resume record:
+  the stopped execution's own recorder appends one on its first connection,
+  which can follow the stop made for it. Nor is a local fork's
+  attempt-launched marker: it is appended when a launch returns, so a stop
+  made while that execution was launching precedes it, and the attempt's
+  start is already recorded before the stop. A log that cannot be read drops the
+  stop, since the connection's execution cannot then be told.
+
+  =specs/Session-Activity-States.md= § "How an execution ends (operator
+  decisions, 2026-11-12)", decision 1, is amended (2026-11-24) to say so.
+
+  Test: =ah-rest-server= =executor::tests::test_a_kept_stop_does_not_reach_a_resumed_execution_whose_recorder_attaches_first=
+  (each of the three resume records appended after the stop, with the row
+  still =stopped=, keeps the stop from the new recorder; no record, the
+  stopped execution's own =running=, a resume recorded before the stop, and
+  an attempt-launched marker after the stop for an attempt started before
+  it do not). With the log check disabled (the row alone, as before) it fails
+  at its first case: the recorder of the resumed execution receives
+  =Signal(15)=. It passes with the fix, together with the existing
+  =test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach=
+  and the recorder-control and =stop_task= tests.
+
+* Known gap (untested): a live delivery's =session_resumed=
+
+  =Session::route_delivery= (=crates/ah-running-agent/src/session.rs=) also
+  emits =session_resumed= when it pushes a message into a *live* session
+  that was waiting for input, which starts no new execution. In the daemon
+  only the Manager's decision delivery marks a session waiting
+  (=ManagerDelivery::carry_out= calls =set_awaiting_input(true)=;
+  =rest_delivery_session= never does), and the guards below keep that event
+  from following a kept stop, except within one millisecond:
+
+  - The live path is taken only when the row read in the enqueue transaction
+    is =running= (=RestSessionInbox::enqueue= maps =enqueued_status= to
+    =Live= only for ="running"=; =crates/ah-local-db/src/session_delivery_operations.rs=
+    reads it under the session-row lock). A row holding a stop (=stopping=,
+    =stopped=, =cancelled=) routes the message to the dormant path, which
+    is a real resume and writes its reservation's =resuming= first.
+  - The event is written to the session's log only by a delivery that
+    reaches the transport: =RestSessionInbox::send_via= re-reads the row
+    after the event is emitted and rejects the operation before transport
+    unless it is still =running=. A delivery's events enter
+    =session_events= only when its operation is finalized, which requires
+    it to be acknowledged or reconciled as delivered
+    (=SessionDeliveryStore::finalize=), so a rejected operation's events
+    never do.
+  - The event's timestamp is taken when it is emitted, before that re-read,
+    and a stop keeps its time after writing =stopping=. A stop that passes
+    the re-read therefore carries a later time, so the event cannot hold a
+    time at or after it unless both fall in the same millisecond.
+  - A kept stop exists only while the recorder's control link is detached,
+    while the live push itself goes over the recorder's live transport.
+
+  In that millisecond the stop would be dropped, which leaves the stopped
+  execution's recorder unstopped, as any undelivered stop did before stops
+  were kept. No test covers it: it needs the REST delivery path, a Manager
+  decision and the executor's recorder control in one harness, and the
+  only reachable case is the same-millisecond tie.

@@ -104,7 +104,16 @@
 .ah-markdown input[type='checkbox'] {
   margin-right: 0.4rem;
   vertical-align: middle;
-  accent-color: var(--brand-primary);
+}
+
+/*
+ * A task list's box is a read-only mark, not a disabled control: full
+ * strength (a checked box is the accent fill, >= 3:1, with its tick), not
+ * the global disabled control's 50 % that made it read as unavailable.
+ */
+.ah-markdown input[type='checkbox']:disabled {
+  opacity: 1;
+  cursor: default;
 }
 
 .ah-markdown a {

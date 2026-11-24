@@ -237,7 +237,9 @@ const preview: Preview = {
     layout: 'centered',
     backgrounds: {
       options: {
-        dark: { name: 'dark', value: '#030712' },
+        // The page colour of the selected theme (the `theme` global), so a
+        // component story in light renders on the light page, not on black.
+        dark: { name: 'Theme page', value: 'var(--surface-page)' },
         terminal: { name: 'terminal', value: '#0d1117' },
         light: { name: 'light', value: '#ffffff' },
       },

@@ -43,7 +43,7 @@ export const OrgChartView = (props: OrgChartViewProps) => {
     <div class="flex h-full flex-col overflow-hidden lg:flex-row" data-testid="org-chart-view">
       <div class="min-w-0 flex-1 space-y-6 overflow-y-auto p-6">
         <header class="space-y-2">
-          <h1 class="text-2xl font-bold text-heading">Org &amp; Heartbeat</h1>
+          <h1 class="text-xl font-semibold text-heading">Org &amp; Heartbeat</h1>
           <Show when={state().workspaces.length > 1}>
             <label class="flex items-center gap-2 text-sm text-secondary">
               Workspace
@@ -94,7 +94,7 @@ export const OrgChartView = (props: OrgChartViewProps) => {
 
         <Show when={state().error}>
           <div
-            class="rounded-lg border border-red-500/30 bg-red-900/20 p-3 text-sm text-red-400"
+            class="rounded-lg border border-status-error/40 bg-status-error-bg p-3 text-sm text-status-error-text"
             role="alert"
             data-testid="org-chart-error"
           >

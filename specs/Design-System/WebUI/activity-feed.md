@@ -106,9 +106,9 @@ The feed has five author roles. Every row belongs to exactly one.
 - **FEED-3** Author colours never collide with the status colours. A
   reader must never confuse "authored by X" with "succeeded / running /
   warning / failed": no author hue is the success green, the error red,
-  the warning yellow or the running orange of
-  [Design-System.md → Status](../Design-System.md#status). Today `self`
-  is orange, the same hue as `--status-active` (fails).
+  the waiting amber, the warning orange or the running blue
+  (`--status-active`) of
+  [Design-System.md → Status](../Design-System.md#status).
 - **FEED-4** **Other operators** each get a distinct, stable colour derived
   from a hash of their identity (account id, not display name), from a
   palette of at least 8 hues that excludes the `self`, agent, sub-agent and

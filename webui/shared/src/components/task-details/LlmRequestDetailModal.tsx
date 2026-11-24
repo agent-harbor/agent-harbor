@@ -9,8 +9,9 @@
  * pattern as OutputInspectionModal.
  */
 
-import { Show, onCleanup, onMount, type JSX } from 'solid-js';
+import { Show, type JSX } from 'solid-js';
 import { modelLabel } from '../../lib/model-display-name.js';
+import { Modal } from '../common/Modal.js';
 
 // =============================================================================
 // Types
@@ -43,103 +44,71 @@ export interface LlmRequestDetailModalProps {
 
 export function LlmRequestDetailModal(props: LlmRequestDetailModalProps): JSX.Element {
   const totalTokens = () => props.inputTokens + props.outputTokens;
-
-  const handleKeyDown = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      props.onClose();
-    }
-  };
-
-  onMount(() => {
-    document.addEventListener('keydown', handleKeyDown);
-  });
-  onCleanup(() => {
-    document.removeEventListener('keydown', handleKeyDown);
-  });
+  const label = 'text-xs font-medium text-secondary';
+  const value = 'text-[13px] text-primary tabular-nums';
 
   return (
-    <div
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm"
-      onClick={() => props.onClose()}
-      data-testid="llm-request-detail-overlay"
+    <Modal
+      title="LLM Request Details"
+      subtitle={props.isSessionTied ? 'Session-tied request' : 'Auxiliary request'}
+      onClose={() => props.onClose()}
+      size="md"
+      testId="llm-request-detail-modal"
+      backdropTestId="llm-request-detail-overlay"
+      closeTestId="close-button"
+      bodyClass="space-y-4 px-5 py-4"
+      footerStart={
+        <>
+          <kbd class="kbd">Esc</kbd> Close
+        </>
+      }
+      footer={
+        <button type="button" class="btn btn-secondary" onClick={() => props.onClose()}>
+          Close
+        </button>
+      }
     >
-      {/* Modal panel */}
-      <div
-        class="popup-surface max-w-2xl w-full mx-4 overflow-hidden"
-        onClick={e => e.stopPropagation()}
-        data-testid="llm-request-detail-modal"
-      >
-        {/* Header */}
-        <div class="flex items-center justify-between px-4 py-3 border-b border-bdr">
-          <h2 class="text-sm font-medium text-primary">LLM Request Details</h2>
-          <button
-            onClick={() => props.onClose()}
-            class="p-1.5 rounded text-secondary hover:text-heading hover:bg-surface-hover transition-colors duration-200"
-            title="Close"
-            aria-label="Close modal"
-            data-testid="close-button"
-          >
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M6 18L18 6M6 6l12 12"
-              />
-            </svg>
-          </button>
-        </div>
+      {/* Detail rows */}
+      <div class="grid grid-cols-[auto_1fr] items-baseline gap-x-6 gap-y-2">
+        <span class={label}>Model</span>
+        <span class={`${value} font-medium`} title={props.model}>
+          {modelLabel(props.model)}
+        </span>
 
-        {/* Body */}
-        <div class="px-4 py-4 space-y-3">
-          {/* Detail rows */}
-          <div class="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2">
-            <span class="text-text-muted font-normal text-xs">Model</span>
-            <span class="font-mono text-text-primary font-medium text-sm" title={props.model}>
-              {modelLabel(props.model)}
-            </span>
+        <span class={label}>Type</span>
+        <span class={value}>{props.isSessionTied ? 'Session-tied' : 'Auxiliary'}</span>
 
-            <span class="text-text-muted font-normal text-xs">Type</span>
-            <span class="text-text-primary font-medium text-sm">
-              {props.isSessionTied ? 'Session-tied' : 'Auxiliary'}
-            </span>
+        <span class={label}>Messages</span>
+        <span class={value}>
+          {props.messageCount} message{props.messageCount !== 1 ? 's' : ''} in conversation
+        </span>
 
-            <span class="text-text-muted font-normal text-xs">Messages</span>
-            <span class="text-text-primary font-medium text-sm">
-              {props.messageCount} message{props.messageCount !== 1 ? 's' : ''} in conversation
-            </span>
+        <span class={label}>Tokens</span>
+        <span class={value}>
+          {props.inputTokens.toLocaleString('en-US')} in /{' '}
+          {props.outputTokens.toLocaleString('en-US')} out ({totalTokens().toLocaleString('en-US')}{' '}
+          total)
+        </span>
 
-            <span class="text-text-muted font-normal text-xs">Tokens</span>
-            <span class="text-text-primary font-medium text-sm">
-              {props.inputTokens.toLocaleString('en-US')} in /{' '}
-              {props.outputTokens.toLocaleString('en-US')} out (
-              {totalTokens().toLocaleString('en-US')} total)
-            </span>
+        <span class={label}>Tool Calls</span>
+        <span class={value}>{props.hasToolCalls ? 'Yes' : 'No'}</span>
 
-            <span class="text-text-muted font-normal text-xs">Tool Calls</span>
-            <span class="text-text-primary font-medium text-sm">
-              {props.hasToolCalls ? 'Yes' : 'No'}
-            </span>
-
-            <span class="text-text-muted font-normal text-xs">Timestamp</span>
-            <span class="font-mono text-text-primary font-medium text-sm">{props.timestamp}</span>
-          </div>
-
-          {/* Response summary */}
-          <Show when={props.responseSummary}>
-            <div class="pt-2 border-t border-bdr">
-              <h3 class="text-xs font-medium text-muted mb-2">Response Summary</h3>
-              <p class="text-sm text-secondary whitespace-pre-wrap">{props.responseSummary}</p>
-            </div>
-          </Show>
-        </div>
-
-        {/* Footer */}
-        <div class="px-4 py-2 border-t border-bdr bg-surface-overlay/50 text-xs text-muted text-right">
-          Press <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">Esc</kbd> to close
-        </div>
+        <span class={label}>Timestamp</span>
+        <span class={value}>{props.timestamp}</span>
       </div>
-    </div>
+
+      {/* Response summary */}
+      <Show when={props.responseSummary}>
+        <div class="border-t border-bdr pt-3">
+          <h3 class="mb-2 font-manrope text-[11px] font-semibold uppercase tracking-[0.04em] text-secondary">
+            Response Summary
+          </h3>
+          <p class="max-w-[66ch] whitespace-pre-wrap text-sm leading-relaxed text-primary">
+            {props.responseSummary}
+          </p>
+        </div>
+      </Show>
+    </Modal>
   );
 }
 

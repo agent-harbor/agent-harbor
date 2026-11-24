@@ -14,6 +14,8 @@ import {
   type JSX,
 } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
+import { useTheme, type Theme } from '~/contexts/ThemeContext';
+import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
 import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
@@ -216,8 +218,11 @@ export default function Settings(props: { initialTab?: TabId }) {
         content="Configure Agent Harbor settings including theme, keyboard shortcuts, agents, and IDE integration"
       />
       <div class="flex h-full flex-col">
+        {/* The page title above its tabs, as on Arena and Leaderboard: one
+            header pattern for the secondary pages in the app frame. */}
         <div class="border-b border-bdr px-6">
-          <nav class="flex gap-0" aria-label="Settings tabs">
+          <h1 class="py-4 text-xl font-semibold text-heading">Settings</h1>
+          <nav class="flex gap-0" aria-label="Settings tabs" role="tablist">
             <For each={TABS}>
               {tab => (
                 <button
@@ -225,7 +230,7 @@ export default function Settings(props: { initialTab?: TabId }) {
                   class={`px-4 py-3 text-sm font-medium border-b-2 transition-colors ${
                     activeTab() === tab.id
                       ? 'border-brand text-brand'
-                      : 'border-transparent text-secondary hover:text-primary hover:border-muted'
+                      : 'border-transparent text-secondary hover:border-bdr-interactive hover:text-primary'
                   }`}
                   aria-selected={activeTab() === tab.id}
                   role="tab"
@@ -796,9 +801,9 @@ function VoiceSettings() {
   });
 
   return (
-    <div class="max-w-4xl space-y-6" data-testid="voice-settings-tab">
+    <div class="max-w-2xl space-y-6" data-testid="voice-settings-tab">
       <div>
-        <h2 class="text-lg font-bold text-heading">Voice Settings</h2>
+        <h2 class="text-base font-semibold text-heading">Voice Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure manager voice call defaults.</p>
       </div>
       <VoicePanel
@@ -885,6 +890,15 @@ function VoiceSettings() {
   );
 }
 
+/**
+ * The one select of the Settings tabs: the native control (its chevron, its
+ * keyboard and its menu) on the input surface with the interactive border, so
+ * its edge reads on the row in both themes (WUI-HF-5, SET-11/15).
+ */
+const SETTING_INPUT_CLASS = 'input h-9 px-3 text-sm';
+const SETTING_SELECT_CLASS =
+  'h-9 rounded-lg border border-bdr-interactive bg-surface-input px-3 text-sm text-primary focus:border-brand focus:ring-1 focus:ring-brand/40 focus:outline-none cursor-pointer';
+
 function SettingRow(props: { label: string; description: string; children: JSX.Element }) {
   return (
     <div class="flex items-center justify-between rounded-xl border border-bdr bg-surface-overlay p-4">
@@ -898,69 +912,50 @@ function SettingRow(props: { label: string; description: string; children: JSX.E
 }
 
 function GeneralSettings() {
+  const { theme, setTheme } = useTheme();
+  // The theme on screen: the root's class is the truth (the provider's signal
+  // starts dark until it reads the stored choice), so the select never says
+  // Dark on a light page.
+  const shownTheme = (): Theme => {
+    const chosen = theme(); // tracked: a change re-reads the root's class
+    return typeof document !== 'undefined' && document.documentElement.classList.contains('light')
+      ? 'light'
+      : chosen;
+  };
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">General Settings</h2>
+        <h2 class="text-base font-semibold text-heading">General Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure your Agent Harbor preferences.</p>
       </div>
       <div class="space-y-4">
         <SettingRow label="Theme" description="Choose your preferred color theme">
-          <div class="relative">
-            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
-              <option>Dark (Default)</option>
-              <option>Light</option>
-            </select>
-            <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </div>
+          <select
+            class={SETTING_SELECT_CLASS}
+            value={shownTheme()}
+            onChange={event => setTheme(event.currentTarget.value as Theme)}
+            data-testid="settings-theme-select"
+          >
+            <option value="dark" selected={shownTheme() === 'dark'}>
+              Dark
+            </option>
+            <option value="light" selected={shownTheme() === 'light'}>
+              Light
+            </option>
+          </select>
         </SettingRow>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
-          <div class="relative">
-            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
-              <option>VS Code</option>
-              <option>Cursor</option>
-              <option>Windsurf</option>
-            </select>
-            <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </div>
+          <select class={SETTING_SELECT_CLASS}>
+            <option>VS Code</option>
+            <option>Cursor</option>
+            <option>Windsurf</option>
+          </select>
         </SettingRow>
         <SettingRow
           label="Activity Lines"
           description="Number of activity lines shown on task cards"
         >
-          <input
-            type="number"
-            value="3"
-            min="1"
-            max="10"
-            class="w-20 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-          />
+          <input type="number" value="3" min="1" max="10" class={`w-20 ${SETTING_INPUT_CLASS}`} />
         </SettingRow>
       </div>
     </div>
@@ -984,7 +979,7 @@ function KeyboardSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Keyboard Shortcuts</h2>
+        <h2 class="text-base font-semibold text-heading">Keyboard Shortcuts</h2>
         <p class="mt-1 text-sm text-secondary">View and customize keyboard shortcuts.</p>
       </div>
       <div class="overflow-hidden rounded-xl border border-bdr bg-surface-overlay">
@@ -1005,9 +1000,7 @@ function KeyboardSettings() {
                 <tr class="transition-colors hover:bg-surface-hover/50">
                   <td class="px-4 py-3 text-primary">{s.action}</td>
                   <td class="px-4 py-3 text-right">
-                    <kbd class="rounded border border-bdr bg-surface-hover px-2 py-1 font-mono text-xs text-primary">
-                      {s.keys}
-                    </kbd>
+                    <kbd class="kbd">{s.keys}</kbd>
                   </td>
                 </tr>
               )}
@@ -1023,77 +1016,29 @@ function AgentSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Agent Settings</h2>
+        <h2 class="text-base font-semibold text-heading">Agent Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure default agent behavior and preferences.</p>
       </div>
       <div class="space-y-4">
         <SettingRow label="Default Agent" description="Agent used for new tasks when none selected">
-          <div class="relative">
-            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
-              <option>Claude Code</option>
-              <option>Codex</option>
-              <option>Copilot</option>
-            </select>
-            <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </div>
+          <select class={SETTING_SELECT_CLASS}>
+            <option>Claude Code</option>
+            <option>Codex</option>
+            <option>Copilot</option>
+          </select>
         </SettingRow>
         <SettingRow label="Sandbox Mode" description="Default sandbox configuration for new tasks">
-          <div class="relative">
-            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
-              <option>Docker (Recommended)</option>
-              <option>Copy-on-Write</option>
-              <option>None</option>
-            </select>
-            <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </div>
+          <select class={SETTING_SELECT_CLASS}>
+            <option>Docker (Recommended)</option>
+            <option>Copy-on-Write</option>
+            <option>None</option>
+          </select>
         </SettingRow>
         <SettingRow label="Working Copy Mode" description="How agent workspaces are managed">
-          <div class="relative">
-            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
-              <option>Isolated Copy</option>
-              <option>In-Place</option>
-            </select>
-            <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </div>
+          <select class={SETTING_SELECT_CLASS}>
+            <option>Isolated Copy</option>
+            <option>In-Place</option>
+          </select>
         </SettingRow>
       </div>
     </div>
@@ -1111,7 +1056,7 @@ function ActiveAgentsSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Active Agents</h2>
+        <h2 class="text-base font-semibold text-heading">Active Agents</h2>
         <p class="mt-1 text-sm text-secondary">
           Manage which agents are available for task creation.
         </p>
@@ -1119,7 +1064,7 @@ function ActiveAgentsSettings() {
       <div class="space-y-3">
         <For each={agents}>
           {agent => (
-            <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4 transition-all duration-200 hover:shadow-[0_0_15px_var(--brand-glow)]">
+            <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4 transition-all duration-200">
               <div>
                 <p class="text-sm font-medium text-heading">{agent.name}</p>
                 <p class="text-xs text-secondary">{agent.model}</p>
@@ -1191,7 +1136,7 @@ function ExtrasSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Extras</h2>
+        <h2 class="text-base font-semibold text-heading">Extras</h2>
         <p class="mt-1 text-sm text-secondary">
           Manage the default Extras applied to new tasks. Adds and removes edit the user-scoped{' '}
           <code>[extensions] default</code> set.
@@ -1214,7 +1159,7 @@ function ExtrasSettings() {
           onInput={event => setNewExtra(event.currentTarget.value)}
           placeholder="extra-name[@version]"
           aria-label="Extra name to add"
-          class="flex-1 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+          class={`flex-1 ${SETTING_INPUT_CLASS}`}
         />
         <button
           type="submit"
@@ -1347,7 +1292,7 @@ export function ExtrasDefaultEditors() {
   return (
     <div class="max-w-2xl space-y-6" data-testid="extras-default-editors">
       <div>
-        <h2 class="text-lg font-bold text-heading">Default editors</h2>
+        <h2 class="text-base font-semibold text-heading">Default editors</h2>
         <p class="mt-1 text-sm text-secondary">
           Toggle Extras into a scope's enabled set with per-scope option overrides. Edits write the{' '}
           <code>extensions.&lt;name&gt;.enabled</code> keys of the <code>extensions</code> fragment
@@ -1364,7 +1309,7 @@ export function ExtrasDefaultEditors() {
           aria-label="Default editor scope"
           value={scope()}
           onChange={event => setScope(event.currentTarget.value as ExtraOptionsScope)}
-          class="rounded-lg border border-bdr bg-surface-hover px-2 py-1.5 text-sm text-primary"
+          class={SETTING_SELECT_CLASS}
         >
           <For each={DEFAULT_SCOPES}>{s => <option value={s}>{s}</option>}</For>
         </select>
@@ -1386,7 +1331,7 @@ export function ExtrasDefaultEditors() {
           onInput={event => setNewName(event.currentTarget.value)}
           placeholder="extra-name[@version]"
           aria-label="Extra name to enable"
-          class="flex-1 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary"
+          class={`flex-1 ${SETTING_INPUT_CLASS}`}
         />
         <input
           type="text"
@@ -1394,12 +1339,12 @@ export function ExtrasDefaultEditors() {
           onInput={event => setNewOptions(event.currentTarget.value)}
           placeholder="key=value, key2=value2"
           aria-label="Option overrides"
-          class="flex-1 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary"
+          class={`flex-1 ${SETTING_INPUT_CLASS}`}
         />
         <button
           type="submit"
           disabled={busy() || newName().trim().length === 0}
-          class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-2 text-sm font-medium text-brand transition-colors hover:bg-brand/30 disabled:opacity-50"
+          class="btn btn-primary h-9 px-4"
         >
           Enable
         </button>
@@ -1426,9 +1371,7 @@ export function ExtrasDefaultEditors() {
                           <p class="text-sm font-medium text-heading">
                             {entry.title ?? entry.name}
                           </p>
-                          <span class="rounded-full bg-brand/20 px-2 py-0.5 text-xs text-brand">
-                            enabled
-                          </span>
+                          <span class="chip chip-brand">enabled</span>
                           <Show when={entry.options && Object.keys(entry.options).length > 0}>
                             <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[11px] text-secondary">
                               {Object.entries(entry.options ?? {})
@@ -1442,7 +1385,7 @@ export function ExtrasDefaultEditors() {
                           disabled={busy()}
                           onClick={() => void handleRemove(entry.name)}
                           aria-label={`Disable ${entry.name}`}
-                          class="rounded-lg border border-bdr px-3 py-1.5 text-sm text-secondary transition-colors hover:border-danger/50 hover:text-danger disabled:opacity-50"
+                          class="btn btn-secondary"
                         >
                           Remove
                         </button>
@@ -1457,17 +1400,16 @@ export function ExtrasDefaultEditors() {
                     >
                       <div class="flex items-center gap-2">
                         <p class="text-sm font-medium text-heading">{card!.title}</p>
-                        <span class="rounded-full bg-danger/20 px-2 py-0.5 text-xs text-danger">
-                          disabled
-                        </span>
+                        <span class="chip chip-error">disabled</span>
                       </div>
                       <Show when={card!.reason}>
                         <p class="mt-1 text-xs text-secondary">{card!.reason}</p>
                       </Show>
                       <Show when={card!.markdown}>
-                        <pre class="mt-2 whitespace-pre-wrap rounded bg-surface-hover p-2 text-xs text-primary">
-                          {card!.markdown}
-                        </pre>
+                        <Markdown
+                          source={card!.markdown!}
+                          class="mt-2 max-w-[75ch] rounded-lg bg-surface-inset px-3 py-2 text-[13px] text-primary"
+                        />
                       </Show>
                     </div>
                   </Show>

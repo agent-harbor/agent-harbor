@@ -428,6 +428,9 @@ function groupShots(groupId: string, index: StorybookIndex, opts: Options): Shot
   return shots;
 }
 
+/** A PNG smaller than this is a blank (single-colour) frame. */
+const BLANK_PNG_BYTES = 12 * 1024;
+
 /** The phases in which Storybook has finished a story, its play function included. */
 const DONE_PHASES = ['finished', 'completed', 'errored', 'aborted'];
 
@@ -767,14 +770,24 @@ async function captureGroups(opts: Options, index: StorybookIndex): Promise<void
     } else {
       const shot = first!;
       const size = SIZES[shot.sizeName]!;
-      const phase = await openStory(page!, opts.storybookUrl, shot, size);
+      let phase = await openStory(page!, opts.storybookUrl, shot, size);
       if (phase === null) {
         skipped += 1 + others.length;
         continue;
       }
       const base = shotBase(outputDir, shot);
       mkdirSync(dirname(base), { recursive: true });
-      const png = await page!.screenshot({ path: `${base}.png`, fullPage: true });
+      let png = await page!.screenshot({ path: `${base}.png`, fullPage: true });
+      // A frame of one colour (a story caught before it painted) compresses to
+      // a few KB: open the story again once and shoot it again.
+      if (png.length < BLANK_PNG_BYTES) {
+        process.stderr.write(`\n  WARN ${shot.storyId}: a blank frame; capturing it again`);
+        const again = await openStory(page!, opts.storybookUrl, shot, size);
+        if (again !== null) {
+          phase = again;
+          png = await page!.screenshot({ path: `${base}.png`, fullPage: true });
+        }
+      }
       firstRow = {
         group: shot.group,
         storyId: shot.storyId,

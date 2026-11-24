@@ -98,14 +98,14 @@ describe('Milestone Progress ViewModel Tests', () => {
 
   describe('getStatusColor', () => {
     it('returns correct Tailwind border classes for all statuses', () => {
-      expect(getStatusColor('completed')).toBe('border-green-500');
-      expect(getStatusColor('in_progress')).toBe('border-cyan-400');
-      expect(getStatusColor('planned')).toBe('border-gray-600');
-      expect(getStatusColor('blocked')).toBe('border-red-500');
+      expect(getStatusColor('completed')).toBe('border-status-success');
+      expect(getStatusColor('in_progress')).toBe('border-brand-primary');
+      expect(getStatusColor('planned')).toBe('border-bdr-interactive');
+      expect(getStatusColor('blocked')).toBe('border-status-error');
     });
 
     it('returns gray border for unknown status', () => {
-      expect(getStatusColor('unknown')).toBe('border-gray-600');
+      expect(getStatusColor('unknown')).toBe('border-bdr-interactive');
     });
   });
 
@@ -267,13 +267,13 @@ describe('Milestone Progress ViewModel Tests', () => {
 
         expect(items[0]!.id).toBe('M0');
         expect(items[0]!.statusIcon).toBe('\u2713');
-        expect(items[0]!.statusColor).toBe('border-green-500');
+        expect(items[0]!.statusColor).toBe('border-status-success');
         expect(items[0]!.deliverableText).toBe('4/4 deliverables');
         expect(items[0]!.verificationText).toBe('3 passing');
 
         expect(items[1]!.id).toBe('M1');
         expect(items[1]!.statusIcon).toBe('\u2715');
-        expect(items[1]!.statusColor).toBe('border-red-500');
+        expect(items[1]!.statusColor).toBe('border-status-error');
         expect(items[1]!.deliverableText).toBe('1/5 deliverables');
         expect(items[1]!.verificationText).toBe('2 failing, 1 pending');
       });
@@ -349,10 +349,10 @@ describe('Milestone Progress ViewModel Tests', () => {
         expect(items).toHaveLength(4);
         expect(items.map(i => i.statusIcon)).toEqual(['\u2713', '\u2192', '\u2715', '\u25CB']);
         expect(items.map(i => i.statusColor)).toEqual([
-          'border-green-500',
-          'border-cyan-400',
-          'border-red-500',
-          'border-gray-600',
+          'border-status-success',
+          'border-brand-primary',
+          'border-status-error',
+          'border-bdr-interactive',
         ]);
       });
     });

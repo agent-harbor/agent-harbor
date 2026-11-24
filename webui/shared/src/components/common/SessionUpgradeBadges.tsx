@@ -40,7 +40,7 @@ export function SessionUpgradeBadges(props: SessionUpgradeBadgesProps): JSX.Elem
               <span
                 class={`${BADGE} ${
                   upgrade().kind === 'agent-pending'
-                    ? 'border-amber-500/25 bg-amber-500/10 text-status-warning'
+                    ? 'border-status-warning/25 bg-status-warning-bg text-status-warning-text'
                     : 'border-white/[0.08] bg-white/[0.04] text-secondary'
                 }`}
                 title={

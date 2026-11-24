@@ -12,11 +12,10 @@
  * - Status badge (pending/responded/expired)
  * - Optional context block for additional information
  *
- * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
- * - Pending requests use border-brand-primary to draw attention
- * - Responded requests use status-success styling
- * - Typography: Manrope for UI
+ * **Design**: the question accent tokens (--question-*) for a waiting
+ * question, the shared .chip for its status and the shared .btn for Submit
+ * (specs/Design-System/WebUI/feedback.md FB-24); "question", never
+ * "feedback request", in what the user reads.
  */
 
 import { createSignal, For, Show, type JSX } from 'solid-js';
@@ -67,19 +66,16 @@ function StatusBadge(props: { status: FeedbackRequestStatus }): JSX.Element {
   const display = () => {
     switch (props.status) {
       case 'pending':
-        return { text: 'Pending', class: 'bg-cyan-500/20 text-cyan-400 animate-pulse' };
+        return { text: 'Waiting', class: 'chip-warning' };
       case 'responded':
-        return { text: 'Responded', class: 'bg-green-500/20 text-green-400' };
+        return { text: 'Answered', class: 'chip-success' };
       case 'expired':
-        return { text: 'Expired', class: 'bg-gray-500/20 text-gray-400' };
+        return { text: 'Expired', class: 'chip-neutral' };
     }
   };
 
   return (
-    <span
-      class={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${display().class}`}
-      data-testid="feedback-status-badge"
-    >
+    <span class={`chip ${display().class}`} data-testid="feedback-status-badge">
       {display().text}
     </span>
   );
@@ -119,32 +115,16 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
   return (
     <ActivityCard
       type="feedback"
-      title="FEEDBACK REQUEST"
+      title="Question from the agent"
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
       onCopy={handleCopy}
+      // A question card never clips its form: its Submit stays reachable.
+      collapsedBodyClass=""
     >
       <div data-testid="feedback-request-card">
-        {/* Status badge */}
-        <div class="flex items-center justify-between mb-3">
-          <div class="flex items-center gap-2">
-            {/* Feedback icon */}
-            <svg
-              class="w-4 h-4 text-cyan-400"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-              />
-            </svg>
-            <span class="text-sm text-cyan-300 font-medium">Agent is asking for input</span>
-          </div>
+        {/* Status: the header names the card (Feedback · Question from the agent). */}
+        <div class="mb-2 flex items-center">
           <StatusBadge status={props.status} />
         </div>
 
@@ -152,7 +132,7 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
         <div
           class={`
             px-4 py-3 rounded-lg mb-3
-            ${isPending() ? 'bg-cyan-950/20 border border-cyan-500/30' : 'bg-surface-hover border border-bdr'}
+            ${isPending() ? 'border border-question-border bg-question-bg' : 'border border-bdr bg-surface-inset'}
           `}
           data-testid="feedback-question"
         >
@@ -162,10 +142,10 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
         {/* Context block */}
         <Show when={props.context}>
           <div
-            class="px-4 py-2 rounded-lg mb-3 bg-surface-hover border border-bdr"
+            class="px-4 py-2 rounded-lg mb-3 bg-surface-inset border border-bdr"
             data-testid="feedback-context"
           >
-            <p class="text-xs text-muted mb-1 font-medium uppercase tracking-wider">Context</p>
+            <p class="mb-1 text-xs font-medium text-secondary">Context</p>
             <p class="text-xs text-secondary whitespace-pre-wrap break-words">{props.context}</p>
           </div>
         </Show>
@@ -173,13 +153,13 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
         {/* Responded state: show the response */}
         <Show when={!isPending() && props.response}>
           <div
-            class="px-4 py-3 rounded-lg bg-green-950/20 border border-green-800/30"
+            class="rounded-lg border border-bdr border-l-[3px] border-l-status-success bg-surface-inset px-4 py-3"
             data-testid="feedback-response-display"
           >
-            <p class="text-xs text-green-400 mb-1 font-medium">Your response:</p>
+            <p class="mb-1 text-xs font-medium text-secondary">Your answer</p>
             <Show when={props.selectedChoice}>
               <p class="text-sm text-primary mb-1">
-                <span class="text-muted">Selected: </span>
+                <span class="text-secondary">Chosen: </span>
                 {props.selectedChoice}
               </p>
             </Show>
@@ -193,19 +173,19 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
             {/* Choices */}
             <Show when={props.choices && props.choices.length > 0}>
               <div class="space-y-2 mb-3" data-testid="feedback-choices">
-                <p class="text-xs text-muted font-medium uppercase tracking-wider">Options</p>
+                <p class="text-xs font-medium text-secondary">Options</p>
                 <For each={props.choices}>
                   {choice => (
                     <button
                       class={`
                         w-full text-left px-3 py-2 rounded-lg text-sm
                         border transition-all duration-200
-                        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
-                        cursor-pointer
+                        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand
+                        cursor-pointer text-primary
                         ${
                           selectedChoice() === choice
-                            ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
-                            : 'bg-surface-hover border-bdr text-secondary hover:border-cyan-500/30 hover:text-primary'
+                            ? 'bg-brand/10 border-brand'
+                            : 'bg-surface-input border-bdr-interactive hover:bg-surface-hover'
                         }
                       `}
                       onClick={() =>
@@ -217,11 +197,11 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
                         <span
                           class={`
                             w-4 h-4 rounded-full border-2 flex items-center justify-center flex-shrink-0
-                            ${selectedChoice() === choice ? 'border-cyan-400' : 'border-gray-600'}
+                            ${selectedChoice() === choice ? 'border-brand' : 'border-bdr-interactive'}
                           `}
                         >
                           <Show when={selectedChoice() === choice}>
-                            <span class="w-2 h-2 rounded-full bg-cyan-400" />
+                            <span class="w-2 h-2 rounded-full bg-brand" />
                           </Show>
                         </span>
                         {choice}
@@ -237,17 +217,16 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
               <textarea
                 class={`
                   w-full px-3 py-2 rounded-lg text-sm
-                  bg-surface-hover border border-bdr
-                  text-primary placeholder-muted
-                  focus:border-cyan-500/50 focus:ring-1 focus:ring-cyan-500/30
-                  focus:outline-none
+                  bg-surface-input border border-bdr-interactive
+                  text-primary placeholder:text-muted
+                  focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand
                   resize-y min-h-[60px]
                   font-sans
                 `}
                 placeholder={
                   props.choices && props.choices.length > 0
-                    ? 'Add additional context (optional)...'
-                    : 'Type your response...'
+                    ? 'Add a comment (optional)…'
+                    : 'Type your answer…'
                 }
                 value={responseText()}
                 onInput={e => setResponseText(e.currentTarget.value)}
@@ -258,21 +237,13 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
             {/* Submit button */}
             <div class="flex justify-end">
               <button
-                class={`
-                  px-4 py-1.5 rounded-lg text-sm font-medium
-                  transition-all duration-200
-                  focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
-                  ${
-                    canSubmit()
-                      ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 hover:bg-cyan-500/30 hover:border-cyan-400/60 cursor-pointer'
-                      : 'bg-surface-hover text-muted border border-bdr cursor-not-allowed'
-                  }
-                `}
+                type="button"
+                class="btn btn-primary"
                 disabled={!canSubmit()}
                 onClick={handleSubmit}
                 data-testid="feedback-submit-button"
               >
-                Submit Response
+                Submit
               </button>
             </div>
           </div>
@@ -281,9 +252,7 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
         {/* Expired state message */}
         <Show when={props.status === 'expired' && !props.response}>
           <div class="px-4 py-2 rounded-lg bg-surface-hover border border-bdr">
-            <p class="text-xs text-muted italic">
-              This feedback request has expired without a response.
-            </p>
+            <p class="text-xs text-muted italic">This question expired without an answer.</p>
           </div>
         </Show>
       </div>

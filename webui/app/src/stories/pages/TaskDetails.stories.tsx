@@ -23,6 +23,7 @@ import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import { richFeedbackRequests } from '../fixtures/feedback';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
+import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
 import { defaultTaskDetailsFixture, type TaskDetailsFixture } from './task-details-mock-services';
 import {
   createFakeWorkspaceSwitcher,
@@ -119,18 +120,24 @@ export const ModelDialog: Story = {
   render: () => page(defaultTaskDetailsFixture(), { modelDialog: { initialStep: 'choose' } }),
 };
 
-/** Another agent software chosen: the confirmation that the session stops and resumes. */
+/**
+ * Another agent software chosen (the recorded session runs Codex; Claude Code
+ * is chosen): the confirmation that the session stops and resumes.
+ */
 export const ModelDialogAgentSwitch: Story = {
   render: () =>
     page(defaultTaskDetailsFixture(), {
       modelDialog: {
         initialStep: 'confirm',
-        initialChoice: { agentId: 'codex', modelId: 'gpt-5.2-codex' },
+        initialChoice: { agentId: 'claude-code', modelId: 'claude-sonnet-4-6' },
       },
     }),
 };
 
-/** The switch fails at the server: the dialog stays open and says why (press Switch model). */
+/**
+ * A model switch within the session's agent software (Codex) fails at the
+ * server: the dialog stays open on the model list and says why.
+ */
 export const ModelSwitchFails: Story = {
   render: () =>
     page(
@@ -138,10 +145,19 @@ export const ModelSwitchFails: Story = {
       {
         modelDialog: {
           initialStep: 'choose',
-          initialChoice: { agentId: 'claude-code', modelId: 'claude-sonnet-4-6' },
+          initialChoice: { agentId: 'codex', modelId: 'gpt-5.2' },
         },
       },
-    ),
+    ), // Presses Switch model (and confirms an agent change) to reach the failure.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    if (dialog.getAttribute('data-step') === 'confirm') {
+      await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    }
+    await expect(await screen.findByTestId('model-switch-error')).toBeVisible();
+  },
 };
 
 /**
@@ -181,11 +197,44 @@ export const ForkedSession: Story = {
   },
 };
 
+/**
+ * The usage summary's spend split over the session's own model and `others`
+ * (70/20/10 % of the total; all of it for the session's alone): the cost
+ * popup's "By model".
+ */
+function withSpendByModel(fixture: TaskDetailsFixture, others: string[]): TaskDetailsFixture {
+  const summary = planSessionSummary();
+  const own = fixture.session.agent?.settings?.['model'];
+  const models = [typeof own === 'string' && own ? own : 'gpt-5.1-codex', ...others];
+  const shares = models.length === 1 ? [1] : [0.7, 0.2, 0.1].slice(0, models.length);
+  const total = summary.cost.apiEquivalentMicroUsd;
+  return {
+    ...fixture,
+    usageSummaries: [
+      {
+        ...summary,
+        cost: {
+          ...summary.cost,
+          byModel: models.map((key, i) => ({
+            key,
+            apiEquivalentMicroUsd: Math.round(total * shares[i]!),
+            realMicroUsd: Math.round(total * shares[i]!),
+            requests: Math.max(1, Math.round(summary.requests * shares[i]!)),
+          })),
+        },
+      },
+    ],
+  };
+}
+
 /** The spend popup with several models: the main session's and the sub-agents'. */
 export const MultiModelSpend: Story = {
   render: () =>
     page(
-      { ...defaultTaskDetailsFixture(), models: { multiModelSpend: true } },
+      withSpendByModel({ ...defaultTaskDetailsFixture(), models: { multiModelSpend: true } }, [
+        'claude-haiku-4-5',
+        'claude-sonnet-4-6',
+      ]),
       { usagePopup: 'cost' },
     ),
 };
@@ -235,12 +284,31 @@ export const FeedbackScreenshots: Story = {
 export const FeedbackAnswerFails: Story = {
   render: () =>
     page(richFeedbackFixture('the hub is unreachable'), { openFeedbackId: 'fb-rotation-window' }),
+  // Answer the open question; the hub refuses it, so the row says "Not sent"
+  // with Retry beside it and the form keeps the answer (FB-6, FB-15).
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(
+      await canvas.findByTestId('feedback-response-textarea'),
+      '30 seconds, then revoke the family',
+    );
+    await userEvent.click(canvas.getByTestId('feedback-response-submit'));
+    await canvas.findByTestId('feedback-request-row-error-fb-rotation-window');
+    await canvas.findByTestId('feedback-request-retry-fb-rotation-window');
+  },
 };
 
 /** The pie's popup when the clipboard refuses: the copy button says "Copy failed". */
 export const PiePopupClipboardRefuses: Story = {
   render: () =>
     page({ ...defaultTaskDetailsFixture(), clipboardRefuses: true }, { progressOpen: true }),
+  // The branch's Copy, refused: the button says so.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = within(canvasElement.ownerDocument.body);
+    const copy = await body.findByTestId('task-progress-branch-copy');
+    await userEvent.click(copy);
+    await waitFor(() => expect(copy.getAttribute('data-state')).toBe('failed'));
+  },
 };
 
 /**
@@ -254,10 +322,11 @@ export const StreamingFeed: Story = {
 };
 
 /**
- * The Terminal view: the instructions card collapses to its bottom row (the
- * view switch with Watch only, the spend and the context indicators) and the
- * focus goes to the terminal, whose own input box takes the typing (the
- * operator, 2026-11-19).
+ * The Terminal view of a live session, watched only: the instructions card
+ * collapses to its bottom row (the view switch, the Watch only switch, the
+ * spend and the context indicators; the operator, 2026-11-19). With Watch only
+ * on, the strip above the terminal says that typing is not sent and the
+ * cursor is hidden (VIEW-6, VIEW-8); turn the switch off to type.
  */
 export const TerminalView: RecordedStory = {
   ...scenarioPicker(DEFAULT_RECORDING),
@@ -266,6 +335,12 @@ export const TerminalView: RecordedStory = {
       {recording => page(defaultTaskDetailsFixture({ centerView: 'terminal' }, recording))}
     </RecordedScenario>
   ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const watchOnly = await canvas.findByTestId('terminal-watch-only-toggle');
+    if (watchOnly.getAttribute('aria-checked') !== 'true') await userEvent.click(watchOnly);
+    await expect(await canvas.findByTestId('terminal-readonly-reason')).toBeVisible();
+  },
 };
 
 /** The left sidebar collapsed (the left sidebar toggle). */
@@ -533,9 +608,9 @@ export const ContextPopup: Story = {
   render: () => page(defaultTaskDetailsFixture(), { usagePopup: 'context' }),
 };
 
-/** The spend chip's popup with one model (MultiModelSpend shows several). */
+/** The spend chip's popup with one model, the session's (MultiModelSpend shows several). */
 export const CostPopupOpen: Story = {
-  render: () => page(defaultTaskDetailsFixture(), { usagePopup: 'cost' }),
+  render: () => page(withSpendByModel(defaultTaskDetailsFixture(), []), { usagePopup: 'cost' }),
 };
 
 /** The changes filter's `?` completion: the filter language's keys. */
@@ -565,7 +640,27 @@ export const HistorySearchOptionsOpen: Story = {
 /** The feed row's ⋯ menu. */
 export const RowMenuOpen: Story = {
   render: () => page(defaultTaskDetailsFixture()),
-  play: openPopup('activity-row-menu-button', s => s.findByTestId('activity-row-menu')),
+  // The feed's row menu opens from a row's context menu (the menu key or a
+  // right click); raised from the keyboard it opens at the row's top right.
+  // The last row on screen that has actions takes it (the feed sits at its
+  // bottom: the first rows are scrolled out, and a menu at their top right
+  // would open above the viewport).
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const doc = canvasElement.ownerDocument;
+    const view = doc.defaultView!;
+    await waitFor(() => expect(canvasElement.querySelector('[data-feed-row]')).not.toBeNull());
+    await waitFor(() => {
+      const onScreen = [...canvasElement.querySelectorAll('[data-feed-row]')].filter(row => {
+        const rect = row.getBoundingClientRect();
+        return rect.height > 0 && rect.top >= 0 && rect.top + 24 < view.innerHeight - 160;
+      });
+      for (const row of onScreen.reverse()) {
+        if (doc.querySelector('[data-af-menu]')) break;
+        row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      }
+      expect(doc.querySelector('[data-af-menu]')).not.toBeNull();
+    });
+  },
 };
 
 /** The Advanced Launch dialog, from the composer's ≡ button. */

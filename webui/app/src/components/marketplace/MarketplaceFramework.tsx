@@ -119,7 +119,7 @@ export function MarketplaceFramework() {
     <div class="mx-auto max-w-5xl space-y-6 px-4 py-6" data-testid="marketplace-framework">
       <div class="flex items-center justify-between">
         <div>
-          <h1 class="text-2xl font-bold text-heading">Marketplace</h1>
+          <h1 class="text-xl font-semibold text-heading">Marketplace</h1>
           <p class="mt-1 text-sm text-secondary">
             Browse the offered catalog and install an Extra in-product. Installing lands the Extra's
             agent pieces and its workspace UI surfaces under the one install path.

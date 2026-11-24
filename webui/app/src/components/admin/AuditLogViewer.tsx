@@ -268,9 +268,9 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-medium text-heading">Audit Logs</h2>
+          <h1 class="text-xl font-semibold text-heading">Audit Logs</h1>
           <p class="mt-1 text-sm text-secondary">
-            View and filter security and access events across tenants.
+            Review security events, access decisions, and administrative actions across all tenants.
           </p>
         </div>
         <button
@@ -309,7 +309,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 value={tenantFilter()}
                 onInput={e => setTenantFilter(e.currentTarget.value)}
                 placeholder="Filter by tenant..."
-                class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="input mt-1 block w-full px-3 text-sm"
               />
             </div>
           </Show>
@@ -322,7 +322,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               value={sessionFilter()}
               onInput={e => setSessionFilter(e.currentTarget.value)}
               placeholder="Filter by session..."
-              class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="input mt-1 block w-full px-3 text-sm"
             />
           </div>
 
@@ -367,7 +367,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               value={pathFilter()}
               onInput={e => setPathFilter(e.currentTarget.value)}
               placeholder="Filter by path..."
-              class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="input mt-1 block w-full px-3 text-sm"
             />
           </div>
 
@@ -378,7 +378,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               type="datetime-local"
               value={startDate()}
               onInput={e => setStartDate(e.currentTarget.value)}
-              class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="input mt-1 block w-full px-3 text-sm"
             />
           </div>
 
@@ -389,7 +389,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               type="datetime-local"
               value={endDate()}
               onInput={e => setEndDate(e.currentTarget.value)}
-              class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="input mt-1 block w-full px-3 text-sm"
             />
           </div>
 
@@ -408,10 +408,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
           {/* Filter Actions */}
           <div class="flex items-end space-x-2">
-            <button
-              onClick={applyFilters}
-              class="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)]"
-            >
+            <button onClick={applyFilters} class="btn btn-primary">
               Apply
             </button>
             <button
