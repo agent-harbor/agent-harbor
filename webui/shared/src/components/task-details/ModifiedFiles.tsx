@@ -14,6 +14,32 @@ import {
   type ModifiedFile,
 } from './file-types.js';
 
+/**
+ * A file's `+A −D` (RSB-29/31): the one formatter of the changed-files list,
+ * the files popup and the diff header. A zero side is left out (`+45`, `−14`;
+ * `+0` when nothing changed), the minus is U+2212; `binary` for a binary file.
+ */
+export function LineCounts(props: {
+  file: Pick<ModifiedFile, 'linesAdded' | 'linesRemoved' | 'binary'>;
+  class?: string;
+}) {
+  const added = () => props.file.linesAdded;
+  const removed = () => props.file.linesRemoved;
+  return (
+    <span class={`whitespace-nowrap font-mono text-[11px] text-secondary ${props.class ?? ''}`}>
+      <Show when={!props.file.binary} fallback="binary">
+        <Show when={added() > 0 || removed() === 0}>
+          <span class={LINES_ADDED_CLASS}>+{added()}</span>
+        </Show>
+        <Show when={added() > 0 && removed() > 0}> </Show>
+        <Show when={removed() > 0}>
+          <span class={LINES_REMOVED_CLASS}>−{removed()}</span>
+        </Show>
+      </Show>
+    </span>
+  );
+}
+
 type ModifiedFilesProps = {
   files: ModifiedFile[];
   searchQuery: string;
@@ -108,12 +134,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
                   {file.path}
                 </span>
               </div>
-              <div class="flex-shrink-0 font-mono text-[11px] text-secondary">
-                <Show when={!file.binary} fallback="binary">
-                  <span class={LINES_ADDED_CLASS}>+{file.linesAdded}</span>{' '}
-                  <span class={LINES_REMOVED_CLASS}>−{file.linesRemoved}</span>
-                </Show>
-              </div>
+              <LineCounts file={file} class="flex-shrink-0" />
             </div>
           );
         }}
