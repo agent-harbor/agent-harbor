@@ -85,9 +85,16 @@ questions a header line (11 px) "Questions 7–9 of 12", ‹ › buttons of
   (TDP-AREQ22's observable check).
 - **FB-8** Questions appear on the home / Manager conversation page the same
   way ([Feedback Request UI](../../WebUI-PRD.md#feedback-request-ui)).
-  Current: `HomePageView` has no strip, and
-  `pages-home--conversation-started-by-an-event` ("a feedback request
-  waiting") shows none — a defect this brief fails.
+  Built (branch `ux-gaps`, 2026-11-24): `HomePageView` draws the task page's
+  strip and form (one component, `OpenQuestions`) over the conversation's
+  questions (`GET /api/v1/manager/conversations/{id}/feedback`, ☐ planned on
+  the server, [API.md](../../REST-Service/API.md); the stories' stand-in serves
+  it). A server without the route gets one line where the strip would be:
+  how many questions wait (`waiting.feedbackRequests`), that they cannot be
+  listed here, and to answer from the inbox. Stories:
+  `pages-home--conversation-started-by-an-event`,
+  `…--conversation-question-open`, `…--conversation-answer-not-accepted`
+  (FB-6 with `accepted: false`), `…--conversation-questions-unavailable`.
 
 ### 2.2 The open form (`FeedbackResponse`, `feedback-request-form-<id>`)
 
@@ -222,8 +229,9 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   sliver of feed text visible between them (current 4 px gap shows a cut
   line of the feed, e.g. "running 4 tests", in
   `twelve-questions-seventh-open` — fails).
-- **FB-28** The overlay is as tall as its content up to the column's bottom
-  edge minus 8 px, then scrolls inside; its actions (Submit / Approve /
+- **FB-28** The overlay is as tall as its content up to the top of the
+  column's bottom dock (the composer and the request cards, which it never
+  covers) minus 8 px, then scrolls inside; its actions (Submit / Approve /
   Acknowledge) stay visible: a sticky action row at the overlay's bottom when
   the content scrolls (current `feedback-mockups`: Submit is below the fold
   of a 1000 px viewport — fails).

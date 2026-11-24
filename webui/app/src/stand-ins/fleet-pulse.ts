@@ -240,7 +240,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Review 2 plans waiting on you',
       runs_inline: true,
-      href: '/home',
+      href: '/',
     },
     {
       id: 'rem_hunt',
@@ -249,7 +249,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Start a spec-review hunt in agent-harbor',
       runs_inline: false,
-      href: '/home',
+      href: '/',
     },
     {
       id: 'rem_intake',
@@ -258,7 +258,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Import 14 untriaged issues from the tracker',
       runs_inline: false,
-      href: '/home',
+      href: '/',
     },
   ],
   above: [
@@ -269,7 +269,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Reclaim 180 GiB of build caches on build-02',
       runs_inline: true,
-      href: '/home',
+      href: '/',
     },
     {
       id: 'rem_rent',
@@ -278,7 +278,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Rent a managed 16-core executor (adds about 4 sessions)',
       runs_inline: false,
-      href: '/home',
+      href: '/',
     },
   ],
   below: [
@@ -298,7 +298,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Upgrade team-pool-a to the next tier (adds about 6 sessions)',
       runs_inline: false,
-      href: '/home',
+      href: '/',
     },
   ],
 };

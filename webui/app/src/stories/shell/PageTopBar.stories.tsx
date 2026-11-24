@@ -452,10 +452,44 @@ function openPopup(
   };
 }
 
-/** The hamburger menu open: every destination. */
+/**
+ * The hamburger menu open, its "Theme ▸" submenu too (TOP-64): beside the
+ * panel, every theme with its live preview, in two columns.
+ */
+async function openThemeMenu({ canvasElement }: { canvasElement: HTMLElement }) {
+  const canvas = within(canvasElement);
+  await userEvent.click(await canvas.findByTestId('nav-hamburger-menu'));
+  await userEvent.click(await canvas.findByTestId('nav-menu-theme'));
+  await expect(await canvas.findByRole('menu', { name: 'Theme' })).toBeVisible();
+}
+
+/** The hamburger menu and its theme submenu open, beside the panel. */
 export const HamburgerOpen: Story = {
   render: () => <TaskPageBar />,
-  play: openPopup('nav-hamburger-menu', s => s.findByTestId('nav-hamburger-menu-panel')),
+  play: openThemeMenu,
+};
+
+/** The same in the light theme: each preview keeps its own theme. */
+export const HamburgerOpenLight: Story = {
+  render: () => <TaskPageBar />,
+  globals: { theme: 'light' },
+  play: openThemeMenu,
+};
+
+/** At phone width the submenu does not fit beside the panel: it opens in place, one column. */
+export const HamburgerOpenNarrow: Story = {
+  render: () => <TaskPageBar />,
+  parameters: { viewport: { defaultViewport: 'mobile1' } },
+  globals: { viewport: { value: 'mobile1' } },
+  play: openThemeMenu,
+};
+
+/** The narrow fallback in the light theme. */
+export const HamburgerOpenNarrowLight: Story = {
+  render: () => <TaskPageBar />,
+  parameters: { viewport: { defaultViewport: 'mobile1' } },
+  globals: { viewport: { value: 'mobile1' }, theme: 'light' },
+  play: openThemeMenu,
 };
 
 /** The priority light's menu open. */

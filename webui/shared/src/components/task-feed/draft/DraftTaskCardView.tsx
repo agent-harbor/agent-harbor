@@ -272,6 +272,12 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         extras={props.launchExtras}
         {...(props.launchFleet !== undefined ? { fleet: props.launchFleet } : {})}
         {...(props.launchAccounts !== undefined ? { accounts: props.launchAccounts } : {})}
+        {...(props.launchScheduling !== undefined
+          ? {
+              schedulingVM: props.launchScheduling.vm,
+              onSchedule: props.launchScheduling.onSchedule,
+            }
+          : {})}
         onApply={options => props.onApplyLaunchOptions(options)}
       />
     </article>

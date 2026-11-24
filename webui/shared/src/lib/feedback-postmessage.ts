@@ -34,7 +34,8 @@ export const FEEDBACK_PARENT_INIT_TYPE = 'ah.feedback.init';
  * WebUI token each one takes in `ah.feedback.init`'s `tokens`, so a custom
  * form follows every theme, not only dark/light (specs/Agent-Feedback.md,
  * specs/Design-System/Themes.md THM-4). The page is the popup surface the
- * WebUI frames it in; the chart series are the categorical lanes.
+ * WebUI frames it in; the main button is the theme's main action (Daylight's
+ * green, not the brand blue); the chart series are the categorical lanes.
  */
 export const FEEDBACK_KIT_TOKENS: Readonly<Record<string, string>> = {
   '--ah-page': '--surface-popup',
@@ -53,6 +54,9 @@ export const FEEDBACK_KIT_TOKENS: Readonly<Record<string, string>> = {
   '--ah-brand': '--brand-primary',
   '--ah-brand-hover': '--brand-hover',
   '--ah-brand-light': '--brand-light',
+  '--ah-action': '--action-primary',
+  '--ah-action-hover': '--action-primary-hover',
+  '--ah-action-text': '--action-primary-text',
   '--ah-success': '--status-success',
   '--ah-warning': '--status-waiting',
   '--ah-error': '--status-error',

@@ -125,6 +125,7 @@ const DraftTaskCardContent = (props: {
       launchExtras: state.launchExtras(),
       ...(state.launchFleet() !== undefined ? { launchFleet: state.launchFleet()! } : {}),
       ...(state.launchAccounts() !== undefined ? { launchAccounts: state.launchAccounts()! } : {}),
+      ...(state.launchScheduling !== undefined ? { launchScheduling: state.launchScheduling } : {}),
       onApplyLaunchOptions: state.applyLaunchOptions,
       specSuggestions: state.specSuggestionsProps(),
     });

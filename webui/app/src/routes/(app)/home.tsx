@@ -2,18 +2,13 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The new-conversation page (specs/WebUI-PRD.md, WHOME-AREQ1): `HomePageView`
- * driven by `createHomePageVM` over the services of `useHomeServices`
- * (WTA-AREQ3/4). It becomes `/` when `HOME_IS_ROOT` is set
- * (pages/home/config.ts).
+ * `/home`, where the new-conversation page lived before it became `/`
+ * (WHOME-AREQ1): old links and bookmarks land on `/`, their query kept.
  */
 
-import { HomePageView } from '../../pages/home/HomePageView';
-import { createHomePageVM } from '../../pages/home/home-page-vm';
-import { useHomeServices } from '../../pages/home/services-context';
+import { Navigate, useLocation } from '@solidjs/router';
 
-export default function Home() {
-  return (
-    <HomePageView vm={createHomePageVM(useHomeServices(), { conversationId: () => undefined })} />
-  );
+export default function HomeRedirect() {
+  const location = useLocation();
+  return <Navigate href={`/${location.search}`} />;
 }
