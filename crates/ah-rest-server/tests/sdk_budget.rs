@@ -5049,3 +5049,401 @@ async fn test_an_absolute_top_up_charges_the_envelope_its_difference() -> anyhow
     stop(server).await;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// M6: the Workspace-Template circuit breaker at dispatch
+// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker").
+// The breaker's ceilings come from a workspace's database configuration layer
+// written from the REAL embedded `solo-full-company` manifest; its spend is
+// the organization's `daily` and `monthly` rollups of the real ledger.
+//
+// Mocks: none. As in M4, two fixtures are written straight to the server's
+// own SQLite file, each the row its production writer makes: the workspace
+// configuration layer (what `PUT /api/v1/workspaces/{id}/configuration` and
+// the server-side template apply store) and the spend ledger (what the
+// proxies' turn settlement stores; no proxy runs here).
+// ---------------------------------------------------------------------------
+
+/// The model the M6 tasks run: priced, so a dispatch carries a USD
+/// reservation the breaker weighs.
+const M6_MODEL: &str = USD_TASK_MODEL;
+
+/// `POST /api/v1/workspaces`: a new organization-level workspace's identity.
+async fn create_catalog_workspace(server: &RunningServer, name: &str) -> anyhow::Result<String> {
+    let response = Client::new()
+        .post(server.api_url("/workspaces"))
+        .json(&json!({ "name": name }))
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    anyhow::ensure!(
+        status.is_success(),
+        "create workspace answered {status}: {body}"
+    );
+    Ok(body["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("a workspace has an id: {body}"))?
+        .to_string())
+}
+
+/// Store `document` as workspace `uid`'s database configuration layer.
+async fn put_workspace_layer(db_path: &Path, uid: &str, document: Value) -> anyhow::Result<()> {
+    use ah_local_db::{ConfigFragmentsStore, FragmentScope, NewConfigFragment};
+    let db = open_server_db(db_path).await?;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    ConfigFragmentsStore::for_database(&db)
+        .upsert_fragment(
+            &org,
+            &NewConfigFragment {
+                scope: FragmentScope::Workspace,
+                scope_key: uid.to_string(),
+                fragment_name: "workspace-file".to_string(),
+                document,
+                enforced: Vec::new(),
+                updated_by: None,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// The keys `ah workspace init --template <template>` writes for the
+/// template's defaults (`org` roles, escalation and `[org.spend]`,
+/// `workspace_template`, `extensions.<template>.options`), from the real
+/// embedded manifest, with the template's monthly ceiling in USD.
+fn template_workspace_config(template: &str) -> anyhow::Result<(Value, f64)> {
+    use ah_extensions::builtin::BuiltinCatalog;
+    use ah_extensions::schema::OptionValue;
+    let catalog = BuiltinCatalog::discover(&ah_lib_loader::AhLib::embedded());
+    let manifest = &catalog
+        .get(template)
+        .ok_or_else(|| anyhow::anyhow!("{template} is a built-in template"))?
+        .manifest;
+    let none = std::collections::BTreeMap::new();
+    let spec = manifest.resolve_workspace_template(&none)?;
+    let options = manifest.resolve_options(&none)?;
+    let monthly: f64 = options
+        .get("monthly_spend_cap_usd")
+        .ok_or_else(|| anyhow::anyhow!("{template} declares a monthly ceiling"))?
+        .parse()?;
+    let roles: Vec<Value> = spec
+        .roles
+        .iter()
+        .map(|role| json!({ "id": role.id, "description": role.title, "grants": role.grants }))
+        .collect();
+    let mut spend = serde_json::Map::new();
+    for role in &spec.roles {
+        match &role.monthly_spend_usd {
+            Some(OptionValue::Int(n)) => spend.insert(role.id.clone(), json!({ "monthly-usd": n })),
+            Some(OptionValue::Str(s)) => spend.insert(role.id.clone(), json!({ "monthly-usd": s })),
+            _ => None,
+        };
+    }
+    let config = json!({
+        "org": { "name": "Acme", "roles": roles, "escalation": spec.escalation, "spend": spend },
+        "workspace_template": {
+            "name": template,
+            "autonomy_mode": "department-owner",
+            "enabled_practices": spec.enabled_practices,
+        },
+        "extensions": { template: { "enabled": true, "options": {
+            "monthly_spend_cap_usd": monthly
+        } } },
+    });
+    Ok((config, monthly))
+}
+
+/// Create a task on `M6_MODEL` that runs for catalog workspace `uid`.
+async fn create_workspace_task(
+    server: &RunningServer,
+    dir: &Path,
+    uid: &str,
+) -> anyhow::Result<String> {
+    std::fs::create_dir_all(dir)?;
+    let mut request = task_request(dir, None);
+    request.agents = vec![agent_choice(M6_MODEL)];
+    request.workspace = Some(ah_rest_api_contract::WorkspaceConfig {
+        id: Some(uid.to_string()),
+        snapshot_preference: Vec::new(),
+    });
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let created: CreateTaskResponse = client.create_task(&request).await?;
+    settle_startup_sessions(server, &created.task_id).await?;
+    Ok(created.task_id)
+}
+
+/// Record one settled, priced turn of `microdollars` in the ledger, as the
+/// proxy does after a response completes.
+async fn record_priced_turn(
+    db_path: &Path,
+    task_id: &str,
+    session_id: &str,
+    microdollars: u64,
+) -> anyhow::Result<()> {
+    use ah_domain_types::spend::SpendTurnUsage;
+    use ah_local_db::{SpendLedgerStore, SpendRecordOutcome, SpendTurn, SpendTurnScopes};
+    let db = open_server_db(db_path).await?;
+    let outcome = SpendLedgerStore::new(db.pool())
+        .record_turn(&SpendTurn {
+            scopes: SpendTurnScopes {
+                org_id: ah_local_db::TenantContext::default().org_id().as_str().to_string(),
+                team_id: None,
+                campaign_id: Some(task_id.to_string()),
+                session_id: session_id.to_string(),
+                role: "implementation".to_string(),
+            },
+            request_id: format!("{session_id}-{}", uuid::Uuid::new_v4()),
+            provider: "anthropic".to_string(),
+            model: M6_MODEL.to_string(),
+            credential_account: None,
+            usage: SpendTurnUsage {
+                uncached_input: 1_000,
+                ..SpendTurnUsage::default()
+            },
+            cost_microdollars: Some(microdollars),
+            recorded_at_ms: chrono::Utc::now().timestamp_millis(),
+        })
+        .await?;
+    anyhow::ensure!(
+        matches!(outcome, SpendRecordOutcome::Recorded { .. }),
+        "the turn was recorded"
+    );
+    Ok(())
+}
+
+/// Every recorded window epoch of workspace `uid`'s breaker.
+async fn recorded_breaker(
+    db_path: &Path,
+    uid: &str,
+) -> anyhow::Result<Vec<ah_local_db::WorkspaceBreakerRecord>> {
+    let db = open_server_db(db_path).await?;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    Ok(ah_local_db::WorkspaceBreakerStore::new(db.pool()).list(&org, uid).await?)
+}
+
+/// The recorded `monthly` window of the current epoch.
+fn recorded_monthly(
+    records: &[ah_local_db::WorkspaceBreakerRecord],
+) -> Option<&ah_local_db::WorkspaceBreakerReading> {
+    let epoch = ah_domain_types::spend::SpendWindowKind::Monthly
+        .window_start_ms(chrono::Utc::now().timestamp_millis());
+    records.iter().map(|record| &record.reading).find(|reading| {
+        reading.window_kind == ah_domain_types::spend::SpendWindowKind::Monthly
+            && reading.window_start_ms == epoch
+    })
+}
+
+/// The M6 scenario's servers, workspaces and tasks.
+struct BreakerScenario {
+    _temp: tempfile::TempDir,
+    server: RunningServer,
+    db_path: std::path::PathBuf,
+    /// The template-configured workspace and the task that runs for it.
+    capped: String,
+    task_id: String,
+    token: String,
+    /// The workspace with no ceiling and its task.
+    uncapped: String,
+    other_task: String,
+    other_token: String,
+    ceiling_usd: f64,
+}
+
+/// One `spawnSession` of an implementation session into `task_id`.
+async fn spawn_implementation(
+    server: &RunningServer,
+    token: &str,
+    task_id: &str,
+    prompt: &str,
+) -> anyhow::Result<(StatusCode, Value)> {
+    spawn_session(
+        &Client::new(),
+        server,
+        token,
+        task_id,
+        json!({ "role": "implementation", "prompt": prompt }),
+    )
+    .await
+}
+
+/// A server with a `solo-full-company` workspace (its configuration layer
+/// from the real manifest) and a workspace with no template, each with a
+/// task on [`M6_MODEL`].
+async fn breaker_scenario() -> anyhow::Result<BreakerScenario> {
+    let temp = tempfile::tempdir()?;
+    let server = Box::pin(start_server(temp.path())).await?;
+    let db_path = temp.path().join("rest.sqlite");
+    let capped = create_catalog_workspace(&server, "zero-overspend").await?;
+    let (config, ceiling_usd) = template_workspace_config("solo-full-company")?;
+    put_workspace_layer(&db_path, &capped, config).await?;
+    let uncapped = create_catalog_workspace(&server, "no-template").await?;
+    let task_id = Box::pin(create_workspace_task(
+        &server,
+        &temp.path().join("capped"),
+        &capped,
+    ))
+    .await?;
+    let other_task = Box::pin(create_workspace_task(
+        &server,
+        &temp.path().join("uncapped"),
+        &uncapped,
+    ))
+    .await?;
+    let token = server.manager_token(&task_id);
+    let other_token = server.manager_token(&other_task);
+    Ok(BreakerScenario {
+        _temp: temp,
+        server,
+        db_path,
+        capped,
+        task_id,
+        token,
+        uncapped,
+        other_task,
+        other_token,
+        ceiling_usd,
+    })
+}
+
+/// A workspace configured by the `solo-full-company` template (a $2,500
+/// monthly ceiling) has its breaker measured from the ledger's organization
+/// totals: at 99% of the ceiling a dispatch is admitted and the breaker is
+/// recorded `armed`; one more turn reaches the ceiling, the breaker is
+/// recorded `tripped` once, and every further `spawnSession` is refused with
+/// 429 `budget_exhausted` naming the organization's monthly window, starting
+/// nothing. A workspace with no ceiling stays `unlimited` and is admitted
+/// whatever the ledger holds.
+///
+/// Each phase is its own boxed future: a debug build lays out every awaited
+/// future of one async body on the poll's stack frame, and one body holding
+/// them all overflows the test thread's 2 MiB stack.
+#[tokio::test]
+async fn test_workspace_template_breaker_trips_from_ledger_totals_and_freezes_dispatch()
+-> anyhow::Result<()> {
+    let scenario = Box::pin(breaker_scenario()).await?;
+    assert_eq!(
+        scenario.ceiling_usd, 2500.0,
+        "the template's default monthly ceiling"
+    );
+    Box::pin(breaker_armed_at_99_percent(&scenario)).await?;
+    Box::pin(breaker_trips_at_the_ceiling(&scenario)).await?;
+    Box::pin(unlimited_workspace_is_admitted(&scenario)).await?;
+    stop(scenario.server).await;
+    Ok(())
+}
+
+/// 99% of the ceiling: armed, and a dispatch is admitted.
+async fn breaker_armed_at_99_percent(s: &BreakerScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState;
+    // The implementation reservation fits in the last 1% of the ceiling, so
+    // the armed breaker admits it and only the ledger total can refuse.
+    let reservation = budget::role_estimate(BudgetUnit::Usd, "implementation", M6_MODEL)
+        .map_err(anyhow::Error::msg)?;
+    assert!(
+        reservation > 0.0 && reservation < s.ceiling_usd / 100.0,
+        "{reservation}"
+    );
+    for share in [1_000_000_000u64, 1_000_000_000, 475_000_000] {
+        record_priced_turn(&s.db_path, &s.task_id, "ledger-turns", share).await?;
+    }
+    let (status, body) = Box::pin(spawn_implementation(
+        &s.server,
+        &s.token,
+        &s.task_id,
+        "Implement it.",
+    ))
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "armed at 99% admits: {body}");
+    let admitted = body["id"].as_str().unwrap_or_default().to_string();
+    s.server.end_session(&admitted, SessionStatus::Completed).await;
+    let records = recorded_breaker(&s.db_path, &s.capped).await?;
+    let monthly = recorded_monthly(&records).expect("the monthly epoch is recorded");
+    assert_eq!(monthly.state, WorkspaceBreakerState::Armed, "{records:?}");
+    assert_eq!(monthly.spent_microdollars, 2_475_000_000, "{records:?}");
+    assert_eq!(monthly.ceiling_microdollars, Some(2_500_000_000));
+    Ok(())
+}
+
+/// One more turn reaches the ceiling: the next dispatch is refused naming
+/// the org's monthly window, starts nothing, and the trip is recorded once.
+async fn breaker_trips_at_the_ceiling(s: &BreakerScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState;
+    record_priced_turn(&s.db_path, &s.task_id, "ledger-turns", 25_000_000).await?;
+    let before = sessions_of_role(&s.server, &s.task_id, "implementation").await?;
+    let (status, refusal) = Box::pin(spawn_implementation(
+        &s.server,
+        &s.token,
+        &s.task_id,
+        "Implement the next change.",
+    ))
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refusal}");
+    assert_eq!(refusal["error"], "budget_exhausted", "{refusal}");
+    assert_eq!(refusal["scope"], "org", "{refusal}");
+    assert_eq!(refusal["window"], "monthly", "{refusal}");
+    assert_eq!(refusal["unit"], "usd", "{refusal}");
+    assert_eq!(refusal["limit"].as_f64(), Some(s.ceiling_usd), "{refusal}");
+    assert_eq!(refusal["spent"].as_f64(), Some(s.ceiling_usd), "{refusal}");
+    assert!(
+        refusal["detail"].as_str().unwrap_or_default().contains(&s.capped),
+        "the refusal names the workspace: {refusal}"
+    );
+    assert_eq!(
+        sessions_of_role(&s.server, &s.task_id, "implementation").await?,
+        before,
+        "a refused dispatch starts nothing"
+    );
+    let records = recorded_breaker(&s.db_path, &s.capped).await?;
+    let tripped = recorded_monthly(&records).expect("the monthly epoch is recorded").clone();
+    assert_eq!(tripped.state, WorkspaceBreakerState::Tripped, "{records:?}");
+    assert_eq!(tripped.spent_microdollars, 2_500_000_000, "{records:?}");
+
+    // Tripped, it refuses work that reserves nothing too (an ask is weighed
+    // with no USD amount), and the trip is recorded once for the epoch.
+    let (status, body) = Box::pin(post_ask(&s.server, &s.token)).await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["scope"], "org", "{body}");
+    let (status, body) = Box::pin(spawn_implementation(
+        &s.server,
+        &s.token,
+        &s.task_id,
+        "Try once more.",
+    ))
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let records = recorded_breaker(&s.db_path, &s.capped).await?;
+    assert_eq!(
+        recorded_monthly(&records),
+        Some(&tripped),
+        "a measurement in the recorded state records nothing"
+    );
+    Ok(())
+}
+
+/// Negative control: a workspace with no ceiling is unlimited and is
+/// admitted, although the organization's ledger total is at the ceiling.
+async fn unlimited_workspace_is_admitted(s: &BreakerScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState;
+    let (status, body) = Box::pin(spawn_implementation(
+        &s.server,
+        &s.other_token,
+        &s.other_task,
+        "Implement elsewhere.",
+    ))
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "an unlimited workspace admits: {body}"
+    );
+    let records = recorded_breaker(&s.db_path, &s.uncapped).await?;
+    assert_eq!(records.len(), 2, "both windows are recorded: {records:?}");
+    assert!(
+        records
+            .iter()
+            .all(|record| record.reading.state == WorkspaceBreakerState::Unlimited),
+        "{records:?}"
+    );
+    Ok(())
+}

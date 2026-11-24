@@ -1017,7 +1017,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "core DEB/apt upgrade path only",
             "real version N and N+1 `.deb` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "`apt`",
             "`ah agent record`",
             "prepared Ubuntu Incus snapshot recipe is a separate maintained artifact",
@@ -1045,6 +1047,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus DEB upgrade design",
+        &incus_deb_design,
+        &["agent-harbor-cli"],
+        &log,
+    );
     let incus_deb_rollback_design = read_repo(
         "tests/native-linux-package-upgrade/Incus-DEB-Rollback-Upgrade-Test-Design.md",
         &log,
@@ -1058,7 +1068,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "`after-successor-before-publication`",
             "real version N and N+1 `.deb` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "production nFPM manifests",
             "real `apt` and `dpkg`",
             "real daemon and real `ah agent record` runner processes",
@@ -1103,6 +1115,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus DEB rollback design",
+        &incus_deb_rollback_design,
+        &["agent-harbor-cli"],
+        &log,
+    );
     let incus_rpm_design = read_repo(
         "tests/native-linux-package-upgrade/Incus-RPM-Upgrade-Test-Design.md",
         &log,
@@ -1114,7 +1134,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "core RPM/dnf upgrade path only",
             "real version N and N+1 `.rpm` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "production nFPM",
             "real `dnf` and `rpm`",
             "`guest-rpm-upgrade-driver.sh`",
@@ -1145,6 +1167,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus RPM upgrade design",
+        &incus_rpm_design,
+        &["agent-harbor-cli"],
+        &log,
+    );
     let incus_pacman_design = read_repo(
         "tests/native-linux-package-upgrade/Incus-Pacman-Upgrade-Test-Design.md",
         &log,
@@ -1156,7 +1186,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "core Pacman/Arch upgrade path only",
             "real version N and N+1 `.pkg.tar.zst` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "production nFPM",
             "real `pacman -U`",
             "`guest-pacman-upgrade-driver.sh`",
@@ -1186,6 +1218,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "Windows package workloads",
             "full M6/M7 completion",
         ],
+        &log,
+    );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus Pacman upgrade design",
+        &incus_pacman_design,
+        &["agent-harbor-cli"],
         &log,
     );
     let package_test_log_hygiene_design = read_repo(
@@ -4057,17 +4097,34 @@ fn verify_user_install_upgrade_docs_describe_installed_version_model() {
     let readme = read_repo("README.md", &log);
     let guide = read_repo("docs/Installing-And-Upgrading.md", &log);
 
+    // The README's upgrade text is the public one: re-run the installer, or
+    // upgrade through the package manager, with the public install docs for
+    // the rest (operator decision RD1 (a), Zahary Karadjov, 2026-11-23). The
+    // Home Manager flow over the product flake and the pointer to
+    // docs/Installing-And-Upgrading.md left the README under IS-M2 D8 and
+    // IS-M8 Q5, and H1 (2026-11-21) keeps the Home Manager pointer removed
+    // (milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org).
+    // The installed-version model itself is checked in the guide below.
     assert_all_present(
         "README.md install/upgrade pointers",
         &readme,
         &[
-            "[Installing and Upgrading](./docs/Installing-And-Upgrading.md)",
-            "smooth-upgrade path is the normal Nix flow",
-            "nix flake update",
-            "source checkout input",
-            "home-manager switch",
-            "installed-version activation model",
+            "curl -fsSL https://install.agent-harbor.com | sh",
+            "To upgrade, run the install script again",
+            "or use your package manager",
+            "`apt upgrade`",
+            "`dnf upgrade`",
+            "`pacman -Syu`",
+            "`apk upgrade`",
+            "`brew upgrade`",
+            "[Installation](https://docs.agent-harbor.com/getting-started/installation)",
         ],
+        &log,
+    );
+    assert_all_absent(
+        "README.md after the Home Manager pointer's removal (IS-M8 Q5, H1)",
+        &readme,
+        &["home-manager switch"],
         &log,
     );
 

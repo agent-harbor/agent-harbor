@@ -14,21 +14,11 @@ import { createResource, Show, Suspense } from 'solid-js';
 import { A } from '@solidjs/router';
 import { portalApiClient } from '~/services/portal/api';
 import type { PortalDashboardSummary } from '~/services/portal/types';
+import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 
 export interface PortalDashboardProps {
   /** Initial dashboard data (for SSR) */
   initialData?: PortalDashboardSummary;
-}
-
-/**
- * Format bytes to human-readable string.
- */
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }
 
 /**
@@ -50,8 +40,8 @@ function calculatePercentage(used: number, limit: number | undefined): number {
  * Get color class based on percentage.
  */
 function getProgressColor(percentage: number): string {
-  if (percentage >= 90) return 'bg-red-500';
-  if (percentage >= 70) return 'bg-yellow-500';
+  if (percentage >= 90) return 'bg-status-error';
+  if (percentage >= 70) return 'bg-status-warning';
   return 'bg-brand';
 }
 
@@ -188,7 +178,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
           when={!data.error}
           fallback={
             <div
-              class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+              class="rounded-lg border border-status-error/40 bg-status-error/10 p-4 text-sm text-primary"
               role="alert"
             >
               Failed to load dashboard data. Please try again later.
@@ -234,7 +224,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
                     value={summary().usage.active_sessions}
                     subtitle="Currently running"
                     icon="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"
-                    color="bg-green-500/15"
+                    color="bg-status-success/10"
                   />
                   <StatCard
                     title="API Keys"

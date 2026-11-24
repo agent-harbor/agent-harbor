@@ -212,7 +212,7 @@ describe('the left sidebar', () => {
     const { sidebar, row, loaded } = setup();
     await loaded();
     const group = sidebar.querySelector<HTMLElement>('[data-group="initiatives"]')!;
-    expect(group.querySelector('h3')!.textContent).toBe('Active branches');
+    expect(group.querySelector('h3')!.textContent).toBe('Active Branches');
     expect(sidebar.textContent).not.toContain('Other sessions');
     expect(sidebar.textContent).not.toContain('Initiatives');
     const rows = [...group.querySelectorAll<HTMLElement>('[data-node="initiative"]')];
@@ -335,7 +335,11 @@ describe('the left sidebar', () => {
     fireEvent.click(initiativePie);
     const viewer = await screen.findByTestId('task-progress-viewer');
     await waitFor(() => expect(viewer.textContent).toContain('Inbox Prioritization'));
+    // An anchored popup, not a modal: a click inside keeps it, one outside closes it.
+    fireEvent.pointerDown(viewer);
     fireEvent.click(viewer);
+    expect(screen.getByTestId('task-progress-viewer')).toBe(viewer);
+    fireEvent.pointerDown(document.body);
     expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
 
     const sessionPie = row('sess-inbox')!.querySelector('button[aria-label]')!;
@@ -366,6 +370,29 @@ describe('the left sidebar', () => {
       ]),
     );
     expect(row('chat-inbox-triage')).toBeNull();
+  });
+
+  it('ends each History row with its last activity as a short relative date', async () => {
+    const now = Date.parse('2026-11-21T12:00:00Z');
+    const { row, loaded } = setup({ kind: 'new' }, { now: () => now });
+    await loaded();
+    fireEvent.click(screen.getByTestId('sidebar-history-toggle'));
+    await waitFor(() => expect(row('sess-archived-rename')).toBeTruthy());
+    const age = (id: string) =>
+      row(id)?.querySelector('[data-testid="sidebar-row-age"]')?.textContent ?? null;
+    // Finished sessions of the tree: the pie and the title, then the date.
+    expect(age('sess-done')).toBe('3d');
+    expect(age('sess-flaky-ci')).toBe('2w');
+    expect(age('sess-docs-tour')).toBe('1mo');
+    // History entries the search found: a chat and an indexed coding session.
+    expect(age('chat-keychain')).toBe('5d');
+    expect(age('sess-archived-rename')).toBe('2w');
+    // The full time is the tooltip.
+    expect(row('chat-keychain')?.querySelector('time')?.getAttribute('datetime')).toBe(
+      '2026-11-16T09:12:00Z',
+    );
+    // Rows outside History carry no date.
+    expect(row('sess-ux-home')?.querySelector('[data-testid="sidebar-row-age"]')).toBeNull();
   });
 
   it('mirrors the search in ?q=: opens with it, writes it once typing pauses, follows outside changes', async () => {
@@ -451,7 +478,10 @@ describe('the left sidebar', () => {
         },
       },
     );
-    expect((await screen.findByTestId('sidebar-error')).textContent).toContain('500');
+    const error = await screen.findByTestId('sidebar-error');
+    // It names the list that failed and the status in words (LSB-26).
+    expect(error.textContent).toContain("Couldn't load conversations");
+    expect(screen.getByTestId('sidebar-error-summary').textContent).toBe('Server error 500');
     await waitFor(() => expect(screen.queryAllByTestId('home-tree-loading')).toHaveLength(0));
   });
 });
@@ -488,14 +518,15 @@ describe('the widened sidebar (the operator, 2026-11-18)', () => {
     }
   });
 
-  it('lays the cards out in 2, 3 and 4 columns by container queries', async () => {
+  it('lays the cards out in 2, 3 and 4 masonry columns by container queries', async () => {
     const { sidebar, loaded } = setup();
     await loaded();
     const grid = sidebar.querySelector('[data-group="conversations"] > div')!;
     for (const cls of [
-      '@min-[600px]:grid-cols-2',
-      '@min-[900px]:grid-cols-3',
-      '@min-[1200px]:grid-cols-4',
+      '@min-[600px]:columns-2',
+      '@min-[900px]:columns-3',
+      '@min-[1200px]:columns-4',
+      '@min-[600px]:*:break-inside-avoid',
     ])
       expect(grid.classList).toContain(cls);
   });

@@ -148,9 +148,14 @@ describe("the status bar's inbox", () => {
     expect(next.tagName).toBe('BUTTON');
     expect(next.getAttribute('aria-keyshortcuts')).toBe('Alt+]');
     expect(next.getAttribute('aria-label')).toBe('Next in inbox (Alt+])');
-    // The key before the label, bold, as every hint of the bar.
+    // The key before the label, a key cap (the shared `.kbd`, as the search
+    // box's), as every hint of the bar.
     expect(next.firstElementChild!.textContent).toBe('Alt+]');
-    expect(next.firstElementChild!.className).toContain('font-bold');
+    expect(next.firstElementChild!.tagName).toBe('KBD');
+    expect(next.firstElementChild!.classList.contains('kbd')).toBe(true);
+    // Never brighter than its label (the operator, 2026-11-21): the key cap's
+    // colour is the secondary text, the label's too.
+    expect(next.lastElementChild!.className).toContain('text-secondary');
   });
 
   it("the bell's number sits inside its button, never over a neighbour", async () => {

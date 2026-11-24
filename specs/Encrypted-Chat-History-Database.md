@@ -371,7 +371,7 @@ were weighed against the goal of stopping the prompt at a pin bump:
    standalone `ah` stays ad-hoc signed unless the same CI step signs it, and
    keeps asking once per update.
    Amended by the operator's decision of 2026-11-22
-   ([Packaging.md PKG-AREQ9](./Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)):
+   ([Packaging.md PKG-AREQ9](./Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)):
    the same CI step also signs and notarizes the fleet's standalone `ah` with
    the team's Developer ID and the hardened runtime, under the fixed
    identifier `com.agentharbor.ah`, and fleet Macs install that signed copy
@@ -1712,8 +1712,12 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     `daemon.sqlite` still holds a chat-session record, an adapter
     conversation or a sync cursor, the opener takes
     `<history.sqlite>.migrate.lock`, backs `daemon.sqlite` up
-    (`*.pre-sds3.bak`, once), copies (idempotent, paged), and drops the
-    legacy history tables and vacuums only after a completed copy. A failed
+    (`*.pre-sds3.bak`, once: the main file read through SQLite's file
+    layer and the `-wal` copied, the `-shm` left for the backup's first
+    opener to rebuild, so the copy drops none of the daemon's own locks;
+    see SDS3, "An opener without the key fails clearly"), copies
+    (idempotent, paged), and drops the legacy history tables and vacuums
+    only after a completed copy. A failed
     drop is logged and retried at the next open. Rows a process still
     writes to the legacy tables (an older binary) are copied at the next
     open; an update of a session already copied is not (skip by id).
@@ -2343,7 +2347,14 @@ production).**
   the daemon opens it, and they do this before anything touches the file:
   nothing is created, migrated or changed. A raw `sqlx` or `rusqlite` opener
   without the key gets SQLite's "file is not a database". A non-empty file
-  that is not a database at all is refused the same way.
+  that is not a database at all is refused the same way. The header is read
+  through SQLite's own file layer (its default VFS), never through a plain
+  file handle: the daemon opens `daemon.sqlite` many times in one process,
+  and on Unix closing any descriptor of a file drops every POSIX lock the
+  process holds on it, including the shared lock each of its open WAL
+  connections keeps. Another process could then delete `-wal` and `-shm`
+  under those connections (stale reads, short reads, a
+  corrupted file; `ah-local-db` `tests/in_process_open_keeps_sqlite_locks.rs`).
 - **Tests.** In `ah-local-db`, `tests/sds3_daemon_db_keying.rs`:
   - a file held by another process (this test binary started again) is left
     plaintext and served, then converted at the next open;
@@ -3135,9 +3146,13 @@ is written. The response carries no titles or content.
 
 #### Search box
 
+- Its placeholder names what it filters and ends with "Type ? for help"
+  ("Filter branches… Type ? for help"; amendment below).
 - Typing a known key prefix at the start of a term opens a completion popup
   listing the matching keys with a one-line description. Accepting one inserts
-  `key:`.
+  `key:`. Typing `?` at the start of a term opens the menu of all the box's
+  keys, and the sigils `#`, `@` and `!` and `-` negation are shortcuts for
+  keys and their exclusion (the 2026-11-19 amendment below).
 - After `key:`, the popup lists that key's values: the enumerations for
   `kind`, `origin` and `has`, and facet values for the others, ordered by count
   and narrowed by what has been typed. Accounts and profiles show their
@@ -3166,6 +3181,8 @@ the query, which is the quickest way to browse one account.
 
 The query is reflected in the URL (`?q=` on the history route), so a filtered
 view survives a reload and can be bookmarked.
+
+<a id="filter-language-shortcuts"></a>
 
 #### ☐ Amended (operator, 2026-11-19): shortcuts, the `?` key menu, negation, and the changes filter
 
@@ -3201,6 +3218,12 @@ completion (`webui/shared/src/lib/filter-language.ts`; `history-query.ts` and
   reload is stable.
 - **The advanced panels** edit the same terms (the changes panel's Status and
   Branch controls write `status:` and `branch:`).
+- **Help in the placeholder** (operator, 2026-11-19: "The filter input boxes
+  need placeholder text. It should end with "Type ? for help"."). Every box
+  that speaks the language has a placeholder naming what it filters and ending
+  with "Type ? for help" ("Filter branches… Type ? for help", "Filter
+  requirements… Type ? for help"). The boxes' look is the WebUI's
+  ([WebUI-PRD.md → WHOME-AREQ9](WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)).
 
 The keys each box maps:
 

@@ -13,6 +13,7 @@ import { HostedAuthGate } from '../components/platform/HostedAuthGate';
 import { InboxProvider } from '../contexts/InboxContext';
 import {
   loadWorkspaceTemplates as loadTemplates,
+  loadWorkspaceIndexSummary,
   submitWorkspaceTemplate as submitTemplate,
 } from '../lib/workspace-switcher-live';
 
@@ -26,7 +27,9 @@ const hasOwnTopBar = (pathname: string) =>
   /^\/tasks\/[^/]+/.test(pathname) ||
   // The home and Manager conversation pages share the task page's top bar.
   pathname === HOME_PATH ||
-  /^\/c\/[^/]+/.test(pathname);
+  /^\/c\/[^/]+/.test(pathname) ||
+  // The workspace index's browse page (specs/Workspace-Index.md, WSIX-AREQ4).
+  /^\/workspaces\/[^/]+\/(issues|areqs)\/?$/.test(pathname);
 
 export default function AppLayout(props: RouteSectionProps) {
   const location = useLocation();
@@ -39,6 +42,7 @@ export default function AppLayout(props: RouteSectionProps) {
               <Navbar
                 inputRequired={<InboxNavigation />}
                 templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
+                loadIndexSummary={loadWorkspaceIndexSummary}
               />
             </Show>
           }

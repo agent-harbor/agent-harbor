@@ -11,7 +11,7 @@ cspell:words scriptlet
 
 This proof is the APK/apk package-manager rollback slice for the
 `agent-harbor-ai-tools` split package. It builds real `agent-harbor-fs`,
-`agent-harbor-cli`, and `agent-harbor-ai-tools` APK packages for versions N and
+`agent-harbor-ai-tools`, and `agent-harbor` APK packages for versions N and
 N+1 with production nFPM manifests, production lifecycle scripts, stable
 launchers, real portable Nix binaries for the core payload, and deterministic
 AI-tool payload fixtures for `codex`, `codex-acp`, and `claude-code-acp`.
@@ -67,8 +67,8 @@ can read it.
 
 The default effective fault is an APK-specific stale live-reference failure:
 
-- Install N `agent-harbor-fs`, `agent-harbor-cli`, and
-  `agent-harbor-ai-tools`.
+- Install N `agent-harbor-fs`, `agent-harbor-ai-tools`, and
+  `agent-harbor`.
 - Start a real packaged N daemon.
 - Start a long-running N `/usr/bin/codex --hold ...` under a real packaged
   `ah agent record` runner and prove both resolve through the N activation
@@ -124,8 +124,8 @@ The required APK facts are:
 
 - apk exits nonzero for the scriptlet failure.
 - The package database state after the fault is recorded; on the current proof
-  path it records N+1 for `agent-harbor-fs`, `agent-harbor-cli`, and
-  `agent-harbor-ai-tools`.
+  path it records N+1 for `agent-harbor-fs`, `agent-harbor-ai-tools`, and
+  `agent-harbor`.
 - Scriptlet failure evidence is present in the apk logs.
 - In post-takeover mode, the evidence must also prove successor daemon
   takeover, daemon rollback success, restored daemon N from a new process, and
@@ -142,7 +142,7 @@ same N+1 package files, indexes it with `apk index`, and runs:
 
 ```text
 apk fix --allow-untrusted --repository <repo> --reinstall \
-  agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools
+  agent-harbor-fs agent-harbor-ai-tools agent-harbor
 ```
 
 The repair must rerun real N+1 scriptlets through apk, advance current metadata
@@ -208,3 +208,19 @@ decoded real third-party adapter package-manager sessions with a mocked LLM,
 Pacman/Arch AI-tools post-takeover publication-failure rollback,
 non-Docker package-manager/container/VM rollback coverage, or full M6/M7
 release gates.
+
+## The Package Set
+
+Since BPP-M2p (`specs/Packaging.md` § Package Hierarchy, PKG-AREQ10) the
+package that carries `ah` and its activation is `agent-harbor`, which depends
+on `agent-harbor-fs` and `agent-harbor-ai-tools` of its own version; the
+retired CLI-only package this proof installed before is no longer built. The
+runner expands each production nFPM config with `nfpm-package-set.py`. The
+`ah`, snapshot daemon, AgentHarborFS and proxy binaries are the real portable
+builds. Every other payload is a stand-in: Appium, `oq`, the AI tools (unless
+this proof stages its own versioned AI-tools payloads), and a stub Electron app
+that nothing in the guest starts. Every dependency on a distribution package
+except `tmux` and `fuse3` is left out, so the guest needs nothing the prepared
+base images do not carry. The Electron libraries and the desktop stack are
+checked by `tests/nfpm_package_relations_test.py` and the release's repository
+installs, not here.

@@ -42,7 +42,11 @@ export function AppFrame(props: AppFrameProps): JSX.Element {
   };
   return (
     <StatusBarSlotContext.Provider value={slot}>
-      <div class="flex h-screen flex-col bg-surface-page" data-testid="app-frame">
+      <div class="app-frame flex h-screen flex-col bg-surface-page" data-testid="app-frame">
+        {/* In the macOS app, a frame with no top bar shows a blank drag band
+            here so the OS window controls sit in it, not over the page
+            (WUI-SH-9; hidden otherwise, see app.css). */}
+        <div class="window-titlebar-band" aria-hidden="true" data-testid="window-titlebar-band" />
         {props.navbar}
         <main id="main" class="min-h-0 flex-1 overflow-hidden">
           {props.children}

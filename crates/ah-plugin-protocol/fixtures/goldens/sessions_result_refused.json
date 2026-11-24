@@ -1,0 +1,11 @@
+{
+  "method": "sessions/result",
+  "params": {
+    "requestId": "repo-stats:t1:7",
+    "plugin": "repo-stats",
+    "error": {
+      "code": "not-granted",
+      "message": "plugin repo-stats was not granted sessions.read (its manifest does not declare \"sessions\": [\"read\"])"
+    }
+  }
+}

@@ -2425,7 +2425,7 @@
 *** Spec Changes
     - spec: specs/Credentials-Management.md
       sections: Five-hour admission (Availability and the concurrency cap; Every binding path; When no account passes; What the gate does not touch); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31)
-      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). Status: not yet implemented in the local launcher's non-balanced strategies and its account resolution.
+      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). S2b: the local launcher's every strategy (default, round-robin, highest-limit: their order, single-account shortcut and every-account-at-its-limit choice) and its account resolution (the single-active-account shortcut, a task's account hint and the configured default account, preferences like the proxy's hints per rule 2 of Accounts known to be at a limit) are bounded too; the person's pick at the interactive prompt stays outside the bound like --account (an assumption pending approval). Status: implemented at every binding path except a local continuation's re-binding (session_affinity::rebind_continuation), which is recorded in the issue as open.
       commits: 696ad7fb410, a4ea62df8e
       approval: pending
     - spec: specs/Remote-LLM-Proxy-Account-Selection.md
@@ -2435,7 +2435,7 @@
       approval: pending
     - spec: specs/Account-Selection-Test-Strategy.md
       sections: Mutation list (MUT-115 to MUT-118, MUT-120); test catalog (SEL-T-125, SEL-T-126, SEL-T-133, SEL-T-135, SEL-T-136)
-      summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap.
+      summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap. S2b: SEL-T-136 and MUT-120 cover the local launcher's other strategies and its account resolution steps.
       commits: 696ad7fb410, a4ea62df8e
       approval: pending
 
@@ -2543,6 +2543,23 @@
       - =ah-cli::stl_m3_tray_idle_e2e e2e_daemon_stays_up_with_an_ordinary_stream_client=
       Also open: the local launcher's non-balanced strategies and its account resolution keep no
       bound (the issue above, in progress).
+    - 2026-11-23, S2b (the fail-safe cap at the local launcher's other strategies and its account
+      resolution): verified on nixos-ci-bare-002. The =default=, =round-robin= and =highest-limit=
+      strategies (order, single-account shortcut, every-account-at-its-limit choice), the
+      single-active-account shortcut, the task hint and the configured default account bind no new
+      session above =new_binding_bound= or on an account the gate refused (SEL-T-136, 8 tests, each
+      red on the base for the right reason and green with the fix; MUT-120 at the task hint, the
+      configured default, the strategies' shortcut and the lone-account arm each turned only its
+      own test red). =just test-rust-package ah-credentials= 874/874; clippy of ah-cli clean. The 33
+      tests of the S2 entry, focused twice on S2b, twice on =agents= with S2 (=8625b36304=) and twice
+      on =agents= before S2 (=31cea2bdf5=): none fails in both runs with the change and passes in both
+      without it; the package run's 24 failures outside the base list, rerun focused the same way,
+      likewise (the S2b commit lists both tables). =just test-rust-package ah-cli=: 258 failed and 1
+      timed out of 7160, none attributable to S2 or S2b. Decision taken as an assumption, pending approval:
+      the pick at the interactive "Select account" prompt is the person's explicit choice, outside
+      the bound like =--account=. Still open: a local continuation's re-binding
+      (=session_affinity::rebind_continuation=) binds a resumed =Dormant= session's account with no
+      bound and no admission stage (the issue above, kept open).
 
 ** EWS10: The WebUI shows whether the expiry ordering decided a binding (Option A: two optional wire fields)
    :PROPERTIES:
@@ -2873,6 +2890,159 @@
     - *Deploy.* No configuration and no new endpoint: the families appear on =/metrics= of =serve-remote= with
       the next Agent Harbor pin that agent-upgrades rolls out to the proxy host; the infra rules of OBS-M13
       read "no data: counter not exported yet" until then.
+
+** EWS12: Usage metrics on the remote proxy (OBS-AREQ16, RUM-AREQ1 to RUM-AREQ5)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS11
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Added 2026-11-23 for the operator-approved OBS-AREQ16 (metacraft-pm =infrastructure/fleet-observability.md=
+   § 4.8, milestone OBS-M12), routed through =main-manager= and =observability-mgr= on 2026-11-23 (Operator
+   Requests Ledger, R70). The Agent Harbor text is
+   [[file:../specs/Remote-LLM-Proxy-Usage-Metrics.md][Remote-LLM-Proxy-Usage-Metrics.md]] (=agents=, from
+   b3a6abcfbe, read at 4ca2587178): it fixes the names, the label sets, the semantics and the tests RUM-T-1 to
+   RUM-T-8 named below. The approval is cited from =main-manager='s message of 2026-11-23, relayed by the
+   =selection-and-accounts= manager; the spec's own status line is =observability-mgr='s to update, and this
+   entry does not edit it. This entry changes no routing, selection
+   or admission decision and no pre-existing series: the families are observations of each relayed exchange.
+   It does not change the usage feed (=remote/usage_feed.rs=), whose buffer and retry fix belongs to
+   =ah-status-row= (issues/2026-11-23-the-remote-proxy-drops-usage-records-when-the-hub-is-down-for-longer-than-its-fifteen-second-re-post-window.org).
+
+   Common to every family: the prefix =ah_llm_proxy_usage_= (=ah_llm_proxy_account_ratelimit_= for RUM-AREQ4),
+   rendered by =render_usage= in =remote/observability.rs=, called from =render_metrics= beside
+   =render_cold_cache_loss=, with =# HELP= and =# TYPE= even with no sample; a =UsageLedger= fed at the remote
+   path's hook in =remote/injection.rs=, next to =self.accounts.cold_cache.record(exchange)=, with the same
+   exchange, after the response is relayed (RUM-INV1). Labels (RUM-AREQ5): =agent= is the account's agent
+   (=cli_arg=, as every =account_*= family); =account= is written exactly as the =account_*= families write it
+   (the manager's decision A of EWS11); =provider= is =anthropic=, =openai=, =gemini=, =xai= or =other=, from
+   the upstream the exchange went to; =model= is the served model id when it is in the allow-list, else
+   =other=. The allow-list is every model id of the builtin price table (53 today), each allowed under its own
+   provider's section only (anthropic 18, openai 26, google 9): an id served on an account of another provider
+   is =other= (manager's decisions, 2026-11-23: the whole table, bounded per provider); the price lookup uses
+   the real id. No session, request,
+   device, campaign, prompt, path or token is a label. Zero-born (manager's decision, 2026-11-23: the spec as
+   written): only =usage_unpriced_exchanges_total= and the =source="provider_reported"= series of the dollar
+   counter are created at 0, for every known account and allow-listed model (=other= included) at start and
+   for a pair first seen later before its first increment; the token, reasoning, exchange and
+   =price_table= dollar series are created at their first increment.
+
+*** Deliverables
+    - [ ] *S1, tokens and coverage (RUM-AREQ1, RUM-AREQ2, RUM-AREQ5).*
+      =usage_tokens_total{agent,provider,account,model,type}=, =type= in =input=, =cache_read=,
+      =cache_write_5m=, =cache_write_1h=, =cache_write=, =output=, from =normalize_usage= and
+      =UsageBreakdown::from_usage= per the spec's table (a count the response does not carry adds nothing);
+      =usage_reasoning_tokens_total{agent,provider,account,model}= where reported, never added to =output=;
+      =usage_exchanges_total{agent,provider,account,model,usage}=, =usage= in =reported=, =estimated= (a
+      stream cut before its final usage event: its wire-reported counts are added, an output estimated from
+      streamed text is not) and =absent= (a non-2xx answer, a body with no usage object, or a body that fails
+      to parse). RUM-Q3 is answered here: the stream reading in =ah_llm_cost::live_usage= returns which fields
+      are wire-reported, so the ledger never reads an estimate. The model allow-list and the =provider= mapping.
+    - [ ] *S2, list-price dollars (RUM-AREQ3, RUM-AREQ5 zero-born).*
+      =usage_list_price_cost_usd_total{agent,provider,account,model,source}=, =source= =provider_reported=
+      (=reported_cost_usd=, verbatim) or =price_table= (=PriceTable::builtin_shared()=, the UTC day of the
+      response), computed by the code =session_cost::request_cost= uses, factored to take the model,
+      =TokenUsage= and day so the proxy and the session viewer cannot differ;
+      =usage_unpriced_exchanges_total{agent,provider,account,model}= for an exchange with usage that cannot be
+      priced, adding nothing to the dollars; the zero-born series of the two rare families. Never
+      =RealCostBasis= or =plan_real_cost=.
+    - [ ] *S3, rate-limit headroom (RUM-AREQ4).* =account_ratelimit_limit=, =account_ratelimit_remaining= and
+      =account_ratelimit_reset_timestamp_seconds{agent,account,resource}=, gauges, =resource= in =requests=,
+      =tokens=, =input_tokens=, =output_tokens=, from the =anthropic-ratelimit-*= and =x-ratelimit-*= response
+      headers of API-key accounts (a reset as an RFC 3339 time or a duration becomes a Unix timestamp);
+      subscription accounts set none. The family may be empty on today's fleet.
+    - [ ] [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics lists the families, each with the
+      slice that implements it; =tests/admin_surface.rs= pins the new family set.
+
+*** Verification
+    Each test runs the production code (the usage ledger, =ah-llm-cost=, the counters and the Prometheus
+    writer) over recorded, invented fixtures (=account-A=, =account-B=, …), with no hub and no network. The
+    reviewer, not the executor, applies each mutation and records red/green in the slice's review.
+    - test_name: test_usage_tokens_by_type_per_dialect
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-1 (S1): one recorded exchange per dialect (Anthropic with cache read and both write tiers, OpenAI Chat, OpenAI Responses, Gemini) gives the table's counters for every type; the same underlying request in Anthropic and OpenAI form gives equal input; reasoning tokens are counted apart and not added to output.
+      status: planned
+      allowed_mocks: none
+      falsifying_mutation: M1a, map OpenAI input to prompt_tokens (cache included): red; M1b, add reasoning tokens to output: red; M1c, drop the untiered cache_creation_input_tokens fallback to cache_write_5m: red
+      vacuity_guard: every one of the six types is non-zero in at least one dialect, and cache_read is non-zero for both Anthropic and OpenAI
+    - test_name: test_usage_coverage_reported_estimated_absent
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-2 (S1): a complete stream counts reported; a stream cut before its final usage counts estimated and adds message_start's counts but no estimated output; a 429 and a 200 body with no usage count absent and add no tokens.
+      status: planned
+      allowed_mocks: none
+      falsifying_mutation: M2a, add the stream's estimated output to output: red; M2b, count a 429 as reported: red
+      vacuity_guard: the cut stream streamed enough text that the estimate is non-zero and larger than message_start's output
+    - test_name: test_usage_model_label_is_bounded_and_account_joins
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-5 (S1): a thousand distinct model strings outside the allow-list add one model="other" series per family; every account value on the usage series equals the value the account_* series carry for the same account; no label value is a session, request or device id.
+      status: planned
+      allowed_mocks: none
+      falsifying_mutation: M5a, label by the raw model string: red; M5b, write a hashed or prefixed account value: red; M5c, allow every table id on every provider: red
+      vacuity_guard: at least one allow-listed model is also recorded and keeps its own series, and an OpenAI model id sent on a Claude account is recorded as other
+    - test_name: test_usage_counting_never_changes_the_relayed_response
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-6 (S1): through the real serve-remote binary over the loopback provider simulator, a response whose body fails to parse is relayed byte-for-byte and counts absent; a well-formed one is relayed unchanged and counts reported with its tokens.
+      status: planned
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs (no call to a real provider)
+      falsifying_mutation: M6, propagate the parse error to the exchange (or skip the relay on it): red
+      vacuity_guard: the well-formed exchange is seen on /metrics with non-zero tokens in the same run
+    - test_name: test_usage_exposition_passes_promtool
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-7 (S1, extended by S2 and S3): the real promtool check metrics accepts the rendered exposition, both before any exchange (empty families) and after one per dialect.
+      status: planned
+      allowed_mocks: none
+      falsifying_mutation: M7, render one usage family without its # TYPE line: red
+      vacuity_guard: the test fails, not skips, when promtool is missing from the dev shell; both expositions name every usage family
+    - test_name: test_usage_list_price_dollars_match_request_cost
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-3 (S2): for one exchange per dialect the dollar counter equals request_cost(...).api_equivalent of the same usage and day, with source="price_table"; an unknown model raises usage_unpriced_exchanges_total and not the dollars; a usage.cost is counted verbatim with source="provider_reported".
+      status: planned
+      allowed_mocks: none
+      falsifying_mutation: M3a, price with a stale table (a fixed older version, or the request's day ignored): red; M3b, add 0 dollars for an unpriced exchange (or skip the unpriced count): red; M3c, price a provider-reported exchange from the table: red
+      vacuity_guard: the dialects' expected dollars are pairwise different and non-zero, and the stale table of M3a prices the fixture differently
+    - test_name: test_usage_rare_counters_are_zero_born
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-8 (S2): through the real serve-remote binary, before any exchange, usage_unpriced_exchanges_total and the source="provider_reported" dollar series exist at 0 for every configured account and every allow-listed model and other; one unpriced exchange then reads as 1 on the series that was 0; a pair first seen later is at 0 before its first increment.
+      status: planned
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
+      falsifying_mutation: M8, create the rare series at their first increment: red
+      vacuity_guard: the configured fleet has at least two accounts of two agents, and the series count per family equals the sum over accounts of (the account provider's allow-listed ids + 1)
+    - test_name: test_usage_ratelimit_headroom_gauges
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-4 (S3): a recorded API-key response with the anthropic-ratelimit-* headers, and one with the x-ratelimit-* headers, set limit, remaining and reset_timestamp_seconds per resource (an RFC 3339 reset and a duration reset both as Unix timestamps); a subscription response sets none of them.
+      status: planned
+      allowed_mocks: none
+      falsifying_mutation: M4a, drop the reset conversion (export the raw duration or 0): red; M4b, set the gauges from a subscription response: red
+      vacuity_guard: both header families and both reset formats are present in the fixtures, and the subscription response carries the usage-window headers the account_window_* families read
+
+*** Notes
+    - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch =selmetrics=, assigned
+      2026-11-23. Slices: S1 (tokens, coverage, labels), S2 (dollars, unpriced, zero-born), S3 (rate-limit
+      gauges); one reviewed commit each, the mutations run by an independent review agent; this docs slice
+      lands first.
+    - *The account label.* The usage series write =account= as the =account_*= families do (EWS11, decision A);
+      the spec says the same since 4ca2587178.
+    - *The model allow-list and the series bound (manager, 2026-11-23).* The whole builtin price table, not the
+      spec's estimate of 6 models, created at 0 for the rare families because lazy creation loses each new
+      pair's first event to =increase()= (the defect 153a462e9a fixed for the loss counters). Allowed on every
+      account, the token family could reach 21 x 54 x 6 = 6,804 series, over the manager's limit of 5,000 per
+      family; each id is therefore allowed under its own provider only. On the fleet of 2026-11-21 (16 Claude,
+      3 Codex, 2 agy accounts) the bounds are: each rare family 16 x 19 + 3 x 27 + 2 x 10 = 405 series at 0;
+      =usage_tokens_total= 1,904 (each dialect carries only its own types: 5, 4 and 3); =usage_exchanges_total=
+      1,215; the dollar counter 810; the reasoning counter 405. The spec's RUM-AREQ5 is amended with this
+      entry.
+    - *Open questions of the spec.* RUM-Q1 (a provider dollar field): =provider_reported= reads =usage.cost=
+      only, as =reported_cost_usd= does; xAI's =cost_in_usd_ticks= is not read. RUM-Q2 (other entry points):
+      =serve-remote= only, as the spec's "Where it is produced" says until the owner confirms. RUM-Q3: answered
+      by S1.
+    - *Honest limits.* Proxy-hosted traffic only; a stream cut before any usage event, or an OpenAI stream cut
+      before =response.completed=, carries no usage object and counts =absent=. Counters restart at 0 with the
+      proxy.
+    - *Deploy.* No configuration and no new endpoint: the families appear on =/metrics= of =serve-remote= with the
+      next Agent Harbor pin agent-upgrades rolls out to the proxy host; OBS-M12's dashboard reads "no data" until
+      then.
 
 * Decisions that shape later campaigns
 

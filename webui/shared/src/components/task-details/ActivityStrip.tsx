@@ -475,7 +475,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                         </div>
                         <button
                           type="button"
-                          class="rounded border border-brand/30 bg-brand/10 px-2 py-0.5 text-brand transition-colors hover:bg-brand/20"
+                          class="btn btn-secondary btn-sm"
                           data-testid="activity-strip-create-branch"
                           onClick={() => props.onCreateBranch?.(current())}
                         >

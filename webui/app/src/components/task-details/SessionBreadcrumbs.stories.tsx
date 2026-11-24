@@ -14,6 +14,7 @@
  */
 
 import { createSignal } from 'solid-js';
+import { userEvent, waitFor } from 'storybook/test';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { SessionBreadcrumbs, type SessionPathEntry } from './SessionBreadcrumbs';
 import { buildSessionGraph, type SessionInfo } from '~/viewmodel/session-breadcrumbs-vm';
@@ -732,11 +733,6 @@ export default {
 
   parameters: {
     layout: 'centered',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {
@@ -822,11 +818,29 @@ export const LargeScale: Story = {
   args: makeStoryProps(largeScale, 'i3-impl-b', 'enterprise-auth'),
 };
 
+/** A play function: open the session dropdown with its trigger, as the operator does. */
+async function openDropdown({ canvasElement }: { canvasElement: HTMLElement }) {
+  const trigger = await waitFor(() => {
+    const element = canvasElement.querySelector<HTMLElement>(
+      '[data-testid^="breadcrumb-dropdown-"]',
+    );
+    if (!element) throw new Error('no session dropdown trigger');
+    return element;
+  });
+  await userEvent.click(trigger);
+  await waitFor(() => {
+    if (!canvasElement.querySelector('[data-testid="session-navigator"]')) {
+      throw new Error('the session navigator did not open');
+    }
+  });
+}
+
 /**
  * Dropdown open by default (for visual review).
  * Uses the standard long-horizon data.
  */
 export const DropdownOpen: Story = {
+  play: openDropdown,
   render: () => {
     const props = makeStoryProps(standardLongHorizon, 'rev-sec');
     const [lastAction, setLastAction] = createSignal('');
@@ -856,6 +870,7 @@ export const DropdownOpen: Story = {
  * Multi-iteration dropdown open — shows the full complexity.
  */
 export const MultiIterationDropdown: Story = {
+  play: openDropdown,
   render: () => {
     const props = makeStoryProps(multiIteration, 'sup-i2');
     const [lastAction, setLastAction] = createSignal('');
@@ -884,6 +899,7 @@ export const MultiIterationDropdown: Story = {
  * Large scale dropdown — 20+ sessions stress test.
  */
 export const LargeScaleDropdown: Story = {
+  play: openDropdown,
   render: () => {
     const props = makeStoryProps(largeScale, 'i3-impl-b', 'enterprise-auth');
     const [lastAction, setLastAction] = createSignal('');

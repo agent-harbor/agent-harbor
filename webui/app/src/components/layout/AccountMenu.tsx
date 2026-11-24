@@ -44,20 +44,21 @@ function ExecutorOsGroup(props: {
   return (
     <div>
       <button
-        class="w-full flex items-center justify-between px-3 py-1.5 text-xs text-secondary hover:bg-surface-hover/50 hover:text-primary transition-colors cursor-pointer"
+        class="popup-item justify-between"
         onClick={() => setIsExpanded(v => !v)}
+        aria-expanded={isExpanded()}
       >
-        <span class="font-mono">{props.label}</span>
-        <span class="text-muted">({props.count})</span>
+        <span>{props.label}</span>
+        <span class="popup-item-meta tabular-nums">({props.count})</span>
       </button>
       <Show when={isExpanded()}>
         <div class="pl-4">
           <For each={props.executors}>
             {exec => (
-              <div class="flex items-center justify-between px-3 py-1 text-[10px]">
-                <span class="font-mono text-secondary">{exec.name}</span>
+              <div class="flex min-h-7 items-center justify-between gap-2 px-2.5 text-xs">
+                <span class="truncate font-mono text-secondary">{exec.name}</span>
                 <button
-                  class="text-muted hover:text-brand text-[9px] font-bold uppercase tracking-wide transition-colors cursor-pointer"
+                  class="shrink-0 rounded px-1.5 py-1 text-[11px] font-medium text-muted transition-colors hover:text-brand cursor-pointer"
                   onClick={() => {
                     void navigator.clipboard.writeText(exec.id);
                   }}
@@ -80,20 +81,21 @@ function ManagerSection(props: { manager: ManagerStatus; onOnboard?: () => void 
   return (
     <div>
       <button
-        class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-secondary hover:bg-surface-hover/50 transition-colors cursor-pointer"
+        class="popup-item"
         onClick={() => setIsExpanded(v => !v)}
+        aria-expanded={isExpanded()}
       >
         <span
           class={`w-1.5 h-1.5 rounded-full ${props.manager.isOnline ? 'bg-green-400' : 'bg-gray-500'}`}
         />
         <span>Manager Agent</span>
-        <span class="text-muted text-[10px]">{props.manager.isOnline ? 'online' : 'offline'}</span>
+        <span class="popup-item-meta">{props.manager.isOnline ? 'online' : 'offline'}</span>
       </button>
       <Show when={isExpanded()}>
-        <div class="pl-4 py-1">
+        <div class="pl-4">
           <For each={props.manager.channels}>
             {(channel: ManagerChannel) => (
-              <div class="flex items-center justify-between px-3 py-1 text-[10px]">
+              <div class="flex min-h-7 items-center justify-between gap-2 px-2.5 text-xs">
                 <div class="flex items-center gap-1.5">
                   <span
                     class={`w-1 h-1 rounded-full ${channel.status === 'online' ? 'bg-green-400' : 'bg-gray-600'}`}
@@ -104,7 +106,7 @@ function ManagerSection(props: { manager: ManagerStatus; onOnboard?: () => void 
                   when={channel.url}
                   fallback={
                     <button
-                      class="text-muted hover:text-brand text-[9px] uppercase tracking-wide cursor-pointer"
+                      class="rounded px-1.5 py-1 text-[11px] font-medium text-muted hover:text-brand cursor-pointer"
                       onClick={() => {
                         void navigator.clipboard.writeText(channel.handle);
                       }}
@@ -117,7 +119,7 @@ function ManagerSection(props: { manager: ManagerStatus; onOnboard?: () => void 
                     href={channel.url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    class="text-brand text-[9px] hover:underline"
+                    class="px-1.5 py-1 text-[11px] font-medium text-brand hover:underline"
                   >
                     Open
                   </a>
@@ -125,10 +127,7 @@ function ManagerSection(props: { manager: ManagerStatus; onOnboard?: () => void 
               </div>
             )}
           </For>
-          <button
-            class="w-full px-3 py-1.5 text-[10px] text-brand hover:bg-surface-hover/50 text-left transition-colors cursor-pointer"
-            onClick={() => props.onOnboard?.()}
-          >
+          <button class="popup-item text-brand cursor-pointer" onClick={() => props.onOnboard?.()}>
             + Onboard to new channel
           </button>
         </div>
@@ -143,19 +142,17 @@ function TeamSection(props: { team: Team; showHeader: boolean; onOnboard?: () =>
   return (
     <div>
       <Show when={props.showHeader}>
-        <div class="flex items-center justify-between px-3 py-2 border-b border-white/[0.1]">
-          <span class="text-xs font-semibold text-heading">{props.team.name}</span>
-          <span class="text-[9px] px-1.5 py-0.5 rounded bg-brand/10 text-brand font-medium">
+        <div class="flex items-center justify-between px-3.5 py-2 border-b border-bdr-subtle">
+          <span class="text-[13px] font-semibold text-heading">{props.team.name}</span>
+          <span class="text-[11px] px-1.5 py-0.5 rounded bg-brand/10 text-brand font-medium">
             {getRoleLabel(props.team.role)}
           </span>
         </div>
       </Show>
 
       {/* Executors by OS */}
-      <div class="py-1">
-        <div class="px-3 py-1 text-[9px] text-muted uppercase tracking-wide font-bold">
-          Executors
-        </div>
+      <div class="popup-list">
+        <div class="popup-section-label">Executors</div>
         <For each={osGroups()}>
           {group => (
             <ExecutorOsGroup
@@ -167,12 +164,12 @@ function TeamSection(props: { team: Team; showHeader: boolean; onOnboard?: () =>
           )}
         </For>
         <Show when={osGroups().length === 0}>
-          <div class="px-3 py-1.5 text-[10px] text-muted italic">No executors enrolled</div>
+          <div class="popup-item-meta px-2.5 py-1.5">No executors enrolled</div>
         </Show>
       </div>
 
       {/* Manager Agent */}
-      <div class="border-t border-white/[0.1] py-1">
+      <div class="popup-list border-t border-bdr-subtle">
         <ManagerSection
           manager={props.team.manager}
           {...(props.onOnboard ? { onOnboard: props.onOnboard } : {})}
@@ -193,10 +190,12 @@ export function AccountMenu(props: AccountMenuProps) {
   const isLocal = () => props.data.mode === 'local';
 
   return (
-    <div class="relative z-50">
-      {/* Trigger button */}
+    <div class="relative z-50 h-fit">
+      {/* Trigger button. The wrapper is as tall as the trigger (h-fit: a
+          stretching flex parent would push the menu down), so the menu opens
+          4 px under it, end-aligned (POP-11). */}
       <button
-        class="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+        class="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 aria-expanded:bg-brand/15 aria-expanded:text-heading"
         onClick={() => setIsOpen(v => !v)}
         aria-expanded={isOpen()}
         aria-haspopup="menu"
@@ -224,20 +223,20 @@ export function AccountMenu(props: AccountMenuProps) {
       {/* Dropdown */}
       <Show when={isOpen()}>
         <div class="fixed inset-0 z-40" onClick={() => setIsOpen(false)} aria-hidden="true" />
-        <div class="popup-surface absolute left-0 top-full z-50 mt-1 w-64 overflow-hidden">
+        <div class="popup-surface absolute right-0 top-full z-50 mt-1 w-64 max-w-[calc(100vw-1rem)] overflow-hidden">
           {/* User info (platform mode) */}
           <Show when={!isLocal() && props.data.user}>
-            <div class="px-3 py-2 border-b border-white/[0.1]">
-              <div class="text-sm font-medium text-heading">{props.data.user!.name}</div>
-              <div class="text-[10px] text-muted">{props.data.user!.email}</div>
+            <div class="px-3.5 py-2 border-b border-bdr-subtle">
+              <div class="text-[13px] font-medium text-heading">{props.data.user!.name}</div>
+              <div class="popup-item-meta">{props.data.user!.email}</div>
             </div>
           </Show>
 
           {/* Team sections */}
-          <div class="max-h-80 overflow-y-auto">
+          <div class="popup-scroll max-h-80">
             <For each={props.data.teams}>
               {(team, index) => (
-                <div classList={{ 'border-t border-white/[0.1]': index() > 0 }}>
+                <div classList={{ 'border-t border-bdr-subtle': index() > 0 }}>
                   <TeamSection
                     team={team}
                     showHeader={!isLocal()}
@@ -252,29 +251,23 @@ export function AccountMenu(props: AccountMenuProps) {
           </div>
 
           {/* Footer links */}
-          <div class="border-t border-white/[0.1] py-1">
+          <div class="popup-list border-t border-bdr-subtle">
             <Show
               when={!isLocal()}
               fallback={
                 <a
                   href="/settings"
-                  class="block px-3 py-1.5 text-xs text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer"
+                  class="popup-item cursor-pointer"
                   onClick={() => setIsOpen(false)}
                 >
                   Settings
                 </a>
               }
             >
-              <a
-                href="/settings"
-                class="block px-3 py-1.5 text-xs text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors"
-              >
+              <a href="/settings" class="popup-item">
                 Account Settings
               </a>
-              <button
-                class="w-full text-left px-3 py-1.5 text-xs text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer"
-                onClick={() => console.log('Sign out')}
-              >
+              <button class="popup-item cursor-pointer" onClick={() => console.log('Sign out')}>
                 Sign Out
               </button>
             </Show>

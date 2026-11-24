@@ -15,6 +15,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { fireEvent, waitFor } from 'storybook/test';
 import { ContextWindowIndicator } from './ContextWindowIndicator';
 
 export default {
@@ -25,7 +26,7 @@ export default {
   },
   decorators: [
     (Story: () => any) => (
-      <div class="p-8 bg-white">
+      <div class="flex w-[30rem] justify-end bg-surface-page p-8">
         <Story />
       </div>
     ),
@@ -99,6 +100,15 @@ export const HighUsage: Story = {
  * uses the same props as GreenLowUsage as a baseline for interactive testing.
  */
 export const ExpandedTooltip: Story = {
+  // Shows the breakdown, as a pointer resting on the indicator does.
+  play: async ({ canvasElement }) => {
+    fireEvent.mouseEnter(canvasElement.querySelector('[data-testid="context-window-indicator"]')!);
+    await waitFor(() => {
+      if (!canvasElement.querySelector('[data-testid="context-window-tooltip"]')) {
+        throw new Error('no tooltip');
+      }
+    });
+  },
   args: {
     maxTokens: MAX_TOKENS,
     inputTokens: 50_000,

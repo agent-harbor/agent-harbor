@@ -32,6 +32,8 @@ export type SidebarTabId = 'areqs' | 'spec' | 'tests' | 'implementation' | 'code
 export interface SidebarTab {
   id: SidebarTabId;
   label: string;
+  /** The label where the five full ones do not fit on one row (RSB-3). */
+  short: string;
 }
 
 /**
@@ -41,11 +43,11 @@ export interface SidebarTab {
  */
 export function sidebarTabs(options: { keepImplementationDetails: boolean }): SidebarTab[] {
   const tabs: SidebarTab[] = [
-    { id: 'areqs', label: 'Requirements' },
-    { id: 'spec', label: 'Specs' },
-    { id: 'implementation', label: 'Implementation Details' },
-    { id: 'tests', label: 'Tests' },
-    { id: 'code', label: 'Code' },
+    { id: 'areqs', label: 'Requirements', short: 'Reqs' },
+    { id: 'spec', label: 'Specs', short: 'Specs' },
+    { id: 'implementation', label: 'Implementation Details', short: 'Impl.' },
+    { id: 'tests', label: 'Tests', short: 'Tests' },
+    { id: 'code', label: 'Code', short: 'Code' },
   ];
   return options.keepImplementationDetails ? tabs : tabs.filter(t => t.id !== 'implementation');
 }

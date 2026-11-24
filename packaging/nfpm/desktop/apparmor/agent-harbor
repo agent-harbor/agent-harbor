@@ -1,0 +1,27 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# AppArmor profile for the Electron app of the agent-harbor package (BPP-M2p).
+#
+# Ubuntu 24.04 denies unprivileged user namespaces to unconfined programs
+# (kernel.apparmor_restrict_unprivileged_userns=1,
+# https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces),
+# and Chromium's sandbox creates one. This profile leaves the app unconfined
+# and allows `userns`, as electron-builder's apparmor-profile.tpl does for the
+# packages it builds. It attaches to the app's executable (the dispatcher and
+# the Electron binary it starts, agent-harbor-gui.bin) in every activated
+# version and in the package-source payload the launcher falls back to.
+#
+# postinstall.sh copies it to /etc/apparmor.d/agent-harbor when AppArmor is
+# enabled and the parser accepts it (abi/4.0); preremove.sh removes it on the
+# final removal.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile agent-harbor /{var/lib/agent-harbor/versions,usr/lib/agent-harbor/pkg}/*/opt/agent-harbor/electron/agent-harbor-gui{,.bin} flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides. See local/README for details.
+  include if exists <local/agent-harbor>
+}

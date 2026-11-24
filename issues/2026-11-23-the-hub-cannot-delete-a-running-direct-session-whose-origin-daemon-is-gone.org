@@ -1,0 +1,57 @@
+#+TITLE: The hub cannot delete a running direct session whose origin daemon is gone
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: the developer's hub (=--server= catalog name of m3's configuration), 2026-11-23 12:57 to 13:10 UTC, from m3 with =ah= 0.6.17 (=~/.nix-profile/bin/ah=); the hub's own version and logs were not read
+  :area: =crates/ah-rest-server/src/handlers/sessions.rs= (=delete_session=, =delete_held_session=), =crates/ah-rest-server/src/executor.rs= (=cancel_task=), the session read path that answers =GET /api/v1/sessions/{id}=
+  :related: =issues/2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org= (the cleanup that found it; resolved and deleted, =git log --diff-filter=D -- <that path>= finds it); [[file:2026-11-21-a-session-delete-in-the-ni-od6-tests-intermittently-answers-500-internal-server-error.org]] (another =500= from the same handler, in tests)
+  :END:
+
+* Observed
+
+  Two sessions a test daemon had registered on the hub as direct sessions
+  (=dd02969e-5b04-446a-8058-2d29ceae6baf=, created 2026-11-19 19:27:46 UTC,
+  and =42170746-6902-4273-b878-eb5e71e667ff=, created 2026-11-19 22:51:01
+  UTC) had no frames and were listed =running=: their origin daemon had
+  exited days earlier, and the hub had no way to learn that. Their origin
+  namespace no longer exists.
+
+  1. =ah session cancel <id> --server <hub> --reason …= (=DELETE
+     /api/v1/sessions/{id}=) gave no answer within the 120 s the caller
+     allowed it, for each of the two. Seven other sessions from the same
+     daemons, all =completed=, were deleted by the same command in about 10 s
+     each.
+  2. The hub's session list then showed both as =paused=, with =updatedAt=
+     inside each first =DELETE= (12:57:50 and 13:01:36 UTC).
+  3. From then on =GET /api/v1/sessions/{id}= (=ah session show=) and
+     =DELETE= of either answer =500= with the problem document's generic
+     "Internal server error", at once. Retried twice over 20 minutes.
+
+  The two sessions stay on the hub. Nothing was done on the hub's host.
+
+* Expected
+
+  =specs/Session-Activity-States.md= § "Abandoning a session is deleting it"
+  (NI-OD6): =DELETE /api/v1/sessions/{id}= cancels the session and removes
+  it; once it answers, the session is in no channel. =delete_held_session='s
+  own comment allows one failure mode, a cancellation that fails, and then
+  "the caller sees the failure and the session stays addressable, so
+  =DELETE= can be retried". Here the session stopped being addressable
+  (=GET= fails) and a retry cannot remove it.
+
+  A session whose agent the hub cannot reach (a direct session whose origin
+  is gone, or one with no running task on the hub) should be deletable: the
+  cancellation has nothing to stop, so it should not block the delete or
+  leave the session in a state no handler can read.
+
+* Suggested direction
+
+  Find, in the hub's log for the two ids, which step of =delete_held_session=
+  (or =cancel_task=) held the first request and what set =paused=, and which
+  read fails now. Then make the cancellation of a direct session with no
+  reachable origin finish (or be skipped) within the request, and make the
+  read path tolerate whatever state an interrupted delete leaves. A test:
+  register a direct session as =running= from a daemon that then exits, and
+  =DELETE= it.

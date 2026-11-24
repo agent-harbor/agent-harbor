@@ -485,6 +485,29 @@ impl<'a> TaskStore<'a> {
         Ok(scope)
     }
 
+    /// The catalog workspace (`ws_<ULID>`) task `id` runs for, as task
+    /// creation recorded it (`tasks.workspace_uid`, WA1): `None` when the task
+    /// is not the tenant's or names no workspace. The spend dispatch gate
+    /// reads it to find the workspace whose circuit breaker the task's work
+    /// is weighed against (`specs/Spend-Circuit-Breakers.md`
+    /// §"Workspace-Template Circuit Breaker").
+    pub async fn workspace_uid(&self, id: &TaskId) -> crate::Result<Option<String>> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "SELECT workspace_uid FROM tasks WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        let uid = sqlx::query_scalar::<_, Option<String>>(&sql)
+            .bind(&id.0)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?
+            .flatten()
+            .filter(|uid| !uid.is_empty());
+        tx.commit().await?;
+        Ok(uid)
+    }
+
     /// The department key of every team-owned task of the tenant: the slug of
     /// the task's owning team, keyed by task id.
     ///
@@ -3339,6 +3362,22 @@ impl SessionStore {
             .await
             .map_err(|e| crate::Error::generic(e.to_string()))?;
         let mut tx = self.begin_operation().await?;
+        // A transaction that will write must write first
+        // (`specs/State-Persistence.md`, "Concurrency and Locking"). The
+        // placement lookup below reads before the row's `DELETE` writes, and a
+        // deferred SQLite transaction that reads first holds a read snapshot
+        // that any concurrent commit invalidates: promoting it to a writer
+        // then fails at once with `SQLITE_BUSY` / `SQLITE_BUSY_SNAPSHOT`, which
+        // no busy timeout waits out, and `DELETE /api/v1/sessions/{id}`
+        // answered 500. This statement matches no row (`WHERE 1 = 0`), as
+        // `PolicyDecisionLogStore::lock_chain_on` does, yet SQLite takes the
+        // writer lock for it, so the delete waits its turn. On PostgreSQL it
+        // locks nothing: the `DELETE` below takes the row lock.
+        let lock_sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET status = status WHERE 1 = 0",
+        );
+        sqlx::query(&lock_sql).execute(tx.as_mut()).await?;
         crate::hosted_executor_assignments::end_session_in_tx(
             &mut tx,
             session_id,

@@ -136,10 +136,9 @@ sudo apt update
 sudo apt install agent-harbor</code></pre>
 
   <h2>Available Packages</h2>
-  <p><code>agent-harbor</code> &mdash; Complete CLI suite (recommended)</p>
-  <p><code>agent-harbor-cli</code> &mdash; CLI tools only</p>
-  <p><code>agent-harbor-fs</code> &mdash; FUSE filesystem host only</p>
-  <p><code>agent-harbor-gui</code> &mdash; Desktop GUI application</p>
+  <p><code>agent-harbor</code> &mdash; Agent Harbor: the CLI and the desktop app (install this)</p>
+  <p><code>agent-harbor-fs</code> &mdash; AgentHarborFS, installed with agent-harbor</p>
+  <p><code>agent-harbor-ai-tools</code> &mdash; the bundled AI coding agents, installed with agent-harbor</p>
 
   <h2>Supported Distributions</h2>
   <p>Ubuntu 22.04+, Debian 11+, Pop!_OS, Linux Mint, and other Debian-based distributions.</p>
@@ -170,10 +169,9 @@ sudo rpm --import https://yum.agent-harbor.com/gpg-key.asc
 sudo dnf install agent-harbor</code></pre>
 
   <h2>Available Packages</h2>
-  <p><code>agent-harbor</code> &mdash; Complete CLI suite (recommended)</p>
-  <p><code>agent-harbor-cli</code> &mdash; CLI tools only</p>
-  <p><code>agent-harbor-fs</code> &mdash; FUSE filesystem host only</p>
-  <p><code>agent-harbor-gui</code> &mdash; Desktop GUI application</p>
+  <p><code>agent-harbor</code> &mdash; Agent Harbor: the CLI and the desktop app (install this)</p>
+  <p><code>agent-harbor-fs</code> &mdash; AgentHarborFS, installed with agent-harbor</p>
+  <p><code>agent-harbor-ai-tools</code> &mdash; the bundled AI coding agents, installed with agent-harbor</p>
 
   <h2>Supported Distributions</h2>
   <p>Fedora 39+, RHEL 8+, CentOS Stream, Rocky Linux, AlmaLinux, Amazon Linux 2023.</p>
@@ -205,9 +203,9 @@ apk update
 apk add agent-harbor</code></pre>
 
   <h2>Available Packages</h2>
-  <p><code>agent-harbor</code> &mdash; Complete CLI suite (recommended)</p>
-  <p><code>agent-harbor-cli</code> &mdash; CLI tools only</p>
-  <p><code>agent-harbor-fs</code> &mdash; FUSE filesystem host only</p>
+  <p><code>agent-harbor</code> &mdash; Agent Harbor's CLI core (the desktop app needs glibc and is not supported on Alpine)</p>
+  <p><code>agent-harbor-fs</code> &mdash; AgentHarborFS, installed with agent-harbor</p>
+  <p><code>agent-harbor-ai-tools</code> &mdash; the bundled AI coding agents, installed with agent-harbor</p>
 
   <h2>Supported Versions</h2>
   <p>Alpine Linux 3.19+</p>
@@ -247,9 +245,9 @@ sudo pacman -Sy
 sudo pacman -S agent-harbor</code></pre>
 
   <h2>Available Packages</h2>
-  <p><code>agent-harbor</code> &mdash; Complete CLI suite (recommended)</p>
-  <p><code>agent-harbor-cli</code> &mdash; CLI tools only</p>
-  <p><code>agent-harbor-fs</code> &mdash; FUSE filesystem host only</p>
+  <p><code>agent-harbor</code> &mdash; Agent Harbor: the CLI and the desktop app (install this)</p>
+  <p><code>agent-harbor-fs</code> &mdash; AgentHarborFS, installed with agent-harbor</p>
+  <p><code>agent-harbor-ai-tools</code> &mdash; the bundled AI coding agents, installed with agent-harbor</p>
 
   <h2>Supported Distributions</h2>
   <p>Arch Linux, Manjaro, EndeavourOS, and other Arch-based distributions.</p>

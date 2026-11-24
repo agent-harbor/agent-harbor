@@ -10,8 +10,11 @@
  * inline and full screen, and can submit from either.
  *
  * Inline the frame is the form's width and as tall as the page asks
- * (`ah.feedback.resize`, capped). Full screen (`fit`) it is laid out at its
- * reference frame and scaled to the box it is given.
+ * (`ah.feedback.resize`, clamped to 120–1200 px), and no taller than the
+ * open form has room for: it is a flex item that shrinks (to 120 px at
+ * least), the page then scrolls inside it and the kit keeps its submit row
+ * at the frame's bottom edge (feedback.md FB-28). Full screen (`fit`) it is
+ * laid out at its reference frame and scaled to the box it is given.
  */
 
 import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
@@ -24,6 +27,9 @@ import {
 
 /** A sandboxed frame without `allow-same-origin` posts from the opaque origin. */
 const SANDBOXED_IFRAME_ORIGIN = 'null';
+/** The heights a page may ask for (specs/Agent-Feedback.md, `ah.feedback.resize`). */
+const MIN_FRAME_HEIGHT_PX = 120;
+const MAX_FRAME_HEIGHT_PX = 1200;
 
 export interface FeedbackFormFrameProps {
   src: string;
@@ -64,7 +70,8 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
               taskId: props.taskId,
               feedbackId: props.feedbackId,
               locale: navigator.language,
-              theme: document.documentElement.dataset['theme'] ?? 'dark',
+              // The WebUI's theme is the `light` class on <html> (ThemeContext).
+              theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
               context: props.context,
             },
           },
@@ -72,10 +79,10 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
         );
       },
       onResize: size => {
-        if (size.height && size.height >= 120 && size.height <= 1200) {
-          setHeight(size.height);
-          props.onHeight?.(size.height);
-        }
+        if (!size.height || !Number.isFinite(size.height)) return;
+        const clamped = Math.min(MAX_FRAME_HEIGHT_PX, Math.max(MIN_FRAME_HEIGHT_PX, size.height));
+        setHeight(clamped);
+        props.onHeight?.(clamped);
       },
       onSubmit: response => props.onSubmit(response),
       onCancel: () => props.onCancel?.(),
@@ -94,14 +101,14 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
           title={props.title}
           sandbox="allow-scripts"
           style={{ height: `${height()}px` }}
-          class="mt-3 w-full rounded border border-gray-700 bg-white"
+          class="mt-3 block min-h-[120px] w-full shrink rounded-md border border-bdr bg-surface-popup"
           data-testid={props.testId}
         />
       }
     >
       {fit => (
         <div
-          class="relative overflow-hidden rounded border border-gray-700 bg-white"
+          class="relative overflow-hidden rounded-md border border-bdr bg-surface-popup"
           style={{ width: `${fit().box.width}px`, height: `${fit().box.height}px` }}
           data-testid={props.testId}
         >
@@ -110,7 +117,7 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
             src={props.src}
             title={props.title}
             sandbox="allow-scripts"
-            class="absolute left-0 top-0 block border-0 bg-white"
+            class="absolute left-0 top-0 block border-0 bg-surface-popup"
             style={{
               width: `${fit().reference.width}px`,
               height: `${fit().reference.height}px`,

@@ -1,0 +1,191 @@
+#+TITLE: A branch view captures the ZFS test tree's mounts, and the exact cleanup then refuses an empty test tree it cannot destroy
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-23
+  :resolved: 2026-11-23
+  :observed_in: agent-harbor @ 0b7bd745732 (`agents`), source read; the failure measured on nixos-ci-bare-004 after a hard reset
+  :area: `crates/sandbox-core/src/process/mod.rs` (`mount_proc`: the recursive `MS_PRIVATE` on `/` that a `MountNamespaceScope::PathPreservingViewOnly` view also takes), `crates/ah-cli/src/branch_context.rs` (`run_in_bound_view`, the `ah branch exec` / `ah branch enter` view), `scripts/cleanup-test-filesystems.sh` (the native-dataset step), `scripts/lib/zfs-test-cleanup.sh` (`destroy_zfs_test_tree_exact`), reached by `just clean-restart-ah-fs-snapshots-daemon`
+  :END:
+
+* Observed
+
+  On nixos-ci-bare-004, after a hard reset on 2026-11-23,
+  =just clean-restart-ah-fs-snapshots-daemon= failed in every agent-harbor
+  checkout on the host with:
+
+  #+begin_example
+  ERROR: exact ZFS test cleanup left residue; see warnings above.
+  #+end_example
+
+  The "residue" was only the freshly recreated, empty test tree:
+
+  | Dataset                             | Used | Created | canmount | Mounted on the host |
+  |-------------------------------------+------+---------+----------+---------------------|
+  | =zfs_root/AH_test_zfs=              | 48K  | 12:44   | noauto   | no                  |
+  | =zfs_root/AH_test_zfs/test_dataset= | 24K  | 12:44   | noauto   | no                  |
+
+  It had no snapshots, no clones and no other children.
+  =ah gc zfs-snapshots --dataset-prefix zfs_root/AH_test_zfs= (dry run)
+  found 0 eligible. Every exact =zfs destroy= that
+  =destroy_zfs_test_tree_exact= issued answered EBUSY.
+
+  Both datasets were still mounted inside one private mount namespace,
+  =mnt:[4026533609]=, which had its own user namespace. It was created at
+  12:50:24 by a live =ah branch exec= agent session
+  (=ah branch exec <branch> -- ai claude ...= → =ah claude= →
+  =__ah-supervise-command-tree=). Its mountinfo lines for the tree carry *no
+  propagation tag*:
+
+  #+begin_example
+  2858 2800 0:117 / /zfs_root/AH_test_zfs rw,noatime - zfs zfs_root/AH_test_zfs ...
+  #+end_example
+
+  So those mounts are private. The namespace copied the mounts while the tree
+  was mounted on the host. The host unmounted the tree later, and that
+  unmount never reached the copy. No process in the namespace had a cwd, an
+  open fd or a mapping under the tree. The mount alone held it.
+
+  So two things are wrong:
+
+  1. *A branch view keeps host mounts that the host has unmounted.* The
+     ZFS test tree was the visible case, but any mount works the same way. A
+     host unmount does not reach a branch view that started before it, for as
+     long as the view's command runs. For an agent session, that can be days.
+  2. *The cleanup counts an empty baseline tree as residue.*
+     =create-test-filesystems.sh= reuses an existing tree, so destroying one
+     that is exactly =AH_test_zfs= + =AH_test_zfs/test_dataset=, with nothing
+     in it, gains nothing. Yet a failure to destroy it fails the whole
+     clean restart, on every worktree of the host.
+
+* Expected
+
+  - =specs/Composable-Branch-Agent-Workflow.md= and the
+    =MountNamespaceScope::PathPreservingViewOnly= doc define the branch view
+    as *path preservation and nothing else*. The command sees the branch's
+    working copy at the repository's path and otherwise sees the caller's
+    filesystem. A view that freezes the caller's mount table at the moment it
+    started does not see the caller's filesystem. It also keeps host
+    resources busy that the host has already released.
+  - The view's own binds must still never leak out to the host. This is the
+    reason =mount_proc= makes =/= private ("Without this, mounting in a user
+    namespace fails with EPERM because the kernel refuses to propagate mount
+    events from an unprivileged namespace"). That property is required, and
+    a recursive *slave* tree keeps it too.
+  - The cleanup's job is to remove test residue. An empty, childless
+    baseline tree is not residue. It is the state =create-test-filesystems=
+    would produce anyway.
+
+* Evidence
+
+  - Host, nixos-ci-bare-004, 2026-11-23, read-only:
+    =zfs list -r -t all -o name,used,creation,canmount,mounted zfs_root/AH_test_zfs=;
+    =zfs get clones,origin=; the =ah gc zfs-snapshots= dry run; a privileged
+    scan of =/proc/[0-9]*/mountinfo= for =AH_test_zfs=, which found exactly
+    one namespace, =mnt:[4026533609]=; =ps= of its processes; and their
+    =/proc/<pid>/{cwd,fd,maps}=, none of which pointed under the tree.
+  - Source, at 0b7bd745732: =run_in_bound_view= (=crates/ah-cli/src/branch_context.rs=,
+    ~line 1264) starts the command through =sandbox-core= with
+    =MountNamespaceScope::PathPreservingViewOnly=. =mount_proc=
+    (=crates/sandbox-core/src/process/mod.rs=, ~line 2485) runs
+    =mount(/, MS_REC|MS_PRIVATE)= before the binds, and a path-preserving view
+    returns right after the binds. When the view's user namespace is less
+    privileged than the host's mount namespace, the kernel has already copied
+    every shared host mount in as a *slave*. The explicit rprivate cuts that
+    master link.
+  - Kernel semantics, checked unprivileged on that host (Linux 6.18). Inside
+    =unshare -U -r -m=, a tmpfs mounted shared at =D/mnt=, then a nested
+    =unshare -U -m= started:
+    - =--propagation private=: the nested namespace keeps the mount after the
+      outer =umount= (count 1).
+    - =--propagation slave=: the nested namespace loses it (count 0).
+
+    So rslave, not rprivate, lets a host unmount reach a branch view. Mounts
+    made inside a slave tree still do not propagate to the master.
+  - Failing tests, added with this issue:
+    - =crates/sandbox-core/tests/branch_view_mount_propagation.rs=
+      (=branch_view_receives_host_unmount_and_keeps_its_binds_private=)
+      reproduces (1) unprivileged. A user + mount namespace plays the host,
+      the view is started exactly as =run_in_bound_view= starts it, and the
+      host unmounts a shared tmpfs while the view runs. The test also asserts
+      that the view's bind does not appear on the host side.
+    - =scripts/tests/test-zfs-cleanup-empty-tree.sh=
+      (=just test-zfs-cleanup-empty-tree=) covers (2) against a fake =zfs=.
+      An empty baseline tree whose destroy is EBUSY must be reused. A file in
+      either dataset, a snapshot, a clone or an extra child dataset must
+      still go through the exact destroy.
+
+* Suggested direction
+
+  Both halves, since either alone leaves a failure:
+
+  - *sandbox-core*: for =PathPreservingViewOnly=, make =/= recursively
+    *slave* (=MS_REC|MS_SLAVE=) instead of private. The view then follows the
+    host's mounts and unmounts, and its own binds still stay inside it. Check
+    whether the full =Sandbox= scope wants the same change. A sandbox that
+    hardens its view probably should not see new host mounts appear, but it
+    pins host mounts the same way.
+  - *cleanup*: in the native-dataset step, first check whether the tree is
+    exactly the baseline: the parent and =test_dataset=, no other
+    descendants, no snapshots and no clones. Then mount each dataset in the
+    cleanup's own namespace (as =ah_mount_native_test_dataset= does in
+    =create-test-filesystems.sh=) and check that the tree holds no data.
+    If both hold, keep the tree, say in one line that it was reused, and do
+    not count it as residue. Anything else is real residue and still goes
+    through =destroy_zfs_test_tree_exact=, failing as today.
+
+  The sandbox change fixes the cause for new sessions. The cleanup change is
+  still needed for a view that started before the fix, and for a namespace
+  from any other tool that pins the tree the same way.
+
+  Remaining part, owned by the sandbox: the full =MountNamespaceScope::Sandbox=
+  scope still makes =/= recursively private, so a long-lived =ah sandbox=
+  session pins host mounts the same way. Keeping it private is a deliberate
+  scope decision for now (a hardened sandbox should not start seeing new host
+  mounts appear); switching it to slave, and masking what it then must not
+  see, is for the sandbox to decide.
+
+* Resolution
+
+  Resolved by this commit, which makes branch views follow host unmounts and
+  has the cleanup keep an empty baseline test tree.
+
+  - =mount_proc= (=crates/sandbox-core/src/process/mod.rs=) makes =/=
+    =MS_REC|MS_SLAVE= for =MountNamespaceScope::PathPreservingViewOnly=, so a
+    branch view started by =ah branch exec= / =ah branch enter= receives the
+    host's later unmounts, and its own binds still never propagate out.
+    =branch_view_receives_host_unmount_and_keeps_its_binds_private= passes.
+    The stale comment claiming rprivate is needed to avoid EPERM is rewritten:
+    rslave avoids it as well, since a slave only receives events. A host
+    unmount of the source dataset the view binds over leaves the view's bind
+    in place (the kernel keeps a mount that covers the unmounted one's root),
+    so the running command keeps its branch; the test pins that too.
+  - The native-dataset step of =scripts/cleanup-test-filesystems.sh= calls the
+    new =cleanup_native_zfs_test_tree_exact= (=scripts/lib/zfs-test-cleanup.sh=).
+    It mounts the root and =test_dataset= in the cleanup's own namespace when
+    they are not mounted, and keeps the tree, with one "Reusing the empty ZFS
+    test tree ..." line, only when its datasets are exactly the two
+    filesystems (a volume counts as an extra dataset), it has no snapshot
+    (hence no clone), the root's mountpoint holds only =test_dataset=, the
+    root's own =test_dataset= directory is empty before =test_dataset= is
+    mounted over it, and =test_dataset='s mountpoint is empty. A directory it
+    cannot list, or a =test_dataset= mounted while the root is not, is not
+    the baseline. Anything else, including a failed inspection, goes through
+    =destroy_zfs_test_tree_exact= as before and still fails the cleanup. A
+    kept tree is left mounted in the cleanup's namespace, the state
+    =create-test-filesystems.sh= puts it in. =just test-zfs-cleanup-empty-tree=
+    passes.
+  - Not changed: the full =Sandbox= scope stays recursively private, a
+    deliberate scope decision recorded under "Suggested direction". That
+    remainder is the sandbox's to own.
+
+* Related
+
+  - =issues/2026-10-23-a-clean-restart-in-one-worktree-destroys-the-zfs-test-tree-every-other-worktree-is-using.org=:
+    the same "dataset is busy" from the same cleanup, with leaked
+    =agent-harbor-sandbox-setup= namespaces as one of its causes. This issue
+    adds a third, long-lived holder: a branch view.
+  - =report_zfs_test_dataset_holders= in =scripts/lib/zfs-test-cleanup.sh=
+    names the namespace that holds the tree. It is how the holder here was
+    told apart from the sibling-daemon case.

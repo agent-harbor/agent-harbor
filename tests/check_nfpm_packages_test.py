@@ -10,15 +10,22 @@ release checked no `oq`, no format parity, no upgrade hook and no build
 channel in what it shipped
 (issues/2026-11-19-the-release-never-checks-oq-in-the-packages-it-ships-and-never-installs-from-the-arch-and-alpine-repositories.org).
 
-A dist/ of real nFPM packages, the four configs in the four formats, named
+A dist/ of real nFPM packages, the three configs in the four formats, named
 as nFPM names them, must pass; each defect the check exists for, put into
 that directory, must fail it and be named:
 
 - a package missing in one format, or present twice;
+- a package other than the three, such as the retired agent-harbor-cli
+  (BPP-M2p, PKG-AREQ10);
+- two packages that install the same path (BPP-M2p: agent-harbor carrying
+  agent-harbor-fs's files again);
+- agent-harbor without the Electron app's launcher (BPP-M2p);
 - the .apk of agent-harbor without /usr/bin/oq (format parity, oq on PATH);
 - the Arch agent-harbor package without post_upgrade() (the G2 defect);
 - an `ah` payload whose `--version` reports the dev channel, under
-  --ah-channel release (the dev-channel defect).
+  --ah-channel release (the dev-channel defect);
+- under --electron-libraries, an Electron executable that links a library
+  the package does not depend on (ElectronLibrariesCheckTest, BPP-M2p).
 
 The script is run as release.yml runs it, a subprocess with exit status.
 
@@ -41,7 +48,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 from nfpm_packages import CONFIGS, PACKAGERS, ROOT, build, config_text, require_tools, stage  # noqa: E402
 
+import check_nfpm_packages  # noqa: E402  (tests/lib/nfpm_packages.py puts scripts/ on the path)
+
 SCRIPT = ROOT / "scripts/check_nfpm_packages.py"
+SUFFIX = {"deb": ".deb", "rpm": ".rpm", "apk": ".apk", "archlinux": ".pkg.tar.zst"}
+
+
+def packager_suffix(packager: str, file_name: str) -> bool:
+    return file_name.endswith(SUFFIX[packager])
 
 
 def version_ah(channel: str) -> str:
@@ -86,7 +100,7 @@ class ReleasePackageCheckTest(unittest.TestCase):
         return dist
 
     def test_the_built_packages_pass(self) -> None:
-        self.assertEqual(len(list(self.dist.iterdir())), 16, "vacuity guard: 4 packages x 4 formats")
+        self.assertEqual(len(list(self.dist.iterdir())), 12, "vacuity guard: 3 packages x 4 formats")
         result = self.check(self.dist, "--ah-channel", "release")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("four formats each", result.stdout)
@@ -94,13 +108,53 @@ class ReleasePackageCheckTest(unittest.TestCase):
     def test_a_missing_or_doubled_format_is_refused(self) -> None:
         dist = self.work / "dist-missing"
         shutil.copytree(self.dist, dist)
-        (rpm,) = dist.glob("agent-harbor-cli-0*.rpm")
+        (rpm,) = dist.glob("agent-harbor-fs-0*.rpm")
         rpm.unlink()
         shutil.copy2(next(dist.glob("agent-harbor_0*.deb")), dist / "agent-harbor_0.6.16-1_amd64.deb")
         result = self.check(dist)
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("agent-harbor-cli: expected one rpm package", result.stderr)
+        self.assertIn("agent-harbor-fs: expected one rpm package", result.stderr)
         self.assertIn("agent-harbor: expected one deb package", result.stderr)
+
+    def test_the_retired_cli_package_is_refused(self) -> None:
+        dist = self.work / "dist-cli"
+        shutil.copytree(self.dist, dist)
+        shutil.copy2(next(dist.glob("agent-harbor-fs_0*.deb")), dist / "agent-harbor-cli_0.6.17-1_amd64.deb")
+        result = self.check(dist)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("agent-harbor-cli_0.6.17-1_amd64.deb: not a package of packaging/nfpm", result.stderr)
+
+    def test_a_path_in_two_packages_is_refused(self) -> None:
+        # agent-harbor carrying agent-harbor-fs's launcher again, in every
+        # format so that parity holds and only the overlap is wrong.
+        text = config_text("agent-harbor", self.release)
+        launcher = str(ROOT / "packaging/nfpm/launchers/agent-harbor-launcher")
+        entry = (f"  - src: {launcher}\n    dst: /usr/bin/agentharborfs-fuse\n    file_info:\n      mode: 0755\n"
+                 f"  - src: {self.release['BINDIR']}/agentharborfs-fuse\n"
+                 "    dst: /usr/lib/agent-harbor/pkg/0.6.17/bin/agentharborfs-fuse\n"
+                 "    file_info:\n      mode: 0755\n")
+        text = text.replace("\ncontents:\n", "\ncontents:\n" + entry, 1)
+        dist = self.work / "dist-overlap"
+        shutil.copytree(self.dist, dist)
+        for packager in PACKAGERS:
+            for path in [p for p in dist.iterdir() if p.name.startswith(("agent-harbor_", "agent-harbor-0"))
+                         and packager_suffix(packager, p.name)]:
+                path.unlink()
+            package = build(text, packager, self.work / "build-overlap" / packager)
+            shutil.copy2(package, dist / package.name)
+        result = self.check(dist)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("usr/bin/agentharborfs-fuse is in agent-harbor and agent-harbor-fs", result.stderr)
+
+    def test_agent_harbor_without_the_electron_app_is_refused(self) -> None:
+        stage_dir = self.work / "no-electron-stage"
+        variables = stage(stage_dir, ah_script=version_ah("release"))
+        (Path(variables["ELECTRON_DIR"]) / "agent-harbor-gui").unlink()
+        (Path(variables["ELECTRON_DIR"]) / "README").write_text("stand-in\n")
+        dist = self.variant("no-electron", "agent-harbor", "deb", config_text("agent-harbor", variables))
+        result = self.check(dist)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("agent-harbor deb: no opt/agent-harbor/electron/agent-harbor-gui", result.stderr)
 
     def test_an_apk_without_oq_is_refused(self) -> None:
         text = config_text("agent-harbor", self.release)
@@ -129,6 +183,210 @@ class ReleasePackageCheckTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("reports 'ah 0.6.17-dev (2026-11-20, channel dev, checkout 0123456789ab)'", result.stderr)
         self.assertIn("not channel release", result.stderr)
+
+
+
+
+class ElectronLibrariesCheckTest(unittest.TestCase):
+    """--electron-libraries: the real Electron executable's NEEDED list against the declared dependencies.
+
+    BPP-M2p (specs/Packaging.md § System Dependencies): the libraries the
+    bundled Electron links are hard dependencies of agent-harbor, so the app
+    can start wherever the package installs. The release reads them from the
+    executable it ships, so an Electron upgrade that links a new library fails
+    the release instead of producing a package whose app does not start.
+
+    Mock justification: the Electron executable is a real ELF program, linked
+    by the dev shell's C compiler against stub shared libraries carrying the
+    sonames of ELECTRON_LIBRARIES (and a bundled libffmpeg.so beside it, as
+    Electron has), because the real executable is 180 MB and its libraries
+    are not on the build host. The NEEDED entries the check reads are the
+    linker's own output.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        require_tools("nfpm", "bsdtar", "dpkg-deb", "rpm", "rpm2cpio", "cc")
+        cls.work = Path(tempfile.mkdtemp(prefix="check-electron-libraries-"))
+        cls.guard = check_nfpm_packages
+        cls.packages = {}
+        cls.extra = {}
+        for label, sonames in (("declared", list(cls.guard.ELECTRON_LIBRARIES)),
+                               ("new-library", list(cls.guard.ELECTRON_LIBRARIES) + ["libnewthing.so.1"])):
+            variables = stage(cls.work / f"stage-{label}", ah_script=version_ah("release"))
+            cls.build_electron(Path(variables["ELECTRON_DIR"]), sonames)
+            cls.packages[label] = {packager: build(config_text("agent-harbor", variables), packager,
+                                                   cls.work / "build" / label / packager)
+                                   for packager in ("deb", "rpm", "archlinux", "apk")}
+            cls.extra[label] = variables
+        # The RPM with one Electron library left out of its dependencies.
+        text = config_text("agent-harbor", cls.extra["declared"])
+        dropped = text.replace("      - libgtk-3.so.0()(64bit)\n", "")
+        assert dropped != text
+        cls.packages["undeclared"] = {"rpm": build(dropped, "rpm", cls.work / "build" / "undeclared" / "rpm")}
+
+    @classmethod
+    def build_electron(cls, electron: Path, sonames: list[str]) -> None:
+        stubs = cls.work / f"stubs-{len(sonames)}"
+        stubs.mkdir(exist_ok=True)
+        (stubs / "empty.c").write_text("void agent_harbor_stub(void) {}\n")
+        for soname in sonames + ["libffmpeg.so"]:
+            subprocess.run(["cc", "-shared", "-fPIC", f"-Wl,-soname,{soname}", "-o", str(stubs / soname),
+                            str(stubs / "empty.c")], check=True, capture_output=True)
+        (stubs / "main.c").write_text("int main(void) { return 0; }\n")
+        subprocess.run(["cc", "-o", str(electron / "agent-harbor-gui.bin"), str(stubs / "main.c"),
+                        "-Wl,--no-as-needed", *[str(stubs / soname) for soname in sonames + ["libffmpeg.so"]]],
+                       check=True, capture_output=True)
+        shutil.copy2(stubs / "libffmpeg.so", electron / "libffmpeg.so")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.work, ignore_errors=True)
+
+    def problems(self, label: str, packager: str) -> list[str]:
+        package = self.packages[label][packager]
+        return self.guard.electron_library_problems(packager, package, self.guard.files(packager, package))
+
+    def test_the_executable_s_needed_list_is_read(self) -> None:
+        # Vacuity guard: the reader sees every linked library, glibc's too.
+        package = self.packages["declared"]["deb"]
+        listing = self.guard.files("deb", package)
+        (path,) = [p for p in listing if p.endswith("/opt/agent-harbor/electron/agent-harbor-gui.bin")]
+        needed = self.guard.elf_needed(self.guard.member("deb", package, path))
+        self.assertLessEqual(set(self.guard.ELECTRON_LIBRARIES) | {"libffmpeg.so"}, set(needed))
+        self.assertIn("libc.so.6", needed)
+
+    def test_the_declared_libraries_pass_in_every_format(self) -> None:
+        for packager in ("deb", "rpm", "archlinux", "apk"):
+            with self.subTest(packager=packager):
+                self.assertEqual(self.problems("declared", packager), [])
+
+    def test_a_library_electron_newly_links_is_refused(self) -> None:
+        for packager in ("deb", "rpm", "archlinux"):
+            with self.subTest(packager=packager):
+                problems = self.problems("new-library", packager)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("links libnewthing.so.1, which ELECTRON_LIBRARIES does not name", problems[0])
+
+    def test_a_library_left_out_of_the_dependencies_is_refused(self) -> None:
+        problems = self.problems("undeclared", "rpm")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("links libgtk-3.so.0, but the package does not depend on libgtk-3.so.0()(64bit)", problems[0])
+
+    def test_a_stand_in_that_is_not_elf_is_refused_under_the_option(self) -> None:
+        # The release passes --electron-libraries; a package whose Electron
+        # executable cannot be read fails rather than skipping the check.
+        dist = self.work / "dist-stand-in"
+        dist.mkdir()
+        variables = stage(self.work / "stage-stand-in", ah_script=version_ah("release"))
+        for name in CONFIGS:
+            for packager in PACKAGERS:
+                package = build(config_text(name, variables), packager, self.work / "build" / "stand-in" / name / packager)
+                shutil.copy2(package, dist / package.name)
+        result = subprocess.run([sys.executable, "-I", str(SCRIPT), "--electron-libraries", str(dist)],
+                                capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("agent-harbor-gui: not an ELF file", result.stderr)
+        # Without the option the stand-in set passes (the other tests' packages).
+        result = subprocess.run([sys.executable, "-I", str(SCRIPT), str(dist)], capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class ElectronLocalesCheckTest(unittest.TestCase):
+    """The Electron tree keeps only electronLanguages' locales (BPP-M2p size follow-up).
+
+    electron-builder.yml's electronLanguages keeps en-US alone (the UI is
+    English only), which leaves 54 of Electron 44's 55 Chromium locale files
+    out of every Linux tree (about 14 MB of v0.6.17's linux-unpacked).
+    check_nfpm_packages.py refuses an agent-harbor whose Electron tree carries
+    another. Mock justification: the locale files are stand-in files under
+    Electron's names; only their names are checked.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        require_tools("nfpm", "bsdtar", "dpkg-deb", "rpm")
+        cls.work = Path(tempfile.mkdtemp(prefix="check-electron-locales-"))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.work, ignore_errors=True)
+
+    def package(self, label: str, locales: tuple[str, ...]) -> tuple[Path, dict[str, str]]:
+        variables = stage(self.work / f"stage-{label}", ah_script=version_ah("release"))
+        (Path(variables["ELECTRON_DIR"]) / "locales").mkdir()
+        for locale in locales:
+            (Path(variables["ELECTRON_DIR"]) / "locales" / f"{locale}.pak").write_text("stand-in\n")
+        package = build(config_text("agent-harbor", variables), "deb", self.work / "build" / label)
+        return package, check_nfpm_packages.files("deb", package)
+
+    def test_electron_builder_keeps_only_en_us(self) -> None:
+        self.assertEqual(check_nfpm_packages.electron_languages(ROOT), {"en-US"})
+
+    def test_only_the_kept_locale_passes(self) -> None:
+        package, listing = self.package("kept", ("en-US",))
+        self.assertEqual(check_nfpm_packages.locale_problems(package, listing, {"en-US"}), [])
+
+    def test_another_locale_is_refused(self) -> None:
+        package, listing = self.package("extra", ("en-US", "de", "zh-CN"))
+        (problem,) = check_nfpm_packages.locale_problems(package, listing, {"en-US"})
+        self.assertIn("locales electron-builder.yml's electronLanguages does not keep: de, zh-CN", problem)
+
+
+class ElectronModesCheckTest(unittest.TestCase):
+    """The Electron app's files must be readable by an ordinary user.
+
+    nFPM packages a tree with its source's modes, and the unpacked app arrives
+    with `resources/app.asar` at 0600. Only root can open that, so the app,
+    started by anyone else, exits with status 1 (release dry run 45219458527,
+    "Verify Linux packages in containers": FILE_ERROR_ACCESS_DENIED opening
+    app.asar). check_nfpm_packages.py refuses such a package; the staging in
+    scripts/build-lightweight-packages.sh makes the tree readable first.
+
+    No mocks and no packaging tools: electron_mode_problems reads the mode
+    strings files() returns (`ls -l` layout, `l` for a link), so the test hands
+    it those strings for the paths of the real layout.
+    """
+
+    ROOT_OF_APP = "usr/lib/agent-harbor/pkg/0.6.17/opt/agent-harbor/electron/"
+    PACKAGE = Path("agent-harbor_0.6.17_amd64.deb")
+
+    def problems(self, listing: dict[str, str]) -> list[str]:
+        return check_nfpm_packages.electron_mode_problems(self.PACKAGE, listing)
+
+    def test_a_readable_tree_passes(self) -> None:
+        listing = {
+            f"{self.ROOT_OF_APP}agent-harbor-gui": "-rwxr-xr-x",
+            f"{self.ROOT_OF_APP}resources/app.asar": "-rw-r--r--",
+            f"{self.ROOT_OF_APP}resources/icudtl.dat": "-r--r--r--",
+        }
+        self.assertEqual(self.problems(listing), [])
+
+    def test_an_owner_only_app_asar_is_refused_and_named(self) -> None:
+        listing = {
+            f"{self.ROOT_OF_APP}agent-harbor-gui": "-rwxr-xr-x",
+            f"{self.ROOT_OF_APP}resources/app.asar": "-rw-------",
+        }
+        (problem,) = self.problems(listing)
+        self.assertIn("1 Electron file(s) are not readable by other users", problem)
+        self.assertIn("app.asar (-rw-------)", problem)
+
+    def test_group_read_alone_is_not_enough(self) -> None:
+        # The user that runs the app is neither root nor in root's group.
+        self.assertEqual(len(self.problems({f"{self.ROOT_OF_APP}resources/app.asar": "-rw-r-----"})), 1)
+
+    def test_every_unreadable_file_is_counted(self) -> None:
+        listing = {f"{self.ROOT_OF_APP}resources/file{index}": "-rw-------" for index in range(5)}
+        (problem,) = self.problems(listing)
+        self.assertIn("5 Electron file(s)", problem)
+
+    def test_a_symbolic_link_and_files_outside_the_app_are_ignored(self) -> None:
+        listing = {
+            f"{self.ROOT_OF_APP}libGLESv2.so": "l",
+            "usr/lib/agent-harbor/pkg/0.6.17/bin/ah": "-rwx------",
+            "etc/agent-harbor/config": "-rw-------",
+        }
+        self.assertEqual(self.problems(listing), [])
 
 
 if __name__ == "__main__":

@@ -212,7 +212,8 @@ export const NOTION_KNOWLEDGE: ConnectorCatalogExtension = {
 
 /**
  * QuickBooks under operator option 4: no session credential, one executor
- * sign-in (`qbo-write-oauth`), which the credential status does not report.
+ * sign-in (`qbo-write-oauth`), which the credential status reports with role
+ * `executor`.
  */
 export const QUICKBOOKS_ACCOUNTING: ConnectorCatalogExtension = {
   name: 'quickbooks-accounting',
@@ -394,8 +395,44 @@ export const APPROVED_IN_BROWSER: ConnectorProposal = {
 // Credential statuses (`GET /api/v1/extensions/{name}/credential-status`)
 // =============================================================================
 
-/** A sealed static key released to the connector's hosts. */
+/** The session's read key and the executor's write key, both sealed and released. */
 export const STRIPE_CONNECTED: ExtensionCredentialStatusResponse = {
+  name: 'stripe-finance',
+  vault: 'readable',
+  credentials: [
+    {
+      name: 'stripe-restricted-key',
+      role: 'session',
+      kind: 'api_key',
+      state: 'sealed',
+      service: 'stripe',
+      intersectedHosts: ['api.stripe.com'],
+    },
+    {
+      name: 'stripe-write-key',
+      role: 'executor',
+      kind: 'api_key',
+      state: 'sealed',
+      service: 'stripe',
+      intersectedHosts: ['api.stripe.com'],
+    },
+  ],
+};
+
+/** The session's read key sealed, the executor's write key not: approved writes would fail. */
+export const STRIPE_WRITE_KEY_MISSING: ExtensionCredentialStatusResponse = {
+  ...STRIPE_CONNECTED,
+  credentials: [
+    STRIPE_CONNECTED.credentials[0]!,
+    { name: 'stripe-write-key', role: 'executor', kind: 'api_key', state: 'missing' },
+  ],
+};
+
+/**
+ * Stripe as a server from before `role` answers it (`specs/REST-Service/API.md`
+ * §"Extensions", "Versioning"): no `role`, and only the session credential.
+ */
+export const STRIPE_FROM_AN_OLDER_SERVER: ExtensionCredentialStatusResponse = {
   name: 'stripe-finance',
   vault: 'readable',
   credentials: [
@@ -416,10 +453,20 @@ export const HUBSPOT_EXPIRED: ExtensionCredentialStatusResponse = {
   credentials: [
     {
       name: 'hubspot-oauth',
+      role: 'session',
       kind: 'oauth_subscription',
       state: 'sealed',
       service: 'hubspot',
       oauth: { expiresAt: 1763164800, expired: true, refreshTokenStored: true },
+      intersectedHosts: ['api.hubapi.com'],
+    },
+    {
+      name: 'hubspot-write-oauth',
+      role: 'executor',
+      kind: 'oauth_subscription',
+      state: 'sealed',
+      service: 'hubspot',
+      oauth: { expiresAt: 4102444800, expired: false, refreshTokenStored: true },
       intersectedHosts: ['api.hubapi.com'],
     },
   ],
@@ -432,12 +479,13 @@ export const DOCUSIGN_NEEDS_SETUP: ExtensionCredentialStatusResponse = {
   credentials: [
     {
       name: 'pandadoc-token',
+      role: 'session',
       kind: 'bearer_token',
       state: 'sealed',
       service: 'pandadoc',
       intersectedHosts: ['api.pandadoc.com'],
     },
-    { name: 'docusign-oauth', kind: 'oauth_subscription', state: 'missing' },
+    { name: 'docusign-oauth', role: 'session', kind: 'oauth_subscription', state: 'missing' },
   ],
 };
 
@@ -447,12 +495,20 @@ export const CREDENTIAL_STATUSES: Record<string, ExtensionCredentialStatusRespon
   'hubspot-crm': HUBSPOT_EXPIRED,
   'docusign-pandadoc-legal': DOCUSIGN_NEEDS_SETUP,
   'mercury-brex-treasury': { name: 'mercury-brex-treasury', vault: 'readable', credentials: [] },
-  // Option 4: the status covers session credentials only, so it lists none.
-  'quickbooks-accounting': { name: 'quickbooks-accounting', vault: 'readable', credentials: [] },
+  // Option 4: the only credential is the executor's, and it is not sealed.
+  'quickbooks-accounting': {
+    name: 'quickbooks-accounting',
+    vault: 'readable',
+    credentials: [
+      { name: 'qbo-write-oauth', role: 'executor', kind: 'oauth_subscription', state: 'missing' },
+    ],
+  },
   'notion-knowledge': {
     name: 'notion-knowledge',
     vault: 'locked',
     vaultProblem: 'the vault could not be unlocked: no OS keystore entry',
-    credentials: [{ name: 'notion-token', kind: 'bearer_token', state: 'unknown' }],
+    credentials: [
+      { name: 'notion-token', role: 'session', kind: 'bearer_token', state: 'unknown' },
+    ],
   },
 };

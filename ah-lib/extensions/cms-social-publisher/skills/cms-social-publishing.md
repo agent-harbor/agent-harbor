@@ -1,6 +1,6 @@
 ---
 name: cms-social-publishing
-description: Read posts, the publishing queue and engagement on WordPress.com, Webflow, X and LinkedIn through the cms-social-publisher connector, render local previews into the workspace, and propose live publication for approval. Use when a marketing task drafts, schedules or reviews published content.
+description: Read posts, the publishing queue and engagement on WordPress.com (each WordPress.com read is approved by a person), Webflow, X and LinkedIn through the cms-social-publisher connector, render local previews into the workspace, and propose live publication for approval. Use when a marketing task drafts, schedules or reviews published content.
 ---
 
 # CMS and social publishing
@@ -11,14 +11,31 @@ Connector Tool Gateway. Nothing is published without a human approval.
 
 ## Read
 
-| Need                                    | Tool                                        |
-| --------------------------------------- | ------------------------------------------- |
-| WordPress.com posts and scheduled queue | `wordpress.posts.list` (`status`: `future`) |
-| Webflow CMS items                       | `webflow.items.list`                        |
-| X posts and engagement                  | `x.posts.list`                              |
-| LinkedIn posts                          | `linkedin.posts.list`                       |
+| Need                                    | Tool                                                    |
+| --------------------------------------- | ------------------------------------------------------- |
+| WordPress.com posts and scheduled queue | `wordpress.posts.list` (`status`: `future`), a proposal |
+| Webflow CMS items                       | `webflow.items.list`                                    |
+| X posts and engagement                  | `x.posts.list`                                          |
+| LinkedIn posts                          | `linkedin.posts.list`                                   |
 
-Save each pull as JSON under `${options.artifact_inbox_dir}/`, and feed
+**Every WordPress.com call is a proposal, reads included.** WordPress.com
+has no read-only scope, so your session holds no WordPress.com credential:
+`wordpress.posts.list` is held as a `publication.approve` proposal and the
+server runs it only after a person approves it. Ask for exactly what the
+task needs (one site, one `status`, one page), in as few calls as you can,
+and say in your reply which approvals you are waiting on. It answers
+`{"status": "proposal_queued", "proposal_id": ..., "artifact_path": ...}` at
+once. Once it is approved and run, its posts are in the proposal's execution
+receipt: `ah proposals show <proposal_id> --json` prints it whole
+(`execution.receipt.response.result.structuredContent`, while
+`execution.state` is `executed`), and the `## Execution receipt` section of
+the file at `artifact_path` (under
+`departments/marketing/inbox/wordpress/reads/`) carries it too, cut at
+16 KiB. A proposal still `pending` has not run; a `rejected` one never will.
+The Webflow, X and LinkedIn reads answer at once.
+
+Save each pull (for WordPress.com, the `structuredContent` of the executed
+read) as JSON under `${options.artifact_inbox_dir}/`, and feed
 engagement outcomes back into the marketing knowledge base.
 
 ## Draft and preview

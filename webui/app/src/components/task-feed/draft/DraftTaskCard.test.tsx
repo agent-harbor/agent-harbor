@@ -655,9 +655,9 @@ describe('M8: Draft Card Component Tests', () => {
       render(() => <DraftTaskCard draft={draft} />);
 
       const card = screen.getByTestId('draft-task-card');
-      // The compact look: the story box's surface, named for assistive technology
-      // now that the legend on its border is gone.
-      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
+      // The compact look on the session cards' surface (one card family),
+      // named for assistive technology now that the legend on its border is gone.
+      expect(card.classList.contains('bg-surface-elevated')).toBe(true);
       expect(card.getAttribute('aria-label')).toBe('New task');
       // The prompt, then a divided toolbar below it.
       const toolbar = card.querySelector('.border-t');
@@ -686,8 +686,8 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When selected (the compact look): a brand border and a cyan ring
-      expect(card.classList.contains('border-brand/50')).toBe(true);
+      // When selected: the selected session card's brand border and ring
+      expect(card.classList.contains('border-brand')).toBe(true);
       expect(card.classList.contains('ring-1')).toBe(true);
     });
 
@@ -700,9 +700,9 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When not selected: the story box's surface and a quiet border, no ring
-      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
-      expect(card.classList.contains('border')).toBe(true);
+      // When not selected: the card surface inside a >= 3:1 edge, no ring
+      expect(card.classList.contains('bg-surface-elevated')).toBe(true);
+      expect(card.classList.contains('border-bdr-interactive')).toBe(true);
       expect(card.classList.contains('ring-1')).toBe(false);
     });
   });

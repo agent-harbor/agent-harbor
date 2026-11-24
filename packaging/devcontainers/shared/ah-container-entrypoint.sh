@@ -20,8 +20,9 @@
 #   2. the branch provider: `agentharborfs-daemon` on a Persistent store
 #      (`--backstore-mode Persistent --backstore-root <state>/store`, no
 #      `--branch-view`), run as the `agent` account and never as root, with
-#      its state directory `2750` and socket `0660`, both owned by
-#      `agent:ah-enroll-client`;
+#      its state directory `2750`, its store `0700` and its socket `0660`,
+#      all owned by `agent:ah-enroll-client`, and with no-new-privileges set
+#      unless the sessions named `agentharborfs-fuse` (AH_FS_SNAPSHOTS);
 #   3. dispatch: the given command; else the enrollment agent when a carrier
 #      payload is set; else a login shell on a terminal; else a keep-alive
 #      until signalled;
@@ -229,8 +230,12 @@ fi
 # groups. The entrypoint runs as root (the Agent Harbor launcher) or as that
 # account (VS Code with the image's own user); any other user cannot meet
 # the definition (item 5).
+# A missing daemon is a start failure (item 5, "At start"). The deprecated
+# nix-on-ubuntu hybrid base carries no daemon by design: only an image that
+# adds it (the project's Layer 3) starts, so the bare hybrid refuses here
+# (decision W2 (a), Zahary Karadjov, 2026-11-23).
 command -v agentharborfs-daemon >/dev/null 2>&1 ||
-  fail_start "agentharborfs-daemon is not on PATH; this container cannot branch"
+  fail_start "agentharborfs-daemon is not on PATH; this container cannot branch (an image built on agent-harbor-nix-on-ubuntu-base must add the daemon in its own layer)"
 daemon_uid="$(id -u "$daemon_user" 2>/dev/null)" ||
   fail_start "the AgentHarborFS daemon account '$daemon_user' does not exist"
 daemon_primary_gid="$(id -g "$daemon_user")"
@@ -251,6 +256,20 @@ fi
 as_daemon_account() {
   "${daemon_prefix[@]}" "$@"
 }
+
+# The daemon itself also runs with no-new-privileges (item 5; decision W3
+# (a), Zahary Karadjov, 2026-11-23), so that neither it nor anything it
+# starts can gain privileges through a setuid program: `agent` has
+# passwordless `sudo` in the images, and a compromised daemon must not reach
+# root through it. The one exception is a container whose sessions named
+# `agentharborfs-fuse`: FUSE mounting needs the setuid `fusermount3`.
+# The flag is set after the drop to the daemon account, which needs no
+# privilege (prctl(2) PR_SET_NO_NEW_PRIVS;
+# https://docs.kernel.org/userspace-api/no_new_privs.html).
+daemon_launch_prefix=("${daemon_prefix[@]}")
+if [ "${AH_FS_SNAPSHOTS:-}" != agentharborfs-fuse ]; then
+  daemon_launch_prefix+=(setpriv --no-new-privs --)
+fi
 
 # The state directory: refuse links, foreign owners and writable-by-others
 # modes; create it when missing.
@@ -322,7 +341,13 @@ ensure_owned_entry() {
     fail_start "cannot set up AgentHarborFS $name at $state_dir/$name as $daemon_user:$daemon_group mode $mode"
 }
 
-ensure_owned_entry store dir 2750
+# The store is the daemon account's alone (decision W1, Zahary Karadjov,
+# 2026-11-23): everyone else reaches branches through the socket, which
+# applies the branch rules. The leading zeros clear the setgid bit the
+# directory inherits from the state directory; GNU chmod keeps a directory's
+# setgid bit for a shorter numeric mode
+# (https://www.gnu.org/software/coreutils/manual/html_node/Directory-Setuid-and-Setgid.html).
+ensure_owned_entry store dir 00700
 ensure_owned_entry agentharborfs-daemon.log file 0640
 log_path="$state_dir/agentharborfs-daemon.log"
 store_path="$state_dir/store"
@@ -362,8 +387,8 @@ socket_usable() {
   [ "$(stat -Lc '%d:%i' -- "$state_dir" 2>/dev/null || true)" = "$state_identity" ] || return 1
   owner="$(stat -Lc '%u' -- "$anchored")" || return 1
   [ "$owner" -eq "$daemon_uid" ] || return 1
-  # The daemon binds under umask 0027 (its store stays group read-only);
-  # the socket alone is opened to the group, by its owner (see
+  # The daemon binds under umask 0027; the socket alone is opened to the
+  # group, by its owner (see
   # write_state_file for why root does not chmod here).
   as_daemon_account chmod 0660 -- "$socket_path" 2>/dev/null || return 1
   [ "$(stat -Lc '%g' -- "$anchored")" -eq "$daemon_gid" ] || return 1
@@ -403,7 +428,7 @@ start_daemon() {
     # of a path in the account's own directory could be redirected by a
     # symlink to any file, and the descriptor handed to the daemon.
     exec env --default-signal=HUP,INT,QUIT,TERM \
-      "${daemon_prefix[@]}" "$BASH" -c 'exec "$@" >>"$0" 2>&1' "$log_path" \
+      "${daemon_launch_prefix[@]}" "$BASH" -c 'exec "$@" >>"$0" 2>&1' "$log_path" \
       agentharborfs-daemon "$socket_path" \
       --backstore-mode Persistent \
       --backstore-root "$store_path"

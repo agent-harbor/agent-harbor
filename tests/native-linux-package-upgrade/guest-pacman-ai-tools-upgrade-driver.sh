@@ -59,8 +59,8 @@ run_logged() {
 copy_evidence_snapshot() {
   cp "$ACTIVATION_STORE/current.json" "$EVIDENCE_DIR/current.json" 2>/dev/null || true
   cp "$PID_FILE" "$EVIDENCE_DIR/daemon.pid.json" 2>/dev/null || true
-  run_logged pacman-query pacman -Q agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools || true
-  run_logged pacman-files pacman -Ql agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools || true
+  run_logged pacman-query pacman -Q agent-harbor-fs agent-harbor-ai-tools agent-harbor || true
+  run_logged pacman-files pacman -Ql agent-harbor-fs agent-harbor-ai-tools agent-harbor || true
   cp /var/log/pacman.log "$EVIDENCE_DIR/pacman.log" 2>/dev/null || true
   if [ -d "$ACTIVATION_STORE/live-references" ]; then
     mkdir -p "$EVIDENCE_DIR/live-references"
@@ -258,7 +258,7 @@ pacman_install_version() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     pacman -U --noconfirm \
     "$PACKAGES_DIR/$version"/agent-harbor-fs-*.pkg.tar.zst \
-    "$PACKAGES_DIR/$version"/agent-harbor-cli-*.pkg.tar.zst \
+    "$PACKAGES_DIR/$version"/agent-harbor-[0-9]*.pkg.tar.zst \
     "$PACKAGES_DIR/$version"/agent-harbor-ai-tools-*.pkg.tar.zst
 }
 
@@ -323,7 +323,7 @@ printf 'version_n=%s\nversion_n_plus_one=%s\n' "$VERSION_N" "$VERSION_N_PLUS_ONE
 
 run_logged pacman-prereqs pacman -Sy --noconfirm --needed jq procps-ng ca-certificates bash fuse3 tmux
 
-inspect_arch_package_hooks "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.pkg.tar.zst agent-harbor-cli
+inspect_arch_package_hooks "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-[0-9]*.pkg.tar.zst agent-harbor
 inspect_arch_package_hooks "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.pkg.tar.zst agent-harbor-ai-tools
 
 pacman_install_version "$VERSION_N"
@@ -382,8 +382,8 @@ assert_no_dir "$ACTIVATION_STORE/versions/$VERSION_N"
 assert_dir "$ACTIVATION_STORE/versions/$VERSION_N_PLUS_ONE"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
 
-grep -q 'upgraded agent-harbor-cli' /var/log/pacman.log ||
-  fail "pacman log did not record agent-harbor-cli upgrade"
+grep -q 'upgraded agent-harbor (' /var/log/pacman.log ||
+  fail "pacman log did not record agent-harbor upgrade"
 grep -q 'upgraded agent-harbor-fs' /var/log/pacman.log ||
   fail "pacman log did not record agent-harbor-fs upgrade"
 grep -q 'upgraded agent-harbor-ai-tools' /var/log/pacman.log ||
