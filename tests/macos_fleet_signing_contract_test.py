@@ -5,15 +5,22 @@
 """The fleet-pin signing workflow does what PKG-AREQ9 says (BPP-M4 (a)).
 
 specs/Packaging.md PKG-AREQ9 (operator decisions of 2026-11-22; its fleet
-store approved 2026-11-23) and PKG-AREQ8 items 1, 9 and 12 specify a
-dispatched workflow, .github/workflows/fleet-pin-sign-macos.yml, that signs a
+store approved 2026-11-23; its tag trigger decided 2026-11-24) and PKG-AREQ8
+items 1, 9 and 12 specify a workflow, .github/workflows/fleet-pin-sign-macos.yml,
+started by a dispatch or by pushing a tag `fleet-sign/<sha>`, that signs a
 pinned revision's app and standalone `ah` with the Developer ID, notarizes
 them, and publishes two zips and SHA256SUMS to the fleet store. It can only
 run on a macOS runner with the signing secrets, so this file checks what can
 be checked anywhere:
 
 * `WorkflowContractTests` read the workflow (and release.yml) as YAML: the
-  trigger and its one required input, the per-revision concurrency group, the
+  two triggers (a dispatch with one required input, and only tags
+  `fleet-sign/*`), the per-revision concurrency group shared by both, the
+  revision step's behaviour (it is run with bash for dispatches and tag
+  pushes: a tag must name its own commit in full, and nothing but a full SHA
+  reaches $GITHUB_ENV), the refusal of a revision that is not on `agents`
+  before the store is read or a credential prepared, the Actions artifact off
+  by default and never for a tag, the
   runner labels, exactly the secrets item 3 names, the step order (ah signed
   before the app, the record before the app's seal, notarization, stapling,
   verification, SHA256SUMS, the zips uploaded before SHA256SUMS), the
@@ -27,6 +34,10 @@ be checked anywhere:
   pin is copied from, the profile-expiry warning and refusal, the identity
   check, the `ah` wrapper rewrite, the signing order, the component check,
   the same-build record, the notary status and the checksums.
+* `RevisionOnAgentsTests` run the helper's `check-on-branch` against real
+  git repositories (a bare origin with an `agents` branch and another
+  branch): a commit of `agents`' history is accepted, a commit only on another
+  branch and an unknown commit are refused, the token never reaches argv.
 * `FleetStoreTests` run scripts/fleet-store.sh against a stub rclone.
 
 Why fakes are used (each mock must be justified, shared agent instructions):
@@ -79,6 +90,12 @@ CREDENTIALS_ACTION = "./.github/actions/macos-signing-credentials"
 CLEANUP_ACTION = "./.github/actions/macos-signing-cleanup"
 
 REVISION = "0123456789abcdef0123456789abcdef01234567"
+OTHER_REVISION = "89abcdef0123456789abcdef0123456789abcdef"
+# PKG-AREQ9 item 2 (operator decision D1 (b), 2026-11-24): a push runs the
+# workflow only for these tags, and a dispatch and a tag for one revision
+# share one concurrency group.
+TAG_PATTERN = "fleet-sign/*"
+CONCURRENCY_GROUP = "fleet-pin-sign-macos-${{ inputs.revision && format('fleet-sign/{0}', inputs.revision) || github.ref_name }}"
 REV12 = REVISION[:12]
 
 # PKG-AREQ9 item 3, by name.
@@ -102,6 +119,7 @@ INFRASTRUCTURE_SECRETS = {"CI_TOKEN_PROVIDER_APP_ID", "CI_TOKEN_PROVIDER_PRIVATE
 ORDERED_STEPS = [
     "Refuse a revision that is not a full commit SHA",
     "Check out the revision to sign",
+    "Refuse a revision that is not on agents",
     "Read the fleet store",
     "Prepare signing credentials",
     "Check the signing identity",
@@ -118,7 +136,9 @@ ORDERED_STEPS = [
     "Publish to the fleet store",
     "Clean Up Credentials",
 ]
-SIGN_ONLY_STEPS = ORDERED_STEPS[3:16]
+SIGN_ONLY_STEPS = ORDERED_STEPS[
+    ORDERED_STEPS.index("Prepare signing credentials") : ORDERED_STEPS.index("Publish to the fleet store")
+]
 
 
 def load_helper():
@@ -153,6 +173,53 @@ def step(steps: list[dict], name: str) -> dict:
     return found[0]
 
 
+def run_revision_step(script: str, event: str, *, ref: str = "", sha: str = "", input_revision: str = "") -> tuple[int, str, str]:
+    """Run the workflow's first step as the runner does (`bash -e -o pipefail`).
+
+    Returns its exit code, its output and what it appended to $GITHUB_ENV.
+    The runner's environment is reproduced by the variables the step reads:
+    GITHUB_EVENT_NAME, GITHUB_REF and GITHUB_SHA (set by the runner for every
+    job) and INPUT_REVISION (the step's `env:`, empty for a push).
+    """
+    with tempfile.TemporaryDirectory(prefix="fleet-revision-step-") as tmp:
+        script_path = Path(tmp) / "step.sh"
+        script_path.write_text(script)
+        env_file = Path(tmp) / "github_env"
+        env_file.write_text("")
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", str(script_path)],
+            capture_output=True, text=True, check=False,
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_REF": ref,
+                "GITHUB_SHA": sha,
+                "INPUT_REVISION": input_revision,
+                "GITHUB_ENV": str(env_file),
+            },
+        )
+        return result.returncode, result.stdout + result.stderr, env_file.read_text()
+
+
+# (label, event, ref, sha, input revision, the REVISION it must export or None
+# for a refusal). The tag cases are D1 (b); the dispatch cases are the rules
+# item 2 had before it, which still hold.
+REVISION_STEP_CASES = [
+    ("dispatch of a full SHA", "workflow_dispatch", "refs/heads/agents", OTHER_REVISION, REVISION, REVISION),
+    ("dispatch of a short SHA", "workflow_dispatch", "refs/heads/agents", OTHER_REVISION, REVISION[:12], None),
+    ("dispatch of a branch", "workflow_dispatch", "refs/heads/agents", OTHER_REVISION, "agents", None),
+    ("dispatch of an uppercase SHA", "workflow_dispatch", "refs/heads/agents", OTHER_REVISION, REVISION.upper(), None),
+    ("dispatch smuggling a line into GITHUB_ENV", "workflow_dispatch", "refs/heads/agents", OTHER_REVISION, f"{REVISION}\nX=1", None),
+    ("tag naming its commit", "push", f"refs/tags/fleet-sign/{REVISION}", REVISION, "", REVISION),
+    ("tag naming another commit", "push", f"refs/tags/fleet-sign/{REVISION}", OTHER_REVISION, "", None),
+    ("tag with a short SHA", "push", f"refs/tags/fleet-sign/{REVISION[:12]}", REVISION, "", None),
+    ("tag with a suffix", "push", f"refs/tags/fleet-sign/{REVISION}/x", REVISION, "", None),
+    ("tag outside the namespace", "push", f"refs/tags/v{REVISION}", REVISION, "", None),
+    ("push of a branch", "push", "refs/heads/agents", REVISION, "", None),
+    ("another event", "schedule", "refs/heads/stable", REVISION, REVISION, None),
+]
+
+
 def violations(text: str) -> list[str]:
     """Every way the workflow text departs from PKG-AREQ9; empty when it conforms."""
     found: list[str] = []
@@ -167,9 +234,18 @@ def violations(text: str) -> list[str]:
     except Exception as error:  # noqa: BLE001 - any shape error is a violation
         return [f"unreadable workflow: {error}"]
 
-    # Item 2: workflow_dispatch only, one required input `revision`.
+    # Item 2 (D1 (b), 2026-11-24): a dispatch with one required input
+    # `revision`, and a push of a tag fleet-sign/<sha> and of nothing else.
     triggers = workflow.get("on")
-    need(isinstance(triggers, dict) and list(triggers) == ["workflow_dispatch"], "the only trigger must be workflow_dispatch")
+    need(
+        isinstance(triggers, dict) and sorted(triggers) == ["push", "workflow_dispatch"],
+        "the triggers must be workflow_dispatch and a push of a fleet-sign/<sha> tag",
+    )
+    triggers = triggers if isinstance(triggers, dict) else {}
+    need(
+        triggers.get("push") == {"tags": [TAG_PATTERN]},
+        f"a push must run the workflow only for tags {TAG_PATTERN!r} (no branch, path or other tag filter)",
+    )
     inputs = ((triggers or {}).get("workflow_dispatch") or {}).get("inputs") or {}
     revision = inputs.get("revision") or {}
     need(revision.get("required") == "true" and revision.get("type") == "string", "input `revision` must be a required string")
@@ -182,7 +258,10 @@ def violations(text: str) -> list[str]:
 
     # Item 2: serialized per revision, on build-macos's runner labels.
     concurrency = workflow.get("concurrency") or {}
-    need("inputs.revision" in str(concurrency.get("group", "")), "the concurrency group must be keyed on inputs.revision")
+    need(
+        concurrency.get("group") == CONCURRENCY_GROUP,
+        "the concurrency group must be keyed on the revision, the same for a dispatch and a tag",
+    )
     need(concurrency.get("cancel-in-progress") == "false", "a run for a revision must not cancel another")
     job = workflow["jobs"]["sign"]
     need(job.get("runs-on") == ["self-hosted", "nix-darwin", "aarch64-darwin"], "runs-on must be build-macos's labels")
@@ -207,9 +286,39 @@ def violations(text: str) -> list[str]:
 
     first = step(steps, ORDERED_STEPS[0])
     need("^[0-9a-f]{40}$" in first.get("run", "") and "${{" not in first.get("run", ""), "the first step must refuse a non-40-hex revision, read from the environment")
+    need((first.get("env") or {}).get("INPUT_REVISION") == "${{ inputs.revision }}", "the first step must read the dispatched revision as INPUT_REVISION")
+    need("REVISION" not in (workflow["jobs"]["sign"].get("env") or {}), "REVISION must come from the first step's checks, not straight from an input")
+    for label, event, ref, sha, input_revision, expected in REVISION_STEP_CASES:
+        code, output, exported = run_revision_step(first.get("run", ""), event, ref=ref, sha=sha, input_revision=input_revision)
+        if expected is None:
+            need(code != 0 and exported == "" and "::error::" in output, f"the first step must refuse a {label}")
+        else:
+            need(code == 0 and exported == f"REVISION={expected}\n", f"the first step must accept a {label} as REVISION={expected}")
+    # The regex alone would refuse a branch push too; the refusal must say
+    # why, naming the only refs a push may run for.
+    _, output, _ = run_revision_step(first.get("run", ""), "push", ref="refs/heads/agents", sha=REVISION)
+    need("only for a tag fleet-sign/<sha>" in output, "a push of anything but a fleet-sign tag must be refused naming the namespace")
 
     checkout = step(steps, "Check out the revision to sign").get("with") or {}
-    need(checkout.get("ref") == "${{ inputs.revision }}", "the pinned checkout must be of inputs.revision")
+    need(checkout.get("ref") == "${{ env.REVISION }}", "the pinned checkout must be of the checked REVISION")
+    setup = step(steps, "Set up the work directory").get("run", "")
+    need(
+        '"$GITHUB_EVENT_NAME" == push' in setup and '"$(git rev-parse HEAD)" != "$REVISION"' in setup,
+        "for a tag, the workflow's own checkout (the tag) must be the revision signed",
+    )
+
+    # Item 2: a revision outside agents' history is refused before the store
+    # is read or a credential is prepared, for a dispatch and a tag alike.
+    on_agents = step(steps, "Refuse a revision that is not on agents")
+    need("if" not in on_agents, "the agents check must run for every revision, whatever the store plan")
+    need(
+        all(n in on_agents.get("run", "") for n in ("check-on-branch", '--revision "$REVISION"', "--branch agents")),
+        "the agents check must run the helper's check-on-branch on REVISION against agents",
+    )
+    need(
+        (on_agents.get("env") or {}).get("FLEET_GIT_TOKEN") == "${{ steps.submodule-token.outputs.token }}",
+        "the agents check must fetch with the read-only submodule token",
+    )
     need(checkout.get("persist-credentials") == "false", "the pinned checkout must not persist its token")
 
     for name in SIGN_ONLY_STEPS:
@@ -258,7 +367,11 @@ def violations(text: str) -> list[str]:
     need("sha256sums" in step(steps, "Package the app and write SHA256SUMS").get("run", ""), "SHA256SUMS must be written")
     need("fleet-store.sh upload" in step(steps, "Publish to the fleet store").get("run", ""), "the set must be published with fleet-store.sh")
     upload = step(steps, "Upload the signed set as an Actions artifact")
-    need("inputs.upload-actions-artifact" in upload.get("if", ""), "the Actions artifact must be opt-in")
+    need(
+        "github.event_name == 'workflow_dispatch' && inputs.upload-actions-artifact" in upload.get("if", ""),
+        "the Actions artifact must be opt-in, and off for a tag (D2 (b), 2026-11-24)",
+    )
+    need((upload.get("with") or {}).get("name") == "fleet-macos-${{ env.REVISION }}", "the Actions artifact must be named by REVISION")
     need((upload.get("with") or {}).get("retention-days") == "7", "the Actions artifact must expire with the store's seven days")
     return found
 
@@ -280,9 +393,25 @@ class WorkflowContractTests(unittest.TestCase):
         t = self.text
         sign_ah_block = t[t.index("      - name: Sign the standalone ah") : t.index("      - name: Sign the app\n")]
         mutations = {
-            "push trigger": mutate(t, "on:\n  workflow_dispatch:", "on:\n  push:\n  workflow_dispatch:"),
-            "no regex": mutate(t, "^[0-9a-f]{40}$ ]]; then\n            echo \"::error::revision", "^[0-9a-f]+$ ]]; then\n            echo \"::error::revision"),
-            "no concurrency key": mutate(t, "group: fleet-pin-sign-macos-${{ inputs.revision }}", "group: fleet-pin-sign-macos"),
+            "push of a branch": mutate(t, "  push:\n    tags:", "  push:\n    branches:\n      - agents\n    tags:"),
+            "every tag": mutate(t, "      - 'fleet-sign/*'", "      - '*'"),
+            "no dispatch": mutate(t, "\n  workflow_dispatch:\n", "\n  workflow_call:\n"),
+            "no regex": mutate(t, 'if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]', 'if [[ ! "$revision" =~ ^[0-9a-f]+$ ]]'),
+            "tag not compared with its commit": mutate(t, 'if [[ "$GITHUB_EVENT_NAME" == push && "$revision" != "$GITHUB_SHA" ]]', "if false"),
+            "any pushed ref": mutate(t, 'if [[ "$GITHUB_REF" != refs/tags/fleet-sign/* ]]', "if false"),
+            "revision straight from the input": mutate(t, "    env:\n      AH_BUILD_CHANNEL", "    env:\n      REVISION: ${{ inputs.revision }}\n      AH_BUILD_CHANNEL"),
+            "checkout of the input": mutate(t, "ref: ${{ env.REVISION }}", "ref: ${{ inputs.revision }}"),
+            "tag checkout not compared": mutate(t, 'if [[ "$GITHUB_EVENT_NAME" == push && "$(git rev-parse HEAD)" != "$REVISION" ]]', "if false"),
+            "no agents check": mutate(t, "check-on-branch", "check-revision"),
+            "another branch": mutate(t, "--branch agents", "--branch dev"),
+            "agents check only when signing": mutate(
+                t,
+                "      - name: Refuse a revision that is not on agents\n",
+                "      - name: Refuse a revision that is not on agents\n        if: ${{ steps.plan.outputs.action == 'sign' }}\n",
+            ),
+            "no concurrency key": mutate(t, "group: fleet-pin-sign-macos-${{", "group: fleet-pin-sign-macos-x-${{"),
+            "artifact default on": mutate(t, "        type: boolean\n        default: false", "        type: boolean\n        default: true"),
+            "artifact on a tag": mutate(t, "github.event_name == 'workflow_dispatch' && inputs.upload-actions-artifact", "inputs.upload-actions-artifact || github.event_name == 'push'"),
             "profiles optional": mutate(t, "require-profiles: 'true'", "require-profiles: 'false'"),
             "credentials in home": mutate(t, "notary-key-path: ${{ runner.temp }}/fleet-notary/AuthKey.p8\n\n", "notary-key-path: ~/private_keys/AuthKey.p8\n\n"),
             "cleanup not always": mutate(t, "      - name: Clean Up Credentials\n        if: always()", "      - name: Clean Up Credentials\n        if: success()"),
@@ -298,7 +427,7 @@ class WorkflowContractTests(unittest.TestCase):
                 'helper sign-app --app "$FLEET_WORK/out/Agent Harbor.app" --pem "$PEM" --source-root "$FLEET_PINNED"\n          helper prepare-app',
             ).replace("          helper prepare-app --revision", "          true --revision", 1),
             "no staple": mutate(t, '/usr/bin/xcrun stapler staple "$out/Agent Harbor.app"', "true"),
-            "artifact always": mutate(t, "&& inputs.upload-actions-artifact }}", "}}"),
+            "artifact always": mutate(t, " && github.event_name == 'workflow_dispatch' && inputs.upload-actions-artifact }}", " }}"),
             "built from the dispatch ref": mutate(t, 'flake="git+file://$FLEET_PINNED?rev=$REVISION"', 'flake="git+file://$GITHUB_WORKSPACE"'),
             "no extension": mutate(t, "fskitExtension = builtins.path", "dummy = builtins.path"),
             "signs a complete set": mutate(t, "if: ${{ steps.plan.outputs.action == 'sign' }}\n        uses: ./.github/actions/macos-signing-credentials", "uses: ./.github/actions/macos-signing-credentials"),
@@ -613,6 +742,103 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(fsm.codesign_field(details, "TeamIdentifier"), "22N368X833")
         self.assertEqual(fsm.codesign_field(details, "CDHash"), "ABCDEF0123")
         self.assertIsNone(fsm.codesign_field("TeamIdentifier not set\n", "TeamIdentifier"))
+
+
+# --- the revision must be on agents ------------------------------------------
+
+
+def git(*args: str, cwd: Path | None = None) -> str:
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, check=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"},
+    )
+    return result.stdout.strip()
+
+
+class RevisionOnAgentsTests(unittest.TestCase):
+    """PKG-AREQ9 item 2 (D1 (b), 2026-11-24): only a commit of agents' history is signed.
+
+    A real bare origin, served over file:// with partial-clone filters
+    allowed as GitHub allows them, holds `agents` (two commits) and `side`
+    (one commit off the first). No git behaviour is stubbed.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="fleet-agents-test-"))
+        origin = self.tmp / "origin.git"
+        git("init", "-q", "--bare", "-b", "agents", str(origin))
+        git("config", "uploadpack.allowFilter", "true", cwd=origin)
+        work = self.tmp / "work"
+        git("init", "-q", "-b", "agents", str(work))
+        (work / "f").write_text("1")
+        git("add", "f", cwd=work)
+        git("commit", "-q", "-m", "first", cwd=work)
+        self.first = git("rev-parse", "HEAD", cwd=work)
+        (work / "f").write_text("2")
+        git("commit", "-q", "-am", "second", cwd=work)
+        self.tip = git("rev-parse", "HEAD", cwd=work)
+        git("checkout", "-q", "-b", "side", self.first, cwd=work)
+        (work / "f").write_text("side")
+        git("commit", "-q", "-am", "side", cwd=work)
+        self.side = git("rev-parse", "HEAD", cwd=work)
+        git("push", "-q", str(origin), "agents", "side", cwd=work)
+        self.url = origin.as_uri()
+
+    def tearDown(self) -> None:
+        subprocess.run(["rm", "-rf", str(self.tmp)], check=False)
+
+    def check(self, revision: str, **kwargs) -> str:
+        return fsm.check_on_branch(revision, self.url, "agents", work_root=self.tmp, **kwargs)
+
+    def test_a_commit_of_agents_history_is_accepted(self) -> None:
+        self.assertEqual(self.check(self.tip), self.tip)
+        self.assertEqual(self.check(self.first), self.tip, "an ancestor of agents' tip is on agents")
+
+    def test_a_commit_only_on_another_branch_is_refused(self) -> None:
+        with self.assertRaisesRegex(fsm.FleetSignError, f"{self.side} is not on agents"):
+            self.check(self.side)
+
+    def test_an_unknown_commit_is_refused(self) -> None:
+        with self.assertRaisesRegex(fsm.FleetSignError, "is not on agents"):
+            self.check(REVISION)
+
+    def test_a_short_sha_is_refused_before_fetching(self) -> None:
+        with self.assertRaisesRegex(fsm.FleetSignError, "full 40-hex"):
+            fsm.check_on_branch(self.tip[:12], str(self.tmp / "absent.git"), "agents", work_root=self.tmp)
+
+    def test_an_unreachable_repository_is_refused(self) -> None:
+        with self.assertRaisesRegex(fsm.FleetSignError, "could not fetch agents"):
+            fsm.check_on_branch(self.tip, (self.tmp / "absent.git").as_uri(), "agents", work_root=self.tmp)
+
+    def test_the_work_directory_is_removed(self) -> None:
+        before = set(self.tmp.iterdir())
+        self.check(self.tip)
+        with self.assertRaises(fsm.FleetSignError):
+            self.check(self.side)
+        self.assertEqual(set(self.tmp.iterdir()), before)
+
+    def test_cli_exit_codes(self) -> None:
+        def cli(revision: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, "-I", str(HELPER), "check-on-branch", "--revision", revision,
+                 "--repository", self.url, "--branch", "agents", "--work-root", str(self.tmp)],
+                capture_output=True, text=True, check=False,
+            )
+        self.assertEqual(cli(self.first).returncode, 0)
+        refused = cli(self.side)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(f"::error::revision {self.side} is not on agents", refused.stderr)
+
+    def test_the_token_goes_through_the_environment_not_argv(self) -> None:
+        argv, env = fsm.git_fetch_command("https://github.com/agent-harbor/agent-harbor", "agents", "s3cret")
+        self.assertNotIn("s3cret", " ".join(argv))
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://github.com/agent-harbor/agent-harbor.extraheader")
+        self.assertIn("AUTHORIZATION: basic ", env["GIT_CONFIG_VALUE_0"])
+        self.assertNotIn("s3cret", env["GIT_CONFIG_VALUE_0"], "the token is sent base64-encoded, as actions/checkout sends it")
+        self.assertNotIn("GIT_CONFIG_COUNT", fsm.git_fetch_command(self.url, "agents", None)[1])
 
 
 # --- the fleet store script --------------------------------------------------

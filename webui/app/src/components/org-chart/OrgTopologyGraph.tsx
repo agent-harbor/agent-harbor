@@ -62,13 +62,11 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                 >
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="font-mono font-medium text-heading">{oracle.name}</span>
-                    <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[10px] uppercase text-secondary">
+                    <span class="chip chip-neutral">
                       {oracle.kind === 'manager' ? 'Manager Agent' : 'Oracle'}
                     </span>
                     <Show when={oracle.consensusVoter}>
-                      <span class="rounded bg-purple-900/30 px-1.5 py-0.5 text-[10px] text-purple-300">
-                        consensus voter
-                      </span>
+                      <span class="chip chip-queued">consensus voter</span>
                     </Show>
                   </div>
                   <div
@@ -139,20 +137,20 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                           <div class="mt-1 flex flex-wrap gap-1 text-[11px]">
                             <Show when={position() !== undefined}>
                               <span
-                                class="rounded bg-cyan-500/30 px-1.5 py-0.5 font-semibold text-cyan-300"
+                                class="chip chip-brand"
                                 data-testid={`chain-position-role-${role.id}`}
                               >
                                 #{position()} in escalation
                               </span>
                             </Show>
                             <span
-                              class="rounded bg-green-900/30 px-1.5 py-0.5 text-green-300"
+                              class="chip chip-success"
                               data-testid={`authority-badge-${role.id}`}
                             >
                               {roleAuthorityLabel(role)}
                             </span>
                             <span
-                              class="rounded bg-yellow-900/30 px-1.5 py-0.5 text-yellow-400"
+                              class="chip chip-warning"
                               data-testid={`envelope-badge-${role.id}`}
                             >
                               {envelopeLabel(role.spendEnvelope)}

@@ -10,7 +10,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
-import { StorybookProviders } from './MockProviders';
+import { PortalPageLayout } from './portal-admin-layouts';
 import { PortalApiKeyManager } from '../components/portal';
 import type { PortalApiKeyListResponse } from '../services/portal/types';
 
@@ -46,58 +46,6 @@ const mockApiKeysData: PortalApiKeyListResponse = {
     },
   ],
   total: 3,
-};
-
-// =============================================================================
-// Layout wrapper
-// =============================================================================
-
-/**
- * Portal layout matching routes/portal.tsx structure.
- * Uses inline sidebar to avoid @solidjs/router <A> conflicts in Storybook.
- */
-const PortalPageLayout = (props: { children: any; activeNav?: string }) => {
-  const navItems = [
-    { name: 'Dashboard', href: '/portal' },
-    { name: 'API Keys', href: '/portal/api-keys' },
-    { name: 'Usage', href: '/portal/usage' },
-    { name: 'Documentation', href: '/portal/docs' },
-    { name: 'Support', href: '/portal/support' },
-    { name: 'Billing', href: '/portal/billing' },
-  ];
-
-  return (
-    <StorybookProviders>
-      <div class="flex h-screen bg-surface-page">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-bdr bg-surface-overlay md:block">
-          <div class="flex h-16 items-center border-b border-bdr px-6">
-            <span class="text-lg font-semibold text-heading">Portal</span>
-          </div>
-          <nav class="mt-6 px-3">
-            <ul class="space-y-1">
-              {navItems.map(item => (
-                <li>
-                  <a
-                    href={item.href}
-                    class={`group flex items-center rounded-lg px-3 py-2 text-sm font-medium ${
-                      item.name === (props.activeNav ?? 'Dashboard')
-                        ? 'bg-brand/10 text-brand'
-                        : 'text-secondary hover:bg-gray-800 hover:text-heading'
-                    }`}
-                  >
-                    {item.name}
-                  </a>
-                </li>
-              ))}
-            </ul>
-          </nav>
-        </aside>
-        <div class="flex flex-1 flex-col overflow-hidden">
-          <main class="flex-1 overflow-y-auto p-6">{props.children}</main>
-        </div>
-      </div>
-    </StorybookProviders>
-  );
 };
 
 // =============================================================================

@@ -32,8 +32,14 @@
  * than the room above the bar.
  */
 
-import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
+import { For, Show, createEffect, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
+import {
+  anchoredPopupPosition,
+  anchoredPopupStyle,
+  followAnchor,
+  type AnchoredPopupPosition,
+} from '@agent-harbor/webui-shared/lib/popup-position';
 import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import {
   inboxSessionLabel,
@@ -52,7 +58,8 @@ const onMac = () =>
 /** The shortcut of an inbox step as the bar shows it: ⌥[ on macOS, Alt+[ elsewhere. */
 export const keyLabel = (bracket: '[' | ']'): string => `${onMac() ? '⌥' : 'Alt+'}${bracket}`;
 
-const buttonClass = `rounded-md px-2 py-1 font-mono text-xs disabled:opacity-40 ${barIconToneClass()}`;
+// The top bar's text buttons: its 28 px control height, sans like the bar's other labels.
+const buttonClass = `inline-flex h-7 items-center rounded-md px-2 text-xs font-medium disabled:opacity-40 ${barIconToneClass()}`;
 
 /** How long a re-read of an order already shown runs before the bell says so. */
 export const SLOW_READ_MS = 3_000;
@@ -104,8 +111,8 @@ export function indexingText(indexing: InboxIndexing): string | null {
 const compactButtonClass = `h-5 rounded-md border border-bdr-interactive bg-surface-hover px-1.5 text-xs leading-none disabled:opacity-40 ${barIconToneClass()}`;
 
 /** The gap between the status bar and the list opened above it, and the list's margin from the viewport's edges. */
-const LIST_GAP_PX = 4;
-const LIST_MARGIN_PX = 8;
+/** The list's width (POP-7). */
+const LIST_WIDTH_PX = 448;
 
 export interface InboxNavigationProps {
   /** Where the list opens: under the controls (a top bar), or above them (the status bar). */
@@ -118,18 +125,18 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
   const inbox = useInbox();
   const [open, setOpen] = createSignal(false);
   // Above, the list is fixed to the viewport where the controls are when it opens.
-  const [anchor, setAnchor] = createSignal<{ bottom: number; left: number; maxHeight: number }>();
+  const [anchor, setAnchor] = createSignal<AnchoredPopupPosition>();
   let root: HTMLDivElement | undefined;
   const above = () => props.placement === 'above';
   const button = () => (props.compact ? compactButtonClass : buttonClass);
   const place = () => {
     if (!above() || !root) return;
-    const rect = root.getBoundingClientRect();
-    setAnchor({
-      bottom: Math.max(0, window.innerHeight - rect.top + LIST_GAP_PX),
-      left: Math.max(LIST_MARGIN_PX, rect.left),
-      maxHeight: Math.max(120, rect.top - LIST_GAP_PX - LIST_MARGIN_PX),
-    });
+    setAnchor(
+      anchoredPopupPosition(root, LIST_WIDTH_PX, {
+        side: 'above',
+        bar: root.closest<HTMLElement>('footer, [role="contentinfo"]') ?? undefined,
+      }),
+    );
   };
   const toggle = () => {
     if (!open()) place();
@@ -138,8 +145,13 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
   const listStyle = (): JSX.CSSProperties | undefined => {
     const a = anchor();
     if (!above() || !a) return undefined;
-    return { bottom: `${a.bottom}px`, left: `${a.left}px`, 'max-height': `${a.maxHeight}px` };
+    return anchoredPopupStyle(a);
   };
+
+  // The fixed list follows the controls (the bar re-flows, the window resizes).
+  createEffect(() => {
+    if (open() && above()) onCleanup(followAnchor(() => root, place));
+  });
 
   onMount(() => {
     // A click elsewhere, or Escape, closes the list.
@@ -154,17 +166,11 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
         event.preventDefault();
       }
     };
-    // The fixed list follows the controls when the window resizes.
-    const onResize = () => {
-      if (open()) place();
-    };
     document.addEventListener('pointerdown', onPointer);
     document.addEventListener('keydown', onKey);
-    window.addEventListener('resize', onResize);
     onCleanup(() => {
       document.removeEventListener('pointerdown', onPointer);
       document.removeEventListener('keydown', onKey);
-      window.removeEventListener('resize', onResize);
     });
   });
 
@@ -258,6 +264,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
             blockedCount={stopped()}
             feedbackCount={feedback()}
             onActivate={toggle}
+            open={open()}
             {...(props.compact ? { compact: true } : {})}
           />
         );
@@ -304,95 +311,104 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
               <div
                 class={
                   above()
-                    ? 'popup-surface fixed z-50 w-[28rem] max-w-[calc(100vw-1rem)] overflow-auto p-1'
-                    : 'popup-surface absolute right-0 top-full z-40 mt-1 max-h-[70vh] w-[28rem] max-w-[90vw] overflow-auto p-1'
+                    ? 'popup-surface fixed z-50 flex flex-col overflow-hidden'
+                    : 'popup-surface absolute right-0 top-full z-40 mt-1 flex max-h-[70vh] w-[28rem] max-w-[calc(100vw-1rem)] flex-col overflow-hidden'
                 }
                 style={listStyle()}
                 role="menu"
                 aria-label="Waiting for you"
                 data-testid="inbox-list"
               >
-                {statusLine('list')}
-                {indexingLine('list')}
-                <For each={inbox().degraded()}>
-                  {missing => (
-                    <p
-                      class="px-3 py-2 text-xs text-amber-400"
-                      data-testid="inbox-list-degraded"
-                      title={missing.reason}
-                    >
-                      {missing.server} could not be read: its items are not shown.
-                    </p>
-                  )}
-                </For>
-                <Show
-                  when={inbox().items().length > 0}
-                  fallback={
-                    <Show
-                      when={
-                        inbox().degraded().length === 0 && inbox().loaded() && indexing() === null
-                      }
-                    >
-                      <p class="px-3 py-2 text-xs text-muted">Nothing waits for you.</p>
-                    </Show>
-                  }
-                >
-                  <For each={inbox().items()}>
-                    {item => (
-                      <div data-testid="inbox-list-entry" data-kind={item.kind}>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          class="flex w-full flex-col items-start gap-0.5 rounded px-3 py-2 text-left hover:bg-surface-hover/50"
-                          data-testid="inbox-list-item"
-                          data-session-id={item.session.id}
-                          onClick={() => {
-                            setOpen(false);
-                            inbox().open(item);
-                          }}
-                        >
-                          <span class="flex w-full min-w-0 items-baseline gap-2 text-xs text-primary">
-                            <span class="font-mono text-muted">{item.position}.</span>
-                            <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
-                              {inboxSessionLabel(item.session)}
+                {/* The rows scroll inside the frame, with a fade while more
+                    are below (.popup-scroll). */}
+                <div class="popup-scroll popup-list">
+                  <h3 class="popup-section-label">Waiting for you</h3>
+                  {statusLine('list')}
+                  {indexingLine('list')}
+                  <For each={inbox().degraded()}>
+                    {missing => (
+                      <p
+                        class="px-3 py-2 text-xs text-amber-400"
+                        data-testid="inbox-list-degraded"
+                        title={missing.reason}
+                      >
+                        {missing.server} could not be read: its items are not shown.
+                      </p>
+                    )}
+                  </For>
+                  <Show
+                    when={inbox().items().length > 0}
+                    fallback={
+                      <Show
+                        when={
+                          inbox().degraded().length === 0 && inbox().loaded() && indexing() === null
+                        }
+                      >
+                        <p class="popup-item-meta px-2.5 py-1.5">Nothing waits for you.</p>
+                      </Show>
+                    }
+                  >
+                    <For each={inbox().items()}>
+                      {item => (
+                        <div data-testid="inbox-list-entry" data-kind={item.kind}>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            class="popup-item flex-col items-start gap-0.5"
+                            data-testid="inbox-list-item"
+                            data-session-id={item.session.id}
+                            onClick={() => {
+                              setOpen(false);
+                              inbox().open(item);
+                            }}
+                          >
+                            <span class="flex w-full min-w-0 items-baseline gap-2">
+                              <span class="w-5 shrink-0 text-right tabular-nums text-secondary">
+                                {item.position}.
+                              </span>
+                              <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
+                                {inboxSessionLabel(item.session)}
+                              </span>
+                              <Show when={item.server}>
+                                {server => (
+                                  <span
+                                    class="popup-item-meta shrink-0 font-mono"
+                                    data-testid="inbox-list-item-server"
+                                  >
+                                    on {server()}
+                                  </span>
+                                )}
+                              </Show>
                             </span>
-                            <Show when={item.server}>
-                              {server => (
-                                <span
-                                  class="shrink-0 font-mono text-[11px] text-muted"
-                                  data-testid="inbox-list-item-server"
-                                >
-                                  on {server()}
+                            <span class="self-stretch pl-7 pr-1 text-xs text-secondary">
+                              {liveExplanation(item, inbox().serverNow())}
+                            </span>
+                            <Show when={item.question}>
+                              {question => (
+                                <span class="popup-item-meta line-clamp-2 self-stretch pl-7 pr-1 [overflow-wrap:anywhere]">
+                                  {question()}
                                 </span>
                               )}
                             </Show>
-                          </span>
-                          <span class="text-[11px] text-secondary">
-                            {liveExplanation(item, inbox().serverNow())}
-                          </span>
-                          <Show when={item.question}>
-                            {question => (
-                              <span class="line-clamp-2 text-[11px] text-muted">{question()}</span>
-                            )}
-                          </Show>
-                        </button>
-                        {/* A budget pause is approved from the list too: the
+                          </button>
+                          {/* A budget pause is approved from the list too: the
                           one-click top-ups beside its item (the actions are
                           not inside the item's button). */}
-                        <Show when={item.kind === 'budget_approval_required' && item.budget}>
-                          <BudgetPauseCard
-                            compact
-                            sessionId={item.session.id}
-                            item={item}
-                            serverNowMs={inbox().serverNow()}
-                            approve={request => inbox().approveBudget(item.session.id, request)}
-                            onStale={() => inbox().refresh()}
-                          />
-                        </Show>
-                      </div>
-                    )}
-                  </For>
-                </Show>
+                          <Show when={item.kind === 'budget_approval_required' && item.budget}>
+                            <BudgetPauseCard
+                              compact
+                              sessionId={item.session.id}
+                              item={item}
+                              serverNowMs={inbox().serverNow()}
+                              approve={request => inbox().approveBudget(item.session.id, request)}
+                              onStale={() => inbox().refresh()}
+                            />
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                  </Show>
+                </div>
               </div>
             </Show>
           </div>

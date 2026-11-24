@@ -5,6 +5,11 @@
 
 @import 'tailwindcss';
 @source '../../shared/src';
+/* The hosted platform pages (the private `platform/` submodule, when present)
+ * render inside the WebUI with this stylesheet: without its sources their
+ * utilities were generated only when WebUI markup happened to use them, so
+ * spacing such as `mb-8` vanished from the auth and billing pages. */
+@source '../../../platform/src';
 
 @import './styles/tom-select.css';
 /* Global, not imported by the component: the CSR build only links the client
@@ -18,6 +23,17 @@
 @import '../../shared/src/components/activity-feed/activity-feed.css';
 @import '../../shared/src/components/activity-feed/sticky-message.css';
 @import './components/task-details/gui-style-control.css';
+
+/* Manrope, the UI face of --font-manrope: bundled in public/fonts (one
+ * variable file, every weight). Without this rule nothing loaded it and the
+ * WebUI fell back to the platform's sans. */
+@font-face {
+  font-family: Manrope;
+  src: url('/fonts/Manrope-VariableFont_wght.ttf') format('truetype');
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+}
 
 /* =============================================================================
  * Semantic Color Tokens — Dark Theme (default)
@@ -40,7 +56,9 @@
   /* Text — aligned to website's slightly brighter, purple-tinted text */
   --text-primary: #f7f5fd;
   --text-secondary: #abaab1;
-  --text-muted: #475c85;
+  /* >= 4.5:1 on the section, popup and hover surfaces (WUI-HF-4); was
+     #475c85, 2.3-2.6:1. */
+  --text-muted: #8190b5;
   --text-heading: #f7f5fd;
   --text-inverse: #05070d;
 
@@ -55,12 +73,45 @@
   --brand-light: rgba(143, 245, 255, 0.1);
   --brand-glow: rgba(143, 245, 255, 0.5);
 
-  /* Status */
-  --status-success: #4ade80;
-  --status-active: #fb923c;
-  --status-warning: #facc15;
+  /* Status: the one colour of each state a session, task, step or check
+     shows (as a chip, a dot, a ring or a word). Each state has
+     - --status-<state>: the dot, ring and rail, >= 3:1 on the page, card,
+       section, popup and hover surfaces;
+     - --status-<state>-text: the word, >= 4.5:1 on those surfaces and on the
+       state's tint (`bg-status-<state>-bg`, the tone at 14%).
+     One hue per state, in both themes: active (running, working) the blue of
+     work in progress, queued (provisioning, starting) violet, waiting (for
+     input, review or approval) amber, warning (stuck, stalled) orange, error
+     red, success green, paused slate, skipped (cancelled, stopped) and
+     neutral (idle, planned) grey. */
+  --status-active: #38bdf8;
+  --status-active-text: #7dd3fc;
+  --status-queued: #a78bfa;
+  --status-queued-text: #c4b5fd;
+  --status-waiting: #fbbf24;
+  --status-waiting-text: #fcd34d;
+  --status-warning: #fb923c;
+  --status-warning-text: #fdba74;
   --status-error: #ff716c;
+  --status-error-text: #fca5a5;
+  --status-success: #4ade80;
+  --status-success-text: #86efac;
+  --status-paused: #94a3b8;
+  --status-paused-text: #cbd5e1;
+  --status-skipped: #6b7280;
+  --status-skipped-text: #9ca3af;
   --status-neutral: #6b7280;
+  --status-neutral-text: var(--text-secondary);
+
+  /* The question accent (feedback.md FB-38/39/40): the kind chip, the row's
+     tint and edge, the open row. Warm, apart from brand cyan and the status
+     hues; the chip text >= 4.5:1 on its tint, the edge >= 3:1 on the page. */
+  --question-fg: #fcd34d;
+  --question-bg: rgb(245 158 11 / 0.08);
+  --question-bg-open: rgb(245 158 11 / 0.18);
+  --question-chip-bg: rgb(245 158 11 / 0.2);
+  --question-border: rgb(245 158 11 / 0.35);
+  --question-edge: #d97706;
 
   /* The command line (CommandLine.tsx, FST-B-32/33): shell syntax, the
      stage statuses on command names, the pipe's inlay byte counter and the
@@ -71,7 +122,7 @@
   --cmd-op: #c084fc;
   --cmd-var: #fb923c;
   --cmd-redir: #f472b6;
-  --cmd-running: #22d3ee;
+  --cmd-running: var(--status-active-text);
   --cmd-ok: var(--status-success);
   --cmd-fail: var(--status-error);
   --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
@@ -92,11 +143,30 @@
      boundaries were hard to see): a surface above the page's blues, a
      brighter border and a soft shadow (.popup-surface). */
   --surface-popup: #16213a;
-  --border-popup: #34476d;
+  /* The TUI view's terminal (center-views.md VIEW-4/5, lib/terminal-theme.ts):
+     a slightly recessed panel close to the centre column, in a subtle frame. */
+  --terminal-bg: #0b1222;
+  --terminal-fg: #e6e9f2;
+  --terminal-selection: rgba(129, 144, 181, 0.45);
+  --terminal-frame: #24314f;
+  /* The LLM view's thread lanes (llm-traffic/TrafficTable.tsx): one
+     categorical set, each >= 3:1 on the section (VIEW-51, VIEW-52). */
+  --lane-1: #22d3ee;
+  --lane-2: #e879f9;
+  --lane-3: #facc15;
+  --lane-4: #4ade80;
+  --lane-5: #60a5fa;
+  --lane-6: #f87171;
+  /* >= 3:1 against the chrome (#111a2e) and the popup fill (WUI-HF-5). */
+  --border-popup: #5a6e9a;
   --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
 
-  /* Extended borders */
-  --border-interactive: #1e2a3f;
+  /* Extended borders. The boundary of a control (a button, an input, a
+     select, a toggle track): >= 3:1 against the chrome (WUI-HF-5); was
+     #1e2a3f, 1.2:1, so inputs and secondary buttons did not read as such;
+     #56688f was 2.9:1 on the popup fill, so a select in a dialog fell short.
+     Now 3.4:1 on --surface-popup, 3.8:1 on --surface-input. */
+  --border-interactive: #5f73a0;
 
   /* Extended text */
   --text-ghost: rgba(255, 255, 255, 0.3);
@@ -121,6 +191,33 @@
      Not for code or diffs. */
   --card-min: 40ch;
   --card-split: 66ch;
+
+  /* Diff rows (DiffViewer): a tint of the status colour, so they follow the
+     theme (the activity feed's diffs use the same mix, code-lines.css); the
+     highlight marks the changed characters inside a row. */
+  --diff-add-bg: color-mix(in oklch, var(--status-success) 13%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+
+  /* Surfaces that are dark in both themes (the lightbox, POP-28): fixed
+     values, never redefined by the light theme, so the light remap cannot
+     turn their controls dark-on-dark. */
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #aab2c2;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(17 24 39 / 0.85);
+  /* >= 3:1 against the scrim (WUI-HF-5). */
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #8ff5ff;
+  --overlay-accent-text: #05070d;
+  /* A count pill's numeral on the amber waiting fill: dark in both themes
+     (white on the light theme's amber is ~4.2:1). */
+  --text-on-waiting: #05070d;
 }
 
 /* =============================================================================
@@ -140,7 +237,7 @@
   /* Text */
   --text-primary: #111827;
   --text-secondary: #4b5563;
-  --text-muted: #7c7c7c;
+  --text-muted: #626b79;
   --text-heading: #000000;
   --text-inverse: #ffffff;
 
@@ -150,17 +247,41 @@
   --border-active: #0044ff;
 
   /* Brand */
-  --brand-primary: #2881ff;
+  /* White text on it is >= 4.5:1 (primary buttons), and as text on white
+     it is AA too; was #2881ff, 3.7:1. */
+  --brand-primary: #1a66d9;
   --brand-hover: #0044ff;
   --brand-light: rgba(40, 129, 255, 0.08);
   --brand-glow: transparent;
 
-  /* Status */
-  --status-success: #16a34a;
-  --status-active: #ea580c;
-  --status-warning: #ca8a04;
+  /* Status: the same hues, dark enough for white (the 600 tones as dots,
+     darker tones as words); waiting stays a yellow amber, not olive. */
+  --status-active: #0284c7;
+  --status-active-text: #075985;
+  --status-queued: #7c3aed;
+  --status-queued-text: #6d28d9;
+  --status-waiting: #b98000;
+  --status-waiting-text: #855800;
+  --status-warning: #ea580c;
+  --status-warning-text: #a63c0c;
   --status-error: #dc2626;
-  --status-neutral: #9ca3af;
+  --status-error-text: #b91c1c;
+  --status-success: #15803d;
+  --status-success-text: #166534;
+  --status-paused: #64748b;
+  --status-paused-text: #475569;
+  --status-skipped: #7b8494;
+  --status-skipped-text: #575f6c;
+  --status-neutral: #7b8494;
+  --status-neutral-text: var(--text-secondary);
+
+  /* The question accent: dark amber text on pale tints (FB-55). */
+  --question-fg: #92400e;
+  --question-bg: #fffbeb;
+  --question-bg-open: #fef3c7;
+  --question-chip-bg: #fde68a;
+  --question-border: #f5d48b;
+  --question-edge: #b45309;
 
   /* The command line: the dark theme's hues at AA on white (>= 4.5:1). */
   --cmd-flag: #a16207;
@@ -169,7 +290,7 @@
   --cmd-op: #7e22ce;
   --cmd-var: #c2410c;
   --cmd-redir: #be185d;
-  --cmd-running: #0e7490;
+  --cmd-running: var(--status-active-text);
   --cmd-ok: #15803d;
   --cmd-fail: #b91c1c;
   --cmd-skipped: color-mix(in oklab, var(--text-muted) 50%, var(--text-secondary));
@@ -182,13 +303,28 @@
   /* Extended surfaces */
   --surface-elevated: #f8fafc;
   --surface-inset: #f1f5f9;
-  --surface-input: #f8fafc;
+  /* White, so a field reads on the grey card as on the page (it was #f8fafc,
+     the card's own grey). */
+  --surface-input: #ffffff;
   --surface-popup: #ffffff;
-  --border-popup: #b8c2d0;
+  --border-popup: #8b95a5;
+  /* The terminal stays dark in light (the agents' TUIs pick colours for a
+     dark background): a deliberately framed dark panel in the light shell. */
+  --terminal-bg: #151a24;
+  --terminal-fg: #e6e9f2;
+  --terminal-selection: rgba(129, 144, 181, 0.45);
+  --terminal-frame: #8b95a5;
+  --lane-1: #0e7490;
+  --lane-2: #c026d3;
+  --lane-3: #a16207;
+  --lane-4: #15803d;
+  --lane-5: #2563eb;
+  --lane-6: #dc2626;
   --shadow-popup: 0 16px 36px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.12);
 
-  /* Extended borders */
-  --border-interactive: #d1d5db;
+  /* Extended borders (>= 3:1 on white and on the input fill, WUI-HF-5:
+     #8b95a5 was 2.9:1 on --surface-input) */
+  --border-interactive: #7f8a9c;
 
   /* Extended text */
   --text-ghost: rgba(0, 0, 0, 0.3);
@@ -198,6 +334,161 @@
   --scrollbar-thumb: #d1d5db;
   --scrollbar-thumb-hover: #9ca3af;
   --scrollbar-thumb-active: #2881ff;
+
+  /* The changed characters inside a diff row: on white the dark theme's 32%
+     reads heavier than the row's other cues; 22% is GitHub's weight. */
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 22%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 22%, transparent);
+}
+
+/* =============================================================================
+ * Light theme: the dark-first Tailwind palette
+ * =============================================================================
+ * Much of the WebUI's markup predates the semantic tokens and was written for
+ * the dark theme with Tailwind palette classes: light accent shades as text
+ * and borders (`text-cyan-300`, `text-amber-400`, `border-emerald-400`), and
+ * the gray scale for dark panels and their text (`bg-gray-900`,
+ * `text-gray-400`). On white those were 1.3-2.5:1 or dark panels. In the
+ * light theme the light accent shades (100-500) take the hue's 700 tone (AA
+ * on white and on its own tints), the dark 900/950 fill shades take the hue's
+ * pale tint, and the gray scale is inverted, so the same classes keep their
+ * role in both themes. New markup uses the semantic
+ * tokens above; the token audit migrates these classes to them.
+ */
+:root.light {
+  --color-cyan-100: #0e7490;
+  --color-cyan-200: #0e7490;
+  --color-cyan-300: #0e7490;
+  --color-cyan-400: #0e7490;
+  --color-cyan-500: #0e7490;
+  --color-sky-100: #0369a1;
+  --color-sky-200: #0369a1;
+  --color-sky-300: #0369a1;
+  --color-sky-400: #0369a1;
+  --color-sky-500: #0369a1;
+  --color-blue-100: #1d4ed8;
+  --color-blue-200: #1d4ed8;
+  --color-blue-300: #1d4ed8;
+  --color-blue-400: #1d4ed8;
+  --color-blue-500: #1d4ed8;
+  --color-teal-100: #0f766e;
+  --color-teal-200: #0f766e;
+  --color-teal-300: #0f766e;
+  --color-teal-400: #0f766e;
+  --color-teal-500: #0f766e;
+  --color-emerald-100: #047857;
+  --color-emerald-200: #047857;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #047857;
+  --color-emerald-500: #047857;
+  --color-green-100: #15803d;
+  --color-green-200: #15803d;
+  --color-green-300: #15803d;
+  --color-green-400: #15803d;
+  --color-green-500: #15803d;
+  --color-lime-100: #3f6212;
+  --color-lime-200: #3f6212;
+  --color-lime-300: #3f6212;
+  --color-lime-400: #3f6212;
+  --color-lime-500: #3f6212;
+  --color-yellow-100: #854d0e;
+  --color-yellow-200: #854d0e;
+  --color-yellow-300: #854d0e;
+  --color-yellow-400: #854d0e;
+  --color-yellow-500: #854d0e;
+  --color-amber-100: #b45309;
+  --color-amber-200: #b45309;
+  --color-amber-300: #b45309;
+  --color-amber-400: #b45309;
+  --color-amber-500: #b45309;
+  --color-orange-100: #c2410c;
+  --color-orange-200: #c2410c;
+  --color-orange-300: #c2410c;
+  --color-orange-400: #c2410c;
+  --color-orange-500: #c2410c;
+  --color-red-100: #b91c1c;
+  --color-red-200: #b91c1c;
+  --color-red-300: #b91c1c;
+  --color-red-400: #b91c1c;
+  --color-red-500: #b91c1c;
+  --color-rose-100: #be123c;
+  --color-rose-200: #be123c;
+  --color-rose-300: #be123c;
+  --color-rose-400: #be123c;
+  --color-rose-500: #be123c;
+  --color-pink-100: #be185d;
+  --color-pink-200: #be185d;
+  --color-pink-300: #be185d;
+  --color-pink-400: #be185d;
+  --color-pink-500: #be185d;
+  --color-purple-100: #7e22ce;
+  --color-purple-200: #7e22ce;
+  --color-purple-300: #7e22ce;
+  --color-purple-400: #7e22ce;
+  --color-purple-500: #7e22ce;
+  --color-violet-100: #6d28d9;
+  --color-violet-200: #6d28d9;
+  --color-violet-300: #6d28d9;
+  --color-violet-400: #6d28d9;
+  --color-violet-500: #6d28d9;
+  --color-indigo-100: #4338ca;
+  --color-indigo-200: #4338ca;
+  --color-indigo-300: #4338ca;
+  --color-indigo-400: #4338ca;
+  --color-indigo-500: #4338ca;
+  --color-fuchsia-100: #a21caf;
+  --color-fuchsia-200: #a21caf;
+  --color-fuchsia-300: #a21caf;
+  --color-fuchsia-400: #a21caf;
+  --color-fuchsia-500: #a21caf;
+  /* The dark tones that dark-first markup uses as tinted fills (`bg-green-900/30`,
+     `bg-cyan-950`) take the hue's pale 100 / 50 tint, so a light chip or banner
+     is a pale tint under its 700 text, not a muddy alpha of a near-black. */
+  --color-cyan-900: #cffafe;
+  --color-cyan-950: #ecfeff;
+  --color-sky-900: #e0f2fe;
+  --color-sky-950: #f0f9ff;
+  --color-blue-900: #dbeafe;
+  --color-blue-950: #eff6ff;
+  --color-teal-900: #ccfbf1;
+  --color-teal-950: #f0fdfa;
+  --color-emerald-900: #d1fae5;
+  --color-emerald-950: #ecfdf5;
+  --color-green-900: #dcfce7;
+  --color-green-950: #f0fdf4;
+  --color-lime-900: #ecfccb;
+  --color-lime-950: #f7fee7;
+  --color-yellow-900: #fef9c3;
+  --color-yellow-950: #fefce8;
+  --color-amber-900: #fef3c7;
+  --color-amber-950: #fffbeb;
+  --color-orange-900: #ffedd5;
+  --color-orange-950: #fff7ed;
+  --color-red-900: #fee2e2;
+  --color-red-950: #fef2f2;
+  --color-rose-900: #ffe4e6;
+  --color-rose-950: #fff1f2;
+  --color-pink-900: #fce7f3;
+  --color-pink-950: #fdf2f8;
+  --color-purple-900: #f3e8ff;
+  --color-purple-950: #faf5ff;
+  --color-violet-900: #ede9fe;
+  --color-violet-950: #f5f3ff;
+  --color-indigo-900: #e0e7ff;
+  --color-indigo-950: #eef2ff;
+  --color-fuchsia-900: #fae8ff;
+  --color-fuchsia-950: #fdf4ff;
+  --color-gray-50: #030712;
+  --color-gray-100: #111827;
+  --color-gray-200: #1f2937;
+  --color-gray-300: #374151;
+  --color-gray-400: #4b5563;
+  --color-gray-600: #6b7280;
+  --color-gray-700: #d1d5db;
+  --color-gray-800: #e5e7eb;
+  --color-gray-850: #f1f3f5;
+  --color-gray-900: #f3f4f6;
+  --color-gray-950: #f9fafb;
 }
 
 @theme {
@@ -217,6 +508,8 @@
   --color-surface-inset: var(--surface-inset);
   --color-surface-input: var(--surface-input);
   --color-surface-popup: var(--surface-popup);
+  --color-terminal: var(--terminal-bg);
+  --color-terminal-frame: var(--terminal-frame);
   --color-bdr-popup: var(--border-popup);
 
   --color-text-primary: var(--text-primary);
@@ -263,10 +556,42 @@
   --color-brand-light: var(--brand-light);
   --color-brand-glow: var(--brand-glow);
 
-  --color-status-success: var(--status-success);
+  /* The status of a session, task or check (see :root): `bg-status-<state>`
+     and `text-status-<state>` for a dot or ring, `text-status-<state>-text`
+     for the word, `bg-status-<state>-bg` for a chip's tint. */
   --color-status-active: var(--status-active);
+  --color-status-active-text: var(--status-active-text);
+  --color-status-active-bg: color-mix(in oklab, var(--status-active) 14%, transparent);
+  --color-status-queued: var(--status-queued);
+  --color-status-queued-text: var(--status-queued-text);
+  --color-status-queued-bg: color-mix(in oklab, var(--status-queued) 14%, transparent);
+  --color-status-waiting: var(--status-waiting);
+  --color-status-waiting-text: var(--status-waiting-text);
+  --color-status-waiting-bg: color-mix(in oklab, var(--status-waiting) 14%, transparent);
   --color-status-warning: var(--status-warning);
+  --color-status-warning-text: var(--status-warning-text);
+  --color-status-warning-bg: color-mix(in oklab, var(--status-warning) 14%, transparent);
   --color-status-error: var(--status-error);
+  --color-status-error-text: var(--status-error-text);
+  --color-status-error-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --color-status-success: var(--status-success);
+  --color-status-success-text: var(--status-success-text);
+  --color-status-success-bg: color-mix(in oklab, var(--status-success) 14%, transparent);
+  --color-status-paused: var(--status-paused);
+  --color-status-paused-text: var(--status-paused-text);
+  --color-status-paused-bg: color-mix(in oklab, var(--status-paused) 14%, transparent);
+  --color-status-skipped: var(--status-skipped);
+  --color-status-skipped-text: var(--status-skipped-text);
+  --color-status-skipped-bg: color-mix(in oklab, var(--status-skipped) 14%, transparent);
+  --color-status-neutral: var(--status-neutral);
+  --color-status-neutral-text: var(--status-neutral-text);
+  --color-status-neutral-bg: color-mix(in oklab, var(--status-neutral) 14%, transparent);
+  --color-question-fg: var(--question-fg);
+  --color-question-bg: var(--question-bg);
+  --color-question-bg-open: var(--question-bg-open);
+  --color-question-chip-bg: var(--question-chip-bg);
+  --color-question-border: var(--question-border);
+  --color-question-edge: var(--question-edge);
   --color-cmd-flag: var(--cmd-flag);
   --color-cmd-string: var(--cmd-string);
   --color-cmd-path: var(--cmd-path);
@@ -282,10 +607,22 @@
   --color-cmd-stop: var(--cmd-stop);
   --color-cmd-stop-bg: var(--cmd-stop-bg);
   --color-cmd-stop-border: var(--cmd-stop-border);
-  --color-status-neutral: var(--status-neutral);
 
   /* Keep existing brand colors for backward compat during migration */
   --color-brand: var(--brand-primary);
+
+  --color-overlay-scrim: var(--overlay-scrim);
+  --color-overlay-text: var(--overlay-text);
+  --color-overlay-text-muted: var(--overlay-text-muted);
+  --color-overlay-heading: var(--overlay-heading);
+  --color-overlay-control: var(--overlay-control);
+  --color-overlay-control-hover: var(--overlay-control-hover);
+  --color-overlay-nav: var(--overlay-nav);
+  --color-overlay-border: var(--overlay-border);
+  --color-overlay-divider: var(--overlay-divider);
+  --color-overlay-accent: var(--overlay-accent);
+  --color-overlay-accent-text: var(--overlay-accent-text);
+  --color-on-waiting: var(--text-on-waiting);
 
   /* Extended gray scale for backward compat */
   --color-gray-850: #1f2937;
@@ -355,6 +692,16 @@
 .scrollbars-autohide *:hover::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
   background-clip: padding-box;
+}
+
+/* A scroll area whose bar stays visible inside an autohide area: a diff
+   hunk's horizontal bar is the cue that clipped code lines scroll (RSB-33). */
+.scrollbars-autohide .scrollbar-visible {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.scrollbars-autohide .scrollbar-visible::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
 }
 
 /* Custom scrollbar for code blocks */
@@ -468,6 +815,126 @@ h1,
 h2,
 h3 {
   font-family: var(--font-headline);
+}
+
+/* Native form controls, styled once (WUI-HF-5; modals-and-popups.md POP-22):
+   the browser's own popups, date pickers and scrollbars follow the theme
+   (color-scheme); ranges take the brand colour; checkboxes and radios are
+   the one drawn box/dot (the input fill inside the >= 3:1 interactive
+   boundary; checked: a brand fill with an inverse check or dot); every
+   single-line select is an input: the input fill, the >= 3:1 interactive
+   boundary, a themed chevron and the brand edge on focus. Unlayered on
+   purpose, so a call site's leftover fill/border utilities cannot undo it
+   (its size, padding and text utilities still apply: the 16 px size is in
+   the base layer). */
+:root {
+  color-scheme: dark;
+}
+:root.light {
+  color-scheme: light;
+}
+input[type='range'],
+progress {
+  accent-color: var(--brand-primary);
+}
+@layer base {
+  input[type='checkbox'],
+  input[type='radio'] {
+    width: 1rem;
+    height: 1rem;
+  }
+}
+input[type='checkbox'],
+input[type='radio'] {
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  flex: none;
+  margin: 0;
+  vertical-align: middle;
+  border: 1px solid var(--border-interactive);
+  border-radius: 0.25rem;
+  background-color: var(--surface-input);
+  color: var(--text-inverse);
+  cursor: pointer;
+}
+input[type='radio'] {
+  border-radius: 9999px;
+}
+input[type='checkbox']::before,
+input[type='radio']::before {
+  content: '';
+  width: 0.625rem;
+  height: 0.625rem;
+  background-color: currentColor;
+  transform: scale(0);
+  transition: transform 100ms;
+}
+input[type='checkbox']::before {
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 8.5l3.25 3.25L13 4.75'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+input[type='checkbox']:indeterminate::before {
+  mask: none;
+  height: 2px;
+  border-radius: 1px;
+}
+input[type='radio']::before {
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 9999px;
+}
+input:is([type='checkbox'], [type='radio']):is(:checked, :indeterminate) {
+  border-color: var(--brand-primary);
+  background-color: var(--brand-primary);
+}
+input:is([type='checkbox'], [type='radio']):is(:checked, :indeterminate)::before {
+  transform: scale(1);
+}
+input:is([type='checkbox'], [type='radio']):hover:not(:disabled, :checked, :indeterminate) {
+  border-color: color-mix(in oklab, var(--border-interactive) 60%, var(--text-primary));
+}
+input:is([type='checkbox'], [type='radio']):focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+input:is([type='checkbox'], [type='radio']):disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+select:not([multiple], [size]) {
+  appearance: none;
+  background-color: var(--surface-input);
+  border: 1px solid var(--border-interactive);
+  border-radius: 0.375rem;
+  color: var(--text-primary);
+  padding-right: 1.75rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238b95a5' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.5rem center;
+  background-size: 0.875rem;
+  cursor: pointer;
+}
+/* A call site that draws its own chevron icon after the select keeps it (as
+   specific as the rule above, or its chevron is drawn twice). */
+select:not([multiple], [size]):has(+ svg) {
+  background-image: none;
+}
+select:not([multiple], [size]):hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--border-interactive) 60%, var(--text-primary));
+}
+select:not([multiple], [size]):focus-visible {
+  border-color: var(--brand-primary);
+  outline: 1px solid var(--brand-primary);
+  outline-offset: 0;
+}
+select:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+select option {
+  background-color: var(--surface-popup);
+  color: var(--text-primary);
 }
 
 .font-mono {
@@ -690,6 +1157,230 @@ h3 {
 }
 
 /* =============================================================================
+ * Buttons
+ * =============================================================================
+ * The one look of a text button (WUI-HF-5/7/8): `.btn` plus one role —
+ * `.btn-primary` (the one main action of a surface: Go, Apply, Submit,
+ * Approve, Create), `.btn-secondary` (a bordered action: Cancel, Stop,
+ * Share, Reject), `.btn-ghost` (a quiet action in a dense row) or
+ * `.btn-danger` (a destructive action) — and `.btn-sm` in dense rows (24 px,
+ * the minimum target). Sans, 13 px (12 px small), no glow. In the components
+ * layer, so a call site's utilities (a width, a margin) still apply.
+ */
+@layer components {
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    height: 2rem;
+    padding: 0 0.75rem;
+    border: 1px solid transparent;
+    border-radius: 0.375rem;
+    font-family: var(--font-manrope);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color 120ms,
+      border-color 120ms,
+      color 120ms;
+  }
+  .btn:focus-visible {
+    outline: 2px solid var(--brand-primary);
+    outline-offset: 2px;
+  }
+  .btn:disabled,
+  .btn[aria-disabled='true'] {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .btn-sm {
+    height: 1.5rem;
+    padding: 0 0.5rem;
+    font-size: 12px;
+  }
+  .btn-primary {
+    background-color: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: var(--text-inverse);
+    font-weight: 600;
+  }
+  .btn-primary:not(:disabled):hover {
+    background-color: var(--brand-hover);
+    border-color: var(--brand-hover);
+  }
+  /* The one disabled primary (Go with no text, a dialog's Apply or Switch
+     model before a choice): a neutral fill with the muted label, no brand
+     tint, so it never reads as half-enabled. A primary that is busy (its
+     action in flight, `aria-busy`) keeps the brand fill, faded. */
+  .btn-primary:is(:disabled, [aria-disabled='true']) {
+    background-color: var(--surface-hover);
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
+    opacity: 1;
+  }
+  .btn-primary[aria-busy='true'] {
+    background-color: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: var(--text-inverse);
+    opacity: 0.7;
+  }
+  .btn-secondary {
+    background-color: transparent;
+    border-color: var(--border-interactive);
+    color: var(--text-primary);
+  }
+  .btn-secondary:not(:disabled):hover {
+    background-color: var(--surface-hover);
+  }
+  .btn-ghost {
+    background-color: transparent;
+    color: var(--text-secondary);
+  }
+  .btn-ghost:not(:disabled):hover {
+    background-color: var(--surface-hover);
+    color: var(--text-primary);
+  }
+  .btn-danger {
+    background-color: transparent;
+    border-color: color-mix(in oklab, var(--status-error) 55%, transparent);
+    color: var(--status-error);
+  }
+  .btn-danger:not(:disabled):hover {
+    background-color: color-mix(in oklab, var(--status-error) 12%, transparent);
+  }
+}
+
+/* =============================================================================
+ * Text inputs
+ * =============================================================================
+ * The one text field (text, email, password, number, date, search inputs and
+ * textareas), the twin of the styled native select: the input fill, the
+ * >= 3:1 interactive boundary, the muted placeholder, a 2 px brand edge on
+ * focus (>= 3:1 in both themes) and the error edge when `aria-invalid`. 32 px
+ * by default; a call site's height, width and padding utilities still apply.
+ * On a frame around an input (a search box with a mirror layer) it takes the
+ * focus edge from the input inside (`:focus-within`).
+ */
+@layer components {
+  .input {
+    min-width: 0;
+    height: 2rem;
+    padding: 0 0.625rem;
+    border: 1px solid var(--border-interactive);
+    border-radius: 0.375rem;
+    background-color: var(--surface-input);
+    color: var(--text-primary);
+    font-size: 0.8125rem;
+    transition: border-color 120ms;
+  }
+  textarea.input {
+    height: auto;
+    padding: 0.5rem 0.625rem;
+  }
+  .input::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
+  }
+  .input:hover:not(:disabled, :focus, :focus-within) {
+    border-color: color-mix(in oklab, var(--border-interactive) 60%, var(--text-primary));
+  }
+  .input:focus,
+  .input:focus-within {
+    border-color: var(--brand-primary);
+    outline: 1px solid var(--brand-primary);
+    outline-offset: 0;
+  }
+  .input[aria-invalid='true'] {
+    border-color: var(--status-error);
+  }
+  .input[aria-invalid='true']:focus {
+    outline-color: var(--status-error);
+  }
+  .input:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
+}
+
+/* =============================================================================
+ * Chips
+ * =============================================================================
+ * The one status chip (stages, change kinds, file statuses, `stuck`, `wide
+ * blast radius`, `added`): a word in a tinted pill, never colour alone
+ * (WUI-HF-6). `.chip` plus one tone. The text mixes the tone with the
+ * theme's primary text, so it reaches 4.5:1 on its tint in both themes (a
+ * light theme's 600 hues alone do not); 11 px uppercase at 600, the type
+ * floor (WUI-HF-2).
+ */
+@layer components {
+  .chip {
+    --chip-tone: var(--text-secondary);
+    /* Not inherited from an enclosing chip: the tone's mix unless a tone sets it. */
+    --chip-fg: initial;
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 0.25rem;
+    height: 1.125rem;
+    padding: 0 0.375rem;
+    border-radius: 0.25rem;
+    background-color: color-mix(in oklab, var(--chip-tone) 14%, transparent);
+    color: var(--chip-fg, color-mix(in oklab, var(--chip-tone) 62%, var(--text-primary)));
+    font-family: var(--font-manrope);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    line-height: 1;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .chip-neutral {
+    background-color: var(--surface-hover);
+    color: var(--text-secondary);
+  }
+  .chip-brand {
+    --chip-tone: var(--brand-primary);
+  }
+  /* A status chip: the state's tint and its text token (>= 4.5:1 on it). */
+  .chip-active {
+    --chip-tone: var(--status-active);
+    --chip-fg: var(--status-active-text);
+  }
+  .chip-queued {
+    --chip-tone: var(--status-queued);
+    --chip-fg: var(--status-queued-text);
+  }
+  .chip-waiting {
+    --chip-tone: var(--status-waiting);
+    --chip-fg: var(--status-waiting-text);
+  }
+  .chip-warning {
+    --chip-tone: var(--status-warning);
+    --chip-fg: var(--status-warning-text);
+  }
+  .chip-error {
+    --chip-tone: var(--status-error);
+    --chip-fg: var(--status-error-text);
+  }
+  .chip-success {
+    --chip-tone: var(--status-success);
+    --chip-fg: var(--status-success-text);
+  }
+  .chip-paused {
+    --chip-tone: var(--status-paused);
+    --chip-fg: var(--status-paused-text);
+  }
+  .chip-skipped {
+    --chip-tone: var(--status-skipped);
+    --chip-fg: var(--status-skipped-text);
+  }
+}
+
+/* =============================================================================
  * Popup surface
  * =============================================================================
  * The one look of every popup, popover, menu, dropdown, completion list and
@@ -704,6 +1395,194 @@ h3 {
     border: 1px solid var(--border-popup);
     background-color: var(--surface-popup);
     box-shadow: var(--shadow-popup);
+    /* Popups are UI: sans, whatever the trigger's container sets (the
+       composer and the instruction card are mono). Code inside opts in. */
+    font-family: var(--font-manrope);
+    /* ... and they wrap: a popup opened from a nowrap bar (the status bar)
+       must not inherit its single line and clip at its right edge. */
+    white-space: normal;
+  }
+
+  /* A popup's scrolling body (POP-8): room under the last row, and a fade at
+     the bottom edge while more rows are below, so a cut row reads as "this
+     scrolls". The fade goes once the end is reached, and never shows when
+     nothing scrolls (no active scroll timeline). */
+  .popup-scroll {
+    min-height: 0;
+    overflow-y: auto;
+    padding-bottom: 0.5rem;
+    scroll-padding-bottom: 0.5rem;
+    --popup-scroll-fade: 0px;
+    mask-image: linear-gradient(to bottom, #000 calc(100% - var(--popup-scroll-fade)), transparent);
+  }
+  @supports (animation-timeline: scroll()) {
+    .popup-scroll {
+      animation: popup-scroll-fade linear both;
+      animation-timeline: scroll(self);
+    }
+  }
+  @keyframes popup-scroll-fade {
+    0%,
+    98% {
+      --popup-scroll-fade: 1.5rem;
+    }
+    100% {
+      --popup-scroll-fade: 0px;
+    }
+  }
+
+  /* The one modal backdrop (POP-20): black at 50 % in dark, slate-900 at
+     30 % in light (the Modal frame and the search palette). */
+  .modal-backdrop {
+    background-color: rgb(0 0 0 / 0.6);
+  }
+  :root.light .modal-backdrop {
+    background-color: rgb(15 23 42 / 0.3);
+  }
+
+  /* The chrome of a surface that is dark in both themes (the lightbox bar):
+     the raw tokens the shared controls read (.segmented, .kbd) take the
+     overlay values, so they draw as on the dark theme. */
+  .overlay-chrome {
+    color: var(--overlay-text);
+    --text-primary: var(--overlay-text);
+    --text-secondary: var(--overlay-text-muted);
+    --text-heading: var(--overlay-heading);
+    --text-muted: var(--overlay-text-muted);
+    --brand-primary: var(--overlay-accent);
+    --surface-popup: #111827;
+    --surface-inset: var(--overlay-control);
+    --border-interactive: var(--overlay-border);
+  }
+
+  /* The inside of every popup (modals-and-popups.md POP-5, POP-6, POP-9):
+     one type scale (items 13 px, meta 12 px, labels 11 px), a 4 px list
+     inset, 6 x 10 px rows of at least 28 px, 6 px row radius. */
+  .popup-list {
+    padding: 0.25rem;
+  }
+  .popup-item {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    width: 100%;
+    min-height: 1.75rem;
+    padding: 0.375rem 0.625rem;
+    border-radius: 0.375rem;
+    font-size: 0.8125rem;
+    line-height: 1.35;
+    color: var(--text-primary);
+    text-align: start;
+    transition: background-color 120ms;
+  }
+  /* --surface-hover is too close to the dark popup fill; a text-tinted fill
+     reads on the popup in both themes. */
+  .popup-item:not(:disabled, [aria-disabled='true']):hover,
+  .popup-item[data-highlighted],
+  .popup-item:is([aria-current='page'], [aria-current='true']),
+  .popup-item:focus-visible {
+    background-color: color-mix(in oklab, var(--text-primary) 9%, transparent);
+    outline: none;
+  }
+  /* The keyboard highlight differs from pointer hover: a leading brand bar. */
+  .popup-item[data-highlighted],
+  .popup-item:focus-visible {
+    box-shadow: inset 2px 0 0 var(--brand-primary);
+  }
+  .popup-item:is(:disabled, [aria-disabled='true']) {
+    color: var(--text-muted);
+    cursor: not-allowed;
+  }
+  .popup-item-meta {
+    font-size: 0.75rem;
+    line-height: 1.35;
+    color: var(--text-muted);
+  }
+  .popup-section-label {
+    padding: 0.5rem 0.625rem 0.25rem;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+  .popup-divider {
+    margin: 0.25rem;
+    border-top: 1px solid var(--border-subtle);
+  }
+  /* A key cap (WUI-HF-2: 11 px mono in a 16 px box with a visible edge). */
+  .kbd {
+    display: inline-flex;
+    align-items: center;
+    min-height: 1rem;
+    padding: 0 0.25rem;
+    border: 1px solid var(--border-interactive);
+    border-radius: 0.25rem;
+    font-family: var(--font-jetbrains-mono);
+    font-size: 0.6875rem;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    color: var(--text-secondary);
+  }
+
+  /* The one segmented control (Share mode, history kind/origin, the centre
+     view switch, Milestones | Sessions): a framed track; the selected segment
+     is a brand-tinted fill with heading text and a brand edge, readable in
+     both themes. Selection comes from aria-pressed/-selected/-checked (or
+     data-selected on a segment that wraps two controls). */
+  .segmented {
+    display: inline-flex;
+    align-items: stretch;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--border-interactive);
+    border-radius: 0.5rem;
+    background-color: var(--surface-inset);
+  }
+  .segmented-item {
+    display: inline-flex;
+    flex: 1 1 0;
+    align-items: center;
+    justify-content: center;
+    gap: 0.25rem;
+    min-height: 1.5rem;
+    padding: 0.125rem 0.625rem;
+    border-radius: 0.375rem;
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1.2;
+    white-space: nowrap;
+    color: var(--text-secondary);
+    transition:
+      background-color 120ms,
+      color 120ms;
+  }
+  .segmented-item:not(:disabled, [aria-disabled='true']):hover {
+    color: var(--text-primary);
+    background-color: color-mix(in oklab, var(--text-primary) 7%, transparent);
+  }
+  .segmented-item:is(
+    [aria-pressed='true'],
+    [aria-selected='true'],
+    [aria-checked='true'],
+    [data-selected='true']
+  ),
+  .segmented-item:is(
+      [aria-pressed='true'],
+      [aria-selected='true'],
+      [aria-checked='true'],
+      [data-selected='true']
+    ):hover {
+    color: var(--text-heading);
+    font-weight: 600;
+    background-color: color-mix(in oklab, var(--brand-primary) 18%, var(--surface-popup));
+    box-shadow: inset 0 0 0 1px var(--brand-primary);
+  }
+  .segmented-item:is(:disabled, [aria-disabled='true']) {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 }
 

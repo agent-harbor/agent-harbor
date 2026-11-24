@@ -16,8 +16,16 @@ export const BAR_ICON_TONE_CLASS =
 /** At rest (off). */
 const REST =
   'text-secondary hover:bg-surface-hover hover:text-heading active:bg-surface-hover active:text-heading';
+/**
+ * The pressed fill: a brand tint, visible on the chrome in both themes (the
+ * hover fill is ~1.1:1 on the dark bar), so pressed never reads as the focus
+ * ring (modals-and-popups.md POP-13, WUI-HF-8). For a trigger that keeps its
+ * own text colour while pressed (the bell keeps its urgency tone).
+ */
+export const BAR_ICON_ON_FILL_CLASS = 'bg-brand/15 hover:bg-brand/20';
+
 /** Pressed: a toggled panel, an open menu, an active share. */
-const ON = 'text-brand hover:bg-surface-hover active:bg-surface-hover';
+const ON = `${BAR_ICON_ON_FILL_CLASS} text-heading`;
 
 const SIZE = {
   /** 28 px, the bar's control height. */

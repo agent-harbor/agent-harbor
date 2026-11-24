@@ -17,7 +17,10 @@
 //! whether a connector's credentials are sealed, expired or missing is the
 //! separate per-Extension credential status
 //! (`GET /api/v1/extensions/{name}/credential-status`, operator decision R),
-//! whose types are below and which never carries a secret or token.
+//! whose types are below and which never carries a secret or token. That
+//! status covers the credentials of both roles, each tagged with its
+//! [`DeclaredCredentialRole`] (the operator's ruling of 2026-11-23 on M4's
+//! QuickBooks credential-card question).
 
 use serde::{Deserialize, Serialize};
 
@@ -209,6 +212,26 @@ pub enum DeclaredCredentialState {
     Unknown,
 }
 
+/// Who uses a declared credential (`specs/REST-Service/API.md`
+/// §"Extensions", the credential status's `role`).
+///
+/// Added within `/api/v1` as an additive field: a server always sends it,
+/// and an entry without it, from a server that predates it, is a session
+/// credential ([`Default`]), so a client of this crate reads such an answer
+/// unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum DeclaredCredentialRole {
+    /// A `[[credentials]]` entry: a launch gives the agent's session its
+    /// placeholder.
+    #[default]
+    Session,
+    /// An `[[executor_credentials]]` entry: only the executor of an approved
+    /// write-gated call binds it, never a session.
+    Executor,
+}
+
 /// The secret-free facts of a sealed OAuth bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -225,14 +248,20 @@ pub struct CredentialOAuthStatus {
     pub refresh_token_stored: bool,
 }
 
-/// One `[[credentials]]` entry of the manifest and its state in the vault.
-/// Carries no secret and nothing derived from one.
+/// One `[[credentials]]` or `[[executor_credentials]]` entry of the manifest
+/// and its state in the vault. Carries no secret and nothing derived from
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeclaredCredentialStatus {
     /// The declared credential name (the vault entry's sealed name).
     pub name: String,
+    /// Which table declares it. Always sent; absent from an older server's
+    /// answer, which then reads as [`DeclaredCredentialRole::Session`].
+    #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(required = true))]
+    pub role: DeclaredCredentialRole,
     /// The declared kind: `api_key`, `oauth_subscription` or `bearer_token`.
     pub kind: String,
     /// Its state in the vault.
@@ -262,7 +291,8 @@ pub struct ExtensionCredentialStatusResponse {
     /// Why the vault is `locked` or `unreadable`; never a secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_problem: Option<String>,
-    /// Each declared credential, in manifest order.
+    /// Each declared credential: the session credentials, then the
+    /// executor credentials, each in manifest order.
     pub credentials: Vec<DeclaredCredentialStatus>,
 }
 
@@ -354,8 +384,8 @@ mod tests {
     }
 
     /// The credential status's wire spelling: camelCase fields, kebab-case
-    /// states, absent optional fields omitted. No mocks: the JSON below is
-    /// the document a client receives.
+    /// states and roles, absent optional fields omitted, `role` always
+    /// present. No mocks: the JSON below is the document a client receives.
     #[test]
     fn credential_status_wire_shape_round_trips() {
         let wire = serde_json::json!({
@@ -364,13 +394,15 @@ mod tests {
             "credentials": [
                 {
                     "name": "google-workspace-oauth",
+                    "role": "session",
                     "kind": "oauth_subscription",
                     "state": "sealed",
                     "service": "google-workspace",
                     "oauth": { "expiresAt": 1_763_380_800u64, "expired": false, "refreshTokenStored": true },
                     "intersectedHosts": ["www.googleapis.com"]
                 },
-                { "name": "other", "kind": "api_key", "state": "ambiguous" }
+                { "name": "other", "role": "session", "kind": "api_key", "state": "ambiguous" },
+                { "name": "other-write", "role": "executor", "kind": "api_key", "state": "missing" }
             ]
         });
         let parsed: ExtensionCredentialStatusResponse =
@@ -380,17 +412,41 @@ mod tests {
             parsed.credentials[1].state,
             DeclaredCredentialState::Ambiguous
         );
+        assert_eq!(parsed.credentials[0].role, DeclaredCredentialRole::Session);
+        assert_eq!(parsed.credentials[2].role, DeclaredCredentialRole::Executor);
         assert_eq!(serde_json::to_value(&parsed).expect("serializes"), wire);
 
         let locked = serde_json::json!({
             "name": "stripe-finance",
             "vault": "locked",
             "vaultProblem": "the vault could not be unlocked",
-            "credentials": [{ "name": "stripe-restricted-key", "kind": "api_key", "state": "unknown" }]
+            "credentials": [
+                { "name": "stripe-restricted-key", "role": "session", "kind": "api_key", "state": "unknown" },
+                { "name": "stripe-write-key", "role": "executor", "kind": "api_key", "state": "unknown" }
+            ]
         });
         let parsed: ExtensionCredentialStatusResponse =
             serde_json::from_value(locked.clone()).expect("parses");
         assert_eq!(serde_json::to_value(&parsed).expect("serializes"), locked);
+    }
+
+    /// A server from before `role` (`specs/REST-Service/API.md`
+    /// §"Extensions", "Versioning") sends entries without it: they parse,
+    /// as session credentials, and are re-serialized with the field.
+    #[test]
+    fn credential_status_without_role_reads_as_session() {
+        let older = serde_json::json!({
+            "name": "stripe-finance",
+            "vault": "readable",
+            "credentials": [{ "name": "stripe-restricted-key", "kind": "api_key", "state": "missing" }]
+        });
+        let parsed: ExtensionCredentialStatusResponse =
+            serde_json::from_value(older).expect("an older server's answer parses");
+        assert_eq!(parsed.credentials[0].role, DeclaredCredentialRole::Session);
+        assert_eq!(
+            serde_json::to_value(&parsed.credentials[0]).expect("serializes")["role"],
+            "session"
+        );
     }
 
     /// The catalog types are published in the generated OpenAPI document.
@@ -410,6 +466,7 @@ mod tests {
             "ExtensionCredentialStatusResponse",
             "DeclaredCredentialStatus",
             "DeclaredCredentialState",
+            "DeclaredCredentialRole",
             "CredentialOAuthStatus",
             "CredentialVaultState",
         ] {
@@ -418,5 +475,15 @@ mod tests {
                 "{name} missing from the OpenAPI schema"
             );
         }
+        // `role` is published, and required: a server always sends it.
+        let status = serde_json::to_value(&components.schemas["DeclaredCredentialStatus"])
+            .expect("serializes");
+        assert!(status.pointer("/properties/role").is_some(), "{status}");
+        assert!(
+            status["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|field| field == "role")),
+            "{status}"
+        );
     }
 }

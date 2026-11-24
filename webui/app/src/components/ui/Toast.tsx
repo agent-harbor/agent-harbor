@@ -96,12 +96,11 @@ const ToastItem = (props: ToastItemProps) => {
         <For each={props.toast.actions}>
           {action => {
             const variant = action.variant ?? 'primary';
-            const baseClasses =
-              'rounded px-3 py-1 text-sm font-medium transition-colors focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900';
+            const baseClasses = 'btn btn-sm';
             const variantClasses: Record<typeof variant, string> = {
-              danger: 'bg-red-600 text-heading hover:bg-red-700',
-              secondary: 'bg-gray-700 text-heading hover:bg-gray-600',
-              primary: 'bg-brand text-gray-900 hover:bg-brand-hover',
+              danger: 'btn-danger',
+              secondary: 'btn-secondary',
+              primary: 'btn-primary',
             };
 
             return (

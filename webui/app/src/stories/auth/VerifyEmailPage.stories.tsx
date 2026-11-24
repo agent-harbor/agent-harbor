@@ -137,7 +137,8 @@ export const Error: Story = {
         ok: false,
         status: 400,
         body: {
-          message: 'Verification token has expired. Please request a new verification email.',
+          title: 'Verification token has expired. Please request a new verification email.',
+          status: 400,
         },
       },
     }),

@@ -291,29 +291,23 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
           data-testid="workspace-switcher-popup"
         >
           {/* Workspace list */}
-          <ul class="max-h-80 overflow-y-auto py-1" aria-label="Workspaces">
+          <ul class="popup-list max-h-80 overflow-y-auto" aria-label="Workspaces">
             <For each={sorted()}>
               {workspace => {
                 const isCurrent = () => workspace.id === props.currentWorkspace.id;
                 return (
-                  <li
-                    class={`
-                      flex items-center gap-2 pr-3 transition-colors duration-150
-                      ${isCurrent() ? 'bg-surface-hover text-heading' : 'text-secondary hover:bg-surface-hover/50 hover:text-heading'}
-                    `}
-                    data-testid="workspace-switcher-row"
-                  >
+                  <li class="flex items-center gap-2" data-testid="workspace-switcher-row">
                     <button
                       type="button"
                       aria-current={isCurrent() ? 'true' : undefined}
-                      class="flex min-w-0 flex-1 items-center gap-3 py-2 pl-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-primary"
+                      class="popup-item min-w-0 flex-1"
                       onClick={() => handleSelect(workspace)}
                     >
                       {/* Initials avatar */}
                       <span
                         class={`
-                        flex h-8 w-8 shrink-0 items-center justify-center rounded
-                        text-xs font-bold
+                        flex h-6 w-6 shrink-0 items-center justify-center rounded
+                        text-[11px] font-bold
                         ${isCurrent() ? 'bg-brand-primary/30 text-brand-primary' : 'bg-surface-hover text-muted'}
                       `}
                         aria-hidden="true"
@@ -323,12 +317,12 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
 
                       {/* Name and repo count */}
                       <div class="min-w-0 flex-1">
-                        <div class="truncate font-mono text-sm font-medium">{workspace.name}</div>
-                        <div class="flex items-center gap-1.5 text-xs text-muted">
+                        <div class="truncate font-medium">{workspace.name}</div>
+                        <div class="popup-item-meta flex items-center gap-1.5">
                           {formatRepoCount(workspace.repoCount)}
                           {/* Default badge, beside the repository count so the name keeps its width */}
                           <Show when={workspace.isDefault}>
-                            <span class="shrink-0 rounded bg-brand-primary/10 px-1 text-[10px] font-medium leading-4 text-brand-primary">
+                            <span class="shrink-0 rounded bg-brand-primary/10 px-1 text-[11px] font-medium leading-4 text-brand-primary">
                               default
                             </span>
                           </Show>
@@ -365,12 +359,8 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
 
           {/* Create workspace option */}
           <Show when={canCreate()}>
-            <div class="border-t border-bdr-subtle">
-              <button
-                type="button"
-                class="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-secondary transition-colors duration-150 hover:bg-surface-hover/50 hover:text-heading"
-                onClick={handleCreate}
-              >
+            <div class="popup-list border-t border-bdr-subtle">
+              <button type="button" class="popup-item" onClick={handleCreate}>
                 <svg
                   class="h-4 w-4"
                   fill="none"

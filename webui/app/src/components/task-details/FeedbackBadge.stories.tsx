@@ -41,17 +41,11 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="bg-gray-950 p-8 rounded-xl">
+      <div class="bg-surface-page p-8">
         <Story />
       </div>
     ),
   ],
-
-  globals: {
-    backgrounds: {
-      value: 'dark',
-    },
-  },
 } satisfies Meta<typeof FeedbackBadgeStory>;
 
 type Story = StoryObj<typeof FeedbackBadgeStory>;

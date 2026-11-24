@@ -56,43 +56,69 @@ type ModelItemHandlers = {
   reset: (model: ModelEntry) => void;
 };
 
+/** A chip's −, + and ×: a 24 px round target (WUI-HF-7) with a 12 px stroke glyph. */
+const CHIP_BUTTON =
+  'flex h-6 w-6 flex-none items-center justify-center rounded-full text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 cursor-pointer';
+
+const ChipGlyph = (props: { d: string }) => (
+  <svg
+    class="h-3 w-3"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2.5"
+    stroke-linecap="round"
+    aria-hidden="true"
+  >
+    <path d={props.d} />
+  </svg>
+);
+
+/**
+ * A selected agent: [− count +] name [×] in one chip with the >= 3:1
+ * interactive edge (an arena pair in the warning hue).
+ */
 const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
   const isArena = () => isArenaMode(props.model.model);
+  const name = () => props.model.model.replace(/^⚔\s*/, '');
   return (
     <li
-      class={`flex items-center gap-0.5 rounded-full px-1.5 py-0.5 ${isArena() ? 'border border-yellow-500/30 bg-yellow-900/10' : 'border border-brand/30 bg-surface-overlay'}`}
+      class={`flex h-6 flex-none items-center rounded-full border ${isArena() ? 'border-status-warning bg-status-warning/10' : 'border-bdr-interactive bg-surface-input'}`}
     >
       <button
         type="button"
-        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+        class={CHIP_BUTTON}
         onClick={() => props.decrement(props.model)}
-        aria-label="Decrease count"
+        aria-label={`Fewer ${name()} agents`}
+        title="Fewer"
       >
-        −
+        <ChipGlyph d="M6 12h12" />
       </button>
-      <span class="text-[11px] font-bold text-brand min-w-[1ch] text-center">
+      <span class="min-w-[1ch] text-center text-xs font-semibold tabular-nums text-heading">
         {props.model.count}
       </span>
       <button
         type="button"
-        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+        class={CHIP_BUTTON}
         onClick={() => props.increment(props.model)}
-        aria-label="Increase count"
+        aria-label={`More ${name()} agents`}
+        title="More"
       >
-        +
+        <ChipGlyph d="M12 6v12M6 12h12" />
       </button>
       <span
-        class={`text-[11px] font-medium px-0.5 ${isArena() ? 'text-yellow-400' : 'text-secondary'}`}
+        class={`whitespace-nowrap px-0.5 text-xs font-medium ${isArena() ? 'text-status-warning-text' : 'text-primary'}`}
       >
-        {props.model.model.replace(/^⚔\s*/, '')}
+        {name()}
       </span>
       <button
         type="button"
-        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] text-muted hover:text-red-400 transition-colors cursor-pointer"
+        class={CHIP_BUTTON}
         onClick={() => props.reset(props.model)}
-        aria-label="Remove"
+        aria-label={`Remove ${name()}`}
+        title="Remove"
       >
-        ×
+        <ChipGlyph d="M7 7l10 10M17 7L7 17" />
       </button>
     </li>
   );
@@ -282,7 +308,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       {/* Control area — consistent height, clickable to open */}
       <div
         ref={controlRef}
-        class={`flex items-center gap-2 rounded-lg border bg-surface-card cursor-pointer min-h-[2rem] ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand/50 ring-1 ring-brand/20' : 'border-white/[0.1] hover:border-white/[0.18]'}`}
+        class={`flex items-center gap-2 rounded-lg border bg-surface-card cursor-pointer min-h-[2rem] ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand-primary ring-1 ring-brand-primary/30' : 'border-bdr-interactive hover:border-[color-mix(in_oklab,var(--border-interactive)_60%,var(--text-primary))]'}`}
         role="group"
         aria-label="Selected models"
         onClick={e => {
@@ -290,13 +316,19 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
           if (!isOpen()) openDropdown();
         }}
       >
-        <Icon aria-hidden="true" variant="models" as="div" wrapperSize={compact() ? 'sm' : 'md'} />
+        <Icon
+          aria-hidden="true"
+          variant="models"
+          as="div"
+          wrapperSize={compact() ? 'sm' : 'md'}
+          wrapperClass="text-secondary"
+        />
         <ul class="m-0 flex flex-1 list-none flex-wrap items-center gap-1 p-0">
           <Show
             when={hasSelectedModels()}
             fallback={
               <li
-                class={`${compact() ? 'text-[10px]' : 'text-[14px]'} leading-normal font-medium text-muted`}
+                class={`${compact() ? 'text-xs' : 'text-[14px]'} leading-normal font-medium text-muted`}
               >
                 {props.placeholder ?? 'Agents'}
               </li>
@@ -317,7 +349,8 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
         <Icon
           as="button"
           variant="arrow-down"
-          wrapperSize={compact() ? 'sm' : 'md'}
+          wrapperSize="md"
+          size="sm"
           type="button"
           aria-label={isOpen() ? 'Close' : 'Open model list'}
           aria-expanded={isOpen()}
@@ -336,11 +369,11 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       {/* Dropdown — positioned dynamically above or below */}
       <Show when={isOpen()}>
         <ul
-          class={`absolute left-0 right-0 z-50 list-none popup-surface p-0 max-h-[320px] overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
+          class={`absolute left-0 right-0 z-50 list-none popup-surface popup-list max-h-[320px] overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
           role="listbox"
         >
           {/* Filter input */}
-          <li class="sticky top-0 z-10 p-2 bg-surface-overlay border-b border-bdr">
+          <li class="sticky -top-1 z-10 -mx-1 -mt-1 mb-1 p-2 bg-surface-popup border-b border-bdr-subtle">
             <input
               ref={filterInputRef}
               type="text"
@@ -350,7 +383,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                 setHighlightedIndex(0);
               }}
               placeholder="Type to filter..."
-              class="w-full bg-surface-card border border-bdr rounded px-2 py-1 text-[12px] text-primary placeholder-muted outline-none focus:border-brand/50"
+              class="w-full bg-surface-input border border-bdr-interactive rounded-md px-2 py-1 text-[13px] text-primary placeholder-muted outline-none focus:border-brand-primary"
             />
           </li>
 
@@ -363,7 +396,8 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                 <li
                   role="option"
                   aria-selected={model.count > 0}
-                  class={`flex items-center px-3 py-1.5 cursor-pointer transition-colors ${isHighlighted() ? 'bg-brand/10' : model.count > 0 ? 'bg-brand/5' : 'hover:bg-surface-hover'}`}
+                  class={`popup-item cursor-pointer ${model.count > 0 ? 'bg-brand/5' : ''}`}
+                  data-highlighted={isHighlighted() ? '' : undefined}
                   onMouseEnter={() => setHighlightedIndex(index())}
                   onClick={() => {
                     if (model.count > 0) resetModelCount(model);
@@ -374,7 +408,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                   <div class="flex items-center gap-0.5 flex-shrink-0 mr-3">
                     <button
                       type="button"
-                      class="flex h-5 w-5 items-center justify-center rounded border border-bdr bg-surface-hover text-xs font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
+                      class="flex h-6 w-6 items-center justify-center rounded border border-bdr-interactive bg-surface-input text-xs font-bold text-secondary hover:border-brand-primary hover:text-heading transition-colors cursor-pointer"
                       onClick={e => {
                         e.stopPropagation();
                         decrementModelCount(model);
@@ -387,7 +421,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                     </span>
                     <button
                       type="button"
-                      class="flex h-5 w-5 items-center justify-center rounded border border-bdr bg-surface-hover text-xs font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
+                      class="flex h-6 w-6 items-center justify-center rounded border border-bdr-interactive bg-surface-input text-xs font-bold text-secondary hover:border-brand-primary hover:text-heading transition-colors cursor-pointer"
                       onClick={e => {
                         e.stopPropagation();
                         incrementModelCount(model);
@@ -399,14 +433,14 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
 
                   {/* Agent/model name — left-aligned text for all items */}
                   <span
-                    class={`text-[13px] font-medium flex-1 ${isArena ? 'text-yellow-400' : isHighlighted() ? 'text-primary' : 'text-secondary'}`}
+                    class={`font-medium flex-1 ${isArena ? 'text-status-warning-text' : 'text-primary'}`}
                   >
                     {model.model.replace(/^⚔\s*/, '')}
                   </span>
 
                   {/* Arena indicator — at end of line for alignment */}
                   <Show when={isArena}>
-                    <span class="text-[10px] text-yellow-500/70 ml-1">arena</span>
+                    <span class="text-[11px] text-status-warning-text ml-1">arena</span>
                   </Show>
 
                   {/* Selected indicator */}

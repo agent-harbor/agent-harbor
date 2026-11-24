@@ -216,7 +216,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                             </p>
                           </Show>
                           <Show when={dependents.length > 0 && isEnabled}>
-                            <p class="text-xs text-status-active mt-1">
+                            <p class="text-xs text-status-active-text mt-1">
                               Required by: {dependents.map(d => d.name).join(', ')}
                             </p>
                           </Show>

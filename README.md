@@ -195,6 +195,8 @@ If you prefer to run your own infrastructure, we also provide ready-to-use cloud
     -var ssh_cidr=203.0.113.7/32 -var "ssh_public_key=$(cat ~/.ssh/id_ed25519.pub)"
   ```
 
+  Every launcher also takes a database parameter (`database_backend` in Terraform, `DatabaseBackend` in CloudFormation, `databaseBackend` in ARM/Bicep; `sqlite` by default, or `postgresql`). PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance PostgreSQL and the hub fail to start. See [the guide](./docs/guides/self-hosted-cloud-launchers.md#choosing-the-database).
+
 - **Docker Compose, Kubernetes, or NixOS / ReproOS modules**.
 - **Direct CLI Server**:
 
