@@ -19,11 +19,11 @@ export interface StartingPointMaintenanceStatusProps {
 }
 
 function rootTone(status: TaskDetailsStartingPointMaintenanceVM): string {
-  if (status.isInFlight) return 'border-cyan-500/25 bg-cyan-500/10';
+  if (status.isInFlight) return 'border-brand-primary/25 bg-brand-primary/10';
   if (status.outcome === 'failed' || status.outcome === 'backing-off') {
-    return 'border-red-500/25 bg-red-500/10';
+    return 'border-status-error/25 bg-status-error/10';
   }
-  return 'border-emerald-500/25 bg-emerald-500/10';
+  return 'border-status-success/25 bg-status-success/10';
 }
 
 function stateTone(status: TaskDetailsStartingPointMaintenanceVM): string {

@@ -12,7 +12,7 @@
  * rendering and user interaction.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent for active states)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Dark surface backgrounds
  * - Animations: 0.2s for interactions, 0.3s for fades
  */
@@ -145,7 +145,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
 
         {/* Progress fill */}
         <div
-          class="absolute left-0 h-1 rounded-full bg-gradient-to-r from-cyan-500/60 to-cyan-400/80 transition-all duration-300"
+          class="absolute left-0 h-1 rounded-full bg-gradient-to-r from-brand-primary/60 to-brand-primary/80 transition-all duration-300"
           style={{ width: `${currentMomentPosition()}%` }}
         />
 
@@ -179,14 +179,14 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                   class={`
                     relative flex items-center justify-center
                     rounded-full transition-all duration-200
-                    focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
+                    focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
                     ${props.disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}
                     ${
                       isCurrent()
-                        ? 'w-4 h-4 bg-cyan-400 shadow-lg shadow-cyan-400/30'
+                        ? 'w-4 h-4 bg-brand-primary shadow-lg shadow-brand-primary/30'
                         : moment.isBranchPoint
-                          ? 'w-3 h-3 bg-cyan-500/70 hover:bg-cyan-400 hover:scale-125'
-                          : 'w-2.5 h-2.5 bg-surface-card border border-bdr hover:bg-cyan-400/50 hover:scale-125'
+                          ? 'w-3 h-3 bg-brand-primary/70 hover:bg-brand-primary hover:scale-125'
+                          : 'w-2.5 h-2.5 bg-surface-card border border-bdr hover:bg-brand-primary/50 hover:scale-125'
                     }
                   `}
                   aria-label={`${moment.label} at ${formatMomentTime(moment.timestamp, startTime())}`}
@@ -195,7 +195,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                 >
                   {/* Current moment pulse */}
                   <Show when={isCurrent()}>
-                    <div class="absolute inset-0 rounded-full bg-cyan-400/40 animate-ping" />
+                    <div class="absolute inset-0 rounded-full bg-brand-primary/40 animate-ping" />
                   </Show>
                 </button>
 
@@ -252,7 +252,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                   >
                     <button
                       onClick={() => handleCreateBranch(moment.id)}
-                      class="text-xs font-medium text-cyan-400 hover:text-cyan-300 whitespace-nowrap transition-colors"
+                      class="text-xs font-medium text-brand hover:text-brand-hover whitespace-nowrap transition-colors"
                     >
                       Fork here
                     </button>

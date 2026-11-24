@@ -1733,7 +1733,7 @@ button.af-divider-label:hover {
   background: var(--surface-popup);
   color: var(--text-primary);
   font-size: 12px;
-  box-shadow: var(--shadow-popup, 0 4px 12px rgb(0 0 0 / 0.25));
+  box-shadow: var(--shadow-popup);
 }
 
 /* The row a seek brought to the top, outlined briefly (TDP-AREQ7). */
