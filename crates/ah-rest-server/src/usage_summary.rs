@@ -10,9 +10,12 @@
 //! [`UsageSummaryState`] folds the usage records a caller may read into one
 //! [`UsageLedger`] (each request id once) and builds the wire
 //! [`SessionUsageSummary`] from it with `ah_llm_cost`: [`SessionCost`] for the
-//! cost and the spending rate, `occupancy` for `N% ctx`. It holds no price,
-//! ledger or occupancy rule of its own, so the figures equal the TUI's for
-//! the same records.
+//! cost and the spending rate, `occupancy` for `N% ctx`. A subscription
+//! request's real cost is the plan cost of its account's estimate, from the
+//! organization's plan-worth listing ([`UsageSummaryState::set_plan_estimates`],
+//! converted by `ah_llm_usage::plan_estimates` as the TUI converts it). It
+//! holds no price, ledger or occupancy rule of its own, so the figures equal
+//! the TUI's for the same records and the same listing.
 //!
 //! The frames of the watch streams (`crate::watch`) decide when a figure is
 //! sent. A summary is derived at the moment it is sent and is never published
@@ -24,7 +27,7 @@ use std::time::Duration;
 use ah_llm_cost::PriceTable;
 use ah_llm_cost::live_usage::UsageLedger;
 use ah_llm_cost::occupancy::{self, WindowBasis};
-use ah_llm_cost::session_cost::{CostChoice, CostPair, RealCostBasis, SessionCost};
+use ah_llm_cost::session_cost::{CostChoice, CostPair, PlanEstimates, RealCostBasis, SessionCost};
 use ah_llm_usage::LedgerExt as _;
 use ah_rest_api_contract::{
     SessionEvent, SessionListCost, SessionUsageCompaction, SessionUsageContext,
@@ -81,6 +84,8 @@ pub struct UsageSummaryState {
     /// the caller) although it may have posted no record yet.
     announced: bool,
     ended: bool,
+    /// The plan-cost estimates subscription requests are priced with.
+    plans: PlanEstimates,
 }
 
 impl UsageSummaryState {
@@ -93,6 +98,13 @@ impl UsageSummaryState {
     /// (a remote proxy announced the session).
     pub fn announce(&mut self) {
         self.announced = true;
+    }
+
+    /// Price subscription requests with `plans` (the organization's
+    /// plan-worth listing); without them a subscription request has no real
+    /// cost.
+    pub fn set_plan_estimates(&mut self, plans: PlanEstimates) {
+        self.plans = plans;
     }
 
     /// Whether the session reached a terminal status.
@@ -130,7 +142,7 @@ impl UsageSummaryState {
         now_ms: u64,
         table: &PriceTable,
     ) -> SessionUsageSummary {
-        let cost = SessionCost::from_ledger(&self.ledger, table);
+        let cost = SessionCost::from_ledger_with_plans(&self.ledger, table, &self.plans);
         let totals = cost.totals();
         let by_kind = cost.by_kind();
         let basis = |wanted: RealCostBasis| {
@@ -219,6 +231,7 @@ impl UsageSummaryState {
                     api_key: basis(RealCostBasis::ApiKey),
                     plan_without_estimate: basis(RealCostBasis::PlanWithoutEstimate),
                     unknown: basis(RealCostBasis::Unknown),
+                    plan_estimate: basis(RealCostBasis::PlanEstimate),
                 },
             },
             rate: SessionUsageRate {
@@ -339,6 +352,78 @@ mod tests {
         let (tokens, source) = window_of(None);
         assert_ne!(source, "record");
         assert!(tokens > 0);
+    }
+
+    /// A subscription request on a priced plan is counted in the
+    /// `planEstimate` bucket and has a real cost; without the estimates it is
+    /// `planWithoutEstimate` and the real figure is `~`.
+    #[test]
+    fn a_priced_plan_request_is_in_the_plan_estimate_bucket() {
+        use ah_llm_cost::session_cost::{EstimateState, PlanEstimate, PlanSeries};
+        use ah_rest_api_contract::{SessionLlmUsageEvent, TokenUsage};
+        let table = PriceTable::builtin().expect("table");
+        let event = SessionEvent::LlmUsage(SessionLlmUsageEvent {
+            request_id: b"req_plan".to_vec(),
+            role: b"main".to_vec(),
+            model: b"claude-opus-5-5".to_vec(),
+            usage: Some(std::sync::Arc::new(TokenUsage {
+                input_tokens: Some(0),
+                output_tokens: Some(1_000_000),
+                ..TokenUsage::default()
+            })),
+            source: b"remote-proxy".to_vec(),
+            account: Some(b"claude:work".to_vec()),
+            window_headers: Some(
+                br#"{"anthropic-ratelimit-unified-7d-utilization":"0.2"}"#.to_vec(),
+            ),
+            completed_at_ms: 1,
+            ..Default::default()
+        });
+        let mut state = UsageSummaryState::new();
+        state.fold(&event);
+        let before = state.summary("s", 2, &table).cost;
+        assert_eq!(
+            (
+                before.by_basis.plan_without_estimate,
+                before.by_basis.plan_estimate
+            ),
+            (1, 0)
+        );
+        assert!(before.real_approximate);
+        assert_eq!(before.real_micro_usd, 20_000_000);
+
+        let mut plans = PlanEstimates::default();
+        plans.insert(
+            PlanSeries {
+                account: "claude:work".into(),
+                class: "opus".into(),
+                mode: "standard".into(),
+            },
+            PlanEstimate {
+                plan: "claude-max".into(),
+                window: "weekly".into(),
+                k_usd: 800.0,
+                k_interval_90_usd: (500.0, 1_300.0),
+                price_per_window_usd: 25.0,
+                state: EstimateState::Prior,
+                unrescaled: true,
+                assumed_tier: false,
+            },
+        );
+        state.set_plan_estimates(plans);
+        let after = state.summary("s", 2, &table).cost;
+        assert_eq!(
+            (
+                after.by_basis.plan_without_estimate,
+                after.by_basis.plan_estimate
+            ),
+            (0, 1)
+        );
+        assert!(!after.real_approximate);
+        assert_eq!(after.requests_without_real, 0);
+        // $20 of API-equivalent over K = 800, times $25 a window.
+        assert_eq!(after.real_micro_usd, 625_000);
+        assert_eq!(after.api_equivalent_micro_usd, 20_000_000);
     }
 
     #[test]

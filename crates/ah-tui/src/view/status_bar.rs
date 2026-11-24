@@ -608,9 +608,10 @@ impl<K> StatusWidget<K> {
         })
     }
 
-    /// The session cost `$12.34` (SVSB-AREQ6), or `~$12.34` when it is the
-    /// API-equivalent figure standing in for a real cost the account does
-    /// not have yet; the value in the text color, the `~` muted (§ Colors).
+    /// The session cost `$12.34` (SVSB-AREQ6), `≈$12.34` when the real figure
+    /// holds a plan-cost estimate, or `~$12.34` when an API-equivalent figure
+    /// stands in for a real cost a request does not have; the value in the
+    /// text color, the mark muted (§ Colors).
     /// A click on it opens the cost popup.
     pub fn cost(segment: &CostSegment, theme: &Theme, hit: K) -> Self
     where
@@ -620,12 +621,7 @@ impl<K> StatusWidget<K> {
             kind: WidgetKind::Cost,
             name: None,
             needs_leader: false,
-            forms: vec![approximate_pieces(
-                segment.approximate,
-                &segment.total,
-                theme,
-                hit,
-            )],
+            forms: vec![marked_pieces(segment.mark, &segment.total, theme, hit)],
         }
     }
 
@@ -639,12 +635,7 @@ impl<K> StatusWidget<K> {
             kind: WidgetKind::CostRate,
             name: None,
             needs_leader: false,
-            forms: vec![approximate_pieces(
-                segment.approximate,
-                &segment.rate,
-                theme,
-                hit,
-            )],
+            forms: vec![marked_pieces(segment.mark, &segment.rate, theme, hit)],
         }
     }
 
@@ -1000,18 +991,20 @@ pub fn contributed_status_widgets<K: Clone>(
         .collect()
 }
 
-/// A figure with the muted `~` of an approximate one before it, both in the
-/// figure's hit zone.
-fn approximate_pieces<K: Clone>(
-    approximate: bool,
+/// A figure with its muted mark (`≈` or `~`, [`CostMark::text`]) before it,
+/// both in the figure's hit zone.
+///
+/// [`CostMark::text`]: ah_llm_cost::session_cost::CostMark::text
+fn marked_pieces<K: Clone>(
+    mark: ah_llm_cost::session_cost::CostMark,
     value: &str,
     theme: &Theme,
     hit: K,
 ) -> Vec<Piece<K>> {
     let mut pieces = Vec::with_capacity(2);
-    if approximate {
+    if !mark.text().is_empty() {
         pieces.push(Piece::new(
-            "~",
+            mark.text(),
             Style::default().fg(theme.muted),
             Some(hit.clone()),
         ));
@@ -2084,11 +2077,11 @@ mod tests {
     /// {halts} {changes}`: the WebUI's order) in the centre, `? All
     /// shortcuts` behind the leader on the left and the caption on the right,
     /// Claude Code's gutter of 2.
-    fn cost_row(approximate: bool) -> StatusRow<&'static str> {
+    fn cost_row(mark: ah_llm_cost::session_cost::CostMark) -> StatusRow<&'static str> {
         let theme = Theme::default();
         let vm = indicators(FsSnapshotMode::Enabled);
         let segment = CostSegment {
-            approximate,
+            mark,
             total: "$3.12".to_string(),
             rate: "$4.20/h".to_string(),
         };
@@ -2125,7 +2118,7 @@ mod tests {
     /// halts, the model, the cost and `N% ctx` last.
     #[test]
     fn the_cost_segments_render_and_drop_in_their_order() {
-        let row = cost_row(false);
+        let row = cost_row(ah_llm_cost::session_cost::CostMark::None);
         let full = "Opus 4.7 \u{2022} $3.12 \u{2022} $4.20/h \u{2022} 45% ctx \u{2022} 3 halts prevented \
                     \u{2022} 5 changes recorded \u{00B7} 412 MB";
         let (cells, hits) = render(202, &row);
@@ -2158,7 +2151,7 @@ mod tests {
     /// `~$4.20/h`, the `~` muted and inside the hit zone.
     #[test]
     fn an_approximate_cost_has_a_muted_tilde() {
-        let row = cost_row(true);
+        let row = cost_row(ah_llm_cost::session_cost::CostMark::Approximate);
         let mut terminal = Terminal::new(TestBackend::new(202, 1)).expect("terminal");
         let mut hits = Vec::new();
         terminal
@@ -2177,6 +2170,38 @@ mod tests {
             .map(|(_, rect)| text_at(&cells, *rect))
             .collect();
         assert_eq!(zones, ["Opus 4.7", "~", "$3.12", "~", "$4.20/h"]);
+    }
+
+    /// § Segments, § Colors: a real figure that holds a plan-cost estimate
+    /// reads `≈$3.12` and `≈$4.20/h`, the `≈` muted and inside the hit zone.
+    #[test]
+    fn a_plan_estimate_cost_has_a_muted_almost_equal_sign() {
+        let row = cost_row(ah_llm_cost::session_cost::CostMark::PlanEstimate);
+        let mut terminal = Terminal::new(TestBackend::new(202, 1)).expect("terminal");
+        let mut hits = Vec::new();
+        terminal
+            .draw(|f| hits = render_status_row(f, f.area(), &Theme::default(), &row))
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let cells: Vec<String> = (0..202).map(|x| buffer[(x, 0)].symbol().to_string()).collect();
+        let text = text(&cells);
+        assert!(
+            text.contains("\u{2248}$3.12 \u{2022} \u{2248}$4.20/h"),
+            "{text}"
+        );
+        assert!(!text.contains('~'), "{text}");
+        let mark = cells.iter().position(|c| c == "\u{2248}").expect("mark") as u16;
+        assert_eq!(buffer[(mark, 0)].fg, Theme::default().muted);
+        assert_eq!(buffer[(mark + 1, 0)].fg, Theme::default().text);
+        let zones: Vec<String> = hits
+            .iter()
+            .filter(|(hit, _)| *hit == "cost")
+            .map(|(_, rect)| text_at(&cells, *rect))
+            .collect();
+        assert_eq!(
+            zones,
+            ["Opus 4.7", "\u{2248}", "$3.12", "\u{2248}", "$4.20/h"]
+        );
     }
 
     /// § Colors: a shortcut's keys are accented and its label in the text

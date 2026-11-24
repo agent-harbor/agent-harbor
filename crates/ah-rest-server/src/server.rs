@@ -1024,7 +1024,18 @@ impl Server {
         // shared proxy/client IP. CORS remains before tenant resolution so
         // browser preflights are handled before auth requirements.
         // The order is: request ID -> tracing -> compression -> CORS -> data-endpoint auth -> tenant -> rate limiting -> SDK auth.
-        let middleware_stack = ServiceBuilder::new()
+        //
+        // The stack is two `ServiceBuilder`s, applied by two `Router::layer`
+        // calls below (`auth_layers` first, so `http_layers` wraps it and the
+        // order above holds), not one. `Router::layer` boxes each route's
+        // service, so splitting it here bounds the stack the layering takes:
+        // in an unoptimized build every nested `Layer::layer` frame holds the
+        // service built so far by value, and the auth layers carry three
+        // copies of `AppState`. As one builder, layering the routes took about
+        // 1 MiB of the caller's stack, enough to push every in-process server
+        // start under `#[tokio::test]` to the edge of its 2 MiB test thread
+        // (issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org).
+        let http_layers = ServiceBuilder::new()
             .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
             .layer(PropagateRequestIdLayer::x_request_id())
             // The request span records the method and the path only, never
@@ -1062,7 +1073,8 @@ impl Server {
                             axum::http::HeaderName::from_static("x-csrf-token"),
                         ])
                 }
-            })
+            });
+        let auth_layers = ServiceBuilder::new()
             // SDS5: data endpoints (`/api/v1/chat-history/*`) never take the
             // tenant middleware's unauthenticated tenant-zero path. This layer
             // authenticates their callers (session capability token, UI
@@ -3757,7 +3769,8 @@ impl Server {
         if let Some(nr_router) = nr_router_opt {
             app = app.merge(nr_router);
         }
-        let mut app = app.layer(middleware_stack);
+        // `http_layers` last, so it is the outer one (see where both are built).
+        let mut app = app.layer(auth_layers).layer(http_layers);
 
         // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
         // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login

@@ -286,6 +286,7 @@ async fn spawn_m2_server_with_recordings_dir(
         side_effects: Default::default(),
         cache_warmth: Default::default(),
         proxy_usage: Default::default(),
+        plan_worth: Default::default(),
         reconnect_window: Default::default(),
         upgrade_marks: Default::default(),
         inbox: Default::default(),

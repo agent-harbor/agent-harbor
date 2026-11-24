@@ -104,6 +104,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         side_effects: Default::default(),
         cache_warmth: Default::default(),
         proxy_usage: Default::default(),
+        plan_worth: Default::default(),
         reconnect_window: Default::default(),
         upgrade_marks: Default::default(),
         inbox: Default::default(),

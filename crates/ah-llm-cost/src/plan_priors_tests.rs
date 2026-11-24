@@ -198,18 +198,138 @@ fn a_class_without_a_row_scales_the_row_by_price_and_limit_per_token() {
 
 #[test]
 fn claude_plan_tiers_follow_the_operator_rule() {
-    let choice = |plan, assumed_tier| Some(ClaudePlanChoice { plan, assumed_tier });
-    assert_eq!(claude_plan_for("pro"), choice("claude-pro", false));
-    assert_eq!(claude_plan_for("max_5x"), choice("claude-max", false));
+    let choice = |label| plan_for("anthropic", label).map(|c| (c.plan, c.assumed_tier));
+    assert_eq!(choice("pro"), Some(("claude-pro", false)));
+    assert_eq!(choice("max_5x"), Some(("claude-max", false)));
+    assert_eq!(choice("default_claude_max_5x"), Some(("claude-max", false)));
+    assert_eq!(choice("max_20x"), Some(("claude-ultra", false)));
     assert_eq!(
-        claude_plan_for("default_claude_max_5x"),
-        choice("claude-max", false)
+        choice("default_claude_max_20x"),
+        Some(("claude-ultra", false))
     );
-    assert_eq!(claude_plan_for("max_20x"), choice("claude-ultra", false));
-    assert_eq!(claude_plan_for("ultra"), choice("claude-ultra", false));
+    assert_eq!(choice(" ultra "), Some(("claude-ultra", false)));
     // A bare `max` with no other evidence: Claude Max, and an assumed tier.
-    assert_eq!(claude_plan_for("max"), choice("claude-max", true));
-    // Other labels are left unpriced.
-    assert_eq!(claude_plan_for("team"), None);
-    assert_eq!(claude_plan_for("plus"), None);
+    assert_eq!(choice("max"), Some(("claude-max", true)));
+    // Other labels are left unpriced, and a label is read under its provider.
+    assert_eq!(choice("team"), None);
+    assert_eq!(choice("plus"), None);
+    assert_eq!(plan_for("openai-chatgpt", "max_5x"), None);
+}
+
+/// The ChatGPT labels are mapped by the provider's own naming of each plan
+/// (operator decision of 2026-11-23): each is assumed until the operator
+/// confirms it, and each names its source.
+#[test]
+fn chatgpt_plan_types_are_mapped_by_evidence_and_assumed_until_confirmed() {
+    for (label, plan) in [
+        ("plus", "chatgpt-plus"),
+        ("prolite", "chatgpt-pro-100"),
+        ("pro", "chatgpt-pro-200"),
+        ("promax", "chatgpt-pro-500"),
+    ] {
+        let choice = plan_for("openai-chatgpt", label).expect(label);
+        assert_eq!((choice.provider, choice.plan), ("openai", plan), "{label}");
+        assert!(choice.assumed_tier, "{label} is assumed until confirmed");
+        assert!(choice.source.contains("subscription.rs"), "{label}");
+    }
+    for label in ["free", "go", "team", "business", "enterprise"] {
+        assert_eq!(plan_for("openai-chatgpt", label), None, "{label}");
+    }
+}
+
+/// Every mapping names a plan that has a row in the priors, and its
+/// evidence; an assumed mapping is never silently confirmed.
+#[test]
+fn every_mapping_names_a_plan_with_rows_and_a_source() {
+    let priors = PlanPriors::builtin().unwrap();
+    for mapping in PLAN_MAPPINGS {
+        assert!(
+            priors
+                .rows()
+                .iter()
+                .any(|row| row.provider == mapping.provider && row.plan == mapping.plan),
+            "{mapping:?}"
+        );
+        assert!(!mapping.source.is_empty(), "{mapping:?}");
+    }
+    let confirmed: Vec<&str> = PLAN_MAPPINGS
+        .iter()
+        .filter(|mapping| mapping.status == MappingStatus::Confirmed)
+        .map(|mapping| mapping.label)
+        .collect();
+    assert_eq!(
+        confirmed,
+        [
+            "pro",
+            "max_5x",
+            "default_claude_max_5x",
+            "max_20x",
+            "default_claude_max_20x",
+            "ultra"
+        ]
+    );
+}
+
+/// A series as the tests compare it: class, mode, prior, derived.
+type Series = (String, &'static str, (f64, f64, f64), bool);
+
+fn series_of(provider: &str, plan: &str) -> Vec<Series> {
+    let priors = PlanPriors::builtin().unwrap();
+    let table = crate::PriceTable::builtin().unwrap();
+    prior_series(&priors, &table, provider, plan, "weekly", day("2026-11-24"))
+        .into_iter()
+        .map(|series| (series.class, series.mode, series.prior, series.derived))
+        .collect()
+}
+
+/// A Claude plan has an Opus series from its row and a Sonnet series that
+/// takes the Opus row (`sonnet-5.5` is `value_per_limit_as = "opus-5.5"`).
+/// The priors give Anthropic no speed weight, so no fast series has a prior.
+#[test]
+fn a_claude_plan_has_opus_and_sonnet_series_and_no_fast_prior() {
+    let max = series_of("anthropic", "claude-max");
+    assert_eq!(
+        max,
+        [
+            (
+                "opus".to_string(),
+                "standard",
+                (520.0, 775.0, 1316.0),
+                false
+            ),
+            (
+                "sonnet".to_string(),
+                "standard",
+                (520.0, 775.0, 1316.0),
+                true
+            ),
+        ]
+    );
+}
+
+/// A ChatGPT plan has its Sol row in the standard mode and a fast series at
+/// the row over the speed weight (2.5): the price table prices no OpenAI
+/// model in fast mode, so a fast request's API-equivalent equals a standard
+/// one's and only its share of the window differs.
+#[test]
+fn a_chatgpt_plan_has_a_fast_series_where_fast_meters_differently() {
+    let table = crate::PriceTable::builtin().unwrap();
+    let openai = table.providers.iter().find(|p| p.id == "openai").unwrap();
+    assert!(
+        openai.models.iter().all(|model| model.fast.is_none()),
+        "the fast prior's derivation assumes no OpenAI fast rates"
+    );
+    let plus = series_of("openai", "chatgpt-plus");
+    assert_eq!(plus.len(), 2, "{plus:?}");
+    assert_eq!(
+        plus[0],
+        ("sol".to_string(), "standard", (49.0, 60.0, 66.0), false)
+    );
+    let (class, mode, (low, median, high), derived) = &plus[1];
+    assert_eq!((class.as_str(), *mode, *derived), ("sol", "fast", true));
+    assert!((low - 49.0 / 2.5).abs() < 1e-9);
+    assert!((median - 24.0).abs() < 1e-9);
+    assert!((high - 66.0 / 2.5).abs() < 1e-9);
+    // A plan with no row has no series.
+    assert!(series_of("openai", "chatgpt-team").is_empty());
 }

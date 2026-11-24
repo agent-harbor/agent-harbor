@@ -304,6 +304,7 @@ impl RestHarness {
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
             proxy_usage: Default::default(),
+            plan_worth: Default::default(),
             watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),

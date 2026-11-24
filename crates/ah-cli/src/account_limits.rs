@@ -145,12 +145,15 @@ impl AccountLimitsArgs {
     }
 }
 
-/// `ah account-limits plan-worth [--json]`: each priced Claude plan's worth a
-/// month, from the server's `GET /api/v1/account-limits/plan-worth`. A row whose
-/// tier is only assumed (a bare `max`) is marked `assumed tier`, in the table
-/// and in the JSON.
+/// `ah account-limits plan-worth [--json]` (`specs/CLI/account-limits.md`
+/// § `ah account-limits plan-worth`): each priced plan's worth a month per
+/// model class and speed mode, from the server's
+/// `GET /api/v1/account-limits/plan-worth`. A row whose plan-tier mapping is
+/// only assumed (a bare `max`, or a label mapped by the provider's own naming
+/// of the plan) is marked `assumed tier`, and a prior-state row
+/// `unrescaled`, in the table and in the JSON.
 async fn run_plan_worth(config: &ConfigResult, json: bool) -> Result<()> {
-    use ah_rest_server::account_limits::plan_worth::PlanWorthList;
+    use ah_rest_api_contract::PlanWorthList;
     use std::io::Write as _;
     let target = crate::rest_cli::RestTargetArgs::default()
         .client_or_observe_local_daemon(&config.config)
@@ -166,15 +169,15 @@ async fn run_plan_worth(config: &ConfigResult, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// The plan-worth listing as text: one line per row.
-pub fn plan_worth_table(
-    list: &ah_rest_server::account_limits::plan_worth::PlanWorthList,
-) -> String {
-    let mut out = String::from(
-        "ACCOUNT                  PLAN            STATE     K USD/week   K 90% INTERVAL      WORTH/MONTH   PRICE/MO   WORTH/$  OBS\n",
-    );
+/// The plan-worth table's header (`specs/CLI/account-limits.md`
+/// § `ah account-limits plan-worth`, "Output").
+pub const PLAN_WORTH_HEADER: &str = "ACCOUNT                  PLAN                            CLASS       MODE      STATE                 K USD/WEEK   K 90% INTERVAL   WORTH/MONTH   PRICE/MO  WORTH/$  OBS";
+
+/// The plan-worth listing as text: one line per row, in the server's order.
+pub fn plan_worth_table(list: &ah_rest_api_contract::PlanWorthList) -> String {
+    let mut out = format!("{PLAN_WORTH_HEADER}\n");
     if list.rows.is_empty() {
-        out.push_str("(no priced plan: no account has a Claude plan tier with an estimate)\n");
+        out.push_str("(no priced plan: no account has a priced plan tier)\n");
     }
     for row in &list.rows {
         let plan = if row.assumed_tier {
@@ -182,17 +185,27 @@ pub fn plan_worth_table(
         } else {
             row.plan.clone()
         };
+        let state = if row.unrescaled {
+            format!("{} (unrescaled)", row.state)
+        } else {
+            row.state.clone()
+        };
         let per_dollar = row
             .worth_per_dollar
             .map_or_else(|| "-".to_string(), |value| format!("{value:.2}"));
+        let interval = format!(
+            "{:.0}-{:.0}",
+            row.k_interval_90_usd.0, row.k_interval_90_usd.1
+        );
         out.push_str(&format!(
-            "{:<24} {:<26} {:<9} {:>10.0}   {:>6.0}-{:<6.0}   {:>12.0}   {:>8.0}   {:>6}  {:>3}\n",
+            "{:<24} {:<31} {:<11} {:<9} {:<21} {:>10.0}   {:<16} {:>11.0}   {:>8.0}  {:>7}  {:>3}\n",
             row.account_id,
             plan,
-            row.state,
+            row.model_class,
+            row.mode,
+            state,
             row.k_usd,
-            row.k_interval_90_usd.0,
-            row.k_interval_90_usd.1,
+            interval,
             row.worth_month_usd,
             row.plan_price_usd_month,
             per_dollar,
@@ -472,38 +485,115 @@ mod tests {
 
     #[test]
     fn plan_worth_table_marks_the_assumed_tier_and_says_when_no_plan_is_priced() {
-        use ah_rest_server::account_limits::plan_worth::{PlanWorthList, PlanWorthRow};
+        use ah_rest_api_contract::{PlanWorthList, PlanWorthRow};
         let empty = PlanWorthList {
             now_ms: NOW_MS,
             rows: Vec::new(),
         };
-        assert!(plan_worth_table(&empty).contains("no priced plan"));
+        let table = plan_worth_table(&empty);
+        assert!(table.starts_with(PLAN_WORTH_HEADER), "{table}");
+        assert!(table.contains("no priced plan"));
 
-        let row = |assumed_tier: bool| PlanWorthRow {
+        let row = |assumed_tier: bool, class: &str, mode: &str, state: &str| PlanWorthRow {
             account_id: "claude:work".into(),
+            account_name: "work".into(),
+            provider: "anthropic".into(),
             plan: "claude-max".into(),
             assumed_tier,
-            model_class: "opus".into(),
+            mapping_source: "operator decision, 2026-11-15".into(),
+            model_class: class.into(),
+            mode: mode.into(),
             window: "weekly".into(),
             plan_price_usd_month: 100.0,
             k_usd: 775.0,
             k_interval_90_usd: (520.0, 1316.0),
-            state: "prior".into(),
+            state: state.into(),
+            unrescaled: state == "prior",
+            prior_derived: class == "sonnet",
             observations: 0,
             worth_month_usd: 775.0 * 30.45 / 7.0,
             worth_per_dollar: Some(33.7),
         };
-        let assumed = plan_worth_table(&PlanWorthList {
+        let listed = plan_worth_table(&PlanWorthList {
             now_ms: NOW_MS,
-            rows: vec![row(true)],
+            rows: vec![
+                row(true, "opus", "standard", "prior"),
+                row(true, "sonnet", "standard", "prior"),
+                row(false, "opus", "fast", "measured"),
+            ],
         });
-        assert!(assumed.contains("claude-max (assumed tier)"), "{assumed}");
-        assert!(assumed.contains("prior"), "{assumed}");
-        assert!(assumed.contains("33.70"), "{assumed}");
-        let stated = plan_worth_table(&PlanWorthList {
+        let lines: Vec<&str> = listed.lines().collect();
+        assert_eq!(lines.len(), 4, "{listed}");
+        assert!(lines[1].contains("claude-max (assumed tier)"), "{listed}");
+        assert!(
+            lines[1].contains("opus") && lines[1].contains("standard"),
+            "{listed}"
+        );
+        assert!(lines[1].contains("prior (unrescaled)"), "{listed}");
+        assert!(lines[1].contains("520-1316"), "{listed}");
+        assert!(lines[1].contains("33.70"), "{listed}");
+        assert!(lines[2].contains("sonnet"), "{listed}");
+        assert!(!lines[3].contains("assumed tier"), "{listed}");
+        assert!(
+            lines[3].contains("fast") && lines[3].contains("measured"),
+            "{listed}"
+        );
+        assert!(!lines[3].contains("unrescaled"), "{listed}");
+        // Each column starts where the header names it.
+        for name in ["PLAN", "CLASS", "MODE", "STATE"] {
+            let at = PLAN_WORTH_HEADER.find(name).unwrap();
+            assert_ne!(
+                &lines[1][at..at + 1],
+                " ",
+                "{name} starts at column {at}: {listed}"
+            );
+        }
+    }
+
+    /// `specs/CLI/account-limits.md` § `ah account-limits plan-worth`: its
+    /// synopsis, and its sample output is what the table prints for the row
+    /// it shows (Claude Max's weekly prior on a bare `max`).
+    #[test]
+    fn the_plan_worth_section_of_the_cli_spec_matches_the_table() {
+        use ah_rest_api_contract::{PlanWorthList, PlanWorthRow};
+        let spec = include_str!("../../../specs/CLI/account-limits.md");
+        let start = spec
+            .find("\n## ah account-limits plan-worth\n")
+            .expect("the plan-worth section");
+        let blocks: Vec<&str> = spec[start..]
+            .split("```text\n")
+            .skip(1)
+            .take(2)
+            .map(|block| &block[..block.find("```").expect("the block's end")])
+            .collect();
+        assert_eq!(
+            blocks[0].lines().next(),
+            Some("ah account-limits plan-worth [--json]")
+        );
+        let worth = 775.0 * 30.45 / 7.0;
+        let table = plan_worth_table(&PlanWorthList {
             now_ms: NOW_MS,
-            rows: vec![row(false)],
+            rows: vec![PlanWorthRow {
+                account_id: "claude:work".into(),
+                account_name: "work".into(),
+                provider: "anthropic".into(),
+                plan: "claude-max".into(),
+                assumed_tier: true,
+                mapping_source: String::new(),
+                model_class: "opus".into(),
+                mode: "standard".into(),
+                window: "weekly".into(),
+                plan_price_usd_month: 100.0,
+                k_usd: 775.0,
+                k_interval_90_usd: (520.0, 1316.0),
+                state: "prior".into(),
+                unrescaled: true,
+                prior_derived: false,
+                observations: 0,
+                worth_month_usd: worth,
+                worth_per_dollar: Some(worth / 100.0),
+            }],
         });
-        assert!(!stated.contains("assumed tier"), "{stated}");
+        assert_eq!(blocks[1], table, "the spec's sample is the table's output");
     }
 }

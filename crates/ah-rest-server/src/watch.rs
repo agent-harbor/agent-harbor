@@ -221,6 +221,12 @@ enum Phase {
 ///
 /// The stream never ends by itself: with nothing left to follow it stays open
 /// until the client closes it, and its keep-alive says it is alive.
+/// What a stream prices subscription requests with at each computation: the
+/// organization's plan-cost estimates as the server holds them then
+/// (`crate::handlers::account_limits::plan_estimates_now`), so a stream opened
+/// before the listing was computed gains the estimates when it is.
+pub type PlanSource = Box<dyn Fn() -> ah_llm_cost::session_cost::PlanEstimates + Send + Sync>;
+
 pub struct WatchStreamer {
     session_id: String,
     detail: bool,
@@ -231,6 +237,7 @@ pub struct WatchStreamer {
     sources: Option<BoxStream<'static, SessionEvent>>,
     sources_done: bool,
     price_table: &'static PriceTable,
+    plan_source: Option<PlanSource>,
     phase: Phase,
     /// The card the client holds (the displayed figures are compared with it).
     last_card: Option<SessionWatchCard>,
@@ -267,6 +274,7 @@ impl WatchStreamer {
             sources_done: sources.is_none(),
             sources,
             price_table,
+            plan_source: None,
             phase: Phase::First,
             last_card: None,
             last_summary: None,
@@ -277,9 +285,20 @@ impl WatchStreamer {
         }
     }
 
+    /// Price subscription requests with what `source` gives at each
+    /// computation (without one, with the estimates the starting state
+    /// holds).
+    pub fn with_plan_source(mut self, source: PlanSource) -> Self {
+        self.plan_source = Some(source);
+        self
+    }
+
     async fn compute(&mut self) -> Computed {
         if let Some(facts) = (self.reader)().await {
             self.facts = facts;
+        }
+        if let Some(source) = &self.plan_source {
+            self.state.set_plan_estimates(source());
         }
         let summary = self.state.summary(&self.session_id, now_ms(), self.price_table);
         self.last_check = Instant::now();

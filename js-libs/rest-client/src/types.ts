@@ -9113,20 +9113,35 @@ export interface AccountSubscriptionView {
 }
 
 /**
- * One priced plan of an account, for one model class (`GET
+ * One priced plan of an account, for one model class and speed mode (`GET
  * /api/v1/account-limits/plan-worth`, AL-AREQ12). `assumed_tier` is true for
- * a bare `max` priced as Claude Max by default; every surface shows it.
+ * a plan-tier mapping the operator has not confirmed (a bare `max` priced as
+ * Claude Max, a label mapped by the provider's own naming of the plan); every
+ * surface shows it. The optional fields are absent from a server that
+ * predates milestone M6b.
  */
 export interface PlanWorthRow {
   account_id: string;
+  /** The account's registry name, which a usage record may name it by. */
+  account_name?: string;
+  /** The prior rows' provider (`anthropic`, `openai`). */
+  provider?: string;
   plan: string;
   assumed_tier: boolean;
+  /** The evidence the plan-tier mapping rests on. */
+  mapping_source?: string;
   model_class: string;
+  /** `standard` (the default) or `fast`. */
+  mode?: string;
   window: string;
   plan_price_usd_month: number;
   k_usd: number;
   k_interval_90_usd: [number, number];
   state: 'prior' | 'blended' | 'measured';
+  /** A `prior` row whose prior is not rescaled to the account's cache mix. */
+  unrescaled?: boolean;
+  /** The prior is derived from another series' row by the priors' weights. */
+  prior_derived?: boolean;
   observations: number;
   worth_month_usd: number;
   worth_per_dollar: number | null;
@@ -10946,6 +10961,11 @@ export interface SessionUsageCostByBasis {
   apiKey: number;
   planWithoutEstimate: number;
   unknown: number;
+  /**
+   * Subscription requests whose real cost is their account's plan-cost
+   * estimate (the real figure's `≈`); absent from a server that predates it.
+   */
+  planEstimate?: number;
 }
 
 /** The session's cost in both figures, and the cost popup's breakdowns. */

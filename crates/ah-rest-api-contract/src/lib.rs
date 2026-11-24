@@ -36,6 +36,7 @@ pub mod login_mailboxes;
 pub mod named_starting_points;
 pub mod org;
 pub mod person_passkeys;
+pub mod plan_worth;
 pub mod proposals;
 pub mod recording;
 pub mod redaction;
@@ -98,6 +99,7 @@ pub use login_mailboxes::{
 };
 pub use named_starting_points::*;
 pub use person_passkeys::*;
+pub use plan_worth::*;
 pub use proposals::{
     CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
     ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,

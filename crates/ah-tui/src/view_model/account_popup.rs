@@ -27,15 +27,23 @@
 //! for the alternates of the account's agent, on one task. A request that
 //! fails keeps the last answer the viewer holds, so a hub that stops
 //! answering does not blank the row; the popup says the hub did not answer.
+//!
+//! The same poll asks for the hub's plan-worth listing
+//! (`GET /api/v1/account-limits/plan-worth`) when the viewer holds none or
+//! holds one older than [`PLAN_WORTH_INTERVAL`]: the session's cost prices
+//! each subscription request with its account's estimate from it
+//! ([`AccountModel::plan_estimates`], `specs/Credentials-Management.md`
+//! § Plan cost). The listing is not counted in [`AccountModel::asks`].
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ah_llm_cost::session_cost::PlanEstimates;
 use ah_rest_api_contract::{
     AccountLimitWindow, AccountLimits, AccountLimitsList, AccountPickerItems, AccountRunway,
-    AccountSwitchRefusalReason, AccountSwitchRequest, AccountSwitchResponse, format_span_ms,
-    limit_eta_state,
+    AccountSwitchRefusalReason, AccountSwitchRequest, AccountSwitchResponse, PlanWorthList,
+    format_span_ms, limit_eta_state,
 };
 use ah_rest_client::AccountSwitchClientError;
 use futures::future::BoxFuture;
@@ -45,6 +53,10 @@ use crate::view_model::version_popup::{CHECKING, UNKNOWN, VersionRow};
 /// How often the viewer asks the hub for the account limits while the popup
 /// is closed.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long the viewer keeps a plan-worth listing before it asks for a new
+/// one: the hub keeps its own for five minutes, and `K` moves over hours.
+pub const PLAN_WORTH_INTERVAL: Duration = Duration::from_secs(300);
 
 /// The runway under which the segment is in the warning color
 /// (§ Colors: "`color:warning` under 30 minutes").
@@ -87,6 +99,10 @@ pub trait AccountSource: Send + Sync {
         agent: &str,
     ) -> BoxFuture<'static, Result<AccountPickerItems, AccountSourceError>>;
 
+    /// `GET /api/v1/account-limits/plan-worth`: each priced plan series of
+    /// the hub's accounts with its estimate of `K`.
+    fn plan_worth(&self) -> BoxFuture<'static, Result<PlanWorthList, AccountSourceError>>;
+
     /// `POST /api/v1/sessions/{id}/account-switch`: the operator-initiated
     /// switch of the session's account (SVSB-AREQ7). Called only after the
     /// operator confirmed it.
@@ -127,6 +143,11 @@ impl AccountSource for RestAccountSource {
     fn limits(&self) -> BoxFuture<'static, Result<AccountLimitsList, AccountSourceError>> {
         let client = self.client.clone();
         Box::pin(async move { client.get_account_limits().await.map_err(source_error) })
+    }
+
+    fn plan_worth(&self) -> BoxFuture<'static, Result<PlanWorthList, AccountSourceError>> {
+        let client = self.client.clone();
+        Box::pin(async move { client.get_plan_worth().await.map_err(source_error) })
     }
 
     fn alternates(
@@ -247,6 +268,13 @@ struct Inner {
     alternates: AlternatesState,
     /// The minute (of the clock the viewer reads) the row was last drawn in.
     drawn_minute: Option<u64>,
+    /// The plan-cost estimates of the last plan-worth listing the hub served,
+    /// with the names of the accounts it lists as aliases of their ids.
+    plan_estimates: Arc<PlanEstimates>,
+    /// Bumped each time [`Self::plan_estimates`] changes.
+    plan_generation: u64,
+    /// When the plan-worth listing was last asked for.
+    plan_asked: Option<Instant>,
 }
 
 /// The viewer's state of the hub's account data. See the module
@@ -310,6 +338,19 @@ impl AccountModel {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The plan-cost estimates the session's cost prices subscription
+    /// requests with: those of the hub's last plan-worth listing (none
+    /// before one arrived, or without a source).
+    pub fn plan_estimates(&self) -> Arc<PlanEstimates> {
+        Arc::clone(&self.lock().plan_estimates)
+    }
+
+    /// A number that changes whenever [`Self::plan_estimates`] does, so the
+    /// cost ledger knows to price again.
+    pub fn plan_generation(&self) -> u64 {
+        self.lock().plan_generation
     }
 
     /// What the viewer holds now.
@@ -419,21 +460,39 @@ impl AccountModel {
             inner.last_ask = Some(Instant::now());
             return;
         };
-        {
+        let plan_due = {
             let mut inner = self.lock();
             inner.list_in_flight = true;
             inner.last_ask = Some(Instant::now());
-        }
+            let due = inner.plan_asked.is_none_or(|at| at.elapsed() >= PLAN_WORTH_INTERVAL);
+            if due {
+                inner.plan_asked = Some(Instant::now());
+            }
+            due
+        };
         self.asks.fetch_add(1, Ordering::AcqRel);
         let (inner, changed) = (Arc::clone(&self.inner), Arc::clone(&self.changed));
         let future = source.limits();
+        let plan_future = plan_due.then(|| source.plan_worth());
         handle.spawn(async move {
             let result = future.await;
-            let mut guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.list_in_flight = false;
-            apply_limits(&mut guard, result);
-            drop(guard);
+            {
+                let mut guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.list_in_flight = false;
+                apply_limits(&mut guard, result);
+            }
             changed.store(true, Ordering::Release);
+            // A listing that fails keeps the estimates the viewer holds.
+            if let Some(Ok(listed)) = match plan_future {
+                Some(plan_future) => Some(plan_future.await),
+                None => None,
+            } {
+                {
+                    let mut guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    apply_plan_worth(&mut guard, &listed);
+                }
+                changed.store(true, Ordering::Release);
+            }
         });
     }
 
@@ -495,6 +554,16 @@ impl AccountModel {
             drop(guard);
             changed.store(true, Ordering::Release);
         });
+    }
+}
+
+/// Keep a plan-worth listing's estimates (`ah_llm_usage::plan_estimates`,
+/// the hub's own conversion, registry names included).
+fn apply_plan_worth(inner: &mut Inner, listed: &PlanWorthList) {
+    let estimates = ah_llm_usage::plan_estimates(listed);
+    if *inner.plan_estimates != estimates {
+        inner.plan_estimates = Arc::new(estimates);
+        inner.plan_generation = inner.plan_generation.wrapping_add(1);
     }
 }
 
