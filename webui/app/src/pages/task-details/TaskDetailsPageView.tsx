@@ -1382,6 +1382,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           resizable
           expanded={expandedSidebar()}
           onExpandedChange={setExpandedSidebar}
+          onSidebarHide={side =>
+            side === 'left' ? setTaskListVisible(false) : setFilesVisible(false)
+          }
+          sidebarLabels={{ right: 'Changes' }}
           taskList={<WorkspaceSidebar vm={sidebar} />}
           center={
             <Show

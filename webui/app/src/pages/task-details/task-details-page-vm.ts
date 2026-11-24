@@ -97,6 +97,7 @@ import {
   type ScrubMode,
 } from '@agent-harbor/webui-shared/lib/ui-settings';
 import { createSidebarPreference } from '@agent-harbor/webui-shared/lib/sidebar-preference';
+import { sidebarStartOverride } from '@agent-harbor/webui-shared/lib/shell-layout';
 import { useSudoApprovals } from '../../hooks/useSudoApprovals';
 import { useDomainApprovals } from '../../hooks/useDomainApprovals';
 import { useSuggestions } from '../../hooks/useSuggestions';
@@ -344,7 +345,7 @@ export function createTaskDetailsViewerState(
   return {
     centerViewChoice: createSignal<CenterView | null>(services.preferences.readCenterView()),
     // As the user keeps it on every page (TOP-66, `ui.sidebar.left`).
-    taskListVisible: createSidebarPreference('left', taskListVisible),
+    taskListVisible: createSidebarPreference('left', taskListVisible ?? sidebarStartOverride()),
     sidebars: createSidebarStateStore(storage),
   };
 }
@@ -445,7 +446,8 @@ export function createTaskDetailsPageVM(
    */
   const [composerModels, setComposerModels] = createSignal<ModelEntry[]>([]);
   const [isTaskListVisible, setTaskListVisible] =
-    options.viewer?.taskListVisible ?? createSidebarPreference('left', options.taskListVisible);
+    options.viewer?.taskListVisible ??
+    createSidebarPreference('left', options.taskListVisible ?? sidebarStartOverride());
   // The files sidebar is per session and lives in the store the viewer owns, above
   // the page (PLB-AREQ8): a remount or a task switch keeps it. The page option is
   // only the answer for a session the store has never seen.
@@ -454,13 +456,17 @@ export function createTaskDetailsPageVM(
   // Before the page knows its session (the id resolves after mount) a toggle is
   // still the viewer's: it is kept here and carried over once there is a key.
   const [unkeyedFilesVisible, setUnkeyedFilesVisible] = createSignal<boolean | undefined>();
+  // The page's start, read once: a window too narrow for both sidebars opens
+  // the page alone (shell-layout.ts; read on every call it would follow the
+  // window's width behind the shell's back).
+  const filesStart = options.filesVisible ?? sidebarStartOverride();
   const isFilesVisible = (): boolean => {
     const stored = sidebars.entries()[sidebarSessionKey()];
     // A session the store has never seen: the user's choice on every page
     // (TOP-66, `ui.sidebar.right`).
     return stored
       ? stored.filesVisible
-      : (unkeyedFilesVisible() ?? options.filesVisible ?? readSidebarSetting('right'));
+      : (unkeyedFilesVisible() ?? filesStart ?? readSidebarSetting('right'));
   };
   const setFilesVisible = (next: boolean | ((previous: boolean) => boolean)): void => {
     const key = sidebarSessionKey();

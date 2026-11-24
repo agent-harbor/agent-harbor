@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Shiki gutters cardless ux-home codereviewpanel contextfilespanel diffviewer filediff memorybrowser modifiedfiles semanticsearchpanel snapshotbrowser specsuggestionspanel taskdetails taskdiffsummary braket precisel -->
+<!-- cspell:words AREQ AREQs Shiki gutters cardless ux-home codereviewpanel contextfilespanel diffviewer filediff memorybrowser modifiedfiles semanticsearchpanel snapshotbrowser specsuggestionspanel taskdetails taskdiffsummary braket precisel autohide -->
 
 # Right sidebar (the changes sidebar) — design brief
 
@@ -78,6 +78,15 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   matches the height of the indicator and the + New button area, so the
   positions of the filter boxes in both sidebars can be vertically aligned.
   This has been broken."
+- **RSB-1a** On narrow windows the right sidebar follows the shell
+  (WUI-SH-12): below 808 px it shows beside the centre only while the left
+  sidebar is hidden (opening one hides the other), and below 584 px its toggle
+  opens it as a full-screen overlay named "Changes" (the page's side panel
+  elsewhere) with a close button, Escape closing it and the focus kept inside
+  it (the operator, 2026-11-24: "When the screen becomes narrow enough, the
+  sidebars should autohide as they do now, but then the their buttons should
+  start switching to their full screen version (so they hide the content below
+  them when toggled)").
 - **RSB-2** The five tabs read, in order, **Requirements**, **Specs**,
   **Implementation Details**, **Tests**, **Code** (RS-AREQ9). Labels are
   exactly these words in both themes and at every width where they fit.

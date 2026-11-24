@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs ux-home judgeable sessioncard sessiongraph taskdetails taskprogressviewer workspacesidebar -->
+<!-- cspell:words AREQ AREQs ux-home judgeable sessioncard sessiongraph taskdetails taskprogressviewer workspacesidebar autohide -->
 
 # Left sidebar (the tree sidebar) — design brief
 
@@ -64,9 +64,14 @@ since 2026-11-24, on every other page of the shell (LSB-58).
   On a page with no current branch or conversation no row is selected. The
   open or closed choice is the user's setting `ui.sidebar.left`, the same on
   every page (closing it on Settings keeps it closed on the task page). A
-  phone-sized window (< 768 px) starts with it hidden. Exceptions, pages with
-  no shell where the tree makes no sense: `/auth/*` (signed out: no workspace
-  to show), onboarding (no workspace yet) and the not-found page. The
+  window too narrow for both sidebars beside the centre (< 808 px) starts with
+  it hidden, and below 584 px its toggle opens it as a full-screen overlay
+  with its own close button (WUI-SH-12; the operator, 2026-11-24: "When the
+  screen becomes narrow enough, the sidebars should autohide as they do now,
+  but then the their buttons should start switching to their full screen
+  version (so they hide the content below them when toggled)"). Exceptions,
+  pages with no shell where the tree makes no sense: `/auth/*` (signed out: no
+  workspace to show), onboarding (no workspace yet) and the not-found page. The
   operator likes its current row spacing and size ("I like the spacing and size
   of the rows in the task details page", 2026-11-18): the campaign fixes its
   imperfections and does not redesign it. It should read like the explorer of

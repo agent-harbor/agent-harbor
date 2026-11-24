@@ -416,6 +416,54 @@ export const Narrow: Story = {
   globals: { viewport: { value: 'mobile1' } },
 };
 
+/** A custom Storybook viewport `w<width>` (the canvas's size in the manager). */
+const viewportAt = (width: number) => ({
+  parameters: {
+    viewport: {
+      options: {
+        [`w${width}`]: { name: `${width} px`, styles: { width: `${width}px`, height: '900px' } },
+      },
+    },
+  },
+  globals: { viewport: { value: `w${width}` } },
+});
+
+/**
+ * A play function that shows a sidebar with its top-bar toggle, unless it is
+ * already shown (a capture at a desktop width keeps the page as it is).
+ */
+const showSidebar =
+  (side: 'left' | 'right') =>
+  async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const toggle = await canvas.findByTestId(`task-details-${side}-sidebar-toggle`);
+    if (toggle.getAttribute('aria-pressed') !== 'true') await userEvent.click(toggle);
+    const panel = side === 'left' ? 'task-details-task-list-panel' : 'task-details-files-panel';
+    await waitFor(() => expect(canvas.getByTestId(panel)).toBeVisible());
+  };
+
+/**
+ * 700 px (WUI-SH-12: below 808 px one sidebar at a time): the page opens
+ * alone, and the right toggle shows the changes beside the centre; opening the
+ * left sidebar then would hide them.
+ */
+export const MediumOneSidebar: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  ...viewportAt(700),
+  play: showSidebar('right'),
+};
+
+/**
+ * 480 px (WUI-SH-12: below 584 px no sidebar fits beside the centre): the
+ * right toggle opens the changes as a full-screen overlay with its own close
+ * button; Escape closes it.
+ */
+export const NarrowChangesOverlay: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  ...viewportAt(480),
+  play: showSidebar('right'),
+};
+
 // -----------------------------------------------------------------------------
 // The breadcrumb's workspace item: its issue and AREQ counters (TOP-60..TOP-63)
 // -----------------------------------------------------------------------------

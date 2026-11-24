@@ -1,4 +1,4 @@
-<!-- cspell:words topbar hte cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps -->
+<!-- cspell:words topbar hte cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps autohide -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Top bar — design brief (prefix `TOP`)
@@ -155,6 +155,17 @@ conversation and the new-conversation page show only the "every page" slots
   pages never shifts the hamburger, the crumbs or the search. The user's
   open/closed choice is remembered per sidebar across pages (`ui.sidebar.left`,
   `ui.sidebar.right`; LSB-58).
+- **TOP-69 The toggles on narrow windows.** At every width both toggles keep
+  their places (TOP-66) and their pressed state shows whether the sidebar is
+  shown. Below 808 px a toggle shows its sidebar beside the centre and hides
+  the other one; below 584 px it opens its sidebar as a full-screen overlay
+  under the top bar (pressed while it is open; a second click, the overlay's
+  ×, or Escape closes it), never pushing or squeezing the centre
+  ([WUI-SH-12](../WebUI-Design-Brief.md#one-layout-on-every-page-wui-sh-10-wui-sh-11);
+  the operator, 2026-11-24: "When the screen becomes narrow enough, the
+  sidebars should autohide as they do now, but then the their buttons should
+  start switching to their full screen version (so they hide the content below
+  them when toggled)").
 
 ### 2.3 Hamburger menu
 

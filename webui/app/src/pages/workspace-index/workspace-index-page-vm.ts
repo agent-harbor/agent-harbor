@@ -14,6 +14,7 @@
 
 import { createMemo, createResource, createSignal, type Accessor } from 'solid-js';
 import { createSidebarPreference } from '@agent-harbor/webui-shared/lib/sidebar-preference';
+import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
 import type {
   WorkspaceAreq,
   WorkspaceAreqDetail,
@@ -85,9 +86,9 @@ export function createWorkspaceIndexPageVM(
 
   // The task page's layout: the left sidebar is its task list, the right one
   // its files column, here the selected item's contents.
-  // A phone starts with both hidden: the cards alone; opening one shows the sidebar.
-  const narrow =
-    typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 767px)').matches;
+  // A window too narrow for both sidebars beside the centre starts with both
+  // hidden: the cards alone; opening one shows the sidebar (shell-layout.ts).
+  const narrow = sidebarsStartHidden();
   // Otherwise as the user keeps them on every page (TOP-66, `ui.sidebar.*`).
   const [treeVisible, setTreeVisible] = createSidebarPreference(
     'left',
@@ -260,6 +261,9 @@ export function createWorkspaceIndexPageVM(
     sidebar,
     toggleTree: () => setTreeVisible(v => !v),
     toggleDetail: () => setDetailVisible(v => !v),
+    /** The shell closed a sidebar (an overlay's close, only one fitting). */
+    hideSidebar: (side: 'left' | 'right') =>
+      (side === 'left' ? setTreeVisible : setDetailVisible)(false),
     fullWidth,
     setFullWidth,
 
