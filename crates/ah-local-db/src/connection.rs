@@ -187,7 +187,7 @@ async fn open_sqlite_read_only_inner(
     let mut pool_options = AnyPoolOptions::new()
         .min_connections(0)
         .max_connections(max_connections)
-        .acquire_timeout(Duration::from_secs(10));
+        .acquire_timeout(db_acquire_timeout_or(SQLITE_READ_POOL_ACQUIRE_TIMEOUT));
     if let Some(idle) = idle_timeout {
         pool_options = pool_options.idle_timeout(idle);
     }
@@ -1703,6 +1703,117 @@ impl PostgresConfig {
     }
 }
 
+/// The environment variable that overrides how long a database pool waits
+/// for a connection (sqlx's `acquire_timeout`) in every pool that does not
+/// choose its own: the pools built from [`PoolConfig::default()`] (the
+/// daemon's own database, the REST server's, and every other opener that
+/// takes the defaults), their read pools ([`Database::read_pool`]) and
+/// [`open_sqlite_read_only`]. A whole number of seconds.
+///
+/// A recorder or tracer slows a daemon by one to two orders of magnitude, and
+/// the defaults (30 s, 10 s for the read pools) then end its startup with
+/// "pool timed out while waiting for an open connection". A harness that runs
+/// `ah` that way raises the wait here; a spawned daemon, and every `ah` it
+/// starts, inherits it.
+pub const DB_ACQUIRE_TIMEOUT_ENV: &str = "AH_DB_ACQUIRE_TIMEOUT_SECS";
+
+/// The longest [`DB_ACQUIRE_TIMEOUT_ENV`] accepts: one year. Longer values
+/// are refused rather than clamped. Nobody means them, and sqlx computes the
+/// deadline as `Instant::now() + acquire_timeout`, which overflows (and
+/// panics) for values near `u64::MAX` seconds.
+pub const MAX_DB_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// A [`DB_ACQUIRE_TIMEOUT_ENV`] value that was set but cannot be used. Its
+/// message names the variable, the value, why it was refused, and that the
+/// defaults are used instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidDbAcquireTimeout {
+    raw: String,
+    problem: String,
+}
+
+impl std::fmt::Display for InvalidDbAcquireTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{DB_ACQUIRE_TIMEOUT_ENV}={:?} is not a usable database pool acquire timeout ({}); \
+             using the defaults (30s for a pool built from the default configuration, 10s for \
+             the read pools). Write a whole number of seconds from 1 to {}",
+            self.raw,
+            self.problem,
+            MAX_DB_ACQUIRE_TIMEOUT.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for InvalidDbAcquireTimeout {}
+
+/// The acquire timeout [`DB_ACQUIRE_TIMEOUT_ENV`] sets, or `None` when it is
+/// unset (then every pool keeps its own default).
+///
+/// The variable is read once per process, so every pool in it uses the same
+/// value. A value that is set but unusable ([`InvalidDbAcquireTimeout`]) is an
+/// error: it is printed on stderr (whatever the log level, and before a
+/// tracing subscriber may exist) and logged, and the defaults apply.
+pub fn db_acquire_timeout_override() -> Option<Duration> {
+    static OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(
+        || match resolve_db_acquire_timeout(|name| std::env::var(name).ok()) {
+            Ok(timeout) => timeout,
+            Err(invalid) => {
+                tracing::error!(name = DB_ACQUIRE_TIMEOUT_ENV, "{invalid}");
+                // Not `eprintln!` (disallowed by clippy.toml); a failed write to
+                // stderr has nowhere better to go.
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr().lock(),
+                    format!("ah: error: {invalid}\n").as_bytes(),
+                );
+                None
+            }
+        },
+    )
+}
+
+/// The acquire timeout of a pool whose default is `default`:
+/// [`db_acquire_timeout_override`] when it is set, otherwise `default`.
+pub fn db_acquire_timeout_or(default: Duration) -> Duration {
+    db_acquire_timeout_override().unwrap_or(default)
+}
+
+/// [`db_acquire_timeout_override`] for an environment given as `lookup`
+/// (which receives the variable name). Unset or blank is `None`; a set value
+/// must be a whole number of seconds from 1 to [`MAX_DB_ACQUIRE_TIMEOUT`].
+fn resolve_db_acquire_timeout(
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> Result<Option<Duration>, InvalidDbAcquireTimeout> {
+    let Some(raw) = lookup(DB_ACQUIRE_TIMEOUT_ENV).filter(|raw| !raw.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let invalid = |problem: &str| InvalidDbAcquireTimeout {
+        raw: raw.clone(),
+        problem: problem.to_string(),
+    };
+    // Only ASCII digits: `u64::from_str` would also take a leading `+`.
+    let digits = raw.trim();
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid("it is not a whole number of seconds"));
+    }
+    let seconds = match digits.parse::<u64>() {
+        Ok(seconds) => seconds,
+        Err(_) => return Err(invalid("it is longer than one year")),
+    };
+    let timeout = Duration::from_secs(seconds);
+    if timeout.is_zero() {
+        return Err(invalid(
+            "zero would make every wait for a database connection fail at once",
+        ));
+    }
+    if timeout > MAX_DB_ACQUIRE_TIMEOUT {
+        return Err(invalid("it is longer than one year"));
+    }
+    Ok(Some(timeout))
+}
+
 /// Database connection pool configuration
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
@@ -1710,7 +1821,8 @@ pub struct PoolConfig {
     pub min_connections: u32,
     /// Maximum number of connections in the pool
     pub max_connections: u32,
-    /// Connection timeout in seconds
+    /// Connection timeout in seconds: how long the pool waits for a free
+    /// connection (sqlx's `acquire_timeout`).
     pub connect_timeout: u64,
     /// Maximum lifetime of a connection in seconds
     pub max_lifetime: Option<u64>,
@@ -1718,12 +1830,19 @@ pub struct PoolConfig {
     pub idle_timeout: Option<u64>,
 }
 
+/// [`PoolConfig::connect_timeout`] of [`PoolConfig::default()`] unless
+/// [`DB_ACQUIRE_TIMEOUT_ENV`] overrides it.
+const DEFAULT_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl Default for PoolConfig {
+    /// One minimum and ten maximum connections, a 30 s connect (acquire)
+    /// timeout unless [`DB_ACQUIRE_TIMEOUT_ENV`] sets another, a 30 min
+    /// lifetime and a 10 min idle timeout.
     fn default() -> Self {
         Self {
             min_connections: 1,
             max_connections: 10,
-            connect_timeout: 30,
+            connect_timeout: db_acquire_timeout_or(DEFAULT_POOL_ACQUIRE_TIMEOUT).as_secs(),
             max_lifetime: Some(1800), // 30 minutes
             idle_timeout: Some(600),  // 10 minutes
         }
@@ -1904,7 +2023,9 @@ where
 /// suffice: its reads are point lookups that take milliseconds.
 const SQLITE_READ_POOL_CONNECTIONS: u32 = 4;
 
-/// How long a read through [`Database::read_pool`] waits for a connection.
+/// How long a read through [`Database::read_pool`] (and through
+/// [`open_sqlite_read_only`]) waits for a connection, unless
+/// [`DB_ACQUIRE_TIMEOUT_ENV`] sets another.
 const SQLITE_READ_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The read pool of a SQLite file database ([`Database::read_pool`]): lazily
@@ -1914,7 +2035,7 @@ fn sqlite_read_only_pool(connect_options: AnyConnectOptions, key: Option<Databas
     AnyPoolOptions::new()
         .min_connections(0)
         .max_connections(SQLITE_READ_POOL_CONNECTIONS)
-        .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+        .acquire_timeout(db_acquire_timeout_or(SQLITE_READ_POOL_ACQUIRE_TIMEOUT))
         // HHP-M1: acquisitions reported at DEBUG, and slow ones (over 1 s) at
         // WARN with that threshold, mark this pool's acquisitions as the read
         // pool's (`ah_logging::hub_perf::pool_of_acquire`).
@@ -2709,7 +2830,7 @@ impl Database {
             AnyPoolOptions::new()
                 .min_connections(0)
                 .max_connections(1)
-                .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+                .acquire_timeout(db_acquire_timeout_or(SQLITE_READ_POOL_ACQUIRE_TIMEOUT))
                 .idle_timeout(None)
                 .max_lifetime(None)
                 .after_connect(move |conn, _meta| {
@@ -5014,5 +5135,217 @@ mod tests {
             6
         );
         assert_eq!(&prefix[..6], b"SQLite");
+    }
+
+    /// Marks a process started by
+    /// [`db_acquire_timeout_env_reaches_the_daemon_startup_pools`] as its
+    /// child: the probe below runs only then. Its value is the directory the
+    /// probe opens its database in.
+    const ACQUIRE_TIMEOUT_PROBE_DIR_ENV: &str = "AH_LOCAL_DB_TEST_ACQUIRE_TIMEOUT_PROBE_DIR";
+    /// The acquire timeouts, as `<main>,<read>` whole seconds, the probe
+    /// expects: `<main>` of the pools built from `PoolConfig::default()`,
+    /// `<read>` of their read pools and of the read-only reader.
+    const ACQUIRE_TIMEOUT_PROBE_EXPECT_ENV: &str = "AH_LOCAL_DB_TEST_ACQUIRE_TIMEOUT_PROBE_EXPECT";
+
+    /// The child half of
+    /// [`db_acquire_timeout_env_reaches_the_daemon_startup_pools`]. The
+    /// override is read once per process, so it is checked in a process of its
+    /// own whose environment carries it. In an ordinary test run (no marker)
+    /// it does nothing.
+    #[tokio::test]
+    async fn db_acquire_timeout_probe_child() {
+        let Some(dir) = std::env::var_os(ACQUIRE_TIMEOUT_PROBE_DIR_ENV) else {
+            return;
+        };
+        let expect = std::env::var(ACQUIRE_TIMEOUT_PROBE_EXPECT_ENV).expect("expectations");
+        let (main_secs, read_secs) = expect.split_once(',').expect("<main>,<read>");
+        let expected_main = Duration::from_secs(main_secs.parse().expect("whole seconds"));
+        let expected_read = Duration::from_secs(read_secs.parse().expect("whole seconds"));
+        let path = PathBuf::from(dir).join("daemon.sqlite");
+        let config = PoolConfig::default();
+        // The daemon's own pools take `PoolConfig::default()` with a smaller
+        // connection count (`HubDatabase::pool_config`).
+        let hub_config = PoolConfig {
+            max_connections: 4,
+            ..PoolConfig::default()
+        };
+        let db = Database::open_sqlite_path(&path, &hub_config).await.expect("open");
+        let main = db.pool().options().get_acquire_timeout();
+        let read = db.read_pool().options().get_acquire_timeout();
+        let reader = open_sqlite_read_only(&path).await.expect("open read-only");
+        let offline = reader.options().get_acquire_timeout();
+        // The parent records the child's stdout in its log (`println!` is
+        // disallowed by clippy.toml).
+        writeln!(
+            std::io::stdout().lock(),
+            "PoolConfig::default().connect_timeout = {}s; main pool {main:?}, read pool \
+             {read:?}, read-only reader {offline:?}",
+            config.connect_timeout
+        )
+        .expect("write to stdout");
+        reader.close().await;
+        db.close().await;
+        assert_eq!(
+            Duration::from_secs(config.connect_timeout),
+            expected_main,
+            "PoolConfig::default"
+        );
+        assert_eq!(main, expected_main, "the main pool");
+        assert_eq!(read, expected_read, "the read pool");
+        assert_eq!(offline, expected_read, "open_sqlite_read_only");
+    }
+
+    /// Run [`db_acquire_timeout_probe_child`] in a child process whose
+    /// environment holds `AH_DB_ACQUIRE_TIMEOUT_SECS` as `value` (or not at
+    /// all), expecting the acquire timeouts `(main, read)` in seconds. Returns
+    /// the child's stderr.
+    fn run_acquire_timeout_probe(
+        log: &mut TestLog,
+        value: Option<&str>,
+        (main_secs, read_secs): (u64, u64),
+    ) -> String {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let test_name = format!(
+            "{}::db_acquire_timeout_probe_child",
+            module_path!().trim_start_matches("ah_local_db::")
+        );
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test exe"));
+        command
+            .args([
+                test_name.as_str(),
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ACQUIRE_TIMEOUT_PROBE_DIR_ENV, dir.path())
+            .env(
+                ACQUIRE_TIMEOUT_PROBE_EXPECT_ENV,
+                format!("{main_secs},{read_secs}"),
+            );
+        match value {
+            Some(value) => command.env("AH_DB_ACQUIRE_TIMEOUT_SECS", value),
+            None => command.env_remove("AH_DB_ACQUIRE_TIMEOUT_SECS"),
+        };
+        let output = ah_process_output::ReliableOutput::reliable_output(&mut command)
+            .expect("run the probe child");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        log.record(format!(
+            "AH_DB_ACQUIRE_TIMEOUT_SECS={value:?}, expecting main {main_secs}s, read \
+             {read_secs}s: {}\n--- stdout\n{stdout}\n--- stderr\n{stderr}",
+            output.status
+        ));
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the probe with AH_DB_ACQUIRE_TIMEOUT_SECS={value:?} expected main {main_secs}s, \
+             read {read_secs}s (log: {})",
+            log.path.display()
+        );
+        stderr
+    }
+
+    /// `AH_DB_ACQUIRE_TIMEOUT_SECS` reaches the pools a daemon opens while it
+    /// starts: the pools built from `PoolConfig::default()` (the daemon's own
+    /// database), their read pools, and the read-only reader. Unset, the
+    /// defaults (30 s and 10 s) stay. A value that cannot be used is an error
+    /// on stderr naming the variable and the value, and the defaults apply.
+    #[test]
+    fn db_acquire_timeout_env_reaches_the_daemon_startup_pools() {
+        let mut log = TestLog::new("db_acquire_timeout_env_reaches_the_daemon_startup_pools");
+        let raised = run_acquire_timeout_probe(&mut log, Some("7200"), (7200, 7200));
+        assert!(!raised.contains("error"), "{raised}");
+        let unset = run_acquire_timeout_probe(&mut log, None, (30, 10));
+        assert!(!unset.contains("error"), "{unset}");
+        for value in ["0", "2h", "-5", "1.5"] {
+            let stderr = run_acquire_timeout_probe(&mut log, Some(value), (30, 10));
+            assert!(
+                stderr.contains("AH_DB_ACQUIRE_TIMEOUT_SECS") && stderr.contains(value),
+                "{value:?} is refused with an error naming the variable and the value (log: {})",
+                log.path.display()
+            );
+        }
+    }
+
+    /// Resolve the override from a fake environment holding `value` under
+    /// exactly the name `AH_DB_ACQUIRE_TIMEOUT_SECS`, so a renamed or
+    /// misspelled variable makes the lookup miss and the tests fail.
+    fn resolve_acquire_timeout_with(
+        value: &str,
+    ) -> std::result::Result<Option<Duration>, InvalidDbAcquireTimeout> {
+        let value = value.to_string();
+        resolve_db_acquire_timeout(move |name| {
+            (name == "AH_DB_ACQUIRE_TIMEOUT_SECS").then_some(value)
+        })
+    }
+
+    /// `AH_DB_ACQUIRE_TIMEOUT_SECS` is a whole number of seconds from 1 to
+    /// one year; unset or blank keeps every pool's default.
+    #[test]
+    fn db_acquire_timeout_override_parses_whole_seconds() {
+        let mut log = TestLog::new("db_acquire_timeout_override_parses_whole_seconds");
+        assert_eq!(resolve_db_acquire_timeout(|_| None), Ok(None));
+        for (raw, expected) in [
+            ("", None),
+            ("   ", None),
+            ("1", Some(Duration::from_secs(1))),
+            ("7200", Some(Duration::from_secs(7200))),
+            (" 600 ", Some(Duration::from_secs(600))),
+            ("31536000", Some(MAX_DB_ACQUIRE_TIMEOUT)),
+        ] {
+            let resolved = resolve_acquire_timeout_with(raw);
+            log.record(format!("{raw:?} -> {resolved:?}"));
+            assert_eq!(
+                resolved,
+                Ok(expected),
+                "{raw:?} (log: {})",
+                log.path.display()
+            );
+        }
+    }
+
+    /// A value the operator set but that cannot be used is an error naming
+    /// the variable and the value, not a quiet fallback: zero (every wait
+    /// would fail at once), anything but a whole number of seconds, and
+    /// anything past one year (which also keeps `Instant + timeout` from
+    /// overflowing inside sqlx).
+    #[test]
+    fn an_unusable_db_acquire_timeout_is_an_error_naming_the_variable() {
+        let mut log =
+            TestLog::new("an_unusable_db_acquire_timeout_is_an_error_naming_the_variable");
+        for raw in [
+            "0",
+            "00",
+            "2h",
+            "30s",
+            "1.5",
+            "-5",
+            "+5",
+            "ten",
+            "31536001",
+            "18446744073709551616",
+        ] {
+            let resolved = resolve_acquire_timeout_with(raw);
+            log.record(format!("{raw:?} -> {resolved:?}"));
+            let error = resolved.expect_err(raw);
+            let message = error.to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "AH_DB_ACQUIRE_TIMEOUT_SECS={raw:?} is not a usable"
+                )),
+                "{message} (log: {})",
+                log.path.display()
+            );
+        }
+    }
+
+    /// Unset, `PoolConfig::default()` keeps its 30 s (tests never set the
+    /// variable; the probe child covers a set one).
+    #[test]
+    fn pool_config_default_keeps_thirty_seconds_without_the_override() {
+        if std::env::var_os(DB_ACQUIRE_TIMEOUT_ENV).is_some() {
+            return;
+        }
+        assert_eq!(PoolConfig::default().connect_timeout, 30);
+        assert_eq!(SQLITE_READ_POOL_ACQUIRE_TIMEOUT, Duration::from_secs(10));
     }
 }

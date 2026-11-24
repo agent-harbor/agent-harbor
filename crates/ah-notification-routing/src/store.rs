@@ -785,6 +785,41 @@ pub(crate) fn apply_sqlite_connect_hook(
     }
 }
 
+/// How long a pool of this store waits for a free connection unless the
+/// process's [`SqliteAcquireTimeoutHook`] decides otherwise.
+pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A process-wide choice of how long the pools [`NotificationStore`] opens
+/// ([`NotificationStore::open_at_url`],
+/// [`NotificationStore::with_postgres_hub_at_url`],
+/// [`NotificationStore::lazy_at_url`] and the background polls' own pool)
+/// wait for a free connection: given the store's default
+/// ([`DEFAULT_ACQUIRE_TIMEOUT`]), the timeout to use.
+pub type SqliteAcquireTimeoutHook = fn(Duration) -> Duration;
+
+static SQLITE_ACQUIRE_TIMEOUT_HOOK: std::sync::OnceLock<SqliteAcquireTimeoutHook> =
+    std::sync::OnceLock::new();
+
+/// Install this process's [`SqliteAcquireTimeoutHook`], once; a second
+/// install is ignored. `ah` installs one at start that applies
+/// `AH_DB_ACQUIRE_TIMEOUT_SECS` (`ah_local_db::connection::db_acquire_timeout_or`),
+/// so a daemon slowed by a recorder can wait longer for a connection, as the
+/// pools of `ah_local_db` do, while this crate keeps no knowledge of that
+/// setting.
+pub fn install_sqlite_acquire_timeout_hook(hook: SqliteAcquireTimeoutHook) {
+    let _ = SQLITE_ACQUIRE_TIMEOUT_HOOK.set(hook);
+}
+
+/// The acquire timeout of this store's pools: [`DEFAULT_ACQUIRE_TIMEOUT`],
+/// passed through the installed [`SqliteAcquireTimeoutHook`] when there is
+/// one.
+fn acquire_timeout() -> Duration {
+    match SQLITE_ACQUIRE_TIMEOUT_HOOK.get() {
+        Some(hook) => hook(DEFAULT_ACQUIRE_TIMEOUT),
+        None => DEFAULT_ACQUIRE_TIMEOUT,
+    }
+}
+
 /// sqlx-backed CRUD store for notification routes (and stubs for
 /// notifications + deliveries; those operations land in A.2).
 ///
@@ -945,7 +980,7 @@ impl NotificationStore {
         // ([`PollPool`]), opened when the first poll runs.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(3)
-            .acquire_timeout(Duration::from_secs(10))
+            .acquire_timeout(acquire_timeout())
             .connect(postgres_url)
             .await?;
         crate::postgres_routes::migrate(&pool).await?;
@@ -1075,7 +1110,7 @@ impl NotificationStore {
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
             .max_connections(4)
-            .acquire_timeout(Duration::from_secs(10))
+            .acquire_timeout(acquire_timeout())
             .connect_with(options)
             .await?;
         ensure_wal(&pool).await?;
@@ -1119,7 +1154,7 @@ impl NotificationStore {
             // RA-M7b: what a wrapper reads (the retraction lookup, the wait
             // gate's log) it reads for a moment; no descriptor stays open.
             .idle_timeout(Some(Duration::from_secs(5)))
-            .acquire_timeout(Duration::from_secs(10))
+            .acquire_timeout(acquire_timeout())
             .after_connect(move |_connection, _metadata| {
                 let prepared = prepared.clone();
                 let options = prepare_options.clone();
@@ -1130,7 +1165,7 @@ impl NotificationStore {
                         .get_or_try_init(|| async move {
                             let pool = SqlitePoolOptions::new()
                                 .max_connections(1)
-                                .acquire_timeout(Duration::from_secs(10))
+                                .acquire_timeout(acquire_timeout())
                                 .connect_with(options)
                                 .await?;
                             let result = Self::new(pool.clone()).prepare().await;
@@ -1168,7 +1203,7 @@ impl NotificationStore {
                         .min_connections(0)
                         .max_connections(1)
                         .idle_timeout(idle)
-                        .acquire_timeout(Duration::from_secs(10))
+                        .acquire_timeout(acquire_timeout())
                         .connect_lazy_with(quiet_sqlite_options(&self.pool)),
                 ),
                 InboxBackend::Postgres(pg) => PollPool::Postgres(
@@ -1176,7 +1211,7 @@ impl NotificationStore {
                         .min_connections(0)
                         .max_connections(1)
                         .idle_timeout(idle)
-                        .acquire_timeout(Duration::from_secs(10))
+                        .acquire_timeout(acquire_timeout())
                         .connect_lazy_with(
                             (*pg.connect_options()).clone().disable_statement_logging(),
                         ),
@@ -3436,5 +3471,49 @@ mod tests {
             .set_payload_extra("t", notif.id, "k", serde_json::json!("v"))
             .await
             .expect("a later update commits");
+    }
+
+    /// The default [`raise_to_two_hours`] was handed, in milliseconds.
+    static ACQUIRE_TIMEOUT_DEFAULT_SEEN_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    fn raise_to_two_hours(default: Duration) -> Duration {
+        ACQUIRE_TIMEOUT_DEFAULT_SEEN_MS.store(
+            default.as_millis() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        Duration::from_secs(2 * 60 * 60)
+    }
+
+    /// The process's acquire-timeout hook, which `ah` installs to apply
+    /// `AH_DB_ACQUIRE_TIMEOUT_SECS`, decides how long the pool of
+    /// `open_at_url` waits for a connection; it is handed the store's own
+    /// 10 s default. (The hook stays installed for the rest of this test
+    /// binary; it only lengthens other tests' waits.)
+    #[tokio::test]
+    async fn the_acquire_timeout_hook_reaches_the_store_pool() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-notification-routing-the_acquire_timeout_hook_reaches_the_store_pool-{}.log",
+            std::process::id()
+        ));
+        install_sqlite_acquire_timeout_hook(raise_to_two_hours);
+        let url = format!("sqlite:{}", tmp.path().join("nr.sqlite").display());
+        let store = NotificationStore::open_at_url(&url).await.expect("open");
+        let acquire = store.pool().options().get_acquire_timeout();
+        let seen = ACQUIRE_TIMEOUT_DEFAULT_SEEN_MS.load(std::sync::atomic::Ordering::SeqCst);
+        std::fs::write(
+            &log_path,
+            format!("acquire {acquire:?}, default seen {seen} ms\n"),
+        )
+        .expect("write log");
+        assert_eq!(
+            acquire,
+            Duration::from_secs(2 * 60 * 60),
+            "log: {}",
+            log_path.display()
+        );
+        assert_eq!(seen, 10_000, "the hook is handed the 10 s default");
+        store.pool().close().await;
     }
 }

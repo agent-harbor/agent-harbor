@@ -858,6 +858,24 @@ daemon's cold start by an order of magnitude (a hub recorded under MCR took abou
 minutes to listen), sets it in the environment of both the daemon and its clients,
 for example `AH_DAEMON_DISCOVERY_TIMEOUT=2h`. A spawned daemon inherits it.
 
+The same slowdown also reaches the daemon's database pools. A pool waits a bounded time
+for a free connection (sqlx's acquire timeout): 30 s for every pool built from the
+default pool configuration (the daemon's own database, which it opens about ten times
+during startup with four connections each, and the REST server's), and 10 s for the
+read pools of a SQLite database, the read-only reader and the notification store.
+Under a recorder those waits run out during startup ("pool timed out while waiting for
+an open connection"), and the daemon exits before it writes its PID file. The
+environment variable `AH_DB_ACQUIRE_TIMEOUT_SECS` sets the acquire timeout of all of
+these pools at once, as a whole number of seconds from 1 to 31536000 (one year). It
+is read once per process. Unset or empty keeps each pool's default. A value that is
+set but unusable (zero, anything but a whole number of seconds such as `2h` or `1.5`,
+or more than a year) is an error: the process prints it on stderr, naming the
+variable and the value, logs it, and keeps the defaults. Pools that choose their own
+timeout explicitly (an explicit PostgreSQL pool configuration, the chat-history
+database) are not affected. A harness that records the
+daemon sets it beside the discovery timeout, for example
+`AH_DB_ACQUIRE_TIMEOUT_SECS=7200`; a spawned daemon and every `ah` it starts inherit it.
+
 A wait inside the daemon process for something the same process does is not a
 discovery wait and has no deadline. `ah server start` (the hub) runs its fleet QUIC
 listener beside the unified server, and the listener adds its bound endpoint
