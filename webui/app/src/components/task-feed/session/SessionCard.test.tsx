@@ -747,8 +747,8 @@ describe('M7: Session Card Component Tests', () => {
   });
 
   describe('Keyboard Selection Styling', () => {
-    it('test_session_card_keyboard_selected_cyan_border', () => {
-      // Verifies cyan border and ring when keyboard-selected (dark theme)
+    it('test_session_card_keyboard_selected_brand_border', () => {
+      // Verifies the selected frame: a brand border and ring, no glow (DASH-24)
       const session = createSession();
       setupMocks({
         sessions: [session],
@@ -759,13 +759,16 @@ describe('M7: Session Card Component Tests', () => {
       render(() => <SessionCard session={session} />);
 
       const card = screen.getByTestId('task-card');
-      expect(card.classList.contains('ring-2')).toBe(true);
-      expect(card.classList.contains('ring-cyan-400/50')).toBe(true);
-      expect(card.classList.contains('border-cyan-400/50')).toBe(true);
+      expect(card.getAttribute('aria-selected')).toBe('true');
+      expect(card.classList.contains('border-brand')).toBe(true);
+      expect(card.classList.contains('ring-1')).toBe(true);
+      expect(card.classList.contains('ring-brand')).toBe(true);
+      // Not the resting frame.
+      expect(card.classList.contains('border-bdr-interactive')).toBe(false);
     });
 
-    it('test_session_card_keyboard_selected_cyan_background', () => {
-      // Verifies subtle cyan background when keyboard-selected (dark theme)
+    it('test_session_card_keyboard_selected_brand_background', () => {
+      // Verifies the subtle brand tint when keyboard-selected (both themes)
       const session = createSession();
       setupMocks({
         sessions: [session],
@@ -776,7 +779,8 @@ describe('M7: Session Card Component Tests', () => {
       render(() => <SessionCard session={session} />);
 
       const card = screen.getByTestId('task-card');
-      expect(card.classList.contains('bg-cyan-500/5')).toBe(true);
+      expect(card.classList.contains('bg-brand/[0.06]')).toBe(true);
+      expect(card.classList.contains('bg-surface-elevated')).toBe(false);
     });
   });
 

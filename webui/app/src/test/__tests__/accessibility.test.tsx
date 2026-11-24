@@ -331,10 +331,11 @@ describe('M13: Accessibility Tests', () => {
 
       const card = screen.getByTestId('task-card');
 
-      // Verify keyboard-selected card has visible focus indicator
-      // Dark theme: cyan border and subtle cyan background for keyboard selection
-      expect(card.className).toContain('border-cyan-400/50'); // Cyan border
-      expect(card.className).toContain('ring-cyan-400/50'); // Cyan ring
+      // Verify keyboard-selected card has visible focus indicator: the
+      // brand border and ring of the selected frame, in both themes (DASH-24)
+      const classes = card.className.split(/\s+/);
+      expect(classes).toContain('border-brand');
+      expect(classes).toContain('ring-brand');
 
       // Verify focus ring exists for keyboard navigation
       // CSS should include focus-visible:ring for keyboard focus
