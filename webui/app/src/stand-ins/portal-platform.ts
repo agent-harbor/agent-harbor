@@ -12,6 +12,7 @@
 import type { BillingApi } from '@agent-harbor/platform-contract/billing';
 import type { ExecutorApi } from '@agent-harbor/platform-contract/executors';
 import type { SubscriptionApi } from '@agent-harbor/platform-contract/subscription';
+import type { TeamApi } from '@agent-harbor/platform-contract/team';
 import type { OrgSettingsApi } from '@agent-harbor/platform-contract/settings';
 import type {
   Invoice,
@@ -242,12 +243,82 @@ function createStandInOrgSettingsApi(): OrgSettingsApi {
   };
 }
 
+function createStandInTeamApi(): TeamApi {
+  type Member = Awaited<ReturnType<TeamApi['listMembers']>>[number];
+  type Invitation = Awaited<ReturnType<TeamApi['listInvitations']>>[number];
+  let members: Member[] = [
+    {
+      userId: 'u-1',
+      email: 'ada@acme.test',
+      name: 'Ada Lovelace',
+      role: 'owner',
+      joinedAt: '2025-01-15T10:00:00Z',
+    },
+    {
+      userId: 'u-2',
+      email: 'grace@acme.test',
+      name: 'Grace Hopper',
+      role: 'admin',
+      joinedAt: '2025-02-01T10:00:00Z',
+    },
+    {
+      userId: 'u-3',
+      email: 'billing@acme.test',
+      name: null,
+      role: 'billing_admin',
+      joinedAt: '2025-03-10T10:00:00Z',
+    },
+    {
+      userId: 'u-4',
+      email: 'alan@acme.test',
+      name: 'Alan Turing',
+      role: 'operator',
+      joinedAt: '2025-04-05T10:00:00Z',
+    },
+  ];
+  let invitations: Invitation[] = [
+    {
+      id: 'inv-1',
+      email: 'edsger@acme.test',
+      role: 'viewer',
+      expiresAt: '2026-12-01T00:00:00Z',
+      createdAt: '2026-11-20T10:00:00Z',
+    },
+  ];
+  return {
+    listMembers: async () => members,
+    changeMemberRole: async (_orgId, userId, data) => {
+      members = members.map(m => (m.userId === userId ? { ...m, role: data.role } : m));
+      return members.find(m => m.userId === userId)!;
+    },
+    removeMember: async (_orgId, userId) => {
+      members = members.filter(m => m.userId !== userId);
+    },
+    listInvitations: async () => invitations,
+    sendInvitation: async (_orgId, data) => {
+      const invitation: Invitation = {
+        id: `inv-${invitations.length + 2}`,
+        email: data.email,
+        role: data.role,
+        expiresAt: '2026-12-08T00:00:00Z',
+        createdAt: '2026-11-24T12:00:00Z',
+      };
+      invitations = [...invitations, invitation];
+      return invitation;
+    },
+    revokeInvitation: async (_orgId, id) => {
+      invitations = invitations.filter(i => i.id !== id);
+    },
+  };
+}
+
 export function createStandInPortalPlatformServices(): PortalPlatformServices {
   const cards = createCardStore();
   return {
     billing: createStandInBillingApi(cards),
     subscription: createStandInSubscriptionApi(cards),
     executors: createStandInExecutorApi(),
+    team: createStandInTeamApi(),
     orgSettings: createStandInOrgSettingsApi(),
     stripeLoader: () => undefined,
   };

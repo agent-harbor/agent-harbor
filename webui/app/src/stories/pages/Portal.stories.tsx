@@ -20,6 +20,8 @@ import { ExecutorsPageView } from '../../pages/portal/ExecutorsPageView';
 import { createExecutorsPageVM } from '../../pages/portal/executors-page-vm';
 import { createOrgPlatformPageVM } from '../../pages/portal/org-platform-page-vm';
 import { OrgSettingsPageView } from '../../pages/portal/OrgSettingsPageView';
+import { TeamPageView } from '../../pages/portal/TeamPageView';
+import { createTeamPageVM } from '../../pages/portal/team-page-vm';
 import { PortalApiKeysPageView } from '../../pages/portal/PortalApiKeysPageView';
 import { PortalDashboardPageView } from '../../pages/portal/PortalDashboardPageView';
 import { PortalDocsPageView } from '../../pages/portal/PortalDocsPageView';
@@ -144,6 +146,22 @@ export const OrgSettings: Story = {
     <PortalPageLayout activeNav="Settings">
       <OrgSettingsPageView
         vm={createOrgPlatformPageVM(platform().orgSettings, { orgId: () => STAND_IN_ORG_ID })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** The members: four, one invitation pending, five of ten seats. */
+export const Team: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Members">
+      <TeamPageView
+        vm={createTeamPageVM(platform().team, {
+          orgId: () => STAND_IN_ORG_ID,
+          currentUserId: () => 'u-1',
+          currentUserRole: () => 'owner',
+          seatLimit: () => 10,
+        })}
       />
     </PortalPageLayout>
   ),
