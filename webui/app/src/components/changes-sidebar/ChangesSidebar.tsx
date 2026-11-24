@@ -646,7 +646,7 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
                   </Show>
                   <span class="flex-none text-[11px] text-muted">{group.label}</span>
                 </div>
-                <p class="prose-measure mt-0.5 text-xs text-secondary">{summary.summary}</p>
+                <p class="mt-0.5 text-xs text-secondary">{summary.summary}</p>
                 <Show when={summary.areqs.length > 0}>
                   <div class="mt-1 flex flex-wrap gap-1">
                     <For each={summary.areqs}>
@@ -761,7 +761,7 @@ function ImplementationByMilestone(props: {
                   <span class="flex-none text-[11px] text-muted">{m.status}</span>
                 </h4>
                 <Show when={m.implementationDetails}>
-                  <div class="prose-measure whitespace-pre-wrap text-xs leading-relaxed text-secondary">
+                  <div class="whitespace-pre-wrap text-xs leading-relaxed text-secondary">
                     {m.implementationDetails}
                   </div>
                 </Show>
