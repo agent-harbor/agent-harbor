@@ -14,6 +14,7 @@ import type { PortalPlatformServices } from './platform-services';
 export function createLivePortalPlatformServices(): PortalPlatformServices {
   return {
     billing: apiClient,
+    subscription: apiClient,
     stripeLoader: publishableKey => makeStripeLoader(publishableKey),
   };
 }

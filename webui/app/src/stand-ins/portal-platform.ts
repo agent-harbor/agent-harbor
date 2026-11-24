@@ -10,6 +10,7 @@
  */
 
 import type { BillingApi } from '@agent-harbor/platform-contract/billing';
+import type { SubscriptionApi } from '@agent-harbor/platform-contract/subscription';
 import type { Invoice, PaymentMethod } from '@agent-harbor/rest-client';
 
 import type { PortalPlatformServices } from '../pages/portal/platform-services';
@@ -29,7 +30,8 @@ export const STAND_IN_INVOICES: Invoice[] = ['2026-09', '2026-10'].map((month, i
   createdAt: `${month}-28T00:00:00Z`,
 }));
 
-function createStandInBillingApi(): BillingApi {
+/** The organization's saved cards, shared by the billing and subscription pages. */
+function createCardStore() {
   let cards: PaymentMethod[] = [
     {
       id: 'pm-1',
@@ -49,6 +51,23 @@ function createStandInBillingApi(): BillingApi {
     },
   ];
   return {
+    listPaymentMethods: async () => cards,
+    addPaymentMethod: async () => ({ clientSecret: 'seti_stand_in_secret' }),
+    setDefaultPaymentMethod: async (_orgId: string, id: string) => {
+      cards = cards.map(card => ({ ...card, isDefault: card.id === id }));
+    },
+    removePaymentMethod: async (_orgId: string, id: string) => {
+      cards = cards.filter(card => card.id !== id);
+    },
+    createPortalSession: async () => ({ url: '#stripe-customer-portal' }),
+  };
+}
+
+type CardStore = ReturnType<typeof createCardStore>;
+
+function createStandInBillingApi(cards: CardStore): BillingApi {
+  return {
+    ...cards,
     listInvoices: async () => STAND_IN_INVOICES,
     getInvoicePdfUrl: (_orgId, invoiceId) => `#invoice-${invoiceId}`,
     getBillingPeriodSummary: async () => ({
@@ -61,21 +80,38 @@ function createStandInBillingApi(): BillingApi {
       periodStart: '2026-11-01T00:00:00Z',
       periodEnd: '2026-11-30T23:59:59Z',
     }),
-    listPaymentMethods: async () => cards,
-    addPaymentMethod: async () => ({ clientSecret: 'seti_stand_in_secret' }),
-    setDefaultPaymentMethod: async (_orgId, id) => {
-      cards = cards.map(card => ({ ...card, isDefault: card.id === id }));
+  };
+}
+
+function createStandInSubscriptionApi(cards: CardStore): SubscriptionApi {
+  let subscription: Awaited<ReturnType<SubscriptionApi['getSubscription']>> = {
+    id: 'sub-1',
+    plan: 'team',
+    status: 'active',
+    seatsUsed: 5,
+    seatsLimit: 10,
+    currentPeriodEnd: '2026-12-01T00:00:00Z',
+    cancelAtPeriodEnd: false,
+  };
+  return {
+    ...cards,
+    getSubscription: async () => subscription,
+    createCheckoutSession: async () => ({ url: '#stripe-checkout', sessionId: 'cs_stand_in' }),
+    changePlan: async (_orgId, plan) => {
+      subscription = { ...subscription, plan: plan as typeof subscription.plan };
+      return subscription;
     },
-    removePaymentMethod: async (_orgId, id) => {
-      cards = cards.filter(card => card.id !== id);
+    cancelSubscription: async () => {
+      subscription = { ...subscription, cancelAtPeriodEnd: true };
     },
-    createPortalSession: async () => ({ url: '#stripe-customer-portal' }),
   };
 }
 
 export function createStandInPortalPlatformServices(): PortalPlatformServices {
+  const cards = createCardStore();
   return {
-    billing: createStandInBillingApi(),
+    billing: createStandInBillingApi(cards),
+    subscription: createStandInSubscriptionApi(cards),
     stripeLoader: () => undefined,
   };
 }

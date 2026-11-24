@@ -20,6 +20,8 @@ import { PortalApiKeysPageView } from '../../pages/portal/PortalApiKeysPageView'
 import { PortalDashboardPageView } from '../../pages/portal/PortalDashboardPageView';
 import { PortalDocsPageView } from '../../pages/portal/PortalDocsPageView';
 import { PortalSupportPageView } from '../../pages/portal/PortalSupportPageView';
+import { SubscriptionPageView } from '../../pages/portal/SubscriptionPageView';
+import { createSubscriptionPageVM } from '../../pages/portal/subscription-page-vm';
 import { standInServices } from '../../stand-ins';
 import {
   STAND_IN_ORG_ID,
@@ -96,6 +98,20 @@ export const BillingNoOrganization: Story = {
       <BillingPageView
         vm={createBillingPageVM(platform(), {
           orgId: () => '',
+          stripePublishableKey: () => undefined,
+        })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** The team plan: five of ten seats, renewing on the first. */
+export const Subscription: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Subscription">
+      <SubscriptionPageView
+        vm={createSubscriptionPageVM(platform(), {
+          orgId: () => STAND_IN_ORG_ID,
           stripePublishableKey: () => undefined,
         })}
       />
