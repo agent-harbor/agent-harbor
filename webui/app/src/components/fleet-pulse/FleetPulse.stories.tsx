@@ -31,6 +31,7 @@ import { stripOverflows } from './strip-fit';
 import { BalanceSquare } from '@agent-harbor/webui-shared/components/charts/BalanceSquare';
 import { balanceHeadline } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 import { standInBalance, standInExecutorCpu } from '../../stand-ins/fleet-pulse';
+import { createSimFleetPulseServices, type SimScenario } from '../../stand-ins/fleet-sim';
 import { CpuProfile } from '@agent-harbor/webui-shared/components/charts/CpuProfile';
 import {
   createStandInFleetPulseServices,
@@ -118,6 +119,50 @@ export const SidebarWide: Story = { render: () => sidebar('onTarget', { width: 6
 
 /** The stand-in streaming a frame every 2 s against the real clock. */
 export const SidebarLive: Story = { render: () => sidebar('onTarget', { live: true }) };
+
+/** The sidebar over a simulated fleet streaming in real time (`stand-ins/fleet-sim.ts`). */
+function simSidebar(scenario: SimScenario, speed: number, width = 288) {
+  const vm = createWorkspaceSidebarVM(
+    createStandInWorkspaceSidebarServices({
+      fleetServices: createSimFleetPulseServices({ scenario, speed, seed: 7 }),
+    }),
+    { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
+  );
+  return (
+    <StorybookProviders>
+      <div
+        class="flex h-screen flex-col border-r border-bdr-subtle bg-surface-section"
+        style={{ width: `${width}px` }}
+      >
+        <WorkspaceSidebar vm={vm} />
+      </div>
+    </StorybookProviders>
+  );
+}
+
+type SimArgs = { scenario: SimScenario; speed: 1 | 10 };
+
+/**
+ * A simulated fleet driving the strip in real time through the same service
+ * interface the live SSE feeds: sessions start, wait and finish, the operator
+ * answers (or is away), the burn follows the sessions with bursts, machines'
+ * CPU varies and one drops offline now and then. Controls: the scenario and
+ * the speed (1× is real time).
+ */
+export const SidebarSimulated: StoryObj<SimArgs> = {
+  args: { scenario: 'busy', speed: 1 },
+  argTypes: {
+    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away'] },
+    speed: { control: 'inline-radio', options: [1, 10] },
+  },
+  render: args => simSidebar(args.scenario, args.speed),
+};
+
+/** For the CPU measurement (scripts/measure-fleet-pulse-cpu.mjs): the strip live at 1×. */
+export const PerfLive: Story = { render: () => simSidebar('busy', 1) };
+
+/** The measurement's baseline: the same sidebar, its strip drawn once and still. */
+export const PerfStill: Story = { render: () => sidebar('onTarget') };
 
 // ---- The fleet CPU profile (the strip's third cell) ------------------------
 

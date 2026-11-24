@@ -3,7 +3,7 @@ status: Draft
 last_updated: 2026-11-24
 ---
 
-<!-- cspell:words AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi -->
+<!-- cspell:words AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi Recalc -->
 
 # Fleet Summary
 
@@ -755,6 +755,81 @@ The operator, 2026-11-24 (verbatim):
   matter most).
 - Without fleet services (a page that does not wire them), the row holds
   **+ New** alone at full width.
+
+### Updates in real time
+
+The operator, 2026-11-24 (verbatim):
+
+<!-- cspell:disable -->
+
+> You need to also consider the fact the these plots will be updated in
+> real-time. You can actually design the stand-ins to drive the UI already
+> with some plausible data
+>
+> The performance needs to be good (no excessive CPU usage)
+
+<!-- cspell:enable -->
+
+The strip is redrawn **stepwise, at the data's own cadence**, and nothing in
+it animates:
+
+- **Cadence.** The activity stream (A1) delivers a frame every 2 s; each
+  frame updates the latest 15 s bucket and moves the window's end to the
+  frame's time, and the strip's three paths are recomputed once per frame
+  (0.5 Hz) by Solid's fine-grained updates: only the paths' `d` and the
+  changed text nodes are written, no element is recreated. The CPU samples
+  (G4), the executor counts (A5), the answer times (G6) and the balance are
+  re-read every 60 s. No `requestAnimationFrame` loop or timer runs for the
+  drawing.
+- **Scrolling.** The window is the last hour, so at the default width a
+  2 s frame moves the plot by about 0.04 px and a new 15 s bucket adds a
+  point 0.26 px to the right: the line drifts left continuously with no
+  jump and no animation. Continuous scrolling (a CSS transform on the path
+  group between frames) was not adopted: at under a pixel per frame it
+  would show nothing while costing a compositor update every frame, and the
+  operator values low CPU over animation.
+- **Scale.** A plot's y-scale has hysteresis: it grows at once when the
+  data outgrows it, and shrinks only when the data has fallen below 70 % of
+  its range (the floor rises when the data leaves the bottom 30 %), so a
+  live plot's scale changes rarely and never flickers between frames. It
+  changes in one step, without easing.
+- **Re-sorting.** The CPU profile's order is recomputed only when the CPU
+  samples are re-read (every 60 s); ties keep the executors' name order, so
+  a machine changes place only when its load crosses another's, and then by
+  one slot of the hump. Points do not animate between orders.
+- **Reduced motion.** Nothing animates in the strip in any case; under
+  `prefers-reduced-motion` the loading skeleton's pulse stops too.
+- **Hidden pages.** While the page is hidden (`document.visibilityState`)
+  frames are still recorded but nothing is redrawn and nothing is re-read;
+  the strip is redrawn once when the page shows again.
+- **Budget.** With the strip live and the dialog closed, the page's
+  main-thread time stays under **2 % of one core** on a laptop-class CPU at
+  real-time speed. `webui/app/scripts/measure-fleet-pulse-cpu.mjs` measures
+  it with the Chrome DevTools Protocol's Performance metrics (TaskDuration,
+  ScriptDuration, LayoutDuration, `RecalcStyleDuration`) over 60 s, against a
+  production Storybook build, comparing the sidebar with the strip live
+  (`components-fleetpulse--perf-live`) and still
+  (`components-fleetpulse--perf-still`), and fails above the budget.
+  Measured 2026-11-24 over 60 s on the development machine (a laptop-class
+  x86-64 CPU under other load), with the simulated busy fleet at 1×: the
+  still sidebar 0.50 ms/s of main-thread tasks (0.05 % of a core), the live
+  one 2.66 ms/s (script 1.39, layout 0.10, style 0.13 ms/s): **0.27 % of a
+  core**, the strip adding 0.22 %. These numbers come from the Storybook
+  development server, which adds its own module and HMR work, so they
+  overstate a production page; the production Storybook build could not be
+  made on that machine because it records the stories' session fixtures,
+  which needs a native build the machine's disk did not allow.
+- **Stand-in.** Storybook drives the strip with a simulated fleet
+  (`webui/app/src/stand-ins/fleet-sim.ts`) through the same service
+  interface the SSE feeds, so the ViewModel's real update path runs:
+  sessions arrive as a Poisson process, work, ask for input with a constant
+  hazard and finish; the operator answers after a log-normal time (or not,
+  while away); the burn follows the working sessions with noise and bursts;
+  each machine's CPU follows its sessions with slow noise, past saturation
+  as CPU pressure; a machine drops offline now and then and comes back. It
+  is seeded, so captures repeat, and runs at 1× or 10× in four scenarios
+  (calm, busy, overloaded, operator away):
+  `components-fleetpulse--sidebar-simulated`.
 
 ### The dialog
 
