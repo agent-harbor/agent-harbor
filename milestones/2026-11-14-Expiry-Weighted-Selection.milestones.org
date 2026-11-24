@@ -2954,13 +2954,13 @@
       status: passed
       allowed_mocks: none
       falsifying_mutation: M1a, map OpenAI input to prompt_tokens (cache included): red; M1b, add reasoning tokens to output: red; M1c, drop the untiered cache_creation_input_tokens fallback to cache_write_5m: red
-      vacuity_guard: every one of the six types is non-zero in at least one dialect, and cache_read is non-zero for both Anthropic and OpenAI
+      vacuity_guard: every one of the six types is non-zero in at least one dialect, and cache_read is non-zero for both Anthropic and OpenAI; an Anthropic write with no tier split is a fixture of its own (the S1 review found M1c survived the tiered fixture alone)
     - test_name: test_usage_coverage_reported_estimated_absent
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
-      description: RUM-T-2 (S1): a complete stream counts reported; a stream cut before its final usage counts estimated and adds message_start's counts but no estimated output; a 429 and a 200 body with no usage count absent and add no tokens.
+      description: RUM-T-2 (S1): a complete stream counts reported; a stream cut before its final usage counts estimated and adds message_start's counts but no estimated output; a 429, a 500 whose body carries usage and a 200 body with no usage count absent and add no tokens; a Gemini stream whose last chunk has no finishReason is estimated with its wire counts, the same stream ended is reported.
       status: passed
       allowed_mocks: none
-      falsifying_mutation: M2a, add the stream's estimated output to output: red; M2b, count a 429 as reported: red
+      falsifying_mutation: M2a, add the stream's estimated output to output: red; M2b, drop the non-2xx check: red; M2c, read only stream_usage for a cut (no Gemini rule): red
       vacuity_guard: the cut stream streamed enough text that the estimate is non-zero and larger than message_start's output
     - test_name: test_usage_model_label_is_bounded_and_account_joins
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
@@ -2975,6 +2975,34 @@
       status: passed
       allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs (no call to a real provider)
       falsifying_mutation: M6, propagate the parse error to the exchange (or skip the relay on it): red; M6b, drop the record_replayed_fault call: red
+    - test_name: test_usage_switch_counts_the_fault_on_the_account_it_was_sent_on
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: S1 review fix (RUM-AREQ2, each under its own account): through the real serve-remote binary, an organization refusal on account-A switches the session to account-B, which answers; the refused attempt is account-A's absent exchange and account-B has none.
+      status: passed
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
+      falsifying_mutation: M6c, resolve the attempt's account after the replay decision (the switch): red
+      vacuity_guard: the request is answered 200 and counted reported on account-B, so the switch happened
+    - test_name: test_usage_non_inference_faults_are_not_exchanges
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: S1 review fix: a count_tokens request whose 401 is detoured adds no exchange, as its answer adds none (only inference requests are exchanges, as for the usage record).
+      status: passed
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
+      falsifying_mutation: M6d, drop the inference guard of the replay loop's hook call: red
+      vacuity_guard: the simulator saw both accounts asked, so the 401 was detoured
+    - test_name: a_local_answer_is_marked_and_an_upstream_one_is_not
+      file: crates/llm-api-proxy/src/mitm.rs
+      description: S1 review fix (manager, 2026-11-24): a switch's local answer is marked, so its capture's local_answer is set and the usage metrics skip it (the fault it replaced is counted under the old account); a response from upstream is not marked.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M6e, never set the mark in LocalAnswer::into_response: red
+      vacuity_guard: the unmarked response is checked in the same test
+    - test_name: the_usage_feed_record_ignores_local_answer
+      file: crates/llm-api-proxy/src/mitm.rs
+      description: S1 review fix: the usage feed reads MitmCapture, and its record for an exchange is byte-for-byte the same whether local_answer is set or not.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M6f, make the feed record depend on local_answer: red
+      vacuity_guard: the feed record does change with the capture's origin host (its receipt time, the clock's, is set aside)
       vacuity_guard: the well-formed exchange is seen on /metrics with non-zero tokens in the same run
     - test_name: test_usage_exposition_passes_promtool
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
@@ -2982,7 +3010,7 @@
       status: passed
       allowed_mocks: none
       falsifying_mutation: M7, render one usage family without its # TYPE line: red
-      vacuity_guard: the test fails, not skips, when promtool is missing from the dev shell; both expositions name every usage family
+      vacuity_guard: the test fails, not skips, when promtool is missing from the dev shell; both expositions name every usage family. promtool 3.11.3 accepts an exposition with no # TYPE line (found by the S1 review), so M7 is caught by the test's own check of each # TYPE line
     - test_name: test_usage_list_price_dollars_match_request_cost
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
       description: RUM-T-3 (S2): for one exchange per dialect the dollar counter equals request_cost(...).api_equivalent of the same usage and day, with source="price_table"; an unknown model raises usage_unpriced_exchanges_total and not the dollars; a usage.cost is counted verbatim with source="provider_reported".
@@ -3031,7 +3059,19 @@
       only, as =reported_cost_usd= does; xAI's =cost_in_usd_ticks= is not read. RUM-Q2 (other entry points):
       =serve-remote= only, as the spec's "Where it is produced" says until the owner confirms. RUM-Q3: answered
       by S1.
-    - *Honest limits.* Proxy-hosted traffic only; a stream cut before any usage event, or an OpenAI stream cut
+    - *The S1 review (independent agent, 2026-11-24).* 10 of the 12 listed mutations red; M1c and M2b survived
+      (no untiered-write fixture, no non-2xx-with-usage fixture), now red with the fixtures added to RUM-T-1 and
+      RUM-T-2. Its probes found three defects, fixed in the review-fix commit: a fault the replay decision answered
+      by switching the session was counted under the new account (the attempt's account is now read before the
+      decision, =UpstreamRequestHooks::attempt_account=); a non-inference request's fault (=count_tokens=) was
+      counted (the hook call is now guarded as =publish_usage= is); a cut Gemini stream counted =reported=
+      (=stream_usage= knows only Anthropic's stream; a Gemini answer whose last chunk has no =finishReason= is now
+      =estimated=). The switch's locally synthesized answer was counted as an exchange of the new account; it is
+      now marked (=MitmCapture::local_answer=, the manager's decision of 2026-11-24) and skipped. ah-status-row's
+      M2e (the usage feed) is not pushed and its working tree does not touch =MitmCapture= or the replay loop.
+    - *Honest limits.* The Codex overload retries (=send_upstream_absorbing_overload=) are upstream responses
+      the metrics do not count (issues/2026-11-24-the-remote-proxy-usage-metrics-do-not-count-the-codex-overload-retries.org;
+      the manager kept that loop out of EWS12). Proxy-hosted traffic only; a stream cut before any usage event, or an OpenAI stream cut
       before =response.completed=, carries no usage object and counts =absent=. Counters restart at 0 with the
       proxy.
     - *Deploy.* No configuration and no new endpoint: the families appear on =/metrics= of =serve-remote= with the

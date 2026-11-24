@@ -3703,8 +3703,18 @@ impl ConnectionInjection {
         }
     }
 
+    /// The account an attempt is presented as: a detour's, else the
+    /// session's bound one now.
+    fn attempt_identity(&self, detour: Option<&str>) -> crate::mitm::AttemptAccount {
+        let credential = self.attempt_credential(detour);
+        crate::mitm::AttemptAccount {
+            agent: credential.agent().cli_arg().to_string(),
+            account: credential.account_name().to_string(),
+        }
+    }
+
     /// Count one upstream response in the usage metrics (EWS12), under the
-    /// account its attempt was presented as, like the cold-cache ledger.
+    /// account `attempt` was sent on.
     fn record_usage_metrics(
         &self,
         origin_host: &str,
@@ -3712,12 +3722,11 @@ impl ConnectionInjection {
         status: u16,
         request_body: &[u8],
         response_body: &[u8],
-        detour: Option<&str>,
+        attempt: &crate::mitm::AttemptAccount,
     ) {
-        let credential = self.attempt_credential(detour);
         self.accounts.usage_metrics.record(&super::usage_metrics::UsageExchange {
-            agent: credential.agent().cli_arg(),
-            account: credential.account_name(),
+            agent: &attempt.agent,
+            account: &attempt.account,
             origin_host,
             path: path.split(['?', '#']).next().unwrap_or(""),
             status,
@@ -4858,9 +4867,16 @@ impl UpstreamRequestHooks for ConnectionInjection {
         path: &str,
         status: u16,
         request_body: &[u8],
-        detour: Option<&str>,
+        attempt: Option<&crate::mitm::AttemptAccount>,
     ) {
-        self.record_usage_metrics(origin_host, path, status, request_body, &[], detour);
+        // The attempt's account was read before the decision; a decision that
+        // switched the session must not move the fault to the new account.
+        let attempt = attempt.cloned().unwrap_or_else(|| self.attempt_identity(None));
+        self.record_usage_metrics(origin_host, path, status, request_body, &[], &attempt);
+    }
+
+    fn attempt_account(&self, detour: Option<&str>) -> Option<crate::mitm::AttemptAccount> {
+        Some(self.attempt_identity(detour))
     }
 
     /// The exchange is logged against the account its last attempt was
@@ -4882,14 +4898,18 @@ impl UpstreamRequestHooks for ConnectionInjection {
         detour: Option<&str>,
     ) {
         self.record_cold_cache(capture, request_body, response_body, detour);
-        self.record_usage_metrics(
-            capture.origin_host.as_str(),
-            &capture.path,
-            capture.status,
-            request_body,
-            response_body,
-            detour,
-        );
+        // A proxy-made answer (a switch's local answer) is not an upstream
+        // response: the fault it replaced was counted by the replay loop.
+        if !capture.local_answer {
+            self.record_usage_metrics(
+                capture.origin_host.as_str(),
+                &capture.path,
+                capture.status,
+                request_body,
+                response_body,
+                &self.attempt_identity(detour),
+            );
+        }
         let sink = self.accounts.usage.get();
         let holder = self.accounts.context.get();
         if sink.is_none() && holder.is_none() {

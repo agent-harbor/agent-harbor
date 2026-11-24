@@ -154,7 +154,9 @@ fn dialect_fixtures() -> Vec<(&'static str, &'static str, &'static str, String, 
             "cloudcode-pa.googleapis.com",
             "/v1internal:generateContent",
             r#"{"model":"gemini-2.5-pro"}"#.to_string(),
-            serde_json::json!({"response": {"usageMetadata": {
+            serde_json::json!({"response": {
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {
                 "promptTokenCount": 700, "cachedContentTokenCount": 400,
                 "candidatesTokenCount": 60, "thoughtsTokenCount": 40}}})
             .to_string(),
@@ -264,6 +266,23 @@ fn test_usage_tokens_by_type_per_dialect() {
                 ("account-D".to_string(), 40.0),
             ]),
         format!("reasoning: {reasoning:?}"),
+    );
+
+    // An Anthropic write reported with no tier split is a 5-minute write
+    // (the API's default lifetime); no 1-hour type is exported for it.
+    let untiered = UsageCounters::default();
+    untiered.record(&exchange(
+        "account-E",
+        "api.anthropic.com",
+        "/v1/messages",
+        200,
+        br#"{"model":"claude-sonnet-4-5"}"#,
+        br#"{"usage":{"input_tokens":10,"cache_creation_input_tokens":500,"output_tokens":1}}"#,
+    ));
+    let found = tokens_of(&render(&untiered), "account-E");
+    log.check(
+        found.get("cache_write_5m") == Some(&500.0) && !found.contains_key("cache_write_1h"),
+        format!("an untiered write is cache_write_5m: {found:?}"),
     );
 
     // The same underlying request (100 new tokens, 2000 read from the cache)
@@ -417,6 +436,72 @@ fn test_usage_coverage_reported_estimated_absent() {
     log.check(
         tokens_of(&text, "account-C").is_empty() && tokens_of(&text, "account-D").is_empty(),
         "absent exchanges add no token",
+    );
+
+    // A non-2xx answer is absent even when its body carries a usage object.
+    let error = UsageCounters::default();
+    error.record(&exchange(
+        "account-E",
+        host,
+        path,
+        500,
+        request,
+        br#"{"type":"error","usage":{"input_tokens":10,"output_tokens":1}}"#,
+    ));
+    let text = render(&error);
+    log.check(
+        total(&text, EXCHANGES, &[("usage", "absent")]) == 1.0
+            && tokens_of(&text, "account-E").is_empty(),
+        format!("a 500 with usage is absent with no token: {text}"),
+    );
+
+    // Gemini: a stream whose last chunk names no finishReason was cut, and is
+    // estimated with its wire counts; the same stream ended is reported.
+    let chunk = |text: &str, output: u64, finish: bool| {
+        let mut candidate = serde_json::json!({"content": {"parts": [{"text": text}]}});
+        if finish {
+            candidate["finishReason"] = "STOP".into();
+        }
+        format!(
+            "data: {}\n\n",
+            serde_json::json!({"response": {"candidates": [candidate],
+                "usageMetadata": {"promptTokenCount": 700, "candidatesTokenCount": output}}})
+        )
+    };
+    let gemini_cut = format!("{}{}", chunk("hel", 1, false), chunk("lo", 2, false));
+    let gemini_done = format!("{}{}", chunk("hel", 1, false), chunk("lo", 3, true));
+    let gemini = UsageCounters::default();
+    for (account, body) in [("account-F", &gemini_cut), ("account-G", &gemini_done)] {
+        gemini.record(&exchange(
+            account,
+            "cloudcode-pa.googleapis.com",
+            "/v1internal:streamGenerateContent",
+            200,
+            br#"{"model":"gemini-2.5-pro"}"#,
+            body.as_bytes(),
+        ));
+    }
+    let text = render(&gemini);
+    log.line(&text);
+    log.check(
+        total(
+            &text,
+            EXCHANGES,
+            &[("account", "account-F"), ("usage", "estimated")],
+        ) == 1.0
+            && total(
+                &text,
+                EXCHANGES,
+                &[("account", "account-G"), ("usage", "reported")],
+            ) == 1.0,
+        format!(
+            "a cut Gemini stream is estimated, an ended one reported: {:?}",
+            samples(&text, EXCHANGES)
+        ),
+    );
+    log.check(
+        tokens_of(&text, "account-F").get("output") == Some(&2.0),
+        "the cut Gemini stream adds the counts it carried",
     );
 }
 
@@ -1264,4 +1349,186 @@ async fn test_usage_counting_never_changes_the_relayed_response() {
             );
         }
     }
+}
+
+/// A refusal of the organization's OAuth, the answer that makes the proxy
+/// mark the account and switch the session (decision Q95).
+fn organization_refusal_body() -> Vec<u8> {
+    serde_json::json!({"type": "error", "error": {"type": "permission_error",
+        "message": "OAuth authentication is currently not allowed for this organization."}})
+    .to_string()
+    .into_bytes()
+}
+
+/// A proxy over `responder` with Claude accounts `account-A` (the default)
+/// and `account-B`, and the admin token for its `/metrics`.
+async fn two_account_proxy(
+    log: &mut TestLog,
+    work: &std::path::Path,
+    responder: Responder,
+    name: &str,
+) -> (ProxyProcess, String, ProviderSim, ProxySetup) {
+    let provider = ProviderSim::start_with(work, responder).await;
+    let mut setup = ProxySetup::bare(work).with_provider(&provider);
+    for name in ["account-A", "account-B"] {
+        setup
+            .add_account(
+                ah_credentials::AgentSoftware::Claude,
+                name,
+                serde_json::json!({ "ANTHROPIC_API_KEY": key_of(name) }),
+            )
+            .await;
+    }
+    setup.set_default_account("claude", "account-A");
+    let hashes = work.join("admin-token-hashes");
+    std::fs::write(
+        &hashes,
+        format!(
+            "# throwaway admin token\n{} ops\n",
+            DeviceToken::new(ADMIN_TOKEN).sha256_hex()
+        ),
+    )
+    .expect("write admin hashes");
+    setup.extra_args.extend([
+        "--admin-auth".to_string(),
+        format!("token-hashes:{}", hashes.display()),
+    ]);
+    let proxy = setup.start(log, name).await;
+    let ca_pem = setup.ca_pem();
+    (proxy, ca_pem, provider, setup)
+}
+
+/// Open a capture session and send one request to `path`; the session's
+/// proxy authorization.
+async fn send_one(
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+    session_id: &str,
+    path: &str,
+) -> HttpResponse {
+    let opened = open_capture_session(
+        proxy.addr(),
+        ca_pem,
+        VALID_TOKEN,
+        &serde_json::json!({ "ah_session_id": session_id, "agent": "claude" }),
+    )
+    .await;
+    assert_eq!(opened.status, 201, "{}", opened.body_text());
+    let session = basic(&capture_session_id(&opened), VALID_TOKEN);
+    fetch(
+        proxy.addr(),
+        ca_pem,
+        &post(
+            &format!("/p/{PROVIDER_HOST}{path}"),
+            Some(&session),
+            r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+    )
+    .await
+}
+
+/// RUM-AREQ2 ("each under its own account"), through the real binary: an
+/// organization refusal switches the session to account-B, which answers;
+/// the refused attempt was sent on account-A and is account-A's absent
+/// exchange, though the session's account changed before it was counted.
+#[tokio::test]
+async fn test_usage_switch_counts_the_fault_on_the_account_it_was_sent_on() {
+    let mut log = TestLog::new("test_usage_switch_counts_the_fault_on_the_account_it_was_sent_on");
+    let work = tempfile::tempdir().expect("tempdir");
+    let refused = key_of("account-A");
+    let usage = br#"{"id":"msg_1","usage":{"input_tokens":12,"output_tokens":7}}"#.to_vec();
+    let responder: Responder = Arc::new(move |request: &ObservedRequest| {
+        if request.header_values("x-api-key").concat() == refused {
+            SimResponse {
+                status: 403,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: organization_refusal_body(),
+            }
+        } else {
+            SimResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: usage.clone(),
+            }
+        }
+    });
+    let (proxy, ca_pem, _provider, _setup) =
+        two_account_proxy(&mut log, work.path(), responder, "usage-switch").await;
+    let answer = send_one(&proxy, &ca_pem, "usage-switch", "/v1/messages").await;
+    log.line(format!("answer: {} {}", answer.status, answer.body_text()));
+    let mut text = String::new();
+    for _ in 0..50 {
+        text = scrape(&proxy, &ca_pem).await;
+        if total(&text, EXCHANGES, &[]) >= 2.0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let all = samples(&text, EXCHANGES);
+    // Vacuity guard: the session did switch (account-B served the request).
+    log.check(
+        answer.status == 200
+            && total(
+                &text,
+                EXCHANGES,
+                &[("account", "account-B"), ("usage", "reported")],
+            ) == 1.0,
+        format!("the switched request is account-B's: {all:?}"),
+    );
+    log.check(
+        total(
+            &text,
+            EXCHANGES,
+            &[("account", "account-A"), ("usage", "absent")],
+        ) == 1.0
+            && total(
+                &text,
+                EXCHANGES,
+                &[("account", "account-B"), ("usage", "absent")],
+            ) == 0.0,
+        format!("the refused attempt is account-A's: {all:?}"),
+    );
+}
+
+/// A request that is not inference (`count_tokens`) is no exchange of the
+/// usage families: its answer is not counted, so its replayed fault is not
+/// either, or the coverage share would fall for no lost usage.
+#[tokio::test]
+async fn test_usage_non_inference_faults_are_not_exchanges() {
+    let mut log = TestLog::new("test_usage_non_inference_faults_are_not_exchanges");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script: Script = Arc::default();
+    script
+        .lock()
+        .expect("script")
+        .insert(key_of("account-A"), (1, br#"{"input_tokens":12}"#.to_vec()));
+    script
+        .lock()
+        .expect("script")
+        .insert(key_of("account-B"), (0, br#"{"input_tokens":12}"#.to_vec()));
+    let (proxy, ca_pem, mut provider, _setup) = two_account_proxy(
+        &mut log,
+        work.path(),
+        scripted_provider_responder(script.clone()),
+        "usage-count-tokens",
+    )
+    .await;
+    let answer = send_one(&proxy, &ca_pem, "usage-count", "/v1/messages/count_tokens").await;
+    log.line(format!("answer: {} {}", answer.status, answer.body_text()));
+    // Vacuity guard: the 401 was replayed (both accounts were asked).
+    let asked: Vec<String> = provider
+        .drain()
+        .iter()
+        .map(|request| request.header_values("x-api-key").concat())
+        .collect();
+    log.check(
+        asked.len() == 2,
+        format!("the count_tokens 401 was detoured: {asked:?}"),
+    );
+    let text = scrape(&proxy, &ca_pem).await;
+    let all = samples(&text, EXCHANGES);
+    log.check(
+        all.is_empty(),
+        format!("no exchange for count_tokens: {all:?}"),
+    );
 }

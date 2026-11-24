@@ -360,8 +360,9 @@ impl UsageObservation {
         let Some(raw) = ah_llm_cost::response_usage(exchange.response_body) else {
             return absent;
         };
+        let dialect = UsageDialect::from_path(exchange.path);
         let usage = ah_llm_cost::normalize_usage_as_reported(
-            UsageDialect::from_path(exchange.path),
+            dialect,
             &raw,
             TokenUsageSource::ProxyResponse,
         );
@@ -369,8 +370,12 @@ impl UsageObservation {
         if tokens.is_empty() {
             return absent;
         }
+        // `stream_usage` knows Anthropic's stream; a Gemini answer says it
+        // ended by a candidate's `finishReason` in its last chunk.
         let cut = ah_llm_cost::live_usage::stream_usage(exchange.response_body)
-            .is_some_and(|(_, estimated)| estimated);
+            .is_some_and(|(_, estimated)| estimated)
+            || (dialect == UsageDialect::GeminiGenerateContent
+                && gemini_answer_cut(exchange.response_body));
         Self {
             series,
             coverage: if cut {
@@ -383,6 +388,39 @@ impl UsageObservation {
             price: price_of(&model, &usage, day),
         }
     }
+}
+
+/// Whether a Gemini answer (a document, a JSON array of chunks, or an SSE
+/// stream of them, each possibly in the Cloud Code `response` envelope) was
+/// cut before its end: its last chunk has no candidate with a `finishReason`
+/// (<https://ai.google.dev/api/generate-content#v1beta.GenerateContentResponse>),
+/// and it is not a prompt the API blocked (`promptFeedback.blockReason`,
+/// which ends the answer with no candidate).
+fn gemini_answer_cut(body: &[u8]) -> bool {
+    let chunks: Vec<serde_json::Value> = match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Array(items)) => items,
+        Ok(document) => vec![document],
+        Err(_) => String::from_utf8_lossy(body)
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("data:"))
+            .map(str::trim)
+            .filter(|data| !data.is_empty() && *data != "[DONE]")
+            .filter_map(|data| serde_json::from_str(data).ok())
+            .collect(),
+    };
+    let Some(last) = chunks.last() else {
+        return false;
+    };
+    let last = last.get("response").unwrap_or(last);
+    if last.pointer("/promptFeedback/blockReason").is_some() {
+        return false;
+    }
+    !last
+        .get("candidates")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|candidates| {
+            candidates.iter().any(|candidate| candidate.get("finishReason").is_some())
+        })
 }
 
 /// The list price of `usage` reported for `model` on `day`, by the session

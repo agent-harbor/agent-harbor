@@ -2072,6 +2072,7 @@ mod tests {
                 ..Default::default()
             },
             usage_headers: Default::default(),
+            local_answer: false,
         };
         counters.record_exchange(&capture(200, 10));
         counters.record_exchange(&capture(429, 30));

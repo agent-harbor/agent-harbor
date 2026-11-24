@@ -120,6 +120,13 @@ outside `UsageBreakdown` and outside this spec.
   proxy estimated from streamed text, LRC-AREQ1, is **not**; only wire-reported numbers are counted), or
   `absent` (a non-2xx answer, or a body with no usage object). One upstream response is one exchange; a request
   retried on another account is two exchanges, each under its own account, because each consumed upstream usage.
+  The account is the one the attempt was sent on, even when the answer to it switched the session to another.
+  Only inference requests are exchanges, as for the usage record (LRC-AREQ1): a `count_tokens` call is none,
+  replayed or not. An answer the proxy makes itself in place of an upstream fault (a switch's local answer) is
+  not an upstream response and is not counted; the fault it replaced is. A Gemini answer whose last chunk has no
+  candidate with a `finishReason` was cut, and is `estimated` like a cut Anthropic stream. _Not yet counted:_ the
+  Codex overload retries (`send_upstream_absorbing_overload`) are upstream responses the proxy does not count
+  (issues/2026-11-24-the-remote-proxy-usage-metrics-do-not-count-the-codex-overload-retries.org).
 - _Measure_: [RUM-T-2](#rum-tests): a cut stream counts `estimated` and adds no estimated output; a 429 counts
   `absent`.
 - _Rationale_: a total shown without its coverage is a guess; the dashboard shows the share beside every
@@ -180,7 +187,7 @@ outside `UsageBreakdown` and outside this spec.
 - _Outcome_: `account` is the raw account name, written with the same label value the existing
   `ah_llm_proxy_account_*` families use, so the usage series join to them on `account`. (`hash_account_names` is only
   the OTel `[telemetry.otel]` switch, one span attribute; `serve-remote` has no metrics hash setting, and this spec
-  adds none.) `model` is the served model id from a closed allow-list: every model id of the builtin price
+  adds none.) `model` is the model id the request names (the one the price lookup uses) from a closed allow-list: every model id of the builtin price
   table, each allowed only on accounts of its own provider's section (`anthropic`, `openai`, `google`), with
   `other` for every other string and for an id served on an account of another provider, because a client
   chooses its model string (the price lookup uses the real id; only the label is bucketed). `agent` and
@@ -255,7 +262,7 @@ Each is seen failing against a deliberate break, then passing.
 | RUM-T-4 | A response with the API-key limit headers sets the three gauges; a subscription response sets none. Break: drop the reset conversion.                                                                                                                                                |
 | RUM-T-5 | A thousand model strings add one `other` series; every `account` value equals the one the `ah_llm_proxy_account_*` series carry; no label is a session, request or device id. Break: label by the raw model string.                                                                  |
 | RUM-T-6 | A body that fails to parse does not change the relayed response, and counts `absent` (RUM-INV1). Break: propagate the parse error.                                                                                                                                                   |
-| RUM-T-7 | A real `promtool check metrics` accepts the rendered exposition, including empty families. Break: a family without its `# TYPE` line.                                                                                                                                                |
+| RUM-T-7 | A real `promtool check metrics` accepts the rendered exposition, including empty families, and every family has its `# TYPE` line. Break: a family without its `# TYPE` line (promtool 3.11 accepts that, so the test checks the line itself).                                       |
 | RUM-T-8 | Right after start, before any exchange, `usage_unpriced_exchanges_total` and the `provider_reported` dollar series exist at 0 for every known account and allow-listed model; one unpriced exchange then reads as an increase of 1. Break: create the series at the first increment. |
 
 <a id="rum-open"></a>
