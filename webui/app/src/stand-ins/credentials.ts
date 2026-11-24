@@ -2,8 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Stand-in services for the Credentials & Sessions page (WTA-AREQ10), and the
- * credential fixtures the CredentialsManager component stories show: a shared
+ * Stand-in services for the Credentials & Sessions page (WTA-AREQ10): a shared
  * Claude token (healthy, one TOTP factor) and a rotating Codex token (one
  * executor near expiry, one invalidated, a migratable browser session).
  * Actions answer as the daemon does and re-reads return the same lineages;

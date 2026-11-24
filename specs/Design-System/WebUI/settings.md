@@ -416,10 +416,8 @@ Route `routes/portal/account-limits.tsx`, page View
 `pages/account-limits/AccountLimitsPageView.tsx` over
 `createAccountLimitsPageVM`, component
 `components/portal/AccountLimitsDashboard.tsx`. Stories: `Pages/Account
-Limits` (`pages-account-limits--live`, `--polling`, `--focused-account`,
-`--sign-in-required`, `--unreadable`), in the portal frame over the stand-in
-daemon (`stand-ins/account-limits.ts`); the further states proposed in §9
-are still to add.
+Limits`, in the portal frame over the stand-in daemon
+(`stand-ins/account-limits.ts`): the states listed in §9.
 
 - **SET-80 Header.** "Account limits" `h1` + description (SET-2), then the
   view line (`role="status"`): "Fleet view from hub hub-a · live" as a quiet
@@ -662,17 +660,17 @@ production hard-coding):
 ### `states-account-limits`
 
 `Pages/Account Limits` renders the production page View in the portal frame
-over the stand-in daemon: `pages-account-limits--live` (two accounts),
-`--polling`, `--focused-account`, `--sign-in-required` and `--unreadable`
-(the loading placeholder shows until the first list). Still to add, as
-stand-in options (more accounts, stream events): `--populated`
-(8–12 accounts, mixed providers and
-severities), `--loading`, `--error`, `--sign-in-required`, `--empty`,
-`--local-fallback` (warning view banner), `--refreshing` (two rows
-"Refreshing…", a Refresh-all summary), `--row-expanded` (detail open,
-credential expiry warning), `--by-provider` (grouped tables), `--filtered`,
-`--guidance-row`, `--many-accounts` (30 rows, scroll). Capture `--populated`
-and `--row-expanded` at all four sizes; the rest at 1280; both themes.
+over the stand-in daemon (`stand-ins/account-limits.ts`; `standInAccounts(n)`
+builds `n` accounts across Claude, Codex and Gemini with mixed severities):
+`pages-account-limits--live` (two accounts), `--populated` (ten accounts),
+`--loading`, `--unreadable` (the error banner), `--sign-in-required`,
+`--empty`, `--local-fallback` (the warning view line), `--refreshing` (two
+rows "Refreshing…", then Refresh all and its summary), `--row-expanded`
+(detail open, a credential expiring within the hour), `--by-provider` (the
+saved provider order), `--filtered` (limited accounts), `--guidance-row` (a
+refused credential's re-authenticate row), `--many-accounts` (30 rows,
+scroll), `--polling` and `--focused-account`. Capture `--populated` and
+`--row-expanded` at all four sizes; the rest at 1280; both themes.
 
 ### `components` and `themes`
 

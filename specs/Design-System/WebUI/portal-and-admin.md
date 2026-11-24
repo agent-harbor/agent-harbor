@@ -16,7 +16,7 @@ Surfaces (code checked 2026-11-21):
 | ----------------------------- | ----------------------------------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | Portal shell                  | `routes/portal.tsx`, `lib/nav-registry.ts`                              | `/portal/*`                                 | `Pages/Portal` (`pages-portal--*`)                                                                                               |
 | API keys                      | `PortalApiKeysPageView` (`PortalApiKeyManager`)                         | `/portal/api-keys`                          | `Pages/Portal` (`api-keys`)                                                                                                      |
-| Credentials & sessions        | `CredentialsPageView` (`pages/credentials/`, `CredentialsManager`)      | `/portal/credentials`                       | `Pages/Credentials` (`pages-credentials--*`); `Components/Portal/CredentialsManager`                                             |
+| Credentials & sessions        | `CredentialsPageView` (`pages/credentials/`, `CredentialsManager`)      | `/portal/credentials`                       | `Pages/Credentials` (`pages-credentials--*`)                                                                                     |
 | Fleet dashboard               | `components/admin/FleetDashboard`                                       | not routed                                  | `Admin/FleetDashboard`                                                                                                           |
 | Admin shell                   | `routes/admin.tsx` (hosted only)                                        | `/admin/*`                                  | `Pages/Admin` (`pages-admin--*`)                                                                                                 |
 | Marketplace (OSS framework)   | `MarketplaceFramework`                                                  | `/marketplace` (tab), `/portal/marketplace` | `Components/Marketplace/MarketplaceFramework`                                                                                    |
@@ -162,13 +162,14 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   error banner with dismiss (SET-8). The spec's per-key plan, rate limit and
   7-day usage columns are not built (audit only).
 
-### 2.3 Credentials & sessions (`Pages/Credentials`, `Components/Portal/CredentialsManager`)
+### 2.3 Credentials & sessions (`Pages/Credentials`)
 
 The page is `CredentialsPageView` over `createCredentialsPageVM`
-(`pages/credentials/`); its stories (`Default`, `Empty`, `SignInRequired`,
-`AddAccount`) run in the portal frame over the stand-in daemon
-(`stand-ins/credentials.ts`), whose credentials the component stories show
-too.
+(`pages/credentials/`); its stories (`Default`, `Empty`, `NeedsAttention`,
+`SignInRequired`, `AddAccount`, `TwoFactorTab`, `BrowserSessionsTab`) run in
+the portal frame over the stand-in daemon (`stand-ins/credentials.ts`). They
+replace the former `Components/Portal/CredentialsManager` stories, which
+passed the component hand-written props.
 
 - **PORT-20 Header.** Title "Credentials & sessions" (sans, per SET-2 level
   of a section) and description; the view tabs Credentials / 2FA Factors /
@@ -373,16 +374,16 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 
 ### `states-portal`
 
-| Story id                                                | Sizes                 | Notes |
-| ------------------------------------------------------- | --------------------- | ----- |
-| `pages-portal--api-keys`                                | 900, 1280, 1600, 1920 |       |
-| `components-portal-credentialsmanager--default`         | 900, 1280             |       |
-| `components-portal-credentialsmanager--empty`           | 1280                  |       |
-| `components-portal-credentialsmanager--needs-attention` | 1280                  |       |
-| `admin-fleetdashboard--healthy-fleet`                   | 900, 1280, 1920       |       |
-| `admin-fleetdashboard--partially-offline`               | 1280                  |       |
-| `admin-fleetdashboard--syncing`                         | 1280                  |       |
-| `admin-fleetdashboard--single-host`                     | 1280                  |       |
+| Story id                                  | Sizes                 | Notes |
+| ----------------------------------------- | --------------------- | ----- |
+| `pages-portal--api-keys`                  | 900, 1280, 1600, 1920 |       |
+| `pages-credentials--default`              | 900, 1280             |       |
+| `pages-credentials--empty`                | 1280                  |       |
+| `pages-credentials--needs-attention`      | 1280                  |       |
+| `admin-fleetdashboard--healthy-fleet`     | 900, 1280, 1920       |       |
+| `admin-fleetdashboard--partially-offline` | 1280                  |       |
+| `admin-fleetdashboard--syncing`           | 1280                  |       |
+| `admin-fleetdashboard--single-host`       | 1280                  |       |
 
 ### `states-marketplace`
 
@@ -409,8 +410,6 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
   `pages-portal--api-keys-create-modal-open` (play clicks "Create key"),
   `--key-created-modal` (stand-in create response), `--revoke-modal-open`
   (play clicks Revoke on the first active key);
-- `components-portal-credentialsmanager--two-factor-tab` and
-  `--browser-sessions-tab` (play clicks the tab), `--sign-in-required`;
 - `components-marketplace-marketplaceframework--catalog-error` and
   `--capability-approval-open` (once PORT-62 exists);
 - (Done 2026-11-24: `Pages/Marketplace` renders `MarketplacePageView` over
@@ -421,7 +420,7 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 
 ### `secondary-pages`
 
-`pages-portal--api-keys`, `components-portal-credentialsmanager--needs-attention`,
+`pages-portal--api-keys`, `pages-credentials--needs-attention`,
 `components-marketplace-marketplaceframework--with-installed` and
 `admin-fleetdashboard--healthy-fleet` at 1280 and 1600, both themes, beside
 `pages-settings--default`, the account-limits story and
