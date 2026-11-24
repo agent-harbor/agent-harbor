@@ -18,6 +18,7 @@ import { AuditLogsPageView } from '../../pages/admin/AuditLogsPageView';
 import { CustomerDetailPageView } from '../../pages/admin/CustomerDetailPageView';
 import { CustomersPageView } from '../../pages/admin/CustomersPageView';
 import { ExecutorFleetPageView } from '../../pages/admin/ExecutorFleetPageView';
+import { RevenuePageView } from '../../pages/admin/RevenuePageView';
 import { TenantsPageView } from '../../pages/admin/TenantsPageView';
 import { standInServices } from '../../stand-ins';
 import { createStandInAdminApi, createStandInAdminPlatformApi } from '../../stand-ins/admin';
@@ -87,6 +88,15 @@ export const ExecutorFleet: Story = {
   render: () => (
     <AdminPageLayout activeNav="Executors">
       <ExecutorFleetPageView api={standInServices(createStandInAdminPlatformApi())} />
+    </AdminPageLayout>
+  ),
+};
+
+/** The revenue dashboard: the four customers' seats and executor spend. */
+export const Revenue: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Revenue">
+      <RevenuePageView api={standInServices(createStandInAdminPlatformApi())} />
     </AdminPageLayout>
   ),
 };
