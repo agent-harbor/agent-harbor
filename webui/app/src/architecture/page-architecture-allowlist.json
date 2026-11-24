@@ -16,7 +16,6 @@
     "routes/auth/password.tsx",
     "routes/auth/reset-password.tsx",
     "routes/auth/signup.tsx",
-    "routes/onboarding.tsx",
     "routes/portal/account-limits.tsx",
     "routes/portal/billing.tsx",
     "routes/portal/credentials.tsx",
