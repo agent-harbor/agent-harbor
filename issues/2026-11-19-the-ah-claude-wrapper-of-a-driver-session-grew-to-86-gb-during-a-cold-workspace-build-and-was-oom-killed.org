@@ -1,0 +1,129 @@
+#+TITLE: The =ah claude= wrapper of a driver session grew to 86 GB during a cold workspace build and was OOM-killed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: nixos-ci-bare-002, session sup-core (Agent Session Supervision M3), =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host= started by =ai= (ah-lite)
+  :area: ah CLI launch wrapper (the outer =ah claude= process of =ai --ah-lite=), session recorder or Git baseline of a workspace of many repositories
+  :severity: high (the kernel OOM killer ended a driver session; a growth of this rate would take down any host)
+  :END:
+
+* Observed
+
+  The driver session =sup-core= was started at 01:55 EET on 2026-11-19 in a freshly cut,
+  cold workspace (21 repositories, no build output) and spent its first two hours
+  running its first compile and test runs in it. At 04:04:17 the kernel killed
+  =.ah-wrapped= (pid 3238863, UID 1012): total-vm 139 GB, anon-rss 86 GB, in the tmux
+  scope of the session, with global OOM (the host has 125 GB). The session's window
+  disappeared with it.
+
+  The killed process was the session's own outer =ah claude= wrapper, not a test.
+  After the resume the same wrapper was measured: 298 MB at start, 374 MB after 13 minutes,
+  1,304 MB after 26 minutes (about 70 MB per minute while a build ran). Before the kill the
+  growth averaged at least 650 MB per minute (86 GB in about 2 h 10 min). The session printed,
+  at start, "ah: finishing this session's Git baseline before recording its changes (a
+  workspace of many repositories can take minutes)".
+
+  Sessions started in warm workspaces (=sup-side=, 3.5 days on nixos-ci-bare-002 in an Agent
+  Harbor branch with a large existing target directory) did not show this.
+
+* Update (2026-11-19, 07:50): the second step and a suspect
+
+  After the resume the wrapper (pid 1781882) was observed to grow in single-minute steps, not
+  linearly: 0.4 to 1.3 GB at 04:49 and 1.1 to 10.5 GB at 05:02, then it held at about 9.5 to
+  10.7 GB. The 05:02 step coincided with the kernel killing =rustc= of a build that the session's
+  implementation agent ran in a scope capped at 24 GB (the build, not a test, was the victim).
+  The driver notes that every shell command of a session runs through the installed
+  =ah-command-relay=, and suspects the wrapper keeps relayed command output in memory; this is
+  not measured. A step of 9 GB in one minute is not explained by file-change tracking, so the
+  relayed output of a build (a failing or very verbose compile) is the more likely holder.
+  Measure it by running one build through the relay with a known output size and sampling the
+  wrapper's RSS before and after.
+
+* Update (2026-11-21, 12:30): a second session shows it
+
+  The same wrapper (=.ah-wrapped=, the outer =ah claude= process) of another session on
+  nixos-ci-bare-002, =credacq-m11@subs-mgr= (pid 1753852, started about 85 minutes earlier,
+  launched with a long prompt and running builds), held 50.4 GB resident at 12:25 EET with a
+  peak (VmHWM) of 68.7 GB, and was falling from 49.2 GB to 47.3 GB over a minute, i.e. it
+  grows and releases in large steps. At that moment the host had 4 GB free, memory pressure
+  =some avg10=25=, a load average of 116 to 168 and no OOM kill yet. The first observation
+  (sup-core, 86 GB, killed by the kernel at 04:04 on 2026-11-19) is therefore not a one-off,
+  and it is not tied to a cold workspace: this session had been running for 85 minutes.
+  A third wrapper on the host (pid 2091470, 25 hours) held 4.7 GB and the sup-core wrapper
+  7.5 GB after two days, so the growth is not proportional to the session's age either.
+  The wrapper's own code is what to measure; the manager does not touch another manager's
+  session.
+
+* Update (2026-11-21, 15:55): the second session was killed by the kernel too
+
+  The wrapper of =credacq-m11@subs-mgr= on nixos-ci-bare-002 (pid 1753852) was killed
+  by the kernel at 15:44 EET (=global_oom=, =task=.ah-wrapped=, anon-rss 76.5 GB,
+  total-vm 153 GB), about 3 h 15 min after the 12:25 sample (50 GB, peak 68.7 GB) and
+  4 h 10 min after it started. Between those two points it had fallen to 8.6 GB, so the
+  wrapper grows and releases in steps of tens of GB and the last growth went past what
+  the host could give. It is the second wrapper killed this way in three days (the
+  first: sup-core, 86 GB, 2026-11-19 04:04) and both ran =ah claude= for a long
+  agentic session with long prompts and builds. The host was also loaded (load 95,
+  other sessions compiling), so the kill landed on the largest process, as the kernel
+  does. A per-session memory cap (the =systemctl --user set-property --runtime=
+  scope limit sup-core runs under) would have confined the failure to the wrapper's own
+  scope; credacq-m11 had none.
+
+* Update (2026-11-21, 17:00): a third wrapper, killed by the kernel within 70 minutes of the second
+
+  =passkey-importer-land@subs-mgr= on nixos-ci-bare-002 (pid 3051136, uncapped scope,
+  2 h after its start) read 4 GB at 15:55 and 76 GB at 16:57, growing 76 to 82 GB in 30
+  seconds, with memory pressure =some avg10=80=, 9 GB available, a load average of 79
+  and every other session on the host slowed. The kernel killed it a few minutes later
+  (one more =Out of memory= entry after 16:50). That is three wrappers killed in
+  three days on the same host (sup-core 2026-11-19, credacq-m11 15:44 and this one
+  about 17:00 on 2026-11-21); the two killed today were uncapped, and the one that was
+  capped (sup-core, 50 GB) survived its recovery. The growth is fast (tens of GB in
+  minutes), so a monitor that samples every few minutes cannot act in time; only a
+  scope limit set at launch can. Whether the cap belongs to the =ah claude= launch
+  itself is for the specification of the supervisor's launch capsule.
+
+* Decision (2026-11-23): the memory cap is the RunQuota campaign's
+
+  Asked whether the launch itself should cap every agent session's memory, the
+  operator answered that the RunQuota campaign (=rq-reform-gmr=) is going to solve
+  this. So the supervision plan does not add a memory cap to the launch capsule or
+  to M4; its part stays the OOM evidence (M4, M4w, M4m: the cgroup memory events and
+  the kernel's kill record, read by =classify_termination=). The four kills
+  recorded above (2026-11-19 sup-core 86 GB; 2026-11-21 credacq-m11 76 GB,
+  passkey-importer-land and credacq-land2 about 63 GB) are the evidence to hand to
+  that campaign, together with the observation that the growth takes minutes and
+  that the only session that survived a recovery was the one whose scope was
+  capped by hand.
+
+* Expected
+
+  The wrapper's memory is bounded by something that does not scale with the files a build
+  creates or with the length of the session. A build in the workspace must not make the
+  wrapper grow without limit.
+
+* Evidence
+
+  - =journalctl -k= of nixos-ci-bare-002, 2026-11-19 04:04:17: "Out of memory: Killed process
+    3238863 (.ah-wrapped) total-vm:139568212kB, anon-rss:86244016kB", cgroup
+    =user@1012.service/tmux-spawn-…scope=.
+  - RSS samples of the resumed wrapper (pid 1781882): 298 MB, 374 MB, 1,304 MB at 0, 13 and 26
+    minutes.
+  - The salvage of the session's uncommitted work: =/home/zahary/.local/state/supervision-mgr-salvage-m3-p1/=.
+
+* Suggested direction
+
+  Find what the wrapper accumulates: the recorder's file-change events, the Git baseline of
+  the 21 repositories, or output of the supervised command tree held in memory. Until it is
+  fixed, a driver session should be watched (the manager samples the wrapper's RSS and
+  restarts the session, which resets it) or started under a cgroup memory limit
+  (=systemd-run --user --scope -p MemoryMax=16G=), which kills only the runaway wrapper and
+  not other sessions.
+
+* Related
+
+  - =specs/Agent-Session-Supervision.md= SS-2 (a lost execution is recorded =interrupted= and
+    does not close the obligation), the OOM campaigns of M10.
+  - Recorded by =supervision-mgr=.

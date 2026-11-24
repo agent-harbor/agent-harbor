@@ -167,6 +167,25 @@ pub struct BrowserRunRequest {
     /// durable instance has.
     #[serde(default)]
     pub acts_on_current_page: bool,
+    /// `run-script --pack`: run this site pack's script instead of `script`
+    /// (which must then be empty). The daemon's browser host loads the pack
+    /// from its own store, checks that it is signed or that a person approved
+    /// its exact version, and confines the run to the pack's declared
+    /// domains (`specs/Extensions.md` § "Site packs", SITE-AREQ3). Absent
+    /// from every other request, so a daemon that predates it refuses a pack
+    /// run (unknown field) instead of running it unconfined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_pack: Option<BrowserRunSitePack>,
+}
+
+/// The site pack and script a session's `run-script --pack` names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserRunSitePack {
+    /// `<pack>` or `<extension>/<pack>`.
+    pub pack: String,
+    /// The name of one of the pack's scripts.
+    pub script: String,
 }
 
 /// Body of `POST /api/v1/browser-instances`.

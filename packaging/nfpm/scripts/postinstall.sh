@@ -9,6 +9,8 @@
 # remain side-by-side with the version that live sandboxed processes loaded.
 #
 # M21: This script now handles systemd service setup for ah-fs-snapshots-daemon.
+# IS-M6: on Alpine it names the OpenRC steps for the same daemon instead, and
+# asks a running daemon to hot-upgrade itself (idle re-exec).
 
 set -eu
 
@@ -109,7 +111,18 @@ activate_installed_version() {
     mkdir -p "${activation_store}/versions" "$staging_parent"
     rm -rf "$staging_dir"
     mkdir -p "$staging_dir"
-    cp -a "${source_dir}/." "$staging_dir/"
+    # A reflink (copy-on-write clone) where the filesystem supports it
+    # (Btrfs, XFS, bcachefs; cp(1) --reflink=auto), else an ordinary copy:
+    # the activated version is independent of the package files either way,
+    # but a clone of the ~1 GB payload takes no space until either changes
+    # (BPP-M2p size follow-up). busybox cp (Alpine) has no --reflink, so it is
+    # probed first.
+    if cp --reflink=auto /dev/null "${staging_parent}/.reflink-probe.$$" 2>/dev/null; then
+      rm -f "${staging_parent}/.reflink-probe.$$"
+      cp -a --reflink=auto "${source_dir}/." "$staging_dir/"
+    else
+      cp -a "${source_dir}/." "$staging_dir/"
+    fi
     mv "$staging_dir" "$version_dir"
   else
     merge_missing_package_files "$source_dir" "$version_dir"
@@ -153,9 +166,122 @@ ensure_snapshot_daemon_group() {
   fi
 }
 
+# --- Desktop integration (BPP-M2p) ----------------------------------------
+#
+# electron-builder builds no Linux .deb or .rpm since BPP-M2p, so this package
+# does what its after-install.tpl did for the app it carries
+# (node_modules/app-builder-lib/templates/linux/; specs/Packaging.md § Package
+# Hierarchy, PKG-AREQ10). Every step is best effort: a desktop integration
+# failure never fails the install of the CLI. Only root changes the system;
+# the maintainer-script tests run this file as a developer.
+
+electron_relative="opt/agent-harbor/electron"
+gui_launcher="${AH_NFPM_GUI_LAUNCHER:-/usr/bin/agent-harbor-gui}"
+apparmor_dir="${AH_NFPM_APPARMOR_DIR:-/etc/apparmor.d}"
+
+# Chromium's setuid sandbox helper (https://chromium.googlesource.com/chromium/src/+/main/docs/linux/suid_sandbox_development.md):
+# setuid root only where unprivileged user namespaces do not work, else an
+# ordinary executable, electron-builder's rule. Both copies are set: the
+# activated one under versions/<v>/, which the desktop entry and `ah` start,
+# and the package-source one the launcher falls back to.
+set_chrome_sandbox_mode() {
+  [ "$(id -u)" = "0" ] || return 0
+  if [ -L /proc/self/ns/user ] && unshare --user true >/dev/null 2>&1; then
+    mode=0755
+  else
+    mode=4755
+  fi
+  for sandbox in "$@"; do
+    if [ -f "$sandbox" ] && [ ! -L "$sandbox" ]; then
+      chown root:root "$sandbox" 2>/dev/null || true
+      chmod "$mode" "$sandbox" 2>/dev/null || true
+    fi
+  done
+}
+
+# /usr/bin/agent-harbor-gui is a file of this package (the stable launcher,
+# which runs the activated app). An upgrade from electron-builder's
+# agent-harbor runs that package's removal script after this one, and it
+# deletes the link it made (update-alternatives --remove, else rm -f). RPM's
+# %posttrans and this script restore it from /usr/bin/ah, the same launcher.
+restore_gui_launcher() {
+  [ "$(id -u)" = "0" ] || return 0
+  stable_launcher="${AH_NFPM_STABLE_LAUNCHER:-/usr/bin/ah}"
+  if [ -f "$stable_launcher" ] && { [ -L "$gui_launcher" ] || [ ! -e "$gui_launcher" ]; }; then
+    rm -f "$gui_launcher" 2>/dev/null || true
+    cp -p "$stable_launcher" "$gui_launcher" 2>/dev/null || true
+  fi
+}
+
+# The scheme handler (x-scheme-handler/agent-harbor) and the MIME cache. The
+# distributions' file triggers usually do the same; running them here, as
+# electron-builder's script did, covers the hosts without the triggers.
+refresh_desktop_databases() {
+  [ "$(id -u)" = "0" ] || return 0
+  if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database /usr/share/mime >/dev/null 2>&1 || true
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+  fi
+}
+
+# Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor
+# (kernel.apparmor_restrict_unprivileged_userns=1,
+# https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces),
+# so Electron's sandbox needs a profile that allows `userns`. Installed when
+# AppArmor is enabled and the parser accepts the profile (abi/4.0: 24.04 and
+# later; 22.04's parser refuses it, and the app runs there without one), as
+# electron-builder does
+# (https://wiki.debian.org/AppArmor/HowToUse#Dumping_profiles). The profile
+# is copied, not owned by the package, so a host without abi/4.0 never has it.
+install_apparmor_profile() {
+  [ "$(id -u)" = "0" ] || return 0
+  profile_source="$1"
+  [ -f "$profile_source" ] || return 0
+  command -v apparmor_status >/dev/null 2>&1 || return 0
+  apparmor_status --enabled >/dev/null 2>&1 || return 0
+  command -v apparmor_parser >/dev/null 2>&1 || return 0
+  if ! apparmor_parser --skip-kernel-load --debug "$profile_source" >/dev/null 2>&1; then
+    echo "Skipping the Agent Harbor AppArmor profile: this AppArmor does not support it."
+    return 0
+  fi
+  mkdir -p "$apparmor_dir" && cp -f "$profile_source" "${apparmor_dir}/agent-harbor" || return 0
+  # Loading a profile is meaningless in a chroot (an image being built).
+  if ! { [ -x /usr/bin/ischroot ] && /usr/bin/ischroot; }; then
+    apparmor_parser --replace --write-cache --skip-read-cache "${apparmor_dir}/agent-harbor" >/dev/null 2>&1 || true
+  fi
+}
+
+# electron-builder's package installed /etc/apparmor.d/agent-harbor-gui for
+# /opt/Agent Harbor/, which no package owns and nothing else removes. Only a
+# profile that names that path is removed: a file of the same name that
+# someone else wrote is left alone.
+remove_stale_electron_builder_profile() {
+  [ "$(id -u)" = "0" ] || return 0
+  stale="${apparmor_dir}/agent-harbor-gui"
+  if [ -f "$stale" ] && grep -q '/opt/Agent Harbor/' "$stale" 2>/dev/null; then
+    if command -v apparmor_parser >/dev/null 2>&1; then
+      apparmor_parser --remove "$stale" >/dev/null 2>&1 || true
+    fi
+    rm -f "$stale" 2>/dev/null || true
+  fi
+}
+
+integrate_desktop() {
+  [ -n "${source_dir:-}" ] && [ -d "$source_dir" ] || return 0
+  set_chrome_sandbox_mode "${version_dir:-}/${electron_relative}/chrome-sandbox" \
+    "${source_dir}/${electron_relative}/chrome-sandbox"
+  restore_gui_launcher
+  refresh_desktop_databases
+  remove_stale_electron_builder_profile
+  install_apparmor_profile "${source_dir}/share/agent-harbor/apparmor/agent-harbor"
+}
+
 bootstrap_package_script_environment
 activate_installed_version
 ensure_snapshot_daemon_group
+integrate_desktop
 
 # Reload systemd to pick up the new service file (if systemd is available)
 # The daemon-reload is necessary after installing new service files.
@@ -179,6 +305,38 @@ if command -v systemctl >/dev/null 2>&1; then
     echo "Allow datasets with a drop-in for ah-fs-snapshots-daemon.service"
     echo "(see the comments in that unit); the daemon refuses all others."
     echo ""
+  fi
+fi
+
+# OpenRC (IS-M6): only the .apk installs this init script, since Alpine runs
+# OpenRC rather than systemd. Like the systemd branch above, the service is
+# not added to a runlevel or started here: which users may reach the root
+# daemon, and which datasets it may touch, are the operator's decisions, and
+# until both are made the daemon would serve no one. busybox addgroup joins
+# the group because Alpine has no gpasswd unless shadow is installed.
+# install/install.sh prints the same steps on Alpine. The variable is a
+# test-only seam (tests/nfpm_openrc_service_test.py).
+openrc_service_file="${AH_NFPM_OPENRC_SERVICE_FILE:-/etc/init.d/ah-fs-snapshots-daemon}"
+if [ -f "$openrc_service_file" ]; then
+  echo ""
+  echo "The ah-fs-snapshots-daemon OpenRC service has been installed."
+  echo "Allow trusted users to use it, and start it now and at boot, with:"
+  echo "  sudo addgroup <user> agent-harbor"
+  echo "  sudo rc-update add ah-fs-snapshots-daemon default"
+  echo "  sudo rc-service ah-fs-snapshots-daemon start"
+  echo "Allow datasets in /etc/conf.d/ah-fs-snapshots-daemon (see the comments"
+  echo "in /etc/init.d/ah-fs-snapshots-daemon); the daemon refuses all others."
+  echo ""
+
+  # Hot upgrade (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle re-exec"):
+  # current.json now names this version, so ask a running daemon to replace
+  # its image with it at its first moment without live work. A stopped
+  # service, a fresh install, a chroot or an image build has no daemon to ask,
+  # and its next start runs this version anyway. The request never fails the
+  # package transaction: the old daemon keeps serving.
+  if command -v rc-service >/dev/null 2>&1 &&
+    rc-service -q ah-fs-snapshots-daemon status >/dev/null 2>&1; then
+    rc-service ah-fs-snapshots-daemon upgrade || true
   fi
 fi
 

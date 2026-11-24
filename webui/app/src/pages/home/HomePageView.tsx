@@ -10,7 +10,8 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { For, Show, createEffect, on, type JSX } from 'solid-js';
+import { For, Show, createEffect, on, onCleanup, type JSX } from 'solid-js';
+import { createStickToBottom } from '@agent-harbor/webui-shared/lib/stick-to-bottom';
 
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
@@ -18,17 +19,18 @@ import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptio
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
-import { InboxNavigation } from '../../components/common/InboxNavigation';
+import { StatusBarInbox } from '../../components/common/InboxNavigation';
+import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import {
   PageTopBar,
-  TopBarIconButton,
+  TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '../../components/task-details/TaskDetailsShell';
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
-import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
+import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
 import type { Turn as TurnRecord } from './types';
 
@@ -39,7 +41,7 @@ const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
 };
 
 /** A Manager conversation's turn: the task page's chat turn, with the fork that served it. */
-function Turn(props: { turn: TurnRecord }) {
+function Turn(props: { turn: TurnRecord; index: number }) {
   return (
     <div
       data-turn={props.turn.seq}
@@ -47,6 +49,7 @@ function Turn(props: { turn: TurnRecord }) {
       data-pending={props.turn.seq < 0 ? '' : undefined}
     >
       <ConversationTurnCard
+        index={props.index}
         speaker={AUTHOR_LABEL[props.turn.author]}
         role={props.turn.author}
         mine={props.turn.author === 'operator'}
@@ -73,7 +76,7 @@ function Turn(props: { turn: TurnRecord }) {
 function NewConversationIntro() {
   return (
     <div
-      class="flex flex-1 flex-col items-center justify-center gap-2 text-center"
+      class="flex flex-col items-center gap-2 px-4 pb-4 text-center"
       data-testid="home-new-conversation"
     >
       <h1 class="text-xl font-bold text-heading">What should the Manager work on?</h1>
@@ -102,8 +105,8 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
           <div class="p-4" data-testid="home-changes-placeholder">
             <h2 class="mb-2 text-xs font-bold tracking-wider text-muted uppercase">Changes</h2>
             <p class="text-xs text-secondary">
-              AREQs to approve, feedback requests and the changes of the Manager's branches appear
-              here (the changes sidebar, coming from the ux-changes track).
+              AREQs to approve and the changes of the Manager's branches appear here (the changes
+              sidebar, coming from the ux-changes track).
             </p>
           </div>
         }
@@ -112,8 +115,9 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
           <ReviewSidebar
             api={api()}
             scope={scope()}
-            onOpenConversation={props.vm.openConversation}
             onOpenSession={props.vm.openSession}
+            // A comment sent to the Manager opens the conversation it went to.
+            onCommentSent={props.vm.openConversation}
             class="min-h-0 flex-1"
           />
         )}
@@ -124,26 +128,23 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
 
 export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
   const vm = props.vm;
-  let scroller: HTMLDivElement | undefined;
   let input: HTMLTextAreaElement | undefined;
 
-  // Follow new turns only while the reader is at the bottom: a refresh that
-  // brings nothing new, or a reader scrolled up to an older turn, is left alone.
-  let atBottom = true;
-  const onScroll = () => {
-    if (scroller)
-      atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-  };
+  // Follow new turns only while the reader is stuck to the bottom (the shared
+  // createStickToBottom, the operator 2026-11-19): a scroll up by the reader
+  // stops it at once, the very bottom resumes it, and new turns alone never
+  // stop it.
+  const stick = createStickToBottom();
   createEffect(
     on(
       () => vm.turns().length,
       (count, previous) => {
-        if (scroller && (previous === undefined || count > previous) && atBottom)
-          scroller.scrollTop = scroller.scrollHeight;
+        if (previous === undefined || count > previous) stick.contentChanged();
       },
     ),
   );
-  createEffect(on(vm.conversationId, () => (atBottom = true)));
+  // A conversation opens at its latest turn.
+  createEffect(on(vm.conversationId, () => stick.resume()));
   createEffect(() => {
     if (!vm.conversationId()) input?.focus();
   });
@@ -162,9 +163,12 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           <>
             <TaskDetailsSidebarToggleButton
               side="left"
-              label="Toggle the conversations and initiatives tree"
+              label="Toggle the conversations and branches sidebar"
               active={vm.layout().isTaskListVisible}
               onClick={() => vm.toggleTree()}
+              maximized={vm.fullWidth() === 'left'}
+              otherMaximized={vm.fullWidth() === 'right'}
+              onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'left' : null)}
             />
             <Show when={vm.menuSections}>
               {sections => <HamburgerMenu sections={sections()()} isActive={() => false} />}
@@ -172,14 +176,11 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           </>
         }
         crumbs={
-          <div class="flex min-w-0 items-center gap-2">
-            {/* The workspace switcher leads the crumbs, as on the task page. */}
-            <div class="flex flex-none items-center gap-1">
-              <PageWorkspaceSwitcher services={vm.workspaceSwitcher} separator />
-            </div>
-            <h1 class="min-w-0 truncate text-sm font-semibold text-heading">
-              {vm.conversationId() ? (vm.conversation()?.title ?? '…') : 'New conversation'}
-            </h1>
+          // The workspace switcher leads the crumbs, as on the task page.
+          <PageTitleCrumbs
+            services={vm.workspaceSwitcher}
+            title={vm.conversationId() ? (vm.conversation()?.title ?? '…') : 'New conversation'}
+          >
             <Show when={vm.conversation()?.origin && vm.conversation()!.origin !== 'operator'}>
               <span class="shrink-0 text-[10px] text-muted uppercase">
                 started by the Manager ({vm.conversation()!.origin})
@@ -197,20 +198,17 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 </a>
               )}
             </Show>
-          </div>
+          </PageTitleCrumbs>
         }
         actions={
           <>
-            {/* The inbox's ‹ Prev, Next › and bell, as on the task page; it draws
-                nothing without the app's InboxProvider (Storybook, tests). */}
-            <InboxNavigation />
             <Show when={vm.conversation()}>
               <Show
                 when={vm.conversation()?.state === 'settled'}
                 fallback={
                   <button
                     type="button"
-                    class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                    class="btn btn-secondary h-7 px-2 text-xs"
                     data-testid="home-conversation-settle"
                     onClick={() => vm.settle()}
                   >
@@ -220,7 +218,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               >
                 <button
                   type="button"
-                  class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                  class="btn btn-secondary h-7 px-2 text-xs"
                   data-testid="home-conversation-reopen"
                   onClick={() => vm.reopen()}
                 >
@@ -228,27 +226,14 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 </button>
               </Show>
             </Show>
-            <TopBarIconButton
-              label="Changes at the full width"
-              pressed={vm.fullWidth() === 'right'}
-              testId="home-changes-fullscreen"
-              onClick={() => vm.toggleChangesFullScreen()}
-            >
-              <svg
-                class="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-                aria-hidden="true"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
-                />
-              </svg>
-            </TopBarIconButton>
+            {/* The task page's search box with its completions (WHOME-AREQ7):
+                the conversations and sessions, opened on Enter. */}
+            <TopBarSearch
+              complete={vm.searchCompletions}
+              onSelect={vm.openSearchCompletion}
+              bindShortcut
+              testId="home-search"
+            />
           </>
         }
         right={
@@ -257,6 +242,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             label="Toggle the changes sidebar"
             active={vm.layout().isFilesVisible}
             onClick={() => vm.toggleChanges()}
+            maximized={vm.fullWidth() === 'right'}
+            otherMaximized={vm.fullWidth() === 'left'}
+            onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'right' : null)}
           />
         }
       />
@@ -280,7 +268,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           >
             <Show when={vm.deploymentNote}>
               <div
-                class="border-b border-sky-500/30 bg-sky-500/10 px-4 py-1 text-[11px] text-sky-300"
+                class="border-b border-status-active/30 bg-status-active-bg px-4 py-1 text-[11px] text-status-active-text"
                 role="note"
                 data-testid="home-deployment-note"
               >
@@ -289,7 +277,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
             <Show when={vm.mocked().length > 0}>
               <div
-                class="border-b border-amber-500/30 bg-amber-500/10 px-4 py-1 text-[11px] text-amber-300"
+                class="border-b border-status-waiting/30 bg-status-waiting-bg px-4 py-1 text-[11px] text-status-waiting-text"
                 data-testid="home-mock-badge"
               >
                 Fixture data (the server has no route yet): {vm.mocked().join(', ')}
@@ -297,7 +285,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
             <Show when={vm.error()}>
               <div
-                class="border-b border-red-500/30 bg-red-500/10 px-4 py-1 text-[11px] text-red-300"
+                class="border-b border-status-error/30 bg-status-error-bg px-4 py-1 text-[11px] text-status-error-text"
                 role="alert"
               >
                 {vm.error()}
@@ -305,9 +293,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
 
             <div
-              ref={scroller}
-              onScroll={onScroll}
-              class="flex flex-1 flex-col overflow-y-auto px-4 py-4"
+              ref={element => onCleanup(stick.attach(element))}
+              class={`flex flex-col overflow-y-auto py-2 ${vm.conversationId() ? 'flex-1' : 'mt-auto flex-none'}`}
+              data-testid="home-chat-scroll"
             >
               <Show when={vm.conversationId()} fallback={<NewConversationIntro />}>
                 <Show when={vm.missing()}>
@@ -319,10 +307,17 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                     tree.
                   </div>
                 </Show>
-                <div class="mx-auto flex w-full max-w-3xl flex-col gap-3">
-                  <For each={vm.turns()}>{turn => <Turn turn={turn} />}</For>
+                {/* The turns as the task page's feed rows: one background, no
+                    cards (WHOME-AREQ7, the operator 2026-11-19). */}
+                <div class="flex w-full flex-col">
+                  <For each={vm.turns()}>
+                    {(turn, index) => <Turn turn={turn} index={index()} />}
+                  </For>
                   <Show when={vm.awaitingReply()}>
-                    <div class="text-xs text-muted italic" data-testid="home-awaiting-reply">
+                    <div
+                      class="px-3 py-2 text-xs text-muted italic"
+                      data-testid="home-awaiting-reply"
+                    >
                       The Manager is working on it…
                     </div>
                   </Show>
@@ -330,16 +325,28 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               </Show>
             </div>
 
-            <div class="mx-auto w-full max-w-3xl px-4 pb-4">
+            {/* In a conversation, the instructions card as the task page draws
+                it: flush, full width, along the column's bottom edge. On a new
+                conversation it is a card centred right under the intro, the
+                two read as one unit (HOME-8); it docks once the conversation
+                exists. */}
+            <div
+              class={
+                vm.conversationId()
+                  ? 'border-t border-bdr-subtle'
+                  : 'mx-auto mb-auto w-full max-w-[720px] px-4'
+              }
+              data-testid="home-instructions-host"
+            >
               <Show when={vm.notice()}>
-                <p class="mb-2 text-xs text-amber-300" role="status">
+                <p class="px-3 pt-2 text-xs text-status-waiting-text" role="status">
                   {vm.notice()}
                 </p>
               </Show>
               <Show when={vm.sendTo()}>
                 {target => (
                   <div
-                    class="mb-2 inline-flex items-center gap-2 rounded-full border border-bdr bg-surface-overlay px-2.5 py-0.5 text-[11px] text-secondary"
+                    class="mx-3 mt-2 inline-flex items-center gap-2 rounded-full border border-bdr bg-surface-overlay px-2.5 py-0.5 text-[11px] text-secondary"
                     data-testid="home-send-to-chip"
                   >
                     <span>
@@ -363,6 +370,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               <Show keyed when={vm.draft()}>
                 {draft => (
                   <InstructionsCard
+                    flush={Boolean(vm.conversationId())}
                     initialText={draft.text}
                     onSubmit={text => vm.send(text)}
                     showModelSelector={false}
@@ -386,11 +394,14 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         }
         files={<ChangesSidebar vm={vm} />}
       />
+      {/* The page status bar, as on the task page: the inbox's ‹ Prev, bell and
+          Next › at its right end (operator, 2026-11-18); the inbox draws
+          nothing without the app's InboxProvider (tests). */}
+      <PageStatusBar testId="home-status-bar" label="Status" trailing={<StatusBarInbox />} />
 
       <Show when={vm.settingsOpen()}>
         <LaunchOptionsModal
           isOpen
-          title="Advanced Launch Task"
           onClose={() => vm.closeSettings()}
           onApply={options => vm.applySettings(options)}
           sendTo={{

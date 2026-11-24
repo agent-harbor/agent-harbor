@@ -1,0 +1,184 @@
+#+TITLE: The AgentHarborFS interpose daemon does not confine bound connections, so a bound process can branch the baseline
+
+* Issue
+  :PROPERTIES:
+  :status: partly resolved: the four defects are fixed in =d2c29f77c01= (2026-11-23; verified on Linux, macOS not run); the rest of the confinement (the related gaps below, and Windows) is open under WA3b's A2 and WA3d
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= @ =27357b347cf= (code reading; nothing built or run)
+  :area: =crates/agentharborfs-daemon/src/daemon.rs= (connection handshake and request dispatch); =crates/agentharborfs-core/src/vfs.rs= (snapshot and branch records)
+  :severity: high, security-relevant (under interpose, a hosted session can reach the baseline that F2 hides)
+  :END:
+
+* Resolution (2026-11-23)
+
+  The operator (Zahary Karadjov, 2026-11-23) directed that the four defects
+  be fixed first, test-first, ahead of the rest of WA3b. Fixed in
+  =d2c29f77c01= with the minimum of A2 they need
+  (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Security and
+  Access Control, "Interpose daemon: connections from bound processes"):
+
+  1. =snapshot.create= snapshots the branch it names, or the caller's own
+     (its binding; the default branch only for an unbound caller), and a
+     bound caller only within its scope.
+     Test: =a2_bound_snapshot_captures_the_callers_branch=.
+  2. =branch.bind= on a bound connection only to a branch in its scope and
+     only of the caller or its descendant (kernel parent links);
+     =branch.unbind= refused (=bound_connection_rebind=).
+     Test: =e2e_a2_hosted_session_cannot_rebind=.
+  3. =branch.create= on a bound connection refuses an empty =from= and a
+     snapshot outside its scope (=outside_branch_scope=) and a policy or
+     prefix of its own (=branch_policy_inherited=); the child takes its
+     parent's. =snapshot.list=, =branch.list=, =snapshot.export= and
+     =snapshot.info= answer within the scope only.
+     Test: =e2e_a2_hosted_session_cannot_branch_from_the_baseline=.
+  4. The Unix daemon takes the client's pid and parent pid from the kernel
+     (=SO_PEERCRED=, =LOCAL_PEERPID=, =/proc/<pid>/stat=, =proc_pidinfo=)
+     and refuses a peer the kernel does not name.
+     Test: =a2_scope_comes_from_the_kernel_pid=.
+
+  The tests are in =crates/agentharborfs-daemon/tests/bound_connections.rs=;
+  each was red on =origin/agents= @ =9aa60129dbf= for the defect named and
+  passes on Linux. They are daemon-level (the real daemon binary and
+  separate processes bound as =ah sandbox= binds them), not full hosted
+  =ah sandbox= launches. Not run on macOS.
+
+  Still open (WA3b A2, awaiting the operator's approval of v5 D2, and
+  WA3d): the scoped endpoint per hosted session (a process that is
+  reparented before it first connects is not bound); =close_session= is
+  checked only by its token; daemon-wide requests (=daemon_state.*=,
+  =interpose.set=) and =branch.delete=; the handshake's uid and gid are
+  still taken as claimed, for permission identity; on Windows the gate uses
+  the handshake pid.
+
+* Why this is security-relevant
+
+  Under interpose every file operation of a session goes to the
+  AgentHarborFS daemon, so the session must be able to reach the daemon's
+  socket. That socket is also the daemon's control plane. F2 hides the
+  control plane from hosted sessions on the kernel transports because "A
+  reachable AgentHarborFS control plane could branch the baseline, so it is
+  hidden like the baseline itself" (=specs/Workspace-Repositories.md:903-915=,
+  approved by Zahary Karadjov, 2026-11-20). Under interpose it cannot be
+  hidden, and the daemon itself does nothing to confine the connection. Each
+  defect below lets a process bound to a session branch reach the baseline or
+  another branch.
+
+  The four defects share one fix: the daemon decides, from facts the client
+  cannot forge, that a connection is bound to a branch, and confines every
+  branch and snapshot request on it to that branch's subtree. They are
+  therefore recorded as one issue.
+
+* Observed
+
+  1. *=snapshot.create= ignores the caller and snapshots the daemon's default
+     branch.*
+     - The dispatch resolves the caller's pid but passes only the name
+       (=crates/agentharborfs-daemon/src/daemon.rs:4380-4401=).
+     - =handle_snapshot_create= takes that pid and does not use it except in
+       a log line. It calls =core.snapshot_create(name)= (=:3364-3377=).
+     - =snapshot_create= resolves the branch of =current_process_id()=, which
+       is the daemon itself, so the branch is =BranchId::DEFAULT=
+       (=crates/agentharborfs-core/src/vfs.rs:5949-5957=). The pid-aware
+       =snapshot_create_for_pid= next to it is not called.
+     - =SnapshotCreateRequest.branch_id= is documented as "the branch to
+       snapshot" (=crates/agentharborfs-proto/src/messages.rs:557-563=) and
+       is never read.
+
+     Under interpose the default branch is the lower layer, that is, the
+     baseline. A bound process that snapshots "itself" captures the
+     baseline, and a =branch.create= from that snapshot is a writable branch
+     of the baseline.
+  2. *=branch.bind= binds any process to any branch, from any connection.*
+     The handler takes the target pid from the request,
+     =branch_req.pid.unwrap_or(pid)= (=daemon.rs:6577-6578=), and binds it
+     to whatever branch the request names (=:6566-6598=, =:3541-3546=). There
+     is no check of the connection's own binding, of the target branch, or of
+     the target process's relation to the caller. A bound session can rebind
+     itself, or any other process, to the default branch or a sibling
+     session's branch.
+  3. *=branch.create= with an empty =from= makes a branch over the
+     baseline.* The empty =from= is the protocol's blank-branch sentinel
+     (=daemon.rs:6487-6494=). It allocates a new upper layer that reads the
+     lower layer (=:6514-6519=), and it is served on every connection. Under
+     interpose the lower layer is the baseline.
+  4. *On Unix the daemon trusts the client-sent process ID instead of the
+     kernel peer credentials.* The handshake's =process.pid= becomes the
+     connection's pid (=daemon.rs:4112=), and the handshake's pid, ppid, uid
+     and gid are registered as is (=:4152-4160=). Every later request
+     resolves its caller through that value (=get_client_pid_helper=,
+     =:282-285=). Nothing in the daemon reads =SO_PEERCRED= or
+     =LOCAL_PEERPID=. The Windows =fd_open= path already refuses to do this:
+     "we deliberately do NOT trust whatever PID the shim sent in the
+     handshake" (=:6999-7001=, using =GetNamedPipeClientProcessId=). A
+     process can claim to be an unbound launcher, or a process bound
+     elsewhere, and be served as that process.
+
+  Related gaps the same fix closes:
+  - =snapshot.list= and =branch.list= answer with every snapshot and branch
+    of the daemon (=daemon.rs:6459=, =:6561=). =close_session= drops any
+    branch whose cleanup token is presented, with no scope check
+    (=:3566-3595=).
+  - =branch.delete= is defined in the protocol
+    (=crates/agentharborfs-proto/src/messages.rs:24=) but the daemon answers
+    "unsupported request" (=daemon.rs:6675-6680=).
+  - A snapshot does not record the branch it was taken of (=vfs.rs:489-506=),
+    and nothing records which connection created a branch or snapshot, so
+    the daemon cannot tell a session's own branches from the operator's.
+
+* Expected
+
+  - The operator, 2026-11-20, verbatim: "A branch cannot change its own
+    details, but it can create new branches". A bound connection may create
+    branches and snapshots, which descend from its own branch. It may not
+    rebind itself or its branch, change or delete its own branch, or reach
+    any branch above it or beside it. The daemon enforces this; a check in
+    =ah= is a convenience, not the boundary.
+  - F2 (=specs/Workspace-Repositories.md:903-915=, approved by Zahary
+    Karadjov, 2026-11-20): a hosted session cannot reach the baseline. The
+    hidden-paths list hides the control plane because a reachable control
+    plane "could branch the baseline". Under interpose that guarantee can
+    only come from the daemon.
+  - The daemon decides a connection's binding from the endpoint the client
+    connected to and the kernel-attested peer process (=SO_PEERCRED= on
+    Linux, =LOCAL_PEERPID= on macOS, =GetNamedPipeClientProcessId= on
+    Windows), never from the handshake.
+  - The detailed rule (allowed and refused operations, error names, scoped
+    endpoints) is drafted as a "Bound control channels" subsection of
+    =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Security and
+    Access Control (=:108-114=). It awaits operator approval.
+
+* Fix plan (test first)
+
+  Each test is red today for the defect named.
+
+  1. =a2_bound_snapshot_captures_the_callers_branch= (Linux, macOS daemon
+     integration): on a connection bound to B, =snapshot.create= with no
+     =branch_id= captures B, not the baseline. Red on defect 1.
+  2. =e2e_a2_hosted_session_cannot_rebind= (Linux interpose, =enforced=;
+     macOS without FSKit): =branch.bind= to the default branch, a sibling
+     session's branch or the parent, and =branch.unbind=, are refused; the
+     process still reads its own branch afterwards. Red on defect 2.
+  3. =e2e_a2_hosted_session_cannot_branch_from_the_baseline= (same):
+     =snapshot.create { branch_id: <default> }=, =branch.create= from a
+     baseline snapshot and a blank =branch.create= are refused; =snapshot.list=
+     shows only the session's own snapshots. Red on defects 1 and 3 and the
+     list gap.
+  4. =a2_scope_comes_from_the_endpoint_and_the_kernel_pid= (Linux, macOS): a
+     raw client whose handshake claims the launcher's pid is still confined;
+     so is a double-forked, reparented process. Red on defect 4.
+  5. =a2_daemon_wide_operations_are_refused_on_a_bound_channel= and
+     =a2_a_parent_may_delete_its_child_but_not_the_reverse= (Linux, macOS).
+  6. Then the daemon change: kernel peer credentials on Unix, a per-connection
+     binding, scope checks in every branch and snapshot handler,
+     =snapshot.create= reading =branch_id= and the caller's branch, and a
+     record of the creating scope on each branch and snapshot. Windows
+     follows in WA3d.
+
+* Related
+
+  - =specs/Workspace-Repositories.md= § "What a narrowed selection
+    guarantees" (F2)
+  - =issues/2026-11-20-a-second-process-cannot-be-bound-to-an-existing-agentharborfs-interpose-branch.org=
+    (the binding the same connection-level fix relies on)
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org=
+    (WA3b and WA3d proposed)

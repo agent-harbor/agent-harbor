@@ -5,6 +5,7 @@
 //! Health check commands
 
 pub(crate) mod agents;
+mod automation_host_check;
 mod browser_profiles;
 mod caches;
 pub(crate) use agent_browser_profiles_utils::cookie_check;
@@ -19,6 +20,7 @@ mod formatters;
 mod fs_snapshot;
 pub(crate) mod grant_fix;
 pub(crate) mod grants;
+mod inbox_check;
 mod key_custody;
 #[cfg(unix)]
 mod leaks;

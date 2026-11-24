@@ -6,11 +6,13 @@
  * "circular progress bar that also double as activity indicators … A subtle
  * difference in the main color can be used to render a pie chart indicator").
  *
- * The dot's colour is the state (green running, yellow waiting, red stalled or
- * failed, grey planned or done, brand while starting). With a `fraction`, the
- * part done is a pie wedge in the full colour, clockwise from twelve o'clock,
- * and the rest of the disc a fainter shade of the same colour; without one it
- * is a plain dot. Used by the home tree (initiatives, campaigns, sessions) and
+ * The colour is the state, the shared status tone's (common/status-tone): blue
+ * running, violet starting, amber waiting, slate paused, orange stuck, red
+ * failed, grey planned or done. It is a ring with an
+ * empty centre (operator, 2026-11-18: "they might look better if we make them
+ * colored outlines with an empty center"): with a `fraction`, the part done
+ * is an arc in the full colour, clockwise from twelve o'clock, over a faint
+ * track of the same hue; without one it is a plain ring. Used by the home tree (initiatives, campaigns, sessions) and
  * the task page's session list, in place of progress bars and row fills.
  *
  * A pure view.
@@ -18,33 +20,68 @@
 
 import { Show, type JSX } from 'solid-js';
 
-/** The state a dot shows, which picks its colour. */
-export type ProgressDotTone = 'running' | 'waiting' | 'failed' | 'idle' | 'done' | 'starting';
+import { STATUS_ICON_CLASS, statusTone, type StatusTone } from '../common/status-tone.js';
 
-/** The text colour of each tone; the SVG draws in `currentColor`. */
-const TONE_CLASS: Record<ProgressDotTone, string> = {
-  running: 'text-status-success',
-  waiting: 'text-status-warning',
-  failed: 'text-status-error',
-  idle: 'text-status-neutral',
-  done: 'text-status-neutral',
-  starting: 'text-brand',
+/** The state a dot shows, which picks its colour. */
+export type ProgressDotTone =
+  | 'running'
+  | 'waiting'
+  | 'paused'
+  | 'stuck'
+  | 'failed'
+  | 'idle'
+  | 'done'
+  | 'cancelled'
+  | 'starting';
+
+/**
+ * The status tone each dot tone draws in; the SVG draws in `currentColor`. A
+ * done dot is grey like a planned one (the operator, 2026-11-18), not green:
+ * the shape tells them apart (a filled disc, not a ring), as it does a
+ * cancelled one (a struck ring) and a paused one (a ring with a pause mark).
+ */
+const STATUS_OF_TONE: Record<ProgressDotTone, StatusTone> = {
+  running: 'active',
+  waiting: 'waiting',
+  paused: 'paused',
+  stuck: 'warning',
+  failed: 'error',
+  idle: 'neutral',
+  done: 'neutral',
+  cancelled: 'skipped',
+  starting: 'queued',
+};
+
+/** The dot tone of each status tone. */
+const TONE_OF_STATUS: Record<StatusTone, ProgressDotTone> = {
+  active: 'running',
+  queued: 'starting',
+  waiting: 'waiting',
+  paused: 'paused',
+  warning: 'stuck',
+  error: 'failed',
+  success: 'done',
+  skipped: 'cancelled',
+  neutral: 'idle',
 };
 
 const TONE_LABEL: Record<ProgressDotTone, string> = {
   running: 'Running',
   waiting: 'Waiting',
+  paused: 'Paused',
+  stuck: 'Stuck',
   failed: 'Failed',
   idle: 'Planned',
   done: 'Done',
+  cancelled: 'Cancelled',
   starting: 'Starting',
 };
 
 export interface ProgressDotProps {
   tone: ProgressDotTone;
-  /** The part done, 0 to 1; absent: a plain dot. */
+  /** The part done, 0 to 1; absent: a plain ring. */
   fraction?: number | undefined;
-  /** The diameter in pixels; 10 by default. */
+  /** The diameter in pixels; 10 by default (operator, 2026-11-19: a bit smaller). */
   size?: number;
   /** Pulses softly (a running or starting session). */
   pulse?: boolean;
@@ -56,46 +93,56 @@ export interface ProgressDotProps {
 
 /** The tone of a session or campaign status (the task page's crumb, the tree's rows). */
 export function progressDotTone(status: string | null | undefined): ProgressDotTone {
-  switch (status) {
-    case 'running':
-    case 'resuming':
-      return 'running';
-    case 'provisioning':
-    case 'starting':
-      return 'starting';
-    case 'paused':
-    case 'pausing':
-    case 'stopping':
-    case 'waiting':
-    case 'paused_by_budget':
-      return 'waiting';
-    case 'failed':
-    case 'stalled':
-      return 'failed';
-    case 'completed':
-    case 'finished':
-      return 'done';
-    default:
-      return 'idle';
-  }
+  return TONE_OF_STATUS[statusTone(status)];
 }
 
 const clamp = (value: number) => Math.min(1, Math.max(0, value));
 
-/** The SVG path of a pie wedge of `fraction` of a circle of radius `r` centred on (r, r). */
-export function pieWedgePath(fraction: number, r: number): string {
-  const f = clamp(fraction);
-  const angle = f * 2 * Math.PI;
-  const x = r + r * Math.sin(angle);
-  const y = r - r * Math.cos(angle);
-  const largeArc = f > 0.5 ? 1 : 0;
-  return `M ${r} ${r} L ${r} 0 A ${r} ${r} 0 ${largeArc} 1 ${x.toFixed(3)} ${y.toFixed(3)} Z`;
+/**
+ * The colour of a pie's track: the interactive boundary a step towards the
+ * text colour, >= 3:1 on the sidebar, its cards and its row fills in both
+ * themes (LSB-44); also the hollow ring of a row with no progress to show.
+ */
+export const PROGRESS_DOT_TRACK =
+  'color-mix(in oklab, var(--border-interactive) 85%, var(--text-primary))';
+
+/**
+ * The one pace of every ring's animation (the operator, 2026-11-19: "Let's try
+ * slightly slower pie indicators everywhere"): a change of the part done or of
+ * the colour eases over this many milliseconds, and a pulse's cycle lasts
+ * {@link PROGRESS_DOT_PULSE_CYCLES} of them.
+ */
+export const PROGRESS_DOT_ANIMATION_MS = 700;
+
+/** How many {@link PROGRESS_DOT_ANIMATION_MS} a pulse's cycle lasts (4 × 700 = 2.8 s; Tailwind's is 2 s). */
+export const PROGRESS_DOT_PULSE_CYCLES = 4;
+
+const ARC_TRANSITION = `stroke-dasharray ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out, color ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out`;
+
+/** The ring's stroke width for a ring `size` px across: 2 px at 12, never under 1.5. */
+export function ringStroke(size: number): number {
+  return Math.max(1.5, Math.round((size / 6) * 2) / 2);
+}
+
+/**
+ * The `stroke-dasharray` of the arc for `fraction` of a ring of radius `r`:
+ * the arc's length, then the rest of the circumference.
+ */
+export function ringDashArray(fraction: number, r: number): string {
+  const circumference = 2 * Math.PI * r;
+  const arc = clamp(fraction) * circumference;
+  return `${arc.toFixed(3)} ${circumference.toFixed(3)}`;
 }
 
 export function ProgressDot(props: ProgressDotProps): JSX.Element {
   const size = () => props.size ?? 10;
-  const r = () => size() / 2;
+  const stroke = () => ringStroke(size());
+  const c = () => size() / 2;
+  // The stroke is centred on the circle: inset by half of it so it fits.
+  const r = () => (size() - stroke()) / 2;
   const fraction = () => (props.fraction === undefined ? undefined : clamp(props.fraction));
+  // Done (without part of it still to do): a filled disc.
+  const disc = () => props.tone === 'done' && (fraction() ?? 1) >= 1;
   const percent = () => {
     const f = fraction();
     return f === undefined ? undefined : Math.round(f * 100);
@@ -107,8 +154,12 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
       : `${TONE_LABEL[props.tone]} · ${percent()}% done`);
   return (
     <span
-      class={`inline-flex flex-none ${TONE_CLASS[props.tone]} ${props.pulse ? 'animate-pulse' : ''} ${props.class ?? ''}`}
-      style={{ width: `${size()}px`, height: `${size()}px` }}
+      class={`inline-flex flex-none ${STATUS_ICON_CLASS[STATUS_OF_TONE[props.tone]]} ${props.class ?? ''}`}
+      style={{
+        width: `${size()}px`,
+        height: `${size()}px`,
+        transition: `color ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out`,
+      }}
       title={title()}
       role="img"
       aria-label={title()}
@@ -124,31 +175,86 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
         class="block"
       >
         <Show
-          when={fraction() !== undefined}
-          fallback={<circle cx={r()} cy={r()} r={r()} fill="currentColor" />}
-        >
-          {/* The rest of the disc, a fainter shade of the state's colour. */}
-          <circle cx={r()} cy={r()} r={r()} fill="currentColor" fill-opacity="0.5" />
-          <Show
-            when={fraction()! >= 1}
-            fallback={
-              <Show when={fraction()! > 0}>
-                <path
-                  d={pieWedgePath(fraction()!, r())}
-                  fill="currentColor"
-                  data-testid="progress-dot-wedge"
+          when={fraction() !== undefined && !disc()}
+          fallback={
+            <>
+              <circle
+                cx={c()}
+                cy={c()}
+                r={disc() ? size() / 2 : r()}
+                fill={disc() ? 'currentColor' : 'none'}
+                stroke={disc() ? 'none' : 'currentColor'}
+                stroke-width={stroke()}
+                data-testid={disc() ? 'progress-dot-disc' : 'progress-dot-ring'}
+              />
+              {/* Cancelled: the ring struck through, corner to corner. */}
+              <Show when={props.tone === 'cancelled'}>
+                <line
+                  x1={c() - r() * 0.7}
+                  y1={c() + r() * 0.7}
+                  x2={c() + r() * 0.7}
+                  y2={c() - r() * 0.7}
+                  stroke="currentColor"
+                  stroke-width={stroke()}
+                  stroke-linecap="round"
+                  data-testid="progress-dot-slash"
                 />
               </Show>
-            }
-          >
+              {/* Paused: a pause mark inside the ring. */}
+              <Show when={props.tone === 'paused'}>
+                <path
+                  d={`M ${c() - r() * 0.35} ${c() - r() * 0.45} V ${c() + r() * 0.45} M ${c() + r() * 0.35} ${c() - r() * 0.45} V ${c() + r() * 0.45}`}
+                  stroke="currentColor"
+                  stroke-width={Math.max(1, stroke() * 0.6)}
+                  data-testid="progress-dot-pause"
+                />
+              </Show>
+            </>
+          }
+        >
+          {/* The track: the whole ring, the interactive boundary colour a
+              step towards the text, so a pie with little or nothing done
+              still reads on any card or row fill (>= 3:1, LSB-44). */}
+          <circle
+            cx={c()}
+            cy={c()}
+            r={r()}
+            fill="none"
+            stroke={PROGRESS_DOT_TRACK}
+            stroke-width={stroke()}
+            data-testid="progress-dot-track"
+          />
+          <Show when={fraction()! > 0}>
+            {/* The part done, clockwise from twelve o'clock. */}
             <circle
-              cx={r()}
-              cy={r()}
+              cx={c()}
+              cy={c()}
               r={r()}
-              fill="currentColor"
+              fill="none"
+              stroke="currentColor"
+              stroke-width={stroke()}
+              stroke-dasharray={ringDashArray(fraction()!, r())}
+              stroke-linecap={fraction()! >= 1 ? 'butt' : 'round'}
+              transform={`rotate(-90 ${c()} ${c()})`}
+              style={{ transition: ARC_TRANSITION }}
               data-testid="progress-dot-wedge"
             />
           </Show>
+        </Show>
+        {/* A running ring pulses its centre, never the ring itself: the ring
+            keeps its full colour (>= 3:1, WUI-HF-5) at every moment. */}
+        <Show when={props.pulse}>
+          <circle
+            cx={c()}
+            cy={c()}
+            r={Math.max(1, r() - stroke() * 1.5)}
+            fill="currentColor"
+            class="animate-pulse"
+            style={{
+              'animation-duration': `${PROGRESS_DOT_ANIMATION_MS * PROGRESS_DOT_PULSE_CYCLES}ms`,
+            }}
+            data-testid="progress-dot-pulse"
+          />
         </Show>
       </svg>
     </span>

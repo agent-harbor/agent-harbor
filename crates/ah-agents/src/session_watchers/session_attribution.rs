@@ -27,9 +27,129 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_core::observed_events::AgentType;
+use serde::Serialize;
+
+/// The name of the AHR observation that records one attribution decision
+/// (`specs/AHR-Event-Fusion.md` § "Native Session Ownership Invariant",
+/// rule 3, "Each attribution decision is recorded in the AHR"; operator
+/// decision, 2026-11-13). It is written to the recording only.
+pub const NATIVE_ATTRIBUTION_EVENT: &str = "session.native.attribution";
+
+/// Why a recording followed a native main session, or left it out: the
+/// `reason` of a [`NATIVE_ATTRIBUTION_EVENT`] (rule 3's table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AttributionReason {
+    /// The session map names this recording's agent, or a process it
+    /// started, and this recording is the tuple's first (the session a
+    /// Claude Code agent goes on in after `/clear` included).
+    Own,
+    /// The map names this recording's agent, and this recording joined the
+    /// tuple as a companion.
+    Joined,
+    /// No map names a process, and this recording is the tuple's first and
+    /// alone on it since its launch.
+    UnmappedAlone,
+    /// The session the launch names or continues (rule 4), followed as
+    /// rule 3 allows.
+    Resumed,
+    /// The map names another process, or a process of another recording's
+    /// agent nested in this one's.
+    Another,
+    /// No map names a process, and this recording may not follow an unmapped
+    /// session; also a recording that runs without native ingestion because
+    /// its agent declares no map and another recording holds its tuple.
+    Unknown,
+}
+
+impl AttributionReason {
+    /// Whether a session with this verdict is followed.
+    #[must_use]
+    pub fn followed(self) -> bool {
+        matches!(
+            self,
+            Self::Own | Self::Joined | Self::UnmappedAlone | Self::Resumed
+        )
+    }
+}
+
+/// One attribution decision, as the AHR records it (the payload of
+/// [`NATIVE_ATTRIBUTION_EVENT`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AttributionRecord {
+    /// The native session's id; `None` for a recording without native
+    /// ingestion.
+    pub native_session_id: Option<String>,
+    /// The session's main transcript, lossily as UTF-8 so that every path
+    /// serializes; `None` as above.
+    pub transcript: Option<String>,
+    /// Whether the recording follows the session.
+    pub followed: bool,
+    pub reason: AttributionReason,
+}
+
+impl AttributionRecord {
+    /// The decision `reason` on the session `native_session_id`, whose main
+    /// transcript is `transcript`.
+    #[must_use]
+    pub fn new(native_session_id: &str, transcript: &Path, reason: AttributionReason) -> Self {
+        Self {
+            native_session_id: Some(native_session_id.to_owned()),
+            transcript: Some(transcript.to_string_lossy().into_owned()),
+            followed: reason.followed(),
+            reason,
+        }
+    }
+
+    /// The one decision of a recording that runs without native ingestion
+    /// because its agent declares no session map and another recording
+    /// holds its tuple: no session, not followed, `unknown`.
+    #[must_use]
+    pub fn without_native_ingestion() -> Self {
+        Self {
+            native_session_id: None,
+            transcript: None,
+            followed: false,
+            reason: AttributionReason::Unknown,
+        }
+    }
+
+    /// The observation's payload, as JSON. Every field is a string, a
+    /// bool or null, so it always serializes.
+    #[must_use]
+    pub fn payload(&self) -> String {
+        serde_json::json!({
+            "native_session_id": self.native_session_id,
+            "transcript": self.transcript,
+            "followed": self.followed,
+            "reason": self.reason,
+        })
+        .to_string()
+    }
+}
+
+/// The attribution decisions a recording's discovery has taken and the
+/// recorder has not yet written, shared between the watcher, which appends
+/// them, and the recorder, which drains them into its AHR
+/// (`NativeSessionWatchPlan::attribution_log`).
+#[derive(Debug, Clone, Default)]
+pub struct AttributionLog(Arc<Mutex<Vec<AttributionRecord>>>);
+
+impl AttributionLog {
+    pub(crate) fn push(&self, record: AttributionRecord) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(record);
+    }
+
+    /// The decisions taken since the last call, oldest first.
+    #[must_use]
+    pub fn drain(&self) -> Vec<AttributionRecord> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+}
 
 /// How an agent's native store maps a session to the process that runs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,8 +261,13 @@ impl SessionAttributor {
 
     /// Read what the stores under the watch `roots` say now: every pass, from
     /// launch on, so that a registry entry that lives only while its short
-    /// run does is seen.
-    pub(crate) fn observe(&mut self, roots: &[PathBuf]) {
+    /// run does is seen. `registry` parses each entry file once per version
+    /// of it.
+    pub(crate) fn observe(
+        &mut self,
+        roots: &[PathBuf],
+        registry: &mut crate::native_session_owner::ClaudeRegistryReader,
+    ) {
         if self.map != Some(NativeSessionProcessMap::ClaudeRegistry) {
             return;
         }
@@ -154,10 +279,7 @@ impl SessionAttributor {
             let Some(config_dir) = root.parent() else {
                 continue;
             };
-            for (pid, session_id) in crate::native_session_owner::ClaudeRegistration::live_entries(
-                config_dir,
-                REGISTRY_ENTRY_LIMIT,
-            ) {
+            for (pid, session_id) in registry.live_entries(config_dir, REGISTRY_ENTRY_LIMIT) {
                 let named = self.sessions.entry(session_id).or_default();
                 named.entry(pid).or_insert_with(|| ancestry(pid, agent_pid));
             }

@@ -33,7 +33,6 @@ use crate::publish_await::{AwaitCancellation, PendingAwaitRegistry};
 use crate::state_machine::is_terminal_delivery;
 use crate::store::NotificationStore;
 use chrono::{DateTime, Utc};
-use sqlx::Row;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -64,29 +63,19 @@ impl TtlReaper {
     /// Same as [`Self::run_once`] but with an explicit `now` for tests
     /// that drive the clock without a tokio time-paused harness.
     pub async fn run_once_at(&self, now: DateTime<Utc>) -> Result<usize, sqlx::Error> {
-        let now_iso = now.to_rfc3339();
         // Fetch the candidate rows in a single query so we don't hold
-        // a lock open while we process each one.
-        let rows = sqlx::query(
-            r#"
-            SELECT id, org_id, state
-            FROM notifications
-            WHERE expires_at IS NOT NULL
-              AND expires_at < ?
-              AND state IN ('pending', 'routing', 'delivering', 'awaiting_response')
-            "#,
-        )
-        .bind(&now_iso)
-        .fetch_all(self.store.pool())
-        .await?;
+        // a lock open while we process each one. The store asks the database
+        // the inbox is in (SQLite, or PostgreSQL in the single-owner mode).
+        let rows = self.store.expirable_notifications(now).await.map_err(|err| match err {
+            crate::store::StoreError::Db(db) => db,
+            other => sqlx::Error::Protocol(other.to_string()),
+        })?;
 
         let mut reaped = 0usize;
-        for row in rows {
-            let id_str: String = row.get("id");
+        for (id_str, org_id) in rows {
             let Ok(id) = uuid::Uuid::parse_str(&id_str) else {
                 continue;
             };
-            let org_id: String = row.get("org_id");
             // Transition the parent to Expired.  Use the store's
             // helper so completed_at gets populated atomically.
             if let Err(err) = self

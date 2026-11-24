@@ -1,0 +1,54 @@
+#+TITLE: Four ah login / daemon start e2e tests never see the per-user daemon come up
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/tests/declared_enrollment_e2e.rs, crates/ah-cli/tests/fleet_connect_m3_e2e.rs, crates/ah-cli/tests/fleet_connect_m4_e2e.rs, crates/ah-cli/tests/login_bootstrap_token_e2e.rs; daemon autostart in crates/ah-cli/src/daemon
+  :END:
+
+* Observed
+
+  On the tree at =748910747c6= with nothing uncommitted, and with the
+  uncommitted Spend-Circuit-Breakers M5 round D change alike, four =ah-cli=
+  end-to-end tests fail waiting for the daemon that =ah login= or
+  =ah daemon start= should bring up:
+
+  | test | after | message |
+  |------+-------+---------|
+  | =declared_enrollment_e2e test_declared_enrollment_signs_in_and_enrolls_without_ah_login= | 34 s | "the per-user daemon must signal readiness ... Caused by: Died" |
+  | =fleet_connect_m3_e2e e2e_revoked_auto_executor_re_enrolls_as_same_row= | 255 s | "`ah login` must spawn the daemon" |
+  | =fleet_connect_m4_e2e e2e_remote_tasks_disable_keeps_fleet_access= | 254 s | "`ah login` must spawn the daemon" |
+  | =fleet_connect_m4_e2e test_daemon_start_heals_a_stale_autostart_registration= | 241 s | "the daemon must publish its PID file at .../client.pid" |
+  | =login_bootstrap_token_e2e test_login_with_bootstrap_token_enrolls_workstation= | 254 s | "`ah login` must spawn the per-user daemon" |
+
+  (five rows, four binaries.) The per-test logs the messages name
+  (=target/test-logs/ah-cli/<binary>/...=) were not kept, so why the daemon
+  did not start or died is *not determined*. One candidate, not checked: the
+  socket refusal added by =c06b81e2c53= (2026-11-17), which also fails
+  =daemon_live_upgrade_m2= in this run, applies to any daemon started with
+  its own =AH_HOME= or =AH_SOCKET_DIR=, as these tests' daemons are.
+
+* Expected
+
+  =ah login= against a reachable hub starts the per-user daemon and the
+  daemon publishes its PID file and readiness (=specs/Auto-Daemonization.md=),
+  which each test asserts before what it is about.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18. Messages as quoted
+  above; none of these tests is named by an earlier issue.
+
+* Suggested direction
+
+  Re-run one test alone and keep its log; if the daemon's stderr shows the
+  "refusing to unlink it and take it over" refusal, fold this into
+  =issues/2026-11-18-the-displaced-daemon-tests-fail-because-the-second-daemon-now-refuses-to-take-over-a-served-socket.org=.
+
+* Related
+
+  - =issues/2026-11-18-the-displaced-daemon-tests-fail-because-the-second-daemon-now-refuses-to-take-over-a-served-socket.org=
+  - =issues/2026-11-13-ah-cli-tests-fail-on-a-clean-origin-agents-and-nothing-records-which.org= (lists =fleet_connect_m4_e2e= among per-test causes)

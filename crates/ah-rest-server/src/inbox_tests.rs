@@ -14,6 +14,12 @@
 //! files written by the server's own writer in a temporary directory. The
 //! daemon end to end is covered by
 //! `crates/ah-cli/tests/session_state_scenarios_e2e.rs`.
+//!
+//! The tests of the persisted wait state (milestone M16, at the end) mock
+//! nothing: they run a real single-user server (`DefaultServerDependencies`)
+//! over a temporary SQLite database, because the in-memory store keeps no
+//! wait-state rows and a server over it reads each session's wait as before
+//! the rows existed.
 
 use std::time::Duration;
 
@@ -1181,6 +1187,8 @@ fn served(items: Vec<InboxItem>, next_change: Option<u64>) -> InboxResponse {
         generated_at: time(0),
         next_change_at: next_change.map(time),
         degraded: Vec::new(),
+        backfill: None,
+        unknown: 0,
     }
 }
 
@@ -1360,7 +1368,7 @@ fn test_a_budget_pause_holds_until_an_approval_or_a_resume() {
             new_limit: 12_540_000,
             approved_by: b"zahary".to_vec(),
             reason: Vec::new(),
-            timestamp: at(20) / 1000,
+            timestamp: at(20),
         },
     );
     let mut released = events.clone();
@@ -1572,4 +1580,625 @@ async fn test_a_legacy_park_store_session_is_an_inbox_item() {
     let items = inbox.items.iter().map(|item| item.session.id.as_str()).collect::<Vec<_>>();
     assert_eq!(items, vec![id.as_str()], "the park is an item");
     assert_eq!(inbox.items[0].id, format!("{id}@{}", at(10)));
+}
+
+// ---------------------------------------------------------------------------
+// The persisted wait state (milestone M16): every reader copies one row
+//
+// These tests run a real single-user server (`DefaultServerDependencies`,
+// the production wiring) over a temporary SQLite database, with or without a
+// recordings directory: the rows are written by the production paths (the
+// session store's append hook, the recording-summary maintainer, the
+// backfill) and read by the production handlers. Nothing is mocked: the
+// in-memory store keeps no rows, which is exactly what is under test.
+
+/// A real single-user server over `dir`, with a recordings directory when
+/// `recordings`, and its background tasks' abort handles.
+async fn wait_state_server(
+    dir: &std::path::Path,
+    recordings: bool,
+) -> (AppState, Vec<tokio::task::AbortHandle>) {
+    let config = crate::ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind address"),
+        database_path: dir.join("rest.sqlite").to_string_lossy().to_string(),
+        recordings_dir: recordings.then(|| dir.join("recordings")),
+        ..crate::ServerConfig::default()
+    };
+    let (state, aborts) = crate::dependencies::DefaultServerDependencies::new_read_only(config)
+        .await
+        .expect("server state")
+        .into_state_with_abort_handles();
+    assert!(
+        crate::wait_state::rows_kept(&state),
+        "a single-user server keeps the rows"
+    );
+    (state, aborts)
+}
+
+fn stop_background(aborts: Vec<tokio::task::AbortHandle>) {
+    for abort in aborts {
+        abort.abort();
+    }
+}
+
+/// Register `id` as a direct session in `status`: a store session, born with
+/// its live row.
+async fn register_session(state: &AppState, id: &str, status: SessionStatus) {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER,
+        axum::http::HeaderValue::from_static("wait-state-agreement-device"),
+    );
+    crate::handlers::direct_sessions::register_direct_session(
+        axum::Extension(ah_local_db::TenantContext::default()),
+        None,
+        axum::extract::State(state.clone()),
+        axum::extract::Path(id.to_string()),
+        headers,
+        axum::Json(ah_rest_api_contract::DirectSessionRegistration {
+            agent: Some("claude-code".to_string()),
+            ..ah_rest_api_contract::DirectSessionRegistration::bare(status)
+        }),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("registration of {id} refused: {}", refusal.status()));
+}
+
+async fn wait_row(state: &AppState, id: &str) -> Option<ah_local_db::SessionWaitStateRecord> {
+    ah_local_db::SessionWaitStateStore::get(state.db.pool(), id)
+        .await
+        .expect("read the row")
+}
+
+/// What the list, the detail and the inbox say of one session's wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Views {
+    list: (bool, Option<String>),
+    detail: (bool, Option<String>),
+    /// The inbox item's kind (snake case) and id, if the session is one.
+    item: Option<(String, String)>,
+}
+
+/// Read `ids` through `GET /api/v1/sessions`, `GET /api/v1/sessions/{id}` and
+/// `GET /api/v1/inbox`, and assert they agree on each: the list and the
+/// detail show the same `awaiting_input` and `state`, the session is an inbox
+/// item exactly when it awaits input, and the item's kind and id are its
+/// row's. Returns each session's views and the inbox read.
+async fn agreeing_views(state: &AppState, ids: &[&str]) -> (HashMap<String, Views>, InboxResponse) {
+    let tenant = ah_local_db::TenantContext::default();
+    let listed = crate::handlers::sessions::list_sessions(
+        axum::Extension(tenant.clone()),
+        axum::Extension(ah_local_db::TeamContext::new(tenant.clone(), None)),
+        axum::extract::State(state.clone()),
+        axum::extract::Query(FilterQuery::default()),
+        axum::http::Extensions::new(),
+    )
+    .await
+    .expect("the list")
+    .0;
+    let inbox = inbox_for(
+        state,
+        &FilterQuery::default(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        None,
+        true,
+    )
+    .await
+    .expect("the inbox");
+    let mut views = HashMap::new();
+    for id in ids {
+        let in_list = listed
+            .items
+            .iter()
+            .find(|session| session.id == *id)
+            .unwrap_or_else(|| panic!("{id} is listed"));
+        let detail = crate::handlers::sessions::get_session(
+            axum::Extension(tenant.clone()),
+            axum::extract::State(state.clone()),
+            axum::extract::Path(id.to_string()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{id} reads back"))
+        .0
+        .session;
+        let item = inbox.items.iter().find(|item| item.session.id == *id).map(|item| {
+            let kind = serde_json::to_value(item.kind)
+                .expect("kind")
+                .as_str()
+                .expect("a kind is a string")
+                .to_string();
+            (kind, item.id.clone())
+        });
+        let view = Views {
+            list: (
+                in_list.activity.awaiting_input,
+                in_list.activity.state.clone(),
+            ),
+            detail: (
+                detail.activity.awaiting_input,
+                detail.activity.state.clone(),
+            ),
+            item,
+        };
+        assert_eq!(
+            view.list, view.detail,
+            "{id}: the list and the detail agree"
+        );
+        assert_eq!(
+            view.item.is_some(),
+            view.list.0,
+            "{id}: an inbox item exactly when it awaits input ({view:?})"
+        );
+        if let Some((kind, item_id)) = &view.item {
+            let row = wait_row(state, id).await.expect("an item has its row");
+            let waiting = crate::wait_state::waiting_of(&row).expect("its row waits");
+            assert_eq!(
+                Some(kind),
+                row.kind.as_ref(),
+                "{id}: the item's kind is its row's"
+            );
+            assert_eq!(
+                item_id,
+                &waiting.item_id(id),
+                "{id}: the item's id is its row's wait"
+            );
+        }
+        views.insert(id.to_string(), view);
+    }
+    (views, inbox)
+}
+
+/// M16: the list, the detail and the inbox give the same `awaiting_input`,
+/// `state`, kind and item id on every fixture, because all three copy the
+/// session's persisted row:
+///
+/// * a park and a park released by a resume, both appended by the store
+///   (mirrored into the recording and folded by the maintainer);
+/// * a park recorded by a recording alone (no store row);
+/// * a session whose `sessions.status` (`completed`, written outside the
+///   store) differs from its recording's newer `running`: the list adopts the
+///   recording's status for the session, but the wait is the row's, projected
+///   with the session's status;
+/// * a session with no row (`unknown`, no item, counted by the inbox);
+/// * a row of an older fold version, read as it is, then refolded by the
+///   backfill.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#the-wait-state-is-kept-per-session
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_list_detail_and_inbox_agree_on_every_wait_fixture() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (state, aborts) = wait_state_server(dir.path(), true).await;
+    // The test drives the backfill itself.
+    stop_background(aborts);
+    let store = &state.session_store;
+
+    register_session(&state, "agree-store-park", SessionStatus::Running).await;
+    store
+        .add_session_event("agree-store-park", question(1, "Which branch?"))
+        .await
+        .expect("park");
+
+    register_session(&state, "agree-store-release", SessionStatus::Running).await;
+    for event in [
+        parked(1),
+        SessionEvent::session_resumed(SessionDeliverer::Human, at(2)),
+    ] {
+        store.add_session_event("agree-store-release", event).await.expect("event");
+    }
+
+    let writers = state.ahr_event_writers.clone().expect("a recordings registry");
+    for event in [status(1, SessionStatus::Running), parked(10)] {
+        writers
+            .write_event("agree-recording-only", &event, 0)
+            .expect("write the recording");
+    }
+    writers.flush_session("agree-recording-only");
+
+    // The recording says `running` after the row's end: the list adopts it
+    // for the session's status.
+    register_session(&state, "agree-status-mismatch", SessionStatus::Running).await;
+    for event in [status(0, SessionStatus::Running), parked(1)] {
+        store.add_session_event("agree-status-mismatch", event).await.expect("event");
+    }
+
+    register_session(&state, "agree-unknown", SessionStatus::Running).await;
+    store.add_session_event("agree-unknown", parked(1)).await.expect("park");
+
+    register_session(&state, "agree-old-fold", SessionStatus::Running).await;
+    store
+        .add_session_event("agree-old-fold", question(1, "Ship it?"))
+        .await
+        .expect("park");
+
+    crate::recording_summaries::catch_up(&state).await.expect("fold the recordings");
+    let pool = state.db.pool();
+    // Written outside the store, as the daemon's recorder writes a status:
+    // the row is caught up by the readers.
+    sqlx::query(
+        "UPDATE sessions SET status = 'completed', ended_at = '2020-01-01T00:00:00Z' \
+         WHERE id = 'agree-status-mismatch'",
+    )
+    .execute(pool)
+    .await
+    .expect("end the session outside the store");
+    // A session from before the rows existed.
+    ah_local_db::SessionWaitStateStore::delete(pool, "agree-unknown")
+        .await
+        .expect("forget the row");
+    // A row of an older fold version.
+    let mut old = wait_row(&state, "agree-old-fold").await.expect("row");
+    old.fold_version = crate::wait_state::WAIT_FOLD_VERSION - 1;
+    let mut tx = ah_local_db::SessionWaitStateStore::begin_write(pool).await.expect("tx");
+    ah_local_db::SessionWaitStateStore::upsert_in_tx(&mut tx, &old)
+        .await
+        .expect("age the row");
+    tx.commit().await.expect("commit");
+
+    let ids = [
+        "agree-store-park",
+        "agree-store-release",
+        "agree-recording-only",
+        "agree-status-mismatch",
+        "agree-unknown",
+        "agree-old-fold",
+    ];
+    let (views, inbox) = agreeing_views(&state, &ids).await;
+    let kind = |id: &str| views[id].item.as_ref().map(|(kind, _)| kind.as_str());
+    let shown = |id: &str| views[id].list.clone();
+    let waiting_on_operator = Some("waiting_on_operator".to_string());
+
+    assert_eq!(kind("agree-store-park"), Some("blocked_question"));
+    assert_eq!(
+        shown("agree-store-park"),
+        (true, waiting_on_operator.clone())
+    );
+    assert!(!shown("agree-store-release").0, "the resume released it");
+    assert_eq!(kind("agree-recording-only"), Some("ended_turn"));
+    assert_eq!(
+        views["agree-recording-only"].item.as_ref().map(|(_, id)| id.clone()),
+        Some(format!("agree-recording-only@{}", at(10))),
+        "the wait starts at the recorded park"
+    );
+    assert!(
+        !shown("agree-status-mismatch").0,
+        "a completed session's turn end is no wait, whatever the recording says"
+    );
+    assert_eq!(
+        shown("agree-unknown"),
+        (false, Some(crate::wait_state::UNKNOWN_STATE.to_string())),
+        "no row: unknown, and no item"
+    );
+    assert!(inbox.unknown >= 1, "the inbox counts it: {}", inbox.unknown);
+    assert_eq!(
+        shown("agree-old-fold"),
+        (true, waiting_on_operator.clone()),
+        "an older fold version is read as it is"
+    );
+    assert!(inbox.backfill.is_some(), "the backfill is not done");
+
+    // The backfill refolds the old row and builds the missing one; the three
+    // still agree, now on the rebuilt rows.
+    let source = crate::wait_state::history_source(&state).expect("a history source");
+    let mut skipped = std::collections::HashSet::new();
+    while crate::wait_state::backfill_pass(pool, &source, &mut skipped)
+        .await
+        .expect("a backfill pass")
+        .found_work()
+    {}
+    let (views, inbox) = agreeing_views(&state, &ids).await;
+    let rebuilt = wait_row(&state, "agree-old-fold").await.expect("row");
+    assert_eq!(rebuilt.fold_version, crate::wait_state::WAIT_FOLD_VERSION);
+    assert_eq!(rebuilt.origin, ah_local_db::WaitStateOrigin::Backfill);
+    assert_eq!(
+        views["agree-old-fold"].list,
+        (true, waiting_on_operator.clone())
+    );
+    assert_eq!(
+        views["agree-unknown"].item.as_ref().map(|(kind, _)| kind.as_str()),
+        Some("ended_turn"),
+        "the backfill built its row from its history"
+    );
+    assert!(!views["agree-status-mismatch"].list.0);
+    assert_eq!((inbox.backfill, inbox.unknown), (None, 0), "complete");
+}
+
+/// M16: a server restarted over 5k sessions that have rows reads them: its
+/// inbox reads no session's history (every history read is counted,
+/// `crate::handlers::sessions::history_loads`), and `GET /api/v1/inbox`
+/// answers in under 100 ms. The only histories read after the answer are the
+/// cache-warmth hydrations the inbox queued in the background for its items,
+/// at most one per item.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#the-wait-state-is-kept-per-session
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_restart_reads_rows_with_zero_replay_for_5k_sessions() {
+    const SESSIONS: usize = 5_000;
+    const EVERY_WAITING: usize = 50;
+    let dir = tempfile::tempdir().expect("temp dir");
+    {
+        let (state, aborts) = wait_state_server(dir.path(), false).await;
+        let pool = state.db.pool();
+        let mut tx = ah_local_db::SessionWaitStateStore::begin_write(pool).await.expect("tx");
+        for index in 0..SESSIONS {
+            let id = format!("restart-{index:05}");
+            sqlx::query(
+                "INSERT INTO sessions (id, org_id, status, started_at) \
+                 VALUES (?, ?, 'running', '2026-11-18T00:00:00.000Z')",
+            )
+            .bind(&id)
+            .bind(ah_local_db::DEFAULT_TENANT_ID)
+            .execute(&mut *tx)
+            .await
+            .expect("insert a session");
+            let mut row = crate::wait_state::WaitStateRow::empty(
+                &id,
+                Some(ah_local_db::DEFAULT_TENANT_ID.to_string()),
+                None,
+                Some(SessionStatus::Running),
+                ah_local_db::WaitStateOrigin::Live,
+            );
+            if index % EVERY_WAITING == 0 {
+                row = crate::wait_state::advance(
+                    Some(row),
+                    &id,
+                    crate::wait_state::Stream::Store,
+                    1,
+                    &question(1, "Which branch?"),
+                    None,
+                )
+                .expect("the question parks");
+            }
+            ah_local_db::SessionWaitStateStore::upsert_in_tx(
+                &mut tx,
+                &row.to_record().expect("record"),
+            )
+            .await
+            .expect("write the row");
+        }
+        tx.commit().await.expect("commit");
+        stop_background(aborts);
+    }
+
+    let loads_before = crate::handlers::sessions::history_loads();
+    let (state, aborts) = wait_state_server(dir.path(), false).await;
+    let started = std::time::Instant::now();
+    let inbox = inbox_for(
+        &state,
+        &FilterQuery::default(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        None,
+        true,
+    )
+    .await
+    .expect("the inbox");
+    let elapsed = started.elapsed();
+    // No history was read to answer: the only histories this process can
+    // have read since the restart are the cache-warmth hydrations the inbox
+    // queued, which run in the background.
+    let read_loads = crate::handlers::sessions::history_loads() - loads_before;
+    let queued = state.cache_warmth.queued_hydrations();
+    assert!(
+        read_loads <= queued,
+        "{read_loads} histories read by the answer, {queued} of them queued cache-warmth \
+         hydrations: the rest are replays"
+    );
+    let waiting = SESSIONS / EVERY_WAITING;
+    assert_eq!(
+        inbox.items.len(),
+        waiting,
+        "every waiting session, from its row"
+    );
+    assert_eq!(
+        (inbox.backfill, inbox.unknown),
+        (None, 0),
+        "every row is complete"
+    );
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "the inbox over {SESSIONS} sessions answered in {elapsed:?}"
+    );
+
+    // Zero replay: every history read since the restart is a cache-warmth
+    // hydration the inbox queued, and it queued at most one per item.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let loads = crate::handlers::sessions::history_loads() - loads_before;
+        let queued = state.cache_warmth.queued_hydrations();
+        if loads == queued {
+            assert!(
+                queued <= u64::try_from(waiting).expect("count"),
+                "{queued} hydrations queued for {waiting} items"
+            );
+            break;
+        }
+        assert!(
+            loads < queued && std::time::Instant::now() < deadline,
+            "{loads} histories read since the restart, {queued} of them queued cache-warmth \
+             hydrations: the rest are replays"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop_background(aborts);
+}
+
+/// Append `event` to `id`'s `session_events` through `store`, in its durable
+/// form, as the session store appends it.
+async fn store_event(store: &ah_local_db::SessionEventStore<'_>, id: &str, event: SessionEvent) {
+    let (kind, payload) =
+        ah_rest_api_contract::durable_session_event(&event).expect("durable form");
+    store.append(id, &kind, Some(&payload)).await.expect("append");
+}
+
+/// M16: the backfill's `done` count rises from 0 to the total, eight sessions
+/// a pass, newest first; a `partial` row (started by a live event of a
+/// session that had no row) is rebuilt from the whole history; and a live
+/// event stored while the backfill replays a session is kept: the backfill
+/// does not write its replay over the row the event wrote, and rebuilds the
+/// session again later with the event in its history.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#the-wait-state-is-kept-per-session
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
+    const HISTORIES: usize = 20;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (state, aborts) = wait_state_server(dir.path(), false).await;
+    // The test drives the backfill itself.
+    stop_background(aborts);
+    let pool = state.db.pool();
+    let source = crate::wait_state::history_source(&state).expect("a history source");
+    assert_eq!(source, crate::wait_state::HistorySource::Store);
+    let unhooked = ah_local_db::SessionEventStore::new(pool);
+    let hooked = ah_local_db::SessionEventStore::new(pool)
+        .with_hook(Some(crate::wait_state::WaitStateHook::shared()));
+    let session = |id: String, minute: usize| async move {
+        sqlx::query(
+            "INSERT INTO sessions (id, org_id, status, started_at) VALUES (?, ?, 'running', ?)",
+        )
+        .bind(&id)
+        .bind(ah_local_db::DEFAULT_TENANT_ID)
+        .bind(format!("2026-11-18T00:{minute:02}:00.000Z"))
+        .execute(pool)
+        .await
+        .expect("insert a session");
+    };
+
+    // Sessions from before the rows existed: a history and no row. The two
+    // oldest are the racer and the partial one.
+    session("backfill-racer".to_string(), 0).await;
+    store_event(&unhooked, "backfill-racer", question(1, "Racing?")).await;
+    session("backfill-partial".to_string(), 1).await;
+    store_event(&unhooked, "backfill-partial", parked(1)).await;
+    let mut ids = Vec::new();
+    for index in 0..HISTORIES {
+        let id = format!("backfill-{index:02}");
+        session(id.clone(), 10 + index).await;
+        store_event(&unhooked, &id, parked(1)).await;
+        if index % 2 == 1 {
+            store_event(
+                &unhooked,
+                &id,
+                SessionEvent::session_resumed(SessionDeliverer::Human, at(2)),
+            )
+            .await;
+        }
+        ids.push(id);
+    }
+    let total = u64::try_from(HISTORIES + 2).expect("count");
+    let read = || async {
+        inbox_for(
+            &state,
+            &FilterQuery::default(),
+            ah_local_db::DEFAULT_TENANT_ID,
+            None,
+            true,
+        )
+        .await
+        .expect("the inbox")
+    };
+    let inbox = read().await;
+    assert_eq!(
+        inbox.backfill,
+        Some(ah_rest_api_contract::InboxBackfill { done: 0, total })
+    );
+    assert_eq!(inbox.unknown, total);
+    assert!(inbox.items.is_empty(), "no row, no item");
+
+    // A live event of the partial session: its row starts from the question
+    // alone (`partial`), the park before it unseen.
+    store_event(&hooked, "backfill-partial", question(5, "Now?")).await;
+    let partial = wait_row(&state, "backfill-partial").await.expect("a partial row");
+    assert_eq!(partial.origin, ah_local_db::WaitStateOrigin::Partial);
+    assert_eq!(
+        read().await.unknown,
+        total,
+        "a partial row is not known yet"
+    );
+
+    // The backfill replays the racer; a live resume is stored meanwhile and
+    // starts its row. The replay, which saw only the question, is not written
+    // over it.
+    let replayed = crate::wait_state::rebuild_row(pool, &source, "backfill-racer")
+        .await
+        .expect("rebuild")
+        .expect("a readable history");
+    assert!(
+        replayed.record.needs_input,
+        "the replay saw the question only"
+    );
+    store_event(
+        &hooked,
+        "backfill-racer",
+        SessionEvent::session_resumed(SessionDeliverer::Human, at(2)),
+    )
+    .await;
+    assert!(
+        !crate::wait_state::commit_rebuilt(pool, &replayed).await.expect("commit"),
+        "the replay is refused: the row changed while it was read"
+    );
+    let raced = wait_row(&state, "backfill-racer").await.expect("the live row");
+    assert!(!raced.needs_input, "the live resume is kept");
+
+    // Passes of eight, newest first, until done.
+    let mut skipped = std::collections::HashSet::new();
+    let first = crate::wait_state::backfill_pass(pool, &source, &mut skipped)
+        .await
+        .expect("a pass");
+    assert_eq!(first.built, crate::wait_state::BACKFILL_BATCH);
+    for (index, id) in ids.iter().enumerate() {
+        let newest = index >= HISTORIES - crate::wait_state::BACKFILL_BATCH;
+        assert_eq!(
+            wait_row(&state, id).await.is_some(),
+            newest,
+            "{id}: the first pass builds the newest sessions"
+        );
+    }
+    let mut done = vec![read().await.backfill.map_or(total, |backfill| backfill.done)];
+    while crate::wait_state::backfill_pass(pool, &source, &mut skipped)
+        .await
+        .expect("a pass")
+        .found_work()
+    {
+        done.push(read().await.backfill.map_or(total, |backfill| backfill.done));
+    }
+    assert!(
+        done.windows(2).all(|pair| pair[0] <= pair[1]),
+        "done only rises: {done:?}"
+    );
+    assert_eq!(
+        done.last(),
+        Some(&total),
+        "done reaches the total: {done:?}"
+    );
+    let inbox = read().await;
+    assert_eq!((inbox.backfill, inbox.unknown), (None, 0));
+
+    // The partial row, rebuilt from the whole history: the wait started at
+    // the park, before the question refined it.
+    let rebuilt = wait_row(&state, "backfill-partial").await.expect("row");
+    assert_eq!(rebuilt.origin, ah_local_db::WaitStateOrigin::Backfill);
+    assert_eq!(rebuilt.kind.as_deref(), Some("blocked_question"));
+    let waiting = crate::wait_state::waiting_of(&rebuilt).expect("it waits");
+    assert_eq!(waiting.since, time(1), "the park the live row never saw");
+    // The racer, rebuilt with the live resume in its history: released.
+    let racer = wait_row(&state, "backfill-racer").await.expect("row");
+    assert_eq!(racer.origin, ah_local_db::WaitStateOrigin::Backfill);
+    assert!(!racer.needs_input, "the live event survived the backfill");
+    // The items: the parks no resume followed, and the partial session.
+    let mut listed = inbox.items.iter().map(|item| item.session.id.clone()).collect::<Vec<_>>();
+    listed.sort();
+    let mut expected = ids
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| index % 2 == 0)
+        .map(|(_, id)| id.clone())
+        .chain(std::iter::once("backfill-partial".to_string()))
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(listed, expected);
 }

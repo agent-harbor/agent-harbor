@@ -101,8 +101,7 @@ export function TerminalLinksMenu(props: TerminalLinksMenuProps): JSX.Element {
       data-testid="terminal-links-menu"
       onKeyDown={onKeyDown}
       class={`
-        absolute z-30 max-h-80 min-w-[16rem] max-w-[32rem] overflow-y-auto rounded-md border
-        border-bdr bg-surface-overlay shadow-xl
+        absolute z-50 max-h-80 min-w-[16rem] max-w-[min(32rem,calc(100vw-1rem))] overflow-y-auto popup-surface
       `}
       style={
         props.anchor
@@ -110,13 +109,11 @@ export function TerminalLinksMenu(props: TerminalLinksMenuProps): JSX.Element {
           : { right: '0.5rem', top: '0.5rem' }
       }
     >
-      <div class="border-b border-bdr px-3 py-1.5 text-xs font-semibold text-muted">
-        {props.title}
-      </div>
+      <div class="popup-section-label border-b border-bdr-subtle pb-1.5">{props.title}</div>
       <Show
         when={props.items.length > 0}
         fallback={
-          <div class="px-3 py-1.5 text-xs text-muted">{props.emptyText ?? 'Nothing here'}</div>
+          <div class="popup-item-meta px-3 py-1.5">{props.emptyText ?? 'Nothing here'}</div>
         }
       >
         <For each={props.items}>
@@ -126,10 +123,7 @@ export function TerminalLinksMenu(props: TerminalLinksMenuProps): JSX.Element {
               role="menuitem"
               data-testid="terminal-links-menu-item"
               title={item.description}
-              class={`
-                block w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover
-                focus:bg-surface-hover focus:outline-none
-              `}
+              class="popup-item flex-col items-start gap-0"
               onClick={event => {
                 event.preventDefault();
                 event.stopPropagation();
@@ -137,8 +131,8 @@ export function TerminalLinksMenu(props: TerminalLinksMenuProps): JSX.Element {
                 item.choose();
               }}
             >
-              <span class="block truncate font-mono text-heading">{item.label}</span>
-              <span class="block truncate text-muted">{item.description}</span>
+              <span class="block w-full truncate font-mono text-xs text-heading">{item.label}</span>
+              <span class="popup-item-meta block w-full truncate">{item.description}</span>
             </button>
           )}
         </For>

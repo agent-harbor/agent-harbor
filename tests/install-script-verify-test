@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words hdiutil
+#
+# What the installer verifies, and which version it installs (IS-M3,
+# milestones/2026-11-19-Install-Script-and-Nix-Route; install-script-and-nix-route-draft.md
+# §0 A10 and A13, S4 step 6; issues/2026-11-19-the-installer-ignores-version-on-linux.org).
+#
+#   - Its commands are run after the install: `ah --version`, `oq --version`,
+#     `agentharborfs-fuse --help`, and a check that the Electron app's
+#     launcher exists (not on Alpine; BPP-M2p). A command that fails fails the
+#     install (exit 1).
+#   - The Linux repositories carry only the current release, so a --version
+#     (or VERSION) other than `latest` stops with exit status 2 before any
+#     command runs: no query, no download, no change. Before IS-M3 it was
+#     accepted, printed in the banner and ignored.
+#   - macOS honours --version: the DMG requested is
+#     macos/v<version>/AgentHarbor-<version>-arm64.dmg, and without it the
+#     `latest` alias.
+#
+# The host is faked; the mock justification is in
+# tests/lib/install-script-harness.sh (here also `uname`, to fake a Mac, and
+# brew/hdiutil, which record their calls and mount nothing).
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/install-script-verify.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+mkdir -p "${work}/home"
+
+# shellcheck source=lib/install-script-harness.sh
+source "${root}/tests/lib/install-script-harness.sh"
+ish_need_shells
+
+bundle_dir="${work}/bundle"
+if ! ish_bundle "$bundle_dir"; then
+  printf 'FAIL bundle-install-script.sh failed (log: %s)\n' "$log" >&2
+  exit 1
+fi
+bundle="${bundle_dir}/install.sh"
+dev="${root}/install/install.sh"
+
+all_pms="apt-get dpkg-query dnf yum rpm pacman apk"
+bin_for() { # bin_for NAME KEEP...: a closed PATH with only the package-manager fakes in KEEP
+  local name="$1" omit="" pm
+  shift
+  for pm in $all_pms; do
+    case " $* " in *" $pm "*) ;; *) omit="$omit $pm" ;; esac
+  done
+  # shellcheck disable=SC2086 # the omitted tools are separate words
+  ish_make_bin "${work}/bin-${name}" $omit
+  printf '%s' "${work}/bin-${name}"
+}
+osr() { # osr NAME KEY=VALUE...
+  local f="${work}/os-release-$1"
+  shift
+  ish_os_release "$f" "$@"
+  printf '%s' "$f"
+}
+clean_installed() { rm -f "${1:?}/ah" "${1:?}/oq" "${1:?}/agentharborfs-fuse"; }
+
+ubuntu="$(osr ubuntu ID=ubuntu ID_LIKE=debian)"
+apt_bin="$(bin_for apt apt-get dpkg-query)"
+
+# --- verification: ah, oq, agentharborfs-fuse and the Electron app -----------
+# One package (BPP-M2p): every install verifies all of them; the Electron
+# launcher only exists (it is not started), and not on Alpine.
+ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes
+expect_rc "verify" 0
+expect_contains "verify" "$calls" "RUN ah --version"
+expect_contains "verify" "$calls" "RUN oq --version"
+expect_contains "verify" "$calls" "RUN agentharborfs-fuse --help"
+expect_contains "verify" "$out" "Verified: test -e"
+clean_installed "$apt_bin"
+
+# A failing `oq --version` (installed, but broken) fails the install.
+ISH_ENV=(FAKE_BROKEN=oq)
+ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes
+expect_rc "oq fails" 1
+expect_contains "oq fails" "$calls" "RUN oq --version"
+expect_contains "oq fails" "$out" "Verification failed: 'oq --version'"
+clean_installed "$apt_bin"
+ISH_ENV=(FAKE_BROKEN=agentharborfs-fuse)
+ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes
+expect_rc "agentharborfs-fuse fails" 1
+expect_contains "agentharborfs-fuse fails" "$out" "Verification failed: 'agentharborfs-fuse --help'"
+clean_installed "$apt_bin"
+ISH_ENV=()
+
+# --- --version on Linux: only `latest`, refused before any command ----------
+refuse_version() { # refuse_version WHAT BIN OSR HOW SCRIPT ARGS...
+  local what="$1" bin="$2" f="$3" how="$4" script="$5"
+  shift 5
+  ish_run "$bin" "$f" "$how" "$script" "$@"
+  expect_rc "$what" 2
+  if [ -z "$calls" ]; then pass; else fail "[$what] commands ran before the refusal: $(printf '%s' "$calls" | tr '\n' ';')"; fi
+  expect_contains "$what" "$out" "only the current release"
+  expect_contains "$what" "$out" "Nothing was installed"
+}
+refuse_version "--version apt" "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --version 0.6.16 --yes
+refuse_version "--version apt dev" "$apt_bin" "$ubuntu" "file:bash" "$dev" --version 0.6.16 --yes
+refuse_version "--version apt dry-run" "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --version v0.6.16 --dry-run
+refuse_version "--version dnf" "$(bin_for dnf dnf rpm)" "$(osr fedora ID=fedora)" "stdin:dash" "$bundle" --version 0.6.16 --yes
+refuse_version "--version pacman" "$(bin_for pacman pacman)" "$(osr arch ID=arch)" "stdin:dash" "$bundle" --version 0.6.16 --yes
+refuse_version "--version apk" "$(bin_for apk apk)" "$(osr alpine ID=alpine)" "stdin:dash" "$bundle" --version 0.6.16 --yes
+# An installed agent-harbor does not get past it either.
+ISH_ENV=(FAKE_INSTALLED=agent-harbor)
+refuse_version "--version installed" "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --version 0.6.16 --yes
+# VERSION in the environment is the same option.
+ISH_ENV=(VERSION=0.6.16)
+refuse_version "VERSION=0.6.16" "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes
+ISH_ENV=()
+# `latest` is the default, and proceeds.
+clean_installed "$apt_bin"
+ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --version latest --dry-run
+expect_rc "--version latest" 0
+expect_contains "--version latest" "$out" "sudo apt-get install -y agent-harbor tmux"
+
+# --- --version on macOS: the versioned DMG ----------------------------------
+mac_bin="$(bin_for mac)"
+ISH_ENV=(FAKE_UNAME_S=Darwin FAKE_UNAME_M=arm64)
+ish_run "$mac_bin" "${work}/no-os-release" "stdin:dash" "$bundle" --version 0.6.16 --dry-run
+expect_rc "macos --version dry-run" 0
+expect_no_changes "macos --version dry-run"
+expect_contains "macos --version dry-run" "$out" "https://downloads.agent-harbor.com/macos/v0.6.16/AgentHarbor-0.6.16-arm64.dmg"
+# A real (faked) run requests that DMG. The fake hdiutil mounts nothing, so
+# the run stops there.
+ish_run "$mac_bin" "${work}/no-os-release" "stdin:dash" "$bundle" --version v0.6.16 --yes
+expect_contains "macos --version" "$calls" "NET curl -fsSL -o"
+expect_contains "macos --version" "$calls" "https://downloads.agent-harbor.com/macos/v0.6.16/AgentHarbor-0.6.16-arm64.dmg"
+expect_lacks "macos --version" "$out" "only the current release"
+ish_run "$mac_bin" "${work}/no-os-release" "stdin:dash" "$bundle" --yes
+expect_contains "macos latest" "$calls" "https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-arm64.dmg"
+# A pre-release version is a version.
+ish_run "$mac_bin" "${work}/no-os-release" "stdin:dash" "$bundle" --version 0.6.17-rc.1 --dry-run
+expect_rc "macos pre-release" 0
+expect_contains "macos pre-release" "$out" "macos/v0.6.17-rc.1/AgentHarbor-0.6.17-rc.1-arm64.dmg"
+
+# --- a --version that is not a version: exit 2 before any command -----------
+# It would be put into the DMG URL, so a path or URL is refused, on both
+# platforms, and not echoed back.
+refuse_malformed() { # refuse_malformed WHAT BIN OSR VERSION
+  ish_run "$2" "$3" "stdin:dash" "$bundle" --version "$4" --yes
+  expect_rc "$1" 2
+  if [ -z "$calls" ]; then pass; else fail "[$1] commands ran before the refusal: $(printf '%s' "$calls" | tr '\n' ';')"; fi
+  expect_contains "$1" "$out" "must be 'latest' or a release version"
+  expect_lacks "$1" "$out" "$4"
+}
+for bad in "../../evil" "0.6.17/../x" "https://evil.example/x" "0.6.17;id" "latest-ish" ""; do
+  [ -n "$bad" ] || continue
+  refuse_malformed "macos --version '${bad}'" "$mac_bin" "${work}/no-os-release" "$bad"
+done
+ISH_ENV=()
+refuse_malformed "linux --version '../../evil'" "$apt_bin" "$ubuntu" "../../evil"
+
+ish_finish install-script-verify "the install verifies ah, oq, agentharborfs-fuse and the Electron app and fails on a broken one; --version is refused on Linux before any command and selects the DMG on macOS"

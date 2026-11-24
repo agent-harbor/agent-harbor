@@ -4,17 +4,36 @@
  */
 
 import type { StorybookConfig } from 'storybook-solidjs-vite';
-import { dirname, resolve } from 'path';
-import { existsSync } from 'fs';
+import { dirname, extname, resolve } from 'path';
+import { existsSync, readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import type { UserConfig } from 'vite';
 import solidSvg from 'vite-plugin-solid-svg';
+
+import { ahRecordingPlugin } from '../vite/ah-recording-plugin';
+import {
+  FEEDBACK_KIT_STATIC_ROOT,
+  feedbackKitStaticPath,
+} from '../src/stories/fixtures/feedback-templates';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 function getAbsolutePath(value: string): any {
   return dirname(fileURLToPath(import.meta.resolve(`${value}/package.json`)));
 }
+
+/** The feedback kit (assets/feedback-kit/), the one copy the REST server serves too. */
+const FEEDBACK_KIT_DIR = resolve(__dirname, '../../../assets/feedback-kit');
+const CONTENT_TYPES: Record<string, string> = {
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.webm': 'video/webm',
+  '.json': 'application/json',
+};
 
 const config: StorybookConfig = {
   stories: [
@@ -161,9 +180,38 @@ const config: StorybookConfig = {
     // Add vite-plugin-solid-svg to handle SVG imports as SolidJS components
     config.plugins = config.plugins || [];
     config.plugins.push(solidSvg({ defaultAsComponent: false }));
+    // `ah-recording:<scenario>`: the recorded sessions the stand-ins replay,
+    // recorded once and cached under target/webui-recordings/ (WTA-AREQ13),
+    // the same plugin as Vitest's.
+    config.plugins.push(ahRecordingPlugin());
     return config;
   },
-  staticDirs: ['../public'],
+  // The feedback kit at the REST server's own paths: `/api/v1/feedback-kit.css`,
+  // `/api/v1/feedback-client.js`, `/api/v1/feedback-kit.md`, and each stand-in
+  // request's content directory (`/api/v1/tasks/{t}/feedback/{id}/content/…`,
+  // its template; a directory serves its `index.html`), from the static copy
+  // of assets/feedback-kit/ below (stories/fixtures/feedback-templates.ts).
+  experimental_devServer: app =>
+    app.use((req, res, next) => {
+      const path = (req.url ?? '').split('?')[0] ?? '';
+      const file = feedbackKitStaticPath(path);
+      if (!file) return next();
+      // Served here: the static mounts below match the path the request came with.
+      const onDisk = resolve(FEEDBACK_KIT_DIR, file.slice(`${FEEDBACK_KIT_STATIC_ROOT}/`.length));
+      if (!onDisk.startsWith(`${FEEDBACK_KIT_DIR}/`) || !existsSync(onDisk)) return next();
+      res.setHeader('Content-Type', CONTENT_TYPES[extname(onDisk)] ?? 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.end(readFileSync(onDisk));
+    }),
+  staticDirs: [
+    '../public',
+    // The feedback kit (specs/Agent-Feedback.md § The feedback kit): its
+    // stylesheet, helper, reference and templates, the one copy the REST
+    // server serves too. The stand-in requests' content directories are its
+    // templates, so the agent's pages load in the sandboxed iframe and their
+    // attachments resolve by relative path.
+    { from: '../../../assets/feedback-kit', to: '/feedback-kit' },
+  ],
 };
 
 export default config;

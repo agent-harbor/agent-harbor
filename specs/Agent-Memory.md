@@ -28,6 +28,7 @@ Agent Memory is the persistence layer for experiential knowledge accumulated by 
 ```
 .ah/memory/
 ├── preferences.md          # user preferences and working patterns
+├── expertise.md            # the user's expertise per domain (the user profile)
 ├── decisions.md            # architectural and design decisions made
 ├── procedures.md           # how-to knowledge for this workspace
 ├── project-context.md      # facts about the project and codebase
@@ -76,6 +77,39 @@ User preferences, communication style, and working patterns.
 - "Works 09:00-18:00 CET; avoid heartbeat notifications outside those hours."
 
 **Lifecycle:** Long-lived. Updated explicitly by user instruction or inferred from behavior patterns.
+
+### Expertise (`expertise.md`)
+
+The user's profile of strengths and weaknesses, per domain (operator,
+2026-11-19: "Agent Harbor is supposed to have a profile for user (or to build
+one over time), trying to understand the strengths and weaknesses in the
+knowledge of the user"). One line per domain the agents have evidence about:
+
+```markdown
+- security: expert. Corrected the token-scope design twice (journal 2026-11-12, 2026-11-15).
+- ux: familiar. Chooses between layouts quickly; asked for explanations of a11y terms.
+- nix: novice. Asked what a flake input is (episode 2026-11-03-onboarding).
+```
+
+- **Levels**: `expert`, `familiar`, `novice`. A domain with no line has no
+  evidence. When an agent needs the user's level in such a domain (the
+  `judgement` approval policy does), it asks the user once, and writes the
+  answer as the domain's line, citing the question (operator decision,
+  2026-11-24).
+- **Built over time** from the user's answers and corrections: a correction of
+  an agent's technical choice is evidence of expertise; a question about a
+  domain's basics, or an answer delegating the choice ("you decide"), is
+  evidence of less. Each line cites its evidence, and the latest evidence wins
+  over older. The person's free-form `about` in the
+  [organizational context](Organizational-Context.md) seeds it.
+- **The user can read and edit it** like any memory file; an edit by the user
+  is final until the user changes it.
+- **Who reads it**: the `judgement` approval policy of the AREQ ledger
+  ([Manager-Agent.md → FM-AREQ50](Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved)),
+  which approves more and asks less in the domains where the user is less
+  expert; and any agent deciding how much to explain.
+
+**Lifecycle:** Long-lived. Updated when the evidence changes.
 
 ### Decisions (`decisions.md`)
 

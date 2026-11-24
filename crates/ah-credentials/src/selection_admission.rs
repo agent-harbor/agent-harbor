@@ -15,7 +15,9 @@
 //! - the window reading is the account-wide `rolling_5h` row of the account
 //!   limits telemetry ([`crate::account_limits::AccountLimits`]), the latest
 //!   reading either site holds; an account whose 5-hour limit is `absent`
-//!   has no such row to test and gets none invented (`AL48-SEL`, `OD-5`);
+//!   has no such row to test and gets none invented (`AL48-SEL`, `OD-5`):
+//!   the weekly gate tests its weekly row instead (`MAS-AREQ9`,
+//!   `#mas-weekly-admission`);
 //! - `C-hat` is the window's `requests_limit` when the provider reports
 //!   counts; a percent-only window (a subscription window that reports only
 //!   a used percentage) has `C-hat` = [`PERCENT_WINDOW_CAPACITY`] = 100, one
@@ -36,9 +38,9 @@ use std::collections::HashMap;
 
 use crate::account_limits::AccountLimits;
 use crate::admission::{
-    AccountGateInput, AdmissionConfig, FIVE_HOUR_WINDOW_MS, GateStateRow, GateWindow, LiveSession,
-    ResetRule, SessionForecast, UnavailableReason, WindowReading, admission_windows,
-    default_forecast,
+    AccountGateInput, AdmissionConfig, FIVE_HOUR_WINDOW_MS, GateStateRow, GateWindow, GatingWindow,
+    LiveSession, ResetRule, SessionForecast, UnavailableReason, WindowReading, admission_windows,
+    default_forecast, gating_window,
 };
 use crate::types::RateLimitInfo;
 use ah_account_limits::{FiveHourLimitState, WindowKind};
@@ -46,9 +48,8 @@ use ah_account_limits::{FiveHourLimitState, WindowKind};
 /// The shipped per-account concurrency cap (`max-concurrent-per-account`'s
 /// default): while an account's gate is unavailable it bounds a larger
 /// configured cap (`OD-10`: "the shipped cap of 2 stays as the no-telemetry
-/// fallback"; [`AdmissionInputs::no_telemetry_cap`]), except for an account
-/// with no binding window, which takes the configured cap
-/// ([`crate::admission::UnavailableReason::takes_configured_cap`]).
+/// fallback"; [`AdmissionInputs::no_telemetry_cap`]), whatever the reason
+/// ([`crate::admission::concurrency_bound`]).
 pub const SHIPPED_MAX_CONCURRENT_PER_ACCOUNT: u32 = 2;
 
 /// `C-hat` of a percent-only window: 100, so one percentage point is one unit
@@ -110,17 +111,17 @@ pub struct AdmissionInputs {
     pub candidate: Option<SessionForecast>,
     /// The gate's tunables.
     pub config: AdmissionConfig,
-    /// The cap that applies while an account's gate is unavailable for any
-    /// reason but `NoBindingWindow` (`MAS-INV4`): `Some(n)` is
+    /// The cap that applies while an account's gate is unavailable
+    /// (`MAS-INV4`): `Some(n)` is
     /// `min(configured, n)`; `None` is the configured cap
     /// (`max-concurrent-per-account`). [`AdmissionInputs::new`] and both
     /// selection sites use `Some(`[`SHIPPED_MAX_CONCURRENT_PER_ACCOUNT`]`)`:
     /// an account whose binding window the gate cannot read is never above
     /// the shipped cap of 2 (`OD-10`, "the shipped cap of 2 stays as the
     /// no-telemetry fallback"; the manager's decision of 2026-11-15). An
-    /// account with no binding window at all is not bounded by it: it takes
-    /// the configured cap (`OD-40`, decided by the operator on 2026-11-17;
-    /// [`crate::admission::concurrency_bound`]).
+    /// account with no window of 24 hours or less that is read now is
+    /// decided by the weekly gate, under the configured cap (`OD-40`,
+    /// `MAS-AREQ9`; [`crate::admission::concurrency_bound`]).
     pub no_telemetry_cap: Option<u32>,
 }
 
@@ -147,18 +148,23 @@ impl AdmissionInputs {
 pub enum SlotAdmission {
     /// The gate admitted the slot; `load` is the binding gate load.
     Admitted {
-        /// `L_a` with the slot included.
+        /// `L_a` with the slot included (for the weekly gate, the projected
+        /// consumption over the weekly budget).
         load: f64,
+        /// The window that gated the slot (`MAS-INV31`).
+        window: GatingWindow,
     },
-    /// The gate could not decide; the slot was placed under the cap `why`
-    /// selects ([`UnavailableReason::takes_configured_cap`]): the configured
-    /// cap for `NoBindingWindow`, the shipped cap otherwise.
+    /// The gate could not decide; the slot was placed under the shipped cap
+    /// (the smaller of the configured cap and 2).
     Unavailable {
         /// Why the gate could not decide.
         why: UnavailableReason,
+        /// The window that would have gated the slot.
+        window: GatingWindow,
     },
     /// No account passed and the launch is never refused: the slot was placed
-    /// on the account with the lowest load (`five_hour_override`).
+    /// on the account with the lowest load (`five_hour_override`, or
+    /// `weekly_override` when the weekly gate denied that account).
     Overridden {
         /// `L_a` of the account with the slot included.
         load: f64,
@@ -169,28 +175,75 @@ pub enum SlotAdmission {
         live_sessions: u32,
         /// When the account would admit the slot, milliseconds after now.
         eta_ms: Option<i64>,
+        /// The window whose gate denied the account.
+        window: GatingWindow,
+    },
+    /// No account could take the slot within its concurrency bound (the
+    /// configured cap while its gate decides, the smaller of it and 2 while
+    /// the gate is unavailable), none was refused by the gate, and the launch
+    /// is never refused: the slot was placed above the bound of the account
+    /// [`crate::selection::bound_exhausted_outcome`] chose (`cap_override`,
+    /// the reasoned override of the fail-safe cap; the manager's answer of
+    /// 2026-11-17).
+    CapOverridden {
+        /// The live sessions on the account before the slot.
+        live_sessions: u32,
+        /// The account's concurrency bound, which the slot goes above.
+        bound: u32,
+        /// The window that gates the account (`MAS-INV31`).
+        window: GatingWindow,
     },
 }
 
 impl SlotAdmission {
-    /// A stable identifier for logs and decision reasons.
+    /// A stable identifier for logs and decision reasons: the 5-hour
+    /// spellings are unchanged, and the weekly gate has its own.
     pub fn as_str(&self) -> &'static str {
+        match (self, self.window()) {
+            (Self::Admitted { .. }, GatingWindow::FiveHour) => "five_hour_admitted",
+            (Self::Unavailable { .. }, GatingWindow::FiveHour) => "five_hour_unavailable",
+            (Self::Overridden { .. }, GatingWindow::FiveHour) => "five_hour_override",
+            (Self::Admitted { .. }, GatingWindow::Weekly) => "weekly_admitted",
+            (Self::Unavailable { .. }, GatingWindow::Weekly) => "weekly_unavailable",
+            (Self::Overridden { .. }, GatingWindow::Weekly) => "weekly_override",
+            // The fail-safe cap is not a window's: one spelling for both.
+            (Self::CapOverridden { .. }, _) => "cap_override",
+        }
+    }
+
+    /// The window that gated (or would have gated) the slot.
+    pub fn window(&self) -> GatingWindow {
         match self {
-            Self::Admitted { .. } => "five_hour_admitted",
-            Self::Unavailable { .. } => "five_hour_unavailable",
-            Self::Overridden { .. } => "five_hour_override",
+            Self::Admitted { window, .. }
+            | Self::Unavailable { window, .. }
+            | Self::Overridden { window, .. }
+            | Self::CapOverridden { window, .. } => *window,
         }
     }
 
     /// The warning an override carries (`#mas-admission` § When no account
     /// passes): by how much the projected spend exceeds the capacity, how
     /// many live sessions share the account, and the earliest admission
-    /// time. `None` for every other outcome.
+    /// time; for a [`SlotAdmission::CapOverridden`], the account's cap and
+    /// its live sessions. `None` for every other outcome.
     pub fn warning(&self) -> Option<String> {
+        if let Self::CapOverridden {
+            live_sessions,
+            bound,
+            ..
+        } = self
+        {
+            return Some(format!(
+                "no account can take another session within its concurrency cap: this account's \
+                 cap is {bound} and {live_sessions} running session(s) share it, so this session \
+                 goes above the cap"
+            ));
+        }
         let Self::Overridden {
             overshoot,
             live_sessions,
             eta_ms,
+            window,
             ..
         } = self
         else {
@@ -208,8 +261,12 @@ impl SlotAdmission {
             ),
             None => String::new(),
         };
+        let gate = match window {
+            GatingWindow::FiveHour => "five-hour",
+            GatingWindow::Weekly => "weekly",
+        };
         Some(format!(
-            "no account passes the five-hour admission gate: the projected spend is {percent} \
+            "no account passes the {gate} admission gate: the projected spend is {percent} \
              over this account's remaining capacity, and {live_sessions} running session(s) \
              share it{eta}"
         ))
@@ -226,12 +283,15 @@ pub struct AdmissionWait {
     pub retry_after_ms: i64,
     /// The account that eta belongs to.
     pub account_name: String,
-    /// Why: always [`ADMISSION_DEFERRED_CAUSE`] here.
+    /// Why: [`ADMISSION_DEFERRED_CAUSE`] when the account's 5-hour gate
+    /// denied it, [`WEEKLY_ADMISSION_DEFERRED_CAUSE`] when its weekly gate did.
     pub cause: &'static str,
 }
 
 /// The `cause` of a wait that the five-hour gate decided.
 pub const ADMISSION_DEFERRED_CAUSE: &str = "five_hour_admission";
+/// The `cause` of a wait that the weekly gate decided (`MAS-AREQ9`).
+pub const WEEKLY_ADMISSION_DEFERRED_CAUSE: &str = "weekly_admission";
 
 /// The answer of [`crate::selection::select_assignments_admitted`].
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -249,25 +309,42 @@ pub struct AdmittedSelection {
     /// 2026-11-16): never placed on except by an override, and never by a
     /// caller's fallback (`MAS-INV2`).
     pub denied: Vec<(String, f64)>,
+    /// The window whose gate denied each account of [`Self::denied`],
+    /// index-aligned with it (`MAS-AREQ9` Observation: refusals by window).
+    pub denied_windows: Vec<GatingWindow>,
     /// The closed-state row of every account the gate decided on, as it
     /// stands after the call (`None`: open). The caller stores them.
     pub gate_states: Vec<(String, Option<GateStateRow>)>,
+    /// The concurrency bound each candidate that passed the hard exclusions
+    /// was held to for the first slot, in candidate order: the configured cap,
+    /// or the shipped cap while its gate is unavailable
+    /// ([`crate::admission::concurrency_bound`]; without the admission stage,
+    /// the configured cap). Reported for the proxy's metrics (OBS-AREQ17: the
+    /// reset-order outcome and the per-account cap in force); nothing in the
+    /// selection reads it back.
+    pub bounds: Vec<(String, u32)>,
 }
 
 /// The gate inputs of one account from its account-limits telemetry, and the
 /// rung-4 default forecast of a session on it (`None` without a capacity).
 ///
-/// - The gated window is the account-wide `rolling_5h` row, unless the
-///   account's 5-hour limit is `absent` ([`admission_windows`], `AL48-SEL`):
-///   the telemetry holds no other window of 24 hours or less, so such an
-///   account, and an account with no `rolling_5h` row, has no gated window.
-///   The weekly row is added after the gated windows: the gate never tests
-///   it, but it makes such an account `Unavailable { NoBindingWindow }` (the
-///   configured cap) only when its weekly reading is fresh; with no reading
-///   at all the gate is `Unavailable { NoReading }` (the shipped cap). An
-///   account whose 5-hour limit is `present` but has no `rolling_5h` row is
-///   not handed its weekly row: its binding window exists and is unread, so
-///   it is `NoReading` too.
+/// - The account's 5-hour state is carried into the input, so the window
+///   that gates it is derived from these readings at every decision
+///   ([`gating_window`], `MAS-INV31`): nothing is stored to mark it.
+/// - The 5-hour gate's window is the account-wide `rolling_5h` row, unless
+///   the account's 5-hour limit is `absent` ([`admission_windows`],
+///   `AL48-SEL`): the telemetry holds no other window of 24 hours or less.
+/// - The weekly row is added after the 5-hour row for an account whose
+///   5-hour limit is not `present`. It is the gated window of an `absent`
+///   account, and of an `unknown` one with no `rolling_5h` row (its 5-hour
+///   window is unreported): the weekly gate decides both (`MAS-AREQ9`; with
+///   no weekly reading, or a stale one, it is unavailable and the shipped
+///   cap applies). An `unknown` account with a `rolling_5h` row, read or
+///   not, is gated on that row by the 5-hour gate (unread, it is
+///   unavailable at the shipped cap). An account whose 5-hour limit
+///   is `present` but has no `rolling_5h` row is not handed its weekly row:
+///   its binding window exists and is unread, so it is `NoReading` at the
+///   shipped cap (`MUT-118`).
 /// - `C-hat` is the row's `requests_limit` when it reports counts; for a
 ///   percent-only row it is `calibrated_capacity` when given, else
 ///   [`PERCENT_WINDOW_CAPACITY`] (one point, one unit). With neither counts
@@ -275,11 +352,14 @@ pub struct AdmittedSelection {
 /// - The reading's used share is `(limit - remaining) / limit` when the row
 ///   reports counts, else its `usage_percent`; with neither there is no
 ///   reading. A row at its limit (nothing remaining, or 100 %) is `limited`.
-/// - Each of the `live_sessions` burns the rung-4 default `b_def` with an
-///   unbounded total, `n_cap` being the configured cap, so that on a fresh
-///   window the gate admits exactly the sessions that cap allows
-///   (`#mas-burn`, `SEL-T-121`). With no capacity their burn is 0: the gate
-///   is `Unavailable { NoCapacity }` before it reads them.
+/// - Each of the `live_sessions` burns the rung-4 default `b_def` of the
+///   gating window with an unbounded total and the default expected
+///   duration, `n_cap` being the configured cap, so that on a fresh window
+///   the 5-hour gate admits exactly the sessions that cap allows
+///   (`#mas-burn`, `SEL-T-121`). For the weekly gate `b_def` is the same
+///   formula over the weekly window (`n_cap` sessions running the whole week
+///   spend `(1 - mu)` of it), in the weekly row's units. With no capacity
+///   their burn is 0: the gate is unavailable before it reads them.
 pub fn gate_input_from_limits(
     limits: &AccountLimits,
     live_sessions: u32,
@@ -301,17 +381,15 @@ pub fn gate_input_from_limits(
         .into_iter()
         .collect();
     let mut windows = admission_windows(limits.five_hour_limit, windows);
-    let forecast = windows
+    let five_hour_forecast = windows
         .iter()
         .find_map(|window| default_forecast(window.capacity?, window.length_ms, margin, n_cap));
-    // The weekly row is never tested (it is longer than 24 hours); it is
-    // handed over so the gate can tell an account with no binding window,
-    // which reports a fresh weekly reading, from one with no reading at all
-    // (`OD-40`, `admission::UnavailableReason::NoBindingWindow`). An account
-    // whose 5-hour limit is `present` has a binding window by definition:
-    // with no `rolling_5h` row that window is unread, so the weekly row is
-    // withheld and the gate is `NoReading` (the shipped cap), never
-    // `NoBindingWindow`.
+    // The weekly row is the weekly gate's window for an account whose 5-hour
+    // limit is not `present` and that reports no window of 24 hours or less
+    // (`gating_window`). An account whose 5-hour limit is `present` has a
+    // binding window by definition: with no `rolling_5h` row that window is
+    // unread, so the weekly row is withheld and the gate is `NoReading` (the
+    // shipped cap), never the weekly gate (`MUT-118`).
     if limits.five_hour_limit != FiveHourLimitState::Present {
         windows.extend(
             limits
@@ -320,30 +398,42 @@ pub fn gate_input_from_limits(
                 .map(|rl| gate_window(rl, WindowKind::Weekly, WEEKLY_WINDOW_MS, None)),
         );
     }
+    let mut input = AccountGateInput {
+        windows,
+        live: Vec::new(),
+        background_drain_per_hour: None,
+        five_hour_limit: limits.five_hour_limit,
+    };
+    // The rung-4 default of the window that gates the account, in that
+    // window's units.
+    let forecast = match gating_window(&input) {
+        GatingWindow::FiveHour => five_hour_forecast,
+        GatingWindow::Weekly => input
+            .windows
+            .iter()
+            .filter(|window| window.kind == WindowKind::Weekly)
+            .find_map(|window| default_forecast(window.capacity?, window.length_ms, margin, n_cap)),
+    };
     let live_burn = forecast.map_or(0.0, |f| f.burn_p90);
-    let live = (0..live_sessions)
+    input.live = (0..live_sessions)
         .map(|_| LiveSession {
             burn_per_hour: live_burn,
             spent: 0.0,
             total: None,
+            remaining_ms: None,
         })
         .collect();
-    (
-        AccountGateInput {
-            windows,
-            live,
-            background_drain_per_hour: None,
-        },
-        forecast,
-    )
+    (input, forecast)
 }
 
 /// The length of a weekly window whose row does not report one.
 const WEEKLY_WINDOW_MS: i64 = 7 * 24 * 3_600_000;
 
 /// The gate window of an account-wide row of `kind` (`rolling_5h`, or the
-/// weekly row the gate reads only for availability), `default_length_ms`
-/// long when the row does not report its length.
+/// weekly row: the window of the weekly gate, and for the 5-hour gate only
+/// a sign that the account is read), `default_length_ms` long when the row
+/// does not report its length. A percent-only weekly row has capacity
+/// [`PERCENT_WINDOW_CAPACITY`], as a percent-only 5-hour row does.
 fn gate_window(
     rl: &RateLimitInfo,
     kind: WindowKind,
@@ -416,8 +506,9 @@ mod tests {
 
     /// Counts give the capacity and the used share; a percent-only row has
     /// capacity 100 (points), or the caller's calibrated one when given;
-    /// an absent 5-hour limit has no gated window (AL48-SEL); live sessions
-    /// burn the rung-4 default of the configured cap.
+    /// an absent 5-hour limit has no 5-hour window (AL48-SEL) and is gated
+    /// on its weekly row (MAS-AREQ9); live sessions burn the rung-4 default
+    /// of the gating window and the configured cap.
     #[test]
     fn gate_inputs_come_from_the_account_limits_telemetry() {
         let (input, forecast) =
@@ -460,6 +551,30 @@ mod tests {
         };
         let (input, forecast) = gate_input_from_limits(&absent, 0, None, 2, 0.15);
         assert!(input.windows.is_empty() && forecast.is_none());
+        assert_eq!(gating_window(&input), GatingWindow::Weekly);
+        // With its weekly row, an absent account is gated on it, and the
+        // rung-4 default is that window's, in its units (points per hour).
+        let verified = AccountLimits {
+            weekly: Some(RateLimitInfo {
+                usage_percent: Some(30),
+                window_seconds: Some(7 * 86_400),
+                observed_at: at(1_800_000_000),
+                ..RateLimitInfo::default()
+            }),
+            ..absent.clone()
+        };
+        let (input, forecast) = gate_input_from_limits(&verified, 2, None, 25, 0.15);
+        assert_eq!(input.five_hour_limit, FiveHourLimitState::Absent);
+        assert_eq!(
+            input.windows.iter().map(|w| w.kind).collect::<Vec<_>>(),
+            [WindowKind::Weekly]
+        );
+        let weekly_burn = forecast.expect("rung 4 of the weekly window").burn_p90;
+        assert!(
+            (weekly_burn - 0.85 * 100.0 / (7.0 * 24.0 * 25.0)).abs() < 1e-12,
+            "{weekly_burn}"
+        );
+        assert!(input.live.iter().all(|s| s.burn_per_hour == weekly_burn));
 
         let (spent, _) =
             gate_input_from_limits(&five_hour(Some(10), Some(0), None), 0, None, 2, 0.15);
@@ -483,13 +598,25 @@ mod tests {
             overshoot: 0.0588,
             live_sessions: 2,
             eta_ms: Some(19 * 60_000 + 40_000),
+            window: GatingWindow::FiveHour,
         }
         .warning()
         .expect("warning");
         assert!(
             warning.contains("5.9%") && warning.contains("2 running") && warning.contains("20 min")
         );
-        assert!(SlotAdmission::Admitted { load: 0.5 }.warning().is_none());
+        assert!(
+            warning.contains("five-hour admission gate"),
+            "the 5-hour override keeps its text: {warning}"
+        );
+        assert!(
+            SlotAdmission::Admitted {
+                load: 0.5,
+                window: GatingWindow::FiveHour
+            }
+            .warning()
+            .is_none()
+        );
         assert_eq!(LaunchClass::Scheduled.as_str(), "scheduled");
         assert!(LaunchClass::Interactive.is_interactive());
     }

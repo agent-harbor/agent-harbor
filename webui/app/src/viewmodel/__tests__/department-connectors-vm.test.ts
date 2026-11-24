@@ -76,6 +76,8 @@ describe('connectorCard', () => {
       'stripe.disputes.submit_evidence',
     ]);
     expect(card.approvalCategories).toEqual(['spend.approve']);
+    expect(card.credentials.map(c => c.name)).toEqual(['stripe-restricted-key']);
+    expect(card.executorCredentials.map(c => c.name)).toEqual(['stripe-write-key']);
     expect(card.forbidsAllOtherTools).toBe(false);
   });
 
@@ -87,6 +89,9 @@ describe('connectorCard', () => {
 
   it('falls back to the name for a missing title and has no card without a policy', () => {
     expect(connectorCard(HR_CONNECTOR)!.title).toBe('acme-hris');
+    // An entry with no declared credentials has empty lists, never undefined.
+    expect(connectorCard(HR_CONNECTOR)!.credentials).toEqual([]);
+    expect(connectorCard(HR_CONNECTOR)!.executorCredentials).toEqual([]);
     expect(connectorCard(LEGAL_SUITE)).toBeUndefined();
   });
 });
@@ -121,6 +126,7 @@ describe('groupDepartmentConnectors', () => {
     const [finance, marketing, legal, other] = groups;
     expect(finance!.connectors.map(c => c.name)).toEqual([
       'mercury-brex-treasury',
+      'quickbooks-accounting',
       'stripe-finance',
     ]);
     expect(marketing!.connectors.map(c => c.name)).toEqual(['hubspot-crm']);

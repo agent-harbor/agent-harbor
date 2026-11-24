@@ -18,7 +18,19 @@
 //!     existing SSE routes now auto-emit from a LIVE host; and tell the hub when
 //!     the child is down, so the status row widgets of its plugins take no space;
 //!   - **route back** browser `contribution/event` POSTs (buffered on the hub) to
-//!     the child's stdin, closing the LiveView round-trip;
+//!     the child's stdin, closing the LiveView round-trip, and write the core's
+//!     own notifications there too (`plugin/options` when a configuration reload
+//!     changes a plugin's option values, protocol 1.2);
+//!   - **answer the host's requests**: a `sessions/query` line (protocol 1.3,
+//!     the `sessions.read` capability) is decided against the grants the
+//!     tenant's `hello` declared and answered with one `sessions/result` line
+//!     on the child's stdin, from the server's session store for that tenant
+//!     only ([`crate::plugin_sessions`]);
+//!   - **tell each generation the TUI boxes**: the dashboard's
+//!     `contribution/resize` POSTs are forwarded once the child has said
+//!     `hello`, and right after that handshake the child is first told the last
+//!     box the hub kept per tenant and contribution, so a plugin knows its box
+//!     after any host restart (PF-AREQ3, `specs/Plugin-Framework.md` § Box size);
 //!   - **supervise**: a crash restarts the child with exponential backoff (frames
 //!     resume); a clean server shutdown terminates the child (no orphan).
 //!
@@ -37,18 +49,21 @@ use ah_plugin_protocol::extensions::DeploymentTier;
 use ah_plugin_protocol::inbox::InboxModel;
 use ah_plugin_protocol::messages::{
     ActivityItem, ActivityItemParams, HelloParams, InboxRetractParams, InboxUpsertParams,
-    PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams, SlotUpsertParams,
+    PanelTuiFrameParams, PanelWebFrameParams, PluginOptionsParams, SlotFrameParams,
+    SlotUpsertParams,
 };
+use ah_plugin_protocol::plugin_options::PLUGIN_OPTIONS_METHOD;
 use ah_plugin_protocol::relay::HostPlugin;
 use ah_plugin_protocol::slot::{declared_panel_titles, declared_status_bar_widgets};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::plugin_frames::plugin_frame_hub;
+use crate::plugin_frames::{ContributionResizeRecord, plugin_frame_hub};
+use crate::plugin_sessions::{SessionsDecision, SessionsGrants};
 
 /// Where the supervisor finds the host `serve` entry, its runner, and the plugin
 /// package set to load. Resolved from env with best-effort repo-relative defaults
@@ -126,6 +141,10 @@ pub struct PluginHostSupervisor {
     pid_slot: Arc<Mutex<Option<u32>>>,
     /// How many times the child has been restarted after a crash.
     restarts: Arc<AtomicUsize>,
+    /// Core -> Host notifications (one NDJSON line each) the supervision loop
+    /// writes to the running child's stdin, in order. A line sent while no
+    /// child is up waits for the next one.
+    outbound_tx: mpsc::UnboundedSender<String>,
 }
 
 impl PluginHostSupervisor {
@@ -143,6 +162,7 @@ impl PluginHostSupervisor {
     pub fn spawn(config: PluginHostConfig) -> Self {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (reload_tx, reload_rx) = watch::channel(0u64);
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
         let pid_slot = Arc::new(Mutex::new(None));
         let restarts = Arc::new(AtomicUsize::new(0));
         info!(
@@ -153,6 +173,7 @@ impl PluginHostSupervisor {
             config,
             shutdown_rx,
             reload_rx,
+            outbound_rx,
             pid_slot.clone(),
             restarts.clone(),
         ));
@@ -162,7 +183,23 @@ impl PluginHostSupervisor {
             task: Mutex::new(Some(task)),
             pid_slot,
             restarts,
+            outbound_tx,
         }
+    }
+
+    /// Tell the running host that a plugin's option values changed for one
+    /// tenant (protocol 1.2 `plugin/options`): one line on its stdin, tagged
+    /// with the tenant like every routed line. The host hands the values to
+    /// that tenant's running workers of the plugin without restarting anything.
+    pub fn send_plugin_options(&self, params: &PluginOptionsParams) {
+        let line = serde_json::json!({
+            "method": PLUGIN_OPTIONS_METHOD,
+            "tenant": params.tenant,
+            "params": params,
+        });
+        // The receiver lives as long as the supervision task; a send after
+        // shutdown has nobody to tell.
+        let _ = self.outbound_tx.send(line.to_string());
     }
 
     /// Reload the host (X8c): gracefully stop the current child and re-spawn it so
@@ -360,6 +397,7 @@ async fn supervise(
     config: PluginHostConfig,
     mut shutdown_rx: watch::Receiver<bool>,
     mut reload_rx: watch::Receiver<u64>,
+    mut outbound_rx: mpsc::UnboundedReceiver<String>,
     pid_slot: Arc<Mutex<Option<u32>>>,
     restarts: Arc<AtomicUsize>,
 ) {
@@ -396,7 +434,23 @@ async fn supervise(
         }
         let stdout = child.stdout.take().expect("child stdout is piped");
         let mut stdin = child.stdin.take().expect("child stdin is piped");
-        let pump = tokio::spawn(pump_stdout(stdout, config.commercial));
+        // The pump says when this generation's first `hello` arrives: the
+        // handshake after which it is told the boxes (PF-AREQ3).
+        let (handshake_tx, mut handshake_rx) = oneshot::channel();
+        // Whether the handshake signal is still to come (the arm below polls
+        // it once), and whether this generation said `hello` (only then are
+        // boxes forwarded).
+        let mut handshake_pending = true;
+        let mut handshaken = false;
+        // This generation's answers to its own requests (`sessions/result`),
+        // written to its stdin; a generation's answers never reach the next.
+        let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<String>();
+        let pump = tokio::spawn(pump_stdout_with_replies(
+            stdout,
+            config.commercial,
+            Some(handshake_tx),
+            Some(reply_tx),
+        ));
         // Drain the child's stderr to tracing so a piped fd never fills / blocks
         // and host diagnostics are visible.
         let stderr_drain = child.stderr.take().map(|stderr| {
@@ -421,6 +475,45 @@ async fn supervise(
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break Outcome::Shutdown;
+                    }
+                }
+                Some(line) = outbound_rx.recv() => {
+                    // A core notification (`plugin/options`): one NDJSON line.
+                    let mut bytes = line;
+                    bytes.push('\n');
+                    if stdin.write_all(bytes.as_bytes()).await.is_ok() {
+                        let _ = stdin.flush().await;
+                    }
+                    // On a write error the child is gone; `wait()` fires next.
+                }
+                Some(line) = reply_rx.recv() => {
+                    // An answer to one of this child's requests: one NDJSON
+                    // line. On a write error the child is gone; `wait()`
+                    // fires next.
+                    let _ = write_line(&mut stdin, line).await;
+                }
+                handshake = &mut handshake_rx, if handshake_pending => {
+                    handshake_pending = false;
+                    // The pump ending without a `hello` (the sender dropped)
+                    // means the child's stdout closed: it is told no box, now
+                    // or later, as it never said `hello`.
+                    if handshake.is_ok() {
+                        handshaken = true;
+                        // A box reported while no generation had said `hello`
+                        // is among the kept boxes, so the buffer is dropped
+                        // (drained first, so a report racing this replay is
+                        // forwarded again rather than lost), then the last box
+                        // of every contribution is replayed.
+                        let _ = plugin_frame_hub().drain_resizes();
+                        let boxes = plugin_frame_hub().last_boxes();
+                        if !boxes.is_empty() {
+                            debug!(count = boxes.len(), "plugin-host: replaying TUI boxes after hello");
+                        }
+                        for rz in &boxes {
+                            if write_line(&mut stdin, resize_line(rz)).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 changed = reload_rx.changed() => {
@@ -486,23 +579,14 @@ async fn supervise(
                         }
                     }
                     // Forward buffered `contribution/resize`s from the ah-tui dashboard
-                    // (X8b) to the host so the plugin can re-render to the new box.
-                    if !child_gone {
+                    // (X8b) to the host so the plugin can re-render to the new box,
+                    // once this generation has said `hello` (until then they wait
+                    // in the buffer, and the handshake replays the kept boxes).
+                    if !child_gone && handshaken {
                         for rz in plugin_frame_hub().drain_resizes() {
-                            let line = serde_json::json!({
-                                "method": "contribution/resize",
-                                "params": {
-                                    "contributionId": rz.contribution_id,
-                                    "surface": rz.surface.clone().unwrap_or_else(|| "tui".to_string()),
-                                    "box": { "w": rz.box_w, "h": rz.box_h },
-                                },
-                            });
-                            let mut bytes = line.to_string();
-                            bytes.push('\n');
-                            if stdin.write_all(bytes.as_bytes()).await.is_err() {
+                            if write_line(&mut stdin, resize_line(&rz)).await.is_err() {
                                 break;
                             }
-                            let _ = stdin.flush().await;
                         }
                     }
                 }
@@ -567,11 +651,62 @@ async fn supervise(
     debug!("plugin-host: supervisor exiting");
 }
 
+/// The `contribution/resize` line the host reads for a box the dashboard
+/// reported: `{contributionId, surface, box: {w, h}}` as the protocol has it,
+/// tagged with the box's tenant like every routed line (`null` when none was
+/// named: the host then routes to any live consumer for the plugin).
+fn resize_line(rz: &ContributionResizeRecord) -> String {
+    serde_json::json!({
+        "method": "contribution/resize",
+        "tenant": rz.tenant,
+        "params": {
+            "contributionId": rz.contribution_id,
+            "surface": rz.surface.clone().unwrap_or_else(|| "tui".to_string()),
+            "box": { "w": rz.box_w, "h": rz.box_h },
+        },
+    })
+    .to_string()
+}
+
+/// Write one NDJSON line to the child's stdin and flush it.
+async fn write_line<W>(stdin: &mut W, line: String) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut bytes = line;
+    bytes.push('\n');
+    stdin.write_all(bytes.as_bytes()).await?;
+    stdin.flush().await
+}
+
 /// Read the child's stdout line-by-line and push each Plugin Protocol message
 /// into the shared hub. Non-JSON / unknown lines are tolerated (the child's
 /// stdout is the protocol channel, but the reader never chokes on stray output).
-async fn pump_stdout<R>(stdout: R, commercial: bool)
+/// `handshake`, when given, is signalled at the first `hello` (the supervisor
+/// then tells the child the kept TUI boxes); it is dropped unsignalled when the
+/// stream ends without one. (The supervisor itself runs
+/// [`pump_stdout_with_replies`]; this is that pump answering no request.)
+#[cfg(test)]
+async fn pump_stdout<R>(stdout: R, commercial: bool, handshake: Option<oneshot::Sender<()>>)
 where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    pump_stdout_with_replies(stdout, commercial, handshake, None).await;
+}
+
+/// Read the child's stdout as `pump_stdout` does, and also answer the host's
+/// requests: a `sessions/query` line (protocol 1.3) is decided against the
+/// `sessions.read` grants this generation's `hello` lines declared
+/// ([`SessionsGrants`]) and its
+/// `sessions/result` line is sent on `replies`, which the supervisor writes to
+/// the child's stdin. The read runs in its own task, so a slow store never
+/// holds back the frames behind it. Without `replies` a query is not answered.
+async fn pump_stdout_with_replies<R>(
+    stdout: R,
+    commercial: bool,
+    mut handshake: Option<oneshot::Sender<()>>,
+    replies: Option<mpsc::UnboundedSender<String>>,
+) where
     R: tokio::io::AsyncRead + Unpin,
 {
     use std::collections::HashMap;
@@ -584,6 +719,14 @@ where
     // reload (enable/disable) rebuilds them: a disabled plugin's items are gone.
     let mut inbox: HashMap<String, InboxModel> = HashMap::new();
     let mut activity: HashMap<String, Vec<(String, ActivityItem)>> = HashMap::new();
+    // The plugins each tenant's `hello` granted `sessions.read` (protocol 1.3).
+    let mut sessions_grants = SessionsGrants::default();
+    // At most this many session reads run at once for one host generation; a
+    // plugin that asks in a loop queues behind them instead of fanning out
+    // store reads.
+    let session_reads = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        crate::plugin_sessions::MAX_CONCURRENT_SESSION_READS,
+    ));
     loop {
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
@@ -619,6 +762,14 @@ where
             // they declare; then their typed widget content.
             "hello" => {
                 if let Ok(params) = serde_json::from_value::<HelloParams>(envelope.params) {
+                    // The generation's handshake: the supervisor may now tell
+                    // it the boxes (one signal, at its first `hello`).
+                    if let Some(tx) = handshake.take() {
+                        let _ = tx.send(());
+                    }
+                    for tenant in &targets {
+                        sessions_grants.record_hello(tenant, &params);
+                    }
                     let plugins = params
                         .plugins
                         .iter()
@@ -629,6 +780,44 @@ where
                         })
                         .collect();
                     plugin_frame_hub().push_host_up(&targets, plugins);
+                }
+            }
+            // Protocol 1.3: a plugin asks for its tenant's sessions.
+            ah_plugin_protocol::messages::SESSIONS_QUERY_METHOD => {
+                let Some(replies) = replies.as_ref() else {
+                    continue;
+                };
+                match crate::plugin_sessions::decide(
+                    envelope.scope.as_deref(),
+                    envelope.tenant.as_deref(),
+                    &envelope.params,
+                    &sessions_grants,
+                ) {
+                    SessionsDecision::Drop => {}
+                    SessionsDecision::Refuse { tenant, result } => {
+                        debug!(plugin = %result.plugin, "plugin-host: sessions/query refused");
+                        let _ = replies.send(crate::plugin_sessions::result_line(
+                            tenant.as_deref(),
+                            &result,
+                        ));
+                    }
+                    SessionsDecision::Read { tenant, org, query } => {
+                        let replies = replies.clone();
+                        let session_reads = session_reads.clone();
+                        tokio::spawn(async move {
+                            // The semaphore is never closed, so this waits
+                            // for a permit rather than failing.
+                            let _permit = session_reads.acquire_owned().await;
+                            let result = crate::plugin_sessions::answer(
+                                crate::plugin_sessions::current_plugin_sessions_source(),
+                                &org,
+                                &query,
+                            )
+                            .await;
+                            let _ = replies
+                                .send(crate::plugin_sessions::result_line(Some(&tenant), &result));
+                        });
+                    }
                 }
             }
             "slot/upsert" => {
@@ -805,7 +994,7 @@ mod tests {
         );
 
         // Runs to EOF over the in-memory reader (commercial off).
-        pump_stdout(ndjson.as_bytes(), false).await;
+        pump_stdout(ndjson.as_bytes(), false, None).await;
 
         let web_ev = web.try_recv().expect("a web frame reached the hub");
         assert_eq!(web_ev.event, WEB_FRAME_EVENT);
@@ -821,6 +1010,78 @@ mod tests {
         let inbox_ev = inbox.try_recv().expect("an inbox snapshot reached the hub");
         assert_eq!(inbox_ev.event, INBOX_STATE_EVENT);
         assert!(inbox_ev.data.contains("Review me"));
+    }
+
+    /// PF-AREQ3: the forwarded box line has the protocol's
+    /// `contribution/resize` params and the box's tenant as its routing tag.
+    #[test]
+    fn resize_line_carries_the_box_and_its_tenant() {
+        let line = resize_line(&ContributionResizeRecord {
+            contribution_id: "promotion-monitor:promotions".to_string(),
+            surface: Some("tui".to_string()),
+            box_w: 118,
+            box_h: 6,
+            tenant: Some("org-a".to_string()),
+        });
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "method": "contribution/resize",
+                "tenant": "org-a",
+                "params": {
+                    "contributionId": "promotion-monitor:promotions",
+                    "surface": "tui",
+                    "box": { "w": 118, "h": 6 },
+                },
+            })
+        );
+        // The params are the protocol's `contribution/resize` (the extra
+        // `surface` is kept as an unknown field).
+        let params: ah_plugin_protocol::messages::ContributionResizeParams =
+            serde_json::from_value(v["params"].clone()).unwrap();
+        assert_eq!(
+            params.box_size,
+            ah_plugin_protocol::messages::BoxSize::new(118, 6)
+        );
+
+        // No tenant named, no surface: `null` routes to any consumer, `tui`.
+        let untagged = resize_line(&ContributionResizeRecord {
+            contribution_id: "p:panel".to_string(),
+            surface: None,
+            box_w: 78,
+            box_h: 6,
+            tenant: None,
+        });
+        let v: serde_json::Value = serde_json::from_str(&untagged).unwrap();
+        assert!(v["tenant"].is_null(), "{v}");
+        assert_eq!(v["params"]["surface"], "tui");
+    }
+
+    /// The pump signals the handshake at the host's first `hello`, and drops
+    /// the signal when the stream ends without one.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn pump_stdout_signals_the_handshake_at_hello_only() {
+        let (tx, rx) = oneshot::channel();
+        let no_hello = concat!(
+            r#"{"method":"panel/tui/frame","params":{"contributionId":"hs:panel","ansi":"x"}}"#,
+            "\n",
+        );
+        pump_stdout(no_hello.as_bytes(), false, Some(tx)).await;
+        assert!(rx.await.is_err(), "no hello, no handshake");
+
+        let (tx, rx) = oneshot::channel();
+        let with_hello = concat!(
+            r#"{"method":"panel/tui/frame","params":{"contributionId":"hs:panel","ansi":"x"}}"#,
+            "\n",
+            r#"{"method":"hello","scope":"tenant","tenant":"hs-tenant","params":{"protocol":"1.2","plugins":[]}}"#,
+            "\n",
+            r#"{"method":"hello","scope":"tenant","tenant":"hs-tenant-2","params":{"protocol":"1.2","plugins":[]}}"#,
+            "\n",
+        );
+        pump_stdout(with_hello.as_bytes(), false, Some(tx)).await;
+        assert!(rx.await.is_ok(), "the first hello is the handshake");
     }
 
     /// Protocol 1.1 on the stdout pump: the host's `hello` becomes the host
@@ -843,7 +1104,7 @@ mod tests {
             "
 ",
         );
-        pump_stdout(ndjson.as_bytes(), false).await;
+        pump_stdout(ndjson.as_bytes(), false, None).await;
 
         let state = tui.try_recv().expect("the host state reached the hub");
         assert_eq!(state.event, HOST_STATE_EVENT);
@@ -891,7 +1152,7 @@ mod tests {
             "\n",
         );
         // OSS: dropped.
-        pump_stdout(line.as_bytes(), false).await;
+        pump_stdout(line.as_bytes(), false, None).await;
         assert!(
             activity_oss.try_recv().is_err(),
             "OSS must not route the commercial activity item"
@@ -899,7 +1160,7 @@ mod tests {
 
         // Commercial: routed as a sanitized snapshot.
         let mut activity_com = plugin_frame_hub().subscribe_activity(t);
-        pump_stdout(line.as_bytes(), true).await;
+        pump_stdout(line.as_bytes(), true, None).await;
         let ev = activity_com.try_recv().expect("commercial routes the activity item");
         assert_eq!(ev.event, ah_plugin_protocol::relay::ACTIVITY_STATE_EVENT);
     }

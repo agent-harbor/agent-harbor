@@ -168,6 +168,10 @@ impl TuiTestRunner {
         self.screen.screen()
     }
 
+    pub fn resize(&mut self, _width: u16, _height: u16) -> Result<()> {
+        bail!("tui-testing runner is currently supported only on Unix platforms")
+    }
+
     pub async fn wait(&mut self) -> Result<()> {
         bail!("tui-testing runner is currently supported only on Unix platforms")
     }

@@ -62,13 +62,11 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                 >
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="font-mono font-medium text-heading">{oracle.name}</span>
-                    <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[10px] uppercase text-secondary">
+                    <span class="chip chip-neutral">
                       {oracle.kind === 'manager' ? 'Manager Agent' : 'Oracle'}
                     </span>
                     <Show when={oracle.consensusVoter}>
-                      <span class="rounded bg-purple-900/30 px-1.5 py-0.5 text-[10px] text-purple-300">
-                        consensus voter
-                      </span>
+                      <span class="chip chip-queued">consensus voter</span>
                     </Show>
                   </div>
                   <div
@@ -104,7 +102,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                 class="rounded-lg border border-bdr-subtle p-3"
                 data-testid={`department-${group.department}`}
               >
-                <h3 class="mb-2 font-mono text-sm font-semibold uppercase tracking-wide text-heading">
+                <h3 class="mb-2 text-sm font-semibold capitalize text-heading">
                   {group.department}
                 </h3>
                 <ul class="space-y-2">
@@ -118,7 +116,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                         <li
                           class="rounded-md border p-2"
                           classList={{
-                            'border-cyan-400 bg-cyan-500/10': position() !== undefined,
+                            'border-brand-primary bg-brand-light': position() !== undefined,
                             'border-bdr-subtle': position() === undefined,
                             'ring-2 ring-brand-primary': isSelected('role', role.id),
                           }}
@@ -127,7 +125,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                         >
                           <button
                             type="button"
-                            class="w-full text-left focus-visible:ring-2 focus-visible:ring-cyan-400"
+                            class="w-full text-left focus-visible:ring-2 focus-visible:ring-brand-primary"
                             aria-pressed={isSelected('role', role.id)}
                             onClick={() => props.onSelect({ kind: 'role', id: role.id })}
                           >
@@ -139,20 +137,20 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                           <div class="mt-1 flex flex-wrap gap-1 text-[11px]">
                             <Show when={position() !== undefined}>
                               <span
-                                class="rounded bg-cyan-500/30 px-1.5 py-0.5 font-semibold text-cyan-300"
+                                class="chip chip-brand"
                                 data-testid={`chain-position-role-${role.id}`}
                               >
                                 #{position()} in escalation
                               </span>
                             </Show>
                             <span
-                              class="rounded bg-green-900/30 px-1.5 py-0.5 text-green-300"
+                              class="chip chip-success"
                               data-testid={`authority-badge-${role.id}`}
                             >
                               {roleAuthorityLabel(role)}
                             </span>
                             <span
-                              class="rounded bg-yellow-900/30 px-1.5 py-0.5 text-yellow-400"
+                              class="chip chip-warning"
                               data-testid={`envelope-badge-${role.id}`}
                             >
                               {envelopeLabel(role.spendEnvelope)}
@@ -172,13 +170,13 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                                   <li>
                                     <button
                                       type="button"
-                                      class="rounded-full border border-bdr-subtle px-2 py-0.5 text-xs text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+                                      class="rounded-full border border-bdr-subtle px-2 py-0.5 text-xs text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
                                       classList={{
                                         'bg-brand-primary/20 text-heading': isSelected(
                                           'person',
                                           person.id,
                                         ),
-                                        'border-cyan-400': personPosition() !== undefined,
+                                        'border-brand-primary': personPosition() !== undefined,
                                       }}
                                       aria-pressed={isSelected('person', person.id)}
                                       data-testid={`person-node-${person.id}`}
@@ -188,7 +186,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                                     >
                                       {person.name ?? person.id}
                                       <Show when={personPosition() !== undefined}>
-                                        <span class="ml-1 font-semibold text-cyan-300">
+                                        <span class="ml-1 font-semibold text-brand">
                                           #{personPosition()}
                                         </span>
                                       </Show>

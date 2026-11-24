@@ -167,11 +167,6 @@ export default {
 
   parameters: {
     layout: 'centered',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {
@@ -317,14 +312,11 @@ export const Interactive: Story = {
 
     return (
       <div class="relative">
-        <button
-          onClick={() => setIsOpen(true)}
-          class="px-4 py-2 bg-cyan-500 text-black rounded font-medium mb-4"
-        >
+        <button onClick={() => setIsOpen(true)} class="btn btn-primary mb-4">
           Open Menu
         </button>
         <p class="text-heading mb-4">
-          Current session: <span class="text-cyan-400">{currentId()}</span>
+          Current session: <span class="text-brand">{currentId()}</span>
         </p>
         <SubSessionMenu
           sessions={basicHierarchy}

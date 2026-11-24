@@ -18,7 +18,7 @@ alive four hours after the run ended. Every one of them carries
 environment, and was reparented to the supervisor of the session the test runner ran under
 (=__ah-supervise-command-tree=), which never reaps them. They ignore SIGTERM; SIGKILL ends them.
 The same leak was seen from runs of both trees, the change's and the clean one (35 and 48
-processes, killed by hand during the HS-M4 U4 review round 11).
+processes, killed by hand during a review of an unrelated change).
 
 The test also fails, on both trees, as
 =2026-11-13-ah-cli-tests-fail-on-a-clean-origin-agents-and-nothing-records-which.org= records.

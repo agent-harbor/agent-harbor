@@ -16,6 +16,7 @@
 import { createSignal, Show, onMount } from 'solid-js';
 import type { UsageStats, Quotas } from '~/services/admin/types';
 import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 
 export interface UsageChartProps {
   /** Tenant ID */
@@ -24,17 +25,6 @@ export interface UsageChartProps {
   initialUsageData?: UsageStats;
   /** Initial quotas data (for SSR) */
   initialQuotasData?: Quotas;
-}
-
-/**
- * Format bytes to human-readable string.
- */
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }
 
 /**
@@ -56,8 +46,8 @@ function calculatePercentage(used: number, limit: number | undefined): number {
  * Get color class based on percentage.
  */
 function getProgressColor(percentage: number): string {
-  if (percentage >= 90) return 'bg-red-500';
-  if (percentage >= 70) return 'bg-yellow-500';
+  if (percentage >= 90) return 'bg-status-error';
+  if (percentage >= 70) return 'bg-status-waiting';
   return 'bg-brand';
 }
 
@@ -93,7 +83,9 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
       <Show when={!isUnlimited()}>
         <div class="text-xs text-secondary">
           {percentage().toFixed(1)}% used
-          {percentage() >= 90 && <span class="ml-2 font-medium text-red-400">Near limit!</span>}
+          {percentage() >= 90 && (
+            <span class="ml-2 font-medium text-status-error-text">Near limit!</span>
+          )}
         </div>
       </Show>
     </div>
@@ -122,9 +114,9 @@ function StatCard(props: {
 
   const iconColors: Record<string, string> = {
     requests: 'bg-brand/20 text-brand',
-    storage: 'bg-purple-900/30 text-purple-400',
-    sessions: 'bg-green-900/30 text-green-400',
-    executors: 'bg-orange-900/30 text-orange-400',
+    storage: 'bg-status-queued-bg text-status-queued-text',
+    sessions: 'bg-status-success-bg text-status-success-text',
+    executors: 'bg-status-warning-bg text-status-warning-text',
   };
 
   return (
@@ -263,7 +255,7 @@ export function UsageChart(props: UsageChartProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}

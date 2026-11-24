@@ -13,18 +13,23 @@
 # Tool Gateway starts only from beside `ah` (decision S,
 # specs/Department-SaaS-Connectors.md § The connector server).
 #
-# Usage: stage-linux-cli-binaries.sh <x64|arm64> [--print-derivation]
+# Usage: stage-linux-cli-binaries.sh <x64|arm64> [--print-derivation|--background-only]
 # --print-derivation prints the selected helper output and its .drv without
 # building or copying anything, and without requiring Cargo outputs.
+# --background-only stages the Background Process alone and neither requires
+# nor copies Cargo outputs: `build-electron-linux-x64` stages every CLI binary
+# from the portable Nix outputs instead (scripts/stage-electron-linux-portable-cli.sh),
+# so it runs no Cargo build (BPP-M2m).
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-architecture="${1:?usage: stage-linux-cli-binaries.sh <x64|arm64> [--print-derivation]}"
+architecture="${1:?usage: stage-linux-cli-binaries.sh <x64|arm64> [--print-derivation|--background-only]}"
 case "${2:-}" in
 "") mode=stage ;;
 --print-derivation) mode=inspect ;;
+--background-only) mode=background ;;
 *)
-  echo "Usage: $0 <x64|arm64> [--print-derivation]" >&2
+  echo "Usage: $0 <x64|arm64> [--print-derivation|--background-only]" >&2
   exit 2
   ;;
 esac
@@ -47,14 +52,9 @@ arm64)
   ;;
 esac
 
-case "${AH_BUILD_CHANNEL-dev}" in
-dev) channel_suffix="" ;;
-release) channel_suffix=-release ;;
-*)
-  echo "Unsupported AH_BUILD_CHANNEL: ${AH_BUILD_CHANNEL}" >&2
-  exit 2
-  ;;
-esac
+# shellcheck source=lib/build-channel.sh
+source "$root/scripts/lib/build-channel.sh"
+channel_suffix="$(ah_build_channel_suffix)" || exit 2
 attribute="ah-background-portable$channel_suffix"
 
 if [[ "$mode" == inspect ]]; then
@@ -64,12 +64,14 @@ fi
 
 source_dir="${CARGO_TARGET_DIR:-$root/target}/$target/release"
 destination="$root/target/$target/release"
-for binary in ah ah-fs-snapshots-daemon ah-mcp-connector llm-api-proxy oq; do
-  if [[ ! -x "$source_dir/$binary" ]]; then
-    echo "Missing executable Cargo output: $source_dir/$binary" >&2
-    exit 1
-  fi
-done
+if [[ "$mode" == stage ]]; then
+  for binary in ah ah-fs-snapshots-daemon ah-mcp-connector llm-api-proxy oq; do
+    if [[ ! -x "$source_dir/$binary" ]]; then
+      echo "Missing executable Cargo output: $source_dir/$binary" >&2
+      exit 1
+    fi
+  done
+fi
 
 # Verify and stage the helper before replacing any earlier CLI output.
 # Rooted until this script exits: a later Nix command on the host can collect an
@@ -80,6 +82,8 @@ ah_nix_gc_roots_begin
 package="$(ah_nix_build_rooted "$attribute" ".#packages.$system.$attribute")"
 python3 "$root/scripts/linux-background-package.py" stage --package "$package" \
   --arch "$architecture" --destination "$root/target/electron-linux/$architecture/ah-background"
+
+[[ "$mode" == background ]] && exit 0
 
 mkdir -p "$destination"
 for binary in ah ah-fs-snapshots-daemon ah-mcp-connector llm-api-proxy oq; do

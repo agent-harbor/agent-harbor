@@ -7,10 +7,63 @@
   "contributes": {
     "panels": [
       { "id": "promotions", "title": "Promotions", "minSize": { "w": 40, "h": 3 }, "span": "row" }
+    ],
+    "inboxItems": [
+      {
+        "id": "promotion-needs",
+        "kinds": [
+          "promotion.awaiting-input",
+          "promotion.anomaly-several-open",
+          "promotion.pr-red",
+          "promotion.pr-closed-unmerged",
+          "promotion.step5-owed",
+          "promotion.stale-stabilising"
+        ]
+      }
     ]
   },
+  "options": [
+    {
+      "key": "repos",
+      "type": "json",
+      "label": "Repositories",
+      "description": "Repositories to watch, as owner/name (a bare name means metacraft-labs/name). The repositories of the campaign map are watched too.",
+      "schema": {
+        "type": "array",
+        "items": { "type": "string", "pattern": "^([A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+$" }
+      }
+    },
+    {
+      "key": "refresh-interval",
+      "type": "duration",
+      "default": "5m",
+      "label": "Refresh interval",
+      "description": "How often the repositories are read from GitHub (at least 1m)."
+    },
+    {
+      "key": "campaigns",
+      "type": "json",
+      "label": "Campaign map",
+      "description": "Session description -> the repositories it promotes.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" }
+        }
+      }
+    },
+    {
+      "key": "pr-red-quiet",
+      "type": "duration",
+      "default": "6h",
+      "label": "Red pull request quiet time",
+      "description": "How long a promotion pull request stays red with no push before it needs someone."
+    }
+  ],
   "capabilities": {
     "network": ["api.github.com"],
-    "secrets": ["github_token"]
+    "secrets": ["github_token"],
+    "sessions": ["read"]
   }
 }

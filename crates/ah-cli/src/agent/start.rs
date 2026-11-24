@@ -177,6 +177,7 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
         AgentSoftware::Acp => Box::new(ah_agents::acp()),
         AgentSoftware::Amp => Box::new(ah_agents::amp()),
         AgentSoftware::Muse => Box::new(ah_agents::muse()),
+        AgentSoftware::Zcode => Box::new(ah_agents::zcode()),
         AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor
@@ -605,7 +606,10 @@ pub(crate) async fn bootstrapped_monitor_cannot_resolve(
 /// The conversation a launch runs under by its own passthrough arguments,
 /// which the launcher pins instead of a new one: the Claude Code session it
 /// resumes in place (a live agent upgrade, `specs/Live-Upgrades.md` § Stop and
-/// resume) or the one it starts with `--session-id <uuid>` (the Manager's
+/// resume), the one a fork names for itself with `--session-id <uuid>` beside
+/// `--fork-session` (the Manager's proxy-fed baseline forks, whose recorder
+/// follows that id's transcript: `specs/AHR-Event-Fusion.md` rule 4, the fork
+/// exception), or the one it starts with `--session-id <uuid>` (the Manager's
 /// proxy-fed baseline, `specs/Manager-Agent.md` § "the proxy-fed baseline
 /// host"). `None` for every other launch and agent: the launcher then pins a
 /// new id.
@@ -667,6 +671,35 @@ pub(crate) fn manager_feed_launch_check(
         anyhow::bail!(
             "--manager-feed is not carried into a devcontainer or VM sandbox: the baseline would \
              run without the feed stage"
+        );
+    }
+    Ok(())
+}
+
+/// A Manager feed spec of role `fork` that names the fork's own conversation
+/// F (`fork_conversation`) must be a launch whose Claude Code arguments fork
+/// under that same F (`--resume S --fork-session --session-id F`,
+/// [`ah_agents::passthrough_args::claude_fork_session_id`]). The recorder
+/// follows the transcript the arguments name and the proxy's feed stage reads
+/// the spec, so the two must not disagree; a launch where they do is refused
+/// before anything starts. A spec that names no F (a host from before forks
+/// named theirs) and every other launch pass.
+pub(crate) fn manager_feed_fork_check(
+    spec: Option<&ah_domain_types::manager_feed::ManagerFeedSpec>,
+    passthrough: &[String],
+) -> anyhow::Result<()> {
+    let Some(fork) = spec.and_then(|spec| spec.fork_conversation.as_deref()) else {
+        return Ok(());
+    };
+    let named = ah_agents::passthrough_args::claude_fork_session_id(passthrough);
+    if named.as_deref() != Some(fork) {
+        anyhow::bail!(
+            "--manager-feed names the fork's conversation {fork}, but the agent's arguments \
+             {}: the fork must be launched with `--fork-session --session-id {fork}`",
+            named.map_or_else(
+                || "fork under no id of their own".to_string(),
+                |named| format!("fork under {named}")
+            )
         );
     }
     Ok(())
@@ -1702,9 +1735,11 @@ fn should_use_acp_socket_forwarding(
 /// * any other socket — e.g. the ephemeral `tm-<pid>-<n>.sock` a local
 ///   `ah task create` owns and removes when it exits right after opening the
 ///   task window — is not the daemon's, may already be **gone**, and will
-///   never come back. Waiting for it would only delay a doomed connect, so such
-///   launches keep the daemon-client route they used before the direct route
-///   existed.
+///   never come back. Waiting for it would only delay a doomed connect, so
+///   such launches are handed the daemon's own socket instead
+///   ([`RecordedAcpEventRoute::DirectToDaemonSocket`]); before that they kept
+///   the daemon-client route, a second sequenced producer the daemon dropped
+///   as replays.
 ///
 /// An explicit `AH_TASK_MANAGER_DIRECT_SOCKET` set by the caller (the REST
 /// executor or a harness that owns its socket) is not affected: this only
@@ -1733,6 +1768,15 @@ fn recording_daemon_pid_file() -> PathBuf {
     std::env::var_os("AH_DAEMON_PID_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(ah_server::paths::default_pid_file_path)
+}
+
+/// The control socket of that daemon (`ah_tui::record`'s
+/// `daemon_control_socket_path_for_recording`), under the same rule: read
+/// before the daemon coordinates are scrubbed.
+fn recording_daemon_control_socket() -> PathBuf {
+    std::env::var_os("AH_DAEMON_CONTROL_SOCK")
+        .map(PathBuf::from)
+        .unwrap_or_else(ah_server::paths::default_control_socket_path)
 }
 
 /// The task-manager sockets the daemon recorded in `pid_file` owns or is
@@ -1783,21 +1827,55 @@ enum RecordedAcpEventRoute {
     /// names the daemon (its PID file) so the wrapper can wait for a socket
     /// the daemon is still binding and stop waiting once the daemon is gone.
     DirectToDaemon { daemon_pid_file: PathBuf },
-    /// The socket is not the daemon's: keep the daemon-client route.
-    DaemonClient,
+    /// The recorder's socket is not the daemon's (a local `ah task create`'s
+    /// short-lived one): the wrapper is handed the direct route to the
+    /// daemon's own socket instead of the recorder's, naming the daemon as
+    /// [`Self::DirectToDaemon`] does. Its events then join the recording the
+    /// recorder streams to that daemon as unsequenced frames. The
+    /// daemon-client route would make the wrapper a second sequenced
+    /// producer of the session beside the recorder, whose frames the daemon
+    /// drops as replays of the recorder's (`specs/ACP.md` § "Which daemon a
+    /// recorded launch reports to").
+    DirectToDaemonSocket {
+        daemon_pid_file: PathBuf,
+        daemon_socket: PathBuf,
+    },
+    /// Neither socket is known: the daemon runs and advertises no
+    /// task-manager socket. Keep the daemon-client route, to the daemon this
+    /// launch's recorder reports to. Its coordinates are handed to the
+    /// wrapper explicitly ([`ah_core::task_manager_wire::AcpClientDaemon`]):
+    /// the wrapper runs after the `AH_HOME` scrub, and its own discovery
+    /// would name the default daemon of whatever `HOME` it has.
+    DaemonClient {
+        daemon: ah_core::task_manager_wire::AcpClientDaemon,
+    },
 }
 
+/// `daemon_socket` is the daemon's own task-manager socket, when one is known
+/// ([`daemon_task_manager_socket_candidates`]).
 fn recorded_acp_event_route(
     caller_requested_direct: bool,
     adds_direct_route: bool,
     daemon_pid_file: PathBuf,
+    daemon_control_sock: PathBuf,
+    daemon_socket: Option<PathBuf>,
 ) -> RecordedAcpEventRoute {
     if caller_requested_direct {
         RecordedAcpEventRoute::DirectAsRequested
     } else if adds_direct_route {
         RecordedAcpEventRoute::DirectToDaemon { daemon_pid_file }
+    } else if let Some(daemon_socket) = daemon_socket {
+        RecordedAcpEventRoute::DirectToDaemonSocket {
+            daemon_pid_file,
+            daemon_socket,
+        }
     } else {
-        RecordedAcpEventRoute::DaemonClient
+        RecordedAcpEventRoute::DaemonClient {
+            daemon: ah_core::task_manager_wire::AcpClientDaemon {
+                pid_file: daemon_pid_file,
+                control_sock: daemon_control_sock,
+            },
+        }
     }
 }
 
@@ -2600,6 +2678,28 @@ fn sandbox_reachable_llm_api(api: &str) -> String {
 #[cfg(not(target_os = "linux"))]
 fn sandbox_reachable_llm_api(api: &str) -> String {
     api.to_string()
+}
+
+/// The session's connector egress broker, when one runs (Department SaaS
+/// Connectors M7d). The broker is Unix-only.
+#[cfg(unix)]
+type ConnectorBrokerSlot = Option<crate::agent::connector_broker_launch::SessionConnectorBroker>;
+#[cfg(not(unix))]
+type ConnectorBrokerSlot = Option<NoConnectorBroker>;
+
+/// No platform without the broker ever has one ([`ConnectorBrokerSlot`]).
+#[cfg(not(unix))]
+enum NoConnectorBroker {}
+
+#[cfg(not(unix))]
+impl NoConnectorBroker {
+    fn access(&self) -> &crate::agent::extras_launch::ConnectorBrokerAccess {
+        match *self {}
+    }
+
+    fn port(&self) -> u16 {
+        match *self {}
+    }
 }
 
 /// How a sandboxed session reaches the daemon with its capability token
@@ -3678,6 +3778,23 @@ pub struct AgentStartArgs {
     /// `sandbox.read-only-workspace` here.
     #[arg(long = "read-only-workspace")]
     pub read_only_workspace: bool,
+
+    /// Hide a path inside the sandbox (repeatable): a directory is covered by
+    /// an empty one, a file by an empty file. A `--mount-rw`, `--mount-ro` or
+    /// workspace path below it stays reachable with its own class. Needs the
+    /// Linux sandbox in the static posture (`--sandbox --sandbox-mode
+    /// static`), the only posture that hides; refused otherwise rather than
+    /// ignored. The REST server passes a task's `sandbox.blacklist-paths` here.
+    #[arg(long = "blacklist", value_name = "PATH")]
+    pub blacklist: Vec<PathBuf>,
+
+    /// Bind a path read-only onto itself inside the sandbox (repeatable),
+    /// sealed after the writable areas are opened; below a `--blacklist` path
+    /// it stays readable while its siblings are hidden. Needs the Linux
+    /// sandbox (`--sandbox`). The REST server passes a task's
+    /// `sandbox.ro-paths` here.
+    #[arg(long = "mount-ro", value_name = "PATH")]
+    pub mount_ro: Vec<PathBuf>,
 
     /// Custom prompt text to pass to the agent (overrides task/session prompt)
     #[arg(long, value_name = "TEXT")]
@@ -4960,6 +5077,78 @@ pub(crate) fn agent_needs_scoped_credentials(agent: AgentSoftware) -> bool {
             | AgentSoftware::CursorCli
             | AgentSoftware::Cursor
     )
+}
+
+/// Why `--blacklist` / `--mount-ro` cannot be applied to this launch, or `None`.
+///
+/// Both are enforced by the Linux sandbox's mount plan alone, and a hidden
+/// path only by its static posture (`sandbox_fs::policy`: the dynamic posture
+/// hides nothing it is given). A launch that could not enforce them is refused
+/// rather than started without them, because the caller asked for a path to be
+/// hidden or unwritable and would otherwise believe it was. Each path must name
+/// one absolute directory (`ah_config_types::sandbox::sandbox_path_entry_problem`).
+pub(crate) fn sandbox_path_classes_problem(
+    linux_sandbox: bool,
+    mode: crate::sandbox::SandboxModeArg,
+    blacklist: &[PathBuf],
+    mount_ro: &[PathBuf],
+) -> Option<String> {
+    if blacklist.is_empty() && mount_ro.is_empty() {
+        return None;
+    }
+    if !linux_sandbox {
+        return Some(
+            "--blacklist and --mount-ro need the Linux sandbox (--sandbox); without it the \
+             paths would stay readable and writable"
+                .to_string(),
+        );
+    }
+    if !blacklist.is_empty() && mode != crate::sandbox::SandboxModeArg::Static {
+        return Some(
+            "--blacklist needs the static posture (--sandbox-mode static): the dynamic \
+             posture hides nothing"
+                .to_string(),
+        );
+    }
+    let entries = blacklist
+        .iter()
+        .map(|path| ("blacklist-paths", path))
+        .chain(mount_ro.iter().map(|path| ("ro-paths", path)));
+    for (key, path) in entries {
+        let Some(text) = path.to_str() else {
+            return Some(format!("sandbox.{key}: {path:?} is not valid UTF-8"));
+        };
+        if let Some(problem) = ah_config_types::sandbox::sandbox_path_entry_problem(key, text) {
+            return Some(problem);
+        }
+    }
+    None
+}
+
+/// The paths `ah agent start`'s Linux sandbox binds read-only onto themselves
+/// (`sandbox_fs::FilesystemConfig::readonly_bind_mounts`), sealed after the
+/// writable areas are re-opened: the granted directory data sources (SDS7), the
+/// workspace when `--read-only-workspace` names it (so its own read-write bind
+/// does not re-open it, while `--mount-rw` paths outside it stay writable), and
+/// each `--mount-ro` path. A read-only bind is carried into a `--blacklist`
+/// ancestor and stays readable there (`sandbox_core::fs_policy`,
+/// `hide_carrying`), which is how a task's `ro-paths` shows one directory of a
+/// hidden root.
+///
+/// Gated to where it is used: only the Linux sandbox path calls it, and its
+/// tests (which are pure path arithmetic, worth running everywhere) call it
+/// under `cfg(test)`. Without the gate a macOS build sees a function with no
+/// caller outside the tests, and `-D warnings` makes that dead_code an error.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn sandbox_read_only_paths(
+    data_sources: &[PathBuf],
+    read_only_workspace: Option<&std::path::Path>,
+    mount_ro: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut paths = data_sources.to_vec();
+    paths.extend(read_only_workspace.map(std::path::Path::to_path_buf));
+    paths.extend(mount_ro.iter().cloned());
+    paths
 }
 
 impl AgentStartArgs {
@@ -8251,6 +8440,8 @@ impl AgentStartArgs {
         // alone no longer catches them there.
         if self.sandbox
             || self.read_only_workspace
+            || !self.blacklist.is_empty()
+            || !self.mount_ro.is_empty()
             || self.sandbox_mode != crate::sandbox::SandboxModeArg::Dynamic
             || !matches!(self.sandbox_type.as_str(), "" | "local")
             || self.allow_network.is_some()
@@ -8872,6 +9063,7 @@ impl AgentStartArgs {
             self.direct_remote_base_url().is_some(),
             self.skips_host_workspace_prep_for_remote_sandbox(),
         )?;
+        manager_feed_fork_check(self.manager_feed.as_ref(), &self.passthrough_args)?;
         acp_stdio_launch_check(
             self.acp_stdio,
             self.manager_feed.as_ref().is_some_and(|spec| {
@@ -8942,7 +9134,8 @@ impl AgentStartArgs {
         self.enforce_extension_enablement_gate()?;
         // Department SaaS Connectors M7f (decision E): a remote executor
         // cannot apply connector shield patterns, so such a launch is refused
-        // here, before the executor is booted or anything is delivered. See
+        // here, before the executor is booted or anything is delivered; so is
+        // a third-party session's credentialed connector (decision F3). See
         // `refuse_remote_executor_shield_patterns`.
         self.refuse_remote_executor_shield_patterns()?;
 
@@ -9821,8 +10014,12 @@ impl AgentStartArgs {
         // exits and before `process::exit` (see the desktop path below and
         // `run_prepared_command_and_exit`), so a foreground launch also leaves a
         // clean tree. Keep the guard mutable and in scope so those sites reach it.
-        let (mut extras_teardown_guard, extras_sandbox_posture) =
-            self.apply_launch_extras(agent_software, &mut config)?;
+        let (mut extras_teardown_guard, extras_sandbox_posture, connector_broker_port) =
+            self.apply_launch_extras(agent_software, &mut config).await?;
+        // The broker's port is admitted by the Linux and macOS sandboxes; no
+        // other platform runs a broker.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = connector_broker_port;
 
         // EX7/EX8: the effective `allow_network` after the trust-tier posture.
         // A third-party Extra set narrows network egress; this can only ever
@@ -9963,13 +10160,13 @@ impl AgentStartArgs {
         let inherited_session_fork_socket = crate::session_fork::endpoint_from_env();
 
         // The outer recorder already owns the daemon's sequence counter.
-        // Give the Harbor ACP wrapper its supplied direct route so metadata
-        // (e.g. `model_selected`) joins that recording without a second
-        // sequenced producer — but only when the recorder's socket is the
-        // daemon's own task-manager socket, and naming that daemon so the
-        // wrapper waits for its socket only while it is running or starting.
-        // See `recorded_acp_requests_direct_route` for why any other socket
-        // must keep the daemon-client path. Decided here, before
+        // Give the Harbor ACP wrapper the direct route so metadata (e.g.
+        // `model_selected`) joins that recording without a second sequenced
+        // producer: to the recorder's socket when it is the daemon's own, and
+        // otherwise to the daemon's own socket in its place (see
+        // `recorded_acp_requests_direct_route` for why the recorder's other
+        // socket cannot serve), naming that daemon so the wrapper waits for
+        // its socket only while it is running or starting. Decided here, before
         // `scrub_internal_env_vars` removes the daemon coordinates the
         // decision reads; only a recorded ACP launch reads the daemon's PID
         // file for it. The wrapper strips both variables before spawning the
@@ -9978,8 +10175,12 @@ impl AgentStartArgs {
         std::env::remove_var(
             ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
         );
+        for key in ah_core::task_manager_wire::AcpClientDaemon::ENV_KEYS {
+            std::env::remove_var(key);
+        }
         if agent_software == AgentSoftware::Acp && socket_from_recorder_env {
             let daemon_pid_file = recording_daemon_pid_file();
+            let daemon_control_sock = recording_daemon_control_socket();
             let candidates = daemon_task_manager_socket_candidates(
                 &daemon_pid_file,
                 ah_core::task_manager_wire::task_manager_socket_path(),
@@ -9993,6 +10194,8 @@ impl AgentStartArgs {
                     &candidates,
                 ),
                 daemon_pid_file,
+                daemon_control_sock,
+                candidates.first().cloned(),
             );
             match &route {
                 RecordedAcpEventRoute::DirectAsRequested => tracing::info!(
@@ -10013,12 +10216,43 @@ impl AgentStartArgs {
                          task-manager socket"
                     );
                 }
-                RecordedAcpEventRoute::DaemonClient => tracing::info!(
-                    socket = ?self.task_manager_socket,
-                    daemon_sockets = ?candidates,
-                    "Recorded ACP launch keeps the daemon-client event route: its task-manager \
-                     socket is not the daemon's"
-                ),
+                RecordedAcpEventRoute::DirectToDaemonSocket {
+                    daemon_pid_file,
+                    daemon_socket,
+                } => {
+                    std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+                    std::env::set_var(
+                        ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+                        daemon_pid_file,
+                    );
+                    // The wrapper's `--task-manager-socket`; the recorder
+                    // keeps its own.
+                    config = config.task_manager_socket(daemon_socket.clone());
+                    tracing::info!(
+                        recorder_socket = ?self.task_manager_socket,
+                        daemon_socket = %daemon_socket.display(),
+                        daemon_pid_file = %daemon_pid_file.display(),
+                        "Recorded ACP launch uses the direct event route to the daemon's own \
+                         task-manager socket: the recorder's socket is not the daemon's"
+                    );
+                }
+                RecordedAcpEventRoute::DaemonClient { daemon } => {
+                    // Not `AH_HOME` or `AH_DAEMON_*`: those are scrubbed
+                    // below and stay scrubbed. Only the two coordinates the
+                    // wrapper's discovery needs, in variables the wrapper
+                    // strips before the vendor process
+                    // (`ACP_AGENT_FORBIDDEN_ENV_KEYS`).
+                    for (key, value) in daemon.env_pairs() {
+                        std::env::set_var(key, value);
+                    }
+                    tracing::info!(
+                        socket = ?self.task_manager_socket,
+                        daemon_sockets = ?candidates,
+                        daemon_pid_file = %daemon.pid_file.display(),
+                        "Recorded ACP launch keeps the daemon-client event route: the \
+                         daemon advertises no task-manager socket"
+                    );
+                }
             }
         }
 
@@ -10447,6 +10681,9 @@ impl AgentStartArgs {
                 let model_endpoints =
                     super::model_egress::classify_model_endpoints(&model_endpoint_urls);
                 let mut loopback_tcp_ports = model_endpoints.loopback_ports.clone();
+                // M7d: the session's connector egress broker (its proxy
+                // secret keeps every other local process out).
+                loopback_tcp_ports.extend(connector_broker_port);
                 // The capture wrapper's MITM listener, bound here, outside
                 // the profile (which admits no bind: Seatbelt cannot confine
                 // one to loopback), and handed to the wrapper on the
@@ -11012,10 +11249,11 @@ impl AgentStartArgs {
                 // writable areas are re-opened, so the workspace's own
                 // read-write bind does not re-open it, while `--mount-rw`
                 // paths outside it stay writable.
-                let mut read_only_paths = self.directory_exposure.read_only.clone();
-                if self.read_only_workspace {
-                    read_only_paths.push(config.working_dir.clone());
-                }
+                let read_only_paths = sandbox_read_only_paths(
+                    &self.directory_exposure.read_only,
+                    self.read_only_workspace.then_some(config.working_dir.as_path()),
+                    &self.mount_ro,
+                );
 
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
@@ -11029,6 +11267,7 @@ impl AgentStartArgs {
                     &ipc_endpoint_dirs,
                     &self.directory_exposure.hidden,
                     &read_only_paths,
+                    &self.blacklist,
                     delegated_cgroup_root,
                     self.sandbox_mode.into(),
                     agent_harbor_daemon_dir.as_deref(),
@@ -11278,6 +11517,28 @@ impl AgentStartArgs {
                 for port in endpoint_access.host_loopback_ports {
                     if !host_loopback_ports.contains(&port) {
                         host_loopback_ports.push(port);
+                    }
+                }
+                // Department SaaS Connectors M7d: the session's connector
+                // egress broker listens on the host's loopback, and the
+                // connectors' servers were given its address through the
+                // uplink (`start_connector_broker`). Its port is this
+                // session's exception alone, so another session's sandbox
+                // cannot reach it; its proxy secret keeps every other local
+                // process out. The SaaS hosts themselves are not added to
+                // any allowlist (decision X): a direct call carries only the
+                // placeholder.
+                if let Some(port) = connector_broker_port {
+                    if egress_plan.allow_internet {
+                        if !host_loopback_ports.contains(&port) {
+                            host_loopback_ports.push(port);
+                        }
+                    } else {
+                        tracing::warn!(
+                            port,
+                            "the sandbox has no network uplink, so its connectors cannot reach \
+                             the session's egress broker"
+                        );
                     }
                 }
                 // Account Limits AL2c: the capture wrapper's limit-ingest
@@ -13098,6 +13359,11 @@ impl AgentStartArgs {
     /// connectors' data would reach the provider untokenized. Runs before
     /// argument validation and every side effect of the launch; a resolution
     /// failure is left to the place in the launch that reports it.
+    ///
+    /// The same early check refuses a third-party session's credentialed
+    /// connectors ([`Self::refuse_third_party_connector_credentials_remotely`]),
+    /// which the local launch refuses in its materialization step, a step a
+    /// remote launch does not run here.
     fn refuse_remote_executor_shield_patterns(&self) -> anyhow::Result<()> {
         if !self.is_remote_executor_launch() {
             return Ok(());
@@ -13105,7 +13371,24 @@ impl AgentStartArgs {
         let Ok(Some((_, _, resolved, _))) = self.resolve_effective_extras() else {
             return Ok(());
         };
+        self.refuse_third_party_connector_credentials_remotely(&resolved)?;
         self.refuse_shield_patterns_delivered_to_a_remote_executor(&resolved)
+    }
+
+    /// Operator decision F3 on the remote-executor route: under a third-party
+    /// grant (the session is `third_party_no_store`), no connector declaring a
+    /// credential is delivered to an executor, until the out-of-uid broker
+    /// serves connector hosts (M8). The shared refusal the local launch
+    /// (`extras_launch`) and the REST server apply.
+    fn refuse_third_party_connector_credentials_remotely(
+        &self,
+        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+    ) -> anyhow::Result<()> {
+        ah_extensions::gateway_launch::refuse_credentialed_connectors_in_third_party_session(
+            resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
+        )?;
+        Ok(())
     }
 
     /// The refusal of [`Self::refuse_remote_executor_shield_patterns`] over an
@@ -13154,7 +13437,9 @@ impl AgentStartArgs {
             return Ok(None);
         };
         // M7f: never deliver a pattern-declaring connector to an executor that
-        // cannot shield its data (refused earlier in `run` too).
+        // cannot shield its data, nor (decision F3) a credentialed connector
+        // in a third-party session (both refused earlier in `run` too).
+        self.refuse_third_party_connector_credentials_remotely(&resolved)?;
         self.refuse_shield_patterns_delivered_to_a_remote_executor(&resolved)?;
         let caps = agent_software.extra_translation_capability();
 
@@ -13200,23 +13485,40 @@ impl AgentStartArgs {
     /// requested Extra that is missing/unresolvable, so a launch never partially
     /// injects. See `specs/Extras.md` §"Per-Agent Translation" /
     /// §"Credential Integration".
-    fn apply_launch_extras(
+    ///
+    /// Department SaaS Connectors M7d: when the set (or the connectors a REST
+    /// server's task launch handed over) holds credentialed connectors, the
+    /// session's egress broker is started first, after the connector refusals
+    /// and before anything is materialized, and held by the returned guard
+    /// until the session ends; its host loopback port is returned for the
+    /// sandbox to admit.
+    async fn apply_launch_extras(
         &self,
         agent_software: AgentSoftware,
         config: &mut AgentLaunchConfig,
     ) -> anyhow::Result<(
         Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
         crate::agent::extras_launch::ExtrasSandboxPosture,
+        Option<u16>,
     )> {
         use crate::agent::extras_launch::{
             self, ExtrasProvenance, ExtrasSandboxPosture, ExtrasTeardownGuard,
             trust_tier_for_launch,
         };
 
-        let unrestricted = || (None, ExtrasSandboxPosture::unrestricted());
+        let unrestricted = || (None, ExtrasSandboxPosture::unrestricted(), None);
         // M7f: no department patterns unless this launch's connectors declare
         // them below; a previous launch in this process leaves none behind.
         extras_launch::export_department_shield_patterns(&[]);
+
+        // M7d: the credentialed connectors a REST server's task launch handed
+        // to this launch (the server materialized them; their credentials and
+        // their broker are this process's). Read and consumed first, on every
+        // path: the agent, and any launch it makes, is not handed this
+        // session's connectors.
+        let handed_off = extras_launch::handed_off_connectors();
+        std::env::remove_var(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV);
+        let handed_off = handed_off?;
 
         // Remote executors (devcontainer / VM / cloud) deliver + materialize the
         // effective Extra set INSIDE the executor where the agent runs (see
@@ -13227,6 +13529,18 @@ impl AgentStartArgs {
         // local vault; the effective-set credentials ride the cross-executor
         // vault sync, and the delivery fail-closes in `run_vm_task`.
         if self.is_remote_executor_launch() {
+            // A remote executor runs no egress broker, so connectors handed
+            // over for brokering cannot be served (decision G: never in
+            // cleartext).
+            if !handed_off.is_empty() {
+                anyhow::bail!(
+                    "refusing to launch: connector(s) {:?} were handed over for brokering, and \
+                     a remote executor (--sandbox-type {}) runs no connector egress broker \
+                     (Department SaaS Connectors M7d)",
+                    handed_off.iter().map(|item| item.extra.name()).collect::<Vec<_>>(),
+                    self.sandbox_type
+                );
+            }
             return Ok(unrestricted());
         }
 
@@ -13237,7 +13551,22 @@ impl AgentStartArgs {
         // per-extra `options` values threaded into materialization.
         let (per_scope, resolution, resolved, merged) = match self.resolve_effective_extras()? {
             Some(resolution) => resolution,
-            None => return Ok(unrestricted()),
+            None if handed_off.is_empty() => return Ok(unrestricted()),
+            None => {
+                let (broker, _) = self.start_connector_broker(&handed_off, config).await?;
+                let injection = extras_launch::apply_handed_off_connectors(
+                    &handed_off,
+                    config,
+                    self.session_id.as_deref(),
+                    broker.as_ref().map(|broker| broker.access()),
+                )?;
+                let mut guard = ExtrasTeardownGuard::for_injected(injection.secrets);
+                let port = broker.as_ref().map(|broker| broker.port());
+                if let Some(broker) = broker {
+                    guard.hold(Box::new(broker));
+                }
+                return Ok((Some(guard), ExtrasSandboxPosture::unrestricted(), port));
+            }
         };
 
         // EX7/EX8: derive the sandbox egress posture from the effective set's
@@ -13278,6 +13607,18 @@ impl AgentStartArgs {
         let option_overrides =
             extras_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
 
+        // M7d (decisions F and G): the session's egress broker, bound to
+        // exactly the credentialed connectors of this launch (and of a REST
+        // server's hand-over), started before anything is materialized. A
+        // credential that cannot be bound, or a broker that cannot start,
+        // refuses the launch here.
+        let broker_set: Vec<extras_launch::ResolvedExtra> =
+            resolved.iter().chain(handed_off.iter()).cloned().collect();
+        let (connector_broker, vault_passphrase) =
+            self.start_connector_broker(&broker_set, config).await?;
+        let broker_access = connector_broker.as_ref().map(|broker| broker.access().clone());
+        let connector_broker_port = connector_broker.as_ref().map(|broker| broker.port());
+
         // Materialize the native artifacts, then inject credentials from the
         // vault. If injection fails closed (missing/ambiguous secret, locked
         // vault, …) the just-materialized artifacts are torn down before the
@@ -13292,7 +13633,8 @@ impl AgentStartArgs {
             &option_overrides,
             // Recorded on every approval proposal a connector's gateway holds.
             self.session_id.as_deref(),
-            |config| self.inject_launch_credentials(config, &resolved),
+            broker_access.as_ref(),
+            |config| self.inject_launch_credentials(config, &resolved, vault_passphrase),
         )?;
 
         for diagnostic in &materialized.unsupported {
@@ -13340,6 +13682,19 @@ impl AgentStartArgs {
         );
 
         let mut guard = ExtrasTeardownGuard::new(&materialized);
+        if !handed_off.is_empty() {
+            let injection = extras_launch::apply_handed_off_connectors(
+                &handed_off,
+                config,
+                self.session_id.as_deref(),
+                broker_access.as_ref(),
+            )?;
+            guard.push_injected_secrets(injection.secrets);
+        }
+        // The broker ends with the session.
+        if let Some(broker) = connector_broker {
+            guard.hold(Box::new(broker));
+        }
 
         // EX14: resolve AND materialize the per-role effective sets (session-loop
         // roles + `[[review_agents]]` + the launch `--role-with`/`--role-without`
@@ -13357,7 +13712,7 @@ impl AgentStartArgs {
             &mut guard,
         );
 
-        Ok((Some(guard), posture))
+        Ok((Some(guard), posture, connector_broker_port))
     }
 
     /// EX14: resolve, record, AND materialize the per-role effective Extra sets for
@@ -13546,10 +13901,16 @@ impl AgentStartArgs {
     /// missing/ambiguous secret; the caller ([`materialize_apply_and_inject`])
     /// tears down the materialized artifacts on any such failure, and the
     /// injector removes any secret it partially materialized.
+    ///
+    /// A connector's credentials are brokered (M7d): their targets receive
+    /// `ah_broker_ref:<svc>:<cred>`, and the vault is opened only when some
+    /// other Extension declares a credential, with `passphrase` (the one the
+    /// broker's unlock used, if any) so the user is not asked twice.
     fn inject_launch_credentials(
         &self,
         config: &mut AgentLaunchConfig,
         resolved: &[crate::agent::extras_launch::ResolvedExtra],
+        passphrase: Option<zeroize::Zeroizing<String>>,
     ) -> anyhow::Result<crate::agent::extras_launch::CredentialInjection> {
         // A credential of ANY target kind (env/file/keychain) requires the vault;
         // a skills-only / MCP-only effective set declares none and stays a no-op.
@@ -13558,65 +13919,19 @@ impl AgentStartArgs {
         if !has_credentials {
             return Ok(crate::agent::extras_launch::CredentialInjection::default());
         }
-
-        let credentials_config = self.load_credentials_config()?;
-        let vault_dir = credentials_config
-            .storage_dir()
-            .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
-        let mut vault = ah_vault::Vault::open(&vault_dir);
-        if !vault.is_initialized() {
-            anyhow::bail!(
-                "refusing to launch: the effective Extra set requires vault credentials but no \
-                 vault is enrolled on this device (run `ah login` first)"
+        if !crate::agent::extras_launch::launch_needs_vault(resolved) {
+            // Only connectors' credentials: placeholders, no vault.
+            let injection =
+                crate::agent::extras_launch::inject_credentials_with(resolved, config, None)?;
+            tracing::info!(
+                target: "ah::agent::extras",
+                env_injected = injection.env_injected,
+                secrets = injection.secrets.len(),
+                "Materialized brokered connector credentials as broker placeholders"
             );
+            return Ok(injection);
         }
-        // TPWI M23 (`local_native_operator_private`): this is the production path
-        // that unlocks the device vault in order to hand credential material to a
-        // LOCALLY LAUNCHED agent, so it is the path the native root of trust has
-        // to gate. Declaring the client root routes every unlock below through
-        // M9's `deliver_unlocked_key`, which refuses any root AH can replace;
-        // without it `post_unlock_root` is `None` and that gate never fires.
-        //
-        // Three outcomes, and the middle one is the honest default:
-        //   * a pin policy is installed and the running binary IS the pinned,
-        //     externally measured artifact -> the root is declared;
-        //   * no policy is installed -> no root is declared, and the
-        //     operator-non-exfiltration claim is *withheld* rather than granted
-        //     (`PrfUnlockDisposition::may_claim_operator_private()` is false);
-        //   * a policy is installed and the running binary is not authorized ->
-        //     the launch FAILS CLOSED here, before the vault is unlocked and so
-        //     before any credential is materialized.
-        match ah_native_root::launch::native_client_root() {
-            Ok(Some(root)) => {
-                tracing::info!(
-                    target: "ah::agent::extras",
-                    client_root = %root.describe(),
-                    "Native root of trust verified; credential unwrap is gated on the measured \
-                     artifact"
-                );
-                vault = vault.with_post_unlock_root(root);
-            }
-            Ok(None) => {
-                tracing::info!(
-                    target: "ah::agent::extras",
-                    policy_env = ah_native_root::launch::POLICY_PATH_ENV,
-                    "No native-root pin policy is installed; unlocking without a declared client \
-                     root, and the operator-non-exfiltration claim does NOT apply to this launch"
-                );
-            }
-            Err(refusal) => {
-                anyhow::bail!(
-                    "refusing to launch: a native-root pin policy is installed but this binary is \
-                     not authorized to unwrap credential material: {refusal}"
-                );
-            }
-        }
-        // A server's launch has no passphrase in its environment: it comes on the
-        // launch's descriptor when the effective set declares credentials
-        // (`ah_proc_contain::launch_secrets`). A person's run unlocks as ever.
-        let handed_over =
-            ah_proc_contain::launch_secrets::held().and_then(|held| held.vault_passphrase.clone());
-        crate::credentials::vault_unlock::unlock_vault(&mut vault, handed_over)?;
+        let (mut vault, _) = self.open_launch_vault(passphrase.map(|p| p.to_string()))?;
         let injection =
             crate::agent::extras_launch::inject_credentials(resolved, config, &mut vault)?;
         tracing::info!(
@@ -13626,6 +13941,81 @@ impl AgentStartArgs {
             "Injected Extra credentials from the vault (env placeholders + file/keychain secrets)"
         );
         Ok(injection)
+    }
+
+    /// Start the session's connector egress broker for the credentialed
+    /// connectors among `set` (Department SaaS Connectors M7d, decision F),
+    /// after the connector refusals; `None` (no vault opened) when there are
+    /// none. Returns the broker and the passphrase its vault unlock used, so
+    /// the credential injection that follows need not ask again.
+    ///
+    /// The broker listens on the host's loopback; a Linux sandbox reaches it
+    /// at its uplink's host address (`sandbox_core::SLIRP_HOST_ADDR`, the
+    /// listener's port named as the launch's host-loopback exception). The
+    /// broker is Unix-only: elsewhere a credentialed connector is refused.
+    async fn start_connector_broker(
+        &self,
+        set: &[crate::agent::extras_launch::ResolvedExtra],
+        config: &AgentLaunchConfig,
+    ) -> anyhow::Result<(ConnectorBrokerSlot, Option<zeroize::Zeroizing<String>>)> {
+        crate::agent::extras_launch::refuse_connectors_before_launch(
+            set,
+            self.session_id.as_deref(),
+            cfg!(unix),
+        )?;
+        #[cfg(unix)]
+        {
+            use crate::agent::connector_broker_launch::{
+                broker_ca_dir, start_session_connector_broker,
+            };
+            if !set.iter().any(|item| {
+                crate::agent::extras_launch::is_credentialed_connector(&item.extra.manifest)
+            }) {
+                return Ok((None, None));
+            }
+            #[cfg(target_os = "linux")]
+            let reach = self.sandbox.then_some(std::net::IpAddr::V4(sandbox_core::SLIRP_HOST_ADDR));
+            #[cfg(not(target_os = "linux"))]
+            let reach: Option<std::net::IpAddr> = None;
+            let mut passphrase = None;
+            let broker = start_session_connector_broker(
+                set,
+                || {
+                    let (vault, how) = self.open_launch_vault(None)?;
+                    passphrase = how.passphrase().map(|p| zeroize::Zeroizing::new(p.to_string()));
+                    Ok(vault)
+                },
+                llm_api_proxy::connector_broker::ConnectorBrokerConfig::for_session()
+                    .context("refusing to launch: the connector egress broker's CA")?,
+                &broker_ca_dir(&config.home_dir),
+                reach,
+            )
+            .await?;
+            Ok((broker, passphrase))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = config;
+            Ok((None, None))
+        }
+    }
+
+    /// Open and unlock the device vault for a launch that hands credential
+    /// material to a locally launched agent (or to the session's connector
+    /// egress broker), gated on the native root of trust. `explicit` is a
+    /// passphrase already in hand.
+    fn open_launch_vault(
+        &self,
+        explicit: Option<String>,
+    ) -> anyhow::Result<(
+        ah_vault::Vault,
+        crate::credentials::vault_unlock::UnlockedHow,
+    )> {
+        open_launch_vault_with(
+            &self.load_credentials_config()?,
+            explicit,
+            crate::credentials::vault_unlock::PromptPolicy::Always,
+        )
     }
 
     /// Directories searched for Extra source trees (`<root>/<name>/extra.toml`),
@@ -14025,6 +14415,13 @@ impl AgentStartArgs {
                  workspace would stay writable"
             );
         }
+        sandbox_path_classes_problem(
+            self.sandbox && cfg!(target_os = "linux"),
+            self.sandbox_mode,
+            &self.blacklist,
+            &self.mount_ro,
+        )
+        .map_or(Ok(()), |problem| Err(anyhow::anyhow!(problem)))?;
         if let Some(AllowedToolsArg(tools)) = &self.allowed_tools {
             if !agent_software.supports_tool_allow_list() {
                 anyhow::bail!(
@@ -14384,12 +14781,6 @@ impl AgentStartArgs {
                 let persisted = session_record.as_ref().map(|record| record.account_affinity());
                 let llm_policy = self.resolve_remote_llm_policy(persisted.as_ref()).await?;
                 let hint = persisted.and_then(|persisted| persisted.associated_account);
-                // The host serves only `balanced`: an unserved strategy is
-                // refused before a capture session is opened, not run as it.
-                super::remote_llm_proxy::refuse_unserved_strategy(
-                    self.accounts_strategy,
-                    self.account.as_deref(),
-                )?;
                 // The proxy host resolves the bare name for the launched
                 // agent, so a label of an account that cannot serve it is
                 // refused here, naming both agents, instead of binding a
@@ -14419,6 +14810,9 @@ impl AgentStartArgs {
                         .with_session_context(llm_policy, hint)
                         .with_continued_native_session(continued)
                         .with_manager_feed(self.manager_feed.clone())
+                        // ASTR-AREQ1: the proxy host chooses the account, so
+                        // the strategy of the launch travels to it.
+                        .with_selection_strategy(self.accounts_strategy, self.account.as_deref())
                         .with_prefix_normalization(self.prefix_normalization.clone()),
                     self.session_id.as_deref(),
                     self.account.as_deref(),
@@ -15438,7 +15832,8 @@ impl AgentStartArgs {
     /// [`Self::load_credentials_config`] for callers without launch arguments
     /// (the end-of-session re-import of a host-home projection). The
     /// configuration depends on the process environment only.
-    fn credentials_config_from_env() -> anyhow::Result<ah_credentials::CredentialsConfig> {
+    pub(crate) fn credentials_config_from_env() -> anyhow::Result<ah_credentials::CredentialsConfig>
+    {
         // `$AH_HOME`, else `<effective config dir>/agent-harbor`. One shared
         // definition — this rule used to be open-coded here, in `review.rs`, in
         // `health/credentials.rs` and in the Extras store, each ending in a
@@ -15450,6 +15845,13 @@ impl AgentStartArgs {
         // otherwise use default configuration
         let mut config =
             ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir);
+
+        // `[credentials.selection]` (the cap per account and the overdue
+        // boost) comes from the user's resolved configuration: every launch
+        // path that selects an account reads it here (`MAS-INV7`). The
+        // end-of-session host-home re-import also passes through here and
+        // simply carries the unused table.
+        config.selection = super::credential_selection::configured_selection();
 
         if let Some(storage_path) = std::env::var_os(CREDENTIALS_STORAGE_OVERRIDE_ENV) {
             if storage_path.is_empty() {
@@ -15658,6 +16060,7 @@ impl AgentStartArgs {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Muse => "muse",
+            AgentSoftware::Zcode => "zcode",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
@@ -16985,6 +17388,18 @@ impl AgentStartArgs {
                     data.join("session-index.db-wal"),
                     data.join("session-index.db-shm"),
                     data.join("rewind-progress-v2"),
+                ]
+            }
+            AgentSoftware::Zcode => {
+                // ZCode keeps every session in one SQLite store (WAL mode,
+                // specs/3rd-Party-Agents/Zai-ZCode.md § Where are chat sessions
+                // stored?); the store and its WAL/shared-memory files go
+                // together so no half-checkpointed session is left behind.
+                let db = PathBuf::from(".zcode/cli/db");
+                vec![
+                    db.join("db.sqlite"),
+                    db.join("db.sqlite-wal"),
+                    db.join("db.sqlite-shm"),
                 ]
             }
             _ => Vec::new(),
@@ -19485,7 +19900,10 @@ where
 /// endpoint; the canonical record for them is the AHR file the host
 /// just ingested under `recordings_dir/<session_id>/events.ahr`,
 /// inspectable via `ah session show <id>` and `ah ahr`-style tools.
-async fn render_host_sse_session_events(base_url: &str, session_id: &str) -> anyhow::Result<()> {
+pub(crate) async fn render_host_sse_session_events(
+    base_url: &str,
+    session_id: &str,
+) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io::Write;
 
@@ -19494,15 +19912,13 @@ async fn render_host_sse_session_events(base_url: &str, session_id: &str) -> any
         base_url.trim_end_matches('/'),
         session_id
     );
-    // The same insecure-TLS toggle the rest of the in-VM pool honors —
-    // SC8 demos against the dev REST server use `AH_INSECURE_TLS=1`,
-    // and the SSE endpoint runs on the same listener as
-    // `vm-sessions/launch`, so reusing the toggle keeps the demo
-    // ergonomic without leaking the option into production builds.
-    let mut builder = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5));
-    if std::env::var_os("AH_INSECURE_TLS").is_some() {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
+    // Trusts the CA the server's catalog entry names (`ca_cert_file`) and
+    // nothing else: there is no switch that turns certificate verification
+    // off (the former `AH_INSECURE_TLS` toggle was removed, operator decision
+    // 2026-11-21). A hub with an internal or self-signed certificate is
+    // trusted by registering its CA file in the catalog entry.
+    let builder = ah_rest_client::trust::client_builder(base_url)
+        .connect_timeout(std::time::Duration::from_secs(5));
     let client = builder.build().context("build SSE reqwest client")?;
 
     tracing::debug!(url = %url, session_id, "SC8: opening host SSE session-events stream");
@@ -19693,7 +20109,7 @@ fn vm_session_daemon_options_for(
         spawn_env,
         expected_version: Some(payload_version),
         version_match: ah_server::client::PayloadVersionMatch::Exact,
-        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::daemon_discovery_timeout(),
     }
 }
 
@@ -21066,3 +21482,79 @@ type PreparedAgentCommand = (
     bool,
     Option<crate::agent_launchers::ShieldSecretsFile>,
 );
+
+/// Open and unlock the device vault for a launch that hands credential
+/// material to a locally started process (an agent, a session's connector
+/// egress broker, or the broker of one approved call), gated on the native
+/// root of trust. `explicit` is a passphrase already in hand; `policy` says
+/// whether the unlock may prompt on stdin (never for a process whose stdin is
+/// another protocol's, such as `ah extensions connector-call`).
+pub(crate) fn open_launch_vault_with(
+    credentials_config: &ah_credentials::CredentialsConfig,
+    explicit: Option<String>,
+    policy: crate::credentials::vault_unlock::PromptPolicy,
+) -> anyhow::Result<(
+    ah_vault::Vault,
+    crate::credentials::vault_unlock::UnlockedHow,
+)> {
+    let vault_dir = credentials_config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+    let mut vault = ah_vault::Vault::open(&vault_dir);
+    if !vault.is_initialized() {
+        anyhow::bail!(
+            "refusing to launch: the effective Extra set requires vault credentials but no \
+             vault is enrolled on this device (run `ah login` first)"
+        );
+    }
+    // TPWI M23 (`local_native_operator_private`): this is the production path
+    // that unlocks the device vault in order to hand credential material to a
+    // LOCALLY LAUNCHED agent, so it is the path the native root of trust has
+    // to gate. Declaring the client root routes every unlock below through
+    // M9's `deliver_unlocked_key`, which refuses any root AH can replace;
+    // without it `post_unlock_root` is `None` and that gate never fires.
+    //
+    // Three outcomes, and the middle one is the honest default:
+    //   * a pin policy is installed and the running binary IS the pinned,
+    //     externally measured artifact -> the root is declared;
+    //   * no policy is installed -> no root is declared, and the
+    //     operator-non-exfiltration claim is *withheld* rather than granted
+    //     (`PrfUnlockDisposition::may_claim_operator_private()` is false);
+    //   * a policy is installed and the running binary is not authorized ->
+    //     the launch FAILS CLOSED here, before the vault is unlocked and so
+    //     before any credential is materialized.
+    match ah_native_root::launch::native_client_root() {
+        Ok(Some(root)) => {
+            tracing::info!(
+                target: "ah::agent::extras",
+                client_root = %root.describe(),
+                "Native root of trust verified; credential unwrap is gated on the measured \
+                 artifact"
+            );
+            vault = vault.with_post_unlock_root(root);
+        }
+        Ok(None) => {
+            tracing::info!(
+                target: "ah::agent::extras",
+                policy_env = ah_native_root::launch::POLICY_PATH_ENV,
+                "No native-root pin policy is installed; unlocking without a declared client \
+                 root, and the operator-non-exfiltration claim does NOT apply to this launch"
+            );
+        }
+        Err(refusal) => {
+            anyhow::bail!(
+                "refusing to launch: a native-root pin policy is installed but this binary is \
+                 not authorized to unwrap credential material: {refusal}"
+            );
+        }
+    }
+    // A server's launch has no passphrase in its environment: it comes on the
+    // launch's descriptor when the effective set declares credentials
+    // (`ah_proc_contain::launch_secrets`). A person's run unlocks as ever.
+    let handed_over = explicit.or_else(|| {
+        ah_proc_contain::launch_secrets::held().and_then(|held| held.vault_passphrase.clone())
+    });
+    let how = crate::credentials::vault_unlock::try_unlock_vault(&mut vault, handed_over, policy)?
+        .ok_or_else(|| anyhow::anyhow!("the vault is locked and no passphrase was handed over"))?;
+    Ok((vault, how))
+}

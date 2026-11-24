@@ -1,7 +1,7 @@
 ---
 title: Plugin Framework
 status: Draft (Experimental)
-last_updated: 2026-11-13
+last_updated: 2026-11-22
 ---
 
 # Plugin Framework
@@ -62,7 +62,8 @@ mechanism, one composition mechanism, and a short catalog of extension points.
 - **Not** a general application-scripting or automation API. Plugins extend
   _surfaces_; they do not drive the orchestrator, agents, or sessions. (That is
   the province of the [Task Orchestration SDK](Task-Orchestration-SDK.md) and
-  the agent adapter layer.)
+  the agent adapter layer.) The [`sessions.read`](#sessions-read) capability
+  lets a granted plugin _see_ its tenant's sessions; it has no write.
 - **Not** a replacement for [AMPA](Agent-Messaging-and-Presence-Adapters.md).
   AMPA remains the answer for genuinely untrusted, non-JS, sandboxed,
   per-process adapters. The Plugin Framework is the _lighter, trusted-ish_
@@ -84,8 +85,10 @@ mechanism, one composition mechanism, and a short catalog of extension points.
 Operator decisions of 2026-11-11, approved 2026-11-11 in the operator's review
 of the promotion monitor's full-width table
 ([2026-11-04-Promotion-Monitor.milestones.org](../milestones/2026-11-04-Promotion-Monitor.milestones.org),
-PMON-P1 "Operator review, round 2"). The contracts specified before that date
-carry no areq ids.
+PMON-P1 "Operator review, round 2") (PF-AREQ1 to PF-AREQ3), and the operator's
+decision of 2026-11-22 on how a plugin reads the session list (PF-AREQ4,
+approved 2026-11-22 by the operator, relayed by the promotions manager; same
+file, PMON-M3). The contracts specified before 2026-11-11 carry no areq ids.
 
 <a id="pf-areq1"></a>
 
@@ -128,6 +131,25 @@ Analytics band's content size (118 × 6 today) once its panel is first laid out,
 never the terminal's size, and its next frame fills that box; after the
 terminal is resized to 80 columns it receives 78 × 6 and its next frame fits. Design: [Box size](#box-size).
 
+<a id="pf-areq4"></a>
+
+### PF-AREQ4: A plugin sees its tenant's sessions only when granted
+
+A plugin can read which sessions its tenant has, and whether each awaits
+input, only through a capability of its own that its manifest declares and
+the host grants explicitly per plugin. Non-negotiable constraints (the
+operator chose the means): it is a **new dedicated capability**, `sessions.read`,
+not bundled into `data.read`; it is read-only; it never shows another
+tenant's sessions or a session's content. _Why_: a monitor that tells an
+operator which session owns a repository, and which waits for input, needs the
+session list, and a session list is more sensitive than the analytics rollup,
+so having `data.read` must not bring it along. _Observed_: the promotion
+monitor, whose manifest declares `"sessions": ["read"]`, names the running
+session that owns each repository and raises an inbox item for one that awaits
+input; a plugin that declares only `data.read` asking the same is refused with
+`not-granted`, and a plugin enabled for tenant A never receives a session of
+tenant B. Design: [Sessions read](#sessions-read).
+
 ## Status and Stability
 
 - **Feature-gated.** The framework is enabled by an experimental
@@ -159,16 +181,20 @@ back-compatibility promise.
 
 **What is frozen at v1.**
 
-- The **Plugin Protocol** at `1.2` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
+- The **Plugin Protocol** at `1.3` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
   the shared JSON Schema and the golden packet set. Minor 1 is the `slot/upsert`
   method and the manifest's slot `location` ([Extension Points](#extension-points));
-  minor 2 is the 2026-11-11 additions, so far the panel placement hint
-  [`span`](#panel-placement-hint-span) ([Plugin Protocol](#plugin-protocol)).
+  minor 2 is the 2026-11-11 additions: the panel placement hint
+  [`span`](#panel-placement-hint-span), plugin options and `plugin/options`
+  ([Plugin Protocol](#plugin-protocol)); minor 3 is the 2026-11-22
+  [`sessions.read`](#sessions-read) capability's `sessions/query` /
+  `sessions/result` pair.
   Each earlier minor's baseline and schema are recorded beside the current one
   (`fixtures/v1-baseline/contract-v1.<minor>.json` and
   `plugin-protocol-1.<minor>.schema.json`, each schema pinned by the SHA-256 its
   baseline carried), and the conformance kit checks with its own compatibility
-  checker that `1.1` is additive over `1.0` and the current contract over both. The schema requires no field of a slot contribution: `1.0` left
+  checker that each recorded minor is additive over the ones before it and the
+  current contract over all of them. The schema requires no field of a slot contribution: `1.0` left
   `contributes` free-form, so a `1.0` manifest's slots, which carried no
   `location`, stay valid; a slot without one targets no location.
 - The four **extension-point contracts** — `panel`, `inbox-item`,
@@ -1007,7 +1033,12 @@ from one representation.
 
 ### Box size
 
-☐ Specified 2026-11-11 (operator decision; serves [PF-AREQ3](#pf-areq3)).
+✓ Implemented 2026-11-18 (PMON-M2; specified 2026-11-11, operator decision;
+serves [PF-AREQ3](#pf-areq3)). Code: `ah-tui`'s
+`LivePluginPanels::take_box_reports` (`crates/ah-tui/src/view/plugin_panel.rs`),
+called by the dashboard loop after each frame; the server's kept boxes and
+replay (`PluginFrameHub::last_boxes`, `plugin_host_supervisor.rs`); the host's
+`BoxMemory` (`js-libs/plugin-host/src/box-memory.ts`, used by `serve.ts`).
 
 - **What the size is.** A TUI contribution's box is the content `Rect` the
   compositor draws its frame into: on the Analytics screen, the plugin band's
@@ -1076,22 +1107,80 @@ enforced at the boundary.
 The resource-access layer. Capabilities are requested in the manifest and
 granted at install; "trusted-ish" still means _scoped_.
 
-| Capability   | Grants                                                                                                               | Backed by                                           |
-| ------------ | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| `data.read`  | Scoped, tenant-safe read of the `ah-analytics` rollup + event stream, honoring the host's current scope + time range | [`ah-analytics`](../crates/ah-analytics) views      |
-| `timeseries` | A plugin-namespaced append/query time-series store; host owns retention + rollup                                     | `ah-analytics` substrate (plugin-namespaced series) |
-| `secrets`    | Named secrets from the host secret store (e.g. `github_token`)                                                       | Host secret store                                   |
-| `network`    | Egress to an allow-listed host set                                                                                   | Host egress proxy                                   |
-| `webhook`    | An inbound, signature-verified route `POST /extensions/{plugin}/webhook`                                             | `ah-rest-server`                                    |
-| `poll`       | A managed poll scheduler with durable cursors (watermark resume)                                                     | Host scheduler                                      |
+| Capability      | Grants                                                                                                                                         | Backed by                                           |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `data.read`     | Scoped, tenant-safe read of the `ah-analytics` rollup + event stream, honoring the host's current scope + time range                           | [`ah-analytics`](../crates/ah-analytics) views      |
+| `timeseries`    | A plugin-namespaced append/query time-series store; host owns retention + rollup                                                               | `ah-analytics` substrate (plugin-namespaced series) |
+| `secrets`       | Named secrets from the host secret store (e.g. `github_token`)                                                                                 | Host secret store                                   |
+| `network`       | Egress to an allow-listed host set                                                                                                             | Host egress proxy                                   |
+| `webhook`       | An inbound, signature-verified route `POST /extensions/{plugin}/webhook`                                                                       | `ah-rest-server`                                    |
+| `poll`          | A managed poll scheduler with durable cursors (watermark resume)                                                                               | Host scheduler                                      |
+| `sessions.read` | Read-only, tenant-scoped visibility of the server's sessions (id, description, status, awaiting input, last change, host); never their content | `ah-rest-server` session store                      |
 
 The `timeseries` capability is the one that makes "time series for X" cheap for
 _every_ plugin: a plugin computes and stores a view, it does not reinvent
 collection, storage, retention, or rollup.
 
+### Sessions read
+
+✓ Implemented 2026-11-22 (PMON-M3; specified 2026-11-22, operator decision,
+approved 2026-11-22 by the operator, relayed by the promotions manager; serves
+[PF-AREQ4](#pf-areq4)). The `sessions.read` capability gives a plugin a
+read-only view of the sessions of the tenant it runs for.
+
+- **Grant.** A plugin declares `"capabilities": { "sessions": ["read"] }` in its
+  manifest; install prompts for `sessions.read` on its own line, and the host
+  grants it per `(tenant, plugin)` like every other capability
+  (`CapabilityGrants.sessions_read` / `sessionsRead`). It is **never implied**
+  by `data.read` (whatever its `scopes`), by `secrets` or by anything else. A
+  plugin enabled for a tenant without the declaration is refused
+  `not-granted`.
+- **Tenant scope.** The read returns the sessions of the worker's tenant only:
+  the host sends the query tagged with the tenant of the worker that asked,
+  and the core reads that tenant's (organization's) sessions through the same
+  tenant rule as `GET /api/v1/sessions`, then filters the result by it again.
+  The single-tenant default tenant `t1` reads the single-user server's
+  sessions (tenant zero), as the plugin routes treat a tenant-zero viewer as
+  `t1`. There is no parameter that names another tenant.
+- **Shared tier.** Denied, like every tenant-scoped capability
+  ([Shared and Tenant Tiers](#shared-and-tenant-tiers-experimental)): the host
+  refuses a shared-tier worker before any grant is read, and the core refuses a
+  `sessions/query` whose routing tag is `scope: "shared"`. Both answer
+  `shared-tier`.
+- **Defense in depth.** The host's broker checks the grant before it sends
+  anything; the core checks it again against the manifests of the tenant's
+  `hello` (the plugins that tenant has enabled, with their declared
+  capabilities), so a query for a plugin that tenant has not enabled, or that
+  did not declare the capability, is refused even if a host sent it.
+- **What a session shows.** `id` (the full session id), `description` (the
+  operator's `--description`, when set), `status` (the status word
+  `ah session list` prints, e.g. `running`), `awaitingInput` (whether it
+  waits for input, from the persisted wait state the session list and the
+  inbox use), `updatedAt` (RFC 3339, UTC) and `host` (the host its workspace
+  runs on, when known): what `promotion-status` reads from
+  `ah session list --json` to join sessions to repositories. Never the prompt,
+  events, logs, terminal, files, cost or any other content. At most 1000
+  sessions, most recently updated first, with `truncated` set when more
+  matched.
+- **No write.** The capability has one read method and nothing else: a plugin
+  cannot create, stop, prompt or annotate a session through it.
+- **One-shot query, no subscription.** `ctx.sessions.list({ status? })` sends
+  one `sessions/query` and resolves with the one `sessions/result`
+  ([Plugin Protocol](#plugin-protocol)). A plugin that needs fresh data polls
+  (the promotion monitor reads at every refresh); a subscription can be a later
+  additive minor if a plugin needs one.
+- **Refusals.** A refused or failed read rejects with an error whose `code` is
+  `not-granted`, `shared-tier`, `invalid` (a malformed query, or a status
+  filter that is not a status word), `unavailable` (the host or core has no
+  session source, or the core did not answer within the host's timeout, 15 s
+  by default: a core of protocol 1.2 or older drops the query as an unknown
+  method) or `failed` (the core's read failed; the reason stays in the server
+  log). A later minor may add codes, which a plugin treats as `failed`.
+
 ## Plugin Options
 
-☐ Specified 2026-11-11 (operator decision; serves [PF-AREQ2](#pf-areq2)). A
+✓ Implemented 2026-11-17 (PMON-M2; specified 2026-11-11, operator decision;
+serves [PF-AREQ2](#pf-areq2)), except the two parts marked ☐ below. A
 plugin's settings are **options** in the sense of
 [Extensions → Options & Schema-Driven Dialogs](Extensions.md#options--schema-driven-dialogs):
 declared with a schema, set per scope in configuration, validated, and passed
@@ -1111,13 +1200,18 @@ to the plugin by the host. There is no second settings model.
   plugin's enablement. `<name>` is the name the plugin's enablement key uses:
   the plugin's id for a plugin installed on its own
   (`extensions.<plugin>.enabled`, today's install path), or the Extension's
-  `name` when an Extension lists the plugin under `[[ui_plugins]]`.
+  `name` when an Extension lists the plugin under `[[ui_plugins]]` (☐ not
+  built: the projection reads `extensions.<plugin>.options` for the enabled
+  plugin ids only).
 - **Validation.** Install-time validation rejects a manifest whose option has
   an unknown type, a `default` that is not valid for its type, or a key an
   enclosing Extension declares with another type, `enum` or `schema`, naming
   the option. A write is validated against the declared type (the `duration`
   syntax, `int`, `enum` membership, `json` against its `schema`) and writes
-  nothing when malformed. A value the host still finds invalid when it resolves
+  nothing when malformed (☐ not built for plugin options: the write paths,
+  `ah extensions options <name> --set` first, resolve only an Extension's
+  `[[options]]`, so they do not yet know a plugin's declaration; the host's
+  resolution below still refuses any invalid value). A value the host still finds invalid when it resolves
   the options (written before the schema changed, or by a layer the engine does
   not validate) is replaced by the option's default, and the host reports
   `plugin_option_invalid` naming the plugin, key and scope, never the value.
@@ -1148,6 +1242,31 @@ to the plugin by the host. There is no second settings model.
   plugin. A plugin reads a credential only through the
   [`secrets` capability](#host-capabilities) (`ctx.secret(name)`), granted at
   install.
+
+**Implementation.** Declaration and install-time validation:
+[`plugin_options.rs`](../crates/ah-plugin-protocol/src/plugin_options.rs)
+(`declared_options`, run by `plan_install` in
+[`marketplace.rs`](../crates/ah-plugin-protocol/src/marketplace.rs)) and its
+host-side twin [`plugin-options.ts`](../js-libs/plugin-host/src/plugin-options.ts)
+(`parseOptionDecls`, run by `planInstall`; `resolvePluginOptions` is the host's
+one interpreter of the values, normalizing a `bool` or `int` stored as a string
+and a `json` value stored as JSON text). Projection and reload:
+[`plugin_tenancy.rs`](../crates/ah-rest-server/src/plugin_tenancy.rs)
+(`projected_options`, `reload_plugin_options`, called by the general
+`POST /api/v1/config/reload`), the supervisor's `send_plugin_options`
+([`plugin_host_supervisor.rs`](../crates/ah-rest-server/src/plugin_host_supervisor.rs)).
+Host: [`serve.ts`](../js-libs/plugin-host/src/serve.ts) (the file's `options`,
+the `plugin/options` line), `LiveServiceHost.setConfiguredOptions` /
+`updateOptions` ([`live-services.ts`](../js-libs/plugin-host/src/live-services.ts)),
+[`worker.mjs`](../js-libs/plugin-host/src/worker.mjs) (`ctx.options`,
+`ctx.onOptionsChanged`, the `optionsChanged` message). A host with no
+configuration (the batch `PluginHost`, a `LiveSession`) passes the defaults.
+Reports go to the host's stderr, which the supervisor logs, as
+`plugin_option_invalid plugin=<id> key=<key> scope=tenant:<tenant>|shared`.
+Tests: [`plugin-options.test.ts`](../js-libs/plugin-host/tests/plugin-options.test.ts),
+[`plugin_options.rs`](../crates/ah-plugin-protocol/tests/plugin_options.rs),
+[`plugin_options_projection.rs`](../crates/ah-rest-server/tests/plugin_options_projection.rs),
+[`promotion-monitor-options.test.ts`](../js-libs/plugin-host/tests/promotion-monitor-options.test.ts).
 
 Example, the promotion monitor (the motivating case): its refresh interval and
 its campaign map (which session works on which repositories, until sessions
@@ -1196,7 +1315,7 @@ context (`CallContext::new(tenant, plugin)`) carries one. The capability broker
 uses this fact to make the shared tier's tenant-blindness **structural**:
 
 - **Broker denial.** For a shared context, the broker denies every _tenant-scoped_
-  capability — `secrets`, `data.read`, `timeseries`, and every other capability
+  capability — `secrets`, `data.read`, `timeseries`, `sessions.read`, and every other capability
   whose backing state is tenant-keyed — _before any grant is consulted_. A shared
   execution has no tenant, so there is nothing to key the resource by; the denial
   is not a policy that could be forgotten. Only tenant-agnostic egress
@@ -1326,7 +1445,8 @@ commercial plugin; the host loads it only on the platform:
 ```
 
 A panel that needs the whole row of the Analytics grid and takes its settings
-from configuration declares `span` and `options` (☐, 2026-11-11; see
+from configuration declares `span` and `options` (✓, 2026-11-16 and
+2026-11-17; see
 [Panel placement hint](#panel-placement-hint-span) and
 [Plugin Options](#plugin-options)):
 
@@ -1342,9 +1462,16 @@ from configuration declares `span` and `options` (☐, 2026-11-11; see
     ],
   },
   "options": [{ "key": "refresh-interval", "type": "duration", "default": "5m" }],
-  "capabilities": { "network": ["api.github.com"], "secrets": ["github_token"] },
+  "capabilities": {
+    "network": ["api.github.com"],
+    "secrets": ["github_token"],
+    "sessions": ["read"],
+  },
 }
 ```
+
+The promotion monitor also reads its tenant's sessions, so it declares
+[`sessions.read`](#sessions-read) explicitly (✓, 2026-11-22).
 
 ## Plugin Protocol
 
@@ -1363,6 +1490,7 @@ Host → Core
                         // action: { kind: "panel", panel } | { kind: "command", command } | { kind: "link", href }
   data/subscribe        { scope: "session" | "project" | "global", id?, metrics: [...] }
   data/query            { ... }                          // one-shot rollup read
+  sessions/query        { requestId, plugin, status? }   // sessions.read: the tenant's sessions (1.3)
   timeseries/append     { series, points: [{ labels, value, unit?, ts }] }
   timeseries/query      { series, scope, range, rollup }
 
@@ -1372,13 +1500,14 @@ Core → Host
   contribution/resize   { contributionId, box }
   contribution/close    { contributionId }
   plugin/options        { plugin, tenant, options: { <key>: <value> } }   // resolved option values changed
+  sessions/result       { requestId, plugin, sessions?: [{ id, description?, status, awaitingInput, updatedAt, host? }], truncated?, error?: { code, message } }   // (1.3)
   data/sample           { ... }                          // streamed metric samples
   service/invoke        { requestId, interface, method, args }   // broker → provider
   service/result        { requestId, value | error }
 ```
 
-🚧 Protocol `1.2` is in effect with `span` (2026-11-16); options and
-`plugin/options` are not yet built. The 2026-11-11 additions
+✓ Protocol `1.2` is in effect with `span` (2026-11-16) and with options and
+`plugin/options` (2026-11-17). The 2026-11-11 additions
 ([PF-AREQ1](#pf-areq1) to [PF-AREQ3](#pf-areq3)) are one **additive minor** of
 the frozen v1 contract ([V1 Contract Freeze](#v1-contract-freeze)): the
 optional `span` on `panels[]` and `panel/web/frame`, the optional `options` in
@@ -1390,6 +1519,20 @@ the real TUI box). It is protocol `1.2`, the minor after the slot method's
 or core of an older minor ignores `span` (one grid cell), passes no options
 (the plugin finds no `ctx.options` and shows its unconfigured state) and drops
 `plugin/options` as an unknown method.
+
+✓ Protocol `1.3` is in effect with `sessions.read` (2026-11-22; operator
+decision of 2026-11-22, [PF-AREQ4](#pf-areq4)). It is one **additive minor**:
+the optional `sessions` key in the manifest's free-form `capabilities`, and
+the new `sessions/query` request with its `sessions/result` reply, which
+echoes the query's `requestId` and `plugin`; exactly one of `sessions` and
+`error` is set. Both lines carry the routing tag every routed line carries
+(`scope`, `tenant`): the host tags the query with the asking worker's tenant,
+and the core tags the reply with it. Nothing existing changed, and the
+baseline was re-frozen at `1.3` with the `1.2` record kept beside the `1.0`
+and `1.1` ones. A core of an older minor drops `sessions/query` as an
+unknown method, and the host answers the plugin `unavailable` when its
+timeout passes; a host of an older minor never sends it, so its plugins find
+no `ctx.sessions`.
 
 ## CI Custom Metrics Scheme
 
@@ -1486,7 +1629,7 @@ sharply enough to serialize.
 - **T4 — Tenant isolation & security (focused, headless).** Multi-tenant
   scenarios asserted at the protocol/data layer: a plugin enabled for tenant A is
   never loaded, fetched, or rendered for tenant B (no protocol traffic, no data,
-  no UI); `data.read` / `timeseries` reads are denied across tenants and no
+  no UI); `data.read` / `timeseries` / `sessions.read` reads are denied across tenants and no
   cross-tenant bytes appear in any packet; a plugin crash/hang in one tenant's
   worker does not perturb another's rendering. A couple of browser checks confirm
   the UI reflects the isolation.
@@ -1533,7 +1676,9 @@ The goal is thorough golden coverage **without ballooning the git repo**.
   host.
 - **Data isolation.** `data.read` and `timeseries` are scope-checked against the
   viewer's tenant and the host's current scope. A plugin cannot read outside its
-  granted scopes or another plugin's namespaced series.
+  granted scopes or another plugin's namespaced series. `sessions.read` returns
+  only the asking worker's tenant's sessions, only their identifying fields,
+  and only to a plugin that declared it ([Sessions read](#sessions-read)).
 - **Credential isolation.** Secrets are held by the provider that declares them;
   consumers reach data only through host-brokered service calls.
 - **Resource budgets.** Per-frame size and per-contribution frame-rate budgets

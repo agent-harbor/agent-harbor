@@ -11,6 +11,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 import type { JSX } from 'solid-js';
 
 import { ChangesSidebar } from './ChangesSidebar';
@@ -47,7 +48,7 @@ function Frame(props: { width: number; children: JSX.Element }): JSX.Element {
 function sidebar(
   width: number,
   scope: ChangesScope,
-  opts: { tab?: SidebarTabId; undelivered?: boolean } = {},
+  opts: { tab?: SidebarTabId; undelivered?: boolean; filter?: string } = {},
 ): JSX.Element {
   const api = createMockChangesApi();
   return (
@@ -59,7 +60,7 @@ function sidebar(
         class="min-h-0 flex-1"
         {...(opts.tab ? { initialTab: opts.tab } : {})}
         {...(opts.undelivered ? { initialUndeliveredOpen: true } : {})}
-        onOpenConversation={id => console.log('open conversation', id)}
+        {...(opts.filter ? { initialFilter: opts.filter } : {})}
         onOpenSession={id => console.log('open session', id)}
         onCommentSent={id => console.log('comment sent to', id)}
       />
@@ -107,7 +108,34 @@ export const BranchCodeFull: Story = {
   render: () => sidebar(1400, BRANCH, { tab: 'code' }),
 };
 
-/** A branch session's Spec Changes: the spec diff and the wide-blast-radius files. */
+/**
+ * The filter box at the top (as the left sidebar's history search): "changes"
+ * narrows every category; its advanced panel groups by milestone or commit.
+ */
+export const BranchCodeFiltered: Story = {
+  render: () => sidebar(640, BRANCH, { tab: 'code', filter: 'changes' }),
+};
+
+/**
+ * The filter language's shortcuts (the left sidebar's language): `!proposed`
+ * is `status:proposed`; type `?` for the keys, `#`, `@` or `!` for their
+ * values (completed from what the scope shows); `-` excludes.
+ */
+export const ManagerFilterShortcuts: Story = {
+  render: () => sidebar(640, MANAGER, { filter: '!proposed' }),
+};
+
+/** `?` typed in the filter box: the menu of the filter language's keys. */
+export const FilterKeyMenuOpen: Story = {
+  render: () => sidebar(640, MANAGER),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await canvas.findByTestId('changes-filter-input'), '?');
+    await expect(await canvas.findByTestId('history-completion-popup')).toBeVisible();
+  },
+};
+
+/** A branch session's Specs: the spec diff and the wide-blast-radius files. */
 export const BranchSpecMedium: Story = {
   render: () => sidebar(640, BRANCH, { tab: 'spec' }),
 };

@@ -10,7 +10,7 @@
  *
  * **Architecture Note**: ViewModels store state as ENUMS, not presentation values.
  * The View layer (SessionCardView) maps `sessionStatus` to icons/colors via a
- * View-layer helper (getStatusDisplay). This enables i18n and theme flexibility.
+ * View-layer status ring (ProgressDot, progressDotTone). This enables i18n and theme flexibility.
  *
  * **Architecture Pattern**: This is a pure ViewModel with no SolidJS or
  * framework dependencies. All calculations are synchronous and derive state
@@ -64,7 +64,7 @@ export function reportedOutcome(value: string | undefined): ReportedOutcome | un
 
 // NOTE: Status → display mapping (icons, colors, CSS classes) belongs in the View layer.
 // The ViewModel exposes only the enum value `sessionStatus: SessionStatus`.
-// See: components/task-feed/session/SessionStatusDisplay.ts for the View-layer mapping.
+// See: components/task-details/ProgressDot.tsx (progressDotTone) for the View-layer mapping.
 
 /** Maximum number of characters shown in the prompt before truncation. */
 const PROMPT_TRUNCATION_LENGTH = 60;
@@ -134,6 +134,8 @@ export const promptDisplayTitle = (
 export const formatSessionDate = (dateString: string): string => {
   try {
     const date = new Date(dateString);
+    // An absent or unparsable date is shown as it came, not as "NaN/NaN".
+    if (Number.isNaN(date.getTime())) return dateString;
     const month = String(date.getMonth() + 1).padStart(2, '0');
     const day = String(date.getDate()).padStart(2, '0');
     const year = date.getFullYear();

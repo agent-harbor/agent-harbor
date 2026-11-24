@@ -29,6 +29,7 @@
  */
 
 import { createSignal, For, Show } from 'solid-js';
+import { Switch } from '../common/Switch.js';
 import {
   ToolConfigurationVM,
   type ToolConfigurationConfig,
@@ -131,7 +132,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
 
   return (
     <Show when={props.isOpen}>
-      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
+      <div class="fixed inset-0 z-50 modal-backdrop flex items-center justify-center">
         {/* Modal Container */}
         <div class="bg-surface-hover rounded-lg shadow-xl max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col">
           {/* Header */}
@@ -169,7 +170,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                 onClick={() => setSelectedCategory(null)}
                 class={`px-3 py-1 text-sm rounded ${
                   selectedCategory() === null
-                    ? 'bg-blue-600 text-heading'
+                    ? 'bg-brand-primary text-inverse'
                     : 'bg-surface-hover text-primary'
                 }`}
               >
@@ -182,7 +183,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                     onClick={() => setSelectedCategory(category)}
                     class={`px-3 py-1 text-sm rounded capitalize ${
                       selectedCategory() === category
-                        ? 'bg-blue-600 text-heading'
+                        ? 'bg-brand-primary text-inverse'
                         : 'bg-surface-hover text-primary'
                     }`}
                   >
@@ -203,7 +204,9 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                   return (
                     <div
                       class={`p-4 rounded-lg border-2 ${
-                        isEnabled ? 'border-blue-500 bg-blue-900/20' : 'border-bdr bg-surface-hover'
+                        isEnabled
+                          ? 'border-brand-primary bg-brand-primary/5'
+                          : 'border-bdr bg-surface-hover'
                       }`}
                     >
                       <div class="flex items-start justify-between">
@@ -216,25 +219,18 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                             </p>
                           </Show>
                           <Show when={dependents.length > 0 && isEnabled}>
-                            <p class="text-xs text-status-active mt-1">
+                            <p class="text-xs text-status-active-text mt-1">
                               Required by: {dependents.map(d => d.name).join(', ')}
                             </p>
                           </Show>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleToolToggle(tool.name)}
-                          class={`ml-2 flex-shrink-0 w-12 h-6 rounded-full transition ${
-                            isEnabled ? 'bg-blue-600' : 'bg-gray-600'
-                          }`}
-                          aria-label={`Toggle ${tool.name}`}
-                        >
-                          <div
-                            class={`w-5 h-5 bg-white rounded-full shadow-md transform transition ${
-                              isEnabled ? 'translate-x-6' : 'translate-x-0.5'
-                            }`}
+                        <div class="ml-2 flex-shrink-0">
+                          <Switch
+                            checked={isEnabled}
+                            onChange={() => handleToolToggle(tool.name)}
+                            label={`Toggle ${tool.name}`}
                           />
-                        </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -259,7 +255,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                   type="button"
                   onClick={handleSaveToolSet}
                   disabled={toolSetName().trim() === ''}
-                  class="px-4 py-2 text-sm font-medium text-heading bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed rounded"
+                  class="px-4 py-2 text-sm font-medium text-inverse bg-brand-primary hover:bg-brand-hover disabled:bg-surface-hover disabled:text-muted disabled:cursor-not-allowed rounded"
                 >
                   Save Current
                 </button>
@@ -320,7 +316,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
             <button
               type="button"
               onClick={() => props.onClose?.()}
-              class="px-6 py-2 text-sm font-medium text-heading bg-blue-600 hover:bg-blue-700 rounded"
+              class="px-6 py-2 text-sm font-medium text-inverse bg-brand-primary hover:bg-brand-hover rounded"
             >
               Done
             </button>

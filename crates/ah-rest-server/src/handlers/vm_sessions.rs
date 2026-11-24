@@ -481,6 +481,7 @@ pub async fn launch(
         runtime_env: req.runtime_env.clone(),
         session_id: Some(session_id.clone()),
         session_deadline_unix: Some(session_deadline),
+        fs_snapshots: req.fs_snapshots.clone(),
     };
     // Durable-Execution-State-and-HA §2 I1, ahead of the token: a launcher
     // that keeps a `session_instance` lease commits its intent here and names
@@ -1775,6 +1776,7 @@ async fn record_vm_session_state(
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session: Session {
+                    cost: None,
                     id: session_id.to_string(),
                     org_id: tenant_id_for_session_metadata(org_id),
                     project_id: project_id.map(ToString::to_string),
@@ -3311,6 +3313,7 @@ fn execute_agent_request_for_launch(
         credential_projection: None,
         output_files: req.output_files.clone(),
         prompt_snapshot: None,
+        session_deadline_unix: None,
     }
 }
 
@@ -4774,6 +4777,7 @@ mod tests {
             runtime_env: BTreeMap::new(),
             session_id: None,
             session_deadline_unix: None,
+            fs_snapshots: None,
         }
     }
 

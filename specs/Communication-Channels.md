@@ -1,7 +1,7 @@
 ---
 title: Communication Channels
 status: Draft
-last_updated: 2026-10-15
+last_updated: 2026-11-24
 ---
 
 # Communication Channels
@@ -858,7 +858,59 @@ the usage pattern this replaces.
 
 ### Voice Channel
 
-See [Voice Channel](Voice-Channel.md) for the full specification. Voice is a `CommunicationChannel` implementation that supports real-time conversation and async voice memos.
+Voice serves channels in two ways. **Prepared calls** — an agent calls the user about a specific situation — are the [Voice Channel](Voice-Channel.md). **Voice memos and voice messages** are voice input on a channel, below.
+
+#### Voice Memos and Voice Messages
+
+<a id="async-voice-memos"></a>
+
+_Moved here from [Voice Channel](Voice-Channel.md) § Async Voice Memos on 2026-11-21 (approved 2026-11-21 by Zahary Karadjov), with step 5 changed._
+
+Record-and-send workflow for hands-free task submission. Suited for:
+
+- Submitting tasks while away from keyboard (commuting, walking)
+- Recording thoughts and decisions for memory storage
+- Dictating feedback responses to agent requests
+
+**Flow:**
+
+1. User records a voice memo (`ah voice memo` or mobile app).
+2. Recording is transcribed and domain-corrected.
+3. Intent is parsed: task submission, feedback response, memory note, or question.
+4. Parsed content is routed to the Manager Agent as a standard message.
+5. A read-back is sent back through the same channel: the corrected text and, on an audio-only
+   channel, a spoken one-sentence summary of what will be done
+   ([Voice Read-Back](Voice-Read-Back.md)). The user's OK, a correction or cancel answers it;
+   with `auto_submit = false` nothing is submitted before the OK.
+
+```
+User speaks: "Create a new task to add rate limiting to the ACP bridge.
+              Use the token bucket algorithm. Look at how we did it
+              for the REST API proxy last month."
+
+Raw ASR:     "Create a new task to add rate limiting to the a seep bridge.
+              Use the token bucket algorithm. Look at how we did it
+              for the rest API proxy last month."
+
+Corrected:   "Create a new task to add rate limiting to the ACP bridge.
+              Use the token bucket algorithm. Look at how we did it
+              for the REST API proxy last month."
+
+Parsed intent: {
+  type: "task_submission",
+  prompt: "Add rate limiting to the ACP bridge using token bucket algorithm.
+           Reference: REST API proxy rate limiting implementation.",
+  references: ["ACP bridge", "REST API proxy"]
+}
+```
+
+```toml
+[voice.memo]
+max_duration_secs = 120
+auto_submit = false            # per-surface override of [voice.readback] auto_submit
+save_audio = true              # keep original audio files
+audio_path = ".ah/voice-memos/"
+```
 
 ### Channel Registration
 
@@ -956,7 +1008,7 @@ A feedback request goes back **on the channel the task arrived on**. A user who 
 
 The origin is recorded, never inferred later:
 
-1. The surface that creates a task declares the channel in `CreateTaskRequest.origin` — a `ChannelOrigin` of `channel` plus, for a chat channel, `conversationId` and `threadId`. The server validates it and records it on the task (`tasks.origin`). A task created over REST without one arrived on the REST API channel and is recorded as `rest_api`.
+1. The surface that creates a task declares the channel in `CreateTaskRequest.origin` (the launcher, through an `origin` field on the control-socket RPC that the daemon records, operator 2026-11-18; web chat from the launcher goes through the daemon's REST chat-submit endpoint) — a `ChannelOrigin` of `channel` plus, for a chat channel, `conversationId` and `threadId`. The server validates it and records it on the task (`tasks.origin`). A task created over REST without one arrived on the REST API channel and is recorded as `rest_api`.
 2. When the task raises a feedback request, the server copies the task's origin onto the request (`feedback_requests.origin`) at creation. Delivery, the surface feeds and retraction read that stored value; a later change to the task does not move a request already raised.
 3. A request whose task has no recorded origin, and which names none itself (`CreateFeedbackRequest.origin`), is refused with `400`. It is not defaulted to some channel: a defaulted request is a guess about where the user is.
 
@@ -1111,7 +1163,7 @@ pub mod email;      // feature = "email"
 pub mod voice;      // delegates to ah-audio, feature = "voice"
 ```
 
-The voice channel implementation in `ah-core` is a thin adapter that delegates audio processing to `ah-audio` (see [Voice Channel](Voice-Channel.md)). This keeps audio DSP dependencies out of `ah-core` unless the `voice` feature is enabled.
+The voice channel implementation in `ah-core` is a thin adapter that delegates audio processing to `ah-audio` (see [Voice Backend System → Crate Architecture](Voice-Backend-System.md#crate-architecture)). This keeps audio DSP dependencies out of `ah-core` unless the `voice` feature is enabled.
 
 ### CLI Integration (`ah-cli`)
 

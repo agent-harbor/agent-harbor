@@ -530,7 +530,7 @@ impl Route {
         let base_url = format!("http://{addr}");
         let http = reqwest::Client::new();
         for _ in 0..200 {
-            if http.get(format!("{base_url}/api/v1/health")).send().await.is_ok() {
+            if http.get(format!("{base_url}/api/v1/healthz")).send().await.is_ok() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

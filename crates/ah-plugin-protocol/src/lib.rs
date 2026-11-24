@@ -30,6 +30,7 @@ pub mod host_data;
 pub mod inbox;
 pub mod marketplace;
 pub mod messages;
+pub mod plugin_options;
 pub mod poll;
 pub mod providers;
 pub mod relay;
@@ -74,8 +75,18 @@ pub use messages::{
     DataSampleParams, DataSamplePoint, DataSubscribeParams, EventPayload, HelloParams, InboxAction,
     InboxItem, InboxRetractParams, InboxUpsertParams, ItemLink, Message, Negotiation,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, PanelContribution, PanelTuiFrameParams, PanelWebFrameParams,
-    PanelsRegisterParams, PluginManifest, SlotAction, SlotContribution, SlotForm, SlotFrameParams,
-    SlotUpsertParams, TimeseriesAppendParams, TimeseriesPoint, TimeseriesQueryParams, negotiate,
+    PanelsRegisterParams, PluginManifest, PluginOptionsParams, PluginSession,
+    SESSIONS_ERROR_FAILED, SESSIONS_ERROR_INVALID, SESSIONS_ERROR_NOT_GRANTED,
+    SESSIONS_ERROR_SHARED_TIER, SESSIONS_ERROR_UNAVAILABLE, SESSIONS_QUERY_MAX,
+    SESSIONS_QUERY_METHOD, SESSIONS_RESULT_METHOD, SessionsQueryError, SessionsQueryParams,
+    SessionsResultParams, SlotAction, SlotContribution, SlotForm, SlotFrameParams,
+    SlotUpsertParams, TimeseriesAppendParams, TimeseriesPoint, TimeseriesQueryParams,
+    is_status_word, negotiate,
+};
+pub use plugin_options::{
+    OptionDeclError, PLUGIN_OPTION_INVALID, PLUGIN_OPTION_MISSING, PLUGIN_OPTIONS_METHOD,
+    PluginOptionDecl, PluginOptionType, check_option_value, check_schema_patterns,
+    declared_options,
 };
 pub use poll::{CursorStore, InMemoryCursorStore, PollCursor, PollItem, PollScheduler};
 pub use providers::{

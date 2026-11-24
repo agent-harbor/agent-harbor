@@ -78,7 +78,10 @@ describe('HamburgerMenu', () => {
   it('tdp_areq8_brand_label_is_replaced_by_a_collapsed_hamburger_button', () => {
     renderHome();
     expect(screen.queryByRole('heading', { name: 'Agent Harbor' })).toBeNull();
-    expect(screen.queryByText('Agent Harbor')).toBeNull();
+    // The name shows only as the workspace crumb (the default workspace's), not as a brand.
+    for (const text of screen.queryAllByText('Agent Harbor')) {
+      expect(text.closest('button')?.getAttribute('aria-label')).toBe('Workspace: Agent Harbor');
+    }
     expect(button().getAttribute('aria-expanded')).toBe('false');
     expect(panel()).toBeNull();
   });

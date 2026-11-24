@@ -13,7 +13,16 @@
  * across markdown code snippets and file diffs.
  */
 
-import { For, Show, createEffect, createMemo, createSignal, type JSX } from 'solid-js';
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+  type JSX,
+} from 'solid-js';
 import { useLazyLoad, useLazyLoadBatch } from '../../hooks/useLazyLoad.js';
 import { useReducedMotion } from '../../hooks/useAccessibility.js';
 import { type HighlightRange } from '../../viewmodel/diff-viewer-vm.js';
@@ -26,7 +35,12 @@ import { highlightLines, languageFromPath } from '../../lib/syntax-highlighter.j
 type DiffLineProps = {
   type: 'context' | 'addition' | 'deletion' | 'hunk';
   content: string;
+  /** The larger of the two numbers (sizes the gutter). */
   lineNumber?: number;
+  /** The line's number in the old file (context and deletions). */
+  oldNumber?: number;
+  /** The line's number in the new file (context and additions). */
+  newNumber?: number;
   highlightRanges?: HighlightRange[];
   /** Pre-highlighted HTML from Shiki (used instead of content when available) */
   highlightedHtml?: string;
@@ -61,21 +75,38 @@ const LAZY_LOAD_THRESHOLD = 100;
 // Line styling
 // =============================================================================
 
+// RSB-33/34: rows tint with the theme's diff tokens and carry a +/− marker,
+// so colour is never the only sign of an added or removed line. Each row is
+// painted once, opaque, on the card surface (the tint over it): the gutter
+// and the code cell take the row's own fill, so nothing is tinted twice and
+// the viewer looks the same in whatever it sits (FileDiff, a story, a card).
 const lineClasses = {
-  hunk: 'bg-white/[0.02] text-muted/50 px-2 py-1 text-xs border-l-4 border-blue-500/30',
-  addition: 'text-green-300 border-l-4 border-green-400',
-  deletion: 'text-red-300 border-l-4 border-red-400',
-  context: 'bg-surface-overlay text-secondary border-l-4 border-transparent',
+  hunk: 'text-muted',
+  addition: 'text-primary',
+  deletion: 'text-primary',
+  context: 'text-secondary',
 };
 
-const lineStyles = {
-  addition: { 'background-color': '#193223' },
-  deletion: { 'background-color': '#3c1923' },
+const rowStyles = {
+  hunk: { background: 'var(--surface-inset)' },
+  context: { background: 'var(--surface-elevated)' },
+  addition: {
+    background: 'linear-gradient(var(--diff-add-bg), var(--diff-add-bg)), var(--surface-elevated)',
+  },
+  deletion: {
+    background: 'linear-gradient(var(--diff-del-bg), var(--diff-del-bg)), var(--surface-elevated)',
+  },
 };
+
+const MARKERS = { addition: '+', deletion: '\u2212', context: '', hunk: '' };
+
+/** Git's file preamble (`diff --git`, `index`, `---`/`+++`, modes): the file header already says it. */
+const GIT_HEADER =
+  /^(diff --git |index |--- |\+\+\+ |new file mode|deleted file mode|old mode|new mode|similarity index|dissimilarity index|rename from|rename to|copy from|copy to)/;
 
 const highlightStyles = {
-  addition: { 'background-color': '#285038' },
-  deletion: { 'background-color': '#64283a' },
+  addition: { 'background-color': 'var(--diff-add-hl)' },
+  deletion: { 'background-color': 'var(--diff-del-hl)' },
 };
 
 // =============================================================================
@@ -90,6 +121,8 @@ function parseDiff(diffContent: string): DiffLineProps[] {
   const result: DiffLineProps[] = [];
   let leftLineNumber = 0;
   let rightLineNumber = 0;
+  // Before the first hunk, git's preamble lines are dropped (RSB-31's header shows the path).
+  let inHunk = !rawLines.some(l => l.startsWith('@@'));
 
   let i = 0;
   while (i < rawLines.length) {
@@ -99,7 +132,13 @@ function parseDiff(diffContent: string): DiffLineProps[] {
       continue;
     }
 
+    if (!inHunk && GIT_HEADER.test(line)) {
+      i++;
+      continue;
+    }
+
     if (line.startsWith('@@')) {
+      inHunk = true;
       result.push({ type: 'hunk', content: line });
       // Parse line numbers from hunk header
       const match = line.match(/@@ -(\d+)/);
@@ -125,6 +164,7 @@ function parseDiff(diffContent: string): DiffLineProps[] {
           type: 'deletion',
           content: oldContent,
           lineNumber: leftLineNumber,
+          oldNumber: leftLineNumber,
           ...(oldRanges.length > 0 ? { highlightRanges: oldRanges } : {}),
         });
 
@@ -133,6 +173,7 @@ function parseDiff(diffContent: string): DiffLineProps[] {
           type: 'addition',
           content: newContent,
           lineNumber: rightLineNumber,
+          newNumber: rightLineNumber,
           ...(newRanges.length > 0 ? { highlightRanges: newRanges } : {}),
         });
 
@@ -140,7 +181,12 @@ function parseDiff(diffContent: string): DiffLineProps[] {
         continue;
       } else {
         leftLineNumber++;
-        result.push({ type: 'deletion', content: line.substring(1), lineNumber: leftLineNumber });
+        result.push({
+          type: 'deletion',
+          content: line.substring(1),
+          lineNumber: leftLineNumber,
+          oldNumber: leftLineNumber,
+        });
         i++;
         continue;
       }
@@ -148,15 +194,32 @@ function parseDiff(diffContent: string): DiffLineProps[] {
 
     if (line.startsWith('+') && !line.startsWith('+++')) {
       rightLineNumber++;
-      result.push({ type: 'addition', content: line.substring(1), lineNumber: rightLineNumber });
+      result.push({
+        type: 'addition',
+        content: line.substring(1),
+        lineNumber: rightLineNumber,
+        newNumber: rightLineNumber,
+      });
       i++;
       continue;
     }
 
-    if (line.startsWith(' ')) {
+    // A blank context line may have lost its leading space; the diff's final newline is not a line.
+    const blankContext = line === '' && inHunk && i < rawLines.length - 1;
+    if (line.startsWith(' ') || blankContext) {
       leftLineNumber++;
       rightLineNumber++;
-      result.push({ type: 'context', content: line.substring(1), lineNumber: rightLineNumber });
+      result.push({
+        type: 'context',
+        content: line.substring(1),
+        lineNumber: Math.max(leftLineNumber, rightLineNumber),
+        oldNumber: leftLineNumber,
+        newNumber: rightLineNumber,
+      });
+      i++;
+      continue;
+    }
+    if (line === '' && i === rawLines.length - 1) {
       i++;
       continue;
     }
@@ -218,9 +281,9 @@ function renderLineContent(
     return <span>{'\u00A0'}</span>;
   }
 
-  // For hunks, render plain
+  // For hunks, render plain (the 11 px muted hunk header, RSB-35)
   if (diffType === 'hunk') {
-    return <span class="font-bold">{content}</span>;
+    return <span class="text-[11px]">{content}</span>;
   }
 
   // If we have Shiki HTML and no intra-line ranges, use it directly
@@ -289,26 +352,55 @@ function renderLineContent(
 // DiffLine Component
 // =============================================================================
 
-function DiffLine(props: { line: DiffLineProps }): JSX.Element {
+/**
+ * FST-B-35: `digits` (of the largest line number in the diff) sizes a lean
+ * gutter of tabular numbers. RSB-33: 12 px numbers at the muted token
+ * (>= 4.5:1), the old and the new number where the diff is >= 480 px wide
+ * (one column, the new number or the old one of a deletion, narrower); the
+ * gutter stays put while a hunk scrolls sideways; a +/− marker column.
+ */
+function DiffLine(props: { line: DiffLineProps; digits?: number }): JSX.Element {
   const lineType = () => props.line.type;
-  const lineStyle = () => {
-    const type = lineType();
-    if (type === 'addition' || type === 'deletion') return lineStyles[type];
-    return undefined;
-  };
+  const numberStyle = () => ({ width: `${props.digits ?? 4}ch` });
+  const markerClass = () =>
+    lineType() === 'addition'
+      ? 'text-status-success'
+      : lineType() === 'deletion'
+        ? 'text-status-error'
+        : '';
 
   return (
     <div
       class="flex"
       classList={{ [lineClasses[lineType()]]: true }}
-      style={lineStyle()}
+      style={rowStyles[lineType()]}
       role="row"
       data-diff-line-type={lineType()}
+      data-line={props.line.newNumber ?? props.line.oldNumber}
     >
-      <div class="w-12 pr-2 text-right text-white/[0.25] text-[12px] select-none" role="cell">
-        {props.line.lineNumber ?? ''}
+      <div
+        class="sticky left-0 z-[1] flex flex-none select-none border-r border-bdr text-right text-[12px] tabular-nums text-muted"
+        // Opaque (the row's fill), so code scrolled under it does not show through.
+        style={{ background: 'inherit' }}
+        data-diff-gutter
+        role="cell"
+      >
+        <span class="box-content hidden px-1.5 @[480px]:block" style={numberStyle()}>
+          {props.line.oldNumber ?? ''}
+        </span>
+        <span class="box-content px-1.5" style={numberStyle()}>
+          <span class="@[480px]:hidden">{props.line.newNumber ?? props.line.oldNumber ?? ''}</span>
+          <span class="hidden @[480px]:inline">{props.line.newNumber ?? ''}</span>
+        </span>
       </div>
-      <div class="flex-1 pl-2" role="cell">
+      <div
+        class={`w-[2ch] flex-none select-none text-center ${markerClass()}`}
+        aria-hidden="true"
+        data-diff-marker
+      >
+        {MARKERS[lineType()]}
+      </div>
+      <div class="flex-1 pr-3" role="cell" data-diff-code>
         {renderLineContent(
           props.line.content,
           props.line.highlightRanges,
@@ -321,16 +413,74 @@ function DiffLine(props: { line: DiffLineProps }): JSX.Element {
 }
 
 // =============================================================================
+// HunkScroller Component
+// =============================================================================
+
+/**
+ * RSB-36: a hunk scrolls sideways on its own (the gutter stays, sticky), and
+ * a line actually cut at the right edge fades out there (32 px, alpha only),
+ * so it reads as "more this way" even where scrollbars are overlays hidden at
+ * rest — the activity feed's code blocks' cue. A line that ends before the
+ * edge keeps its full row (no fade over its tint). The start edge does not
+ * fade: the sticky gutter is there.
+ */
+function HunkScroller(props: { children: JSX.Element }): JSX.Element {
+  let scroller: HTMLDivElement | undefined;
+  const [clipped, setClipped] = createSignal(false);
+  const measure = () => {
+    if (!scroller) return;
+    const { scrollLeft, scrollWidth, clientWidth } = scroller;
+    const hunkClipped = scrollLeft + clientWidth < scrollWidth - 1;
+    setClipped(hunkClipped);
+    // The rows whose code runs past the visible edge (read all, then write).
+    const rows = Array.from(scroller.querySelectorAll<HTMLElement>('[role="row"]'));
+    const edge = scroller.getBoundingClientRect().right;
+    const cut = rows.map(row => {
+      const code = row.querySelector<HTMLElement>('[data-diff-code] > span');
+      return hunkClipped && !!code && code.getBoundingClientRect().right > edge + 0.5;
+    });
+    const end = scrollLeft + clientWidth;
+    const fade = `linear-gradient(to right, black ${end - 32}px, transparent ${end}px)`;
+    rows.forEach((row, i) => {
+      row.style.maskImage = cut[i] ? fade : '';
+      row.style.setProperty('-webkit-mask-image', cut[i] ? fade : '');
+    });
+  };
+  onMount(() => {
+    // Absent where nothing lays out (the server, jsdom): measured once.
+    if (typeof ResizeObserver === 'undefined') return measure();
+    const observer = new ResizeObserver(measure);
+    if (scroller) {
+      observer.observe(scroller);
+      if (scroller.firstElementChild) observer.observe(scroller.firstElementChild);
+    }
+    onCleanup(() => observer.disconnect());
+  });
+  return (
+    <div
+      ref={scroller}
+      class="scrollbar-visible overflow-x-auto"
+      role="rowgroup"
+      data-testid="diff-hunk"
+      data-clipped={clipped() ? '' : undefined}
+      onScroll={measure}
+    >
+      <div class="w-max min-w-full">{props.children}</div>
+    </div>
+  );
+}
+
+// =============================================================================
 // HunkExpander Component
 // =============================================================================
 
 function HunkExpander(): JSX.Element {
   return (
     <div
-      class="flex items-center gap-2 px-3 py-1 text-[10px] text-muted hover:text-brand-primary hover:bg-cyan-400/5 cursor-pointer transition-colors group"
+      class="group flex min-h-6 cursor-pointer items-center gap-2 px-3 text-[11px] text-muted transition-colors hover:bg-surface-hover hover:text-brand"
       title="Expand to show more context lines"
     >
-      <div class="flex-1 border-t border-dashed border-bdr group-hover:border-cyan-400/30" />
+      <div class="flex-1 border-t border-dashed border-bdr group-hover:border-brand/40" />
       <span class="flex items-center gap-1 font-mono">
         <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path
@@ -342,7 +492,7 @@ function HunkExpander(): JSX.Element {
         </svg>
         Show more context
       </span>
-      <div class="flex-1 border-t border-dashed border-bdr group-hover:border-cyan-400/30" />
+      <div class="flex-1 border-t border-dashed border-bdr group-hover:border-brand/40" />
     </div>
   );
 }
@@ -356,7 +506,7 @@ function DiffPlaceholder(props: { lineCount: number }): JSX.Element {
 
   return (
     <div
-      class="flex flex-col gap-1 p-4 bg-surface-overlay rounded"
+      class="flex flex-col gap-1 p-4 bg-surface-elevated rounded"
       role="status"
       aria-label={`Loading ${props.lineCount} diff lines...`}
     >
@@ -461,6 +611,10 @@ export const DiffViewer = (props: DiffViewerProps) => {
   const displayLines = () => highlightedLines() ?? rawLines();
 
   const totalLineCount = createMemo(() => displayLines().length);
+  /** FST-B-35: the gutter is as wide as the largest line number of the whole diff. */
+  const gutterDigits = createMemo(
+    () => String(rawLines().reduce((max, line) => Math.max(max, line.lineNumber ?? 0), 1)).length,
+  );
 
   const shouldLazyLoad = createMemo(() => {
     if (props.lazyLoad === false) return false;
@@ -484,20 +638,35 @@ export const DiffViewer = (props: DiffViewerProps) => {
 
   const remainingLines = createMemo(() => totalLineCount() - visibleCount());
 
+  // The lines in hunks (a hunk header starts one). Each hunk scrolls sideways
+  // on its own, so a long line is read by scrolling its hunk, not clipped.
+  const hunks = createMemo(() => {
+    const groups: DiffLineProps[][] = [];
+    for (const line of linesToRender()) {
+      if (line.type === 'hunk' || groups.length === 0) groups.push([]);
+      groups[groups.length - 1]!.push(line);
+    }
+    return groups;
+  });
+
   return (
     <div
-      class="font-mono text-sm leading-relaxed"
+      // FST-B-46: the content code size (12.5 px), as the feed's output and code blocks.
+      // A container: the gutter shows both line numbers from 480 px (RSB-33).
+      class="@container font-mono text-(length:--content-code-size) leading-(--content-code-line)"
       role="table"
       aria-label="Diff content"
       aria-rowcount={totalLineCount()}
     >
-      <For each={linesToRender()}>
-        {(line, index) => (
+      <For each={hunks()}>
+        {(hunk, index) => (
           <>
-            <Show when={line.type === 'hunk' && index() > 0}>
+            <Show when={hunk[0]?.type === 'hunk' && index() > 0}>
               <HunkExpander />
             </Show>
-            <DiffLine line={line} />
+            <HunkScroller>
+              <For each={hunk}>{line => <DiffLine line={line} digits={gutterDigits()} />}</For>
+            </HunkScroller>
           </>
         )}
       </For>
@@ -505,11 +674,11 @@ export const DiffViewer = (props: DiffViewerProps) => {
       <Show when={shouldLazyLoad() && hasMore()}>
         <div
           ref={setSentinelRef}
-          class="flex items-center justify-center p-4 bg-surface-overlay border-t border-bdr"
+          class="flex items-center justify-center p-4 bg-surface-elevated border-t border-bdr"
         >
           <button
             onClick={loadMore}
-            class="px-4 py-2 text-sm font-medium bg-surface-hover hover:bg-surface-hover text-primary rounded transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+            class="btn btn-secondary btn-sm"
             aria-label={`Load ${Math.min(batchSize(), remainingLines())} more lines. ${remainingLines()} lines remaining.`}
           >
             Load more ({remainingLines()} lines remaining)
@@ -519,7 +688,7 @@ export const DiffViewer = (props: DiffViewerProps) => {
 
       <Show when={shouldLazyLoad() && !hasMore()}>
         <div
-          class="flex items-center justify-center p-2 text-sm text-muted bg-surface-overlay border-t border-bdr"
+          class="flex items-center justify-center p-2 text-sm text-muted bg-surface-elevated border-t border-bdr"
           role="status"
         >
           All {totalLineCount()} lines loaded

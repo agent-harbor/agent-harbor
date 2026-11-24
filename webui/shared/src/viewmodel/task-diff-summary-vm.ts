@@ -17,6 +17,8 @@ export type DiffSummaryStats = {
   linesAdded: number;
   linesRemoved: number;
   stat: string;
+  /** Files git does not track yet (shown when nothing tracked changed). */
+  untrackedFiles?: readonly string[];
 };
 
 // =============================================================================
@@ -80,6 +82,16 @@ export class TaskDiffSummaryVM {
   get hasChanges(): boolean {
     if (!this.data) return false;
     return this.data.filesChanged > 0 || this.data.linesAdded > 0 || this.data.linesRemoved > 0;
+  }
+
+  /** Untracked files (new files not yet added). */
+  get untrackedCount(): number {
+    return this.data?.untrackedFiles?.length ?? 0;
+  }
+
+  /** Whether stats were supplied at all (an empty diff is still a state to show). */
+  get hasData(): boolean {
+    return this.data !== null;
   }
 
   /** Number of files changed. */

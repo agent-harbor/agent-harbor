@@ -1,0 +1,137 @@
+{
+  "schema": "agent-harbor.cloud-launchers.image-manifest.v1",
+  "release": "unreleased",
+  "images": [
+    {
+      "provider": "aws",
+      "arch": "x86_64",
+      "kind": "ssm-parameter",
+      "default_machine_type": "t3.medium",
+      "ref": "/agent-harbor/oss-hub/ami/x86_64/latest",
+      "id": null
+    },
+    {
+      "provider": "aws",
+      "arch": "arm64",
+      "kind": "ssm-parameter",
+      "default_machine_type": "t4g.medium",
+      "ref": "/agent-harbor/oss-hub/ami/arm64/latest",
+      "id": null
+    },
+    {
+      "provider": "gcp",
+      "arch": "x86_64",
+      "kind": "gce-image-family",
+      "default_machine_type": "e2-standard-2",
+      "ref": "agent-harbor-oss-hub",
+      "id": null
+    },
+    {
+      "provider": "gcp",
+      "arch": "arm64",
+      "kind": "gce-image-family",
+      "default_machine_type": "t2a-standard-2",
+      "ref": "agent-harbor-oss-hub-arm64",
+      "id": null
+    },
+    {
+      "provider": "azure",
+      "arch": "x86_64",
+      "kind": "community-gallery-image",
+      "default_machine_type": "Standard_B2s_v2",
+      "ref": "/CommunityGalleries/agent-harbor-images/Images/AgentHarborOssHub/Versions/latest",
+      "id": null
+    },
+    {
+      "provider": "azure",
+      "arch": "arm64",
+      "kind": "community-gallery-image",
+      "default_machine_type": "Standard_D2ps_v5",
+      "ref": "/CommunityGalleries/agent-harbor-images/Images/AgentHarborOssHub-arm64/Versions/latest",
+      "id": null
+    },
+    {
+      "provider": "oci",
+      "arch": "x86_64",
+      "kind": "custom-image-display-name",
+      "default_machine_type": "VM.Standard.E4.Flex",
+      "ref": "agent-harbor-oss-hub-x86_64",
+      "id": null
+    },
+    {
+      "provider": "oci",
+      "arch": "arm64",
+      "kind": "custom-image-display-name",
+      "default_machine_type": "VM.Standard.A1.Flex",
+      "ref": "agent-harbor-oss-hub-arm64",
+      "id": null
+    },
+    {
+      "provider": "hetzner",
+      "arch": "x86_64",
+      "kind": "snapshot-label-selector",
+      "default_machine_type": "cpx21",
+      "ref": "agent-harbor-image=oss-hub-x86_64",
+      "id": null
+    },
+    {
+      "provider": "hetzner",
+      "arch": "arm64",
+      "kind": "snapshot-label-selector",
+      "default_machine_type": "cax21",
+      "ref": "agent-harbor-image=oss-hub-arm64",
+      "id": null
+    },
+    {
+      "provider": "digitalocean",
+      "arch": "x86_64",
+      "kind": "marketplace-image",
+      "default_machine_type": "s-2vcpu-4gb",
+      "ref": "agent-harbor-oss-hub",
+      "id": null
+    }
+  ],
+  "artifacts": [
+    {
+      "name": "cloudformation.yaml",
+      "provider": "aws"
+    },
+    {
+      "name": "azuredeploy.json",
+      "provider": "azure"
+    },
+    {
+      "name": "stack.zip",
+      "provider": "oci"
+    }
+  ],
+  "entrypoints": {
+    "aws": [
+      "aws/cloudformation.yaml",
+      "terraform/aws"
+    ],
+    "gcp": [
+      "terraform/gcp/tutorial.md",
+      "terraform/gcp"
+    ],
+    "azure": [
+      "azure/azuredeploy.json",
+      "azure/main.bicep",
+      "terraform/azure"
+    ],
+    "oci": [
+      "oci/main.tf",
+      "oci/schema.yaml",
+      "terraform/oci"
+    ],
+    "hetzner": [
+      "hetzner/cloud-init.yaml",
+      "hetzner/launch-hcloud.sh",
+      "terraform/hetzner"
+    ],
+    "digitalocean": [
+      "digitalocean/packer.pkr.hcl",
+      "terraform/digitalocean"
+    ]
+  }
+}

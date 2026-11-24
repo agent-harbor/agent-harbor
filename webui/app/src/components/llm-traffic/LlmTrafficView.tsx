@@ -2,514 +2,504 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The LLM traffic page's presentation (`specs/LLM-Traffic-Visualizer.md`
- * § "WebUI page"): the toolbar, the conversation list with its lane gutter,
- * and the selected exchange's detail with its four tabs. Stateless apart from
- * which sections are open and which tab shows; the route owns the data, the
- * filters and the selection.
+ * The LLM view (specs/LLM-Traffic-Visualizer.md § "WebUI redesign: the
+ * LLM view", LTV-AREQ1..9): the task page's LLM centre view and the
+ * `/traffic/{id}` page, one component. It lays itself out by its container's
+ * width (stacked under about 900 px, side by side above, with a splitter),
+ * and composes the toolbar, the list, its totals footer and the selected
+ * exchange's detail. Keyboard first (LTV-AREQ6, `traffic-keys.ts`). The view
+ * keeps no data of its own: the view model owns the list, the selection, the
+ * query and the details; the view keeps only layout choices (the split, the
+ * columns, the time format, which it remembers per viewer).
  */
 
-import { createMemo, createResource, createSignal, For, Show, type JSX } from 'solid-js';
-
-import type {
-  LlmTrafficExchangeDetail,
-  LlmTrafficExchangeSummary,
-  LlmTrafficPart,
-  LlmTrafficThread,
-  TerminalAtMoment,
-} from '@agent-harbor/rest-client';
 import {
-  conversationSections,
-  formatClock,
-  formatDuration,
-  formatTokens,
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  on,
+  onCleanup,
+  onMount,
+  Show,
+  type JSX,
+} from 'solid-js';
+
+import type { LlmTrafficExchangeDetail, LlmTrafficList } from '@agent-harbor/rest-client';
+
+import {
   laneCells,
-  modelsOf,
-  partBody,
-  responseFacts,
-  stateLabel,
-  timelineHref,
   trafficEmptyState,
   tunnelPanel,
-  visibleExchanges,
-  type ConversationSection,
-  type LaneCell,
-  type TrafficPageData,
-  type TrafficPageFilter,
+  type TrafficSearchResult,
 } from '~/viewmodel/llm-traffic-vm';
+import {
+  cycleThread,
+  DEFAULT_SORT,
+  nextSort,
+  parseTrafficQuery,
+  relatedRows,
+  rowMatches,
+  sortRows,
+  toggleTerm,
+  totalsLine,
+  trafficCompletionLanguage,
+  trafficRows,
+  visibleColumns,
+  visibleTotals,
+  type TrafficColumn,
+  type TrafficRow as TrafficRowModel,
+  type TrafficSort,
+} from '~/viewmodel/llm-traffic-table';
+import { ExchangeDetail, DETAIL_TABS, type CopyKind, type DetailTab } from './ExchangeDetail';
+import { trafficKeyAction } from './traffic-keys';
+import { ROW_HEIGHT, TrafficTable } from './TrafficTable';
+import { TrafficFooter } from './TrafficFooter';
+import { MenuItem, PopupMenu, TrafficToolbar } from './TrafficToolbar';
 
-export interface LlmTrafficViewProps {
-  sessionId: string;
-  data: TrafficPageData;
-  filter: TrafficPageFilter;
-  selectedId: string | undefined;
-  detail: LlmTrafficExchangeDetail | undefined;
-  detailError?: string | undefined;
-  live: boolean;
-  /** Show times in UTC (tests); the viewer's zone otherwise. */
-  utc?: boolean;
-  harUrl: string;
-  jsonlUrl: string;
-  onFilter: (filter: TrafficPageFilter) => void;
-  onSelect: (id: string) => void;
-  /** Reads the terminal recording at a moment; the Terminal tab is empty without it. */
-  loadTerminal?: TerminalLoader;
+/** Under this container width the list and the detail stack. */
+export const STACK_BELOW_PX = 900;
+
+const STORAGE_KEY = 'ah.rawLlm.layout';
+
+interface LayoutPrefs {
+  /** The list's share of the height when stacked, 0.2–0.8. */
+  split: number;
+  /** The list's share of the width side by side, 0.2–0.8. */
+  splitWide: number;
+  hidden: TrafficColumn[];
+  absoluteTime: boolean;
 }
 
-/** Lane colours, cycled (the terminal view uses the same order). */
-const LANE_COLORS = ['#06b6d4', '#d946ef', '#eab308', '#22c55e', '#3b82f6', '#f87171'];
-
-function laneColor(lane: number): string {
-  return LANE_COLORS[lane % LANE_COLORS.length]!;
-}
-
-/** One row's lane gutter, drawn as an inline SVG of fixed-width columns. */
-function LaneGutter(props: { cells: LaneCell[] }): JSX.Element {
-  const width = () => Math.max(1, props.cells.length) * 14;
-  return (
-    <svg
-      width={width()}
-      height="28"
-      viewBox={`0 0 ${width()} 28`}
-      class="shrink-0"
-      aria-hidden="true"
-      data-lanes={props.cells.map(cell => cell.glyph).join(',')}
-    >
-      <For each={props.cells}>
-        {(cell, index) => {
-          const x = () => index() * 14 + 7;
-          const color = laneColor(cell.lane);
-          return (
-            <>
-              <Show when={cell.glyph === 'rail' || cell.glyph === 'dot'}>
-                <line
-                  x1={x()}
-                  y1="0"
-                  x2={x()}
-                  y2="28"
-                  stroke={color}
-                  stroke-width="2"
-                  opacity="0.7"
-                />
-              </Show>
-              <Show when={cell.glyph === 'fork'}>
-                <path
-                  d={`M ${x() - 14} 14 Q ${x()} 14 ${x()} 28`}
-                  stroke={color}
-                  stroke-width="2"
-                  fill="none"
-                />
-              </Show>
-              <Show when={cell.glyph === 'join'}>
-                <path
-                  d={`M ${x()} 0 Q ${x()} 14 ${x() - 14} 14`}
-                  stroke={color}
-                  stroke-width="2"
-                  fill="none"
-                />
-              </Show>
-              <Show when={cell.glyph === 'dot'}>
-                <circle cx={x()} cy="14" r="4.5" fill={color} />
-              </Show>
-            </>
-          );
-        }}
-      </For>
-    </svg>
-  );
-}
-
-function stateClass(summary: LlmTrafficExchangeSummary): string {
-  switch (summary.state) {
-    case 'complete':
-      return 'text-secondary';
-    case 'partial':
-      return 'text-warning';
-    default:
-      return 'text-danger';
+function readPrefs(): LayoutPrefs {
+  const fallback: LayoutPrefs = { split: 0.42, splitWide: 0.6, hidden: [], absoluteTime: false };
+  try {
+    const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
+    return raw ? { ...fallback, ...(JSON.parse(raw) as Partial<LayoutPrefs>) } : fallback;
+  } catch {
+    return fallback;
   }
 }
 
-function ExchangeRow(props: {
-  summary: LlmTrafficExchangeSummary;
-  cells: LaneCell[];
-  thread: LlmTrafficThread | undefined;
-  selected: boolean;
-  utc: boolean;
-  onSelect: () => void;
-}): JSX.Element {
-  const tools = () => (props.summary.toolCalls ?? []).map(call => call.name);
-  return (
-    <li>
-      <button
-        type="button"
-        class="flex w-full items-center gap-2 px-2 text-left text-xs hover:bg-surface-hover"
-        classList={{ 'bg-surface-elevated': props.selected }}
-        aria-current={props.selected ? 'true' : undefined}
-        data-exchange-id={props.summary.id}
-        onClick={() => props.onSelect()}
-      >
-        <LaneGutter cells={props.cells} />
-        <span class="w-24 shrink-0 font-mono text-muted">
-          {formatClock(props.summary.startedAtMs, props.utc)}
-        </span>
-        <span class="w-20 shrink-0 truncate font-semibold">{props.thread?.label ?? '?'}</span>
-        <span class="w-36 shrink-0 truncate text-secondary">{props.summary.model ?? '–'}</span>
-        <span class={`w-20 shrink-0 ${stateClass(props.summary)}`}>
-          {stateLabel(props.summary)}
-        </span>
-        <span class="w-16 shrink-0 text-right font-mono text-muted">
-          {formatDuration(props.summary.durationMs)}
-        </span>
-        <span class="w-20 shrink-0 text-right font-mono text-muted">
-          {formatTokens(props.summary.usage?.inputTokens)}/
-          {formatTokens(props.summary.usage?.outputTokens)}
-        </span>
-        <Show when={tools().length > 0}>
-          <span class="shrink-0 rounded bg-surface-inset px-1 font-mono">{tools().join(', ')}</span>
-        </Show>
-        <span class="truncate text-muted">{props.summary.preview}</span>
-      </button>
-    </li>
-  );
+function writePrefs(prefs: LayoutPrefs): void {
+  try {
+    globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // A private window: the layout is not remembered.
+  }
 }
 
-function Section(props: { section: ConversationSection }): JSX.Element {
-  const [open, setOpen] = createSignal(!props.section.collapsedByDefault);
-  const hasBody = () => props.section.body.length > 0;
-  return (
-    <section
-      class="border-b border-bdr"
-      data-section={props.section.key}
-      data-role={props.section.role}
-    >
-      <button
-        type="button"
-        class="flex w-full items-center gap-2 px-3 py-1 text-left text-xs font-semibold hover:bg-surface-hover"
-        aria-expanded={hasBody() ? open() : undefined}
-        disabled={!hasBody()}
-        onClick={() => setOpen(value => !value)}
-      >
-        <span aria-hidden="true">{hasBody() ? (open() ? '▾' : '▸') : '·'}</span>
-        {props.section.title}
-      </button>
-      <Show when={hasBody() && open()}>
-        <pre class="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words px-5 pb-2 font-mono text-xs">
-          {props.section.body}
-        </pre>
-      </Show>
-    </section>
-  );
-}
-
-function PartView(props: { part: LlmTrafficPart | undefined; what: string }): JSX.Element {
-  return (
-    <Show
-      when={props.part}
-      fallback={<p class="p-3 text-sm text-muted">No {props.what} was captured.</p>}
-    >
-      {part => (
-        <div class="p-3 text-xs">
-          <table class="mb-2 font-mono">
-            <tbody>
-              <For each={part().headers}>
-                {([name, value]) => (
-                  <tr>
-                    <td class="pr-3 align-top text-muted">{name}</td>
-                    <td class="break-all">{value}</td>
-                  </tr>
-                )}
-              </For>
-            </tbody>
-          </table>
-          <Show when={(part().missingChunks ?? []).length > 0}>
-            <p class="text-warning">Missing chunks: {(part().missingChunks ?? []).join(', ')}</p>
-          </Show>
-          <Show when={part().incomplete}>
-            <p class="text-danger">Incomplete: the exchange broke off.</p>
-          </Show>
-          <pre class="whitespace-pre-wrap break-words font-mono" data-testid={`${props.what}-body`}>
-            {partBody(part())}
-          </pre>
-        </div>
-      )}
-    </Show>
-  );
-}
-
-type DetailTab = 'conversation' | 'request' | 'response' | 'timing' | 'terminal';
-
-/** Loads the session's terminal as it was at a moment (Unix milliseconds). */
-export type TerminalLoader = (atMs: number) => Promise<TerminalAtMoment>;
-
-/** The terminal recording at the exchange's start, read on demand. */
-function TerminalAt(props: {
-  atMs: number | undefined;
-  load: TerminalLoader | undefined;
-  utc: boolean;
-}): JSX.Element {
-  const [terminal] = createResource(
-    () => (props.atMs !== undefined && props.load ? props.atMs : undefined),
-    atMs => props.load!(atMs),
-  );
-  return (
-    <Show
-      when={props.load && props.atMs !== undefined}
-      fallback={<p class="p-3 text-sm text-muted">The terminal recording is not available here.</p>}
-    >
-      <Show
-        when={!terminal.error}
-        fallback={
-          <p class="p-3 text-sm text-danger" role="alert">
-            {terminal.error instanceof Error ? terminal.error.message : String(terminal.error)}
-          </p>
-        }
-      >
-        <p class="px-3 pt-2 text-xs font-semibold" data-testid="terminal-moment">
-          Terminal at {formatClock(props.atMs, props.utc)}
-        </p>
-        {/* A resource keeps its last value while it refetches: show the
-            loading line rather than the previous exchange's terminal. */}
-        <Show
-          when={!terminal.loading && terminal()}
-          fallback={<p class="p-3 text-sm text-muted">Loading the terminal…</p>}
-        >
-          {loaded => (
-            <pre
-              class="overflow-auto whitespace-pre p-3 font-mono text-xs"
-              data-testid="terminal-grid"
-            >
-              {(loaded().grid ?? []).join('\n')}
-            </pre>
-          )}
-        </Show>
-      </Show>
-    </Show>
-  );
-}
-
-function Detail(props: {
+export interface LlmTrafficViewProps {
   sessionId: string;
-  detail: LlmTrafficExchangeDetail;
-  thread: LlmTrafficThread | undefined;
-  utc: boolean;
-  loadTerminal: TerminalLoader | undefined;
-}): JSX.Element {
-  const [tab, setTab] = createSignal<DetailTab>('conversation');
-  const summary = () => props.detail.summary;
-  const sections = createMemo(() => conversationSections(props.detail));
-  const tabs: [DetailTab, string][] = [
-    ['conversation', 'Conversation'],
-    ['request', 'Request'],
-    ['response', 'Response'],
-    ['timing', 'Timing'],
-    ['terminal', 'Terminal'],
-  ];
-  const timeline = () => timelineHref(props.sessionId, summary());
+  /** The list; undefined while it loads (skeleton rows). */
+  list: LlmTrafficList | undefined;
+  loadError: string | undefined;
+  onRetryLoad: () => void;
+  qMatches: TrafficSearchResult | null;
+  query: string;
+  onQuery: (query: string) => void;
+  selectedId: string | undefined;
+  onSelect: (id: string) => void;
+  detail: LlmTrafficExchangeDetail | undefined;
+  detailLoading: boolean;
+  detailError: string | undefined;
+  onRetryDetail: () => void;
+  /** The previous request of the selected exchange's thread (Turn, when the server sent no delta). */
+  previous: LlmTrafficExchangeDetail | undefined;
+  compare: LlmTrafficExchangeDetail | undefined;
+  compareLoading: boolean;
+  comparePicked: boolean;
+  onCompare: (id: string | undefined) => void;
+  live: boolean;
+  follow: boolean;
+  onFollow: (follow: boolean) => void;
+  /** Exchanges that arrived while not following. */
+  newCount: number;
+  harUrl: string;
+  jsonlUrl: string;
+  /** Show times in UTC (tests); the viewer's zone otherwise. */
+  utc?: boolean;
+  /** The feed at an exchange's moment; absent on the `/traffic` page. */
+  onGui?: ((atMs: number) => void) | undefined;
+  /** The terminal at an exchange's moment; absent on the `/traffic` page. */
+  onTui?: ((atMs: number) => void) | undefined;
+  onCopy: (kind: CopyKind, detail: LlmTrafficExchangeDetail) => void;
+  /** Tells the view which tab to open (a test, a deep link). */
+  initialTab?: DetailTab;
+}
+
+/** Skeleton rows while the list loads (LTV-AREQ8). */
+function Skeleton(): JSX.Element {
   return (
-    <div class="flex h-full flex-col">
-      <div class="flex items-center gap-1 border-b border-bdr px-2" role="tablist">
-        <For each={tabs}>
-          {([id, label]) => (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab() === id}
-              class="px-2 py-1 text-xs"
-              classList={{ 'font-semibold underline': tab() === id }}
-              onClick={() => setTab(id)}
-            >
-              {label}
-            </button>
-          )}
-        </For>
-        <span class="flex-1" />
-        <Show when={timeline()}>
-          {href => (
-            <a class="text-xs text-primary underline" href={href()}>
-              Show in session timeline
-            </a>
-          )}
-        </Show>
-      </div>
-      <div class="min-h-0 flex-1 overflow-auto">
-        <Show when={tab() === 'conversation'}>
-          <For each={sections()}>{section => <Section section={section} />}</For>
-          <Show when={responseFacts(props.detail).length > 0}>
-            <p class="px-3 py-1 text-xs text-muted">{responseFacts(props.detail).join(' · ')}</p>
-          </Show>
-        </Show>
-        <Show when={tab() === 'request'}>
-          <PartView part={props.detail.request} what="request" />
-        </Show>
-        <Show when={tab() === 'response'}>
-          <PartView part={props.detail.response} what="response" />
-        </Show>
-        <Show when={tab() === 'terminal'}>
-          <TerminalAt atMs={summary().startedAtMs} load={props.loadTerminal} utc={props.utc} />
-        </Show>
-        <Show when={tab() === 'timing'}>
-          <dl class="grid grid-cols-[8rem_1fr] gap-x-3 gap-y-1 p-3 font-mono text-xs">
-            <dt class="text-muted">exchange</dt>
-            <dd>{summary().id}</dd>
-            <dt class="text-muted">thread</dt>
-            <dd>{props.thread?.label ?? '?'}</dd>
-            <dt class="text-muted">started</dt>
-            <dd>{formatClock(summary().startedAtMs, props.utc)}</dd>
-            <dt class="text-muted">responded</dt>
-            <dd>{formatClock(summary().respondedAtMs, props.utc)}</dd>
-            <dt class="text-muted">ended</dt>
-            <dd>{formatClock(summary().endedAtMs, props.utc)}</dd>
-            <dt class="text-muted">duration</dt>
-            <dd>{formatDuration(summary().durationMs)}</dd>
-            <dt class="text-muted">precision</dt>
-            <dd>{summary().timingPrecision}</dd>
-            <dt class="text-muted">account</dt>
-            <dd>{summary().account ?? '–'}</dd>
-            <dt class="text-muted">route</dt>
-            <dd>
-              {summary().method} {summary().route} ({summary().transport || '–'})
-            </dd>
-            <dt class="text-muted">tokens</dt>
-            <dd>
-              in {formatTokens(summary().usage?.inputTokens)} · out{' '}
-              {formatTokens(summary().usage?.outputTokens)} · cache read{' '}
-              {formatTokens(summary().usage?.cacheReadTokens)} · cache write{' '}
-              {formatTokens(summary().usage?.cacheWriteTokens)}
-            </dd>
-            <dt class="text-muted">redactions</dt>
-            <dd>{summary().redactions}</dd>
-          </dl>
-        </Show>
-      </div>
+    <div data-testid="llm-traffic-skeleton" aria-busy="true" aria-label="Loading the exchanges">
+      <For each={[0, 1, 2, 3, 4, 5, 6, 7]}>
+        {index => (
+          <div class="flex h-6 items-center gap-2 px-2">
+            <span class="h-2 w-3 rounded bg-surface-hover" />
+            <span class="h-2 w-6 rounded bg-surface-hover" />
+            <span class="h-2 w-12 rounded bg-surface-hover" />
+            <span
+              class="h-2 rounded bg-surface-hover"
+              style={{ width: `${30 + ((index * 37) % 50)}%` }}
+            />
+          </div>
+        )}
+      </For>
     </div>
   );
 }
 
 export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
+  let root: HTMLDivElement | undefined;
+  let listScroller: HTMLDivElement | undefined;
+  let detailPane: HTMLDivElement | undefined;
+  let filterInput: HTMLInputElement | undefined;
   const utc = () => props.utc ?? false;
-  const visible = createMemo(() => visibleExchanges(props.data, props.filter));
-  const cells = createMemo(() => laneCells(visible(), props.data.list.threads));
-  const threadById = createMemo(
-    () => new Map(props.data.list.threads.map(thread => [thread.id, thread])),
+  const [width, setWidth] = createSignal(800);
+  const [height, setHeight] = createSignal(600);
+  const [prefs, setPrefs] = createSignal<LayoutPrefs>(readPrefs());
+  const updatePrefs = (patch: Partial<LayoutPrefs>) => {
+    const next = { ...prefs(), ...patch };
+    setPrefs(next);
+    writePrefs(next);
+  };
+  const [sort, setSort] = createSignal<TrafficSort>(DEFAULT_SORT);
+  const [tab, setTab] = createSignal<DetailTab>(props.initialTab ?? 'turn');
+  const [maximized, setMaximized] = createSignal(false);
+  const [copyOpen, setCopyOpen] = createSignal(false);
+  /** The row context menu: GUI and TUI at the exchange's moment. */
+  const [rowMenu, setRowMenu] = createSignal<{ id: string; at: { x: number; y: number } }>();
+  const hasMoments = () => !!props.onGui || !!props.onTui;
+  const momentOf = (id: string) =>
+    allRows().find(row => row.summary.id === id)?.summary.startedAtMs;
+
+  onMount(() => {
+    if (!root || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(entries => {
+      const box = entries[0]?.contentRect;
+      if (box && box.width > 0) {
+        setWidth(box.width);
+        setHeight(box.height);
+      }
+    });
+    observer.observe(root);
+    onCleanup(() => observer.disconnect());
+  });
+  const stacked = () => width() < STACK_BELOW_PX;
+  /** The toolbar's two rows (the 42 px bar and the filter row). */
+  const TOOLBAR_PX = 94;
+
+  const list = () => props.list;
+  const query = createMemo(() => parseTrafficQuery(props.query));
+  const allRows = createMemo(() => trafficRows(list()?.exchanges ?? [], list()?.threads ?? []));
+  const filtered = createMemo(() =>
+    allRows().filter(row => rowMatches(row, query(), props.qMatches)),
   );
-  const models = createMemo(() => modelsOf(props.data.list.exchanges));
-  const set = (patch: Partial<TrafficPageFilter>) => props.onFilter({ ...props.filter, ...patch });
-  const selectedThread = () =>
-    props.detail ? threadById().get(props.detail.summary.threadId) : undefined;
+  const rows = createMemo(() => sortRows(filtered(), sort()));
+  // Lanes follow time order: in another order the gutter is drawn per row only.
+  const cells = createMemo(() =>
+    laneCells(
+      rows().map(row => row.summary),
+      list()?.threads ?? [],
+    ),
+  );
+  const lanes = () => cells()[0]?.length ?? 1;
+  const listWidth = () => (stacked() ? width() : width() * prefs().splitWide);
+  const share = () => (stacked() ? prefs().split : prefs().splitWide);
+  const setShare = (value: number) =>
+    updatePrefs(stacked() ? { split: value } : { splitWide: value });
+  const columns = createMemo(() => visibleColumns(listWidth(), lanes(), new Set(prefs().hidden)));
+  const origin = createMemo(() => {
+    const starts = allRows()
+      .map(row => row.summary.startedAtMs)
+      .filter((ms): ms is number => ms !== undefined);
+    return starts.length ? Math.min(...starts) : undefined;
+  });
+  const inference = createMemo(
+    () => allRows().filter(row => row.summary.inference && row.thread?.kind !== 'other').length,
+  );
+  const totals = createMemo(() => visibleTotals(rows(), inference()));
+  const related = createMemo(() => relatedRows(allRows(), props.selectedId));
+  const selectedRow = createMemo(() => allRows().find(row => row.summary.id === props.selectedId));
+  const language = createMemo(() => trafficCompletionLanguage(allRows(), list()?.threads ?? []));
+  const position = createMemo(() => ({
+    index: rows().findIndex(row => row.summary.id === props.selectedId),
+    count: rows().length,
+  }));
+
+  // A deep-linked tab, or a new selection's: the view keeps the viewer's tab.
+  createEffect(
+    on(
+      () => props.initialTab,
+      next => next && setTab(next),
+      { defer: true },
+    ),
+  );
+
+  const step = (by: -1 | 1, filter?: (row: TrafficRowModel) => boolean) => {
+    const all = rows();
+    if (all.length === 0) return;
+    let at = all.findIndex(row => row.summary.id === props.selectedId);
+    for (let i = 0; i < all.length; i++) {
+      at = at < 0 ? (by > 0 ? 0 : all.length - 1) : at + by;
+      const row = all[at];
+      if (!row) return;
+      if (!filter || filter(row)) {
+        props.onSelect(row.summary.id);
+        return;
+      }
+    }
+  };
+  const stepThread = (by: -1 | 1) => {
+    const target = by < 0 ? selectedRow()?.previousId : selectedRow()?.nextId;
+    if (target) props.onSelect(target);
+  };
+
+  const keydown = (event: KeyboardEvent) => {
+    const target = event.target as HTMLElement | null;
+    const inField =
+      !!target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+    if (inField) {
+      if (event.key === 'Escape' && target?.closest('[data-testid="llm-traffic-filter"]')) {
+        // Leaves the filter for the list (the completion popup closes first).
+        if (
+          !target.getAttribute('aria-expanded') ||
+          target.getAttribute('aria-expanded') === 'false'
+        ) {
+          (target as HTMLInputElement).blur();
+          listScroller?.focus();
+        }
+      }
+      return;
+    }
+    if (target?.closest('[role="menu"]')) return;
+    // Enter and Space keep activating the button, tab or link they are pressed on.
+    const control = target?.closest(
+      'button, a, [role="tab"], [role="radio"], [role="switch"], summary',
+    );
+    if (control && (event.key === 'Enter' || event.key === ' ')) return;
+    const entry = trafficKeyAction(event);
+    if (!entry) return;
+    const handled = (() => {
+      switch (entry.action) {
+        case 'next':
+          step(1);
+          return true;
+        case 'previous':
+          step(-1);
+          return true;
+        case 'next-in-thread':
+          stepThread(1);
+          return true;
+        case 'previous-in-thread':
+          stepThread(-1);
+          return true;
+        case 'next-error':
+          step(1, row => row.summary.state === 'error' || row.summary.state === 'incomplete');
+          return true;
+        case 'previous-error':
+          step(-1, row => row.summary.state === 'error' || row.summary.state === 'incomplete');
+          return true;
+        case 'focus-detail':
+          detailPane?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+          return true;
+        case 'focus-list':
+          if (copyOpen()) setCopyOpen(false);
+          else listScroller?.focus();
+          return true;
+        case 'tab': {
+          const next = DETAIL_TABS[Number(event.key) - 1];
+          if (next) setTab(next[0]);
+          return true;
+        }
+        case 'filter':
+          filterInput?.focus();
+          return true;
+        case 'toggle-errors':
+          props.onQuery(toggleTerm(props.query, '!error'));
+          return true;
+        case 'toggle-other':
+          props.onQuery(toggleTerm(props.query, 'kind:other'));
+          return true;
+        case 'cycle-thread':
+          props.onQuery(cycleThread(props.query, list()?.threads ?? []));
+          return true;
+        case 'follow':
+          if (props.live) props.onFollow(!props.follow);
+          return props.live;
+        case 'gui': {
+          const at = selectedRow()?.summary.startedAtMs;
+          if (props.onGui && at !== undefined) props.onGui(at);
+          return !!props.onGui;
+        }
+        case 'tui': {
+          const at = selectedRow()?.summary.startedAtMs;
+          if (props.onTui && at !== undefined) props.onTui(at);
+          return !!props.onTui;
+        }
+        case 'copy':
+          if (props.detail) setCopyOpen(true);
+          return true;
+        case 'row-menu': {
+          // The selected row's context menu, under the row.
+          const id = props.selectedId;
+          const element = id
+            ? listScroller?.querySelector<HTMLElement>(`[data-exchange-id="${CSS.escape(id)}"]`)
+            : undefined;
+          if (!id || !element || !hasMoments()) return false;
+          const box = element.getBoundingClientRect();
+          setRowMenu({ id, at: { x: box.left + 24, y: box.bottom } });
+          return true;
+        }
+        case 'maximize':
+          setMaximized(value => !value);
+          return true;
+      }
+    })();
+    if (handled) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
+  // The splitter: a drag sets the list's share.
+  const startDrag = (event: PointerEvent) => {
+    event.preventDefault();
+    const box = root?.getBoundingClientRect();
+    if (!box) return;
+    const move = (e: PointerEvent) => {
+      const share = stacked()
+        ? (e.clientY - box.top - 40) / Math.max(1, box.height - 40)
+        : (e.clientX - box.left) / box.width;
+      setShare(Math.min(0.8, Math.max(0.2, share)));
+    };
+    const up = () => {
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+  };
+  const splitterKeys = (event: KeyboardEvent) => {
+    const delta = { ArrowUp: -0.05, ArrowLeft: -0.05, ArrowDown: 0.05, ArrowRight: 0.05 }[
+      event.key
+    ];
+    if (delta === undefined) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setShare(Math.min(0.8, Math.max(0.2, share() + delta)));
+  };
+
+  const emptyList = (): JSX.Element => {
+    const current = list();
+    if (!current) return <Skeleton />;
+    if (current.exchanges.length === 0) {
+      const empty = trafficEmptyState(current.availability);
+      return (
+        <div class="p-3 text-xs text-secondary" data-testid="llm-traffic-empty">
+          <p>{empty.message}</p>
+          <For each={empty.sources}>{line => <p class="mt-1 text-xs text-muted">{line}</p>}</For>
+          <Show when={!empty.noTraffic && current.availability?.reason === 'recording_off'}>
+            <p class="mt-2 text-[11px]">
+              Bodies are captured with{' '}
+              <code
+                class="rounded bg-surface-hover px-1 font-mono"
+                data-testid="llm-traffic-config-chip"
+              >
+                [monitoring] record-llm-traffic-in-ahr = true
+              </code>
+            </p>
+          </Show>
+        </div>
+      );
+    }
+    const hidden = allRows().length - filtered().length;
+    return (
+      <div class="p-3 text-xs text-secondary" data-testid="llm-traffic-empty">
+        <p>
+          No exchange matches{' '}
+          <code class="rounded bg-surface-hover px-1 font-mono">{props.query}</code>
+          {hidden > 0 ? ` (${hidden} hidden)` : ''}.
+        </p>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm mt-2"
+          data-testid="llm-traffic-clear-filter"
+          onClick={() => props.onQuery('')}
+        >
+          Clear filter
+        </button>
+      </div>
+    );
+  };
+
+  const metadataOnly = () => !!list() && !list()!.captured && list()!.exchanges.length > 0;
+  const listShare = () => (maximized() ? 0 : share());
 
   return (
-    <div class="flex h-full flex-col bg-surface-page text-primary" data-testid="llm-traffic-view">
-      <header class="flex flex-wrap items-center gap-2 border-b border-bdr px-3 py-2 text-sm">
-        <h1 class="font-semibold">LLM traffic</h1>
-        <span class="font-mono text-xs text-muted">{props.sessionId}</span>
-        <span class="text-xs text-muted">
-          {visible().length}/{props.data.list.exchanges.length} exchanges ·{' '}
-          {props.data.list.threads.length} threads
-        </span>
-        <Show when={props.live}>
-          <span class="rounded bg-accent/15 px-1 text-xs">live</span>
-        </Show>
-        <span class="flex-1" />
-        <input
-          type="search"
-          aria-label="Search requests and responses"
-          placeholder="Search bodies…"
-          class="rounded border border-bdr bg-surface-card px-2 py-1 text-xs"
-          value={props.filter.q}
-          onInput={event => set({ q: event.currentTarget.value })}
-        />
-        <select
-          aria-label="Model"
-          class="rounded border border-bdr bg-surface-card px-1 py-1 text-xs"
-          value={props.filter.model}
-          onChange={event => set({ model: event.currentTarget.value })}
+    <div
+      ref={root}
+      class="relative flex h-full min-h-0 flex-col bg-surface-section text-primary"
+      data-testid="llm-traffic-view"
+      data-layout={stacked() ? 'stacked' : 'side-by-side'}
+      onKeyDown={keydown}
+    >
+      <TrafficToolbar
+        query={props.query}
+        onQuery={props.onQuery}
+        language={language()}
+        live={props.live}
+        follow={props.follow}
+        onFollow={props.onFollow}
+        harUrl={props.harUrl}
+        jsonlUrl={props.jsonlUrl}
+        hiddenColumns={new Set(prefs().hidden)}
+        onToggleColumn={column => {
+          const hidden = new Set(prefs().hidden);
+          if (hidden.has(column)) hidden.delete(column);
+          else hidden.add(column);
+          updatePrefs({ hidden: [...hidden] });
+        }}
+        absoluteTime={prefs().absoluteTime}
+        onToggleTime={() => updatePrefs({ absoluteTime: !prefs().absoluteTime })}
+        inputRef={input => (filterInput = input)}
+      />
+      <Show when={metadataOnly()}>
+        <p
+          class="flex-none border-b border-bdr-subtle bg-brand/10 px-2 py-0.5 text-[11px] text-secondary"
+          role="note"
+          data-testid="llm-traffic-metadata-only"
         >
-          <option value="">All models</option>
-          <For each={models()}>{model => <option value={model}>{model}</option>}</For>
-        </select>
-        <select
-          aria-label="Thread"
-          class="rounded border border-bdr bg-surface-card px-1 py-1 text-xs"
-          value={props.filter.thread}
-          onChange={event => set({ thread: event.currentTarget.value })}
-        >
-          <option value="">All threads</option>
-          <For each={props.data.list.threads}>
-            {thread => <option value={thread.id}>{thread.label}</option>}
-          </For>
-        </select>
-        <select
-          aria-label="State"
-          class="rounded border border-bdr bg-surface-card px-1 py-1 text-xs"
-          value={props.filter.state}
-          onChange={event =>
-            set({ state: event.currentTarget.value as TrafficPageFilter['state'] })
-          }
-        >
-          <option value="">Any state</option>
-          <option value="complete">complete</option>
-          <option value="incomplete">incomplete</option>
-          <option value="error">error</option>
-          <option value="partial">partial</option>
-        </select>
-        <label class="flex items-center gap-1 text-xs">
-          <input
-            type="checkbox"
-            checked={props.filter.errors}
-            onChange={event => set({ errors: event.currentTarget.checked })}
-          />
-          Errors only
-        </label>
-        <label class="flex items-center gap-1 text-xs">
-          <input
-            type="checkbox"
-            checked={props.filter.all}
-            onChange={event => set({ all: event.currentTarget.checked })}
-          />
-          Non-inference
-        </label>
-        <a class="text-xs underline" href={props.harUrl} download="">
-          HAR
-        </a>
-        <a class="text-xs underline" href={props.jsonlUrl} download="">
-          JSONL
-        </a>
-      </header>
-      <Show when={!props.data.list.captured && props.data.list.exchanges.length > 0}>
-        <p class="border-b border-bdr bg-warning/20 px-3 py-1 text-xs" role="note">
-          <Show
-            when={props.data.list.availability?.reason === 'proxy_metadata_only'}
-            fallback={
-              <>
-                Only call metadata was recorded for this session. Request and response bodies are
-                captured with <code>[monitoring] record-llm-traffic-in-ahr = true</code>.
-              </>
-            }
-          >
-            {props.data.list.availability?.detail}
-          </Show>
+          {list()!.availability?.reason === 'proxy_metadata_only'
+            ? list()!.availability?.detail
+            : 'Metadata only: request and response bodies were not captured for this session.'}
         </p>
       </Show>
-      <Show when={props.data.list.capReached}>
+      <Show when={list()?.capReached}>
         {cap => (
-          <p class="border-b border-bdr bg-danger/10 px-3 py-1 text-xs" role="note">
-            The capture stopped at its limit ({cap().maxBytes} bytes); later exchanges are not
-            recorded.
+          <p
+            class="flex-none border-b border-bdr-subtle bg-status-warning/10 px-2 py-0.5 text-[11px]"
+            role="note"
+          >
+            The capture stopped at its limit ({cap().maxBytes.toLocaleString()} bytes); later
+            exchanges are not recorded.
           </p>
         )}
       </Show>
-      {/* LTS-AREQ4: the device relay's tunnels, refusals first. */}
-      <Show when={tunnelPanel(props.data.list.tunnels)}>
+      <Show when={tunnelPanel(list()?.tunnels)}>
         {panel => (
-          <details class="border-b border-bdr px-3 py-1 text-xs" data-testid="llm-traffic-tunnels">
-            <summary class="cursor-pointer">
+          <details
+            class="flex-none border-b border-bdr-subtle px-2 py-0.5 text-[11px]"
+            data-testid="llm-traffic-tunnels"
+          >
+            <summary class="cursor-pointer text-secondary">
               Connections: {panel().opened} opened, {panel().refused} refused
             </summary>
             <ul class="max-h-40 overflow-auto font-mono" aria-label="Connections">
               <For each={panel().rows}>
                 {tunnel => (
-                  <li class={tunnel.refused ? 'text-status-error' : 'text-muted'}>
+                  <li class={tunnel.refused ? 'text-status-error-text' : 'text-muted'}>
                     {tunnel.method} {tunnel.target} → {tunnel.status}
                     {tunnel.code ? ` ${tunnel.code}` : ''}
                     {tunnel.cause ? `: ${tunnel.cause}` : ''}
@@ -521,60 +511,162 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
           </details>
         )}
       </Show>
-      <div class="flex min-h-0 flex-1">
-        <ol class="min-w-0 flex-1 overflow-auto border-r border-bdr" aria-label="Exchanges">
-          <Show
-            when={visible().length > 0}
-            fallback={
-              <li class="p-3 text-sm text-muted" data-testid="llm-traffic-empty">
-                {/* LTS-AREQ1: "none" only when every source was looked in. */}
-                <Show
-                  when={props.data.list.exchanges.length === 0}
-                  fallback={'No exchange matches the filters.'}
-                >
-                  <p>{trafficEmptyState(props.data.list.availability).message}</p>
-                  <For each={trafficEmptyState(props.data.list.availability).sources}>
-                    {line => <p class="mt-1 text-xs">{line}</p>}
-                  </For>
-                </Show>
-              </li>
-            }
+      <Show
+        when={!props.loadError}
+        fallback={
+          <div
+            class="m-2 flex items-center gap-2 rounded-md border border-status-error/40 bg-status-error-bg px-3 py-2 text-xs text-status-error-text"
+            role="alert"
+            data-testid="llm-traffic-load-error"
           >
-            <For each={visible()}>
-              {(summary, row) => (
-                <ExchangeRow
-                  summary={summary}
-                  cells={cells()[row()] ?? []}
-                  thread={threadById().get(summary.threadId)}
-                  selected={summary.id === props.selectedId}
-                  utc={utc()}
-                  onSelect={() => props.onSelect(summary.id)}
-                />
-              )}
-            </For>
-          </Show>
-        </ol>
-        <div class="min-w-0 flex-1" aria-label="Exchange detail">
-          <Show
-            when={props.detail}
-            fallback={
-              <p class="p-3 text-sm text-muted">
-                {props.detailError ?? (props.selectedId ? 'Loading…' : 'Select an exchange.')}
-              </p>
-            }
-          >
-            {detail => (
-              <Detail
-                sessionId={props.sessionId}
-                loadTerminal={props.loadTerminal}
-                detail={detail()}
-                thread={selectedThread()}
+            <span aria-hidden="true">⚠</span>
+            <span>Could not read the LLM traffic: {props.loadError}</span>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm ml-auto"
+              onClick={() => props.onRetryLoad()}
+            >
+              Retry
+            </button>
+          </div>
+        }
+      >
+        <div class={`flex min-h-0 flex-1 ${stacked() ? 'flex-col' : 'flex-row'}`}>
+          <Show when={!maximized()}>
+            <div
+              class="relative flex min-h-0 min-w-0 flex-col"
+              style={
+                stacked()
+                  ? {
+                      height: `${Math.max(5 * ROW_HEIGHT + 60, (height() - TOOLBAR_PX) * listShare())}px`,
+                    }
+                  : { width: `${listShare() * 100}%`, 'min-width': '360px' }
+              }
+              data-testid="llm-traffic-list"
+            >
+              <TrafficTable
+                rows={rows()}
+                cells={cells()}
+                columns={columns()}
+                sort={sort()}
+                onSort={column => setSort(nextSort(sort(), column))}
+                selectedId={props.selectedId}
+                related={related()}
+                origin={origin()}
+                absoluteTime={prefs().absoluteTime}
+                onToggleTime={() => updatePrefs({ absoluteTime: !prefs().absoluteTime })}
                 utc={utc()}
+                onSelect={id => props.onSelect(id)}
+                onContextMenu={hasMoments() ? (id, at) => setRowMenu({ id, at }) : undefined}
+                ref={el => {
+                  listScroller = el;
+                  el.tabIndex = 0;
+                  el.setAttribute('aria-label', 'Exchanges (j/k to move)');
+                }}
+                onScroll={atBottom => {
+                  if (props.live && !atBottom && props.follow) props.onFollow(false);
+                }}
+                empty={emptyList()}
               />
+              <Show when={props.live && !props.follow && props.newCount > 0}>
+                <button
+                  type="button"
+                  class="absolute bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-brand px-3 py-1 text-xs font-medium text-on-brand shadow"
+                  data-testid="llm-traffic-new-pill"
+                  onClick={() => props.onFollow(true)}
+                >
+                  {props.newCount} new ↓
+                </button>
+              </Show>
+              <TrafficFooter totals={totals()} line={totalsLine(totals())} />
+            </div>
+            <div
+              role="separator"
+              aria-orientation={stacked() ? 'horizontal' : 'vertical'}
+              aria-label="Resize the list and the detail"
+              aria-valuenow={Math.round(share() * 100)}
+              aria-valuemin={20}
+              aria-valuemax={80}
+              tabindex="0"
+              class={`relative flex flex-none items-center justify-center before:absolute before:bg-bdr-subtle hover:bg-brand/30 focus-visible:bg-brand/40 focus:outline-none ${stacked() ? 'h-1.5 cursor-row-resize before:inset-x-0 before:top-1/2 before:h-px' : 'w-1.5 cursor-col-resize before:inset-y-0 before:left-1/2 before:w-px'}`}
+              data-testid="llm-traffic-splitter"
+              onPointerDown={startDrag}
+              onKeyDown={splitterKeys}
+            >
+              {/* A 1 px line like the panel borders, in a 6 px hit area, and
+                  the grip (VIEW-20): >= 3:1, so the splitter reads as one. */}
+              <span
+                class={`pointer-events-none relative rounded-full bg-bdr-interactive ${stacked() ? 'h-[3px] w-6' : 'h-6 w-[3px]'}`}
+                aria-hidden="true"
+              />
+            </div>
+          </Show>
+          <Show when={rowMenu() && listScroller ? rowMenu() : undefined}>
+            {menu => (
+              <PopupMenu
+                anchor={listScroller!}
+                at={menu().at}
+                onClose={() => setRowMenu(undefined)}
+                label={`Exchange #${allRows().find(row => row.summary.id === menu().id)?.summary.seq ?? ''}`}
+                testId="llm-traffic-row-menu"
+              >
+                <Show when={props.onGui}>
+                  <MenuItem
+                    testId="llm-traffic-row-menu-gui"
+                    hint="g"
+                    onSelect={() => {
+                      const at = momentOf(menu().id);
+                      setRowMenu(undefined);
+                      if (at !== undefined) props.onGui?.(at);
+                    }}
+                  >
+                    Show in GUI feed
+                  </MenuItem>
+                </Show>
+                <Show when={props.onTui}>
+                  <MenuItem
+                    testId="llm-traffic-row-menu-tui"
+                    hint="T"
+                    onSelect={() => {
+                      const at = momentOf(menu().id);
+                      setRowMenu(undefined);
+                      if (at !== undefined) props.onTui?.(at);
+                    }}
+                  >
+                    Show in TUI at this moment
+                  </MenuItem>
+                </Show>
+              </PopupMenu>
             )}
           </Show>
+          <div ref={detailPane} class="min-h-0 min-w-0 flex-1">
+            <ExchangeDetail
+              detail={props.detail}
+              previous={props.previous}
+              compare={props.compare}
+              compareLoading={props.compareLoading}
+              comparePicked={props.comparePicked}
+              onCompare={props.onCompare}
+              loading={props.detailLoading}
+              error={props.detailError}
+              onRetry={props.onRetryDetail}
+              row={selectedRow()}
+              rows={allRows()}
+              tab={tab()}
+              onTab={setTab}
+              utc={utc()}
+              onOpenExchange={id => props.onSelect(id)}
+              onCopy={kind => props.detail && props.onCopy(kind, props.detail)}
+              copyOpen={copyOpen()}
+              onCopyOpen={setCopyOpen}
+              maximized={maximized()}
+              onMaximize={() => setMaximized(value => !value)}
+              position={position()}
+              onStep={by => step(by)}
+            />
+          </div>
         </div>
-      </div>
+      </Show>
     </div>
   );
 }

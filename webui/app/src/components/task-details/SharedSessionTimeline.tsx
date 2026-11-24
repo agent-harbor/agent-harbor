@@ -23,7 +23,7 @@
  *
  * Read-only: no branch-creation or reclamation is wired. The scrubber flags no
  * moment as a branch point and no `onCreateBranch` handler is passed; the
- * full-tree browser is mounted `readOnly` (its per-snapshot "Create Branch"
+ * full-tree browser is mounted `readOnly` (its per-snapshot "Create fork"
  * button is suppressed) with no `onReclaim`/`onFootprintChange`/`recordedChanges`
  * data, so the shared viewer gains no write action.
  */
@@ -219,7 +219,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
                       type="button"
                       onClick={handleBrowseFs}
                       disabled={diffLoading()}
-                      class="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-1 text-[11px] font-medium text-cyan-300 transition-colors hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                      class="rounded border border-brand/40 bg-brand-primary/10 px-2 py-1 text-[11px] font-medium text-brand transition-colors hover:bg-brand-primary/20 disabled:cursor-not-allowed disabled:opacity-50"
                       data-testid="browse-fs-moment"
                       data-snapshot-id={st().fsSnapshotId}
                     >

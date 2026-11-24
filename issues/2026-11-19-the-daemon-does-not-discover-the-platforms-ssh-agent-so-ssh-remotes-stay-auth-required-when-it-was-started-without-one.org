@@ -1,0 +1,69 @@
+#+TITLE: The daemon does not discover the platform's SSH agent, so SSH remotes stay auth_required when it was started without one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 05bb3035a7 (specs only; the repository state fetcher is planned, RSF-M1)
+  :area: crates/ah-repository-fetcher (planned), the daemon's git environment
+  :END:
+
+* Observed
+
+  Not observed in running code: the repository state fetcher does not exist
+  yet. This records a gap its approved design leaves on purpose.
+
+  The fetcher runs git in the daemon's own environment
+  ([[file:../specs/Repository-State-Fetcher.md][Repository-State-Fetcher.md]]
+  § "Credentials"). An auto-daemonized daemon inherits the environment of the
+  =ah= invocation that started it
+  ([[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] § "Spawning
+  model"). When that shell had no =SSH_AUTH_SOCK=, or the agent it named has
+  since exited (a closed terminal session, a restarted desktop session, an
+  =ah= started from cron, an IDE task or a service), every SSH remote that
+  needs the agent stays =auth_required= until the daemon is restarted from an
+  environment with an agent. The operator chose that behaviour for now
+  (2026-11-19, option (a) of the daemon-SSH-agent question, relayed by
+  fm-mgr): the remote's reason names the missing agent, and no =ah= client
+  hands the daemon its own =SSH_AUTH_SOCK=.
+
+* Expected
+
+  Repository-State-Fetcher.md § "Credentials" names this as the follow-up
+  (option (c) of the same question): the daemon resolves the user's agent
+  socket itself from the platform's well-known location when its own
+  environment has none, or has one that no longer accepts connections:
+
+  - macOS: the launchd-provided agent (the socket =launchctl getenv
+    SSH_AUTH_SOCK= reports in the user's GUI domain);
+  - Linux: =$XDG_RUNTIME_DIR/ssh-agent.socket= (the systemd user unit
+    OpenSSH ships), then the GNOME Keyring / =gcr= SSH agent socket under
+    =$XDG_RUNTIME_DIR=;
+  - Windows: the OpenSSH agent's named pipe =\\.\pipe\openssh-ssh-agent=.
+
+  Not specified beyond naming the option. Proposed: the spec states the
+  lookup order per platform, that a discovered socket is used only when it is
+  owned by the daemon's user and accepts a connection, that the discovery is
+  re-run before each SSH round while the remote is =auth_required= for a
+  missing agent, and that the reason shown names which socket was used. An
+  =ah= client forwarding its =SSH_AUTH_SOCK= (option (b)) stays out of scope
+  without a security review, as the operator's decision says.
+
+* Evidence
+
+  Inferred from the specifications, not measured: there is no fetcher to run.
+  The daemon's environment is the spawning =ah='s
+  ([[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] § "Spawning
+  model"), and the fetcher uses it as it is
+  ([[file:../specs/Repository-State-Fetcher.md][Repository-State-Fetcher.md]]
+  § "Credentials", "The daemon's SSH agent"). RSF-M1's test
+  =ssh_remote_without_agent_reports_auth_required_naming_the_missing_agent=
+  will measure the =auth_required= half once the fetcher exists.
+
+* Related
+
+  Recorded with the spec, as the operator asked (decision of 2026-11-19,
+  relayed by fm-mgr). It changes the RSF-M1 test above only by adding a
+  discovered-socket case once specified. Plan:
+  [[file:../milestones/2026-11-19-Repository-State-Fetcher.milestones.org][2026-11-19-Repository-State-Fetcher]]
+  (RSF-M1).

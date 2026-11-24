@@ -22,12 +22,12 @@
 #
 # Arguments:
 #   format      Package format: deb, rpm, archlinux, or apk
-#   package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-cli, or all
+#   package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, or all
 #   output-dir  Output directory (default: dist/)
 #
 # Examples:
 #   ./scripts/build-lightweight-packages.sh deb
-#   ./scripts/build-lightweight-packages.sh rpm agent-harbor-cli
+#   ./scripts/build-lightweight-packages.sh rpm agent-harbor-fs
 #   ./scripts/build-lightweight-packages.sh archlinux all dist/packages/
 #   ./scripts/build-lightweight-packages.sh apk
 #
@@ -38,12 +38,22 @@
 # Environment Variables:
 #   VERSION   - Package version (default: derived from git)
 #   ARCH      - Package architecture (default: amd64)
+#   AH_BUILD_CHANNEL - dev (default) or release: which flake outputs the
+#               channel-bearing payloads (ah, ah-fs-snapshots-daemon,
+#               llm-api-proxy) come from. release.yml's build-linux sets
+#               release, so the published packages carry release builds.
+#
+#   $0 --print-payload-attributes prints each payload and the flake attribute
+#   it is built from, tab-separated, and builds nothing.
 
 set -euo pipefail
 
 # Script directory for relative paths
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# shellcheck source=lib/build-channel.sh
+source "${SCRIPT_DIR}/lib/build-channel.sh"
 
 # Color output helpers
 if [[ -t 1 ]] && [[ -z "${NO_COLOR:-}" ]]; then
@@ -72,7 +82,7 @@ Usage: $0 <format> [package] [output-dir]
 
 Arguments:
   format      Package format: deb, rpm, archlinux, or apk
-  package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-cli, or all
+  package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, or all
               (default: agent-harbor)
   output-dir  Output directory (default: dist/)
 
@@ -82,7 +92,7 @@ Environment Variables:
 
 Examples:
   $0 deb                           # Build agent-harbor .deb
-  $0 rpm agent-harbor-cli          # Build agent-harbor-cli .rpm
+  $0 rpm agent-harbor-fs           # Build agent-harbor-fs .rpm
   $0 archlinux all dist/packages/  # Build all packages to custom directory
   $0 apk                           # Build agent-harbor .apk
 EOF
@@ -131,6 +141,35 @@ get_version() {
   echo "${version}"
 }
 
+# The flake attribute a payload is built from. The channel-bearing binaries
+# link the build channel (crates/ah-domain-types/build.rs), and Nix does not
+# see AH_BUILD_CHANNEL, so the release channel needs their `-release` outputs
+# (nix/packages.nix withReleaseChannel); a dev `ah` in a release package
+# reported `<version>-dev (channel dev, ...)`
+# (issues/2026-11-13-the-published-linux-portable-ah-reports-version-dev-and-channel-dev-instead-of-the-release-version-and-channel.org).
+# oq and ah-mcp-connector link no Agent Harbor crate and have no channel, the
+# same selection as scripts/stage-electron-linux-portable-cli.sh; the
+# AgentHarborFS, AI-tool and Appium payloads have no `-release` output either.
+# CHANNEL_SUFFIX is set by main from ah_build_channel_suffix.
+CHANNELLED_PAYLOADS="ah ah-fs-snapshots-daemon llm-api-proxy"
+PAYLOADS="ah ah-fs-snapshots-daemon llm-api-proxy agentharborfs-fuse agentharborfs-daemon agentharborfs-interpose-shim oq ah-mcp-connector ai-coding-agents"
+payload_attribute() {
+  local payload="$1"
+  if [[ " ${CHANNELLED_PAYLOADS} " == *" ${payload} "* ]]; then
+    printf '%s-portable%s\n' "${payload}" "${CHANNEL_SUFFIX}"
+  else
+    printf '%s-portable\n' "${payload}"
+  fi
+}
+
+# Build one payload's flake output, rooted in the staging directory, and
+# print its store path.
+build_payload() {
+  local staging_dir="$1" attribute
+  attribute="$(payload_attribute "$2")"
+  nix build ".#${attribute}" --print-out-paths --out-link "${staging_dir}/.gcroots/${attribute}"
+}
+
 # Collect portable binaries from Nix store
 # Creates a staging directory with all required files for packaging
 collect_binaries() {
@@ -149,35 +188,35 @@ collect_binaries() {
 
   # Agent Harbor core binaries
   local ah_portable
-  ah_portable=$(nix build .#ah-portable --print-out-paths --out-link "${staging_dir}/.gcroots/ah-portable")
+  ah_portable=$(build_payload "${staging_dir}" ah)
   cp "${ah_portable}/bin/ah" "${staging_dir}/bin/"
 
   local daemon_portable
-  daemon_portable=$(nix build .#ah-fs-snapshots-daemon-portable --print-out-paths --out-link "${staging_dir}/.gcroots/ah-fs-snapshots-daemon-portable")
+  daemon_portable=$(build_payload "${staging_dir}" ah-fs-snapshots-daemon)
   cp "${daemon_portable}/bin/ah-fs-snapshots-daemon" "${staging_dir}/bin/"
 
   local agentharborfs_portable
-  agentharborfs_portable=$(nix build .#agentharborfs-fuse-portable --print-out-paths --out-link "${staging_dir}/.gcroots/agentharborfs-fuse-portable")
+  agentharborfs_portable=$(build_payload "${staging_dir}" agentharborfs-fuse)
   cp "${agentharborfs_portable}/bin/agentharborfs-fuse" "${staging_dir}/bin/"
 
   local agentharborfs_daemon_portable
-  agentharborfs_daemon_portable=$(nix build .#agentharborfs-daemon-portable --print-out-paths --out-link "${staging_dir}/.gcroots/agentharborfs-daemon-portable")
+  agentharborfs_daemon_portable=$(build_payload "${staging_dir}" agentharborfs-daemon)
   cp "${agentharborfs_daemon_portable}/bin/agentharborfs-daemon" "${staging_dir}/bin/"
 
   local agentharborfs_interpose_shim_portable
-  agentharborfs_interpose_shim_portable=$(nix build .#agentharborfs-interpose-shim-portable --print-out-paths --out-link "${staging_dir}/.gcroots/agentharborfs-interpose-shim-portable")
+  agentharborfs_interpose_shim_portable=$(build_payload "${staging_dir}" agentharborfs-interpose-shim)
   cp "${agentharborfs_interpose_shim_portable}/lib/libagentharborfs_interpose_shim.so" "${staging_dir}/lib/"
 
   # LLM API proxy
   local llm_api_proxy_portable
-  llm_api_proxy_portable=$(nix build .#llm-api-proxy-portable --print-out-paths --out-link "${staging_dir}/.gcroots/llm-api-proxy-portable")
+  llm_api_proxy_portable=$(build_payload "${staging_dir}" llm-api-proxy)
   cp "${llm_api_proxy_portable}/bin/llm-api-proxy" "${staging_dir}/bin/"
 
   # oq, the Org query/schema CLI the TypeScript plan readers run, at the
   # revision Cargo.lock pins for org-query (static musl). It ships beside `ah`,
   # which names it in AH_OQ_BIN for the processes it starts.
   local oq_portable
-  oq_portable=$(nix build .#oq-portable --print-out-paths --out-link "${staging_dir}/.gcroots/oq-portable")
+  oq_portable=$(build_payload "${staging_dir}" oq)
   cp "${oq_portable}/bin/oq" "${staging_dir}/bin/"
 
   # The built-in SaaS connector server (static musl, built without the
@@ -185,12 +224,12 @@ collect_binaries() {
   # Connector Tool Gateway starts it from (decision S,
   # specs/Department-SaaS-Connectors.md § The connector server).
   local ah_mcp_connector_portable
-  ah_mcp_connector_portable=$(nix build .#ah-mcp-connector-portable --print-out-paths --out-link "${staging_dir}/.gcroots/ah-mcp-connector-portable")
+  ah_mcp_connector_portable=$(build_payload "${staging_dir}" ah-mcp-connector)
   cp "${ah_mcp_connector_portable}/bin/ah-mcp-connector" "${staging_dir}/bin/"
 
   # AI coding tools
   local ai_tools_portable
-  ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --out-link "${staging_dir}/.gcroots/ai-coding-agents-portable")
+  ai_tools_portable=$(build_payload "${staging_dir}" ai-coding-agents)
   cp "${ai_tools_portable}/bin/codex" "${staging_dir}/bin/"
   cp "${ai_tools_portable}/bin/codex-acp" "${staging_dir}/bin/"
   cp "${ai_tools_portable}/bin/claude-code-acp" "${staging_dir}/bin/"
@@ -271,6 +310,8 @@ build_package() {
   local SYSTEMD_DIR="${PROJECT_ROOT}/packaging/systemd"
   # APR-AREQ6: the polkit action that confirms the person on Linux.
   local POLKIT_DIR="${PROJECT_ROOT}/packaging/linux/polkit"
+  # IS-M6: the OpenRC service the .apk installs (packager: apk in the configs).
+  local OPENRC_DIR="${PROJECT_ROOT}/packaging/openrc"
   # M3: ah-lib standard library directory
   local AHLIB_DIR="${PROJECT_ROOT}/ah-lib"
   # M2: Electron app and desktop entry directories.
@@ -284,7 +325,7 @@ build_package() {
   arm64 | aarch64) _electron_unpacked="linux-arm64-unpacked" ;;
   *) _electron_unpacked="linux-unpacked" ;;
   esac
-  # Only the unified agent-harbor package references ${ELECTRON_DIR}; the fs/cli/
+  # Only the agent-harbor package references ${ELECTRON_DIR}; the fs and
   # ai-tools packages build *before* the Electron app exists. Guard the find with a
   # dir-existence check (and `|| true`): under this script's `set -euo pipefail`, a
   # find over a missing electron-app/release/ exits non-zero and would abort the
@@ -297,6 +338,16 @@ build_package() {
     # Fallback (e.g. electron not built): point at the release root so nfpm emits
     # a clear missing-source error rather than silently expanding to an empty var.
     ELECTRON_DIR="${PROJECT_ROOT}/electron-app/release"
+  else
+    # nfpm packages a `tree` with the modes the source has, and the unpacked app
+    # arrives from the build with directories at 0711 and files such as
+    # resources/app.asar at 0600, which only root can read. electron-builder's
+    # own .deb went through fpm, which normalised them; the nFPM package did not,
+    # so an ordinary user could not open app.asar and the app exited with status 1
+    # (release dry run 45219458527, "Verify Linux packages in containers",
+    # FILE_ERROR_ACCESS_DENIED). a+rX gives everyone read, and execute where the
+    # file is already executable or is a directory, and removes nothing.
+    chmod -R a+rX "${ELECTRON_DIR}"
   fi
   local DESKTOP_DIR="${PROJECT_ROOT}/packaging/nfpm/desktop"
 
@@ -312,6 +363,7 @@ build_package() {
     -e "s|\${LAUNCHER_DIR}|${LAUNCHER_DIR}|g" \
     -e "s|\${SYSTEMD_DIR}|${SYSTEMD_DIR}|g" \
     -e "s|\${POLKIT_DIR}|${POLKIT_DIR}|g" \
+    -e "s|\${OPENRC_DIR}|${OPENRC_DIR}|g" \
     -e "s|\${AHLIB_DIR}|${AHLIB_DIR}|g" \
     -e "s|\${ELECTRON_DIR}|${ELECTRON_DIR}|g" \
     -e "s|\${DESKTOP_DIR}|${DESKTOP_DIR}|g" \
@@ -359,6 +411,17 @@ main() {
   local package="${2:-agent-harbor}"
   local output_dir="${3:-dist}"
 
+  # Resolve the channel before anything is built: an unknown value exits 2.
+  CHANNEL_SUFFIX="$(ah_build_channel_suffix)" || exit 2
+
+  if [[ "${format}" == "--print-payload-attributes" ]]; then
+    local payload
+    for payload in ${PAYLOADS}; do
+      printf '%s\t%s\n' "${payload}" "$(payload_attribute "${payload}")"
+    done
+    return 0
+  fi
+
   # Validate arguments
   if [[ -z "${format}" ]]; then
     error "Missing required argument: format"
@@ -374,7 +437,7 @@ main() {
     ;;
   esac
 
-  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools all"
+  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-ai-tools all"
   if [[ ! " ${valid_packages} " =~ " ${package} " ]]; then
     error "Unknown package: ${package}"
     echo "Valid packages: ${valid_packages}" >&2
@@ -404,13 +467,10 @@ main() {
 
   # Build packages
   if [[ "${package}" == "all" ]]; then
-    # Build in dependency order:
-    # 1. agent-harbor-fs (base)
-    # 2. agent-harbor-cli (depends on fs)
-    # 3. agent-harbor-ai-tools (standalone, M20)
-    # 4. agent-harbor (depends on ai-tools)
+    # Build in dependency order: the two components, then agent-harbor,
+    # which depends on both at its own version. The CLI-only agent-harbor-cli
+    # is retired (BPP-M2p, specs/Packaging.md PKG-AREQ10).
     build_package "${format}" "agent-harbor-fs" "${output_dir}" "${staging_dir}" "${version}"
-    build_package "${format}" "agent-harbor-cli" "${output_dir}" "${staging_dir}" "${version}"
     build_package "${format}" "agent-harbor-ai-tools" "${output_dir}" "${staging_dir}" "${version}"
     build_package "${format}" "agent-harbor" "${output_dir}" "${staging_dir}" "${version}"
     echo ""

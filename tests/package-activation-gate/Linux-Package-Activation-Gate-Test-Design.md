@@ -25,16 +25,24 @@ The completed Linux coverage items are:
 - Docker/Linux native package upgrade evidence gate;
 - Docker/Linux native package rollback evidence gate;
 - Docker/Linux native package post-takeover rollback evidence gate;
-- Linux portable tarball/AppImage evidence gate;
+- Linux portable tarball evidence gate;
 - prepared guest capability/inventory contract;
 - Docker prepared guest lifecycle proof;
 - Incus prepared guest lifecycle proof;
 - Incus prepared snapshot recipe and validation proof.
 
 This gate deliberately does not mark full M6 or M7 complete. Incus
-package-manager workloads, VM restore workloads, macOS, Windows, AppImage
-auto-update, and full cross-platform release-gate orchestration remain
-outstanding.
+package-manager workloads, VM restore workloads, macOS, Windows, and full
+cross-platform release-gate orchestration remain outstanding.
+
+Until 2026-11-18 the portable item also required three Linux AppImage proofs
+(`appimage_upgrade`, `appimage_rollback` and
+`appimage_post_takeover_rollback`) and was keyed `portable_appimage_evidence_gate`.
+The operator retired the hot-upgrade Linux AppImage activation channel on
+2026-11-18 (BPP-M2n in
+`milestones/2026-11-02-Background-Process-Packaging.milestones.org`), so the
+item is now `portable_evidence_gate` and requires the portable tarball proof
+only.
 
 ## Modes
 
@@ -145,9 +153,10 @@ The gate validates real JSON summaries rather than matching strings in logs:
   post-takeover rollback proof targets, all proof statuses passed, no gate
   failures, `post-takeover-rollback-matrix-summary.json`, and proof evidence
   directories;
-- portable/AppImage: `portable-linux-evidence-gate-summary.json` with schema
-  `agent-harbor.portable-linux-evidence-gate.v1`, four expected proof names,
-  all statuses passed;
+- portable: `portable-linux-evidence-gate-summary.json` with schema
+  `agent-harbor.portable-linux-evidence-gate.v1`, the one expected proof name
+  `portable_tarball_upgrade`, all statuses passed (the self-test case
+  `release-missing-portable-tarball` proves a summary without it fails);
 - prepared capabilities: `prepared-guest-capabilities-summary.json`, passing
   contract assertions, unavailable backends carrying explicit reasons, and
   passing negative fixtures;
@@ -192,6 +201,5 @@ It does not implement the remaining M6/M7 work:
 - Incus package-manager upgrade or rollback workloads;
 - VM restore executors and VM package workloads;
 - macOS or Windows package upgrade workloads;
-- AppImage auto-update;
 - decoded real third-party adapter sessions inside package-manager guests;
 - full cross-platform release-gate orchestration.

@@ -14,6 +14,12 @@ repository.workspace = true
 # TEST-ONLY: the Manager option E measurement stage (src/manager_feed_poc.rs).
 # No shipped binary enables it.
 manager-feed-poc = []
+# TEST-ONLY: `connector_broker::BrokerUpstream::for_launch` honours the
+# AH_CONNECTOR_BROKER_TEST_UPSTREAM_* variables (a test root and loopback
+# routes for mock SaaS hosts). Enabled only by ah-cli's dev-dependencies, so
+# only the `ah` that `cargo test` builds has it; never a release or Nix
+# package build.
+connector-broker-test-upstream = []
 
 [dependencies]
 # The shared limit-header table and model of the account limits dashboard
@@ -225,6 +231,9 @@ sqlx = { version = "0.8", default-features = false, features = [
   "sqlite",
 ] }
 tempfile = "3.0"
+# M2e: the usage feed's outage tests run on tokio's paused clock
+# (`start_paused`), which needs the `test-util` feature.
+tokio = { version = "1.0", features = ["test-util"] }
 tokio-test = "0.4"
 # Muse M1: the capture test resolves the real `muse` binary (and python3 for
 # the capture harness) from PATH, and skips with a recorded reason without it.
@@ -248,6 +257,10 @@ ah-credential-broker = { workspace = true }
 # hand two directories to two different uids inside a user namespace. Unix-only
 # for the same reason the line above is.
 libc = { workspace = true }
+# Department SaaS Connectors M7c: the connector egress broker verifies SaaS
+# hosts against the platform's root store, not webpki's bundled roots
+# (`src/connector_broker.rs`). Already in the lock (ah-cli links it).
+rustls-native-certs = { workspace = true }
 
 # Decision Q97: the device relay's credential hand-off on Windows, a named
 # pipe with an owner-only DACL (`src/remote/credential_pipe.rs`): the user's

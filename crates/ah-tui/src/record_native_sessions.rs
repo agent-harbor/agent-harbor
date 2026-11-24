@@ -63,6 +63,47 @@ pub(crate) fn prepare_native_session_lease(
     }
 }
 
+/// The fork the recorded agent makes under an id its own arguments name
+/// (Claude Code's `--resume S --fork-session --session-id F`), whose
+/// transcript `F.jsonl` the watcher follows from the fork's own records
+/// (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant", rule 4,
+/// the fork exception): the one the launcher named
+/// (`--fork-native-session`, `--fork-native-origin`), or else the one the
+/// recorded command's arguments name after their first `--` (the
+/// `ah claude … --` passthrough, as the server's executor builds a Manager
+/// fork's `ah agent record … -- ah claude … -- --resume S --fork-session
+/// --session-id F`). `None` for any other launch.
+///
+/// A named id that is not a hyphenated UUID names no fork: Claude Code would
+/// refuse it as a `--session-id`, and it would name no transcript the agent
+/// writes.
+pub(crate) fn launch_fork_of(
+    args: &RecordArgs,
+    agent_type: &ah_core::observed_events::AgentType,
+) -> Option<ah_agents::LaunchFork> {
+    let canonical = |id: &str| {
+        uuid::Uuid::parse_str(id)
+            .ok()
+            .map(|parsed| parsed.hyphenated().to_string())
+            .filter(|parsed| parsed.eq_ignore_ascii_case(id))
+    };
+    if let Some(named) = args.fork_native_session.as_deref() {
+        let Some(session_id) = canonical(named) else {
+            tracing::warn!(
+                fork_native_session = named,
+                "--fork-native-session is not a hyphenated UUID; not following the fork by its id"
+            );
+            return None;
+        };
+        return Some(ah_agents::LaunchFork {
+            session_id,
+            origin_session_id: args.fork_native_origin.as_deref().and_then(canonical),
+        });
+    }
+    let separator = args.args.iter().position(|arg| arg == "--")?;
+    ah_agents::launch_fork(agent_type, &args.args[separator + 1..])
+}
+
 /// Have the watcher of `plan` list each native session file it pins in the
 /// ledger `ah session import --upload` skips
 /// (`$AH_HOME/recorded-native-sessions.jsonl`,
@@ -92,5 +133,120 @@ pub(crate) fn listing_recorded_native_sessions(
             );
             plan
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+    use ah_core::observed_events::AgentType;
+
+    const ORIGIN: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    const FORK: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+
+    fn record(words: &[&str]) -> RecordArgs {
+        let mut argv = vec!["record"];
+        argv.extend_from_slice(words);
+        RecordArgs::parse_from(argv)
+    }
+
+    /// A Manager fork's recorder, as the server's executor starts it
+    /// (`ah agent record … -- ah claude --no-record … -- --resume S
+    /// --fork-session --session-id F`), reads the fork from the recorded
+    /// command's own arguments after their first `--`: the inner `--`
+    /// survives the recorder's own parsing, and F and S come out canonical.
+    #[test]
+    fn a_fork_is_read_from_the_recorded_commands_passthrough() {
+        let args = record(&[
+            "--agent-software",
+            "claude",
+            "--",
+            "ah",
+            "claude",
+            "--no-record",
+            "--manager-feed",
+            "{}",
+            "the prompt",
+            "--",
+            "--resume",
+            &ORIGIN.to_uppercase(),
+            "--fork-session",
+            "--session-id",
+            FORK,
+            "--strict-mcp-config",
+        ]);
+        assert_eq!(
+            launch_fork_of(&args, &AgentType::ClaudeCode),
+            Some(ah_agents::LaunchFork {
+                session_id: FORK.to_string(),
+                origin_session_id: Some(ORIGIN.to_string()),
+            })
+        );
+        assert_eq!(
+            launch_fork_of(&args, &AgentType::Codex),
+            None,
+            "only Claude Code forks under a named id"
+        );
+
+        // A fork naming no id of its own, an in-place resume, and words
+        // before the passthrough name no fork.
+        for words in [
+            vec!["--", "--resume", ORIGIN, "--fork-session"],
+            vec!["--", "--resume", ORIGIN],
+            vec!["--fork-session", "--session-id", FORK, "--resume", ORIGIN],
+        ] {
+            let mut argv = vec!["--agent-software", "claude", "--", "ah", "claude"];
+            argv.extend(words.iter().copied());
+            assert_eq!(
+                launch_fork_of(&record(&argv), &AgentType::ClaudeCode),
+                None,
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// The fork a launcher names (`--fork-native-session`,
+    /// `--fork-native-origin`) is taken as named, canonical, whatever the
+    /// recorded command says; one that is not a hyphenated UUID names none.
+    #[test]
+    fn a_fork_the_launcher_names_is_taken_as_named() {
+        let args = record(&[
+            "--agent-software",
+            "claude",
+            "--fork-native-session",
+            &FORK.to_uppercase(),
+            "--fork-native-origin",
+            ORIGIN,
+            "claude",
+        ]);
+        assert_eq!(
+            launch_fork_of(&args, &AgentType::ClaudeCode),
+            Some(ah_agents::LaunchFork {
+                session_id: FORK.to_string(),
+                origin_session_id: Some(ORIGIN.to_string()),
+            })
+        );
+        let unnamed_origin = record(&[
+            "--agent-software",
+            "claude",
+            "--fork-native-session",
+            FORK,
+            "claude",
+        ]);
+        assert_eq!(
+            launch_fork_of(&unnamed_origin, &AgentType::ClaudeCode)
+                .and_then(|fork| fork.origin_session_id),
+            None
+        );
+        let not_an_id = record(&[
+            "--agent-software",
+            "claude",
+            "--fork-native-session",
+            "not-an-id",
+            "claude",
+        ]);
+        assert_eq!(launch_fork_of(&not_an_id, &AgentType::ClaudeCode), None);
     }
 }

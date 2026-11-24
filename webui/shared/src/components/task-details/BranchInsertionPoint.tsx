@@ -16,7 +16,7 @@
  * **M14 Implementation**: Click-to-branch hover indicators for WebUI.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Subtle appearance that doesn't distract from main content
  * - Animations: 0.2s for interactions, 0.7s for fades
  */
@@ -114,9 +114,9 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
             transition-all duration-200
             ${props.disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}
             ${isClicking() ? 'scale-95' : 'hover:scale-[1.02]'}
-            focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
+            focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
           `}
-          aria-label={`Branch from position ${props.position}`}
+          aria-label={`Fork from position ${props.position}`}
           data-testid="branch-insertion-button"
         >
           {/* Background line */}
@@ -126,7 +126,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
               transition-all duration-300
               ${
                 showIndicator()
-                  ? 'bg-gradient-to-r from-transparent via-cyan-400/50 to-transparent'
+                  ? 'bg-gradient-to-r from-transparent via-brand-primary/50 to-transparent'
                   : 'bg-transparent'
               }
             `}
@@ -143,7 +143,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
               ${
                 props.disabled
                   ? 'bg-surface-hover/80 border-bdr'
-                  : 'bg-surface-overlay/90 border-cyan-500/30 hover:border-cyan-400/50 hover:bg-surface-hover/90'
+                  : 'bg-surface-overlay/90 border-brand-primary/30 hover:border-brand-primary/50 hover:bg-surface-hover/90'
               }
               border
               backdrop-blur-sm
@@ -156,7 +156,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
               class={`
                 w-3.5 h-3.5
                 transition-colors duration-200
-                ${props.disabled ? 'text-muted' : 'text-cyan-400'}
+                ${props.disabled ? 'text-muted' : 'text-brand'}
               `}
               fill="none"
               stroke="currentColor"
@@ -176,10 +176,10 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
               class={`
                 text-xs font-medium whitespace-nowrap
                 transition-colors duration-200
-                ${props.disabled ? 'text-muted' : 'text-cyan-400'}
+                ${props.disabled ? 'text-muted' : 'text-brand'}
               `}
             >
-              Branch here
+              Fork here
             </span>
 
             {/* Plus icon */}
@@ -187,7 +187,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
               class={`
                 w-3 h-3
                 transition-all duration-200
-                ${props.disabled ? 'text-muted' : 'text-cyan-400/70 group-hover:text-cyan-400'}
+                ${props.disabled ? 'text-muted' : 'text-brand/70 group-hover:text-brand-hover'}
               `}
               fill="none"
               stroke="currentColor"
@@ -209,7 +209,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
               class={`
                 absolute inset-x-8 top-1/2 -translate-y-1/2
                 h-6 rounded-full
-                bg-cyan-400/10 blur-xl
+                bg-brand-primary/10 blur-xl
                 transition-opacity duration-500
                 ${isHovered() ? 'opacity-100' : 'opacity-0'}
               `}

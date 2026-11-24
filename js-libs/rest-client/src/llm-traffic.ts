@@ -77,6 +77,49 @@ export interface LlmTrafficExchangeSummary {
   bodies: LlmTrafficBodies;
   /** Where the record came from; `remote-proxy` records carry no bodies. */
   origin?: LlmTrafficOrigin;
+  /**
+   * What the request added since the previous request of its thread; absent
+   * for a thread's first request and without a parsed body.
+   */
+  promptDelta?: LlmTrafficPromptDelta;
+  /** The API-equivalent cost (USD) of the exchange's usage; absent when unpriced. */
+  costUsd?: number;
+  /**
+   * `costUsd` by token category at the price table's rates, and the cost
+   * without the provider's prompt cache (LTV-AREQ10); absent when unpriced.
+   */
+  costBreakdown?: LlmTrafficExchangeCost;
+}
+
+/** One token category of an exchange's cost: tokens × rate (USD per million tokens). */
+export interface LlmTrafficCostLine {
+  tokens: number;
+  usdPerMtok: number;
+  usd: number;
+}
+
+/** An exchange's cost by category (`ah-llm-traffic`'s `ExchangeCost`). */
+export interface LlmTrafficExchangeCost {
+  uncachedInput: LlmTrafficCostLine;
+  cacheRead: LlmTrafficCostLine;
+  cacheWrite: LlmTrafficCostLine;
+  output: LlmTrafficCostLine;
+  /** Every prompt token at the uncached input rate, plus the output. */
+  withoutCacheUsd: number;
+}
+
+/**
+ * What a request added to the prompt since the previous request of its
+ * thread (the RAW LLM view's Turn tab): the messages from `addedFromMessage`
+ * on. `changedPrefix`: the prompt was rewritten rather than grown (`changed`
+ * names what: `system`, `tools`, `messages`), the cache-miss explanation.
+ */
+export interface LlmTrafficPromptDelta {
+  previousId: string;
+  addedFromMessage: number;
+  changedPrefix: boolean;
+  changed?: string[];
+  removedMessages?: number;
 }
 
 /** Where an exchange's record came from (`specs/LLM-Traffic-Sources.md`). */

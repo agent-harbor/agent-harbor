@@ -1,0 +1,50 @@
+#+TITLE: The approval-surface no-debugging-port test reads Chromium's rewritten process title as a single argument
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-rest-server/tests/approval_surfaces.rs (approval_surface_browser_has_no_debugging_port, command_line)
+  :END:
+
+* Observed
+
+  =ah-rest-server::approval_surfaces approval_surface_browser_has_no_debugging_port=
+  fails at =approval_surfaces.rs:1440=, on the tree at =748910747c6= with
+  nothing uncommitted and with the uncommitted Spend-Circuit-Breakers M5 round
+  D change alike. The test reads the browser's =/proc/<pid>/cmdline=, splits
+  it on NUL, and looks for an element equal to =--remote-debugging-pipe=.
+  Chromium 147 rewrites its process title, so =cmdline= holds the whole
+  command line as one space-joined string; the list has a single element and
+  the equality check finds nothing, although =--remote-debugging-pipe= is
+  present in that string.
+
+* Expected
+
+  The test checks what its comment says: the browser that drives an approval
+  surface is controlled over its pipe and has no =--remote-debugging-port= or
+  address. That holds in the observed command line; the test fails on how it
+  reads it, not on what the browser was given.
+
+* Evidence
+
+  =just test-rust-package ah-rest-server --test-threads 8 --no-fail-fast=,
+  Linux x86_64 (nixos-ci-bare-001), debug build, 2026-11-18:
+
+  #+begin_example
+  FAIL [   4.786s] ah-rest-server::approval_surfaces approval_surface_browser_has_no_debugging_port
+  panicked at crates/ah-rest-server/tests/approval_surfaces.rs:1440:5:
+  the browser is driven over its pipe: [".../chromium-unwrapped-147.0.7727.137/libexec/chromium/chromium --remote-debugging-pipe --user-data-dir=... --password-store=basic ..."]
+  #+end_example
+
+* Suggested direction
+
+  Check the arguments the launcher passed (it holds them) rather than the
+  process title, or, when =cmdline= has one element, split it on whitespace
+  before the checks. The negative check (=--remote-debugging-port= absent)
+  must work on the same representation, or it passes vacuously.
+
+* Related
+
+  - =issues/2026-11-16-an-unsandboxed-process-of-the-user-can-open-the-approval-surface-browsers-debugging-pipe-through-proc.org= (the same browser's pipe; a different defect)

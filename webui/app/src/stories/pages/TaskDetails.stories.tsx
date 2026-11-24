@@ -19,18 +19,30 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
 
-import { AppFrame } from '../../components/layout/AppFrame';
-import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-page-vm';
-import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
+import { richFeedbackRequests } from '../fixtures/feedback';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
-import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../fixtures/inbox';
+import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
+import { defaultTaskDetailsFixture, type TaskDetailsFixture } from './task-details-mock-services';
 import {
-  createMockTaskDetailsServices,
-  defaultTaskDetailsFixture,
-  type TaskDetailsFixture,
-} from './task-details-mock-services';
+  createFakeWorkspaceSwitcher,
+  EMPTY_INDEX_SUMMARY,
+  LONG_NAME_WORKSPACE,
+  pendingIndexSummary,
+  STORY_WORKSPACES,
+} from '../fixtures/workspaces';
+import { standInIndexSummary } from '../fixtures/workspace-index';
+import { page } from './task-details-page';
+import { recordedTaskDetailsFixture } from './recorded-task-details';
+import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
+import {
+  CLAUDE_CODE_ALL_EVENTS,
+  CODEX_ALL_EVENTS,
+  DEFAULT_RECORDING,
+  WEBUI_FEED_COVERAGE,
+  WEBUI_FEED_RUNS,
+} from '../fixtures/recorded';
 
 const meta = {
   title: 'Pages/TaskDetails',
@@ -40,25 +52,14 @@ const meta = {
 
 export default meta;
 type Story = StoryObj<typeof meta>;
+/** A story over a recording, with the scenario picker. */
+type RecordedStory = StoryObj<ScenarioArgs>;
 
-/** The page over a fixture, in the app frame. One place builds it, so every story is the same page. */
-function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOptions = {}) {
-  return (
-    <StorybookProviders>
-      {/* The top bar's inbox (‹ Prev, bell, Next ›) and the priority light's level. */}
-      <FakeInboxProvider>
-        <AppFrame>
-          <TaskDetailsPageView
-            vm={createTaskDetailsPageVM(createMockTaskDetailsServices(fixture), options)}
-          />
-        </AppFrame>
-      </FakeInboxProvider>
-    </StorybookProviders>
-  );
-}
-
-/** A task with a Manager, an implementation agent and two reviewers running (the live-agents pill). */
-function manyAgentsFixture(): TaskDetailsFixture {
+/**
+ * A task with `count` live agents (the live-agents pill): the implementation
+ * agent, then a Manager, then reviewers, a researcher and a planner.
+ */
+function agentsFixture(count: number): TaskDetailsFixture {
   const base = defaultTaskDetailsFixture();
   const session = (id: string, role: string, status: string) => ({
     id,
@@ -67,23 +68,280 @@ function manyAgentsFixture(): TaskDetailsFixture {
     started_at: '2026-01-26T10:22:00Z',
     prompt: base.session.prompt,
   });
+  const all = [
+    session(base.session.id, 'implementation', 'running'),
+    session('mgr-1', 'manager', 'running'),
+    session('rev-sec', 'reviewer', 'running'),
+    session('rev-perf', 'reviewer', 'paused'),
+    session('research-1', 'research', 'running'),
+    session('plan-1', 'planning', 'running'),
+  ].slice(0, count);
   return {
     ...base,
     sessions: {
       task_id: base.taskId,
-      total: 4,
-      sessions: [
-        session('mgr-1', 'manager', 'running'),
-        session(base.session.id, 'implementation', 'running'),
-        session('rev-sec', 'reviewer', 'running'),
-        session('rev-perf', 'reviewer', 'running'),
-      ],
+      total: all.length,
+      sessions: all,
     } as TaskDetailsFixture['sessions'],
   };
 }
 
-/** The task details page as the operator reviews it: header, left sidebar, activity, files. */
-export const Default: Story = { render: () => page(defaultTaskDetailsFixture()) };
+/** A Manager, an implementation agent and two reviewers running. */
+const manyAgentsFixture = () => agentsFixture(4);
+
+/**
+ * The task details page as the operator reviews it: header, left sidebar,
+ * activity, files. The GUI, TUI and LLM views serve a recorded run
+ * (`codex_all_events` by default; the Scenario control picks another).
+ */
+export const Default: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({}, recording))}
+    </RecordedScenario>
+  ),
+};
+
+/**
+ * The top bar pie's popup open under the pie: the [Milestones | Sessions]
+ * switch and the branch with its copy button (the stand-in clipboard records
+ * the copy; "Copied" shows for a moment).
+ */
+export const PiePopup: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
+};
+
+/**
+ * The model dialog open from the instructions card's centre group: the
+ * models of the session's agent software, and the other agent programs.
+ */
+export const ModelDialog: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { modelDialog: { initialStep: 'choose' } }),
+};
+
+/**
+ * Another agent software chosen (the recorded session runs Codex; Claude Code
+ * is chosen): the confirmation that the session stops and resumes.
+ */
+export const ModelDialogAgentSwitch: Story = {
+  render: () =>
+    page(defaultTaskDetailsFixture(), {
+      modelDialog: {
+        initialStep: 'confirm',
+        initialChoice: { agentId: 'claude-code', modelId: 'claude-sonnet-4-6' },
+      },
+    }),
+};
+
+/**
+ * A model switch within the session's agent software (Codex) fails at the
+ * server: the dialog stays open on the model list and says why.
+ */
+export const ModelSwitchFails: Story = {
+  render: () =>
+    page(
+      { ...defaultTaskDetailsFixture(), models: { switchFails: 'the agent refused the model' } },
+      {
+        modelDialog: {
+          initialStep: 'choose',
+          initialChoice: { agentId: 'codex', modelId: 'gpt-5.2' },
+        },
+      },
+    ), // Presses Switch model (and confirms an agent change) to reach the failure.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    if (dialog.getAttribute('data-step') === 'confirm') {
+      await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    }
+    await expect(await screen.findByTestId('model-switch-error')).toBeVisible();
+  },
+};
+
+/**
+ * A forked session (operator, 2026-11-21: "Fork name is part of the title. No
+ * separate slot."): its record carries its parent's prompt, and the name
+ * given at the fork is its AgentHarborFS branch's, so the header reads
+ * `<title> · <fork name>`. The original session's title has no suffix.
+ */
+export const ForkedSession: Story = {
+  render: () => {
+    const base = defaultTaskDetailsFixture();
+    const snapshot = {
+      kind: 'snapshot' as const,
+      id: 'snap-fork-point',
+      contentId: 'ah1s:b3:fork',
+    };
+    return page({
+      ...base,
+      session: {
+        ...base.session,
+        forkedFrom: { parentSessionId: 'sess-parent', snapshot, branchId: 'ahfs-fork' },
+        agentharborfsBranchId: 'ahfs-fork',
+      } as typeof base.session,
+      branches: [
+        {
+          id: 'ahfs-fork',
+          name: 'try PKCE without the state cookie',
+          workspacePath: '/workspaces/core-fork',
+          sessionId: base.session.id,
+          baseSnapshot: snapshot,
+          headSnapshot: snapshot,
+          createdAt: '2026-11-20T10:00:00Z',
+          updatedAt: '2026-11-20T10:30:00Z',
+        },
+      ],
+    });
+  },
+};
+
+/**
+ * The usage summary's spend split over the session's own model and `others`
+ * (70/20/10 % of the total; all of it for the session's alone): the cost
+ * popup's "By model".
+ */
+function withSpendByModel(fixture: TaskDetailsFixture, others: string[]): TaskDetailsFixture {
+  const summary = planSessionSummary();
+  const own = fixture.session.agent?.settings?.['model'];
+  const models = [typeof own === 'string' && own ? own : 'gpt-5.1-codex', ...others];
+  const shares = models.length === 1 ? [1] : [0.7, 0.2, 0.1].slice(0, models.length);
+  const total = summary.cost.apiEquivalentMicroUsd;
+  return {
+    ...fixture,
+    usageSummaries: [
+      {
+        ...summary,
+        cost: {
+          ...summary.cost,
+          byModel: models.map((key, i) => ({
+            key,
+            apiEquivalentMicroUsd: Math.round(total * shares[i]!),
+            realMicroUsd: Math.round(total * shares[i]!),
+            requests: Math.max(1, Math.round(summary.requests * shares[i]!)),
+          })),
+        },
+      },
+    ],
+  };
+}
+
+/** The spend popup with several models: the main session's and the sub-agents'. */
+export const MultiModelSpend: Story = {
+  render: () =>
+    page(
+      withSpendByModel({ ...defaultTaskDetailsFixture(), models: { multiModelSpend: true } }, [
+        'claude-haiku-4-5',
+        'claude-sonnet-4-6',
+      ]),
+      { usagePopup: 'cost' },
+    ),
+};
+
+/**
+ * A server that does not list the models (production until that route
+ * exists): the model is the session's, as plain text, not a dialog trigger.
+ */
+export const ModelNotListed: Story = {
+  render: () => page({ ...defaultTaskDetailsFixture(), models: { unavailable: true } }),
+};
+
+/** The session's feedback requests with the agent's rich content, collapsed at the top of the centre. */
+function richFeedbackFixture(fails?: string): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  return {
+    ...base,
+    feedback: [...(base.feedback ?? []), ...richFeedbackRequests(base.session.id)],
+    // The first answer fails; the row's Retry then records it.
+    ...(fails ? { feedbackRespondFails: fails, feedbackRespondFailsTimes: 1 } : {}),
+  };
+}
+
+/**
+ * Feedback requests with rich content, collapsed to rows at the very top of
+ * the centre column; the agent's own HTML form (a mockup, a table and
+ * choices, in the sandboxed iframe) is open over the feed.
+ */
+export const FeedbackCustomForm: Story = {
+  render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-rotation-policy' }),
+};
+
+/** A choice between two mockups; "Full screen" opens them in the lightbox (arrows, Escape). */
+export const FeedbackMockups: Story = {
+  render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-signin-mockup' }),
+};
+
+/** A question about two screenshots. */
+export const FeedbackScreenshots: Story = {
+  render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-dashboard-shots' }),
+};
+
+/**
+ * Answering fails at the server: the form stays open and says why, and so
+ * does the request's row, with Retry (the stand-in records the second try).
+ */
+export const FeedbackAnswerFails: Story = {
+  render: () =>
+    page(richFeedbackFixture('the hub is unreachable'), { openFeedbackId: 'fb-rotation-window' }),
+  // Answer the open question; the hub refuses it, so the row says "Not sent"
+  // with Retry beside it and the form keeps the answer (FB-6, FB-15).
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(
+      await canvas.findByTestId('feedback-response-textarea'),
+      '30 seconds, then revoke the family',
+    );
+    await userEvent.click(canvas.getByTestId('feedback-response-submit'));
+    await canvas.findByTestId('feedback-request-row-error-fb-rotation-window');
+    await canvas.findByTestId('feedback-request-retry-fb-rotation-window');
+  },
+};
+
+/** The pie's popup when the clipboard refuses: the copy button says "Copy failed". */
+export const PiePopupClipboardRefuses: Story = {
+  render: () =>
+    page({ ...defaultTaskDetailsFixture(), clipboardRefuses: true }, { progressOpen: true }),
+  // The branch's Copy, refused: the button says so.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = within(canvasElement.ownerDocument.body);
+    const copy = await body.findByTestId('task-progress-branch-copy');
+    await userEvent.click(copy);
+    await waitFor(() => expect(copy.getAttribute('data-state')).toBe('failed'));
+  },
+};
+
+/**
+ * The agent keeps working: the stand-in streams a thinking event every 0.8 s.
+ * The feed follows while it is at the bottom; scroll up (wheel, keys, touch,
+ * the scrollbar) and it stays where you are; scroll back to the very bottom
+ * and it follows again.
+ */
+export const StreamingFeed: Story = {
+  render: () => page({ ...defaultTaskDetailsFixture(), streamMs: 800 }),
+};
+
+/**
+ * The Terminal view of a live session, watched only: the instructions card
+ * collapses to its bottom row (the view switch, the Watch only switch, the
+ * spend and the context indicators; the operator, 2026-11-19). With Watch only
+ * on, the strip above the terminal says that typing is not sent and the
+ * cursor is hidden (VIEW-6, VIEW-8); turn the switch off to type.
+ */
+export const TerminalView: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({ centerView: 'terminal' }, recording))}
+    </RecordedScenario>
+  ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const watchOnly = await canvas.findByTestId('terminal-watch-only-toggle');
+    if (watchOnly.getAttribute('aria-checked') !== 'true') await userEvent.click(watchOnly);
+    await expect(await canvas.findByTestId('terminal-readonly-reason')).toBeVisible();
+  },
+};
 
 /** The left sidebar collapsed (the left sidebar toggle). */
 export const LeftCollapsed: Story = {
@@ -91,8 +349,9 @@ export const LeftCollapsed: Story = {
 };
 
 /**
- * The left sidebar at the full width (its header's full-width button, the same
- * sidebar as the home page's): the groups reflow into cards.
+ * The left sidebar maximized (a double click, or Shift+Enter, on its top-bar
+ * toggle; the same sidebar as the home page's): the groups reflow into cards.
+ * The toggle's double click restores it; a click hides it.
  */
 export const LeftWide: Story = {
   render: () => page(defaultTaskDetailsFixture(), { expanded: 'left' }),
@@ -111,6 +370,18 @@ export const CenterOnly: Story = {
 /** Several agents live: the pill, the Manager chevron and the session graph in the header. */
 export const ManyAgents: Story = { render: () => page(manyAgentsFixture()) };
 
+/** One live agent: the pill's single avatar. */
+export const OneAgent: Story = { render: () => page(agentsFixture(1)) };
+
+/** Two live agents: the implementation agent and the Manager with its chevron. */
+export const TwoAgents: Story = { render: () => page(agentsFixture(2)) };
+
+/** Three live agents: the avatars overlap slightly. */
+export const ThreeAgents: Story = { render: () => page(agentsFixture(3)) };
+
+/** Six live agents: three leaf avatars, then "+2" (a click shows the rest), and the Manager. */
+export const SixAgents: Story = { render: () => page(agentsFixture(6)) };
+
 /** The same page at phone width: the header's two rows and the single-column layout. */
 export const Narrow: Story = {
   render: () => page(manyAgentsFixture()),
@@ -118,10 +389,99 @@ export const Narrow: Story = {
   globals: { viewport: { value: 'mobile1' } },
 };
 
+// -----------------------------------------------------------------------------
+// The breadcrumb's workspace item: its issue and AREQ counters (TOP-60..TOP-63)
+// -----------------------------------------------------------------------------
+
+/** The counts on their way: two skeletons of the counters' size (WSIX-AREQ2). */
+export const WorkspaceCountersLoading: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({ loadIndexSummary: pendingIndexSummary }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    expect(within(crumb).getByTestId('workspace-counters-loading')).toBeVisible();
+  },
+};
+
+/** A workspace with nothing live and nothing outstanding: `0` and `0`, shown. */
+export const WorkspaceCountersZero: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({
+          loadIndexSummary: async () => EMPTY_INDEX_SUMMARY,
+        }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    await waitFor(() =>
+      expect(within(crumb).getByTestId('workspace-counter-issues')).toHaveTextContent('0'),
+    );
+    expect(within(crumb).getByTestId('workspace-counter-areqs')).toHaveTextContent('0');
+  },
+};
+
+/** The server does not host the checkout (409): no counters, the name and its ▾ only. */
+export const WorkspaceCountersUnavailable: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({
+          loadIndexSummary: () => Promise.reject(new Error('409: not hosted')),
+        }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    await waitFor(() => expect(crumb.getAttribute('data-state')).toBe('unavailable'));
+    expect(within(crumb).queryByRole('link')).toBeNull();
+  },
+};
+
+const LONG_TITLE =
+  'Migrate the OAuth2 token store from the legacy session table to the encrypted ' +
+  'key-value backend, keeping refresh tokens valid across the rollout and documenting the fallback';
+
+/** A long task title and a long workspace name: the name and then the title truncate. */
+function longNamesFixture(): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  return {
+    ...base,
+    session: { ...base.session, prompt: LONG_TITLE },
+    workspaceSwitcher: createFakeWorkspaceSwitcher({
+      workspaces: [...STORY_WORKSPACES, LONG_NAME_WORKSPACE],
+      current: LONG_NAME_WORKSPACE,
+      // The long-named workspace shows this repository's counts.
+      loadIndexSummary: () => standInIndexSummary('ws-agent-harbor'),
+    }),
+  };
+}
+
+export const LongNames: Story = { render: () => page(longNamesFixture()) };
+
 /**
- * The right sidebar's Code category widened to the full width (the full-width
- * icon beside the right sidebar toggle): the session's continuous diff with the
- * file list pinned beside it.
+ * The same at 900 px: only the workspace's initials beside its counters, so
+ * the title keeps its 120 px (TOP-37, TOP-61).
+ */
+export const LongNames900: Story = {
+  render: () => page(longNamesFixture()),
+  parameters: {
+    viewport: {
+      options: { w900: { name: '900 px', styles: { width: '900px', height: '1000px' } } },
+    },
+  },
+  globals: { viewport: { value: 'w900' } },
+};
+
+/**
+ * The right sidebar's Code category maximized (a double click, or Shift+Enter,
+ * on the right sidebar toggle): the session's continuous diff with the file
+ * list pinned beside it.
  */
 export const CodeWide: Story = {
   render: () =>
@@ -169,4 +529,281 @@ export const ReviewCode: Story = {
 /** The review sidebar at the full width on Tests: the milestones reflow into columns of cards. */
 export const ReviewTestsWide: Story = {
   render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', reviewTab: 'tests' }),
+};
+
+// Popups open (the design review's `popups` group, specs/Design-System/WebUI/README.md):
+// each story opens one popup the way the operator does, by clicking (or
+// hovering) its real trigger in a play function, and waits until it shows.
+// The stand-in services drive the popup's content; the page is unchanged.
+
+/** A play function: activate the trigger with test id `trigger`, then wait for the popup. */
+function openPopup(
+  trigger: string,
+  popup: (screen: ReturnType<typeof within>) => Promise<HTMLElement>,
+  how: 'click' | 'hover' | 'focus' = 'click',
+) {
+  return async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    // Popups may portal out of the story root, so look for them in the whole document.
+    const screen = within(canvasElement.ownerDocument.body);
+    const target = (await canvas.findAllByTestId(trigger))[0]!;
+    // A tick of the strip opens its popup on focus (keyboard) or under the real pointer.
+    if (how === 'focus') target.focus();
+    else if (how === 'hover') await userEvent.hover(target);
+    else await userEvent.click(target);
+    await expect(await popup(screen)).toBeVisible();
+  };
+}
+
+/** The Share popup (share-button): what and how to share, the link, the Download section. */
+export const ShareMenuOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('share-button', s => s.findByTestId('share-menu')),
+};
+
+/** The Open in IDE editor chooser (the chevron beside Open in IDE). */
+export const OpenInIdeMenuOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('open-ide-editor-toggle', s => s.findByTestId('open-ide-editor-menu')),
+};
+
+/** The priority light's menu: urgent, high, normal, low. */
+export const PriorityMenuOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('priority-light', s => s.findByTestId('priority-light-menu')),
+};
+
+/** The workspace switcher at the head of the crumbs, open. */
+export const WorkspaceSwitcherOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('workspace-switcher-trigger', s =>
+    s.findByRole('dialog', { name: 'Select workspace' }),
+  ),
+};
+
+/** The hamburger menu: every navigation destination. */
+export const HamburgerMenuOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('nav-hamburger-menu', s => s.findByTestId('nav-hamburger-menu-panel')),
+};
+
+/** The session crumb's dropdown: the task's sessions as a graph. */
+export const SessionNavigatorOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('breadcrumb-dropdown-session-detail', s => s.findByTestId('session-navigator')),
+};
+
+/** The status bar's bell: the inbox list of what waits for the operator. */
+export const InboxListOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('input-required-trigger', s => s.findByTestId('inbox-list')),
+};
+
+/**
+ * The context chip's popup: the context window's breakdown. The chip shows
+ * from ~1440 px, so the page opens the popup (as MultiModelSpend does) rather
+ * than a play function clicking a chip a narrow test viewport hides.
+ */
+export const ContextPopup: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { usagePopup: 'context' }),
+};
+
+/** The spend chip's popup with one model, the session's (MultiModelSpend shows several). */
+export const CostPopupOpen: Story = {
+  render: () => page(withSpendByModel(defaultTaskDetailsFixture(), []), { usagePopup: 'cost' }),
+};
+
+/** The changes filter's `?` completion: the filter language's keys. */
+export const ChangesFilterHelpOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await canvas.findByTestId('changes-filter-input'), '?');
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByTestId('history-completion-popup'),
+    ).toBeVisible();
+  },
+};
+
+/** The changes filter's options panel: grouping, status and branch filters. */
+export const ChangesFilterOptionsOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('changes-filter-advanced-toggle', s => s.findByTestId('changes-filter-panel')),
+};
+
+/** The left sidebar's History advanced search panel. */
+export const HistorySearchOptionsOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('history-advanced-toggle', s => s.findByTestId('history-advanced-panel')),
+};
+
+/** The feed row's ⋯ menu. */
+export const RowMenuOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  // The feed's row menu opens from a row's context menu (the menu key or a
+  // right click); raised from the keyboard it opens at the row's top right.
+  // The last row on screen that has actions takes it (the feed sits at its
+  // bottom: the first rows are scrolled out, and a menu at their top right
+  // would open above the viewport).
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const doc = canvasElement.ownerDocument;
+    const view = doc.defaultView!;
+    await waitFor(() => expect(canvasElement.querySelector('[data-feed-row]')).not.toBeNull());
+    await waitFor(() => {
+      const onScreen = [...canvasElement.querySelectorAll('[data-feed-row]')].filter(row => {
+        const rect = row.getBoundingClientRect();
+        return rect.height > 0 && rect.top >= 0 && rect.top + 24 < view.innerHeight - 160;
+      });
+      for (const row of onScreen.reverse()) {
+        if (doc.querySelector('[data-af-menu]')) break;
+        row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      }
+      expect(doc.querySelector('[data-af-menu]')).not.toBeNull();
+    });
+  },
+};
+
+/** The Advanced Launch dialog, from the composer's ≡ button. */
+export const AdvancedLaunchOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('options-button', s => s.findByTestId('launch-options-apply')),
+};
+
+/** The timeline strip's popup over a commit marker (focused). */
+export const TimelineMarkerPopupOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup(
+    'activity-strip-marker-m-commit-1',
+    s => s.findByTestId('activity-strip-popup'),
+    'focus',
+  ),
+};
+
+/** The lightbox: a feedback request's mockup in full screen (FeedbackMockups, then Full screen). */
+export const FeedbackLightboxOpen: Story = {
+  render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-signin-mockup' }),
+  play: openPopup('feedback-attachment-fullscreen', s => s.findByTestId('feedback-fullscreen')),
+};
+
+// Recorded sessions (stories/fixtures/recorded/README.md): a real scenario run,
+// its wire events replayed through the stand-in event bus.
+
+/** GUI over the recorded Codex run: commands, edits, sub-agents, LLM requests. */
+export const RecordedCodexGui: RecordedStory = {
+  ...scenarioPicker(CODEX_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CODEX_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'activity'))}
+    </RecordedScenario>
+  ),
+};
+
+/** GUI over the recorded Claude Code run: a read, a write, an edit, failed tools. */
+export const RecordedClaudeCodeGui: RecordedStory = {
+  ...scenarioPicker(CLAUDE_CODE_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CLAUDE_CODE_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'activity'))}
+    </RecordedScenario>
+  ),
+};
+
+/** GUI over the feed-coverage run: a new file, an edit, a pipeline, a failing command. */
+export const RecordedFeedCoverageGui: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_COVERAGE),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_COVERAGE}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'activity'))}
+    </RecordedScenario>
+  ),
+};
+
+/** GUI over the feed-runs run: a long run of reads, a failure inside a run of commands. */
+export const RecordedFeedRunsGui: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_RUNS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_RUNS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'activity'))}
+    </RecordedScenario>
+  ),
+};
+
+/** TUI over the recorded Codex run, replayed from `/pty` at its own pace (capped). */
+export const RecordedCodexTui: RecordedStory = {
+  ...scenarioPicker(CODEX_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CODEX_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'terminal'))}
+    </RecordedScenario>
+  ),
+};
+
+/** TUI over the recorded Claude Code run (`claude -p` prints only its answer). */
+export const RecordedClaudeCodeTui: RecordedStory = {
+  ...scenarioPicker(CLAUDE_CODE_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CLAUDE_CODE_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'terminal'))}
+    </RecordedScenario>
+  ),
+};
+
+/** TUI over the feed-coverage run. */
+export const RecordedFeedCoverageTui: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_COVERAGE),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_COVERAGE}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'terminal'))}
+    </RecordedScenario>
+  ),
+};
+
+/** TUI over the feed-runs run. */
+export const RecordedFeedRunsTui: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_RUNS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_RUNS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'terminal'))}
+    </RecordedScenario>
+  ),
+};
+
+/** LLM over the recorded Codex run: its 19 exchanges, the newest selected. */
+export const RecordedCodexRawLlm: RecordedStory = {
+  ...scenarioPicker(CODEX_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CODEX_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
+    </RecordedScenario>
+  ),
+};
+
+/** LLM over the recorded Claude Code run. */
+export const RecordedClaudeCodeRawLlm: RecordedStory = {
+  ...scenarioPicker(CLAUDE_CODE_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CLAUDE_CODE_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
+    </RecordedScenario>
+  ),
+};
+
+/** LLM over the feed-coverage run. */
+export const RecordedFeedCoverageRawLlm: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_COVERAGE),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_COVERAGE}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
+    </RecordedScenario>
+  ),
+};
+
+/** LLM over the feed-runs run. */
+export const RecordedFeedRunsRawLlm: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_RUNS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_RUNS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
+    </RecordedScenario>
+  ),
 };

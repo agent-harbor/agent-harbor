@@ -1,0 +1,29 @@
+{
+  "protocol_version": 1,
+  "operation": "inspect",
+  "result": {
+    "backend": {
+      "name": "reprobuild",
+      "version": "0.6.17",
+      "mode": "whole-workspace"
+    },
+    "tenant": "acme",
+    "artifacts": [
+      "cae1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "repositories": ["app", "lib"],
+    "software": true,
+    "roots": [
+      { "role": "workspace", "path": "/srv/ah/workspaces/app" },
+      { "role": "store", "path": "/srv/ah/backend/repro-store" },
+      { "role": "action-cache", "path": "/srv/ah/backend/action-cache" },
+      { "role": "software", "path": "/nix/store" },
+      { "role": "home", "path": "/srv/ah/backend/delivery-home" }
+    ],
+    "restore": {
+      "entry": "ah-restore.sh",
+      "requires": ["bash", "tar", "sha256sum", "flock"]
+    },
+    "activate": "/srv/ah/backend/delivery-home/ah-activate.sh"
+  }
+}

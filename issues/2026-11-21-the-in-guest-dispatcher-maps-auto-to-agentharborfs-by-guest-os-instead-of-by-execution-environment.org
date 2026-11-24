@@ -1,0 +1,93 @@
+#+TITLE: The in-guest dispatcher maps =auto= to AgentHarborFS in every devcontainer and VM guest, by guest OS instead of by execution environment
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix planned: devcontainer and host rules in WA3g, VM-guest rules per OS in WA3m.Linux, WA3m.Windows and WA3m.macOS, all in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org; filed with the G6 v5 approval, 2026-11-21)
+  :recorded: 2026-11-21
+  :observed_in: source read at agent-harbor @ origin/agents 2df97e48e4b1; unchanged at 777ceebd36ef
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (parse_agentharborfs_request, in_vm_default_agentharborfs_mode)
+  :END:
+
+* Observed
+  - =parse_agentharborfs_request= (=in_vm_local_services.rs:2159-2185=) maps
+    =auto= and =agentharborfs= to =in_vm_default_agentharborfs_mode(OS)=
+    (=:2203-2208=): =Auto= on macOS (FSKit, downgrading to interpose),
+    =Interpose= on Linux and Windows. It has no execution-environment input.
+  - =btrfs= and =zfs= map to =None= (the loop at =:14137-14143= pins =zfs=
+    as "not an AgentHarborFS request"), so a guest never uses them.
+  - =sc31_parse_agentharborfs_request_recognises_canonical_values=
+    (=:14111-14145=) and =sc31_in_vm_default_agentharborfs_mode_is_os_gated=
+    (=:14156-…=) pin both behaviours.
+  - The Notes of CLI-FS-Snapshot-Provider-Selection.md stated the same rule
+    ("Linux and Windows guests resolve to interpose") until the G6 v5 text
+    replaced that bullet on 2026-11-21.
+
+* Expected
+  - Devcontainer (D7″, approved 2026-11-21;
+    CLI-FS-Snapshot-Provider-Selection.md § Inside a devcontainer): for a
+    session's workspace, =auto= selects no provider and the session runs in
+    place. For =ah branch create= and =ah agent branch=, =auto= selects
+    AgentHarborFS interpose. =agentharborfs= selects interpose. A named
+    provider is used exactly.
+  - VM guest (D10-a to D10-e, approved 2026-11-21; § Inside a VM guest):
+    =auto= selects the guest OS's configured provider: Btrfs or ZFS on Linux,
+    WinFsp on Windows, FSKit on macOS, failing rather than falling back. A
+    bare =agentharborfs= selects FUSE, WinFsp or FSKit. Interpose only when
+    =agentharborfs-interpose= is named.
+  - Without the =execution-environment= marker (an enrolled host): the host
+    rules (§ 3).
+
+* Fix plan (test first)
+  1. *Tests first.*
+     - Replace both table tests with
+       =in_guest_selection_follows_execution_environment=. It is
+       parameterised over:
+       - marker ∈ {devcontainer, vm-guest, none};
+       - guest OS ∈ {linux, windows, macos}, passed in as the existing
+         =in_vm_default_agentharborfs_mode= already takes it;
+       - purpose ∈ {session, branch};
+       - value ∈ {"", auto, disable, git, btrfs, zfs, agentharborfs,
+         agentharborfs-fuse, agentharborfs-fskit, agentharborfs-interpose}.
+     - It asserts none, a provider plus mode, or an error for each case.
+     - On today's tree it fails at least for:
+       - devcontainer + =auto= + session;
+       - vm-guest + Linux + =auto=, =agentharborfs=, =btrfs= and =zfs=;
+       - vm-guest + Windows + =auto= and =agentharborfs=;
+       - vm-guest + macOS + =auto= (no downgrade allowed).
+  2. *Integration tests* (Linux, real filesystem, no mocks):
+     - devcontainer marker, =fs_snapshots = "auto"= → the agent's cwd is the
+       raw cwd;
+     - devcontainer marker, =ah branch create= with no flag and a running
+       persistent interpose daemon → an interpose branch;
+     - vm-guest marker on a loop-mounted Btrfs =tempdir= with the snapshots
+       daemon allowlisted → the cwd is a Btrfs branch. This one needs root
+       and goes in the privileged fs-tests lane.
+     - The Windows and macOS rows are covered by the unit test here. Their
+       integration tests run on the image build gates of Cloud-VM-Base-Images
+       § 3.2.
+  3. *Implementation.*
+     - Add =ah_fs_snapshots::ExecutionEnvironment::detect()= (the
+       system-scope key, then the variable, then the D8 fallback) and
+       =select_for_environment(env, os, purpose, requested, path)=. The local
+       CLI, =ah branch= and the dispatcher share them, which also answers
+       the "ah sandbox ranks snapshot providers with its own cascade" issue
+       for this path.
+     - Replace =parse_agentharborfs_request= and
+       =in_vm_default_agentharborfs_mode= with that call, and prepare the
+       selected provider generically (=prepare_writable_workspace=).
+     - The ACP path forwards the raw =fs_snapshots= to =ah tui acp-client=;
+       check that it resolves the same way.
+  4. *Gate.* =cargo nextest= for =ah-cli='s =in_vm_local_services= tests,
+     plus the fs-tests lane for step 2.
+  5. *Order.* The VM-guest arm turns on only after the guest images that set
+     the =vm-guest= marker and ship their provider are republished (WA3j to
+     WA3l); otherwise D10-b fails every =auto= launch in a guest.
+
+* Related
+  - =issues/2026-11-17-the-in-vm-fs-snapshots-parser-hard-codes-agentharborfs-to-interpose-on-a-macos-guest.org=
+    (resolved by =85445786f4a2=; this issue supersedes the rule that fix wrote).
+  - =issues/2026-11-20-ah-sandbox-ranks-snapshot-providers-with-its-own-cascade.org=
+    (the shared selector).
+  - =issues/2026-11-20-a-second-process-cannot-be-bound-to-an-existing-agentharborfs-interpose-branch.org=
+    and =issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org=
+    (WA3b; =ah branch exec= inside a devcontainer depends on them).

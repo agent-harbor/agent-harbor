@@ -43,9 +43,15 @@ export interface BrowserProfileManagerProps {
 // =============================================================================
 
 const STATUS_COLOR_CLASSES: Record<string, { dot: string; badge: string }> = {
-  green: { dot: 'bg-green-400', badge: 'bg-green-500/10 text-green-400 border-green-500/20' },
-  amber: { dot: 'bg-amber-400', badge: 'bg-amber-500/10 text-amber-400 border-amber-500/20' },
-  red: { dot: 'bg-red-400', badge: 'bg-red-500/10 text-red-400 border-red-500/20' },
+  green: {
+    dot: 'bg-status-success',
+    badge: 'bg-status-success/10 text-primary border-status-success/40',
+  },
+  amber: {
+    dot: 'bg-status-warning',
+    badge: 'bg-status-warning/10 text-primary border-status-warning/40',
+  },
+  red: { dot: 'bg-status-error', badge: 'bg-status-error/10 text-primary border-status-error/40' },
   gray: { dot: 'bg-muted', badge: 'bg-surface-hover/50 text-secondary border-bdr' },
 };
 
@@ -99,14 +105,14 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h3 class="font-mono text-sm font-semibold text-heading">Browser Profiles</h3>
+          <h3 class="text-base font-semibold text-heading">Browser Profiles</h3>
           <p class="mt-0.5 text-xs text-muted">
             Manage browser profiles for AI agent web automation.
           </p>
         </div>
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
+          class="btn btn-primary gap-1.5"
           onClick={() => setShowAddForm(!showAddForm())}
         >
           <svg
@@ -161,7 +167,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
               <label class="mb-1 block text-xs font-medium text-muted">Profile Name</label>
               <input
                 type="text"
-                class="w-full rounded-lg border border-bdr-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="input w-full px-3 text-sm"
                 placeholder="e.g., Work Account"
                 value={newName()}
                 onInput={e => setNewName(e.currentTarget.value)}
@@ -174,7 +180,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
             </label>
             <input
               type="url"
-              class="w-full rounded-lg border border-bdr-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+              class="input w-full px-3 text-sm"
               placeholder="https://..."
               value={newLoginUrl()}
               onInput={e => setNewLoginUrl(e.currentTarget.value)}
@@ -188,10 +194,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
             >
               Cancel
             </button>
-            <button
-              type="submit"
-              class="rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
-            >
+            <button type="submit" class="btn btn-primary">
               Create Profile
             </button>
           </div>
@@ -216,8 +219,8 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
                 d="M12 22c5.523 0 10-4.477 10-10S17.523 2 12 2 2 6.477 2 12s4.477 10 10 10ZM2 12h20"
               />
             </svg>
-            <p class="text-sm text-muted">No browser profiles configured.</p>
-            <p class="mt-1 text-xs text-muted opacity-60">
+            <p class="text-sm text-secondary">No browser profiles configured.</p>
+            <p class="mt-1 text-xs text-secondary">
               Add a profile to enable AI agent integrations.
             </p>
           </div>
@@ -244,7 +247,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
                   <span class="text-xs font-semibold uppercase tracking-wider text-muted">
                     {getAgentLabel(agent as BrowserProfileAgent)}
                   </span>
-                  <span class="text-xs text-muted opacity-50">({agentProfiles.length})</span>
+                  <span class="text-xs text-muted">({agentProfiles.length})</span>
                 </div>
 
                 {/* Profiles table for this agent */}
@@ -317,25 +320,21 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
                                 <div class="flex items-center justify-end gap-1">
                                   <button
                                     type="button"
-                                    class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading"
+                                    class="btn btn-ghost btn-sm"
                                     onClick={() => props.onCheckStatus?.(profile)}
                                   >
                                     Check Status
                                   </button>
                                   <button
                                     type="button"
-                                    class="rounded px-2 py-1 text-xs text-brand-primary transition-colors hover:bg-brand-primary/10"
+                                    class="btn btn-ghost btn-sm"
                                     onClick={() => props.onLaunchLogin?.(profile)}
                                   >
                                     Launch Login
                                   </button>
                                   <button
                                     type="button"
-                                    class={`rounded px-2 py-1 text-xs transition-colors ${
-                                      confirmDeleteId() === profile.id
-                                        ? 'bg-red-500/20 text-red-300 font-medium'
-                                        : 'text-red-400 hover:bg-red-500/10'
-                                    }`}
+                                    class="btn btn-danger btn-sm"
                                     onClick={() => handleDelete(profile)}
                                   >
                                     {confirmDeleteId() === profile.id ? 'Confirm?' : 'Delete'}

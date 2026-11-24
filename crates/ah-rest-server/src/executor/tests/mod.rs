@@ -2186,6 +2186,9 @@ fn opencode_placeholder_uses_operator_alias_in_inline_provider_config() {
 
 // REST provider credential transport tests (`executor/tests/credential_transport.rs`).
 mod credential_transport;
+// Every REST first-launch test drives a POSIX shell `ah` stub and is gated to
+// Unix or Linux, so on Windows the module would hold only unused fixtures.
+#[cfg(unix)]
 mod managed_launch;
 
 #[test]
@@ -3696,6 +3699,7 @@ async fn persist_task_contract(
             grants: Default::default(),
             launch_slot: None,
             llm_policy: None,
+            contraction: None,
             policy_revision: ah_execution_profiles::admission::policy_revision([]),
         })
         .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))?;
@@ -4552,16 +4556,20 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
     }
 
     // No envelope: the relaunch is exactly what it always was, except that
-    // no session inherits the daemon's own telemetry variables.
+    // no session inherits the daemon's own telemetry variables, and the
+    // launcher inherits no brokered-connector list from this process: on
+    // every relaunch, as on the first launch, only the server names the
+    // connectors it brokers (Department-SaaS-Connectors.md M7d, "A task the
+    // REST server launches").
     let inputs = executor.resumed_launch_inputs(&plain_session, &config).await?;
     assert_eq!(
         inputs.extra_cli_args,
         resumed_agent_cli_args(&config).unwrap()
     );
-    assert_eq!(
-        inputs.env_remove,
-        ah_otel::LAUNCHER_SCOPED_VARIABLES.to_vec()
-    );
+    let mut expected_remove: Vec<String> =
+        ah_otel::LAUNCHER_SCOPED_VARIABLES.iter().map(|name| name.to_string()).collect();
+    expected_remove.push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+    assert_eq!(inputs.env_remove, expected_remove);
     Ok(())
 }
 
@@ -4639,6 +4647,8 @@ async fn a_relaunch_keeps_the_sessions_sandbox_and_tool_allow_list() -> anyhow::
         mode: Some(ah_rest_api_contract::SandboxMode::Static),
         read_only_workspace: Some(true),
         allow_network: Some(false),
+        blacklist_paths: vec!["/srv/traces".to_string()],
+        ro_paths: vec!["/srv/traces/own".to_string()],
         ..SandboxConfig::default()
     });
     let id = store.create_session(&request).await?.pop().expect("session");
@@ -4668,6 +4678,16 @@ async fn a_relaunch_keeps_the_sessions_sandbox_and_tool_allow_list() -> anyhow::
         "{args:?}"
     );
     assert_eq!(value_of("--allow-network").as_deref(), Some("false"));
+    assert_eq!(
+        value_of("--blacklist").as_deref(),
+        Some("/srv/traces"),
+        "{args:?}"
+    );
+    assert_eq!(
+        value_of("--mount-ro").as_deref(),
+        Some("/srv/traces/own"),
+        "{args:?}"
+    );
     Ok(())
 }
 
@@ -5905,6 +5925,8 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         rw_paths: vec!["/srv/report".to_string()],
         read_only_workspace: Some(true),
         allow_network: Some(false),
+        blacklist_paths: vec!["/srv/traces".to_string(), "/home/operator".to_string()],
+        ro_paths: vec!["/srv/traces/own".to_string()],
         ..SandboxConfig::default()
     });
 
@@ -5927,6 +5949,12 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
     let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
         panic!("expected the claude launcher");
     };
+    // The launch the launcher builds from these flags, taken before the
+    // assertions below move fields out of them.
+    let start = claude
+        .common
+        .clone()
+        .into_agent_start_args(ah_domain_types::AgentSoftware::Claude)?;
     assert_eq!(claude.common.allowed_tools.map(|list| list.0), Some(tools));
     assert_eq!(
         claude.common.sandbox_mode,
@@ -5937,6 +5965,22 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         vec![std::path::PathBuf::from("/srv/report")]
     );
     assert!(claude.common.read_only_workspace);
+    // Before they were emitted, a task's `blacklist-paths` was stored on the
+    // session and hid nothing.
+    assert_eq!(
+        claude.common.blacklist,
+        vec![
+            std::path::PathBuf::from("/srv/traces"),
+            std::path::PathBuf::from("/home/operator")
+        ]
+    );
+    assert_eq!(
+        claude.common.mount_ro,
+        vec![std::path::PathBuf::from("/srv/traces/own")]
+    );
+    // And they reach the launch the launcher builds.
+    assert_eq!(start.blacklist, claude.common.blacklist);
+    assert_eq!(start.mount_ro, claude.common.mount_ro);
 
     // No list and the default posture: no flags, as before.
     let plain = session_store.create_session(&make_request()).await?.pop().unwrap();
@@ -6033,6 +6077,58 @@ async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Re
             "{launch} on Codex"
         );
     }
+    Ok(())
+}
+
+/// A managerFeed fork that names its own conversation F
+/// (`forkConversation`) reaches the `ah claude` launcher with `--session-id F`
+/// after `--fork-session`, and its feed spec names F too, so the launcher can
+/// check the two agree and the recorder can follow `F.jsonl`
+/// (`specs/AHR-Event-Fusion.md` rule 4, the fork exception).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_manager_feed_fork_names_its_own_conversation() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    const FORK: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let mut request = make_request();
+    request.agents[0].agent.software = AgentSoftware::Claude;
+    request.agents[0].settings = serde_json::from_value(serde_json::json!({ "managerFeed": {
+        "conversation": ID, "launch": "fork", "stateDir": "/var/lib/ah/manager-feed",
+        "forkConversation": FORK,
+    }}))?;
+    let session_id = session_store.create_session(&request).await?.pop().unwrap();
+    let session = session_store.get_session(&session_id).await?.expect("session").session;
+
+    let mut cli_args = vec![
+        "ah".to_string(),
+        "claude".to_string(),
+        "--no-record".to_string(),
+        "the prompt".to_string(),
+    ];
+    cli_args.extend(manager_feed_cli_args(&session, true, false)?);
+    let parsed = parse_ah_cli(cli_args)?;
+    let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+        panic!("expected the claude launcher");
+    };
+    assert_eq!(
+        claude.extra_args,
+        [
+            "--resume",
+            ID,
+            "--fork-session",
+            "--session-id",
+            FORK,
+            "--strict-mcp-config"
+        ]
+    );
+    let spec = claude.common.manager_feed.expect("the feed spec");
+    assert_eq!(
+        spec.role,
+        ah_domain_types::manager_feed::ManagerFeedRole::Fork
+    );
+    assert_eq!(spec.fork_conversation.as_deref(), Some(FORK));
     Ok(())
 }
 
@@ -6396,7 +6492,7 @@ async fn inject_message_forwards_to_recorder_socket() -> anyhow::Result<()> {
     let received = timeout(Duration::from_secs(1), msg_rx).await??;
     let _ = writeln!(log.file, "received={received:?}");
     match received {
-        TaskManagerMessage::InjectInput(bytes) => assert_eq!(bytes, b"ping\n"),
+        TaskManagerMessage::InjectInput(bytes) => assert_eq!(bytes, b"ping\r"),
         other => panic!("Unexpected message {:?}", other),
     }
 
@@ -6406,7 +6502,7 @@ async fn inject_message_forwards_to_recorder_socket() -> anyhow::Result<()> {
 /// A REST-created direct launcher is live but has no ACP prompt side
 /// connection. Delivery is liveness-agnostic, so the follow-up reaches it
 /// through the PTY that wraps its TUI: the recorder receives exactly one
-/// newline-terminated `InjectInput`, and the operation finalizes with the
+/// Enter-terminated (`\r`) `InjectInput`, and the operation finalizes with the
 /// message in durable history.
 ///
 /// The terminal transport cannot prove the agent consumed the bytes, so
@@ -6496,7 +6592,7 @@ async fn direct_noninteractive_delivery_reaches_the_recorder_terminal() -> anyho
     );
     match frame {
         TaskManagerMessage::InjectInput(bytes) => {
-            assert_eq!(bytes, b"must have a real consumer\n");
+            assert_eq!(bytes, b"must have a real consumer\r");
         }
         other => panic!("terminal delivery must be InjectInput, got {other:?}"),
     }
@@ -6647,7 +6743,7 @@ async fn direct_noninteractive_feedback_answer_is_consumed_by_pending_request() 
                 other => format!("unexpected: {other:?}"),
             })
             .collect::<Vec<_>>(),
-        vec!["Use SQLite.\n".to_string()],
+        vec!["Use SQLite.\r".to_string()],
         "the answer must reach the agent's terminal exactly once"
     );
     assert_eq!(answered.status, ah_local_db::FeedbackStatus::Answered);
@@ -6702,7 +6798,7 @@ async fn terminal_delivery_reaches_a_passthrough_session_socket() -> anyhow::Res
 
     match frame {
         TaskManagerMessage::InjectInput(bytes) => {
-            assert_eq!(bytes, b"reach the pty\n");
+            assert_eq!(bytes, b"reach the pty\r");
         }
         other => panic!("terminal delivery must be InjectInput, got {other:?}"),
     }
@@ -8006,7 +8102,7 @@ async fn the_executor_socket_cannot_take_a_sessions_recorder_route() -> anyhow::
     executor.inject_message(session_id, "secret-prompt").await?;
     assert_eq!(
         timeout(Duration::from_secs(5), recorder.recv()).await?,
-        Some(TaskManagerMessage::InjectInput(b"secret-prompt\n".to_vec())),
+        Some(TaskManagerMessage::InjectInput(b"secret-prompt\r".to_vec())),
         "the session's input must keep reaching its own recorder"
     );
 
@@ -8148,7 +8244,7 @@ async fn aggregator_attached_recorder_takes_terminal_input_and_missing_route_err
     executor.inject_resize(session_id, 100, 30).await?;
     assert_eq!(
         recorder.recv().await,
-        Some(TaskManagerMessage::InjectInput(b"steer\n".to_vec()))
+        Some(TaskManagerMessage::InjectInput(b"steer\r".to_vec()))
     );
     assert_eq!(
         recorder.recv().await,
@@ -15766,11 +15862,15 @@ async fn upsert_org_telemetry_fragment(
     Ok(())
 }
 
-/// The fake secrets of the M6 executor test.
+/// The fake secrets of the M6 executor test (Unix-only, as is
+/// [`m6_received_anywhere`]).
+#[cfg(unix)]
 const M6_ENV_SECRET: &str = "ghp_m6fakeexecutorsecret0123456789abcd";
+#[cfg(unix)]
 const M6_FILE_SECRET: &str = "m6-fake-executor-file-secret";
 
 /// Whether `needle` appears in any header value or body `receiver` got.
+#[cfg(unix)]
 fn m6_received_anywhere(receiver: &ah_otel::test_support::OtlpHttpReceiver, needle: &str) -> bool {
     let headers = receiver
         .trace_request_headers()
@@ -16119,9 +16219,12 @@ async fn test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach()
     let (executor, _store, session_id) =
         create_executor_session_with_status(SessionStatus::Running).await?;
     executor.stop_task(&session_id).await?;
-    let expired = tokio::time::Instant::now()
-        .checked_sub(UNDELIVERED_RECORDER_STOP_TTL + Duration::from_secs(1))
-        .expect("the host has been up longer than the bound");
+    let expired = KeptRecorderStop {
+        made_at: tokio::time::Instant::now()
+            .checked_sub(UNDELIVERED_RECORDER_STOP_TTL + Duration::from_secs(1))
+            .expect("the host has been up longer than the bound"),
+        made_at_ms: 0,
+    };
     executor
         .undelivered_recorder_stops
         .lock()
@@ -16148,6 +16251,187 @@ async fn test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach()
         !kept.contains_key("an-expired-session") && kept.contains_key(&session_id),
         "keeping a stop prunes the expired ones: {:?}",
         kept.keys().collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+/// A stop kept for a recorder that never attached reaches only the execution
+/// it was made for (issue
+/// `2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution`).
+///
+/// The operator stops a session whose recorder has not attached; that
+/// recorder never does. Within the stop's bound a resume starts a new
+/// execution: it records its start in the session's log (the reservation's
+/// `resuming`, a delivery's `session_resumed`, a local fork's attempt-started
+/// marker) and its recorder attaches while the row still reads `stopped`, because
+/// the resume writes the row after that. The new recorder is not asked to
+/// stop. The row's status alone, which was the only check, let the stop
+/// through.
+///
+/// The stopped execution's own recorder still is asked when it attaches,
+/// even after appending its own `running` (a recorder's first connection
+/// sends its status), and when a local fork's attempt-launched marker for an
+/// attempt started before the stop follows the stop: neither is a resume's
+/// record of its start.
+///
+/// The store is the real `DatabaseSessionStore` on an in-memory database, and
+/// the recorder's sender is the channel the daemon's recording aggregator
+/// hands the executor (`attach_recorder_control`), as in
+/// `test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach`;
+/// no process is involved because the executor owns none for a CLI-launched
+/// session.
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_a_kept_stop_does_not_reach_a_resumed_execution_whose_recorder_attaches_first()
+-> anyhow::Result<()> {
+    let accepted = TaskManagerMessage::RecorderControlVerdict(
+        ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+    );
+    let stop = TaskManagerMessage::Signal(libc::SIGTERM as u32);
+    let now = || chrono::Utc::now().timestamp_millis() as u64;
+    // What a case appends to the log after the stop, at the given time.
+    type AppendedAt = fn(u64) -> Option<SessionEvent>;
+    // (case, what is appended after the stop, whether that is a resume)
+    let records: [(&str, AppendedAt, bool); 5] = [
+        (
+            "a reservation's resuming",
+            |at| Some(SessionEvent::status(SessionStatus::Resuming, at)),
+            true,
+        ),
+        (
+            "a delivery's session_resumed",
+            |at| {
+                Some(SessionEvent::session_resumed(
+                    ah_rest_api_contract::types::SessionDeliverer::System,
+                    at,
+                ))
+            },
+            true,
+        ),
+        (
+            "a local fork's attempt marker",
+            |at| {
+                Some(SessionEvent::orchestration(
+                    crate::session_delivery::RESUME_ATTEMPT_STARTED.to_string(),
+                    None,
+                    Some("generation-1".to_string()),
+                    None,
+                    at,
+                ))
+            },
+            true,
+        ),
+        // Not resumes: the stopped execution's recorder is still asked.
+        ("no resume", |_| None, false),
+        (
+            "the stopped execution's own running",
+            |at| Some(SessionEvent::status(SessionStatus::Running, at)),
+            false,
+        ),
+    ];
+    for (case, record, resumed) in records {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        executor.stop_task(&session_id).await?;
+        if let Some(event) = record(now()) {
+            store.add_session_event(&session_id, event).await?;
+        }
+        assert_eq!(
+            store.get_session(&session_id).await?.map(|session| session.session.status),
+            Some(SessionStatus::Stopped),
+            "vacuity: the row still holds the stop when the recorder attaches ({case})"
+        );
+
+        let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+        let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor
+            .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+            .await?;
+        assert_eq!(recorder.recv().await, Some(accepted.clone()), "{case}");
+        assert_eq!(
+            recorder.try_recv().ok(),
+            (!resumed).then(|| stop.clone()),
+            "the kept stop reaches the recorder only when no resume was recorded since ({case})"
+        );
+    }
+
+    // A resume recorded before the stop is an earlier execution's: the stop
+    // made after it is this execution's and is delivered.
+    let (executor, store, session_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::status(SessionStatus::Resuming, now().saturating_sub(5_000)),
+        )
+        .await?;
+    executor.stop_task(&session_id).await?;
+    let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+    let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+    executor
+        .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+        .await?;
+    assert_eq!(recorder.recv().await, Some(accepted.clone()));
+    assert_eq!(
+        recorder.try_recv().ok(),
+        Some(stop.clone()),
+        "a resume recorded before the stop does not keep it from its execution"
+    );
+
+    // A local fork's attempt-launched marker closes an attempt that started
+    // before the stop (its reservation and attempt-started marker precede
+    // it): appended when the launch returns, after a stop made while that
+    // execution was launching, it does not keep the stop from that
+    // execution's recorder.
+    let (executor, store, session_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    let started_at = now().saturating_sub(5_000);
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::status(SessionStatus::Resuming, started_at),
+        )
+        .await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::orchestration(
+                crate::session_delivery::RESUME_ATTEMPT_STARTED.to_string(),
+                None,
+                Some("generation-1".to_string()),
+                None,
+                started_at,
+            ),
+        )
+        .await?;
+    executor.stop_task(&session_id).await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::orchestration(
+                crate::session_delivery::RESUME_ATTEMPT_LAUNCHED.to_string(),
+                None,
+                Some("generation-1".to_string()),
+                None,
+                now(),
+            ),
+        )
+        .await?;
+    let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+    let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+    executor
+        .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+        .await?;
+    assert_eq!(recorder.recv().await, Some(accepted));
+    assert_eq!(
+        recorder.try_recv().ok(),
+        Some(stop),
+        "an attempt-launched marker after the stop is not a new execution's start"
     );
     Ok(())
 }
@@ -16494,6 +16778,7 @@ fn closure_contract() -> anyhow::Result<ah_execution_profiles::admission::Sealed
         grants: Default::default(),
         launch_slot: None,
         llm_policy: None,
+        contraction: None,
         policy_revision: ah_execution_profiles::admission::policy_revision([]),
     })
     .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))

@@ -74,6 +74,12 @@ export interface SiteModeRule {
 export interface SitePolicy {
   default: SiteMode;
   sites: SiteModeRule[];
+  /**
+   * Set only on the policy a site pack's run follows ({@link sitePackPolicy}):
+   * the pack whose declared domains are its `sites`. A request the rules do
+   * not cover is outside those domains, and its refusal says so.
+   */
+  pack?: { name: string; domains: string[] };
 }
 
 /** The mode in force for a host and the rule that set it (`null`: the default). */
@@ -97,6 +103,13 @@ export interface SiteModeRefusal {
    * label) and the policy's most restrictive mode applied instead.
    */
   unmatchableHost?: true;
+  /**
+   * `outside-pack-domains` when a site pack's run was refused a host its
+   * pack does not declare (SITE-AREQ3, {@link sitePackPolicy}).
+   */
+  reason?: 'outside-pack-domains';
+  /** The site pack whose run was refused, with `reason`. */
+  pack?: string;
 }
 
 /** Methods RFC 9110 §9.2.1 defines as safe. */
@@ -318,11 +331,19 @@ export function siteModeRefusal(
     site: matched.site,
     host: normalizedUrlHost(url) ?? networkHostname(url) ?? '',
     ...(matched.unmatchableHost === true ? { unmatchableHost: true as const } : {}),
+    // In a pack's policy every declared domain has a rule, so a request no
+    // rule covers is outside the pack's domains.
+    ...(policy.pack !== undefined && matched.site === null
+      ? { reason: 'outside-pack-domains' as const, pack: policy.pack.name }
+      : {}),
   };
 }
 
 /** The agent-facing message for a refusal. */
 export function describeSiteModeRefusal(refusal: SiteModeRefusal): string {
+  if (refusal.reason === 'outside-pack-domains') {
+    return `refused ${refusal.method} ${refusal.url}: host ${refusal.host} is outside the domains site pack ${refusal.pack ?? ''} declares; a pack's scripts may reach only its declared domains`;
+  }
   const scope =
     refusal.unmatchableHost === true
       ? `host ${refusal.host} cannot be matched against this profile's site modes, so the most restrictive one (${refusal.mode}) applies`
@@ -413,6 +434,124 @@ export function parsePersonSignInOption(
   return { site: (raw as { site: string }).site };
 }
 
+// ============================================================================
+// Site packs (specs/Extensions.md § "Site packs", SITE-AREQ3)
+// ============================================================================
+
+/** The most domains a site pack may declare (`MAX_SITE_PACK_DOMAINS` in Rust). */
+export const MAX_SITE_PACK_DOMAINS = 64;
+
+/**
+ * `options.sitePack` of a `sessionEvalScript` call: the run is a site pack's
+ * script, confined to the pack's declared domains. `ah browser run-script
+ * --pack` sends it after the pack passed the trust gate.
+ */
+export interface SitePackScope {
+  /** `<extension>/<pack>`. */
+  name: string;
+  /** The declared domains, normalized. */
+  domains: string[];
+  /** The site's default mode the pack declares (SITE-AREQ4). */
+  defaultMode: SiteMode;
+}
+
+/**
+ * Parse `options.sitePack`: `undefined`, or an object with exactly `name`
+ * (a non-empty string), `domains` (1 to {@link MAX_SITE_PACK_DOMAINS}
+ * distinct normalized hosts) and `defaultMode`. A pack's run is never a
+ * sign-in run (`personSignIn`). Throws {@link SitePolicyError}.
+ */
+export function parseSitePackOption(
+  raw: unknown,
+  personSignIn: boolean,
+): SitePackScope | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new SitePolicyError('sitePack must be an object');
+  }
+  const obj = raw as Record<string, unknown>;
+  const unknown = Object.keys(obj).filter(key => !['name', 'domains', 'defaultMode'].includes(key));
+  if (unknown.length > 0) {
+    throw new SitePolicyError(`sitePack has unknown keys: ${unknown.join(', ')}`);
+  }
+  if (personSignIn) {
+    throw new SitePolicyError('sitePack cannot be combined with personSignIn');
+  }
+  if (typeof obj.name !== 'string' || obj.name.trim() === '' || obj.name.length > 200) {
+    throw new SitePolicyError('sitePack.name must be a non-empty string');
+  }
+  if (
+    !Array.isArray(obj.domains) ||
+    obj.domains.length === 0 ||
+    obj.domains.length > MAX_SITE_PACK_DOMAINS
+  ) {
+    throw new SitePolicyError(
+      `sitePack.domains must be an array of 1 to ${MAX_SITE_PACK_DOMAINS} hosts`,
+    );
+  }
+  const domains: string[] = [];
+  obj.domains.forEach((domain: unknown, idx: number) => {
+    if (typeof domain !== 'string' || !isNormalizedSite(domain)) {
+      throw new SitePolicyError(
+        `sitePack.domains[${idx}] must be a normalized host (got ${JSON.stringify(domain)})`,
+      );
+    }
+    if (domains.includes(domain)) {
+      throw new SitePolicyError(`sitePack.domains[${idx}] '${domain}' is a duplicate`);
+    }
+    domains.push(domain);
+  });
+  if (!isSiteMode(obj.defaultMode)) {
+    throw new SitePolicyError(`sitePack.defaultMode must be one of: ${SITE_MODES.join(', ')}`);
+  }
+  return { name: obj.name, domains, defaultMode: obj.defaultMode };
+}
+
+function stricterMode(a: SiteMode, b: SiteMode): SiteMode {
+  return MODE_ORDER.indexOf(b) > MODE_ORDER.indexOf(a) ? b : a;
+}
+
+/**
+ * The policy a site pack's run follows: the profile's site modes confined to
+ * the pack's declared domains (SITE-AREQ3), with the pack's default mode as
+ * the starting point for a domain the operator did not name (SITE-AREQ4).
+ *
+ * - Every host outside the pack's domains is `operator-only` (the policy's
+ *   default), so no request of the run reaches it, by any path the profile's
+ *   modes are enforced on (the network layer, the navigation gate, the
+ *   `goto`/`fetch` pre-checks).
+ * - A declared domain covered by an explicit rule of the profile keeps the
+ *   operator's mode for it; otherwise it gets the stricter of the profile's
+ *   default and the pack's default mode.
+ * - An explicit rule of the profile for a host inside a declared domain
+ *   (a subdomain) keeps its mode.
+ *
+ * The pack never loosens what the operator configured: an operator's
+ * `operator-only` or `read-only` rule holds inside the pack's domains too.
+ */
+export function sitePackPolicy(profile: SitePolicy | undefined, scope: SitePackScope): SitePolicy {
+  const base: SitePolicy = profile ?? { default: 'agent', sites: [] };
+  const sites: SiteModeRule[] = [];
+  for (const domain of scope.domains) {
+    const explicit = explicitSiteRuleFor(base, `http://${domain}/`);
+    const mode = explicit !== null ? explicit.mode : stricterMode(base.default, scope.defaultMode);
+    sites.push({ site: domain, mode });
+  }
+  for (const rule of base.sites) {
+    const inside = scope.domains.some(
+      domain => rule.site !== domain && ruleCovers(domain, rule.site),
+    );
+    if (inside && !sites.some(existing => existing.site === rule.site)) {
+      sites.push({ ...rule });
+    }
+  }
+  return {
+    default: 'operator-only',
+    sites,
+    pack: { name: scope.name, domains: [...scope.domains] },
+  };
+}
+
 /**
  * The longest any `sessionEvalScript` run may last (`options.timeoutMs`):
  * five minutes. Every agent script is held to it.
@@ -467,12 +606,31 @@ export function maxScriptTimeoutMs(
  * (a service worker's) never gets the widening.
  */
 export function requestSitePolicy(
-  decider: { sitePolicy?: SitePolicy; personSignInPolicy?: SitePolicy },
+  decider: {
+    sitePolicy?: SitePolicy;
+    personSignInPolicy?: SitePolicy;
+    sitePackPolicy?: SitePolicy;
+  },
   ownsRequest: boolean,
 ): SitePolicy | undefined {
+  // A site pack's run confines every request the instance decides, its own
+  // windows' and those no window owns (a service worker's) alike.
+  if (decider.sitePackPolicy !== undefined) return decider.sitePackPolicy;
   return ownsRequest && decider.personSignInPolicy !== undefined
     ? decider.personSignInPolicy
     : decider.sitePolicy;
+}
+
+/**
+ * The policy an agent-driven instance's own calls and navigations follow:
+ * the site pack's while a pack's script runs ({@link sitePackPolicy}), else
+ * the profile's modes.
+ */
+export function agentSitePolicy(instance: {
+  sitePolicy?: SitePolicy;
+  sitePackPolicy?: SitePolicy;
+}): SitePolicy | undefined {
+  return instance.sitePackPolicy ?? instance.sitePolicy;
 }
 
 // ============================================================================

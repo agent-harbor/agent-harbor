@@ -27,6 +27,20 @@
 //! for the agent to save in the workspace for review; it checks the
 //! channel's length limit.
 //!
+//! **WordPress.com's read runs only as an approved call** (operator option 2,
+//! approved 2026-11-23; `specs/Department-SaaS-Connectors.md` § Marketing
+//! and CRM connector handlers, "WordPress.com: every call is an approved
+//! call"). WordPress.com's one OAuth scope `posts` reads and manages posts,
+//! so the session holds no WordPress.com credential: the manifest declares
+//! only the executor's `wordpress-com-write-oauth` for it and lists
+//! `wordpress.posts.list` in `write_gated_tools`. This handler therefore
+//! serves that tool ([`APPROVED_READ_TOOLS`]) like a write tool: `read-only`
+//! mode does not list it, and `write-gated` mode lists it after the read
+//! tier and runs it only as the approved execution of the process the
+//! approved-call executor started ([`crate::approved`]), sending no
+//! idempotency key (a `GET` changes nothing). The Webflow, X and LinkedIn
+//! reads and the preview stay a read tier, served in both modes.
+//!
 //! Write functions publish (WordPress.com posts, Webflow items, X and
 //! LinkedIn posts). None of these APIs takes an idempotency key; publishing
 //! Webflow items is the only naturally idempotent write
@@ -91,14 +105,18 @@ const LINKEDIN_HEADERS: &[(&str, &str)] = &[
     ("X-Restli-Protocol-Version", "2.0.0"),
 ];
 
-/// The read tools.
+/// The read tier: served directly, in both modes.
 pub const READ_TOOLS: &[&str] = &[
-    "wordpress.posts.list",
     "webflow.items.list",
     "x.posts.list",
     "linkedin.posts.list",
     "cms.preview.render",
 ];
+
+/// The reads served like write tools: listed only in `write-gated` mode and
+/// run only as an approved execution (module documentation). The WordPress.com
+/// scheduled queue is `wordpress.posts.list` with `status: future`.
+pub const APPROVED_READ_TOOLS: &[&str] = &["wordpress.posts.list"];
 
 /// The write tools.
 pub const WRITE_TOOLS: &[&str] = &[
@@ -235,19 +253,6 @@ impl ConnectorHandler for CmsSocialConnector {
         let channels: Vec<&str> = PREVIEW_CHANNELS.iter().map(|(name, _)| *name).collect();
         let mut tools = vec![
             tool(
-                "wordpress.posts.list",
-                "A WordPress.com site's posts: published, scheduled (the queue), drafts or pending review.",
-                object_schema(
-                    json!({
-                        "site": site_schema(),
-                        "status": {"type": "string", "enum": ["publish", "future", "draft", "pending", "private"]},
-                        "per_page": limit_schema(100, 20),
-                        "page": {"type": "integer", "minimum": 1, "default": 1},
-                    }),
-                    &["site"],
-                ),
-            ),
-            tool(
                 "webflow.items.list",
                 "A Webflow CMS collection's items, with draft, archive and last-published state.",
                 object_schema(
@@ -299,6 +304,19 @@ impl ConnectorHandler for CmsSocialConnector {
         if self.mode == AccessMode::WriteGated {
             tools.extend([
                 tool(
+                    "wordpress.posts.list",
+                    "A WordPress.com site's posts: published, scheduled (the queue, status future), drafts or pending review. Held for publication.approve: the result is in the approved proposal's execution receipt.",
+                    object_schema(
+                        json!({
+                            "site": site_schema(),
+                            "status": {"type": "string", "enum": ["publish", "future", "draft", "pending", "private"]},
+                            "per_page": limit_schema(100, 20),
+                            "page": {"type": "integer", "minimum": 1, "default": 1},
+                        }),
+                        &["site"],
+                    ),
+                ),
+                tool(
                     "wordpress.posts.publish",
                     "Publish (or schedule) a post on a WordPress.com site, new or an existing draft. Write-gated: held for publication.approve.",
                     wordpress_publish_schema(),
@@ -341,12 +359,20 @@ impl ConnectorHandler for CmsSocialConnector {
     async fn call_tool(&self, call: ToolCall) -> Result<ToolOutput, ToolError> {
         let arguments = &call.arguments;
         match call.name.as_str() {
-            "wordpress.posts.list" => wordpress_posts(&self.apis.wordpress, arguments).await,
+            // Run only as the approved execution of the process the executor
+            // started, like a write; any other call sends nothing.
+            "wordpress.posts.list" => match call.approved_execution {
+                Some(_) => wordpress_posts(&self.apis.wordpress, arguments).await,
+                None => Err(write_tool_not_executed_here("wordpress.posts.list")),
+            },
             "webflow.items.list" => webflow_items(&self.apis.webflow, arguments).await,
             "x.posts.list" => x_posts(&self.apis.x, arguments).await,
             "linkedin.posts.list" => linkedin_posts(&self.apis.linkedin, arguments).await,
             "cms.preview.render" => render_preview(arguments),
-            name if WRITE_TOOLS.contains(&name) => Err(write_tool_not_executed_here(name)),
+            name if WRITE_TOOLS.contains(&name) => match call.approved_execution.as_deref() {
+                Some(key) => write(&self.apis, name, arguments, key).await,
+                None => Err(write_tool_not_executed_here(name)),
+            },
             other => Err(ToolError::failed(format!(
                 "the cms-social connector has no tool {other}"
             ))),
@@ -853,6 +879,25 @@ pub async fn linkedin_create_post(
         idempotency_key,
         false,
     ))
+}
+
+/// Run write tool `name` as an approved proposal's execution, under its
+/// idempotency key `key` (the proposal id, [`crate::approved`]). Only
+/// [`ConnectorHandler::call_tool`] calls this, and only for a call the server
+/// marked as the approved execution.
+async fn write(
+    apis: &CmsSocialApis,
+    name: &str,
+    arguments: &Map<String, Value>,
+    key: &str,
+) -> Result<ToolOutput, ToolError> {
+    match name {
+        "wordpress.posts.publish" => wordpress_publish(&apis.wordpress, arguments, key).await,
+        "webflow.items.publish" => webflow_publish(&apis.webflow, arguments, key).await,
+        "x.posts.create" => x_create_post(&apis.x, arguments, key).await,
+        "linkedin.posts.create" => linkedin_create_post(&apis.linkedin, arguments, key).await,
+        other => Err(write_tool_not_executed_here(other)),
+    }
 }
 
 #[cfg(test)]

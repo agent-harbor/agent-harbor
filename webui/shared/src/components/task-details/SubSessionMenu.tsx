@@ -18,8 +18,7 @@
  * - Current session highlighting with cyan accent
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
- * - Background Tertiary: #111827 (bg-surface-overlay)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
  */
@@ -245,10 +244,8 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
         class={`
           fixed z-50
           min-w-[280px] max-w-[400px] max-h-[400px]
-          bg-surface-overlay border border-bdr rounded-lg
-          shadow-lg shadow-black/50
+          popup-surface
           overflow-y-auto overflow-x-hidden
-          backdrop-blur-sm
         `}
         style={{
           left: `${props.position.x}px`,
@@ -259,14 +256,12 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
         data-testid="sub-session-menu"
       >
         {/* Header */}
-        <div class="px-3 py-2 border-b border-bdr">
-          <h3 class="text-xs font-medium text-secondary uppercase tracking-wider">
-            Session Branches
-          </h3>
+        <div class="border-b border-bdr-subtle">
+          <h3 class="popup-section-label">Session Branches</h3>
         </div>
 
         {/* Session list */}
-        <div class="py-1">
+        <div class="popup-list">
           <For each={sortedSessions()}>
             {(session, index) => {
               const isCurrent = () => session.id === props.currentSessionId;
@@ -277,19 +272,8 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
                 <button
                   onClick={() => props.onSelect(session.id)}
                   onMouseEnter={() => setFocusedIndex(index())}
-                  class={`
-                    w-full px-3 py-2
-                    text-left text-sm
-                    transition-colors duration-200
-                    flex items-center gap-2
-                    ${
-                      isCurrent()
-                        ? 'bg-cyan-500/10 text-cyan-400'
-                        : isFocused()
-                          ? 'bg-surface-hover text-heading'
-                          : 'text-primary hover:bg-surface-hover hover:text-heading'
-                    }
-                  `}
+                  class={`popup-item ${isCurrent() ? 'font-semibold text-heading' : ''}`}
+                  data-highlighted={isFocused() ? '' : undefined}
                   role="menuitem"
                   aria-current={isCurrent() ? 'true' : undefined}
                   data-testid={`sub-session-item-${session.id}`}
@@ -318,7 +302,7 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
                       }
                     >
                       <svg
-                        class="w-3.5 h-3.5 text-yellow-400"
+                        class="w-3.5 h-3.5 text-status-waiting-text"
                         fill="none"
                         stroke="currentColor"
                         viewBox="0 0 24 24"
@@ -341,7 +325,7 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
                   {/* Current indicator */}
                   <Show when={isCurrent()}>
                     <span class="flex-shrink-0">
-                      <div class="w-2 h-2 rounded-full bg-cyan-400" aria-hidden="true" />
+                      <div class="w-2 h-2 rounded-full bg-brand-primary" aria-hidden="true" />
                     </span>
                   </Show>
                 </button>
@@ -352,17 +336,17 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
 
         {/* Empty state */}
         <Show when={props.sessions.length === 0}>
-          <div class="px-3 py-4 text-sm text-muted text-center">No sub-sessions created yet</div>
+          <div class="popup-item-meta px-3 py-4 text-center">No sub-sessions created yet</div>
         </Show>
 
         {/* Footer hint */}
-        <div class="px-3 py-2 border-t border-bdr">
-          <p class="text-[10px] text-muted">
-            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">↑↓</kbd>
+        <div class="px-3 py-2 border-t border-bdr-subtle">
+          <p class="popup-item-meta flex flex-wrap items-center gap-1">
+            <kbd class="kbd">↑↓</kbd>
             {' Navigate '}
-            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">Enter</kbd>
+            <kbd class="kbd">Enter</kbd>
             {' Select '}
-            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">Esc</kbd>
+            <kbd class="kbd">Esc</kbd>
             {' Close'}
           </p>
         </div>

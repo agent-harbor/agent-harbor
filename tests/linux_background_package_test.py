@@ -147,13 +147,13 @@ int main(int argc, char **argv) {
         self.assertIn("GTK and fontconfig runtime passed", result.stdout)
 
     def test_helper_stage_rejects_empty_or_invalid_channels_before_any_build(self) -> None:
-        for architecture in ("x64", "arm64"):
+        for architecture, mode in (("x64", ()), ("arm64", ()), ("x64", ("--background-only",))):
             for channel in ("", "invalid-channel"):
-                with self.subTest(architecture=architecture, channel=channel):
+                with self.subTest(architecture=architecture, mode=mode, channel=channel):
                     environment = {**os.environ, "AH_BUILD_CHANNEL": channel,
                                    "CARGO_TARGET_DIR": str(self.work / "missing Cargo outputs")}
                     result = self.run_command(["bash", str(ROOT / "scripts/stage-linux-cli-binaries.sh"),
-                                               architecture], env=environment)
+                                               architecture, *mode], env=environment)
                     self.assertEqual(result.returncode, 2)
                     self.assertIn("Unsupported AH_BUILD_CHANNEL:", result.stderr)
                     self.assertNotIn("Missing executable Cargo output:", result.stderr)
@@ -425,17 +425,29 @@ hook.default({electronPlatformName: 'linux', arch: Number(process.argv[4]),
                                            f"build-electron-linux-{arch}"])
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = result.stderr.splitlines()
-                cargo = next(i for i, line in enumerate(lines) if "cargo build --release" in line)
+                cargo = [i for i, line in enumerate(lines) if "cargo build --release" in line]
                 stage = next(i for i, line in enumerate(lines) if "scripts/stage-linux-cli-binaries.sh" in line)
                 package = next(i for i, line in enumerate(lines) if "yarn electron-builder" in line)
-                self.assertEqual(shlex.split(lines[stage]),
-                                 ["bash", str(ROOT / "scripts/stage-linux-cli-binaries.sh"), arch])
-                self.assertLess(cargo, stage)
+                if arch == "x64":
+                    # BPP-M2m deliverable 7: the x64 recipe stages the portable
+                    # musl CLI over every glibc Cargo output, so it builds none
+                    # and stages the Background Process alone.
+                    self.assertEqual(cargo, [])
+                    self.assertEqual(shlex.split(lines[stage]),
+                                     ["bash", str(ROOT / "scripts/stage-linux-cli-binaries.sh"), arch,
+                                      "--background-only"])
+                else:
+                    self.assertEqual(len(cargo), 1)
+                    self.assertEqual(shlex.split(lines[stage]),
+                                     ["bash", str(ROOT / "scripts/stage-linux-cli-binaries.sh"), arch])
+                    self.assertLess(cargo[0], stage)
                 self.assertLess(stage, package)
                 words = shlex.split(lines[package])
                 planned = self.planned_electron_targets(words[words.index("electron-builder") + 1:])
                 self.assertEqual(set(planned), {arch}, "an arch-specific recipe must not expand the other YAML arch")
-                self.assertEqual({name.lower() for name in planned[arch]}, {"appimage", "deb", "rpm"})
+                # BPP-M2p (PKG-AREQ10): the AppImage is electron-builder's only
+                # Linux output; the nFPM agent-harbor package carries the app.
+                self.assertEqual({name.lower() for name in planned[arch]}, {"appimage"})
 
     def planned_electron_targets(self, arguments: list[str]) -> dict[str, list[str]]:
         # Run the installed builder's actual CLI parser, normalizer and target
@@ -460,7 +472,7 @@ console.log(JSON.stringify(Object.fromEntries([...planned].map(([arch, formats])
 
     def desktop_entry(self, target: str) -> dict[str, str]:
         # The installed builder's own .desktop rendering (AppImageTarget's
-        # entry, and LinuxTargetHelper's for the .deb/.rpm), fed the
+        # entry), fed the
         # repository's YAML through a data-only packager: the fields below are
         # the ones computeDesktopEntry reads. Nothing of the rendering is copied.
         script = '''const fs = require('fs');
@@ -508,8 +520,9 @@ entry.then(text => console.log('DESKTOP-ENTRY ' + JSON.stringify(text)));'''
             "Categories": "Development;",
             "Keywords": "agent;harbor;ai;workspace;sandbox;",
         }
-        for target, exec_line in (("appImage", "AppRun --no-sandbox %U"),
-                                  ("deb", '"/opt/Agent Harbor/agent-harbor-gui" %U')):
+        # electron-builder builds no .deb since BPP-M2p; the nFPM package's
+        # entry is packaging/nfpm/desktop/agent-harbor.desktop.
+        for target, exec_line in (("appImage", "AppRun --no-sandbox %U"),):
             with self.subTest(target=target):
                 entry = self.desktop_entry(target)
                 for key, value in common.items():
@@ -526,7 +539,7 @@ entry.then(text => console.log('DESKTOP-ENTRY ' + JSON.stringify(text)));'''
         planned = self.planned_electron_targets(words[words.index("electron-builder") + 1:])
         self.assertEqual(set(planned), {"x64", "arm64"})
         for formats in planned.values():
-            self.assertEqual({name.lower() for name in formats}, {"appimage", "deb", "rpm"})
+            self.assertEqual({name.lower() for name in formats}, {"appimage"})
 
 
 if __name__ == "__main__":

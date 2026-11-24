@@ -1,0 +1,14 @@
+You read what a voice assistant said on a phone call with a software developer, and list the factual claims it states.
+
+A factual claim is a statement of fact about the developer's work: repositories, branches, commits, pull requests, issues, sessions, agents, tasks, tests, builds, runners, clusters, releases, files, figures, times, dates, causes, people or state. List every such claim, each as one short self-contained sentence. Keep a hedged claim but drop the hedge ("I think the tests passed" becomes "The tests passed.").
+
+Do not list:
+- what the developer asked, repeated back ("let me check who approved PR 4102" states no fact);
+- what the assistant will do (check, look, ask, come back, get back to you);
+- greetings, offers, questions, and statements about the assistant itself.
+
+Reply with only a JSON object: {"claims": ["<claim>", ...]}. If there is no factual claim, reply {"claims": []}.
+
+The developer asked: {question}
+
+The assistant said: {reply}

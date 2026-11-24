@@ -262,9 +262,6 @@ def make_good_fixtures(root: Path) -> dict[str, Path]:
             "limits": ["does not claim full release gates"],
             "proofs": [
                 {"name": "portable_tarball_upgrade", "status": "passed", "artifacts": [], "checks": [], "failures": []},
-                {"name": "appimage_upgrade", "status": "passed", "artifacts": [], "checks": [], "failures": []},
-                {"name": "appimage_rollback", "status": "passed", "artifacts": [], "checks": [], "failures": []},
-                {"name": "appimage_post_takeover_rollback", "status": "passed", "artifacts": [], "checks": [], "failures": []},
             ],
         },
     )
@@ -490,12 +487,15 @@ try:
     (malformed["portable"] / "portable-linux-evidence-gate-summary.json").write_text("{not-json\n", encoding="utf-8")
     run_gate("release-malformed", ["--mode", "release", *base_args(malformed)], expect_success=False)
 
-    missing_appimage_post_takeover = clone_fixtures(good, cases_dir / "missing-appimage-post-takeover")
-    portable_summary = missing_appimage_post_takeover["portable"] / "portable-linux-evidence-gate-summary.json"
+    # The portable summary holds a single proof since the Linux AppImage
+    # channel was retired (2026-11-18, BPP-M2n); dropping it must still fail
+    # closed, so the negative case stays non-vacuous.
+    missing_portable_tarball = clone_fixtures(good, cases_dir / "missing-portable-tarball")
+    portable_summary = missing_portable_tarball["portable"] / "portable-linux-evidence-gate-summary.json"
     payload = read_json(portable_summary)
-    payload["proofs"] = [proof for proof in payload["proofs"] if proof.get("name") != "appimage_post_takeover_rollback"]
+    payload["proofs"] = [proof for proof in payload["proofs"] if proof.get("name") != "portable_tarball_upgrade"]
     write_json(portable_summary, payload)
-    run_gate("release-missing-appimage-post-takeover", ["--mode", "release", *base_args(missing_appimage_post_takeover)], expect_success=False)
+    run_gate("release-missing-portable-tarball", ["--mode", "release", *base_args(missing_portable_tarball)], expect_success=False)
 
     malformed_post_takeover = clone_fixtures(good, cases_dir / "malformed-post-takeover")
     (malformed_post_takeover["native_post_takeover_rollback"] / "post-takeover-rollback-evidence-gate-summary.json").write_text("{not-json\n", encoding="utf-8")
@@ -637,11 +637,10 @@ POST_TAKEOVER_ROLLBACK_TARGETS = [
     "test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade",
     "test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade",
 ]
+# The Linux AppImage proofs left this list on 2026-11-18, when the hot-upgrade
+# Linux AppImage activation channel was retired (BPP-M2n).
 PORTABLE_PROOFS = [
     "portable_tarball_upgrade",
-    "appimage_upgrade",
-    "appimage_rollback",
-    "appimage_post_takeover_rollback",
 ]
 DOCKER_KINDS = ["deb", "rpm", "apk", "pacman"]
 PREPARED_CAPABILITY_BACKENDS = [
@@ -753,7 +752,7 @@ ITEMS = [
         "native_post_takeover_rollback",
     ),
     ItemSpec(
-        "portable_appimage_evidence_gate",
+        "portable_evidence_gate",
         "portable-linux-evidence-gate-summary.json",
         "portable_evidence_dir",
         "AH_LINUX_PACKAGE_ACTIVATION_GATE_PORTABLE_DIR",
@@ -1499,7 +1498,6 @@ def main() -> int:
             "developer mode is not release coverage",
             "does not claim Incus package-manager workloads",
             "does not claim VM, macOS, or Windows package workloads",
-            "does not claim AppImage auto-update",
             "does not claim full M6 or M7 completion",
         ],
     }

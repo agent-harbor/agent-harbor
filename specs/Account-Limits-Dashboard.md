@@ -1,4 +1,4 @@
-<!-- cspell:ignore claudeai wham cloudcode cloudaicompanion cloudaicompanionProject duetProject retrieveUserQuota loadCodeAssist remainingFraction resetTime modelId tokenType copilot_internal openrouter deepseek moonshot zai ULID upsert upserts skew jitter YYYYMMDDNNNNNN chatwidget Workos Awork gho ericc githubcopilot unregistrable CodexBar moonshotai zhipuai bigmodel currentValue nextResetTime usageDetails underutilization underutilized -->
+<!-- cspell:ignore claudeai wham cloudcode cloudaicompanion cloudaicompanionProject duetProject retrieveUserQuota loadCodeAssist remainingFraction resetTime modelId tokenType copilot_internal openrouter deepseek moonshot zai ULID upsert upserts skew jitter YYYYMMDDNNNNNN chatwidget Workos Awork gho ericc githubcopilot unregistrable CodexBar moonshotai zhipuai bigmodel currentValue nextResetTime usageDetails underutilization underutilized alertable refetches -->
 
 # Account Limits Dashboard
 
@@ -128,7 +128,7 @@ wait-out, which today read the merged snapshot.
 | Refresh on view                                         | ☐      | AL53 (AL-AREQ14, operator 2026-11-04; spacing proposed for Open Question 26, which is open), planned: the WebUI and the TUI ask their device's daemon to refresh the no-data, rolled-over and stale rows once per page open (`POST /api/v1/account-limits/refresh:view`, trigger `view`, the stale turn's bounds, `view-refresh-after` 2 minutes), after the table is drawn. See [Refresh on view](#refresh-on-view-al53-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Numeric usage coloured by severity                      | ☐      | AL54 (AL-AREQ15, operator 2026-11-04; Open Questions 27 and 28 open), planned: the 5h and weekly cells print the share coloured by `usage_severity` (75 % amber, 90 % red) with the pace word beside it, and no bar on any surface; supersedes AL44's bars and its "no percentages". See [Numeric usage coloured by severity](#numeric-usage-coloured-by-severity-al54-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Dead accounts                                           | ☐      | AL55 (AL-AREQ16, operator 2026-11-04; device side only, scoped 2026-11-05; Open Questions 29 and 30 open), planned: the surfaces classify `retired` (local views only) and `expired` / `signed_out` for 7 days, and show them in a collapsed "Dead accounts (N)" group with a "Dead" filter and, on the CLI, a footer, `--dead` and `--all`. Accounts no device holds stay listed. See [Dead accounts](#dead-accounts-al55-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Dead accounts on the hub                                | ☐      | AL55-hub (blocked: the operator has yet to assign its owner, escalated 2026-11-05): each roster entry's registry status, `holders` and `dead` on the hub's reads, a reversible forget with its tombstone table, `409 has_live_holder`, `accounts_forgotten` and `holder-gone-after`. See [AL55-hub](#al55-hub-hub-side-dead-account-support-blocked)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Accounts without a usable credential                    | ☐      | AL55-hub (Proposed, not approved; owner hub-auth; reworked 2026-11-21 to the operator's steer; code waits on spec approval): each vault account's credential health (`usable`, `renewable`, `no_usable_credential`) on the hub's reads, a level-triggered inbox alert while an account has no usable credential, and the listing taken from the vault. See [AL55-hub](#al55-hub-accounts-without-a-usable-credential)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 ## Goals `[status:proposed]`
 
@@ -371,8 +371,8 @@ early when it suits them. Observed: the runway shortens when another device's
 session starts on the same account.
 
 The operator added the next three goals on 2026-11-04. Milestones AL53,
-AL54 and AL55 plan them, and AL55-hub (blocked until the operator assigns
-its owner) plans the hub side of AL-AREQ16; each is ☐ planned, and the
+AL54 and AL55 plan them, and AL55-hub (Proposed, owner hub-auth; code
+waits on spec approval; reworked 2026-11-21, see its conflict with AL-AREQ16) plans the hub side of AL-AREQ16; each is ☐ planned, and the
 design sections they point to say what is built today and what changes.
 
 ### AL-AREQ14: Opening the dashboard refreshes what is stale, without waiting for it
@@ -422,7 +422,7 @@ out for 7 days. They are collapsed into one group with a count, and a
 "Dead" filter shows them; the CLI counts them in a one-line footer. The operator scoped AL55 to the device side on 2026-11-05. The shape of the group is Open Question 29, and the dead-after and retired rules are Open Question 30; both are open, and this section drafts them as proposed: accounts that no device holds stay listed
 as today, and the hub-side work (each entry's registry status, holders on
 the hub's reads, a reversible forget of an entry no device holds) is
-AL55-hub, whose ownership the operator has yet to assign. The operator's
+AL55-hub, owned by hub-auth since 2026-11-08. The operator's
 words: "The dashboard should
 by default HIDE or clearly separate dead accounts
 (expired/signed-out/no-holder/retired), so test-pollution and dead entries
@@ -1339,6 +1339,14 @@ point    = 100 %   (the proxy switches accounts on the limit's 429,
                     Remote-LLM-Proxy-Account-Selection.md § Runtime switching and wait-out)
 runway   = (point - u) / rate
 ```
+
+**The estimator `[status:proposed]`.** The EWMA is the decayed time-weighted slope: each pair `a`, `b` of consecutive observations (oldest
+first, `dt = b.t - a.t > 0`) weighs `w = 0.5 ^ ((now - b.t) / 10 min)`, and `rate = Σ w·Δu / Σ w·dt`
+(one constant slope is that slope whatever the weights are). A window reset restarts the series:
+the last pair whose used share dropped, or whose later observation was made at or after the earlier
+one's reset time, cuts everything before it. An observation in the future of the server's clock is
+left out. `u` is the used share of the window as served (a presumed 0 once rolled over), and a
+window that is limited or at least 100 % used is `limited`, whatever its rate.
 
 Its states mirror the ETA's: `exhausts_at` (`now + runway` before the reset), `not_before_reset`,
 `limited`, `idle` (no movement in 30 minutes) and `unknown` (fewer than two observations in 30
@@ -4357,6 +4365,17 @@ out.
 | Remote proxy (`serve-remote`)                | The batch route with a proxy service token, `account-limits:write` (AL17, sink (c))                               | Nothing: the proxy reports windows only                                                |
 | Session proxies of a device (sinks (a), (b)) | Into the device's own store, then pushed by that device's daemon                                                  | Nothing                                                                                |
 
+**Bindings (EWS10, approved by the operator on 2026-11-21).** The remote proxy's batch also carries,
+optionally, the latest binding decision it recorded per account (the reason, and whether the weekly reset
+ordering decided it), so the hub can show it. The batch grows one more optional member,
+`bindings: [{account_id, reason, reset_ordering_decided, at_ms}]`, omitted when empty, accepted **only**
+from a proxy credential (a batch from a device or any other sender that carries it is refused), with at
+most one element per account; the newest `at_ms` wins. The proxy host sends the records it wrote since the
+hub last acknowledged them. The hub keeps one row per account (the latest only, no history) and holds no
+account name beyond the account id it already holds. An older hub ignores the unknown member; an older
+proxy sends none. Deploy order: hub, then proxy host, then WebUI. The plan is EWS10
+(`milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org`).
+
 **What was missing before AL39.** § Batch payload said a batch element carries
 "window or credential-facts fields". As built by AL16 and AL17 a batch carried
 window observations only (`AccountLimitObservationsBatch.observations` and
@@ -4922,10 +4941,13 @@ left a choice open, it was made so:
 2026-11-04). On 2026-11-05 the operator scoped AL55 to the **device side**:
 the dashboard hides retired, expired and signed-out accounts by default,
 in a collapsed group with a filter, and entries that no device holds stay
-listed. The hub side (each roster entry's registry status, holders and
-`dead` on the hub's reads, a reversible forget) is
-[AL55-hub](#al55-hub-hub-side-dead-account-support-blocked), which is
-blocked until the operator assigns its owner.
+listed. The hub side is
+[AL55-hub](#al55-hub-accounts-without-a-usable-credential), Proposed, owner hub-auth, code
+waiting on spec approval. Its rework of 2026-11-21 (the operator's steer:
+the vault decides which accounts exist, and an account without a usable
+credential is alerted, not hidden) conflicts with this section's
+`expired` and `signed_out` rule; the conflict is stated there for the
+operator.
 
 **How dead entries reach the listing today.** A hub lists the union of
 every device's latest roster (`AccountLimitStore::roster_union` in
@@ -5047,75 +5069,130 @@ dead.
 union, which stays as decided. Every roster still counts. What changes is
 the display.
 
-#### AL55-hub: hub-side dead-account support (blocked)
+#### AL55-hub: accounts without a usable credential
 
-☐ Blocked. **Pending: the operator's assignment of ownership (escalated
-2026-11-05; the same question as the pending orphan test-account purge).**
-Owner: unassigned. Serves: AL-AREQ16. The hub's listing, schema and
-authorization are hub work, and this spec names no owner for them. AL55's
-device side does not wait for it. Once AL55-hub lands, a surface uses the
-served `dead` in place of its own classification. AL55-hub covers:
+☐ Proposed: an agent's draft, not approved; it awaits the operator's
+approval. Owner: hub-auth (assigned by the operator 2026-11-08). Serves:
+AL-AREQ16, read with the operator's steer of 2026-11-21 below. No hub code
+is written until this spec is approved. Its open questions are 33 to 37;
+the forget and tombstone design this section held until 2026-11-21, and
+with it Open Questions 31 and 32, is withdrawn.
 
-1. **Each roster entry's registry status.** `DaemonMembers::roster` sends
-   an optional `status` on each `AccountLimitsRosterAccount` (the registry
-   `AccountStatus`), and the hub stores it and keeps it through the roster
-   read. An older hub stores the JSON as sent, so this needs no migration,
-   but `roster_union` must keep the field.
-2. **Holders and `dead` on the hub's reads.** A roster read that keeps each
-   account's devices and their `received_at_ms`, and on the hub's list,
-   one account and SSE `snapshot`:
-   - `holders`, an array of
-     `{device_id, roster_received_at_ms, registry_status}`, one entry per
-     device whose latest roster names the account (a hub that is also a
-     device adds itself);
-   - `dead`, either `null` or `{reasons: [...], since_ms}`, from
-     `ah_account_limits::dead_reasons` over the holders, with the reason
-     `no_live_holder` first: every holder's roster is older than
-     `holder-gone-after` and the server's own registry does not hold it.
-     `retired` and `expired` / `signed_out` are then judged over the live
-     holders only.
-3. **A reversible forget and undo.** The hub serves
-   `POST /api/v1/account-limits/{account_id}/forget` and, to undo it,
-   `DELETE` on the same path. The command line gains
-   `ah account-limits forget <ACCOUNT> [--undo]`, and the WebUI a "Forget"
-   button in a dead account's row detail, with a confirmation that names
-   the account and its last holder. The device daemon's relay forwards the
-   two routes to the hub with its catalog credential, as it forwards the
-   reads (AL40). A device that comes back and pushes a roster naming the
-   account lists it again, with no operator action. Forgetting the same
-   account twice answers the first tombstone.
-4. **The tombstone table.**
-   `account_limit_forgotten(org_id, account_id, forgotten_at_ms, forgotten_by)`,
-   by an SQLite and a PostgreSQL migration. The listing leaves out the
-   account while no roster naming it was received after `forgotten_at_ms`.
-   Nothing is deleted: the windows, facts and history stay until the AL18
-   retention tiers age them out, and the rosters stay as they are.
-5. **The `409 has_live_holder` refusal.** Forgetting is allowed only for an
-   account whose reasons include `no_live_holder`. Any other account is
-   held by a live device, where the credential verbs fix it
-   (`ah credentials remove` drops a retired copy; a new login revives a
-   lapsed one). It is refused with
-   `409 {reason: "has_live_holder", devices: [...]}`, naming the devices
-   and the verb to run there.
-6. **The `accounts_forgotten` audit event.** Each forget and undo is
-   recorded with `forgotten_by` (the credential's name or device), and
-   sent on the stream as `accounts_forgotten {account_ids}`, so open pages
-   drop the row without a re-read.
-7. **The `holder-gone-after` setting.** `credentials.account-limits.holder-gone-after`,
-   with `dead-after`, as settings of the server that classifies. A live
-   device restates its roster at least every 10 minutes
-   (`ROSTER_RESEND_PERIOD_MS`). Open Question 30 proposed 7 days for it as
-   well; its value is confirmed with AL55-hub.
-8. **Who may forget.** Open Question 31, open, decided with the ownership.
-   The proposed default is any credential that may read the hub's fleet
-   view in the organization (§ Authorization and scope), a device-bound
-   named key included, because the action is reversible, limited to
-   entries no live device holds, and audited. A proxy service token and an
-   executor identity are refused `403`.
+**The operator's steer (2026-11-21), verbatim.** "The knowledge for what
+accounts exist is managed centrally in the vault. Accounts are associated
+with reusable or rotated credentials. An account can go without
+credentials, but this does not remove the knowledge of an account. The
+system is typically configured with hard login credentials that can be used
+to mint rotatable credentials, so our goal is to never allow an account to
+go without usable credentials. If this happens, it is a highly alertable
+state that the operator should be notified about to remedy -- through the
+level-triggered notification support in the inbox."
 
-With AL55-hub, the REST API table gains the forget routes and
-`accounts_forgotten`, and § "Which accounts the hub lists" gains the
-tombstone rule.
+**Terms.**
+
+- **Account.** An entry of the vault registry (`acct/<name>/<agent>`,
+  [VAR-AREQ1](Credentials-Management.md#var-areq1-every-account-the-fleet-uses-is-managed-and-observed-in-the-vault)).
+  The vault is the only source of which accounts exist. An account exists
+  until the operator removes it from the vault (`ah credentials remove`,
+  from any enrolled device). Nothing else ends it: not losing every
+  credential, not a device that stops reporting, not time.
+- **Retired account.** An account the operator retired
+  ([Vault-Account-Registry.md](Vault-Account-Registry.md), Q68). It still
+  exists. Retiring is the operator's statement that it is not to be used,
+  so it raises no alert.
+- **Credential.** A secret minted in an account
+  ([Vault-Account-Credentials.md](Vault-Account-Credentials.md), Q81-Q92):
+  _reusable_ (an API key or a setup token, several devices at once) or
+  _rotatable_ (a rotating token family with one holder; the members of the
+  account's pool,
+  [VAR-AREQ3](Credentials-Management.md#var-areq3-an-accounts-pool-of-credentials-decides-which-accounts-are-admissible)).
+- **Usable credential.** A credential that can authenticate a request now:
+  not retired, not signed out or invalid, its re-login expiry (AL6's rule)
+  not passed, and, for a rotatable one, its holder able to use it (Open
+  Question 35). A credential held at its usage limit is still usable:
+  limits are per account (Q86) and are what the rest of this document
+  shows; they say nothing about credentials.
+- **Hard factor.** A long-lived sign-in factor stored in the vault that
+  lets Agent Harbor sign in unattended and mint a new rotatable credential:
+  an imported passkey
+  ([Passkey-Credential-Importer.md](Passkey-Credential-Importer.md)), a
+  TOTP seed or the AH-managed soft passkey
+  ([Hard-Credential-Enrollment-and-Transfer.md § 1.1](Hard-Credential-Enrollment-and-Transfer.md#11-principle-warm-soft-credentials-first-optional-hard-credentials-for-unattended-renewal)).
+  It mints only where the account's policy allows an unattended sign-in
+  (`LoginAutonomy::StoredFactors`) and the provider is enabled for it. A
+  hard factor is not itself a usable credential; a sign-in with it mints
+  one, which joins the pool (Q124).
+
+**Credential health of an account.** The server that classifies computes
+one of three states for every account that exists and is not retired, from
+the vault's account, credential and credential-status entries, never from
+device rosters:
+
+1. **`usable`**: the account has at least one usable credential (which
+   kinds count is Open Question 34).
+2. **`renewable`**: it has no usable credential, but a hard factor can mint
+   one unattended. Agent Harbor mints at once, so this state is transient.
+   It is not alerted while the mint is in progress (Open Question 36).
+3. **`no_usable_credential`**: it has no usable credential and nothing can
+   mint one unattended: no hard factor, the policy forbids an unattended
+   sign-in, the provider is not enabled for it, or the mint failed. This is
+   the state the operator's steer calls highly alertable.
+
+A retired account has no credential health, and a removed one does not
+exist.
+
+**The alert.** While an account is `no_usable_credential`, its server
+publishes one level-triggered inbox notification for it
+([Notification-Routing.md § Level-triggered (condition-mirrored) notifications](Notification-Routing.md#level-triggered-condition-mirrored-notifications)):
+
+- `correlation_id` `account-credentials:<account_id>`, republished on every
+  evaluation pass as an in-place update, never a new item or a re-alert;
+- its payload names the account, why no credential is usable (each
+  credential's reason, and why nothing could mint one), and the remedy: sign
+  in again (`ah credentials login`), import or enroll a hard factor, allow an
+  unattended sign-in, or retire or remove the account;
+- retracted with `retract_by_correlation` when the account leaves the state:
+  a credential becomes usable, the operator retires it, or removes it;
+- its priority and its routes beyond the inbox are Open Question 37.
+
+**The listing.** Every account the vault lists is listed, whatever its
+credential health. An account that is `no_usable_credential` stays in the
+main table with its state shown, because it is what the operator must act
+on. Retired accounts are the only ones separated from the main table, in
+the collapsed group that AL55 designs. An entry that a device's roster
+names and the vault does not list is not an account (VAR-AREQ1's
+constraint), and the listing leaves it out (Open Question 33).
+
+**Served.** The hub's account list, single account read and SSE `snapshot`
+gain `credential_health`, one of `usable`, `renewable`,
+`no_usable_credential`, or `null` for a retired account, and
+`credential_health_reasons`, the per-credential reasons. They are
+additive.
+
+**What the withdrawn design did, and what replaces it.**
+
+| Withdrawn (until 2026-11-21)                                             | Replaced by                                                                               |
+| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| `no_live_holder`: an account no device reported for 7 days is dead       | Existence comes from the vault, so no holder state ends or hides an account               |
+| `expired` / `signed_out` for 7 days: dead and hidden                     | `no_usable_credential`: listed and alerted until remedied                                 |
+| Forget and undo, with a tombstone table and `409 has_live_holder`        | `ah credentials remove` on the vault; roster entries the vault does not list are left out |
+| `accounts_forgotten` event, `forgotten_by` audit (Open Questions 31, 32) | The vault's own audit of remove and retire                                                |
+| `holder-gone-after` setting                                              | Open Question 35: when a rotatable credential's holder makes it unusable                  |
+
+**The conflict with AL-AREQ16, for the operator.** AL-AREQ16 quotes the
+operator (2026-11-04): "by default HIDE or clearly separate dead accounts
+(expired/signed-out/no-holder/retired) … add a filter or a purge path."
+Under the 2026-11-21 steer, two of those four kinds conflict with it:
+"no-holder" cannot make an account dead, since a device's absence does not
+remove the knowledge of an account; and an "expired/signed-out" account is
+the alertable state, which the steer wants in front of the operator, not
+hidden. "Retired" is compatible. The "purge path" is the vault's `remove`.
+The test entries that prompted AL-AREQ16 are left out as roster entries
+the vault does not list, if they are that (Open Question 33). AL-AREQ16 is
+the operator's text, so this spec does not change it; it needs the
+operator's revision. AL55's device-side design (§ Dead accounts above,
+owned by account-limits, not implemented) hides expired and signed-out
+accounts after `dead-after` and conflicts the same way.
 
 #### Authorization and scope
 
@@ -5199,6 +5276,17 @@ server alike:
 | `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`, or `409 {reason: local_seq_conflict, resume_after_seq}` when another observation of the device holds one of the batch's numbers. AL15, AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `GET /account-limits/sync/windows`          | The stored latest rows written after `changed_since` (the server's Unix ms), with each observation's `local_seq`: `{now_ms, windows: [AccountLimitSyncWindow]}`. What a synchronizing device pulls (see Multi-device, "As implemented"). A data endpoint of the `account-limits` source. AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+
+**`latest_binding` (EWS10, approved by the operator on 2026-11-21).** An account entry of `GET /account-limits`
+and `GET /account-limits/{account_id}` carries, optionally, `latest_binding: {reason,
+reset_ordering_decided, at_ms}`: the latest decision by which a new session was bound to the account, as the
+proxy host reported it ([Push](#push-every-collection-point-to-the-hub)). It is omitted by a hub that
+predates it and for an account never bound through a proxy; it follows the same `serde(default,
+skip_serializing_if)` rule as the other optional members, so an older client ignores it. The SSE stream is
+unchanged: the dashboard refetches the snapshot, as it does for pacing. The WebUI shows "ordering decided
+this binding" and the reason next to the weekly reset and the unspent share, and nothing when the field is
+absent. The contract is `crates/ah-rest-api-contract/src/account_limits.rs`; `public-repo/api/openapi.json`
+is regenerated from it.
 
 A fallback's row of `collectors[]` also carries its exercise (AL23, see
 [Collector health](#collector-health)): `last_exercise_outcome` (`agree`,
@@ -6742,8 +6830,7 @@ behaviour differs from the option this spec proposed, the decision says so.
 Items 11, 14 and 15 are decided for now as the current behaviour, with
 their live confirmation still pending. Item 2 was answered and item 7
 decided earlier. Item 6 (facts to confirm) and the capture question of
-item 25 stay open. Items 26 to 31 came with AL53 to AL55 (2026-11-05). Items 26 to 30 each have a proposed option and no committed decision yet, shown below each item. Item 31 stays open with AL55-hub, whose
-ownership the operator has yet to assign.
+item 25 stay open. Items 26 to 31 came with AL53 to AL55 (2026-11-05). Items 26 to 30 each have a proposed option and no committed decision yet, shown below each item. Item 31 was decided 2026-11-14 (Option B, with AL55-hub, owned by hub-auth); the 2026-11-21 rework of AL55-hub proposes no forget route, so it becomes moot if that rework is approved. Item 32 is withdrawn with the forget route. Items 33 to 37 came with that rework (2026-11-21) and are open.
 
 1. **Decision Needed (SDS owner): the WebUI cookie on the refresh `POST`s.**
    Should the WebUI cookie be accepted for the two refresh `POST`s?
@@ -7303,22 +7390,96 @@ taken; these are the parts it left open.
     - Option C: no grace for a signed-out or expired login (dead at once),
       7 days for a gone device.
 
-    **Open.** Option A is proposed: 7 days, so an account expired or signed out for 7 days moves to the dead group, and a fresh sign-in brings it back at once. A retired account is proposed dead at once. `holder-gone-after` belongs to AL55-hub, which confirms
-    its value (7 days proposed).
+    **Open.** Option A is proposed: 7 days, so an account expired or signed out for 7 days moves to the dead group, and a fresh sign-in brings it back at once. A retired account is proposed dead at once. `holder-gone-after` belonged to AL55-hub's withdrawn holder design; its
+    reworked counterpart is Open Question 35.
 
-31. **Decision Needed (AL55-hub, with its ownership): who may forget an entry
-    no device holds.** Open. The forget is AL55-hub's, which is blocked until
-    the operator assigns its owner (2026-11-05), and this question is
-    decided with that assignment.
-    - Option A (proposed): any credential that may read the hub's fleet view
-      in the organization, a device-bound named key included, since the
-      action is reversible, limited to `no_live_holder` entries and audited.
-    - Option B: only an operator credential not bound to a device (an
-      `ah login` session, an unbound named key, the hub host's WebUI
-      cookie). `ah account-limits forget` from a workstation then needs
-      `ah login`.
-    - Option C: no forget route. Only the hub host's own CLI, against its
-      database, may forget.
+31. **Who may forget an entry no device holds (AL55-hub). Decided 2026-11-14:
+    Option B; moot if the 2026-11-21 rework of AL55-hub, which has no forget
+    route, is approved.** The operator chose: only an operator credential not bound
+    to a device (an `ah login` session, an unbound named key, the hub host's
+    WebUI cookie) may forget or undo; device keys stay read-only for the
+    listing. The audit record is `forgotten_by`, the account id, the time
+    and the action. The options weighed were:
+    - Option A: any credential that may read the fleet view, device-bound
+      named keys included. Not chosen.
+    - Option B: operator credentials only (chosen).
+    - Option C: no forget route; only the hub host's CLI against its
+      database. Not chosen.
+
+32. **Withdrawn 2026-11-21 (AL55-hub, agent proposals 2026-11-14): two
+    details of Open Question 31's Option B that the operator did not
+    state.** Withdrawn with the forget route; kept for the record. The operator
+    decided who may forget and that the audit record holds `forgotten_by`,
+    the account id, the time and the action. The AL55-hub draft adds two
+    values of its own, which the operator has not confirmed:
+    - (a) the refusal for a credential that may not forget is `403` with
+      `reason: "forget_requires_operator"`. Proposed so a client can tell
+      this refusal from `409 has_live_holder` and from an unauthenticated
+      `401`.
+    - (b) `forgotten_by` is the operator credential's name, and the
+      literal `ui` when the hub host's WebUI cookie made the request,
+      because that cookie names no credential.
+
+    Neither was decided.
+
+33. **Open (AL55-hub, 2026-11-21): roster entries the vault does not
+    list.** The test entries that prompted AL-AREQ16 are accounts that a
+    device's roster names on the hub. Are they also in the operator's vault?
+    - Option A (proposed): the listing takes its accounts from the vault
+      and leaves out every roster entry the vault does not list, as
+      VAR-AREQ1's constraint requires of a host registry. If the test
+      entries are not in the vault, they disappear with no purge; if they
+      are, the operator removes them with `ah credentials remove`.
+    - Option B: keep listing roster-only entries, marked "not in the vault".
+
+    **Open.** Option A is proposed. Implication: the hub needs read access
+    to the vault registry; a hub that has none lists no accounts until it
+    has.
+
+34. **Open (AL55-hub, 2026-11-21): does a reusable credential keep an
+    account `usable`?** VAR-AREQ3 forbids a transparent fallback to a
+    reusable credential: an API key serves only a scope it uniquely
+    provides.
+    - Option A (proposed): any usable credential counts, reusable or
+      rotatable, matching the steer's "reusable or rotated credentials".
+    - Option B: only a usable rotatable member counts, so an account with
+      an API key and an empty pool is `no_usable_credential` for ordinary
+      work.
+
+    **Open.** Option A is proposed. Implication: under A, an account whose
+    pool is empty but which has an API key raises no alert, although
+    VAR-AREQ3 keeps it unavailable for ordinary work.
+
+35. **Open (AL55-hub, 2026-11-21): when a rotatable credential's holder
+    makes it unusable.** A rotating credential's secret is on its holder
+    only (Q84), so a holder that is gone takes the credential with it.
+    - Option A (proposed): a rotatable credential stops counting as usable
+      when its holder has not synced with the vault for 7 days.
+    - Option B: the holder's absence never makes a credential unusable;
+      only its own status does.
+
+    **Open.** Option A is proposed. Implication: under B, an account whose
+    only credential sits on a dead workstation shows `usable` and raises no
+    alert.
+
+36. **Open (AL55-hub, 2026-11-21): alerting a `renewable` account.**
+    - Option A (proposed): no alert while the unattended mint runs. A
+      failed mint moves the account to `no_usable_credential` at once,
+      with the failure in the alert.
+    - Option B: alert at once, at a lower priority, even while it mints.
+
+    **Open.** Option A is proposed. Implication: under A, an account that
+    renews itself never reaches the inbox.
+
+37. **Open (AL55-hub, 2026-11-21): the alert's priority and routes.** The
+    steer calls the state "highly alertable".
+    - Option A (proposed): the highest inbox priority, delivered through
+      `PresenceAware`, so it also reaches the operator's active device.
+    - Option B: the inbox only.
+
+    **Open.** Option A is proposed. Implication: under A, every account
+    that loses its last credential notifies the operator beyond the
+    inbox, once, until remedied.
 
 ## Planned Changes
 
@@ -7421,12 +7582,13 @@ the collectors follow:
     collapsed "Dead accounts (N)" group with a "Dead" filter, and on the CLI a footer, `--dead`
     and `--all`; entries no device holds stay listed
     ([Dead accounts](#dead-accounts-al55-planned)); Open Questions 29 and 30, open.
-17. **Dead accounts on the hub (AL55-hub, blocked).** ☐ Each roster entry's registry status,
-    `holders` and `dead` on the hub's reads, a reversible forget and undo with its tombstone
-    table, the `409 has_live_holder` refusal, the `accounts_forgotten` event and
-    `holder-gone-after`. Pending the operator's assignment of ownership (escalated 2026-11-05);
-    owner unassigned
-    ([AL55-hub](#al55-hub-hub-side-dead-account-support-blocked)); Open Question 31.
+17. **Accounts without a usable credential (AL55-hub, Proposed).** ☐ Each vault account's
+    credential health on the hub's reads, a level-triggered inbox alert while an account has
+    no usable credential, and the hub's listing taken from the vault. Owner hub-auth
+    (assigned 2026-11-08); reworked 2026-11-21 to the operator's steer; spec Proposed, not
+    approved; Open Questions 33 to 37 open, and the conflict with AL-AREQ16 awaits the
+    operator; code waiting on spec approval
+    ([AL55-hub](#al55-hub-accounts-without-a-usable-credential)).
 
 The 2026-10-23 re-prioritization set the queue after the Claude
 manual-refresh path as AL11b, AL12b, AL19, AL13, AL14, AL24, AL22, AL23,

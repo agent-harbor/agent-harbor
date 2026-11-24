@@ -56,6 +56,9 @@
 //!   and simulated time
 
 pub mod account_picker;
+pub mod account_popup;
+pub mod account_switch;
+pub mod activity_presentation;
 pub mod agent_session_model;
 pub mod agents_selector_model;
 pub mod analytics_model;
@@ -103,7 +106,7 @@ pub use agent_session_model::{AgentSessionMsg, AgentSessionViewModel};
 pub use agents_selector_model::{
     AgentSelectionViewModel, DashboardFocusState, FooterAction, ModalType, ModalViewModel,
     MouseAction, Msg, SettingsFieldType, SettingsFieldViewModel, StatusBarViewModel, TaskCardInfo,
-    TaskCardTypeEnum, TaskItem, ViewModel, create_draft_card_from_task,
+    TaskCardTypeEnum, TaskItem, ViewModel, create_draft_card_from_task, joiner_window_args,
 };
 pub use analytics_model::{AnalyticsScopeTier, AnalyticsViewModel};
 pub use autocomplete::{AutocompleteKeyResult, InlineAutocomplete, Item, MenuContext, Trigger};

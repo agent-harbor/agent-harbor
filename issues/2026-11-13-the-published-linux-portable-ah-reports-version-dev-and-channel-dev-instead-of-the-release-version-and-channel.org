@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (the nFPM .deb/.rpm/.apk/Arch packages: fixed, proven by release dry run 44977765846; the portable x86_64 and aarch64 and the musl tarballs: fixed in the tree on 2026-11-22, not yet proven by a release run)
   :recorded: 2026-11-13
   :observed_in: downloads.agent-harbor.com linux/v0.6.17 and linux/v0.6.16 portable x86_64 tarballs
   :area: release.yml Linux portable tarball build; crates/ah-domain-types/build.rs (AH_BUILD_CHANNEL)
@@ -50,3 +50,175 @@
   check that the staged =ah --version= contains =channel release= (or lacks
   =-dev=), and see whether the macOS tarball has the same flaw. Until then the
   =fork_package_builds_0_6_17= check can only show =0.6.17-dev=.
+
+* The nFPM packages too (IS-M9)
+
+  Added 2026-11-21 (IS-M9 of
+  =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, from
+  =~/.local/state/voice-mgr/bpp-musl-nfpm-oq-parity.md= § 4 item 1).
+
+  *Observed, same cause:* the =ah= in every published nFPM package
+  (=agent-harbor= and =agent-harbor-cli=, all four formats; channels 4 to 7)
+  was a dev build too. At 6249b47e1d0:
+  - =scripts/build-lightweight-packages.sh:152= built =.#ah-portable= (and
+    =:156=, =:173= =.#ah-fs-snapshots-daemon-portable= and
+    =.#llm-api-proxy-portable=), the dev-channel outputs, whatever
+    =AH_BUILD_CHANNEL= said. =release.yml='s =build-linux= sets
+    =AH_BUILD_CHANNEL: release= (=:199=), but a Nix build does not see it.
+  - It could not simply build the =-release= outputs: =build-linux= ran
+    =just build-webui-csr-embed= (=:279-280=) before the sixteen nFPM steps,
+    and the embed's =git add --force= dirties the tree, which every
+    release-channel output refuses at evaluation (=nix/packages.nix=
+    =releaseChannelEnv=).
+
+  *Test:* =tests/lightweight_packages_release_channel_test.py= (=just
+  test-lightweight-packages-release-channel=, in =ci.yml='s =lint= job).
+  - The script's new =--print-payload-attributes= mode, run for real: unset
+    or =dev= selects the =-portable= outputs; =release= selects
+    =ah-portable-release=, =ah-fs-snapshots-daemon-portable-release= and
+    =llm-api-proxy-portable-release= (=oq=, =ah-mcp-connector=, AgentHarborFS,
+    AI tools: no channel, the selection of
+    =scripts/stage-electron-linux-portable-cli.sh=); any other value exits 2.
+  - In =build-linux= (=AH_BUILD_CHANNEL: release=), all sixteen nFPM package
+    steps precede the WebUI embed.
+  - The Justfile's =bundle-*= recipes pass the channel through.
+  - Fail first: "[ERROR] Unsupported format: --print-payload-attributes" for
+    the three selection cases, and "nFPM package steps after the WebUI embed
+    evaluate the release outputs against a dirty tree" ("FAILED
+    (failures=5)"). Pass: "Ran 5 tests … OK".
+  - =tests/electron_linux_release_channels.py=: its order check is now
+    "download < unpack < nFPM packages < unified check < embed", and its
+    =release_staging_runs_before_webui_embed= replay also evaluates the
+    release outputs at build-linux's last nFPM step, with real Nix, in a
+    committed snapshot, and requires the release =ah= to embed the
+    Nix-built WebUI (=-ah-webui-csr.drv= in its closure). Run locally:
+    "PASS release_staging_runs_before_webui_embed", "PASS
+    docker_amd64_reuses_build_linux_cli", "PASS
+    unified_packages_reuse_electron_linux_x64_app".
+  - =tests/check_nfpm_packages_test.py=: =scripts/check_nfpm_packages.py
+    --ah-channel release= refuses an =agent-harbor= .deb whose =ah= reports
+    "ah 0.6.17-dev (…, channel dev, checkout …)".
+
+  *Fix:*
+  - =scripts/build-lightweight-packages.sh:156= (=payload_attribute=) and
+    =:405= select the payload outputs from =AH_BUILD_CHANNEL= through the new
+    =scripts/lib/build-channel.sh= (=ah_build_channel_suffix=), which
+    =scripts/stage-electron-linux-portable-cli.sh= and
+    =scripts/stage-linux-cli-binaries.sh= now share instead of their own copies.
+  - =.github/workflows/release.yml:358=: the WebUI embed moved after the nFPM
+    steps and the unified-package check; it now serves only the dev-channel
+    builds after it (Nix-bundler =agent-harbor-fs=, Docker image, portable and
+    musl tarballs). Built before it, the release =ah= embeds the WebUI the
+    flake builds itself (=webuiClientDir=), the same derivation as the
+    Electron x64 app's, which that job already built.
+  - =.github/workflows/release.yml:340=: =just check-nfpm-packages dist
+    --ah-channel=release= runs the packaged =ah --version= and refuses a
+    package whose =ah= does not report =channel release=.
+
+  *Still open:* the portable and musl tarballs (=just build-portable-ah=,
+  =build-musl-ah=, after the embed) and the Docker image are still dev
+  builds; this issue's original proposal still applies to them.
+
+  *Not verified:* no release run. The release-channel =ah-portable-release=
+  was evaluated (not built) here; =agentharborfs-fuse= and
+  =agentharborfs-daemon= have no =-release= output, and whether they link the
+  build channel was not checked.
+
+* 2026-11-22: release dry run 44977765846: the nFPM part is fixed, the tarballs are not
+
+  Dry run 44977765846 (=agents= @ =d5682cdb09ca=, which contains
+  =becde4386d2=) passed every Linux job.
+
+  - *nFPM packages, fixed:* in "Build Linux packages" (job 137120347269),
+    =just check-nfpm-packages dist --ah-channel=release= ran the packaged
+    =ah --version= and passed: "nFPM packages in dist: four formats each,
+    identical files, oq on PATH, upgrade hooks, ah channel release". The
+    script runs the =ah= of each =agent-harbor= and =agent-harbor-cli= .deb;
+    =scripts/build-lightweight-packages.sh= takes every format's =ah= from
+    the same flake output (=payload_attribute=, chosen by
+    =AH_BUILD_CHANNEL=, which =build-linux= sets for all sixteen steps). The
+    .rpm, Arch and .apk =ah= were not run separately.
+  - *Portable and musl tarballs, still dev:* the same run's verifications
+    print
+    #+begin_example
+    ah 0.6.17-dev (channel dev, checkout 084f50e9d704)
+    #+end_example
+    for the x86_64 portable =ah= (job 137120347269, "Testing ah --version",
+    12:57:34Z), the musl =ah= on =alpine:latest= (same job,
+    =just verify-musl-alpine=, 12:57:50Z) and the aarch64 portable =ah= (job
+    137073472007, 06:25:02Z). The original proposal above still applies to
+    them.
+  - *Docker image:* discontinued (=19179fda70c=, specs/Packaging.md,
+    "Discontinued: the Docker image"), so it is no longer part of this issue.
+
+* 2026-11-22: the tarballs build their `ah` from the release outputs
+
+  *Cause, confirmed in the tree:* the tarballs' =just build-portable-ah=,
+  =build-portable-ah-fs-snapshots-daemon=, =build-portable-llm-api-proxy= and
+  =build-musl-ah= built =.#ah-portable=, =.#ah-fs-snapshots-daemon-portable=,
+  =.#llm-api-proxy-portable= and =.#ah-musl= whatever =AH_BUILD_CHANNEL= said,
+  and in both jobs they ran after a WebUI embed, so the release outputs could
+  not have been built there anyway (the embed dirties the tree, which the
+  release outputs refuse). There was no =ah-musl-release= output.
+
+  *Test first:* =tests/lightweight_packages_release_channel_test.py= (=just
+  test-lightweight-packages-release-channel=, in =ci.yml='s lint job) gained
+  two classes.
+  - =TarballChannelTest=: each channel-bearing binary that
+    =scripts/package-portable-linux-tarballs.sh= copies comes from a
+    =result-*= link that exactly one Justfile recipe produces, through
+    =scripts/build-channel-output.sh=, whose =--print-attribute= mode (run
+    for real) gives the dev attribute for unset or =dev=, its =-release=
+    output for =release=, and exit 2 for any other value; nix/packages.nix
+    defines and exports each =-release= output; in =build-linux= and
+    =build-portable-linux-aarch64= (both =AH_BUILD_CHANNEL: release=) each
+    such recipe's step precedes any WebUI embed; and each job runs =just
+    check-tarball-ah-channel release= on its tarballs after packaging them
+    and before uploading them.
+  - =TarballCheckTest=: =scripts/check_tarball_ah_channel.py --channel
+    release= passes a tarball whose =bin/ah= prints
+    "ah 0.6.17 (channel release)" and refuses, naming each, one that prints
+    "ah 0.6.17-dev (channel dev, checkout 084f50e9d704)", one whose =ah=
+    exits 3 and one with no =bin/ah=.
+  - Fail first: 11 failures, among them "recipe build-portable-ah builds
+    result-ah-portable without scripts/build-channel-output.sh" (and the same
+    for the musl, daemon and proxy links), "build-linux: no `just
+    check-tarball-ah-channel release` step" and the missing scripts. Pass:
+    "Ran 11 tests ... OK".
+
+  *Fix:*
+  - =scripts/build-channel-output.sh= builds =.#<attribute>= plus the suffix
+    of =scripts/lib/build-channel.sh= (the helper
+    =scripts/build-lightweight-packages.sh= uses), honouring =AH_NIX_ARGS=.
+    The four recipes above call it.
+  - =nix/packages.nix=: =ah-musl-release=, defined like the other release
+    outputs (=withReleaseChannel=). Evaluated in a committed snapshot for
+    x86_64-linux and aarch64-linux: =AH_BUILD_CHANNEL= =release=, no
+    =AH_BUILD_CHECKOUT_REVISION=, and the same derivation that
+    =ah-portable-release= copies its =ah= from, so the static tarball costs
+    no build beyond the portable one.
+  - =release.yml= =build-linux=: the portable and musl block (builds,
+    verifications, packaging) moved above the WebUI embed, which now serves
+    only the Nix-bundler =agent-harbor-fs= after it. New step "Check the
+    tarballs' ah is a release-channel build" runs =just
+    check-tarball-ah-channel release= on the portable and static tarballs.
+  - =release.yml= =build-portable-linux-aarch64=: its WebUI embed step is
+    removed (nothing else in the job embeds a WebUI; BPP-M2j's diagnostic,
+    which hung on it, is removed too), and the same check runs on the
+    aarch64 tarball.
+  - =scripts/check_nfpm_packages.py=: the =ah --version= rule is now
+    =ah_channel_problems=, shared by =check_tarball_ah_channel.py=.
+  - specs/Packaging.md "WebUI embedding and verification", build contract:
+    amended to say the tarballs' binaries are built before the embed (or
+    with none) and are checked for =channel release=.
+
+  *Not verified:* no release or dry run. Nothing was built: the release
+  outputs were evaluated only. The aarch64 job's release =ah= now embeds the
+  WebUI the flake builds itself (=webuiCsr.webui-csr=), which has never been
+  built on aarch64-linux; the =build-linux= embed that remains could be
+  removed too, as nothing built after it embeds a WebUI. The next dry run
+  shows both: its "Check the tarballs' ah is a release-channel build" steps
+  must pass, and "Testing ah --version" in =just verify-portable-ah= and
+  =just verify-musl-alpine= must print =channel release=. Close this issue
+  then; the nixpkgs fork's =fork_package_builds_0_6_17= (Observed) follows
+  the next release.

@@ -9,6 +9,7 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import { Modal } from '../common/Modal.js';
 import { MilestoneTracker, type MilestoneTrackerProps } from './MilestoneTracker.js';
 
 // =============================================================================
@@ -25,43 +26,23 @@ export interface MilestonesViewerProps extends MilestoneTrackerProps {
 // Component
 // =============================================================================
 
+/** The shared Modal frame (POP-19 to POP-21): one header style for every dialog. */
 export function MilestonesViewer(props: MilestonesViewerProps): JSX.Element {
   return (
     <Show when={props.isOpen}>
-      <div
-        class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
-        onClick={() => props.onClose()}
-        data-testid="milestones-viewer"
+      <Modal
+        title="Milestones"
+        {...(props.taskName ? { subtitle: props.taskName } : {})}
+        onClose={() => props.onClose()}
+        size="sm"
+        backdropTestId="milestones-viewer"
+        bodyClass="p-5"
       >
-        <div
-          class="w-full max-w-lg max-h-[80vh] bg-surface-page border border-bdr rounded-xl shadow-2xl shadow-black/50 flex flex-col overflow-hidden"
-          onClick={e => e.stopPropagation()}
-        >
-          {/* Header */}
-          <div class="flex items-center justify-between px-4 py-3 border-b border-bdr flex-shrink-0">
-            <div>
-              <span class="text-xs font-bold uppercase tracking-wider text-muted">Milestones</span>
-              <Show when={props.taskName}>
-                <span class="text-xs text-secondary ml-2">{props.taskName}</span>
-              </Show>
-            </div>
-            <button
-              onClick={() => props.onClose()}
-              class="text-muted hover:text-primary cursor-pointer p-1"
-            >
-              ✕
-            </button>
-          </div>
-
-          {/* Milestone tracker */}
-          <div class="flex-1 overflow-y-auto p-4">
-            <MilestoneTracker
-              milestones={props.milestones}
-              {...(props.currentMilestone ? { currentMilestone: props.currentMilestone } : {})}
-            />
-          </div>
-        </div>
-      </div>
+        <MilestoneTracker
+          milestones={props.milestones}
+          {...(props.currentMilestone ? { currentMilestone: props.currentMilestone } : {})}
+        />
+      </Modal>
     </Show>
   );
 }

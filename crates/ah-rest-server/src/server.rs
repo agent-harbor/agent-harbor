@@ -93,6 +93,8 @@ mod task_names {
     pub(super) const WHATSAPP_RATE_LIMIT_SWEEPER: &str = "WhatsApp rate-limit sweeper";
     pub(super) const OPERATION_ORPHAN_SWEEPER: &str = "operation orphan sweeper";
     pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
+    pub(super) const REPOSITORY_FETCHER: &str = "repository state fetcher";
+    pub(super) const BADGE_PERIODIC_MERGE_DETECTOR: &str = "badge periodic merge detector";
     pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
     pub(super) const SUGGESTION_AUTO_APPROVAL_REAPER: &str = "suggestion auto-approval reaper";
     pub(super) const LOGIN_SURFACE_IDLE_REAPER: &str = "login-surface idle reaper";
@@ -105,11 +107,14 @@ mod task_names {
     pub(super) const CREDENTIAL_FACTS_DERIVER: &str = "account limits credential facts deriver";
     pub(super) const HISTORY_RETENTION: &str = "account limits history retention";
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
+    pub(super) const NAMED_STARTING_POINT_MAINTENANCE: &str =
+        "named starting-point maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
+    pub(super) const USAGE_BINDING_WRITER: &str = "remote-proxy usage binding writer";
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -326,6 +331,14 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // RSF-M1 stage 4: a multi-tenant server refuses to start with
+        // `[repository-fetcher] mirror-location = "reprobuild-clones"`, however
+        // the configuration reached it (its TOML file refuses it on load).
+        crate::repository_fetcher::check_repository_fetcher_deployment(
+            &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(ServerError::Internal)?;
         // Department SaaS Connectors M3: the connector proposal directory and
         // its approver credential exist before this server serves its first
         // request (idempotent; the dependency builder and the daemon do it too).
@@ -335,6 +348,19 @@ impl Server {
         // regenerate the host-file projection FROM configuration (survives restart),
         // rather than only mutating the ephemeral in-memory enablement registry.
         crate::plugin_tenancy::register_plugin_db(&state.db);
+        // Protocol 1.3 `sessions.read` (PMON-M3): the supervised plugin host's
+        // `sessions/query` lines are answered from this server's session store,
+        // per tenant, with the wait state the session list shows. Registered
+        // weakly (see `StoreSessionsSource`); only a plugin granted the
+        // capability is ever answered, and only behind `experimental.plugins`
+        // (no host runs otherwise).
+        crate::plugin_sessions::register_plugin_sessions_source(std::sync::Arc::new(
+            crate::plugin_sessions::StoreSessionsSource::new(
+                &state.session_store,
+                crate::wait_state::rows_kept(&state).then_some(&state.db),
+                crate::handlers::sessions::allow_unscoped_sessions(&state),
+            ),
+        ));
         // The REAL-HOSTED platform surface (the production hosted plane): when the
         // deployment is multi-tenant + platform-enabled + NOT on the readiness
         // fixtures path + backed by PostgreSQL, boot the SHARED forced-RLS hosted
@@ -358,6 +384,38 @@ impl Server {
             ensure_hosted_db_foundation(&config, &state).await?;
             None
         };
+        // LRC-AREQ1, "A binding outlasts a hub restart": the remote proxy's
+        // usage bindings this hub stored, bound again before it serves its
+        // first request, then the writer that keeps the rows in line with the
+        // bus. The usage route is the open server's alone, so a real-hosted
+        // server (whose serving role holds no privilege on the table) reloads
+        // and stores none. A failed reload does not stop the server: each
+        // session is then bound again by its next item, as before bindings
+        // were stored.
+        if !is_real_hosted(&config) {
+            match crate::proxy_usage::reload_stored_bindings(&state.proxy_usage, state.db.pool())
+                .await
+            {
+                Ok(reloaded) => tracing::info!(
+                    event = "llm_usage_bindings_reloaded",
+                    bound = reloaded.bound,
+                    skipped = reloaded.skipped,
+                    deleted = reloaded.deleted,
+                    "reloaded the remote proxy's stored usage bindings"
+                ),
+                Err(error) => tracing::warn!(
+                    event = "llm_usage_bindings_not_reloaded",
+                    error = %error,
+                    "could not reload the remote proxy's stored usage bindings; \
+                     each session is bound again by its next usage item"
+                ),
+            }
+            let writer = tokio::spawn(crate::proxy_usage::run_binding_writer(
+                std::sync::Arc::clone(&state.proxy_usage),
+                state.db.pool().clone(),
+            ));
+            dependency_tasks.push(task_names::USAGE_BINDING_WRITER, writer.abort_handle());
+        }
         // M2: if a platform-bot Telegram client is wired but the
         // ChannelRouter doesn't carry a corresponding TelegramChannel,
         // inject one now so outbound replies on the platform bot path
@@ -498,11 +556,41 @@ impl Server {
         // (`validate_real_hosted_workspace_feed_sweep_posture`). A server
         // without a project materializer directory has nothing it could plan
         // and does not start it.
-        if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep(&state) {
+        // NSP3: named starting-point maintenance runs a pass after every
+        // sweep, reading the heads the sweep recorded; started below, beside
+        // the tracked-branch maintenance worker, when it is configured.
+        let feed_swept = std::sync::Arc::new(tokio::sync::Notify::new());
+        if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep_notifying(
+            &state,
+            Some(std::sync::Arc::clone(&feed_swept)),
+        ) {
             dependency_tasks.push(
                 task_names::WORKSPACE_FEED_COMMIT_SWEEP,
                 sweep.abort_handle(),
             );
+        }
+
+        // RSF-M1: the repository state fetcher's scheduler
+        // (`specs/Repository-State-Fetcher.md`). On a single-tenant server
+        // with a state directory it fetches the remotes of the workspaces
+        // this server knows into mirrors of its own, never the user's
+        // checkouts, and session finalization nudges it
+        // (`crate::repository_fetcher`). Its rounds are not daemon activity.
+        if let Some((fetcher, service)) =
+            crate::repository_fetcher::start_repository_fetcher(&state)
+        {
+            dependency_tasks.push(task_names::REPOSITORY_FETCHER, fetcher.abort_handle());
+            // Badge milestone M6: the periodic merge detector, a consumer of
+            // the fetcher (`specs/Public-Telemetry-Badges.md` §1 item 5,
+            // "Periodic detection"; `crate::badge_periodic_merge`).
+            if let Some(detector) =
+                crate::badge_periodic_merge::start_periodic_merge_detector(&state, &service)
+            {
+                dependency_tasks.push(
+                    task_names::BADGE_PERIODIC_MERGE_DETECTOR,
+                    detector.abort_handle(),
+                );
+            }
         }
 
         // Graph-Workflows GW2: the operation progress driver. Every replica
@@ -797,6 +885,20 @@ impl Server {
         if let Some(handle) = start_branch_maintenance_worker_from_state(&mut state) {
             dependency_tasks.push(task_names::BRANCH_MAINTENANCE, handle);
         }
+        // NSP3 (NSP-AREQ2): keep the named starting points of enrolled
+        // workspaces prepared and current when a member's tracked ref moves
+        // (`specs/Named-Starting-Points.md` § "Preparation"). Off unless
+        // `[named-starting-points]` is configured, as the branch maintenance
+        // above is off until tracked refs are.
+        if let Some(worker) = crate::named_starting_point_maintenance::start(
+            &state,
+            std::sync::Arc::clone(&feed_swept),
+        ) {
+            dependency_tasks.push(
+                task_names::NAMED_STARTING_POINT_MAINTENANCE,
+                worker.abort_handle(),
+            );
+        }
         // Session-Sharing M11 (WS15): on the real-hosted boot path the cell carries
         // the commercial share backends (concurrency metering + enforced-SSO gate)
         // built over the forced-RLS serving pool. Install them into the OSS metering
@@ -1015,6 +1117,8 @@ impl Server {
             .route("/healthz", get(handlers::health::health_check))
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
+            // Authenticated deployment facts (not a probe: no auth exemption).
+            .route("/server/status", get(handlers::health::server_status))
             .route("/openapi.json", get(handlers::openapi::openapi_spec))
             // Voice transcription for editor integrations
             .route(
@@ -1424,6 +1528,16 @@ impl Server {
             .route(
                 "/feedback-client.js",
                 get(handlers::feedback::serve_feedback_client_js),
+            )
+            // GET /feedback-kit.css, /feedback-kit.md - the feedback kit's
+            // stylesheet and its reference (Agent-Feedback.md § The feedback kit)
+            .route(
+                "/feedback-kit.css",
+                get(handlers::feedback::serve_feedback_kit_css),
+            )
+            .route(
+                "/feedback-kit.md",
+                get(handlers::feedback::serve_feedback_kit_md),
             )
             // GET /feedback-deliveries?channel= - the feedback feed of one of
             // Agent Harbor's own surfaces (launcher, tray, WebUI, CLI)
@@ -2121,6 +2235,8 @@ impl Server {
                 "/sessions/:id/context-breakdown",
                 get(handlers::context_breakdown::get_context_breakdown),
             )
+            // M7: the operator's account switch (`account_switch_routes`).
+            .merge(account_switch_routes())
             // Session-Sharing M6 — capability-grant mint/list/revoke + resolve.
             .route(
                 "/sessions/:id/shares",
@@ -2294,6 +2410,11 @@ impl Server {
             .route(
                 "/sessions/:id/recording/history",
                 get(handlers::recording_rpc::recording_history),
+            )
+            // TDP-AREQ7: the terminal at a moment, from the nearest keyframe.
+            .route(
+                "/sessions/:id/recording/keyframes",
+                get(handlers::recording_rpc::recording_keyframes),
             )
             // Capability discovery
             .route("/agents", get(handlers::capabilities::list_agents))
@@ -2869,6 +2990,15 @@ impl Server {
                     .layer(DefaultBodyLimit::max(
                         handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
                     )),
+            )
+            // The per-install hook URL the server registers for a GitLab
+            // install (`{install_id}` and its routing secret); every other
+            // network 404s here. Same body cap as the one-segment route.
+            .route(
+                "/chat/:network/webhook/:install_id/:secret",
+                post(handlers::chat_webhook::handle_install_webhook).layer(DefaultBodyLimit::max(
+                    handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
+                )),
             )
             // M5: branded-bot admin endpoints — profile / commands /
             // privacy.  Each wraps a Bot API admin call against the
@@ -4763,10 +4893,24 @@ fn usage_summary_routes() -> Router<AppState> {
             "/sessions/:id/usage-summary",
             get(handlers::usage_summary::get_usage_summary),
         )
-        .route(
-            "/sessions/:id/usage-summary/stream",
-            get(handlers::usage_summary::stream_usage_summary),
-        )
+        .route("/sessions/:id/watch", get(handlers::watch::watch_session))
+}
+
+/// The operator-initiated account switch, relative to `/api/v1`
+/// (`specs/REST-Service/API.md` § Switch Session Account;
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` § Operator-initiated switch):
+/// moves the session's LLM account now, performed by the proxy that holds its
+/// credential. Built in a function of its own, like [`usage_summary_routes`],
+/// so its router temporaries do not enlarge `build_app`'s frame, which debug
+/// builds keep close to a test thread's stack size (chained inline, this route
+/// overflowed the 2 MiB thread of every server test that starts a server from
+/// its body).
+#[inline(never)]
+fn account_switch_routes() -> Router<AppState> {
+    Router::new().route(
+        "/sessions/:id/account-switch",
+        post(handlers::account_switch::post_account_switch),
+    )
 }
 
 /// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,
@@ -4828,6 +4972,16 @@ fn llm_proxy_routes() -> Router<AppState> {
                     ah_rest_api_contract::CONTEXT_BREAKDOWN_BYTES_MAX + 4096,
                 )),
         )
+        // M7: how the hub reaches the proxy that holds a session's credential
+        // for the operator's account switch. The proxy polls and answers.
+        .route(
+            "/llm-proxy/switch-requests",
+            get(handlers::account_switch::get_switch_requests),
+        )
+        .route(
+            "/llm-proxy/switch-requests/:id",
+            post(handlers::account_switch::post_switch_answer),
+        )
 }
 
 /// The telemetry badge routes, relative to `/api/v1`
@@ -4852,6 +5006,10 @@ fn telemetry_badge_routes() -> Router<AppState> {
             "/org/telemetry-badge-settings",
             get(handlers::badges::get_org_badge_settings)
                 .put(handlers::badges::put_org_badge_settings),
+        )
+        .route(
+            "/user/badge-observations",
+            post(handlers::badges::post_badge_observations),
         )
 }
 
@@ -5656,10 +5814,15 @@ mod tests {
     /// The sorted names a local server's dependency tasks should carry:
     /// `names`, plus the workspace feed's commit sweep, which starts whenever
     /// the server has a project materializer directory (both callers give it
-    /// one of their own, so the sweep never reads this user's).
+    /// one of their own, so the sweep never reads this user's), and the
+    /// repository state fetcher, which starts on a single-tenant server with
+    /// a state directory (that same directory, for an in-memory database),
+    /// with the badge periodic merge detector as its consumer.
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
         expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
+        expected.push(task_names::REPOSITORY_FETCHER);
+        expected.push(task_names::BADGE_PERIODIC_MERGE_DETECTOR);
         expected.sort_unstable();
         expected
     }
@@ -5677,11 +5840,14 @@ mod tests {
         };
         config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
-        // Dependency construction spawns two: the executor and the
-        // durable-delivery recovery.
+        // Dependency construction spawns three: the executor, the
+        // durable-delivery recovery and the wait-state backfill
+        // (`crate::wait_state::start_backfill`, which a single-user server
+        // over an in-memory database starts as well).
         assert_eq!(
             server.dependency_tasks.names(),
             expected_dependency_task_names(&[
+                task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::GITHUB_PAUSE_SWEEPER,
@@ -5697,6 +5863,8 @@ mod tests {
                 task_names::HISTORY_RETENTION,
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BUDGET_PAUSE_COORDINATOR,
+                task_names::AREQ_LEDGER_REFRESHER,
+                task_names::USAGE_BINDING_WRITER,
             ]),
             "local Server::new must own exactly these dependency tasks"
         );
@@ -5858,6 +6026,8 @@ mod tests {
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BRANCH_MAINTENANCE,
                 task_names::BUDGET_PAUSE_COORDINATOR,
+                task_names::AREQ_LEDGER_REFRESHER,
+                task_names::USAGE_BINDING_WRITER,
             ]),
             "injected local state must own exactly these dependency tasks"
         );

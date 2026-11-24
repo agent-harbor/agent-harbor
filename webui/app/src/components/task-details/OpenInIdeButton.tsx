@@ -6,6 +6,7 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
 import { EditorMark } from './EditorMark';
+import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { apiClient, type Session, type UserPreferences } from '../../lib/api';
 import {
   DEFAULT_OPEN_IDE_PREFERENCE,
@@ -239,8 +240,9 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
           type="button"
           class={
             variant() === 'icon'
-              ? `inline-flex ${props.small ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded text-muted transition-colors duration-150 hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60`
-              : 'inline-flex items-center gap-1 rounded border border-bdr px-2 py-1 text-xs text-secondary transition-colors duration-200 hover:border-cyan-500/50 hover:text-brand focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400'
+              ? barIconButtonClass({ size: props.small ? 'sm' : 'md' })
+              : // The shared bordered button: one focus ring, no double ring in light.
+                'btn btn-secondary btn-sm'
           }
           title={variant() === 'icon' ? iconTitle() : undefined}
           aria-label={variant() === 'icon' ? iconTitle() : undefined}
@@ -292,7 +294,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
       <Show when={variant() === 'icon' && props.small}>
         <button
           type="button"
-          class="inline-flex h-6 w-3 flex-none items-center justify-center rounded text-muted transition-colors hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+          class={`${barIconButtonClass({ size: 'none', on: editorMenuOpen() })} h-6 w-3`}
           title="The editor Open in IDE opens"
           aria-label="Choose the editor Open in IDE opens"
           aria-haspopup="listbox"
@@ -317,7 +319,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
         </button>
         <Show when={editorMenuOpen()}>
           <div
-            class="absolute left-0 top-full z-50 mt-1 w-44 rounded-lg border border-bdr bg-surface-card py-1 shadow-lg shadow-black/40"
+            class="popup-surface popup-list absolute left-0 top-full z-50 mt-1 w-44"
             role="listbox"
             aria-label="Editor"
             data-testid="open-ide-editor-menu"
@@ -328,7 +330,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
                   type="button"
                   role="option"
                   aria-selected={ideChosen() && selectedIde() === option.id}
-                  class="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-secondary hover:bg-surface-hover hover:text-heading"
+                  class="popup-item justify-between"
                   data-testid={`open-ide-editor-option-${option.id}`}
                   onClick={() => {
                     persistIdePreference(option.id);
@@ -352,36 +354,51 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
         <div
           role="dialog"
           aria-label="Remote IDE instructions"
-          class={`absolute ${props.small ? 'left-0' : 'right-0'} top-8 z-20 w-96 max-w-[calc(100vw-2rem)] rounded border border-bdr bg-surface-card p-3 shadow-xl`}
+          class={`absolute ${props.small ? 'left-0' : 'right-0'} top-full z-50 mt-1 w-96 max-w-[calc(100vw-1rem)] popup-surface p-3`}
           data-testid="open-ide-remote-instructions"
         >
           <div class="mb-2 flex items-center justify-between gap-3">
             <div>
-              <div class="text-xs font-semibold text-heading">Remote workspace</div>
-              <div class="text-[11px] text-muted">{remoteInstructions().host}</div>
+              <div class="text-[13px] font-semibold text-heading">Remote workspace</div>
+              <div class="popup-item-meta">{remoteInstructions().host}</div>
             </div>
+            {/* The popups' and modals' close: a 28 px × icon button (POP-21). */}
             <button
               type="button"
-              class="rounded px-1.5 py-1 text-xs text-muted hover:bg-surface-hover hover:text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+              class={barIconButtonClass()}
+              aria-label="Close"
               onClick={() => setRemoteInstructionsOpen(false)}
             >
-              Close
+              <svg
+                class="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M6 18L18 6M6 6l12 12"
+                />
+              </svg>
             </button>
           </div>
 
-          <div class="space-y-2 text-xs">
+          <div class="space-y-2 text-[13px]">
             <div>
-              <div class="mb-1 text-[11px] uppercase text-muted">SSH</div>
+              <div class="popup-section-label px-0 pt-0">SSH</div>
               <div class="flex items-center gap-2">
                 <code
-                  class="min-w-0 flex-1 overflow-x-auto rounded border border-bdr bg-surface-page px-2 py-1 text-[11px] text-primary"
+                  class="min-w-0 flex-1 overflow-x-auto rounded border border-bdr bg-surface-inset px-2 py-1 font-mono text-xs text-primary"
                   data-testid="open-ide-ssh-command"
                 >
                   {remoteInstructions().sshCommand}
                 </code>
                 <button
                   type="button"
-                  class="rounded border border-bdr px-2 py-1 text-[11px] text-secondary hover:text-brand"
+                  class="btn btn-secondary btn-sm"
                   onClick={() => void handleCopy('ssh', remoteInstructions().sshCommand)}
                   data-testid="copy-ssh-command"
                 >
@@ -391,19 +408,17 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
             </div>
 
             <div>
-              <div class="mb-1 text-[11px] uppercase text-muted">
-                {remoteInstructions().ide.label}
-              </div>
+              <div class="popup-section-label px-0 pt-0">{remoteInstructions().ide.label}</div>
               <div class="flex items-center gap-2">
                 <code
-                  class="min-w-0 flex-1 overflow-x-auto rounded border border-bdr bg-surface-page px-2 py-1 text-[11px] text-primary"
+                  class="min-w-0 flex-1 overflow-x-auto rounded border border-bdr bg-surface-inset px-2 py-1 font-mono text-xs text-primary"
                   data-testid="open-ide-remote-command"
                 >
                   {remoteInstructions().ideCommand}
                 </code>
                 <button
                   type="button"
-                  class="rounded border border-bdr px-2 py-1 text-[11px] text-secondary hover:text-brand"
+                  class="btn btn-secondary btn-sm"
                   onClick={() => void handleCopy('ide', remoteInstructions().ideCommand)}
                   data-testid="copy-remote-ide-command"
                 >
@@ -413,13 +428,13 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
             </div>
 
             <Show when={remoteInstructions().devcontainerName}>
-              <p class="text-[11px] text-muted" data-testid="open-ide-devcontainer-note">
+              <p class="popup-item-meta" data-testid="open-ide-devcontainer-note">
                 Reopen the workspace in devcontainer {remoteInstructions().devcontainerName}.
               </p>
             </Show>
 
             <Show when={copyFeedback()}>
-              <p class="text-[11px] text-brand" data-testid="open-ide-copy-feedback">
+              <p class="text-xs text-brand" data-testid="open-ide-copy-feedback">
                 Copied {copyFeedback() === 'ssh' ? 'SSH command' : 'IDE command'}.
               </p>
             </Show>

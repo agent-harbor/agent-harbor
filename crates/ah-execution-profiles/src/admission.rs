@@ -40,8 +40,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use ah_config_types::execution_profiles::ExecutionProfileBody;
 use ah_domain_types::canonical_json;
 use ah_rest_api_contract::{
-    ContractClosure, ContractGrants, ContractLaunchSlot, ContractRepository, DiagnosticCode,
-    ExecutionContract, FieldDiagnostic, FieldOrigin, PinnedSandboxProfile, PreviewWorkspace,
+    ContractClosure, ContractContraction, ContractGrants, ContractLaunchSlot, ContractPathFocus,
+    ContractRepository, DiagnosticCode, ExecutionContract, FieldDiagnostic, FieldOrigin,
+    PinnedSandboxProfile, PreviewWorkspace,
 };
 use serde_json::{Map, Value, json};
 
@@ -126,6 +127,10 @@ pub struct SealInputs<'a> {
     pub closure_unavailable: Option<String>,
     /// The launch slot a child took from its task's sub-session envelope.
     pub launch_slot: Option<ContractLaunchSlot>,
+    /// The contraction of a session started from a named starting point
+    /// (`specs/Named-Starting-Points.md` § "A contracted session (NSP4)"),
+    /// checked by [`contraction_refusals`] and recorded in the contract.
+    pub contraction: Option<ContractContraction>,
     /// The policy revision ([`policy_revision`]).
     pub policy_revision: String,
 }
@@ -298,6 +303,175 @@ fn admit_closure(
     )
 }
 
+/// The cache backend modes a contraction record may name.
+const CONTRACTION_CACHE_MODES: &[&str] = &["composable", "whole-workspace"];
+
+/// Why a contraction record cannot be sealed (empty when it can): the shape
+/// `specs/Named-Starting-Points.md` § "A contracted session (NSP4)" states.
+///
+/// The remaining and removed repositories are sorted, unique and disjoint;
+/// a reason is present exactly when something is removed; only a composable
+/// record removes artifacts and only a whole-workspace record rebuilds one,
+/// and a record removing repositories names what happens to the
+/// starting point's artifact; and when the contract pins a closure, every
+/// closure repository is one the session keeps (a removed repository is
+/// never materialized for it).
+pub fn contraction_refusals(
+    contraction: &ContractContraction,
+    closure: Option<&ContractClosure>,
+) -> Vec<FieldDiagnostic> {
+    let mut problems = Vec::new();
+    let sorted_unique = |list: &[String]| list.windows(2).all(|pair| pair[0] < pair[1]);
+    if contraction.starting_point.is_empty() || contraction.artifact.is_empty() {
+        problems.push("it names no starting point or no artifact".to_string());
+    }
+    if !CONTRACTION_CACHE_MODES.contains(&contraction.cache_mode.as_str()) {
+        problems.push(format!(
+            "its cache mode {:?} is neither composable nor whole-workspace",
+            contraction.cache_mode
+        ));
+    }
+    if contraction.remaining_repositories.is_empty() {
+        problems.push("it keeps no repository".to_string());
+    }
+    for (what, list) in [
+        (
+            "remaining repositories",
+            &contraction.remaining_repositories,
+        ),
+        ("removed repositories", &contraction.removed_repositories),
+        ("removed artifacts", &contraction.removed_artifacts),
+        ("rebuilt artifacts", &contraction.rebuilt_artifacts),
+    ] {
+        if !sorted_unique(list) {
+            problems.push(format!("its {what} are not sorted and unique"));
+        }
+    }
+    let remaining: BTreeSet<&String> = contraction.remaining_repositories.iter().collect();
+    let both: Vec<&String> = contraction
+        .removed_repositories
+        .iter()
+        .filter(|id| remaining.contains(id))
+        .collect();
+    if !both.is_empty() {
+        problems.push(format!("it both keeps and removes {both:?}"));
+    }
+    let removes = !contraction.removed_repositories.is_empty();
+    match (removes, contraction.reason.as_deref()) {
+        (true, None) | (true, Some("")) => {
+            problems.push("it removes repositories without a reason".to_string());
+        }
+        (false, Some(_)) if contraction.focus.is_none() => {
+            problems.push("it gives a reason but removes nothing".to_string());
+        }
+        _ => {}
+    }
+    let composable = contraction.cache_mode == "composable";
+    if composable && !contraction.rebuilt_artifacts.is_empty() {
+        problems.push("a composable contraction rebuilds no artifact".to_string());
+    }
+    if !composable && !contraction.removed_artifacts.is_empty() {
+        problems.push("a whole-workspace contraction removes no artifact; it rebuilds".to_string());
+    }
+    let touches_artifacts =
+        !contraction.removed_artifacts.is_empty() || !contraction.rebuilt_artifacts.is_empty();
+    let focused = contraction.focus.is_some();
+    if !removes && !focused && touches_artifacts {
+        problems.push("it removes or rebuilds artifacts but no repository".to_string());
+    }
+    if (removes || focused)
+        && !composable
+        && contraction.rebuilt_artifacts != [contraction.artifact.clone()]
+    {
+        problems.push(
+            "a whole-workspace contraction that removes repositories rebuilds exactly the \
+             starting point's artifact"
+                .to_string(),
+        );
+    }
+    if let Some(focus) = &contraction.focus {
+        problems.extend(path_focus_problems(focus, &remaining));
+    }
+    if let Some(closure) = closure {
+        let outside: Vec<&String> = closure
+            .repositories
+            .iter()
+            .map(|repo| &repo.id)
+            .filter(|id| !remaining.contains(id))
+            .collect();
+        if !outside.is_empty() {
+            problems.push(format!(
+                "the contract's closure holds {outside:?}, which the contraction does not keep"
+            ));
+        }
+    }
+    problems
+        .into_iter()
+        .map(|problem| {
+            FieldDiagnostic::error(
+                "(contraction)",
+                DiagnosticCode::InvalidValue,
+                format!(
+                    "the contraction of starting point {} cannot be sealed: {problem}",
+                    contraction.starting_point
+                ),
+                Vec::new(),
+            )
+        })
+        .collect()
+}
+
+/// The isolation a path focus may record: focus-only (NSP-AREQ11).
+const FOCUS_ONLY: &str = "focus-only";
+
+/// Why a contraction's path focus cannot be sealed
+/// (`specs/Named-Starting-Points.md` § "Monorepo path subsets (NSP6)"): its
+/// repository is one the session keeps, its prefixes are sorted, unique paths
+/// inside the repository, and its isolation is `focus-only`. Asking for
+/// enforced isolation over part of a repository is refused with the reason:
+/// version 1 cannot enforce it (NSP-AREQ11).
+fn path_focus_problems(focus: &ContractPathFocus, remaining: &BTreeSet<&String>) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !remaining.contains(&focus.repository) {
+        problems.push(format!(
+            "its path focus is on {}, which the session does not keep",
+            focus.repository
+        ));
+    }
+    if focus.prefixes.is_empty() {
+        problems.push("its path focus names no prefix".to_string());
+    }
+    if !focus.prefixes.windows(2).all(|pair| pair[0] < pair[1]) {
+        problems.push("its path focus prefixes are not sorted and unique".to_string());
+    }
+    let bad: Vec<&String> = focus
+        .prefixes
+        .iter()
+        .filter(|prefix| {
+            prefix.is_empty()
+                || prefix.starts_with('/')
+                || prefix.ends_with('/')
+                || prefix.contains(['\\', '\0'])
+                || prefix.split('/').any(|part| matches!(part, "" | "." | ".." | ".git"))
+        })
+        .collect();
+    if !bad.is_empty() {
+        problems.push(format!(
+            "its path focus prefixes {bad:?} are not paths inside the repository"
+        ));
+    }
+    if focus.isolation != FOCUS_ONLY {
+        problems.push(format!(
+            "its path focus asks for {:?} isolation of part of {}, but a monorepo path subset \
+             is focus-only in version 1 (NSP-AREQ11): the repository's object store holds \
+             every path, so the excluded paths cannot be made unreadable; enforced isolation \
+             applies to whole repositories only",
+            focus.isolation, focus.repository
+        ));
+    }
+    problems
+}
+
 /// Authorize and seal a resolved contract. Refused with every error
 /// diagnostic: the resolution's own, untrusted-layer refusals, an
 /// unresolved workspace or sandbox profile, a closure outside the grant, a
@@ -358,6 +532,10 @@ pub fn seal(
         }
     }
 
+    if let Some(contraction) = &inputs.contraction {
+        errors.extend(contraction_refusals(contraction, closure.as_ref()));
+    }
+
     let fields = match normalized_fields(&body, inputs.workspace) {
         Ok(fields) => fields,
         Err(diagnostic) => {
@@ -386,6 +564,7 @@ pub fn seal(
         grants,
         launch_slot: inputs.launch_slot.clone(),
         llm_policy: contract.sealed_llm_policy(),
+        contraction: inputs.contraction.clone().map(Box::new),
         policy_revision: inputs.policy_revision.clone(),
     };
     canonicalize(sealed).map_err(|diagnostic| vec![diagnostic])
@@ -721,6 +900,7 @@ mod tests {
             },
             launch_slot: None,
             llm_policy: None,
+            contraction: None,
             policy_revision: policy_revision([]),
         };
         let same: ExecutionProfileBody = serde_json::from_value(json!({
@@ -800,5 +980,206 @@ mod tests {
         );
         assert_ne!(policy_revision([a.clone()]), policy_revision([a, b]));
         assert!(policy_revision([]).starts_with("sha256:"));
+    }
+
+    fn contraction(mode: &str, remaining: &[&str], removed: &[&str]) -> ContractContraction {
+        let removes = !removed.is_empty();
+        ContractContraction {
+            starting_point: "trio".into(),
+            artifact: "art-full".into(),
+            cache_mode: mode.into(),
+            remaining_repositories: remaining.iter().map(|s| s.to_string()).collect(),
+            removed_repositories: removed.iter().map(|s| s.to_string()).collect(),
+            removed_artifacts: if removes && mode == "composable" {
+                vec!["art-gamma".into()]
+            } else {
+                Vec::new()
+            },
+            rebuilt_artifacts: if removes && mode == "whole-workspace" {
+                vec!["art-full".into()]
+            } else {
+                Vec::new()
+            },
+            reason: removes.then(|| "not admissible on gamma".to_string()),
+            focus: None,
+        }
+    }
+
+    /// NSP6: a contraction focused on part of a repository is sealed when it
+    /// is focus-only, and refused, naming NSP-AREQ11 and the object store,
+    /// when it asks for enforced isolation; a malformed focus is refused.
+    #[test]
+    fn path_focus_is_sealed_focus_only_and_enforced_is_refused() {
+        let alpha_beta = closure_of(&["alpha", "beta"]);
+        let focused = |mode: &str, isolation: &str, prefixes: &[&str]| {
+            let mut record = contraction(mode, &["alpha", "beta", "gamma"], &[]);
+            record.focus = Some(ContractPathFocus {
+                repository: "alpha".into(),
+                prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
+                isolation: isolation.into(),
+            });
+            if mode == "whole-workspace" {
+                record.rebuilt_artifacts = vec!["art-full".into()];
+            }
+            record
+        };
+        // Negative controls: focus-only records are sealed, and are not empty.
+        for good in [
+            focused("composable", "focus-only", &["packages/a"]),
+            focused("whole-workspace", "focus-only", &["libs", "packages/a"]),
+        ] {
+            assert!(!good.is_empty());
+            let refusals = contraction_refusals(&good, Some(&alpha_beta));
+            assert!(refusals.is_empty(), "{good:?}: {refusals:?}");
+        }
+        let enforced = focused("composable", "enforced", &["packages/a"]);
+        let refusals = contraction_refusals(&enforced, Some(&alpha_beta));
+        assert!(
+            refusals.iter().any(|d| d.is_error()
+                && d.message.contains("NSP-AREQ11")
+                && d.message.contains("object store")),
+            "{refusals:?}"
+        );
+        let mut bad = Vec::new();
+        let mut elsewhere = focused("composable", "focus-only", &["packages/a"]);
+        elsewhere.focus.as_mut().unwrap().repository = "delta".into();
+        bad.push((elsewhere, "does not keep"));
+        bad.push((focused("composable", "focus-only", &[]), "names no prefix"));
+        bad.push((
+            focused("composable", "focus-only", &["packages/b", "packages/a"]),
+            "not sorted",
+        ));
+        for escape in ["../x", "/abs", "a/.git", "a/", "a//b"] {
+            bad.push((
+                focused("composable", "focus-only", &[escape]),
+                "not paths inside",
+            ));
+        }
+        let mut not_rebuilt = focused("whole-workspace", "focus-only", &["packages/a"]);
+        not_rebuilt.rebuilt_artifacts.clear();
+        bad.push((not_rebuilt, "rebuilds exactly"));
+        for (record, needle) in bad {
+            let refusals = contraction_refusals(&record, Some(&alpha_beta));
+            assert!(
+                refusals.iter().any(|d| d.is_error() && d.message.contains(needle)),
+                "{record:?} must be refused with {needle:?}: {refusals:?}"
+            );
+        }
+        // Sealing refuses the enforced record as a whole.
+        let contract = resolve_contract(&LaunchSettings::default());
+        let sealed = seal(
+            &contract,
+            &SealInputs {
+                contraction: Some(enforced),
+                policy_revision: policy_revision([]),
+                ..SealInputs::default()
+            },
+        );
+        assert!(sealed.is_err(), "an enforced path focus is never sealed");
+    }
+
+    fn closure_of(ids: &[&str]) -> ContractClosure {
+        ContractClosure {
+            materializer: "plain-git".into(),
+            snapshot_id: "snap".into(),
+            source_commit: "0".repeat(40),
+            projects: vec!["p".into()],
+            repositories: ids
+                .iter()
+                .map(|id| ContractRepository {
+                    id: id.to_string(),
+                    path: id.to_string(),
+                    commit: "1".repeat(40),
+                    reasons: vec!["requested".into()],
+                })
+                .collect(),
+        }
+    }
+
+    /// NSP4: well-formed contraction records seal and are recorded in the
+    /// contract (the empty one of a full selection included); every
+    /// malformed shape is refused naming what is wrong, and a closure
+    /// repository the contraction removes is refused.
+    #[test]
+    fn contraction_records_are_sealed_or_refused() {
+        let alpha_beta = closure_of(&["alpha", "beta"]);
+        for good in [
+            contraction("composable", &["alpha", "beta"], &["gamma"]),
+            contraction("whole-workspace", &["alpha", "beta"], &["gamma"]),
+            contraction("composable", &["alpha", "beta", "gamma"], &[]),
+        ] {
+            assert!(
+                contraction_refusals(&good, Some(&alpha_beta)).is_empty(),
+                "{good:?}: {:?}",
+                contraction_refusals(&good, Some(&alpha_beta))
+            );
+        }
+        let empty = contraction("whole-workspace", &["alpha", "beta"], &[]);
+        assert!(empty.is_empty());
+        assert!(!contraction("composable", &["alpha"], &["beta"]).is_empty());
+
+        let mut bad = Vec::new();
+        let mut no_reason = contraction("composable", &["alpha", "beta"], &["gamma"]);
+        no_reason.reason = None;
+        bad.push((no_reason, "without a reason"));
+        let mut idle_reason = contraction("composable", &["alpha", "beta"], &[]);
+        idle_reason.reason = Some("why".into());
+        bad.push((idle_reason, "removes nothing"));
+        bad.push((
+            contraction("composable", &["alpha", "gamma"], &["gamma"]),
+            "both keeps and removes",
+        ));
+        bad.push((
+            contraction("composable", &["beta", "alpha"], &["gamma"]),
+            "not sorted",
+        ));
+        let mut rebuilt_composable = contraction("composable", &["alpha", "beta"], &["gamma"]);
+        rebuilt_composable.rebuilt_artifacts = vec!["art-full".into()];
+        bad.push((rebuilt_composable, "rebuilds no artifact"));
+        let mut wrong_rebuild = contraction("whole-workspace", &["alpha", "beta"], &["gamma"]);
+        wrong_rebuild.rebuilt_artifacts = vec!["art-other".into()];
+        bad.push((wrong_rebuild, "rebuilds exactly"));
+        bad.push((contraction("cargo", &["alpha"], &[]), "neither composable"));
+        bad.push((contraction("composable", &[], &[]), "keeps no repository"));
+        bad.push((
+            contraction("composable", &["alpha"], &["beta", "gamma"]),
+            "does not keep",
+        ));
+        for (record, needle) in bad {
+            let refusals = contraction_refusals(&record, Some(&alpha_beta));
+            assert!(
+                refusals.iter().any(|d| d.is_error()
+                    && d.code == DiagnosticCode::InvalidValue
+                    && d.message.contains(needle)),
+                "{record:?} must be refused with {needle:?}: {refusals:?}"
+            );
+        }
+
+        // Sealed: the record is in the contract, and part of its digest.
+        let contract = resolve_contract(&LaunchSettings::default());
+        let full = contraction("composable", &["alpha", "beta", "gamma"], &[]);
+        let contracted = contraction("composable", &["alpha", "beta"], &["gamma"]);
+        let seal_with = |record: Option<ContractContraction>| {
+            seal(
+                &contract,
+                &SealInputs {
+                    contraction: record,
+                    policy_revision: policy_revision([]),
+                    ..SealInputs::default()
+                },
+            )
+        };
+        let sealed = seal_with(Some(contracted.clone())).expect("sealed");
+        assert_eq!(sealed.contract.contraction.as_deref(), Some(&contracted));
+        assert!(sealed.canonical_json.contains("\"removedRepositories\":[\"gamma\"]"));
+        let sealed_full = seal_with(Some(full.clone())).expect("sealed");
+        assert_eq!(sealed_full.contract.contraction.as_deref(), Some(&full));
+        assert_ne!(sealed.digest, sealed_full.digest);
+        let none = seal_with(None).expect("sealed");
+        assert_eq!(none.contract.contraction, None);
+        assert!(!none.canonical_json.contains("contraction"));
+        let mut broken = contracted;
+        broken.reason = None;
+        assert!(seal_with(Some(broken)).is_err());
     }
 }

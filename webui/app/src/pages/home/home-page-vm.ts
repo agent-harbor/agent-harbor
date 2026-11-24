@@ -15,15 +15,17 @@ import { createStore, reconcile } from 'solid-js/store';
 import type { LaunchOptions } from '../../components/task-feed/draft/LaunchOptionsModal';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
-import { DASHBOARD_PATH, DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
+import { treeSearchCompletions } from '../../components/sidebar/tree-search';
+import { DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
 import type { HomeServices } from './services';
 import { HomeNotFoundError, HomeProblemError } from './types';
+import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import type { Conversation, SendTo, Turn } from './types';
 
-export const SEND_TO_CHOICES: { value: SendTo; label: string }[] = [
-  { value: 'auto', label: 'Auto (the router decides)' },
-  { value: 'manager', label: 'Manager conversation' },
+export const SEND_TO_CHOICES: { value: SendTo; label: string; short?: string }[] = [
+  { value: 'auto', label: 'Auto (the router decides)', short: 'Auto' },
+  { value: 'manager', label: 'Manager conversation', short: 'Manager' },
   { value: 'web-chat', label: 'Web chat' },
   { value: 'coding-task', label: 'Coding task' },
 ];
@@ -42,7 +44,11 @@ function settleRefusal(error: unknown): string | undefined {
 
 export function createHomePageVM(
   services: HomeServices,
-  params: { conversationId: () => string | undefined },
+  params: {
+    conversationId: () => string | undefined;
+    /** The sidebar maximized at first (a story's starting point). */
+    expanded?: 'left' | 'right' | null;
+  },
 ) {
   const { api } = services;
 
@@ -64,7 +70,7 @@ export function createHomePageVM(
   // the changes sidebar its files column.
   const [treeVisible, setTreeVisible] = createSignal(true);
   const [changesVisible, setChangesVisible] = createSignal(true);
-  const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(null);
+  const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(params.expanded ?? null);
   const layout = () =>
     new TaskDetailsLayoutVM({
       initialTaskListVisible: treeVisible(),
@@ -78,7 +84,6 @@ export function createHomePageVM(
       return id ? { kind: 'conversation', id } : { kind: 'new' };
     },
     fullWidth: () => fullWidth() === 'left',
-    toggleFullWidth: () => setFullWidth(e => (e === 'left' ? null : 'left')),
   });
 
   /** The Send to choice made in the dialog; `undefined` until one is made. */
@@ -245,7 +250,18 @@ export function createHomePageVM(
     }
   };
 
+  /**
+   * The top bar search's completions (the task page's box, WHOME-AREQ7): the
+   * Manager conversations and the sessions whose titles hold every word of
+   * the query, read through the page's API, conversations first.
+   */
+  const searchCompletions = (query: string): Promise<SearchCompletion[]> =>
+    treeSearchCompletions(services.api, query);
+
   return {
+    /** The top bar search: its completions, and opening one (its page). */
+    searchCompletions,
+    openSearchCompletion: (completion: SearchCompletion) => services.navigate(completion.id),
     /** The left sidebar, the same as the task page's. */
     sidebar,
     error: () => actionError() ?? conversationError(),
@@ -295,18 +311,11 @@ export function createHomePageVM(
 
     /**
      * The sidebar shown at the full width (WHOME-AREQ3, the operator's design
-     * of 2026-11-18): widening a sidebar reflows it into cards.
+     * of 2026-11-18): widening a sidebar reflows it into cards. The top bar's
+     * toggles maximize and restore it on a double click (or Shift+Enter).
      */
     fullWidth,
     setFullWidth,
-    /** The sidebar's full-width button: widen the sidebar, or narrow it back. */
-    openFullScreen: sidebar.toggleFullWidth,
-    toggleChangesFullScreen: () => setFullWidth(e => (e === 'right' ? null : 'right')),
-    /** The existing dashboard page (`/dashboard`), told where to return to. */
-    openDashboard: () => {
-      const id = params.conversationId();
-      services.navigate(DASHBOARD_PATH, { fullScreenFrom: id ? conversationPath(id) : HOME_PATH });
-    },
     newConversation: () => services.navigate(HOME_PATH),
     openConversation: (id: string) => services.navigate(conversationPath(id)),
     openSession: (id: string) => services.navigate(`/tasks/${encodeURIComponent(id)}`),

@@ -5807,6 +5807,7 @@ pub fn create_sandbox_from_args(
         )?
         .hidden,
         &[],
+        &[],
         acquire_delegated_cgroup_root()?,
         SandboxMode::Dynamic,
         None,
@@ -5853,6 +5854,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     ipc_endpoint_dirs: &[PathBuf],
     data_source_hidden: &[PathBuf],
     data_source_read_only: &[PathBuf],
+    blacklist: &[PathBuf],
     delegated_cgroup_root: PathBuf,
     mode: SandboxMode,
     agent_harbor_daemon_dir: Option<&Path>,
@@ -5884,7 +5886,10 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         // static posture (`--sandbox-mode static`), and then live with a
         // sealed `$HOME`.
         static_mode: mode == SandboxMode::Static,
-        blacklist: &[],
+        // `ah agent start --blacklist`, a REST task's `blacklist-paths`. Hidden
+        // in the static posture only, which the launcher requires for it
+        // (`agent::start::sandbox_path_classes_problem`).
+        blacklist,
         ipc_endpoint_dirs,
         data_source_hidden,
         data_source_read_only,
@@ -11497,6 +11502,130 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    mod library_logs {
+        //! MACSB-AREQ3 (`specs/Sandboxing/Local-Sandboxing-on-macOS.md`):
+        //! `~/Library/Logs` stays readable and writable in the macOS default
+        //! sandbox, Agent Harbor's own logs there included.
+        use super::*;
+        use crate::test_env::{EnvSnapshot, TestUserProfile};
+
+        /// The profile `configure_macos_launcher` builds (the base of `ah
+        /// sandbox`'s approach 2 and of `ah <agent>`), with Agent Harbor's
+        /// hidden set denied as both arms deny it, lets the workload read
+        /// `agent-harbor.log`, append to it, create another log and a log
+        /// directory under `~/Library/Logs`; and neither hidden set names a
+        /// path there. Enforced by the kernel: the command runs under the
+        /// profile through `sandbox-exec`.
+        ///
+        /// The home is made beside this test binary, outside every location
+        /// the profile grants writes to on its own (`/tmp`, `/var/folders`,
+        /// `/dev`, the workspace), and the command also tries to write a
+        /// sibling of `Logs`: that write must fail, so the logs are writable
+        /// by their own grant, not by an accident of where the home is.
+        ///
+        /// Ablation: drop the `~/Library/Logs` allowance from
+        /// `configure_macos_launcher` and the append fails (exit 11).
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[test]
+        #[serial_test::serial(env)]
+        fn the_default_profile_keeps_library_logs_read_write() {
+            let _env = EnvSnapshot::take();
+            let _profile = TestUserProfile::enter();
+            let beside_binary = std::env::current_exe()
+                .expect("test binary path")
+                .parent()
+                .expect("test binary directory")
+                .to_path_buf();
+            let home_root = tempfile::Builder::new()
+                .prefix("ah-library-logs-home-")
+                .tempdir_in(&beside_binary)
+                .expect("home beside the test binary");
+            let home = home_root.path().canonicalize().expect("canonical home");
+            for granted in [
+                "/tmp",
+                "/private/tmp",
+                "/var/folders",
+                "/private/var/folders",
+            ] {
+                assert!(
+                    !home.starts_with(granted),
+                    "the home {} is under {granted}, which the profile grants anyway",
+                    home.display()
+                );
+            }
+            let logs = home.join("Library").join("Logs");
+            let sibling = home.join("Library").join("Preferences");
+            std::fs::create_dir_all(&logs).expect("create Library/Logs");
+            std::fs::create_dir_all(&sibling).expect("create Library/Preferences");
+            std::fs::write(logs.join("agent-harbor.log"), "before\n").expect("seed the log");
+            let workspace = tempfile::tempdir().expect("workspace");
+            let workspace = workspace.path().canonicalize().expect("canonical workspace");
+            std::env::set_var("HOME", &home);
+
+            let hidden_by_ah_sandbox =
+                ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths();
+            let hidden_by_ah_agent = agent_harbor_hidden_state_paths(&[]);
+            for path in hidden_by_ah_sandbox.iter().chain(&hidden_by_ah_agent) {
+                assert!(
+                    !path.starts_with(&logs) && !logs.starts_with(path),
+                    "the hidden set names {}, which covers or is inside {}",
+                    path.display(),
+                    logs.display()
+                );
+            }
+
+            let script = r#"logs="$0"; other="$1"
+cat "$logs/agent-harbor.log" >/dev/null || exit 10
+printf 'appended\n' >> "$logs/agent-harbor.log" || exit 11
+printf 'nested\n' > "$logs/nested-ah.log" || exit 12
+mkdir -p "$logs/agent-harbor/worktree" || exit 13
+if printf x > "$other/probe" 2>/dev/null; then exit 20; fi
+exit 0"#;
+            let mut config = configure_macos_launcher(
+                vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    script.to_owned(),
+                    logs.to_string_lossy().into_owned(),
+                    sibling.to_string_lossy().into_owned(),
+                ],
+                false,
+                Some(&workspace),
+                None,
+                &[],
+                ah_macos_launcher::MmapExecPolicy::Allow,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+            for path in hidden_by_ah_sandbox.iter().chain(&hidden_by_ah_agent) {
+                config = config.deny_read(path.to_string_lossy().into_owned());
+            }
+            let output = ah_macos_launcher::stand_in_command(config)
+                .expect("the sandboxed command")
+                .output()
+                .expect("run the sandboxed command");
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "the sandboxed command failed (10 read, 11 append, 12 create, 13 mkdir, \
+                 20 the control write outside Logs succeeded); stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(logs.join("agent-harbor.log")).expect("read the log"),
+                "before\nappended\n"
+            );
+            assert!(logs.join("nested-ah.log").is_file());
+            assert!(logs.join("agent-harbor").join("worktree").is_dir());
+            assert!(!sibling.join("probe").exists());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn create_exec_stub(dir: &Path, name: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
@@ -12016,6 +12145,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
             cgroup_root,
             SandboxMode::Dynamic,
             Some(&start_root),
@@ -12027,5 +12157,53 @@ mod tests {
         // owner created: it is never replaced.
         initialize_connector_proposal_dir(Some(&run_root)).expect("again");
         assert_eq!(assert_proposal_dir(&run_root, "a later launch"), first);
+    }
+
+    /// `ah agent start`'s sandbox (a REST task's `blacklist-paths` and `ro-paths`
+    /// through `--blacklist` / `--mount-ro`) is built hiding the blacklisted
+    /// paths and binding the read-only ones read-only. Before, the builder
+    /// passed an empty blacklist whatever it was given, so a task's hidden
+    /// paths stayed readable. What the mounts then do is
+    /// `sandbox-core`'s `carve_outs_under_a_hidden_root_keep_their_class_and_hide_their_siblings`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agent_start_builds_its_sandbox_with_the_blacklist_and_the_read_only_paths() {
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let cgroup_root = scratch.path().join("cgroup");
+        let workspace = scratch.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let hidden = scratch.path().join("traces");
+        let own = hidden.join("own");
+        let sandbox = create_sandbox_from_args_with_cgroup_root(
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            &[],
+            Some(&workspace),
+            &[],
+            &[],
+            std::slice::from_ref(&own),
+            std::slice::from_ref(&hidden),
+            cgroup_root,
+            SandboxMode::Static,
+            Some(&scratch.path().join("state")),
+        )
+        .expect("ah agent start builds its sandbox");
+        let fs = sandbox.filesystem_config().expect("a filesystem configuration");
+        let text = |p: &std::path::Path| p.to_string_lossy().to_string();
+        assert!(fs.static_mode, "the static posture, the one that hides");
+        assert_eq!(
+            fs.blacklist_paths,
+            vec![text(&hidden)],
+            "the blacklist reaches the sandbox"
+        );
+        assert!(
+            fs.readonly_bind_mounts.contains(&(text(&own), text(&own))),
+            "the read-only path is bound read-only onto itself: {:?}",
+            fs.readonly_bind_mounts
+        );
     }
 }

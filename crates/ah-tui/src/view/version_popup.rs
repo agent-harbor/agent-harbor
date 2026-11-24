@@ -50,8 +50,9 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// One row as a line `width` columns wide. A figure keeps its value whole
-/// when it fits, cutting its label first.
-fn row_line(row: &VersionRow, width: usize, theme: &Theme) -> Line<'static> {
+/// when it fits, cutting its label first. The account popup draws its rows
+/// the same way ([`crate::view::account_popup`]).
+pub(crate) fn row_line(row: &VersionRow, width: usize, theme: &Theme) -> Line<'static> {
     match row {
         VersionRow::Heading(label) => Line::from(Span::styled(
             cut(label, width),

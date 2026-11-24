@@ -12,7 +12,6 @@
     "routes/(app)/scheduled-tasks/index.tsx",
     "routes/(app)/settings.tsx",
     "routes/(app)/shared/[id].tsx",
-    "routes/(app)/traffic/[id].tsx",
     "routes/admin/audit.tsx",
     "routes/admin/customers/[orgId].tsx",
     "routes/admin/customers/index.tsx",

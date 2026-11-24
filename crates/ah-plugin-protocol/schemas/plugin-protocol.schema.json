@@ -87,6 +87,18 @@
       "then": { "properties": { "params": { "$ref": "#/$defs/SlotUpsertParams" } } }
     },
     {
+      "if": { "properties": { "method": { "const": "plugin/options" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PluginOptionsParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "sessions/query" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SessionsQueryParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "sessions/result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SessionsResultParams" } } }
+    },
+    {
       "if": { "properties": { "method": { "const": "service/invoke" } }, "required": ["method"] },
       "then": { "properties": { "params": { "$ref": "#/$defs/ServiceInvokeParams" } } }
     },
@@ -128,6 +140,11 @@
         },
         "consumes": { "type": "array" },
         "provides": { "type": "array" },
+        "options": {
+          "description": "Protocol 1.2: the plugin's settings (specs/Plugin-Framework.md, Plugin Options), each declared with the fields of an Extension's [[options]]. The host passes the resolved values to the plugin as ctx.options.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/PluginOption" }
+        },
         "capabilities": { "type": "object" }
       },
       "additionalProperties": true
@@ -490,6 +507,80 @@
         "visible": { "type": "boolean" },
         "forms": { "type": "array", "items": { "$ref": "#/$defs/SlotForm" } },
         "action": { "$ref": "#/$defs/SlotAction" }
+      },
+      "additionalProperties": true
+    },
+    "PluginOption": {
+      "type": "object",
+      "description": "Protocol 1.2: one declared plugin option. type is string, bool, int, enum, duration or json (secret-ref is refused at install: a plugin reads credentials through the secrets capability); enum lists an enum option's values; schema is a json option's JSON Schema (draft 2020-12); default is a valid value of the type. Install-time validation, not this schema, enforces those rules, so a later minor can add a type without making this schema reject it. Values are configured as extensions.<name>.options.<key>.",
+      "properties": {
+        "key": { "type": "string" },
+        "type": { "type": "string" },
+        "label": { "type": "string" },
+        "description": { "type": "string" },
+        "default": {},
+        "enum": { "type": "array", "items": { "type": "string" } },
+        "required": { "type": "boolean" },
+        "schema": {}
+      },
+      "additionalProperties": true
+    },
+    "PluginOptionsParams": {
+      "type": "object",
+      "description": "Protocol 1.2, Core -> Host: the configured option values of one plugin for one tenant changed after a configuration reload. options holds the values of extensions.<name>.options.<key> for that tenant (an empty object when none is set); the host checks them against the plugin's declared options, fills in defaults and calls the plugin's onOptionsChanged handler without restarting its worker. A host of an older minor drops it as an unknown method.",
+      "required": ["plugin", "tenant", "options"],
+      "properties": {
+        "plugin": { "type": "string" },
+        "tenant": { "type": "string" },
+        "options": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
+    "SessionsQueryParams": {
+      "type": "object",
+      "description": "Protocol 1.3, Host -> Core: a plugin granted the sessions.read capability (its manifest's capabilities.sessions contains \"read\") asks for the sessions of the tenant it runs for, which the envelope's routing tag names; a shared-tier envelope is refused. requestId is chosen by the host and echoed by the sessions/result reply. status, when present, keeps only the sessions in that status (a session status word). Read-only: no write method exists and no session content is returned. A core of an older minor drops it as an unknown method, and the host then answers the plugin itself with error code unavailable.",
+      "required": ["requestId", "plugin"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "status": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "PluginSession": {
+      "type": "object",
+      "description": "Protocol 1.3: one session as sessions.read shows it: its full id, the operator's one-line description, its status word, whether it awaits input, when its record last changed (RFC 3339) and the host its workspace runs on. Never its prompt, events, logs or other content.",
+      "required": ["id", "status", "awaitingInput", "updatedAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "description": { "type": "string" },
+        "status": { "type": "string" },
+        "awaitingInput": { "type": "boolean" },
+        "updatedAt": { "type": "string" },
+        "host": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SessionsQueryError": {
+      "type": "object",
+      "description": "Protocol 1.3: why a sessions/query was refused or failed. code is not-granted, shared-tier, invalid, unavailable or failed; a later minor may add codes, which a reader treats as failed, so this definition does not enumerate them.",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SessionsResultParams": {
+      "type": "object",
+      "description": "Protocol 1.3, Core -> Host: the answer to one sessions/query, echoing its requestId and plugin. Exactly one of sessions (the tenant's matching sessions, most recently updated first, at most 1000, truncated set when more matched) and error is set.",
+      "required": ["requestId", "plugin"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "sessions": { "type": "array", "items": { "$ref": "#/$defs/PluginSession" } },
+        "truncated": { "type": "boolean" },
+        "error": { "$ref": "#/$defs/SessionsQueryError" }
       },
       "additionalProperties": true
     },

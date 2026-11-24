@@ -89,7 +89,9 @@ The session viewer's status row shows one clickable chip per configured tool, wi
 from the live keymap ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md),
 widget `tools`). _Why_: with no second pane in the window, the status row is where the
 tools are discovered. _Observed_: with only `terminal` and `editor` configured the row
-shows `Ctrl+6: t Shell  e Editor`, and a click on a chip does what its key does.
+shows `t Shell  e Editor` among its contextual shortcuts, the leader named once by the caption
+at the row's right end (SVSB-AREQ14), and a click on a chip does what its key does, without the
+leader.
 
 The tools:
 
@@ -163,6 +165,77 @@ working directory set to the workspace. The keys follow the standard precedence
 ([Configuration.md](Configuration.md)). `tui-user-shell`, which named the command of the
 former left pane, is read as a deprecated alias of `workspace-tools.terminal` and reported
 as such by `ah config`.
+
+<a id="home-the-conversation-layout"></a>
+
+### Home: the Conversation Layout
+
+Decided (operator, 2026-11-18: "So far, I'm describing the WebUI, but the TUI
+can have a similar organization as well."; 2026-11-19: "The TUI and WebUI should
+use consistent workflows and terminology, so feel free to align the design of the
+TUI to the latest changes to the WebUI."). The TUI mirrors the WebUI's home
+([WebUI-PRD.md → Home: the Conversation Page](WebUI-PRD.md#home-the-conversation-page),
+`WHOME-AREQ1`..`WHOME-AREQ6`), which owns the layout's requirements; this
+section says only where the TUI differs.
+
+- **Opens on a new conversation.** `ah tui` opens on the conversation layout:
+  the tree pane on the left (the tree of live work of
+  [TUI-Dashboard-MVP.md → R12](TUI-Dashboard-MVP.md#r12-tree-view-of-live-work--proposed-2026-10-23),
+  with Manager conversations at the top as
+  [R13](TUI-Dashboard-MVP.md#r13-conversations-and-active-branches-head-the-tree-decided-2026-11-18-and-2026-11-19)
+  orders it), the Manager conversation in the Agent Activity view in the
+  centre, and the changes pane on the right.
+- **Maximizing is not the dashboard.** Maximizing the tree pane
+  (`keys:toggle-sidebar-fullscreen`) reflows its rows into a card grid, as the
+  WebUI's maximized sidebar does (WHOME-AREQ3). The existing TUI dashboard, the
+  card grid of [Simplified Task-Centric Layout](#simplified-task-centric-layout)
+  with its managers row and filters, stays a screen of its own, opened by
+  `keys:open-dashboard` as the WebUI's hamburger menu opens `/dashboard`
+  (WHOME-AREQ1).
+- **Narrow terminals.** Below 120 columns the tree and changes panes are
+  overlays over the conversation instead of columns: the tree through
+  `keys:toggle-sidebar-fullscreen`, the changes pane through `keys:toggle-changes-pane`;
+  below 80 columns only one pane shows at a time.
+- **Input.** The input is the Task Entry component in its conversation layout
+  ([Task-Entry-TUI-PRD.md → 2.6](Task-Entry-TUI-PRD.md#26-conversation-layout-new-conversation)):
+  no repository, branch or agent chips; `≡ OPTIONS` (or
+  `keys:show-launch-options`) opens the [Advanced Task Launch Options
+  Modal](#advanced-task-launch-options-modal) with its **Send to** choice, and
+  the router runs as in the WebUI.
+- **Actions are keys.** Edit, Approve, Reject and Comment on a proposed AREQ,
+  as on the WebUI's cards (RS-AREQ11), and settle a conversation, are keys in
+  the changes pane and the tree
+  ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md), the **Conversations
+  and AREQs** group, which owns the key assignments). Editing is inline: the
+  AREQ's text opens in the Task Entry text area, and the configured editor on
+  `Ctrl+X Ctrl+E`. There is no separate reword step (operator decision,
+  2026-11-21, Q6: "AREQ editing in the TUI is inline, like the WebUI
+  (RS-AREQ11): no Reword dialog/key"; see
+  [Task-Details-Review-Sidebar.md → RS-AREQ11](Task-Details-Review-Sidebar.md#rs-areq11-reword-in-place-approve-with-one-click)).
+- **Same names.** The changes pane's tabs are Requirements, Specs,
+  Implementation Details, Tests and Code (RS-AREQ9); feedback requests are
+  Questions in the conversation, not in the pane (RS-AREQ12).
+- **No terminal emulator inside a pane.** A session's live TUI opens in its own
+  multiplexer window, as today; the centre pane shows the Activity view only.
+
+#### Operator decisions of 2026-11-21 (session viewer status row)
+
+The session viewer's status row
+([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md), which owns
+the details) follows three operator decisions of 2026-11-21:
+
+- **Q1.** "TUI inbox bell opens an inbox list. Today the bell in the TUI
+  status row jumps to the next item. Make it open a list of the inbox items
+  (what needs the operator: questions, approvals, feedback requests), as the
+  WebUI bell popup does: navigate with arrows, Enter goes to the item, Esc
+  closes. Prev/Next (`⌥[` / `⌥]` equivalents) keep jumping item by item."
+- **Q2.** "\"Switch to AH TUI\" is hidden in the native live recorder
+  (SVSB-AREQ4 stands). Remove the affordance from the recorder's status row
+  only; the Agent Activity view and the post-record viewer keep it. It stays
+  reachable through the leader key and the command palette."
+- **Q3.** "New conversation key in the TUI is `n` only. Replace `Ctrl+N` with
+  `n` where the spec says `n` (no text field focused)." `Ctrl+N` (and
+  `Cmd+N`) remain the dashboard's Create New Draft Task.
 
 ### Simplified Task-Centric Layout
 
@@ -447,6 +520,11 @@ The settings dialog provides comprehensive configuration management through a ta
 #### Tabbed Interface Structure
 
 The settings dialog uses tabs to organize configuration options:
+
+☐ Amended (operator, 2026-11-23): the dialog gains a **GUI styles** tab,
+always at user scope: the default GUI style, the Executive trigger and
+budget, the GUI style rules, and each style's collapsing behaviour with
+Reset ([Executive-Turn-Summary.md → ETS-AREQ15, ETS-AREQ16](Executive-Turn-Summary.md#ets-areq15-the-gui-style-settings-are-personal-configuration)).
 
 ##### 1. General Options Tab
 

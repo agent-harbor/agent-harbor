@@ -156,10 +156,8 @@ collect_packages() {
     local name
     case "$basename" in
     agent-harbor-fs_*) name="agent-harbor-fs.deb (amd64)" ;;
-    agent-harbor-cli_*) name="agent-harbor-cli.deb (amd64)" ;;
+    agent-harbor-ai-tools_*) name="agent-harbor-ai-tools.deb (amd64)" ;;
     agent-harbor_*) name="agent-harbor.deb (amd64)" ;;
-    agent-harbor-gui_*amd64*) name="agent-harbor-gui.deb (amd64)" ;;
-    agent-harbor-gui_*arm64*) name="agent-harbor-gui.deb (arm64)" ;;
     *) name="$basename" ;;
     esac
 
@@ -178,10 +176,8 @@ collect_packages() {
     local name
     case "$basename" in
     agent-harbor-fs-*) name="agent-harbor-fs.rpm (x86_64)" ;;
-    agent-harbor-cli-*) name="agent-harbor-cli.rpm (x86_64)" ;;
+    agent-harbor-ai-tools-*) name="agent-harbor-ai-tools.rpm (x86_64)" ;;
     agent-harbor-[0-9]*) name="agent-harbor.rpm (x86_64)" ;;
-    agent-harbor-gui-*x86_64*) name="agent-harbor-gui.rpm (x86_64)" ;;
-    agent-harbor-gui-*aarch64*) name="agent-harbor-gui.rpm (aarch64)" ;;
     *) name="$basename" ;;
     esac
 
@@ -198,7 +194,6 @@ collect_packages() {
 
     local name
     case "$basename" in
-    agent-harbor-*x86_64*) name="agent-harbor.AppImage (x86_64)" ;;
     agent-harbor-gui-*x64*) name="agent-harbor-gui.AppImage (x64)" ;;
     agent-harbor-gui-*arm64*) name="agent-harbor-gui.AppImage (arm64)" ;;
     # electron-builder's own names: only the arm64 image carries its arch.

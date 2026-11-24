@@ -150,7 +150,8 @@ pub async fn apply_delta_remote(
         delta: delta.clone(),
     };
 
-    let client = reqwest::Client::new();
+    // Trusts the CA the environment's catalog entry names (`ca_cert_file`).
+    let client = ah_rest_client::trust::client_builder(&endpoint).build()?;
     let response = client.post(&endpoint).json(&request_body).send().await?;
 
     let status = response.status();

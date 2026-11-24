@@ -1,0 +1,161 @@
+#+TITLE: Linux interpose runs only over a FUSE branch view, so it cannot run in an unprivileged container
+
+* Issue
+  :PROPERTIES:
+  :status: open (D5 (a) approved and applied to the spec; mirroring fix landed on agents; FUSE probe, execveat and static-exec refusal remain, WA3e)
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor =agents= @ =9ee44eadc44= (citations re-checked there); reproduced with binaries from a local debug build of 2026-11-15 (=ah 0.6.17-dev=). The shim, the AgentHarborFS daemon and the interpose supervisor have had no Linux-relevant commits on =agents= since 2026-11-14.
+  :area: =crates/ah-fs-snapshots-daemon/src/interpose_manager.rs= (daemon launch); =crates/agentharborfs-interpose-shim/src/unix/mod.rs= (exec, declined opens, static binaries); =specs/AgentHarborFS/AgentHarborFS-Persistence.md= § The interpose transport
+  :severity: high. =--fs-snapshots agentharborfs-interpose= fails in a container without =/dev/fuse=, and the only mode that runs there reaches the baseline.
+  :END:
+
+* Observed
+
+** The code follows the 2026-10-14 text
+
+  - =interpose_manager.rs:652-654=: =branch_view_root()= is
+    =cfg!(target_os = "linux").then(|| branch_view_root_of(&self.backstore_root))=,
+    with no probe, flag or setting.
+  - =interpose_manager.rs:1177-1201=: with a branch view root, the
+    supervisor launches =agentharborfs-daemon … --backstore-mode Persistent
+    --backstore-root … --branch-view <dir>=. The =HostFs= arm without a view
+    (=:1196-1201=) runs only on macOS.
+  - =crates/agentharborfs-daemon/src/bin/agentharborfs-daemon.rs:121-128=:
+    the daemon mounts a view only with =--branch-view=; =:179-210= exit if
+    that mount fails ("Refusing to start: cannot mount the branch view").
+  - =crates/ah-fs-snapshots/src/agentharborfs.rs:388-406=
+    (=set_interpose_roots_env=) and =:6884-6895= (=exec_root_for_branch=).
+  - Shim (=unix/mod.rs= at =9ee44eadc44=): declined opens of a store-backed
+    session go to the branch view (=send_fd_open_request=, =:3505-3538=);
+    =exec= without staging goes through it (=backstore_exec_path=,
+    =exec_target=, =:4647-4677=).
+  - =crates/agentharborfs-e2e-tests/src/lib.rs:418-426=: the =Persistent=
+    cases are skipped without =/dev/fuse=. The =HostFs= and =InMemory= cases
+    run without FUSE, most accept failure (=:766-770=), and none checked the
+    host workspace afterwards.
+
+** Reproduction: =ah= in an unprivileged container
+
+  =mcr.microsoft.com/devcontainers/base:ubuntu=, no =/dev/fuse=, no added
+  capability (=CapEff 00000000a80425fb=), Docker's default seccomp
+  (=Seccomp: 2=); =ah branch create --fs-snapshots agentharborfs-interpose=
+  against an =ah-fs-snapshots-daemon= in the same container:
+
+  #+begin_example
+  Error: … Provider 'agentharborfs-interpose' failed to prepare isolated working-copy mode:
+    … failed to launch AgentHarborFS interpose daemon via supervisor: Daemon error: daemon did not become ready within 5s
+  agentharborfs-daemon.log: ERROR fuser::mnt::fuse_pure: … /dev/fuse not found. Try 'modprobe fuse'
+  #+end_example
+
+  In the same container, the daemon without =--branch-view= and the shim
+  through =LD_PRELOAD= isolated file content (=sh=, =python3=, =git
+  commit=, exec of a branch-created script), but =rm=, =mv=, =mkdir= and a
+  static busybox write reached the host workspace. The namespace leaks are
+  the split-out issue; the static binary is item 3 below.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS.md:48=: "*Interpose Mode (optional,
+    zero-overhead data path)*: For selected processes, AgentHarborFS may run
+    without a visible mount by using *API interposition*".
+  - =AgentHarborFS.md:50= and =AgentHarborFS-Control-Messages.md:35=: when
+    forwarding is declined for one open, the shim "falls back to the
+    mounted volume (KBP) for that file only". This assumes a mount.
+  - =AgentHarborFS.md:151-158= (Critical Requirements 2), =:160=
+    (requirement 3) and =:164= ("Read-only baseline").
+  - =AgentHarborFS-Persistence.md:205-218= (status =proposed=, "operator
+    ruling, 2026-10-14", =:175=), items 2 to 4: what the shim does not
+    reach "reaches the core through that mount"; =exec= "Resolved through
+    the branch view"; for static binaries "what remains unhooked goes
+    through the branch view". Order of work step 1 (=:247-250=) couples
+    blob-served opens with binding the branch view.
+  - The options draft this replaced (=2d27daf4ff1=) named the cost: "the
+    Linux sandbox needs FUSE".
+
+* Evidence
+  Read from the code at =9ee44eadc44= (the file and line citations under
+  =* Observed=), and the operator decision under =* Decision=. Inferred
+  from reading, not from a run: which platforms reach each path.
+
+* Related
+
+  - [[file:2026-11-21-the-interpose-shim-repeats-namespace-operations-on-the-baseline-without-a-branch-view.org]]
+  - [[file:2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org]]
+  - [[file:2026-10-12-fuse-mounts-are-impossible-inside-the-systemd-runners-sandbox.md]]
+  - =specs/Static-Binary-Command-Interception.md= § Hybrid mode
+
+* Summary
+
+  The operator, 2026-11-21: "Hrm, are you sure the interpose mode doesn't
+  run? It should not have a dependency on FUSE". Interpose is userspace
+  hooks in the involved processes that send operations to a locally
+  running AgentHarborFS daemon, the same on every platform.
+
+  On Linux the code did what the spec said, and the spec said something
+  else:
+
+  1. The interpose supervisor always starts the daemon with a FUSE branch
+     view on Linux. That fails without =/dev/fuse=.
+  2. The daemon itself does not need FUSE. Without =--branch-view= (the
+     =HostFs= and =InMemory= modes) it runs in an unprivileged container.
+     There, nothing catches what the shim misses, and the shim itself
+     wrote namespace operations to the baseline. That second defect is
+     security-relevant and has its own issue:
+     [[file:2026-11-21-the-interpose-shim-repeats-namespace-operations-on-the-baseline-without-a-branch-view.org]].
+
+* Decision
+
+  D5 (a), approved by Zahary Karadjov on 2026-11-21
+  (=~/.local/state/voice-mgr/bpp-answers-2026-11-21f.md=): "Amend
+  AgentHarborFS-Persistence.md: the Linux FUSE branch view becomes an
+  optional safety net, and anything unhooked is refused rather than
+  reaching the baseline. This replaces the 2026-10-14 ruling recorded
+  there." Applied to =AgentHarborFS-Persistence.md= § The interpose
+  transport, item 2, with one consistency sentence in =AgentHarborFS.md=
+  § Interpose Mode: Critical Requirements, item 2 (no KBP fallback where no
+  volume is mounted). The mirroring fix is scheduled first.
+
+* Remaining work (D5 (a) fix plan, after the mirroring fix)
+
+  Each starts with a failing test on real processes.
+
+  1. *Supervisor FUSE probe.* Start the daemon with a branch view only
+     where one can be mounted (=/dev/fuse= opens and a FUSE mount
+     succeeds); otherwise without one, reporting an empty
+     =branch_view_root=. Test: =ah branch create= / =ah branch exec=
+     =--fs-snapshots agentharborfs-interpose= where =/dev/fuse= is missing,
+     in a plain =docker run= CI job. Red today at =interpose_manager.rs:653=.
+  2. *=execveat= on daemon-forwarded descriptors.* Without a branch view,
+     exec of a workspace file runs the descriptor the core forwards; no
+     =.ah-exec-<pid>-*= staging copy. Red today: =stage_backstore_exec=.
+  3. *Refuse static exec unless hybrid interception is armed.* =busybox sh
+     -c 'echo x > f'= from an interposed shell fails with =EACCES= and =f=
+     appears nowhere. Red today: it writes =f= to the baseline.
+  4. *Daemon-served directory listings.* Done (2026-11-21): without a
+     branch view, a directory open the daemon declines is answered with an
+     empty, read-only placeholder descriptor registered under the logical
+     path, and the shim's =fdopendir=, =*at= and =fchdir= hooks serve it from
+     the daemon (=DirOpen= / =DirRead=). =rm -r=, =ls= and =find= pass in
+     =branch_mutations_never_reach_the_baseline= (=PersistentWithoutView=).
+  5. Record the further gaps as their own issues: shared objects =ld.so=
+     maps (=DT_NEEDED=, =dlopen=), whose opens =LD_PRELOAD= does not hook;
+     =io_uring= file operations; names of forwarded descriptors
+     (=/proc/self/fd/<n>=, already flagged at Persistence.md =:231-234=).
+
+  6. *Fortified =readlink= entry points are not hooked.* GNU coreutils
+     =readlink= calls =__readlink_chk= / =__readlinkat_chk= (glibc
+     =_FORTIFY_SOURCE=), which the shim does not interpose, so =readlink= of
+     a branch-made symlink reads the host path and fails =ENOENT=. A read,
+     never a write. Mirroring hid it by creating the symlink in the baseline.
+     Hook both, routed like =readlink= / =readlinkat=.
+  7. *macOS =renameatx_np= had no daemon handler.* Fixed (2026-11-21):
+     the daemon dispatches =Request::RenameatxNp= to the core's rename,
+     with =RENAME_EXCL= (EEXIST when the new name exists) and =RENAME_SWAP=
+     refused (ENOTSUP). Not run on a macOS host.
+
+  The finer spec text for items 2 to 4 (the draft's items 3a and 4a and
+  the directory-stream route) was proposed with this issue; each is written
+  into Persistence.md with the fix that implements it.
+
+  D6 (approved 2026-11-21): interpose becomes the Linux default when
+  =/dev/fuse= is missing, effective once D5 (a)'s fix lands.

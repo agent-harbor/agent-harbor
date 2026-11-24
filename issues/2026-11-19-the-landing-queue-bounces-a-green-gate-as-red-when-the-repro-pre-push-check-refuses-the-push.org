@@ -1,0 +1,74 @@
+#+TITLE: The landing queue bounces a green gate as "red" when the repro pre-push check refuses its push to agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: landing queue on nixos-ci-bare-004, candidate =ux-home@86bdad3bd98b= gated on =d46e96568b34= (merge =41196f75894b=)
+  :area: =scripts/land_queue.py= (bounce reason), the gate host's =repro= pre-push hook
+  :END:
+
+* Observed
+
+  - =just land-status --branch ux-home= reports
+    =bounced 86bdad3bd98b at 2026-11-19T10:33:00Z: red=.
+  - The gate log
+    (=~/.local/state/agent-harbor-land-queue/logs/20261119T102456Z-41196f75894b.log=
+    on the gate host) shows every prek pre-push hook passing. That includes
+    =clippy (whole workspace)=, which "passed on the whole workspace in
+    463 s".
+  - The only output after the hooks is the =repro= pre-push hook's:
+    #+begin_example
+    repro check: agent-harbor: committed_lock_sibling_pin_stale — run `repro lock refresh …`, commit repro.lock, then re-push …
+    repro check:     these locks contradict EACH OTHER, not just the checkout — no single re-pin satisfies both
+    repro check: lock coherence is ADVISORY: nothing was blocked or changed
+    repro hooks: pre-push above was produced by /home/…/.nix-profile/bin/repro (resolved from PATH).
+    error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'
+    #+end_example
+    No hook is marked =Failed=, and there is no =[rejected]= line from the
+    remote. So git refused the push because a pre-push hook exited non-zero,
+    apparently the repro one, even though it says it is advisory.
+  - The bounce notice never reached the branch's session:
+    =could not notify arch:ux-home@agent-upgrades of the bounce … HTTP 409=.
+    Other notices that day failed with an authentication error for the
+    session's daemon.
+
+* Expected
+
+  - A gate whose checks all pass lands.
+  - If the push itself fails, the bounce says why: the hook that failed and
+    its message, or the remote's refusal. It is not reported as =red=,
+    which tells the branch's owner to fix their code.
+  - A failed bounce notice is retried, or shows in =land-status=.
+
+* Notes
+
+  The failing check concerns the gate host's =repro.lock= and the workspace
+  lock records, not the candidate's change. Each later candidate may hit
+  the same refusal until the lock is refreshed on the gate host.
+
+* Seen again, 2026-11-22 (branch =cloud-launchers=)
+
+  - Candidate =859c756f0f71= was bounced =red= at 2026-11-22T05:41:25Z with
+    detail =error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'=
+    and the gate log on the gate host, which this checkout cannot read. The
+    same tree run through the real pre-push hook on the candidate's own
+    host (scratch ref name, so the registered-branch skip does not apply)
+    passed every hook, including =clippy (whole workspace)= in 706 s, and
+    exited 0.
+  - The same refusal occurred on the branch's own host earlier that day,
+    before any landing attempt (push of =bf3c06d46368=): every prek hook passed, the output ended with
+    =repro check: committed_lock_sibling_pin_stale=, "lock coherence is
+    ADVISORY: nothing was blocked or changed", and
+    =error: failed to push some refs=. The pushed =repro.lock= pinned
+    =reprobuild-packages= at =92100803eb=, which a merge of =origin/agents=
+    had brought in, while the workspace's =../reprobuild-packages= checkout
+    was four commits behind it. Fast-forwarding that checkout to the pin
+    (=git merge --ff-only 92100803eb= there; no change to =repro.lock=) made
+    the same push succeed. So the check does fail the push although it
+    calls itself advisory, and the remedy it prints (=repro lock refresh=)
+    would have re-pinned the lock backwards.
+  - Hypothesis, not verified: the gate host's =reprobuild-packages=
+    checkout lags the pin the same way. To check on the gate host:
+    =git -C <workspace>/reprobuild-packages rev-parse HEAD= against the
+    revision of =reprobuild-packages= in the pushed tree's =repro.lock=.

@@ -4159,6 +4159,7 @@ mod tests {
             reset_credits: None,
             pacing: None,
             limit_eta: None,
+            runway: None,
             five_hour_limit: None,
             plan: None,
             created_at_ms: None,
@@ -5331,6 +5332,8 @@ claude:work-a
   Plan               max (from the stored credential or registry telemetry)
   Signed in          signed in
   Available          now
+  Weekly reset       Mon 14:00 (in 3d4h)
+  Unspent            59% of the weekly quota
   Agent credential   setup token · 355d left
     kind             setup token (long-lived-issued-token)
     device           dev-laptop

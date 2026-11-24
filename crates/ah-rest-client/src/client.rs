@@ -210,6 +210,11 @@ pub struct RestClient {
     auth: AuthConfig,
     /// Renews the credential after a `401` ([`Self::with_credential_renewal`]).
     renewal: Option<RenewalHook>,
+    /// CA certificates trusted for this server besides the system roots
+    /// ([`crate::trust`]), kept so every rebuild of the HTTP transport
+    /// ([`Self::with_connect_timeout`], [`Self::with_persistent_transport`])
+    /// trusts them too.
+    server_anchors: Vec<reqwest::Certificate>,
 }
 
 /// A [`CredentialRenewal`] plus the credential it last produced.
@@ -239,8 +244,10 @@ impl std::fmt::Debug for RenewalHook {
 impl RestClient {
     /// Create a new REST client
     pub fn new(base_url: Url, auth: AuthConfig) -> Self {
-        let http_client =
-            Self::http_client_builder().build().expect("Failed to create HTTP client");
+        let anchors = crate::trust::anchors_for(&base_url);
+        let http_client = Self::http_client_builder(&anchors)
+            .build()
+            .expect("Failed to create HTTP client");
 
         Self {
             http_client,
@@ -248,6 +255,7 @@ impl RestClient {
             alternate_bases: Arc::new(Vec::new()),
             auth,
             renewal: None,
+            server_anchors: anchors,
         }
     }
 
@@ -463,8 +471,11 @@ impl RestClient {
     }
 
     /// The HTTP client settings every [`RestClient`] shares.
-    fn http_client_builder() -> reqwest::ClientBuilder {
-        HttpClient::builder().user_agent("ah-tui/1.0")
+    fn http_client_builder(anchors: &[reqwest::Certificate]) -> reqwest::ClientBuilder {
+        crate::trust::with_anchors(
+            HttpClient::builder().user_agent("ah-tui/1.0"),
+            anchors.iter().cloned(),
+        )
     }
 
     /// Bound how long establishing a connection to the server may take
@@ -475,7 +486,9 @@ impl RestClient {
     /// the connection but never answers is bounded by the caller's own request
     /// timeout.
     pub fn with_connect_timeout(mut self, timeout: std::time::Duration) -> RestClientResult<Self> {
-        self.http_client = Self::http_client_builder().connect_timeout(timeout).build()?;
+        self.http_client = Self::http_client_builder(&self.server_anchors)
+            .connect_timeout(timeout)
+            .build()?;
         Ok(self)
     }
 
@@ -487,7 +500,8 @@ impl RestClient {
         mut self,
         transport: &PersistentTransport,
     ) -> RestClientResult<Self> {
-        self.http_client = transport.apply(Self::http_client_builder()).build()?;
+        self.http_client =
+            transport.apply(Self::http_client_builder(&self.server_anchors)).build()?;
         Ok(self)
     }
 
@@ -2276,6 +2290,66 @@ impl RestClient {
         self.get(&path).await
     }
 
+    /// `POST /api/v1/sessions/{id}/account-switch`
+    /// (`specs/REST-Service/API.md` § "Switch Session Account"): move the
+    /// session's next request to `request.target_account`, or to the account
+    /// the strategy `request.strategy` chooses. The answer names the account
+    /// the session was on and the one it is on now.
+    ///
+    /// A refusal is an [`AccountSwitchClientError`]: the status, the `409`
+    /// reason (`pinned`, `no_alternate`, `target_not_permitted`) and the body's
+    /// `error` code (`unknown_strategy`, `holder_unreachable`, ...), which the
+    /// generic [`RestClientError`] would leave inside a problem document the
+    /// refusal bodies are not.
+    pub async fn post_account_switch(
+        &self,
+        session_id: &str,
+        request: &ah_rest_api_contract::AccountSwitchRequest,
+    ) -> Result<ah_rest_api_contract::AccountSwitchResponse, AccountSwitchClientError> {
+        let url = self
+            .base_url
+            .join(&format!("/api/v1/sessions/{session_id}/account-switch"))
+            .map_err(|error| AccountSwitchClientError::transport(error.to_string()))?;
+        let response = self
+            .send_authenticated(self.http_client.post(url).json(request))
+            .await
+            .map_err(|error| AccountSwitchClientError::transport(error.to_string()))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| AccountSwitchClientError::transport(error.to_string()))?;
+        if status.is_success() {
+            return serde_json::from_str(&text).map_err(|error| {
+                AccountSwitchClientError::transport(format!("the answer is malformed: {error}"))
+            });
+        }
+        let body: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+        Err(AccountSwitchClientError {
+            status: Some(status.as_u16()),
+            reason: body
+                .as_ref()
+                .and_then(|body| body.get("reason"))
+                .and_then(|reason| serde_json::from_value(reason.clone()).ok()),
+            code: body
+                .as_ref()
+                .and_then(|body| body.get("error"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            transport: None,
+        })
+    }
+
+    /// The account limits the server serves (`GET /api/v1/account-limits`,
+    /// `specs/Account-Limits-Dashboard.md`): every account with its windows
+    /// and, on a hub, the fleet-wide `runway` of each (AL-AREQ13). The session
+    /// viewer's runway segment and account popup render what it serves.
+    pub async fn get_account_limits(
+        &self,
+    ) -> RestClientResult<ah_rest_api_contract::AccountLimitsList> {
+        self.get("/api/v1/account-limits").await
+    }
+
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
     ///
     /// The server records a `priority_changed` timeline event when the level
@@ -3705,6 +3779,50 @@ impl std::fmt::Display for ContextBreakdownClientError {
 }
 
 impl std::error::Error for ContextBreakdownClientError {}
+
+/// Why [`RestClient::post_account_switch`] failed: the server refused (its
+/// status, the `409` reason and the body's `error` code when it carries them),
+/// or the request did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSwitchClientError {
+    /// The HTTP status; `None` when the request never completed.
+    pub status: Option<u16>,
+    /// The `409` body's `reason`.
+    pub reason: Option<ah_rest_api_contract::AccountSwitchRefusalReason>,
+    /// The `400`, `503`, `504` and `429` bodies' `error` code
+    /// (`unknown_strategy`, `target_and_strategy`, `holder_unreachable`,
+    /// `holder_timeout`, ...).
+    pub code: Option<String>,
+    /// What went wrong when there was no answer to read.
+    pub transport: Option<String>,
+}
+
+impl AccountSwitchClientError {
+    fn transport(detail: String) -> Self {
+        Self {
+            status: None,
+            reason: None,
+            code: None,
+            transport: Some(detail),
+        }
+    }
+}
+
+impl std::fmt::Display for AccountSwitchClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.reason, &self.code, self.status, &self.transport) {
+            (Some(reason), _, _, _) => write!(f, "account switch refused: {}", reason.as_str()),
+            (None, Some(code), _, _) => write!(f, "account switch refused: {code}"),
+            (None, None, Some(status), _) => write!(f, "account switch refused (HTTP {status})"),
+            (None, None, None, Some(detail)) => {
+                write!(f, "account switch request failed: {detail}")
+            }
+            (None, None, None, None) => f.write_str("account switch request failed"),
+        }
+    }
+}
+
+impl std::error::Error for AccountSwitchClientError {}
 
 fn header_to_string(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|value| value.to_str().ok()).map(ToOwned::to_owned)

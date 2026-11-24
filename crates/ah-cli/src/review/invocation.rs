@@ -506,7 +506,13 @@ pub(crate) async fn review_repo_policy(
 pub(crate) fn load_credentials_config() -> anyhow::Result<ah_credentials::CredentialsConfig> {
     let base_config_dir = ah_core::ah_base_config_dir()
         .context("could not determine the Agent Harbor configuration directory")?;
-    Ok(ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir))
+    let mut config =
+        ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir);
+    // The review fan-out selects accounts (`select_assignments_*` over the
+    // balanced strategy), so it needs the operator's
+    // `[credentials.selection]` like a launch does (`MAS-INV7`).
+    config.selection = crate::agent::credential_selection::configured_selection();
+    Ok(config)
 }
 
 pub(crate) fn effective_review_allow_network(common: &ReviewCommonArgs) -> Option<bool> {
@@ -648,6 +654,13 @@ pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<Launche
             anyhow::bail!(
                 "ah review launches each reviewer through an agent's direct launcher (`ah claude`, \
                  `ah codex`, …); --agent acp is not supported here"
+            );
+        }
+        AgentSoftware::Zcode => {
+            anyhow::bail!(
+                "ah review launches each reviewer through an agent's direct launcher, and ZCode \
+                 has none yet (`ah zcode` arrives with milestone M6 of \
+                 milestones/2026-11-23-Zai-ZCode-Integration.milestones.org)"
             );
         }
     };

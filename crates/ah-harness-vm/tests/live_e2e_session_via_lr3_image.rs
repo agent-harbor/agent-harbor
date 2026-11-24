@@ -114,7 +114,6 @@ server cert from the same in-process SVID issuer the REST
 `/executors/enroll` endpoint uses (SC3); pre-SC3 these were
 unrelated CAs and the in-VM mTLS handshake failed:
 
-    AH_INSECURE_TLS=1 \
     AH_FLEET_SERVER_EXTRA_SANS=$BRIDGE_IP \
     AH_STATE_DIR=/tmp/sc3/state \
     AH_DATA_DIR=/tmp/sc3/data \
@@ -147,7 +146,7 @@ carries BOTH `server_url` (REST) and `fleet_url` (QUIC) — pre-SC3
 deployments folded both into `server_url`, which the in-VM daemon
 then mis-dialed for QUIC:
 
-    AH_INSECURE_TLS=1 curl -fsS -X POST \
+    curl -fsS -X POST \
       -H 'Content-Type: application/json' \
       -d "{
         \"vm_orchestrator\":\"tart\",
@@ -163,8 +162,7 @@ then mis-dialed for QUIC:
 
 Expected: `"status":"ready"`. A `"status":"timeout"` means the in-VM
 enrollment-daemon either (a) couldn't redeem its JWT (check
-`AH_FLEET_SERVER_EXTRA_SANS` covers `$BRIDGE_IP` and `AH_INSECURE_TLS`
-is set on both sides for dev mode), or (b) the QUIC handshake
+`AH_FLEET_SERVER_EXTRA_SANS` covers `$BRIDGE_IP`), or (b) the QUIC handshake
 succeeded but the in-VM daemon never sent its
 `ControlMessage::Hello` — a known pre-SC3 gap in the
 in-VM `drive_connection` loop, tracked separately from SC3.
@@ -346,7 +344,6 @@ fn live_e2e_session_runs_in_new_vm() {
             "--acp-uds",
             "/tmp/sc3-live/acp.sock",
         ])
-        .env("AH_INSECURE_TLS", "1")
         .env("AH_FLEET_SERVER_EXTRA_SANS", "192.168.64.1")
         .env("AH_STATE_DIR", state_dir)
         .env("AH_DATA_DIR", data_dir)
@@ -386,7 +383,6 @@ fn live_e2e_session_runs_in_new_vm() {
             "--max-time",
             "240",
         ])
-        .env("AH_INSECURE_TLS", "1")
         .reliable_output()
         .expect("curl launch");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();

@@ -772,7 +772,11 @@ impl BranchMaintenanceService {
     }
 }
 
-fn backoff_for_failure(failures: u32, initial: Duration, max: Duration) -> Duration {
+/// The wait before the next attempt after `failures` consecutive failures:
+/// `initial`, doubled per further failure, never more than `max` (zero when
+/// nothing failed). Shared with the named starting-point maintenance worker
+/// of the REST server, which backs off the same way.
+pub fn backoff_for_failure(failures: u32, initial: Duration, max: Duration) -> Duration {
     if failures == 0 {
         return Duration::ZERO;
     }

@@ -273,7 +273,7 @@ pub async fn run(args: &WorkspaceArgs, cwd: &Path, config: &ConfigResult) -> any
         WorkspaceCommands::OrgChart(org_chart) => run_org_chart(org_chart, cwd, config),
         WorkspaceCommands::Create { path, name } => run_create(path, name.as_deref()).await,
         WorkspaceCommands::Repos { path, format } => {
-            run_repos(path.as_deref().unwrap_or(cwd), format)
+            run_repos(path.as_deref().unwrap_or(cwd), format).await
         }
         WorkspaceCommands::Enroll(enroll) => run_enroll(enroll, cwd, config).await,
         WorkspaceCommands::Register(register) => run_register(register, cwd, config).await,
@@ -1025,7 +1025,175 @@ struct RepoReport {
 #[derive(serde::Serialize)]
 struct RemoteReport {
     name: String,
+    /// The URL Git fetches (`insteadOf` applied), with its user info removed:
+    /// a token or password embedded in a remote URL is never printed.
     url: String,
+    /// The remote's state in the repository state fetcher's model, `null`
+    /// when the fetcher has none for it ([`RemoteStateReport`]).
+    fetcher: Option<RemoteStateReport>,
+}
+
+/// One remote's state in the repository state fetcher's model, as
+/// `ah workspace repos` reports it (`specs/Repository-State-Fetcher.md`
+/// § "Reading and subscribing", "Surfaces"; `specs/Workspaces.md`
+/// § "`ah workspace repos`"). Read from the daemon's database, read-only.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct RemoteStateReport {
+    /// `pending`, `ok`, `auth_required`, `not_found`, `unreachable`,
+    /// `timed_out`, `offline` or `error`.
+    state: &'static str,
+    /// Git's reason for the last failure, `None` after a success. The store
+    /// holds it with no credential (§ "Privacy").
+    error: Option<String>,
+    /// The remote's default branch, `None` when it advertises none.
+    default_branch: Option<String>,
+    /// The default branch's tip.
+    default_tip: Option<String>,
+    /// When the last successful round confirmed this state, `None` before
+    /// the first.
+    confirmed_at: Option<String>,
+    /// When a round last ran.
+    last_attempt_at: Option<String>,
+    /// When the next round is due.
+    next_due_at: Option<String>,
+    /// `active` or `dormant`.
+    tier: &'static str,
+    /// Whether the fetcher refreshes the model: `false` when
+    /// `repository-fetcher.enabled` is off, or the section is refused, in
+    /// this configuration; the model then keeps its last state.
+    refreshing: bool,
+}
+
+impl RemoteStateReport {
+    fn from_record(record: &ah_local_db::RemoteRecord, refreshing: bool) -> Self {
+        Self {
+            state: record.state.as_str(),
+            // The fetcher stores Git's reason with the URLs it tried
+            // redacted; any other `scheme://user:password@` form Git may have
+            // printed is removed here too, so no credential is shown whatever
+            // spelling of the URL the message carries.
+            error: record.last_error.as_deref().map(redact_user_info_in_text),
+            default_branch: record.default_branch.clone(),
+            default_tip: record.default_tip.clone(),
+            confirmed_at: record.confirmed_at.clone(),
+            last_attempt_at: record.last_attempt_at.clone(),
+            next_due_at: record.next_due_at.clone(),
+            tier: record.tier.as_str(),
+            refreshing,
+        }
+    }
+
+    /// The one-line text form, below the repository's line.
+    fn render(&self) -> String {
+        let mut line = self.state.to_string();
+        if let Some(error) = &self.error {
+            let _ = write!(line, " ({})", error.lines().next().unwrap_or_default());
+        }
+        match (&self.default_branch, &self.default_tip) {
+            (Some(branch), Some(tip)) => {
+                let _ = write!(line, "; default {branch} at {}", short_commit(tip));
+            }
+            (Some(branch), None) => {
+                let _ = write!(line, "; default {branch}");
+            }
+            _ => {}
+        }
+        let _ = write!(
+            line,
+            "; confirmed {}",
+            self.confirmed_at.as_deref().unwrap_or("never")
+        );
+        if self.refreshing {
+            if let Some(due) = &self.next_due_at {
+                let _ = write!(line, "; next round {due}");
+            }
+        } else {
+            line.push_str(
+                "; not being refreshed (background fetching is off in this configuration)",
+            );
+        }
+        line
+    }
+}
+
+/// `text` with the user info removed from every `scheme://user[:password]@host`
+/// URL in it (the redaction `ah_git_remote_identity::redact_user_info` applies
+/// to one URL), for free text such as Git's error messages. The authority
+/// ends at the first `/`, whitespace or quote after `://`; within it,
+/// everything up to the last `@` is dropped.
+fn redact_user_info_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("://") {
+        let (head, tail) = rest.split_at(index + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '\'' | '"' | '`'))
+            .unwrap_or(tail.len());
+        let (authority, after) = tail.split_at(end);
+        out.push_str(authority.rsplit_once('@').map_or(authority, |(_, host)| host));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The first 12 characters of a commit id.
+fn short_commit(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
+}
+
+/// The repository state fetcher's model in the daemon's database, opened
+/// read-only (`ah_local_db::connection::open_sqlite_read_only`): the database
+/// belongs to the daemon, and listing repositories never migrates or writes
+/// it. Absent when there is no daemon database, or it cannot be read.
+struct FetcherModel {
+    pool: ah_local_db::AnyPool,
+}
+
+impl FetcherModel {
+    async fn open() -> Option<Self> {
+        let path = ah_local_db::Database::default_daemon_path().ok()?;
+        let pool = ah_local_db::connection::open_sqlite_read_only(&path).await.ok()?;
+        Some(Self { pool })
+    }
+
+    /// The model of `checkout`'s remote `remote_name`, whose URL is
+    /// `configured` as written and `effective` as Git fetches it. The remote
+    /// is identified as the fetcher identifies it
+    /// (`ah_repository_fetcher::remote::remote_key`), so a remote the fetcher
+    /// models through another checkout (a sibling workspace) is found too.
+    /// When several organizations model it, the one whose mapping names this
+    /// checkout is preferred, else the first.
+    async fn remote(
+        &self,
+        checkout: &Path,
+        remote_name: &str,
+        configured: &str,
+        effective: &str,
+    ) -> Option<ah_local_db::RemoteRecord> {
+        let (key, _) =
+            ah_repository_fetcher::remote::remote_key(configured, effective, checkout).ok()?;
+        let remote_id = key.remote_id();
+        let store = ah_local_db::RepositoryFetcherStore::new(&self.pool);
+        let checkout_path = checkout.to_string_lossy();
+        let mut first = None;
+        for org_id in store.org_ids().await.ok()? {
+            let Ok(Some(record)) = store.remote(&org_id, &remote_id).await else {
+                continue;
+            };
+            let mapped = store
+                .remote_for_checkout(&org_id, &checkout_path, remote_name)
+                .await
+                .ok()
+                .flatten();
+            if mapped.as_deref() == Some(remote_id.as_str()) {
+                return Some(record);
+            }
+            first.get_or_insert(record);
+        }
+        first
+    }
 }
 
 /// The VCS of a repository root, by its marker.
@@ -1060,44 +1228,66 @@ fn git_field(repo: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// `ah workspace repos`: each repository of the workspace with its VCS, current
-/// branch and remotes.
-fn run_repos(path: &Path, format: &OutputFormat) -> anyhow::Result<()> {
+/// branch and remotes, and each remote's state in the repository state
+/// fetcher's model (RSF-M1 stage 4).
+async fn run_repos(path: &Path, format: &OutputFormat) -> anyhow::Result<()> {
     let ws = workspace::detect_workspace(path)
         .ok_or_else(|| anyhow::anyhow!("No workspace detected at {}", path.display()))?;
-    let reports: Vec<RepoReport> = workspace::enumerate_repos(&ws.root)
-        .into_iter()
-        .map(|repo| {
-            let vcs = vcs_of(&repo);
-            let (branch, remotes) = if vcs == "git" {
-                let branch = git_field(&repo, &["symbolic-ref", "--short", "-q", "HEAD"])
-                    .filter(|branch| !branch.is_empty());
-                let remotes = git_field(&repo, &["remote"])
-                    .unwrap_or_default()
-                    .lines()
-                    .filter(|name| !name.is_empty())
-                    .map(|name| RemoteReport {
-                        name: name.to_string(),
-                        url: git_field(&repo, &["remote", "get-url", name]).unwrap_or_default(),
-                    })
-                    .collect();
-                (branch, remotes)
-            } else {
-                (None, Vec::new())
-            };
-            let relative = repo.strip_prefix(&ws.root).unwrap_or(&repo);
-            RepoReport {
-                name: repo.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-                path: if relative.as_os_str().is_empty() {
-                    ".".to_string()
-                } else {
-                    relative.display().to_string()
-                },
-                vcs,
-                branch,
-                remotes,
+    let model = FetcherModel::open().await;
+    // The daemon's own reading of the section (host configuration), not this
+    // invocation's, which may include the workspace's layers.
+    let refreshing = crate::repository_fetcher_config::refreshing();
+    let mut reports = Vec::new();
+    for repo in workspace::enumerate_repos(&ws.root) {
+        let vcs = vcs_of(&repo);
+        let (branch, remotes) = if vcs == "git" {
+            let branch = git_field(&repo, &["symbolic-ref", "--short", "-q", "HEAD"])
+                .filter(|branch| !branch.is_empty());
+            let names: Vec<String> = git_field(&repo, &["remote"])
+                .unwrap_or_default()
+                .lines()
+                .filter(|name| !name.is_empty() && !name.starts_with('-'))
+                .map(str::to_string)
+                .collect();
+            let mut remotes = Vec::new();
+            for name in names {
+                // As the fetcher reads it: the URL as written, and the URL Git
+                // fetches with `insteadOf` applied.
+                let configured =
+                    git_field(&repo, &["config", "--get", &format!("remote.{name}.url")])
+                        .unwrap_or_default();
+                let effective =
+                    git_field(&repo, &["ls-remote", "--get-url", &name]).unwrap_or_default();
+                let fetcher = match &model {
+                    Some(model) if !configured.is_empty() && !effective.is_empty() => model
+                        .remote(&repo, &name, &configured, &effective)
+                        .await
+                        .map(|record| RemoteStateReport::from_record(&record, refreshing)),
+                    _ => None,
+                };
+                remotes.push(RemoteReport {
+                    url: ah_git_remote_identity::redact_user_info(&effective),
+                    name,
+                    fetcher,
+                });
             }
-        })
-        .collect();
+            (branch, remotes)
+        } else {
+            (None, Vec::new())
+        };
+        let relative = repo.strip_prefix(&ws.root).unwrap_or(&repo);
+        reports.push(RepoReport {
+            name: repo.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            path: if relative.as_os_str().is_empty() {
+                ".".to_string()
+            } else {
+                relative.display().to_string()
+            },
+            vcs,
+            branch,
+            remotes,
+        });
+    }
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&reports)?),
         OutputFormat::Text => {
@@ -1114,6 +1304,11 @@ fn run_repos(path: &Path, format: &OutputFormat) -> anyhow::Result<()> {
                         .collect::<Vec<_>>()
                         .join(" ")
                 );
+                for remote in &repo.remotes {
+                    if let Some(state) = &remote.fetcher {
+                        println!("  {}: {}", remote.name, state.render());
+                    }
+                }
             }
         }
     }
@@ -1741,6 +1936,81 @@ mod tests {
     use ah_workspace_delta::{DeltaConfig, compute_workspace_delta};
     use config_core::provenance::{Provenance, Scope};
     use std::fs::File;
+
+    /// RSF-M1 stage 4: the error `ah workspace repos` shows from the fetcher's
+    /// store has the user info of every URL in it removed, however Git spelled
+    /// the URL (quoted, a password holding `@`, several URLs), and text with
+    /// no user info is unchanged.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn fetcher_errors_are_shown_without_user_info() {
+        for (text, want) in [
+            (
+                "fatal: unable to access 'https://owner:tok@en@example.com/r.git/': 403",
+                "fatal: unable to access 'https://example.com/r.git/': 403",
+            ),
+            (
+                "fatal: https://x-access-token:ghp_abc@github.com failed; \
+                 also ssh://git@host:22/r",
+                "fatal: https://github.com failed; also ssh://host:22/r",
+            ),
+            (
+                "Failed to connect to 127.0.0.1 port 9: Connection refused",
+                "Failed to connect to 127.0.0.1 port 9: Connection refused",
+            ),
+            ("http://u:p@h", "http://h"),
+        ] {
+            assert_eq!(redact_user_info_in_text(text), want, "{text}");
+        }
+    }
+
+    /// RSF-M1 stage 4: the `fetcher` object `ah workspace repos` builds from
+    /// the fetcher's store carries Git's reason through
+    /// [`redact_user_info_in_text`], so a password in a URL spelling the
+    /// fetcher's own redaction did not catch never reaches either output
+    /// form. The record is built here rather than by a round, because a
+    /// round stores the error already redacted (`ah_repository_fetcher`);
+    /// this is the second line of defence the command adds on top.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_fetcher_state_shows_its_error_without_user_info() {
+        use ah_local_db::{MirrorKind, RemoteRecord, RemoteState, RemoteTier};
+
+        let record = RemoteRecord {
+            org_id: "org-a".to_string(),
+            remote_id: "0".repeat(32),
+            canonical_remote: Some("example.com/r".to_string()),
+            display_url: "https://example.com/r.git".to_string(),
+            fetch_urls: vec!["https://example.com/r.git".to_string()],
+            last_fetch_url: None,
+            mirror_kind: MirrorKind::Daemon,
+            default_branch: None,
+            default_tip: None,
+            generation: 1,
+            state: RemoteState::Unreachable,
+            last_error: Some(
+                "fatal: unable to access 'https://owner:s3cret-token@example.com/r.git/': 403"
+                    .to_string(),
+            ),
+            last_attempt_at: None,
+            confirmed_at: None,
+            changed_at: None,
+            consecutive_failures: 1,
+            next_due_at: None,
+            tier: RemoteTier::Active,
+        };
+        let report = RemoteStateReport::from_record(&record, true);
+        let error = report.error.as_deref().expect("the error is shown");
+        assert_eq!(
+            error,
+            "fatal: unable to access 'https://example.com/r.git/': 403"
+        );
+        let json = serde_json::to_string(&report).expect("serialize the report");
+        for output in [json, report.render()] {
+            assert!(!output.contains("s3cret-token"), "{output}");
+            assert!(!output.contains("owner"), "{output}");
+        }
+    }
 
     /// `ah workspace import-legacy-config` refuses to move a value a pin bound
     /// below the workspace-file scope covers — a whole imported table under a
@@ -3025,7 +3295,7 @@ mod tests {
         std::fs::write(
             connector.join("extension.toml"),
             "name = \"stripe-finance\"\nversion = \"1.0.0\"\ndescription = \"stripe\"\n\n\
-             [[credentials]]\nname = \"stripe-restricted-key\"\nkind = \"api_key\"\n\
+             [[credentials]]\nname = \"stripe-restricted-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         )
         .unwrap();
@@ -3071,7 +3341,7 @@ mod tests {
             .collect();
         assert_eq!(recorded, ["acme-clm-legal", "stripe-finance"]);
         assert!(
-            output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
+            output.contains("ah credentials add --service stripe --credential stripe-restricted-key --kind api_key"),
             "{output}"
         );
         assert!(
@@ -3114,7 +3384,7 @@ mod tests {
              [connector_policy]\ndepartment = \"finance\"\n\
              allowed_egress_hosts = [\"api.stripe.com\"]\n\
              read_only_tools = [\"stripe.balance.get\"]\n\n\
-             [[credentials]]\nname = \"stripe-restricted-key\"\nkind = \"api_key\"\n\
+             [[credentials]]\nname = \"stripe-restricted-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         );
         // `netsuite-accounting` is a connector no store holds (the packaged
@@ -3164,7 +3434,7 @@ mod tests {
             );
         }
         assert!(
-            output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
+            output.contains("ah credentials add --service stripe --credential stripe-restricted-key --kind api_key"),
             "{output}"
         );
     }

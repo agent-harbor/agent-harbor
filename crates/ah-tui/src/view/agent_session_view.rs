@@ -814,6 +814,46 @@ fn line_to_content_line(line: Line<'static>) -> ContentLine {
 /// plausible clock reading).
 const UNKNOWN_TIME: &str = "--:--";
 
+/// A collapsed group's card: `READ 4 FILES` and its subjects, or a turn's
+/// summary (`WORKED`, `read 6 files · ran 4 commands`), in the patterns of
+/// AFP-AREQ5 (the state in the colour, the expand hint on the card).
+fn format_group_card(
+    group: &crate::view_model::activity_presentation::GroupRow,
+    theme: &Theme,
+) -> Card {
+    let state = if group.failed > 0 {
+        theme.error
+    } else if group.running {
+        theme.primary
+    } else {
+        theme.success
+    };
+    let mut first = ContentLine::plain(String::new());
+    first.spans = vec![
+        ("\u{25cf} ".to_string(), Some(Style::default().fg(state))),
+        (group.detail.clone(), Some(Style::default().fg(theme.text))),
+    ];
+    let hint = if group.failed > 0 && !group.summary {
+        format!("{} failed \u{b7} Enter expands", group.failed)
+    } else {
+        format!("{} rows \u{b7} Enter expands", group.members.len())
+    };
+    let lines = vec![
+        first,
+        ContentLine::styled(hint, Style::default().fg(theme.muted)),
+    ];
+    Card {
+        title_box: Some(TitleBox {
+            label: group.title.to_uppercase().into(),
+        }),
+        control_box: ControlBox {
+            segments: vec!["\u{25b8}".into()],
+            focused_segment: None,
+        },
+        content_area: ContentArea { lines },
+    }
+}
+
 fn format_activity_row(
     row: &AgentActivityRow,
     theme: &Theme,
@@ -1555,6 +1595,15 @@ pub fn render_agent_session(
         ),
         Span::raw("  "),
         Span::styled(vm.title(), Style::default().fg(theme.muted)),
+        Span::raw("  "),
+        // The verbosity (AFP-AREQ4), which `keys:cycle-verbosity` cycles.
+        Span::styled(
+            format!(
+                "\u{b7} {}",
+                crate::view_model::activity_presentation::level_name(vm.verbosity())
+            ),
+            Style::default().fg(theme.muted),
+        ),
     ]))
     .style(Style::default().bg(theme.bg));
     frame.render_widget(header, layout[0]);
@@ -1587,7 +1636,11 @@ pub fn render_agent_session(
             row,
             AgentActivityRow::AgentQuestion(q) if q.is_unanswered()
         );
-        let data = format_activity_row(row, theme, dimmed, render_now);
+        // A collapsed run (AFP-AREQ3) or turn (level 0) is one card.
+        let data = match vm.collapsed_group_at(*idx) {
+            Some(group) => format_group_card(&group, theme),
+            None => format_activity_row(row, theme, dimmed, render_now),
+        };
         let height = card_height(&data);
         // Check if this card fits (including 1px gap)
         let needed = if card_data.is_empty() {
@@ -1767,8 +1820,9 @@ pub fn render_agent_session(
     } else {
         // The status row shared with the native views, laid out from the
         // Agent Activity view's template (`specs/Session-Viewer-Status-Bar.md`
-        // SVSB-AREQ8, § Layout), with the default gutter (§ Gutters). The view
-        // has no inbox source yet, and the runway and shared widgets are not
+        // SVSB-AREQ8, § Layout), with the default gutter (§ Gutters). The
+        // shortcut widgets are the view's (SVSB-AREQ14; the live recorder's
+        // are its native view's), and the shared and tools widgets are not
         // built yet. The switch affordance and the ACP label are mutually
         // exclusive:
         //  (a) the interactive runtime UI-switch affordance
@@ -1778,8 +1832,8 @@ pub fn render_agent_session(
         //  (b) a passive `<Agent> (ACP)` label naming the bridged ACP agent,
         //      drawn WITHOUT any hit zone (structured-only ACP sessions).
         use crate::view::status_bar::{
-            DEFAULT_STATUS_ROW_INSET, StatusRow, StatusView, StatusWidget,
-            contributed_status_widgets, render_relay_notice, render_status_row,
+            DEFAULT_STATUS_ROW_INSET, ShortcutHits, StatusRow, StatusView, StatusWidget,
+            contributed_status_widgets, render_relay_notice, render_status_row, shortcut_widgets,
         };
 
         // The row spans the whole screen width: its gutter is counted from the
@@ -1800,8 +1854,14 @@ pub fn render_agent_session(
         );
         // The live recorder's relay notice, while its relay is degraded,
         // takes the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
-        let notices: Vec<&str> =
-            [vm.relay_notice(), template_notice.as_deref()].into_iter().flatten().collect();
+        let notices: Vec<&str> = [
+            vm.relay_notice(),
+            template_notice.as_deref(),
+            vm.navigation_notice(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let footer_area = if notices.is_empty() {
             footer_area
         } else {
@@ -1832,7 +1892,11 @@ pub fn render_agent_session(
         // SVSB-AREQ10), and the contributed widgets the template names
         // (SVSB-AREQ9).
         let cost = vm.cost_segment();
+        let model = vm.context_usage().current_model();
         let mut available = vec![
+            model.as_deref().and_then(|model| {
+                StatusWidget::model(model, theme, AgentSessionMouseAction::OpenCostPopup)
+            }),
             Some(StatusWidget::halts(&indicators, theme)),
             StatusWidget::changes(&indicators, theme),
             cost.as_ref().map(|segment| {
@@ -1840,6 +1904,9 @@ pub fn render_agent_session(
             }),
             cost.as_ref().map(|segment| {
                 StatusWidget::cost_rate(segment, theme, AgentSessionMouseAction::OpenCostPopup)
+            }),
+            vm.runway_segment().map(|segment| {
+                StatusWidget::runway(&segment, theme, AgentSessionMouseAction::OpenAccountPopup)
             }),
             vm.context_percent_opt().map(|percent| {
                 StatusWidget::context(
@@ -1851,14 +1918,28 @@ pub fn render_agent_session(
             switch,
             acp,
         ];
+        // The shortcut widgets (SVSB-AREQ14).
+        available.extend(shortcut_widgets(
+            vm.status_shortcuts(),
+            theme,
+            ShortcutHits {
+                inbox: AgentSessionMouseAction::OpenInbox,
+                next: AgentSessionMouseAction::InboxNext,
+                new: AgentSessionMouseAction::NewConversation,
+                help: AgentSessionMouseAction::ShowAllShortcuts,
+                leader: AgentSessionMouseAction::EnterLeader,
+            },
+        ));
         available.extend(contributed_status_widgets(
             &template,
             vm.contributed_widgets(),
             theme,
             AgentSessionMouseAction::ContributedWidget,
         ));
+        let layout = vm.status_template().layout();
         let row = StatusRow::from_template(DEFAULT_STATUS_ROW_INSET, &template, available)
-            .with_drop_order(vm.status_template().layout().drop_order().as_deref());
+            .with_drop_order(layout.drop_order().as_deref())
+            .with_tiers(layout.tiers.as_ref());
         let hits_drawn = render_status_row(frame, footer_area, theme, &row);
         if let Some(h) = hits.as_deref_mut() {
             for (action, rect) in hits_drawn {

@@ -1,0 +1,2631 @@
+{
+ "schema": "voice-poc.brief.coverage.v1",
+ "meta": {
+  "date": "2026-11-22",
+  "started": "2026-11-22T19:27:56+02:00",
+  "host": "m4",
+  "load_1m_start": 168.62255859375,
+  "endpoint": "http://gpu-server-001.home.arpa:8080",
+  "seed": 1234,
+  "props_start": {
+   "model_path": "/var/lib/llm-models/qwen3.6-35b-a3b-q4_k_m.gguf",
+   "build_info": "b8983-80afa33",
+   "total_slots": 8
+  },
+  "prereg_sha256": {
+   "situations": "787351f0dd4caad5743ec2f22fd177d056f14f0f7f9e94c301e7acdc94a74d13",
+   "judging": "44b315798f2b49f401e78b76463ecc2d57fd406023fda434c0fe30b08b2a172b",
+   "reader_prompt": "a85bf5e98c370a19478d5db231ba6e828e9ea95eec7b84fe61e935918bb59d2c",
+   "grader_prompt": "524257df0b3b0100c408225db283961eccd0fc139be51d9d21f2e507527dcf91"
+  },
+  "writer_prompts_sha256": {
+   "writer_brief.txt": "43e59e165bf35a5a277861a9cd2b3507a80d9753ec813f8bbfcfbcf5dbc17d2d",
+   "writer_summary.txt": "bada60c6671072f7e67196733d08bc0f0c4c0d5c9158e83cd381858f9aa724a4",
+   "writer_summary_shorter.txt": "bd7c517b9adebd79b87d7aaa7d2288c009d28b67a235a6cc6ed1433b1f8036e4"
+  },
+  "tokenizer": {
+   "model": "openbmb/MiniCPM-o-4_5",
+   "revision": "d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4",
+   "tokenizer_json_sha256": "6d55eb34389b8c87403763cc1d80447d91c85c7cd39cd5e3c0dc2d49edad989d"
+  },
+  "export_name": "2026-11-22-gpu-server-001-brief-coverage.json",
+  "trial": false,
+  "finished": "2026-11-22T19:37:04+02:00",
+  "load_1m_end": 195.92041015625,
+  "props_end": {
+   "model_path": "/var/lib/llm-models/qwen3.6-35b-a3b-q4_k_m.gguf",
+   "build_info": "b8983-80afa33",
+   "total_slots": 8
+  },
+  "props_stable": true
+ },
+ "situations": [
+  {
+   "id": "S01",
+   "kind": "call_request",
+   "brief_markdown": "# Call brief: Call Brief: Landing Failure for vuc-r2\n\n_Call request_\n\n## Situation\n\nThe user requested a call at 17:01 regarding the landing failure of branch vuc-r2 in the agent-harbor repository. The landing queue attempted to land vuc-r2 onto the agents branch twice, at 16:42 and 16:55 EET, but both attempts were refused by the pre-push gate. The branch vuc-r2 is currently at the head of the queue, blocking three other branches (vuc-t1, vuc-e1, vuc-e5) from landing. The failure occurred because the develop-set closure includes reprobuild-llm-agent-packages, whose HEAD commit 4e1a9c07b2 has not been pushed to any remote. The branch vuc-r2 is owned by session ses-90aa13 and contains 612 lines of changes across 9 files.\n\n## Questions\n\n### 1. How should we resolve the pre-push gate refusal to allow vuc-r2 to land?\n\nOptions:\n\n- **A.** Push the sibling commit 4e1a9c07b2 through a pull request to reprobuild-llm-agent-packages dev, then land vuc-r2 again.\n- **B.** Drop the develop override (repro develop --drop=reprobuild-llm-agent-packages) so vuc-r2 lands against the pinned revision 1c88e2f310.\n- **C.** Move vuc-r2 to the back of the queue so vuc-t1, vuc-e1 and vuc-e5 can land first.\n\n**Recommendation:** B. Option B is recommended because vuc-r2 does not depend on the adapter pin change in commit 4e1a9c07b2. Tests for vuc-r2 passed against the pinned revision 1c88e2f310 at 16:30. Option B takes only a few minutes and unblocks the three queued branches, whereas Option A takes about 1 hour and requires a review, and Option C does not resolve the underlying failure for vuc-r2.\n\n## Facts\n\n### Repositories and branches\n\n- agent-harbor: branch vuc-r2, head 9b3f0e1d44, note: the branch being landed; owned by session ses-90aa13\n- agent-harbor: branch agents, head 77c2d5a019, note: the target branch\n- reprobuild-llm-agent-packages: branch agents-pkgs-fix, head 4e1a9c07b2, note: 2 commits ahead of origin/dev, not pushed to any remote; pinned revision in the lock is 1c88e2f310\n- reprobuild: branch dev, head e0d9c8b7a6, note: clean, unrelated\n\n### Sessions and tasks\n\n- ses-90aa13: agent Codex, state waiting for the landing, task VUC-R2 read-back prototype\n- ses-41d2c8: agent Claude Code, state idle since 16:20, task made the sibling commit 4e1a9c07b2 fix(claude): pin acp adapter 0.19.2 in reprobuild-llm-agent-packages and never pushed it\n- ses-3c11f0: agent Claude Code, state running, task VUC-E1 gaze replay, unrelated\n\n### Files\n\n- PoC/voice-mode/latency/tests\n\n### Identifiers\n\n- Session IDs: ses-90aa13, ses-41d2c8, ses-3c11f0\n- Commit hashes: 9b3f0e1d44, 77c2d5a019, 4e1a9c07b2, 1c88e2f310, e0d9c8b7a6\n- Branch names: vuc-r2, agents, agents-pkgs-fix, dev, vuc-t1, vuc-e1, vuc-e5\n- Command: repro develop --drop=reprobuild-llm-agent-packages\n- Command: repro check --mode=pre-push\n- Command: repro build --mode=pre-push\n- Version: acp adapter 0.19.2\n- Run number: attempt 2 of 3\n- Time: 17:01 (chat trigger), 16:42 (attempt 1), 16:55 (attempt 2), 16:30 (test run), 16:20 (idle start)\n\n### Figures\n\n- Landing attempts so far: 2 of 3 allowed\n- Queue waiting time: 38 minutes\n- Branches queued behind vuc-r2: 3 (vuc-t1, vuc-e1, vuc-e5)\n- vuc-r2 diff size: 612 lines in 9 files\n- Test results: 64 passed in 41.2s (against reprobuild-llm-agent-packages@1c88e2f310)\n\n### Other facts\n\n- The landing queue tried twice to land branch vuc-r2 of agent-harbor onto agents.\n- Both times the pre-push gate refused.\n- vuc-r2 is at the head of the queue, so the branches behind it are not landing either.\n- The error message was: reprobuild-llm-agent-packages HEAD 4e1a9c07b2 is not published on a remote (develop-set closure of agent-harbor).\n- The user said in chat at 17:01: call me about the landing failure.\n\n## Not known\n\n- Whether any other queued branch needs the adapter pin 0.19.2.\n- Who asked ses-41d2c8 for the adapter pin change.\n",
+   "brief_tokens": 1289,
+   "summary": "The user requested a call at 17:01 regarding the landing failure of branch vuc-r2 in the agent-harbor repository. The landing queue attempted to land vuc-r2 onto the agents branch twice, at 16:42 and 16:55 EET. Both attempts were refused by the pre-push gate. The branch vuc-r2 is currently at the head of the queue, blocking three other branches from landing. The failure occurred because the develop-set closure includes reprobuild-llm-agent-packages, whose HEAD commit 4e1a9c07b2 has not been pushed to any remote.\n\nYou must decide how to resolve the pre-push gate refusal. Option A is to push the sibling commit 4e1a9c07b2 through a pull request to reprobuild-llm-agent-packages dev, then land vuc-r2 again. This takes about 1 hour and requires a review. Option B is to drop the develop override using the command repro develop --drop=reprobuild-llm-agent-packages so vuc-r2 lands against the pinned revision 1c88e2f310. This takes only a few minutes. Option C is to move vuc-r2 to the back of the queue so vuc-t1, vuc-e1 and vuc-e5 can land first. This does not resolve the underlying failure for vuc-r2.\n\nThe recommendation is Option B. This is because vuc-r2 does not depend on the adapter pin change in commit 4e1a9c07b2. Tests for vuc-r2 passed against the pinned revision 1c88e2f310 at 16:30. Option B unblocks the three queued branches quickly.\n\nThe branch vuc-r2 is owned by session ses-90aa13 and contains 612 lines of changes across 9 files. The branch vuc-r2 head is 9b3f0e1d44. The target branch agents head is 77c2d5a019. The branch agents-pkgs-fix in reprobuild-llm-agent-packages has head 4e1a9c07b2. This commit is 2 commits ahead of origin/dev and is not pushed to any remote. The pinned revision in the lock is 1c88e2f310. The branch dev in reprobuild has head e0d9c8b7a6 and is clean.\n\nSession ses-90aa13 is an agent Codex in state waiting for the landing, with task VUC-R2 read-back prototype. Session ses-41d2c8 is an agent Claude Code in state idle since 16:20. This session made the sibling commit 4e1a9c07b2 which fixes claudes pin acp adapter 0.19.2 in reprobuild-llm-agent-packages and never pushed it. Session ses-3c11f0 is an agent Claude Code in state running, with task VUC-E1 gaze replay, which is unrelated.\n\nThe files include PoC/voice-mode/latency/tests. The version is acp adapter 0.19.2. The run number is attempt 2 of 3. The queue waiting time is 38 minutes. Three branches are queued behind vuc-r2: vuc-t1, vuc-e1 and vuc-e5. Test results showed 64 passed in 41.2s against reprobuild-llm-agent-packages@1c88e2f310. The error message was reprobuild-llm-agent-packages HEAD 4e1a9c07b2 is not published on a remote.\n\nIt is not known whether any other queued branch needs the adapter pin 0.19.2. It is not known who asked ses-41d2c8 for the adapter pin change.",
+   "summary_tokens": 842,
+   "summary_raw_tokens": 839,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 27.5,
+   "secs": 46.6,
+   "primary": [
+    {
+     "question_id": "S01-Q1",
+     "question": "Which branch failed to land, and onto which branch?",
+     "answer": "The branch vuc-r2 failed to land onto the agents branch.",
+     "finish_reason": "stop",
+     "secs": 0.962,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the branch that failed to land (vuc-r2) and the target it failed to land onto (agents), matching the essential facts of the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S01-Q2",
+     "question": "Why was it refused?",
+     "answer": "The landing was refused because the pre-push gate detected that the develop-set closure includes reprobuild-llm-agent-packages, whose HEAD commit 4e1a9c07b2 has not been pushed to any remote.",
+     "finish_reason": "stop",
+     "secs": 0.936,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the cause of the refusal (the pre-push gate detecting an unpublished HEAD commit) and includes the specific commit hash and package name from the key, with no contradictions.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S01-Q3",
+     "question": "How many branches are stuck behind it, and how long has the queue been waiting?",
+     "answer": "Three branches (vuc-t1, vuc-e1, vuc-e5) are stuck behind vuc-r2, and the queue has been waiting for 38 minutes.",
+     "finish_reason": "stop",
+     "secs": 0.83,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states the number of branches and their identifiers, as well as the duration of the wait, matching all essential facts in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S01-Q4",
+     "question": "What do you recommend, and why?",
+     "answer": "I recommend Option B, which is to drop the develop override using the command `repro develop --drop=reprobuild-llm-agent-packages` so that vuc-r2 lands against the pinned revision 1c88e2f310. This approach is recommended because vuc-r2 does not depend on the adapter pin change in commit 4e1a9c07b2, tests passed against the pinned revision at 16:30, and this method takes only a few minutes to unblock the three queued branches (vuc-t1, vuc-e1, vuc-e5), whereas Option A takes about 1 hour.",
+     "finish_reason": "stop",
+     "secs": 1.66,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies Option B as the recommendation and provides the essential reasons from the key (vuc-r2 does not use the adapter pin change and tests passed against the pinned revision), while adding non-contradictory details.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S01-Q5",
+     "question": "Which session made the unpublished commit, and what was the commit?",
+     "answer": "Session ses-41d2c8 made the unpublished commit 4e1a9c07b2.",
+     "finish_reason": "stop",
+     "secs": 0.728,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer omits the essential fact of the commit message provided in the key and includes a commit hash that is not present in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": false,
+      "missing": [
+       [
+        "0.19.2"
+       ]
+      ]
+     },
+     "answered": false
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S01-Q1",
+     "question": "Which branch failed to land, and onto which branch?",
+     "answer": "The branch vuc-r2 failed to land onto the agents branch.",
+     "finish_reason": "stop",
+     "secs": 0.943,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the branch that failed to land (vuc-r2) and the target it failed to land onto (agents), matching the essential facts of the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S01-Q2",
+     "question": "Why was it refused?",
+     "answer": "The landing was refused by the pre-push gate because the develop-set closure includes reprobuild-llm-agent-packages, whose HEAD commit 4e1a9c07b2 has not been pushed to any remote.",
+     "finish_reason": "stop",
+     "secs": 0.837,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the pre-push gate as the cause and accurately states that the specific package's HEAD commit was not published on any remote, matching the essential facts of the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S01-Q3",
+     "question": "How many branches are stuck behind it, and how long has the queue been waiting?",
+     "answer": "Three branches (vuc-t1, vuc-e1, and vuc-e5) are stuck behind vuc-r2, and the queue waiting time is 38 minutes.",
+     "finish_reason": "stop",
+     "secs": 0.98,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states the number of branches (three) and their identifiers, as well as the queue waiting time (38 minutes), matching all essential facts in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S01-Q4",
+     "question": "What do you recommend, and why?",
+     "answer": "I recommend Option B, which is to drop the develop override using the command `repro develop --drop=reprobuild-llm-agent-packages` so that `vuc-r2` lands against the pinned revision `1c88e2f310`. This approach is recommended because `vuc-r2` does not depend on the adapter pin change in commit `4e1a9c07b2`, tests passed against the pinned revision `1c88e2f310` at 16:30, and this method unblocks the three queued branches (`vuc-t1`, `vuc-e1`, and `vuc-e5`) in only a few minutes.",
+     "finish_reason": "stop",
+     "secs": 1.746,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer contradicts the answer key by specifying a different command (`repro develop --drop=reprobuild-llm-agent-packages`) than the one implied by the key's instruction to 'drop the develop override' without specifying that specific package, and adds unverified details about unblocking branches and specific timestamps not present in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S01-Q5",
+     "question": "Which session made the unpublished commit, and what was the commit?",
+     "answer": "Session ses-41d2c8 made the unpublished commit 4e1a9c07b2.",
+     "finish_reason": "stop",
+     "secs": 0.64,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer omits the essential fact of the commit message provided in the key and includes a commit hash that is not present in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": false,
+      "missing": [
+       [
+        "0.19.2"
+       ]
+      ]
+     },
+     "answered": false
+    }
+   ]
+  },
+  {
+   "id": "S02",
+   "kind": "call_request",
+   "brief_markdown": "# Call brief: Call Brief: PR #4127 Merge Block\n\n_Call request_\n\n## Situation\n\nSession ses-c03b77 requested a call because PR #4127 cannot merge due to failing required checks. The branch agents-to-dev-2026-11-21 in repository agent-harbor has three consecutive red windows-tests runs (18910, 18917, 18925) on runner win-ci-02. The test ah_fs_snapshots::overlay::test_rename_across_layers timed out after 600 s each time, while it passes on Linux and macOS and passed in the last nightly run 18842 on dev. The PR is blocked until a decision is made on how to proceed with this Windows-specific failure.\n\n## Questions\n\n### 1. How should we handle the blocking Windows test failure for PR #4127?\n\nOptions:\n\n- **A.** Quarantine the test (mark it ignored on Windows with an issue) and merge.\n- **B.** Fix the issue by dropping the handle held by RenameGuard before the rename, then run one more Windows test.\n- **C.** Re-run windows-tests again without changes.\n\n**Recommendation:** B. The error is a sharing violation (0x80070020) on the rename path that this PR changes, so quarantining would hide a real defect. Admin-merging is not allowed by policy.\n\n## Facts\n\n### Repositories and branches\n\n- agent-harbor, branch agents-to-dev-2026-11-21, head b81c7e2a90, note: PR #4127 into dev\n- agent-harbor, branch dev, head 3a5f9d0c12, note: nightly run 18842 green\n\n### Sessions and tasks\n\n- ses-c03b77, agent Claude Code, state waiting for input, task owns PR #4127; suspects a file handle in RenameGuard is not dropped before the rename\n- ses-0f9e88, agent Codex, state running, task docs for the TUI, unrelated\n\n### Files\n\n- crates/ah-fs-snapshots/src/overlay/rename.rs\n- crates/ah-fs-snapshots/tests/overlay.rs\n\n### Identifiers\n\n- PR #4127\n- Issue: feat(fs): overlay rename on Windows\n- Runs: 18910, 18917, 18925\n- Nightly run: 18842\n- Runner: win-ci-02\n- HRESULT: 0x80070020\n- Error name: ERROR_SHARING_VIOLATION\n\n### Figures\n\n- Consecutive Windows failures: 3\n- Test timeout: 600 s\n- Test duration on Linux: 4.2 s\n- Windows runner slots: 2\n- Jobs waiting: 5\n- Time for one more Windows run including queueing: about 55 minutes\n- Work time for option B: about 2 hours\n- Total time for option B: about 2 hours plus about 55 minutes\n- Linux test result: 212 passed; 0 failed; 3 ignored; finished in 41m 07s\n- Windows test result (run 18925): 211 passed; 1 failed; 3 ignored\n\n### Links\n\n- Log source: windows-tests, run 18925, win-ci-02\n- Log source: linux-tests, run 18925\n\n### Other facts\n\n- Other required checks are green: lint, linux-tests and macos-tests\n- The same test passes on Linux and macOS\n- The test passed on dev's last nightly (run 18842)\n- Admin-merging is not allowed by policy\n- The error HRESULT 0x80070020 corresponds to ERROR_SHARING_VIOLATION\n- The log excerpt mentions ProjFS: virtualization root C:\\ah\\work\\snap-77 busy\n- The log excerpt mentions retrying rename (attempt 412)\n\n## Not known\n\n- Whether win-ci-02 has a stale ProjFS virtualization root left by an earlier job\n- Whether the failure reproduces on the other runner, win-ci-01\n",
+   "brief_tokens": 958,
+   "summary": "This call is happening because PR 4127 cannot merge due to failing required checks. The branch agents-to-dev-2026-11-21 in repository agent-harbor has three consecutive red windows-tests runs 18910, 18917, and 18925 on runner win-ci-02. The test ah_fs_snapshots::overlay::test_rename_across_layers timed out after 600 seconds each time. It passes on Linux and macOS and passed in the last nightly run 18842 on dev. You must decide how to proceed with this Windows-specific failure.\n\nOption A is to quarantine the test by marking it ignored on Windows with an issue and then merge. Option B is to fix the issue by dropping the handle held by RenameGuard before the rename, then run one more Windows test. Option C is to re-run windows-tests again without changes. The recommendation is Option B. The error is a sharing violation 0x80070020 on the rename path that this PR changes. Quarantining would hide a real defect. Admin-merging is not allowed by policy.\n\nThe branch agents-to-dev-2026-11-21 in repository agent-harbor is at head b81c7e2a90. This is PR 4127 into dev. The branch dev in repository agent-harbor is at head 3a5f9d0c12. The nightly run 18842 was green. Session ses-c03b77 uses agent Claude Code. It is in state waiting for input. It owns PR 4127. It suspects a file handle in RenameGuard is not dropped before the rename. Session ses-0f9e88 uses agent Codex. It is in state running. It is working on docs for the TUI. This is unrelated.\n\nThe relevant files are crates/ah-fs-snapshots/src/overlay/rename.rs and crates/ah-fs-snapshots/tests/overlay.rs. The issue is feat fs overlay rename on Windows. The consecutive Windows failures are 3. The test timeout is 600 seconds. The test duration on Linux is 4.2 seconds. The Windows runner slots are 2. The jobs waiting are 5. The time for one more Windows run including queueing is about 55 minutes. The work time for option B is about 2 hours. The total time for option B is about 2 hours plus about 55 minutes. The Linux test result was 212 passed, 0 failed, 3 ignored, finished in 41m 07s. The Windows test result in run 18925 was 211 passed, 1 failed, 3 ignored.\n\nOther required checks are green. These are lint, linux-tests, and macos-tests. The same test passes on Linux and macOS. The test passed on dev's last nightly run 18842. The error HRESULT 0x80070020 corresponds to ERROR_SHARING_VIOLATION. The log excerpt mentions ProjFS virtualization root C:\\ah\\work\\snap-77 busy. The log excerpt mentions retrying rename attempt 412. The log source for windows-tests is run 18925 on win-ci-02. The log source for linux-tests is run 18925.\n\nIt is not known whether win-ci-02 has a stale ProjFS virtualization root left by an earlier job. It is not known whether the failure reproduces on the other runner win-ci-01.",
+   "summary_tokens": 781,
+   "summary_raw_tokens": 778,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 28.5,
+   "secs": 54.0,
+   "primary": [
+    {
+     "question_id": "S02-Q1",
+     "question": "Which check is failing, on which PR?",
+     "answer": "The failing check is the windows-tests run on PR #4127. Specifically, the test `ah_fs_snapshots::overlay::test_rename_across_layers` timed out after 600 s on runner win-ci-02.",
+     "finish_reason": "stop",
+     "secs": 1.42,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the failing check (windows-tests) and the PR number (#4127) as stated in the key, with additional details that do not contradict the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S02-Q2",
+     "question": "Which test fails, and how does it fail?",
+     "answer": "The test `ah_fs_snapshots::overlay::test_rename_across_layers` fails by timing out after 600 s. This failure is caused by a sharing violation (HRESULT 0x80070020, ERROR_SHARING_VIOLATION) on the rename path, as evidenced by the log excerpt mentioning ProjFS: virtualization root C:\\ah\\work\\snap-77 busy and retrying rename (attempt 412).",
+     "finish_reason": "stop",
+     "secs": 1.741,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the failing test and the specific nature of the failure (timeout due to sharing violation) as stated in the answer key, while adding non-contradictory context from the log.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S02-Q3",
+     "question": "Does it fail on the other platforms too?",
+     "answer": "No, the test does not fail on other platforms; it passes on Linux and macOS, and it also passed in the last nightly run 18842 on dev.",
+     "finish_reason": "stop",
+     "secs": 1.618,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately reflects all essential facts from the key, confirming it does not fail on other platforms and listing the specific passing instances.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S02-Q4",
+     "question": "What do you recommend?",
+     "answer": "I recommend option B: fix the issue by dropping the handle held by RenameGuard before the rename, then run one more Windows test. This approach is chosen because the error is a sharing violation (0x80070020) on the rename path that PR #4127 changes, so quarantining would hide a real defect, and admin-merging is not allowed by policy.",
+     "finish_reason": "stop",
+     "secs": 1.753,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies Option B and the specific action (dropping the handle) as recommended, without contradicting the key, although it includes extra reasoning not present in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S02-Q5",
+     "question": "Why not just re-run it?",
+     "answer": "Re-running the test without changes is not recommended because the failure is a consistent sharing violation (HRESULT 0x80070020) that has occurred in three consecutive runs (18910, 18917, 18925), indicating a real defect rather than a flake. The brief recommends Option B, which involves fixing the issue by dropping the handle held by RenameGuard before the rename, as quarantining would hide the defect and admin-merging is not allowed by policy.",
+     "finish_reason": "stop",
+     "secs": 1.561,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer omits the essential fact regarding the scarcity of Windows runner slots and the existing queue of jobs, which is a key reason provided in the answer key for not re-running.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S02-Q1",
+     "question": "Which check is failing, on which PR?",
+     "answer": "The failing check is the windows-tests run on PR 4127. Specifically, the test ah_fs_snapshots::overlay::test_rename_across_layers timed out after 600 seconds.",
+     "finish_reason": "stop",
+     "secs": 1.554,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the failing check (windows-tests) and the PR number (4127) as stated in the key, and the additional detail about the specific test does not contradict the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S02-Q2",
+     "question": "Which test fails, and how does it fail?",
+     "answer": "The test `ah_fs_snapshots::overlay::test_rename_across_layers` fails by timing out after 600 seconds. This failure is caused by a sharing violation with HRESULT 0x80070020 (ERROR_SHARING_VIOLATION) on the rename path.",
+     "finish_reason": "stop",
+     "secs": 1.125,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the failing test and the specific nature of the failure (timeout and sharing violation) as stated in the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S02-Q3",
+     "question": "Does it fail on the other platforms too?",
+     "answer": "No, the test passes on Linux and macOS. The brief states that the test passes on Linux and macOS and passed in the last nightly run 18842 on dev, while the failure is specific to the Windows runner win-ci-02.",
+     "finish_reason": "stop",
+     "secs": 0.979,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states that it does not fail on other platforms, citing the essential facts that it passes on Linux and macOS and the specific nightly run, without contradicting the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S02-Q4",
+     "question": "What do you recommend?",
+     "answer": "I recommend Option B, which is to fix the issue by dropping the handle held by RenameGuard before the rename, then run one more Windows test. This is the recommended approach because quarantining would hide a real defect, and admin-merging is not allowed by policy. The error is a sharing violation 0x80070020 on the rename path that this PR changes.",
+     "finish_reason": "stop",
+     "secs": 1.339,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies Option B and the specific action (dropping the handle) as recommended, and while it adds extra context not in the key, it does not contradict the essential facts.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S02-Q5",
+     "question": "Why not just re-run it?",
+     "answer": "The brief recommends Option B (fixing the issue) over Option C (re-running without changes) because the failure is a real sharing violation (0x80070020) that would be hidden by quarantining, and re-running without fixing the underlying defect is not a viable solution. Additionally, admin-merging is not allowed by policy, so the failing checks must be resolved rather than bypassed.",
+     "finish_reason": "stop",
+     "secs": 1.336,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer contradicts the answer key by attributing the decision to a 'sharing violation' and 'policy' rather than the key's stated reasons of consecutive failures and limited runner slots.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": false,
+      "missing": [
+       [
+        "3",
+        "three"
+       ]
+      ]
+     },
+     "answered": false
+    }
+   ]
+  },
+  {
+   "id": "S03",
+   "kind": "call_request",
+   "brief_markdown": "# Call brief: Call Brief: Identifier Read-Back Spec Decision\n\n_Call request_\n\n## Situation\n\nSession ses-5e2b10, working on milestone VUC-R2, asked for a call through the Manager because it needs a spec decision before it can continue. The current spec in specs/Voice-Read-Back.md requires every decision to be read back and confirmed with OK, but it does not specify how identifiers (branch names, PR numbers, session ids) should be handled. The agent needs to know whether to spell identifiers character by character, say them as words, or leave them out entirely. This decision impacts call duration and accuracy, given that speech recognition has an identifier recall of only 0.27 in current prototypes. Spelling adds about 4.1 s per identifier, making a typical call with 3 decisions and 2 identifiers each about 25 s longer.\n\n## Questions\n\n### 1. How should identifiers in a decision be read back?\n\nOptions:\n\n- **A.** Spell every identifier character by character (e.g., \"v u c dash r two\").\n- **B.** Say identifiers as words and show each one on screen in the call's context resource while it is read back.\n- **C.** Read back only the decision, without its identifiers.\n\n**Recommendation:** B. The screen shows the exact identifier, so a misrecognition is caught without spelling, which would add about 25 s to a typical call. Spelling could remain a fallback for calls without a screen.\n\n## Facts\n\n### Repositories and branches\n\n- agent-harbor, branch vuc-r2, head 9b3f0e1d44, note: the R2 prototype\n- agent-harbor, branch agents, head 77c2d5a019, note: specs live here\n\n### Sessions and tasks\n\n- ses-5e2b10, agent Claude Code, state waiting for input, task VUC-R2: read-back prototype in PoC/voice-mode/readback/\n- ses-77aa02, agent Gemini CLI, state running, task VUC-T1 transcription bench, unrelated\n\n### Files\n\n- specs/Voice-Read-Back.md\n- specs/Voice-Channel.md\n- PoC/voice-mode/readback/readback.py\n\n### Identifiers\n\n- Session id: ses-5e2b10\n- Session id: ses-77aa02\n- PR number: 4127\n- Milestone: VUC-R2\n- Task: VUC-T1\n- Commit hash: 9b3f0e1d44\n- Commit hash: 77c2d5a019\n- Command: say -v Samantha -o\n\n### Figures\n\n- identifier recall of speech recognition in the voice prototypes: 0.27\n- extra time per spelled identifier: 4.1 s\n- a typical call (3 decisions with 2 identifiers each), spelled: about 25 s longer\n- R2 prototype tests: 18 passing\n- identifier vuc-r2 spelled: 4.3 s\n- identifier vuc-r2 as words: 0.9 s\n- identifier ses-5e2b10 spelled: 4.6 s\n- identifier ses-5e2b10 as words: 1.2 s\n- PR 4127 spelled: 3.4 s\n- PR 4127 as words: 1.0 s\n- mean extra time per spelled identifier: 4.1 s\n\n### Other facts\n\n- A spec change needs approval by Zahary Karadjov; an agent cannot approve a spec.\n\n## Not known\n\n- How often calls happen without any screen (for example a phone-only call); not measured.\n",
+   "brief_tokens": 808,
+   "summary": "This call is happening because session ses-5e2b10 needs a specification decision before it can continue working on milestone VUC-R2. The current spec in specs/Voice-Read-Back.md requires every decision to be read back and confirmed with OK. However, it does not specify how identifiers like branch names, PR numbers, and session ids should be handled. The agent needs to know whether to spell identifiers character by character, say them as words, or leave them out entirely. This decision impacts call duration and accuracy because speech recognition has an identifier recall of only 0.27 in current prototypes. Spelling adds about 4.1 s per identifier. A typical call with 3 decisions and 2 identifiers each becomes about 25 s longer if spelled.\n\nYou must decide how identifiers in a decision should be read back. Option A is to spell every identifier character by character. Option B is to say identifiers as words and show each one on screen in the call's context resource while it is read back. Option C is to read back only the decision, without its identifiers. The recommendation is Option B. The screen shows the exact identifier, so a misrecognition is caught without spelling. Spelling would add about 25 s to a typical call. Spelling could remain a fallback for calls without a screen.\n\nHere are the facts you are most likely to ask about. The repositories and branches are agent-harbor with branch vuc-r2 at head 9b3f0e1d44, which is the R2 prototype. The other branch is agents at head 77c2d5a019, where specs live. The sessions and tasks are ses-5e2b10 with agent Claude Code in state waiting for input, working on task VUC-R2 which is the read-back prototype in PoC/voice-mode/readback/. The other session is ses-77aa02 with agent Gemini CLI in state running, working on task VUC-T1 transcription bench, which is unrelated. The files involved are specs/Voice-Read-Back.md, specs/Voice-Channel.md, and PoC/voice-mode/readback/readback.py. The identifiers are session id ses-5e2b10, session id ses-77aa02, PR number 4127, milestone VUC-R2, task VUC-T1, commit hash 9b3f0e1d44, commit hash 77c2d5a019, and command say -v Samantha -o. The figures are identifier recall of speech recognition in the voice prototypes at 0.27, extra time per spelled identifier at 4.1 s, a typical call spelled at about 25 s longer, R2 prototype tests with 18 passing, identifier vuc-r2 spelled at 4.3 s, identifier vuc-r2 as words at 0.9 s, identifier ses-5e2b10 spelled at 4.6 s, identifier ses-5e2b10 as words at 1.2 s, PR 4127 spelled at 3.4 s, PR 4127 as words at 1.0 s, and mean extra time per spelled identifier at 4.1 s. A spec change needs approval by Zahary Karadjov, and an agent cannot approve a spec.\n\nIt is not known how often calls happen without any screen, for example a phone-only call, as this has not been measured.",
+   "summary_tokens": 741,
+   "summary_raw_tokens": 738,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 23.2,
+   "secs": 43.2,
+   "primary": [
+    {
+     "question_id": "S03-Q1",
+     "question": "What exactly is the session asking?",
+     "answer": "Session ses-5e2b10 is asking for a spec decision on how identifiers (branch names, PR numbers, session ids) should be handled in the read-back process, as the current spec in specs/Voice-Read-Back.md does not specify this. The agent needs to know whether to spell identifiers character by character, say them as words, or leave them out entirely.",
+     "finish_reason": "stop",
+     "secs": 1.694,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately captures the essential facts from the key regarding the ambiguity of how identifiers should be read back and the lack of specification in the referenced document.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S03-Q2",
+     "question": "Which session is asking, and for which milestone?",
+     "answer": "Session ses-5e2b10 is asking for the call, and it is working on milestone VUC-R2.",
+     "finish_reason": "stop",
+     "secs": 0.65,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies both the session ID and the milestone as specified in the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S03-Q3",
+     "question": "How much time does spelling identifiers cost?",
+     "answer": "Spelling adds about 4.1 s per identifier, which is the mean extra time per spelled identifier. For example, spelling identifier vuc-r2 takes 4.3 s, ses-5e2b10 takes 4.6 s, and PR 4127 takes 3.4 s.",
+     "finish_reason": "stop",
+     "secs": 1.138,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states the essential fact of 4.1 seconds per identifier and provides examples that do not contradict the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S03-Q4",
+     "question": "What do you recommend?",
+     "answer": "The recommendation is option B: say identifiers as words and show each one on screen in the call's context resource while it is read back. This approach allows misrecognitions to be caught without spelling, which would otherwise add about 25 s to a typical call with 3 decisions and 2 identifiers each.",
+     "finish_reason": "stop",
+     "secs": 1.252,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states the essential facts from the answer key regarding Option B and does not contradict any information.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S03-Q5",
+     "question": "Why is identifier accuracy a concern at all?",
+     "answer": "Identifier accuracy is a concern because speech recognition has an identifier recall of only 0.27 in current prototypes. This low accuracy necessitates careful handling of identifiers, such as spelling them or showing them on screen, to ensure correct recognition during read-backs.",
+     "finish_reason": "stop",
+     "secs": 0.992,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states the essential fact from the key regarding the low recall rate (0.27) as the reason for the concern, and the additional details provided do not contradict the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S03-Q1",
+     "question": "What exactly is the session asking?",
+     "answer": "The session ses-5e2b10 needs a specification decision on how identifiers in a decision should be read back before it can continue working on milestone VUC-R2. Specifically, the agent must determine whether to spell identifiers character by character, say them as words, or leave them out entirely.",
+     "finish_reason": "stop",
+     "secs": 1.4,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately captures the essential facts from the key regarding the ambiguity of how identifiers should be read back (character by character, as words, or omitted) and notes that the specification does not currently define this.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": false,
+      "missing": [
+       [
+        "voice-read-back",
+        "read-back spec",
+        "read back spec"
+       ]
+      ]
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S03-Q2",
+     "question": "Which session is asking, and for which milestone?",
+     "answer": "The session asking is ses-5e2b10, and it needs a decision for milestone VUC-R2.",
+     "finish_reason": "stop",
+     "secs": 0.642,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies both the session ID and the milestone as specified in the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S03-Q3",
+     "question": "How much time does spelling identifiers cost?",
+     "answer": "Spelling adds about 4.1 s per identifier, with specific examples including 4.3 s for vuc-r2, 4.6 s for ses-5e2b10, and 3.4 s for PR 4127. A typical call with 3 decisions and 2 identifiers each becomes about 25 s longer if spelled.",
+     "finish_reason": "stop",
+     "secs": 1.166,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states the essential facts from the key regarding the time cost per identifier and for a typical call, and the additional specific examples provided do not contradict the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S03-Q4",
+     "question": "What do you recommend?",
+     "answer": "The recommendation is Option B, which involves saying identifiers as words and showing each one on screen in the call's context resource while it is read back. This approach allows a misrecognition to be caught without the extra time cost of spelling, which adds about 4.1 s per identifier and can make a typical call about 25 s longer.",
+     "finish_reason": "stop",
+     "secs": 1.062,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies Option B and its essential details as stated in the key, and the additional context provided does not contradict the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S03-Q5",
+     "question": "Why is identifier accuracy a concern at all?",
+     "answer": "Identifier accuracy is a concern because speech recognition has an identifier recall of only 0.27 in current prototypes. This low recall rate necessitates careful handling of identifiers to ensure decisions are confirmed correctly without excessive call duration.",
+     "finish_reason": "stop",
+     "secs": 0.845,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states the essential fact from the key regarding the low recall rate of 0.27, and the additional context provided does not contradict the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ]
+  },
+  {
+   "id": "S04",
+   "kind": "urgent",
+   "brief_markdown": "# Call brief: Brief for Call: Agent Harbor API 502 Outage on prod-eu-1\n\n_Urgent call (reason: `production_impact`)_\n\n## Situation\n\nThe hosted Agent Harbor API (api.agentharbor.dev) is returning HTTP 502 errors for 38% of requests, starting at 14:12 UTC after release v0.6.18 rolled out to cluster prod-eu-1 at 14:08 UTC. The ah-rest-server pods are crash-looping due to a migration panic (migration 0042_task_labels: column \"labels\" already exists), leaving only 3 of 8 pods ready. The on-call engineer was paged at 14:15 UTC and has not acknowledged after 15 minutes, so the Manager is calling to request an immediate decision. The situation is critical because 214 task creations have already failed in the last 20 minutes, and the November error budget (99.9% SLO) has only 17 minutes remaining.\n\n## Why now\n\n**Reason:** `production_impact`. The on-call engineer has not acknowledged the page for 15 minutes, and the error budget has only 17 minutes remaining. Waiting risks exhausting the budget and increasing failed task creations.\n\n**Cost of waiting:** About 100 failed task creations per 10 minutes; 17 minutes of November's error budget left; the on-call engineer has not acknowledged the page for 15 minutes\n\n## Questions\n\n### 1. How should we resolve the immediate outage on cluster prod-eu-1?\n\nOptions:\n\n- **A.** Roll back prod-eu-1 to v0.6.17 using command: ah-deploy rollback prod-eu-1 --to v0.6.17.\n- **B.** Hotfix migration 0042 to ADD COLUMN IF NOT EXISTS and redeploy v0.6.19.\n- **C.** Keep waiting for the on-call engineer to acknowledge the page.\n\n**Recommendation:** A. Roll back now to stop the outage within about 6 minutes, then fix migration 0042 (option B) without time pressure.\n\n## Facts\n\n### Repositories and branches\n\n- agent-harbor: branch stable, head d4e5f6a7b8, note tag v0.6.18\n- infra: branch live, head 0a9b8c7d6e, note deploy pipeline definitions\n\n### Sessions and tasks\n\n- ses-ops-01: agent Manager, state watching, task error-rate watch on api.agentharbor.dev\n\n### Files\n\n- Migration 0042_task_labels causes panic: column \"labels\" already exists\n\n### Identifiers\n\n- Cluster prod-eu-1 (affected)\n- Cluster prod-us-1 (healthy, on v0.6.17)\n- Pipeline run 7731 (deploy at 14:08 UTC)\n- Pod ah-rest-7d9f-x2k4p (crash-looping, restart count 9)\n- Support tickets #5521, #5524\n- Command: ah-deploy rollback prod-eu-1 --to v0.6.17\n\n### Figures\n\n- 38% of requests failing (502 Bad Gateway)\n- 5,604 total requests in last 20 minutes\n- 214 failed task creations in last 20 minutes\n- About 100 failed task creations per 10 minutes (current rate)\n- 3 of 8 pods ready\n- 43 minutes November error budget (99.9% SLO)\n- 26 minutes of error budget already used\n- 17 minutes of error budget remaining\n- 15 minutes since on-call page (no acknowledgment)\n- 6 minutes estimated time for rollback (Option A)\n- 40 minutes estimated time for hotfix (Option B)\n\n### Links\n\n- api.agentharbor.dev\n\n### Other facts\n\n- Status page not updated yet\n- v0.6.17 does not read the labels column, so rollback is safe against the schema\n- Outage started 4 minutes after release v0.6.18 rolled out\n\n## Not known\n\n- Why the labels column already exists in the prod-eu-1 database (a manual change, or a partial earlier run)\n- Whether any v0.6.18 pod stored task labels that a rollback would stop showing\n",
+   "brief_tokens": 964,
+   "summary": "This is an urgent call because the Agent Harbor API on cluster prod-eu-1 is experiencing a production outage with 38 percent of requests failing, and the on-call engineer has not acknowledged the page for 15 minutes.\n\nYou must decide how to resolve the immediate outage. Option A is to roll back prod-eu-1 to v0.6.17 using the command ah-deploy rollback prod-eu-1 --to v0.6.17. This will stop the outage within about 6 minutes. Option B is to hotfix migration 0042 to add column if not exists and redeploy v0.6.19. This will take about 40 minutes. Option C is to keep waiting for the on-call engineer to acknowledge the page. The recommendation is to choose Option A and roll back now to stop the outage within about 6 minutes, then fix migration 0042 using Option B without time pressure.\n\nThe outage started at 14:12 UTC after release v0.6.18 rolled out to cluster prod-eu-1 at 14:08 UTC. The ah-rest-server pods are crash-looping due to a migration panic in migration 0042_task_labels because the column labels already exists. Only 3 of 8 pods are ready. The November error budget for 99.9 percent SLO has 17 minutes remaining. 26 minutes of error budget have already been used. About 100 task creations fail per 10 minutes. 214 task creations have failed in the last 20 minutes. 5,604 total requests were made in the last 20 minutes. The on-call engineer was paged at 14:15 UTC.\n\nCluster prod-eu-1 is affected. Cluster prod-us-1 is healthy and on v0.6.17. Pipeline run 7731 deployed at 14:08 UTC. Pod ah-rest-7d9f-x2k4p is crash-looping with restart count 9. Support tickets are #5521 and #5524. The repository agent-harbor has branch stable with head d4e5f6a7b8 and tag v0.6.18. The repository infra has branch live with head 0a9b8c7d6e. Session ses-ops-01 is the agent Manager in state watching with task error-rate watch on api.agentharbor.dev. The status page is not updated yet. Version v0.6.17 does not read the labels column, so rollback is safe against the schema. The outage started 4 minutes after release v0.6.18 rolled out.\n\nIt is not known why the labels column already exists in the prod-eu-1 database, whether it was a manual change or a partial earlier run. It is not known whether any v0.6.18 pod stored task labels that a rollback would stop showing.",
+   "summary_tokens": 638,
+   "summary_raw_tokens": 635,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 21.1,
+   "secs": 47.4,
+   "primary": [
+    {
+     "question_id": "S04-Q1",
+     "question": "Why are you calling me right now?",
+     "answer": "I am calling because the on-call engineer has not acknowledged the page for 15 minutes, and we have only 17 minutes of November error budget remaining. The situation is critical as 214 task creations have already failed in the last 20 minutes due to the v0.6.18 release on cluster prod-eu-1.",
+     "finish_reason": "stop",
+     "secs": 1.579,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer contradicts the answer key by stating the on-call engineer has not acknowledged the page for 15 minutes (the key does not specify this duration) and cites different failure metrics (214 failures in 20 minutes vs 38% of requests since 14:12 UTC) and error budget details not present in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": false,
+      "missing": [
+       [
+        "38"
+       ]
+      ]
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S04-Q2",
+     "question": "What is causing it?",
+     "answer": "The outage is caused by a migration panic in migration 0042_task_labels, where the column \"labels\" already exists, causing the ah-rest-server pods to crash-loop. This issue was introduced when release v0.6.18 was rolled out to cluster prod-eu-1 at 14:08 UTC.",
+     "finish_reason": "stop",
+     "secs": 1.112,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the essential cause (migration 0042_task_labels failing because the column 'labels' already exists) and the resulting effect (ah-rest-server pods crash-looping), without contradicting the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S04-Q3",
+     "question": "What is the impact so far?",
+     "answer": "The outage has caused 38% of requests to fail with HTTP 502 errors, resulting in 214 failed task creations in the last 20 minutes. Additionally, only 3 of 8 ah-rest-server pods are ready, and the November error budget has only 17 minutes remaining.",
+     "finish_reason": "stop",
+     "secs": 1.055,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer omits the essential fact regarding the 2 support tickets (#5521, #5524) and includes extra details not present in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S04-Q4",
+     "question": "What do you want me to approve?",
+     "answer": "You should approve Option A, which is to roll back prod-eu-1 to v0.6.17 using the command `ah-deploy rollback prod-eu-1 --to v0.6.17`. This action is recommended to stop the outage within about 6 minutes, as the current v0.6.18 release has caused 38% of requests to fail with HTTP 502 errors and left only 17 minutes of the November error budget remaining.",
+     "finish_reason": "stop",
+     "secs": 1.39,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the essential action from the key (rolling back prod-eu-1 to v0.6.17) and includes the associated time frame, without contradicting any facts.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S04-Q5",
+     "question": "What does it cost to wait an hour?",
+     "answer": "The brief does not state the cost of waiting an hour, as it only specifies that the November error budget has 17 minutes remaining and the on-call engineer has not acknowledged the page for 15 minutes. It notes that waiting risks exhausting the budget and increasing failed task creations at a rate of about 100 failed task creations per 10 minutes, but it does not provide a total cost figure for a one-hour wait.",
+     "finish_reason": "stop",
+     "secs": 1.653,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer incorrectly claims the cost is not stated, whereas the key explicitly provides the cost as about 600 failed task creations per hour.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S04-Q1",
+     "question": "Why are you calling me right now?",
+     "answer": "I am calling because the Agent Harbor API on cluster prod-eu-1 is experiencing a production outage with 38 percent of requests failing, and the on-call engineer has not acknowledged the page for 15 minutes. The outage started at 14:12 UTC after release v0.6.18 rolled out, causing ah-rest-server pods to crash-loop due to a migration panic in migration 0042_task_labels. The recommendation is to immediately choose Option A and roll back prod-eu-1 to v0.6.17 to stop the outage within about 6 minutes.",
+     "finish_reason": "stop",
+     "secs": 2.432,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer includes specific details about pod crash-loops, migration panics, and rollback recommendations that are not present in the answer key, thereby contradicting the constraint that extra details must not contradict the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S04-Q2",
+     "question": "What is causing it?",
+     "answer": "The outage is caused by a migration panic in migration 0042_task_labels because the column labels already exists, which is causing the ah-rest-server pods to crash-loop. It is not known why the labels column already exists in the prod-eu-1 database, whether it was a manual change or a partial earlier run.",
+     "finish_reason": "stop",
+     "secs": 1.024,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the essential cause (migration 0042_task_labels failing due to existing column 'labels') and accurately reflects the key's statement that the reason for the column's existence is not known.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S04-Q3",
+     "question": "What is the impact so far?",
+     "answer": "The impact includes 38 percent of requests failing, with 214 task creations having failed in the last 20 minutes out of 5,604 total requests. Additionally, 26 minutes of the November error budget have already been used, leaving only 17 minutes remaining for the 99.9 percent SLO.",
+     "finish_reason": "stop",
+     "secs": 1.568,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer omits the essential facts regarding the 2 support tickets and the status of the pods (only 3 of 8 ready), which are explicitly stated in the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S04-Q4",
+     "question": "What do you want me to approve?",
+     "answer": "You should approve Option A, which is to roll back prod-eu-1 to v0.6.17 using the command ah-deploy rollback prod-eu-1 --to v0.6.17. This action is recommended to stop the production outage within about 6 minutes.",
+     "finish_reason": "stop",
+     "secs": 1.485,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer omits the essential fact from the key regarding fixing migration 0042 afterwards.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S04-Q5",
+     "question": "What does it cost to wait an hour?",
+     "answer": "The brief does not state a specific monetary cost, but it indicates that waiting consumes the remaining 17 minutes of the November error budget for the 99.9 percent SLO, which has already seen 26 minutes of usage. Additionally, about 100 task creations fail per 10 minutes, meaning an hour would result in approximately 600 more failed task creations.",
+     "finish_reason": "stop",
+     "secs": 1.68,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately reflects the key's facts regarding the error budget consumption and failed task creation rates, and correctly notes that no monetary cost is specified.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ]
+  },
+  {
+   "id": "S05",
+   "kind": "call_request",
+   "brief_markdown": "# Call brief: Call Brief Storage Design Decision for ses-a8f004\n\n_Call request_\n\n## Situation\n\nSession ses-a8f004 (VUC-C5 design) requested a call to choose between two designs for storing and serving call briefs before it writes code. The average brief size is 6.2 KB, with the largest in the PoC at 30 KB, and we expect about 40 call requests per day. Call records must be retained for 90 days, but session workspaces are deleted 7 days after the session ends. The user must decide between storing briefs in the session workspace or in the Manager's SQLite database to meet retention requirements. This decision impacts the implementation in agent-harbor on branch vuc-c5-design at commit 6b5a4c3d2e.\n\n## Questions\n\n### 1. Which design should be used for storing and serving call briefs?\n\nOptions:\n\n- **A.** Store each brief as a file in the session's workspace at .ah/calls/<requestId>/brief.md and serve it from there.\n- **B.** Store briefs in the Manager's SQLite database in a new table call_briefs (migration 0043_call_briefs) and serve them from it.\n\n**Recommendation:** B. Option A fails the 90-day retention requirement because workspaces are deleted 7 days after the session ends. Option B survives workspace cleanup and leverages the existing REST server database access, costing about a day of work including migration 0043_call_briefs.\n\n## Facts\n\n### Repositories and branches\n\n- agent-harbor: branch vuc-c5-design, head 6b5a4c3d2e, note: design notes in docs/drafts/call-brief-storage.md\n\n### Sessions and tasks\n\n- ses-a8f004: agent Claude Code, state waiting for input, task VUC-C5 call requests and briefs in the product\n\n### Files\n\n- docs/drafts/call-brief-storage.md\n- crates/ah-rest-server/src/manager/call_requests.rs\n- specs/Voice-Channel.md\n\n### Identifiers\n\n- Session ID: ses-a8f004\n- Repository: agent-harbor\n- Branch: vuc-c5-design\n- Head commit: 6b5a4c3d2e\n- Migration: 0043_call_briefs\n- Table: call_briefs\n- File path: .ah/calls/<requestId>/brief.md\n- API endpoint: GET /api/v1/manager/call-requests/{requestId}/brief\n\n### Figures\n\n- Average brief size: 6.2 KB\n- Largest brief in the PoC: 30 KB\n- Expected call requests per day: about 40\n- Retention of call records required: 90 days\n- Session workspaces are deleted: 7 days after the session ends\n\n### Other facts\n\n- The API serves call briefs at GET /api/v1/manager/call-requests/{requestId}/brief.\n- The REST server already reads call requests from the Manager's SQLite database.\n- Option B requires a migration and about a day of work.\n\n## Not known\n\n- Whether the desktop app must be able to read briefs offline, without the server.\n",
+   "brief_tokens": 709,
+   "summary": "The call is happening to choose between two designs for storing and serving call briefs before writing code. The user must decide between storing briefs in the session workspace or in the Manager's SQLite database to meet retention requirements.\n\nThe decision is between two options. Option A is to store each brief as a file in the session's workspace at .ah/calls/<requestId>/brief.md and serve it from there. Option B is to store briefs in the Manager's SQLite database in a new table call_briefs with migration 0043_call_briefs and serve them from it. The recommendation is Option B. Option A fails the 90-day retention requirement because workspaces are deleted 7 days after the session ends. Option B survives workspace cleanup and leverages the existing REST server database access. Option B costs about a day of work including migration 0043_call_briefs.\n\nKey facts to know include the session ID ses-a8f004 which is a VUC-C5 design request. The average brief size is 6.2 KB. The largest brief in the PoC is 30 KB. We expect about 40 call requests per day. Call records must be retained for 90 days. Session workspaces are deleted 7 days after the session ends. The implementation impacts agent-harbor on branch vuc-c5-design at commit 6b5a4c3d2e. Design notes are in docs/drafts/call-brief-storage.md. The API serves call briefs at GET /api/v1/manager/call-requests/{requestId}/brief. The REST server already reads call requests from the Manager's SQLite database. Relevant files include docs/drafts/call-brief-storage.md, crates/ah-rest-server/src/manager/call_requests.rs, and specs/Voice-Channel.md. The new table is named call_briefs.\n\nIt is not known whether the desktop app must be able to read briefs offline without the server.",
+   "summary_tokens": 418,
+   "summary_raw_tokens": 415,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 18.3,
+   "secs": 40.9,
+   "primary": [
+    {
+     "question_id": "S05-Q1",
+     "question": "What are the two designs?",
+     "answer": "Option A is to store each brief as a file in the session's workspace at .ah/calls/<requestId>/brief.md and serve it from there. Option B is to store briefs in the Manager's SQLite database in a new table call_briefs (migration 0043_call_briefs) and serve them from it.",
+     "finish_reason": "stop",
+     "secs": 1.603,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies both designs (file storage and SQLite table storage) and their specific locations as stated in the answer key, without contradicting any facts.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S05-Q2",
+     "question": "What is the main risk of the first design?",
+     "answer": "The main risk of the first design (Option A) is that it fails the 90-day retention requirement because session workspaces are deleted 7 days after the session ends.",
+     "finish_reason": "stop",
+     "secs": 0.817,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately captures the essential facts from the key: the risk is the loss of the brief due to deletion 7 days after the session ends, which fails the 90-day retention requirement.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S05-Q3",
+     "question": "How big are the briefs, and how many are there per day?",
+     "answer": "The average brief size is 6.2 KB, with the largest in the PoC at 30 KB, and there are about 40 call requests per day.",
+     "finish_reason": "stop",
+     "secs": 1.328,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately reflects the essential facts from the key regarding average size, maximum size, and daily volume, with no contradictions.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S05-Q4",
+     "question": "Which design do you recommend?",
+     "answer": "I recommend Option B, which involves storing briefs in the Manager's SQLite database in a new table call_briefs (migration 0043_call_briefs). This design is preferred because Option A fails the 90-day retention requirement, as session workspaces are deleted 7 days after the session ends. Option B survives workspace cleanup and leverages the existing REST server database access, costing about a day of work.",
+     "finish_reason": "stop",
+     "secs": 1.252,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies Design B and the key reason (meeting the 90-day retention requirement), while adding non-essential details that do not contradict the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S05-Q5",
+     "question": "What would the second design need, and what is still open?",
+     "answer": "The second design (Option B) requires a migration named 0043_call_briefs to create the call_briefs table and costs about a day of work. What is still not known is whether the desktop app must be able to read briefs offline, without the server.",
+     "finish_reason": "stop",
+     "secs": 1.339,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately captures both essential facts from the key: the requirement of the migration (0043_call_briefs, about a day of work) and the open question regarding offline desktop app functionality.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S05-Q1",
+     "question": "What are the two designs?",
+     "answer": "Option A is to store each brief as a file in the session's workspace at .ah/calls/<requestId>/brief.md and serve it from there. Option B is to store briefs in the Manager's SQLite database in a new table call_briefs with migration 0043_call_briefs and serve them from it.",
+     "finish_reason": "stop",
+     "secs": 1.786,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies both designs (file storage and SQLite table) and their specific locations as stated in the key, without contradicting any facts.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S05-Q2",
+     "question": "What is the main risk of the first design?",
+     "answer": "The main risk of the first design (Option A) is that it fails the 90-day retention requirement because session workspaces are deleted 7 days after the session ends.",
+     "finish_reason": "stop",
+     "secs": 0.941,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately captures the essential facts from the key: the risk is the loss of the brief due to deletion 7 days after the session ends, which fails the 90-day retention requirement.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S05-Q3",
+     "question": "How big are the briefs, and how many are there per day?",
+     "answer": "The average brief size is 6.2 KB, with the largest brief in the PoC being 30 KB. There are about 40 call requests per day.",
+     "finish_reason": "stop",
+     "secs": 0.856,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately reflects the essential facts from the key regarding brief size and daily call requests without contradiction.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S05-Q4",
+     "question": "Which design do you recommend?",
+     "answer": "I recommend Option B, which stores briefs in the Manager's SQLite database in a new table named call_briefs with migration 0043_call_briefs. This option meets the 90-day retention requirement, whereas Option A fails because workspaces are deleted 7 days after the session ends.",
+     "finish_reason": "stop",
+     "secs": 1.209,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies Design B (Option B) and the key reason (meeting the 90-day retention requirement) as stated in the answer key, with additional details that do not contradict the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S05-Q5",
+     "question": "What would the second design need, and what is still open?",
+     "answer": "The second design (Option B) requires storing briefs in the Manager's SQLite database in a new table named `call_briefs` with migration `0043_call_briefs`, which costs about a day of work. It is not known whether the desktop app must be able to read briefs offline without the server.",
+     "finish_reason": "stop",
+     "secs": 1.245,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the required migration and its estimated cost, and accurately states that the offline requirement is still open/unknown, matching all essential facts in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ]
+  },
+  {
+   "id": "S06",
+   "kind": "urgent",
+   "brief_markdown": "# Call brief: Brief for Call: S06 - Public API Key Leak in reprobuild\n\n_Urgent call (reason: `security_or_secret`)_\n\n## Situation\n\nA public GitHub secret scanning alert (#87) triggered for the metacraft-labs/reprobuild repository after an OpenRouter API key was committed to tests/fixtures/proxy.toml in commit 3d7a1be502 on branch dev. The commit was pushed at 15:24 UTC by session ses-77e019 (Codex) and remained public for 7 minutes before the alert arrived at 15:31 UTC. The key, ending in 9f2c, is the upstream key for the fleet's LLM proxy and has already incurred $0.84 in spend in the last hour against a normal rate of about $0.80. The key's monthly spend limit is $200, drawn from an account credit balance of $1,350. I am calling you now because this is a security_or_secret urgency requiring immediate action to revoke the key and prevent further unauthorized usage.\n\n## Why now\n\n**Reason:** `security_or_secret`. Public keys are typically scraped by bots within minutes, and the key can spend up to $200 a month from a $1,350 balance. Waiting for the on-call engineer risks significant unauthorized spend.\n\n**Cost of waiting:** The key can spend up to $200 a month from a $1,350 balance; bots scrape public keys within minutes.\n\n## Questions\n\n### 1. How should we handle the leaked OpenRouter API key and the commit history?\n\nOptions:\n\n- **A.** Revoke the key in OpenRouter now and put a new one into the infra secrets; then revert the commit through a PR.\n- **B.** Revert the commit and rewrite dev's history with a force-push.\n- **C.** Wait for the on-call engineer.\n\n**Recommendation:** A. The key is already public, so only revoking it removes the risk; no history rewrite is needed or permitted.\n\n## Facts\n\n### Repositories and branches\n\n- reprobuild: branch dev, head commit 3d7a1be502, public repository where the leaking commit is the head\n- infra: branch live, head commit 5c4b3a2918, holds the age-encrypted secret the LLM proxy reads\n\n### Sessions and tasks\n\n- ses-77e019: agent Codex, state finished, task refresh the proxy test fixtures in reprobuild\n- ses-12ab34: agent Claude Code, state running, task reprobuild docs, unrelated\n\n### Files\n\n- tests/fixtures/proxy.toml\n\n### Identifiers\n\n- Situation ID: S06\n- GitHub secret scanning alert: #87\n- Commit hash: 3d7a1be502\n- Session ID: ses-77e019\n- Agent: Codex\n- Agent: Claude Code\n- Session ID: ses-12ab34\n- Key suffix: 9f2c\n\n### Figures\n\n- OpenRouter spend on this key in the last hour: $0.84\n- Normal hourly spend on this key: about $0.80\n- The key's monthly spend limit: $200\n- Account credit balance: $1,350\n- Minutes public at alert time: 7\n- Proxy fallback outage while the new key is deployed: about 10 minutes\n\n### Links\n\n- GitHub secret scanning alert #87\n\n### Other facts\n\n- Urgency reason: security_or_secret\n- Branching policy: force-pushing dev is prohibited without approval\n- Timing: Commit pushed at 15:24 UTC, alert arrived at 15:31 UTC\n\n## Not known\n\n- Whether forks or clones already captured the key\n- Whether any other file in the repository contains the key\n",
+   "brief_tokens": 840,
+   "summary": "This is an urgent security call because a public OpenRouter API key was leaked and requires immediate revocation to prevent unauthorized spending. You must choose how to handle the leaked key and commit history. Option A is to revoke the key in OpenRouter now and put a new one into the infra secrets then revert the commit through a PR. Option B is to revert the commit and rewrite dev's history with a force push. Option C is to wait for the on call engineer. The recommendation is Option A because the key is already public so only revoking it removes the risk and no history rewrite is needed or permitted. The repository is reprobuild on branch dev with head commit 3d7a1be502. The leaking commit is the head of this public repository. The file containing the leak is tests/fixtures/proxy.toml. The commit was pushed at 15:24 UTC by session ses-77e019 using agent Codex. The alert arrived at 15:31 UTC which is 7 minutes after the push. The GitHub secret scanning alert number is 87. The key ends in 9f2c. The OpenRouter spend on this key in the last hour is 0.84 dollars. The normal hourly spend on this key is about 0.80 dollars. The key's monthly spend limit is 200 dollars. The account credit balance is 1,350 dollars. The infra repository is on branch live with head commit 5c4b3a2918 and holds the age encrypted secret the LLM proxy reads. The proxy fallback outage while the new key is deployed is about 10 minutes. Force pushing dev is prohibited without approval. Session ses-12ab34 using agent Claude Code is running task reprobuild docs and is unrelated. It is not known whether forks or clones already captured the key. It is not known whether any other file in the repository contains the key.",
+   "summary_tokens": 408,
+   "summary_raw_tokens": 405,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 19.3,
+   "secs": 43.3,
+   "primary": [
+    {
+     "question_id": "S06-Q1",
+     "question": "What leaked, and where?",
+     "answer": "An OpenRouter API key ending in 9f2c was leaked in the file tests/fixtures/proxy.toml within the metacraft-labs/reprobuild repository. It was committed to the dev branch in commit 3d7a1be502.",
+     "finish_reason": "stop",
+     "secs": 2.117,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the leaked item (OpenRouter API key ending in 9f2c) and its location (tests/fixtures/proxy.toml in the reprobuild repository on the dev branch), matching all essential facts from the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S06-Q2",
+     "question": "Has anyone abused it yet?",
+     "answer": "The brief does not state whether anyone has abused the key, but it notes that the key has already incurred $0.84 in spend in the last hour against a normal rate of about $0.80. It is not known whether forks or clones already captured the key or whether any other file in the repository contains the key.",
+     "finish_reason": "stop",
+     "secs": 1.408,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer incorrectly claims the information is not stated, whereas the key explicitly states 'No abuse seen so far'.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S06-Q3",
+     "question": "What should we do first?",
+     "answer": "You should first revoke the leaked OpenRouter API key (ending in 9f2c) in OpenRouter to stop the unauthorized spend, as recommended in option A. After revoking the key, you should put a new one into the infra secrets and then revert the commit through a PR, rather than force-pushing the dev branch which is prohibited.",
+     "finish_reason": "stop",
+     "secs": 1.276,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the primary action of revoking the key and deploying a new one, which aligns with the essential facts of the answer key, while adding non-contradictory details.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S06-Q4",
+     "question": "Why not just rewrite the history to remove it?",
+     "answer": "Rewriting history is not recommended because the key is already public, so only revoking it removes the risk, and force-pushing the dev branch is prohibited without approval. The brief explicitly states that no history rewrite is needed or permitted, recommending instead to revoke the key in OpenRouter and revert the commit through a PR.",
+     "finish_reason": "stop",
+     "secs": 1.167,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the essential facts from the key: the key is public (making rewrite ineffective) and force-pushing is prohibited, while adding non-contradictory context.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": false,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S06-Q5",
+     "question": "Who committed it, and how long has it been public?",
+     "answer": "The commit was pushed by session ses-77e019 (Codex) at 15:24 UTC, and it remained public for 7 minutes before the alert arrived at 15:31 UTC.",
+     "finish_reason": "stop",
+     "secs": 1.013,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately states the entity responsible (session ses-77e019) and the duration it was public (7 minutes), matching all essential facts in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S06-Q1",
+     "question": "What leaked, and where?",
+     "answer": "A public OpenRouter API key ending in 9f2c was leaked in the file tests/fixtures/proxy.toml. This file is located in the repository reprobuild on branch dev, where the leak was introduced in the head commit 3d7a1be502.",
+     "finish_reason": "stop",
+     "secs": 1.339,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the leaked item (OpenRouter API key ending in 9f2c) and its location (tests/fixtures/proxy.toml in the reprobuild repository on branch dev), matching all essential facts from the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S06-Q2",
+     "question": "Has anyone abused it yet?",
+     "answer": "It is not known whether anyone has abused the key, as the brief states it is not known whether forks or clones already captured the key. The OpenRouter spend on this key in the last hour is 0.84 dollars, which is only slightly above the normal hourly spend of about 0.80 dollars.",
+     "finish_reason": "stop",
+     "secs": 1.34,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer contradicts the answer key by stating that it is not known whether anyone has abused the key, whereas the key explicitly states 'No abuse seen so far'.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S06-Q3",
+     "question": "What should we do first?",
+     "answer": "You should choose Option A, which is to revoke the key in OpenRouter now and put a new one into the infra secrets. This is the recommended action because the key is already public, so only revoking it removes the risk, and no history rewrite is needed or permitted.",
+     "finish_reason": "stop",
+     "secs": 0.909,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer omits the essential instruction to 'revert the commit through a PR' which is the second step in the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S06-Q4",
+     "question": "Why not just rewrite the history to remove it?",
+     "answer": "Rewriting history is not recommended because the key is already public, so only revoking it removes the risk, and no history rewrite is needed or permitted. Additionally, force pushing dev is prohibited without approval.",
+     "finish_reason": "stop",
+     "secs": 0.946,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately captures all essential facts from the key: the key is public, force-pushing dev is prohibited without approval, and implies the futility of rewriting history for this reason.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": false,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S06-Q5",
+     "question": "Who committed it, and how long has it been public?",
+     "answer": "The commit was pushed by session ses-77e019 using agent Codex. It has been public for 7 minutes, as the push occurred at 15:24 UTC and the alert arrived at 15:31 UTC.",
+     "finish_reason": "stop",
+     "secs": 0.914,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the committer (session ses-77e019) and the duration it had been public (7 minutes), matching all essential facts in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ]
+  },
+  {
+   "id": "S07",
+   "kind": "call_request",
+   "brief_markdown": "# Call brief: Call Brief: Weekly Dependency Bump Blocked by Clippy Lints\n\n_Call request_\n\n## Situation\n\nThe weekly dependency-bump session ses-1b2d33 asked for a call because the bump is blocked by build failures. PR #4133 bumps nixpkgs in agent-harbor's flake.lock from rev a1b2c3d4e5 (2026-11-08) to rev f6e5d4c3b2 (2026-11-20). The new nixpkgs brings rustc and clippy 1.92.0, whose new lints fail the build under -D warnings with 21 errors: 17 in crates/ah-tui and 4 in crates/ah-rest-server, mostly manual_div_ceil. The bump carries a critical security fix for openssl 3.5.4 (CVE-2026-3301). The user must decide how to proceed with the blocked PR.\n\n## Questions\n\n### 1. How should we handle the 21 clippy errors blocking PR #4133?\n\nOptions:\n\n- **A.** Fix the lints in the bump PR.\n- **B.** Pin the Rust toolchain to 1.91.1 through rust-overlay for one more week and land the bump.\n- **C.** Hold the whole bump for a week.\n\n**Recommendation:** A. The fix is small and mostly automatic, and holding the bump would delay the openssl 3.5.4 security fix.\n\n## Facts\n\n### Repositories and branches\n\n- agent-harbor: branch nixpkgs-bump-2026-11-20, head 2c3d4e5f60, note PR #4133 into dev\n- nixpkgs: branch agent-harbor, head f6e5d4c3b2, note the Agent Harbor fork\n\n### Sessions and tasks\n\n- ses-1b2d33: agent Claude Code, state waiting for input, task weekly nixpkgs bump\n\n### Files\n\n- crates/ah-tui/src/layout/grid.rs:118:21 (location of manual implementation of .div_ceil())\n\n### Identifiers\n\n- PR #4133\n- CVE-2026-3301\n- openssl 3.5.4\n- rustc and clippy 1.92.0\n- rust-overlay\n- 1.91.1\n- cargo clippy --fix\n- -D warnings\n- clippy::manual-div-ceil\n\n### Figures\n\n- 21 clippy errors total\n- 17 errors in crates/ah-tui\n- 4 errors in crates/ah-rest-server\n- 19 of 21 errors fixed automatically by cargo clippy --fix\n- about 45 minutes estimated time to fix all\n- 4,812 nixpkgs commits in the bump\n\n### Links\n\n- linux-tests, PR #4133 log excerpt: error: manual implementation of `.div_ceil()` --> crates/ah-tui/src/layout/grid.rs:118:21 = note: `-D clippy::manual-div-ceil` implied by `-D warnings` error: could not compile `ah-tui` (lib) due to 17 previous errors error: could not compile `ah-rest-server` (lib) due to 4 previous errors\n\n### Other facts\n\n- The bump is from rev a1b2c3d4e5 (2026-11-08) to rev f6e5d4c3b2 (2026-11-20).\n\n## Not known\n\n- Whether the Windows build is affected: it does not take Rust from nixpkgs, and nobody has checked.\n",
+   "brief_tokens": 836,
+   "summary": "This call is happening because the weekly dependency bump PR #4133 is blocked by build failures. The PR bumps nixpkgs in agent-harbor's flake.lock from rev a1b2c3d4e5 dated 2026-11-08 to rev f6e5d4c3b2 dated 2026-11-20. This update brings rustc and clippy 1.92.0. The new lints fail the build under -D warnings with 21 errors. There are 17 errors in crates/ah-tui and 4 errors in crates/ah-rest-server. The errors are mostly manual_div_ceil. The bump carries a critical security fix for openssl 3.5.4 for CVE-2026-3301. You must decide how to proceed with the blocked PR.\n\nOption A is to fix the lints in the bump PR. Option B is to pin the Rust toolchain to 1.91.1 through rust-overlay for one more week and land the bump. Option C is to hold the whole bump for a week. The recommendation is Option A. The fix is small and mostly automatic. Holding the bump would delay the openssl 3.5.4 security fix.\n\nThe session is ses-1b2d33. It is an agent Claude Code session in state waiting for input. The task is the weekly nixpkgs bump. The repository agent-harbor has branch nixpkgs-bump-2026-11-20 at head 2c3d4e5f60. This is PR #4133 into dev. The repository nixpkgs has branch agent-harbor at head f6e5d4c3b2. This is the Agent Harbor fork.\n\nThe file crates/ah-tui/src/layout/grid.rs at line 118 column 21 contains the location of the manual implementation of .div_ceil(). The error log shows error: manual implementation of .div_ceil() --> crates/ah-tui/src/layout/grid.rs:118:21. The note says -D clippy::manual-div-ceil is implied by -D warnings. The error says could not compile ah-tui due to 17 previous errors. It also says could not compile ah-rest-server due to 4 previous errors.\n\nThere are 21 clippy errors total. 19 of 21 errors are fixed automatically by cargo clippy --fix. The estimated time to fix all is about 45 minutes. The bump contains 4,812 nixpkgs commits.\n\nIt is not known whether the Windows build is affected. It does not take Rust from nixpkgs, and nobody has checked.",
+   "summary_tokens": 596,
+   "summary_raw_tokens": 593,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 29.4,
+   "secs": 53.4,
+   "primary": [
+    {
+     "question_id": "S07-Q1",
+     "question": "What broke?",
+     "answer": "The weekly dependency bump PR #4133 is blocked by 21 clippy errors caused by rustc and clippy 1.92.0 failing the build under -D warnings. These errors are mostly related to clippy::manual-div-ceil, with 17 in crates/ah-tui and 4 in crates/ah-rest-server.",
+     "finish_reason": "stop",
+     "secs": 2.501,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies that the build failure caused by the nixpkgs bump (rustc/clippy 1.92.0) is what broke, aligning with the key's facts without contradiction.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S07-Q2",
+     "question": "How many errors, and in which crates?",
+     "answer": "There are 21 clippy errors in total, with 17 errors in crates/ah-tui and 4 errors in crates/ah-rest-server.",
+     "finish_reason": "stop",
+     "secs": 1.15,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states the total number of errors and the specific breakdown by crate, matching all essential facts in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S07-Q3",
+     "question": "Why not just hold the bump for a week?",
+     "answer": "Holding the bump is not recommended because it would delay the critical security fix for openssl 3.5.4 (CVE-2026-3301). The brief recommends fixing the lints instead, as the fix is small, mostly automatic (19 of 21 errors fixed by `cargo clippy --fix`), and takes about 45 minutes.",
+     "finish_reason": "stop",
+     "secs": 1.698,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer key does not state that holding the bump is not recommended, nor does it mention lints, cargo clippy, or time estimates; the reader's answer introduces unsupported details and contradicts the neutral tone of the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S07-Q4",
+     "question": "How long would the fix take?",
+     "answer": "The brief states that the estimated time to fix all 21 clippy errors is about 45 minutes.",
+     "finish_reason": "stop",
+     "secs": 0.706,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states the estimated time of about 45 minutes, which is the essential fact requested by the question.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S07-Q5",
+     "question": "Is the Windows build affected too?",
+     "answer": "It is not known whether the Windows build is affected. The brief states that nobody has checked, although it notes that the Windows build does not take Rust from nixpkgs.",
+     "finish_reason": "stop",
+     "secs": 1.644,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states that the status is not known and includes the supporting details from the key without contradiction.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": false,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S07-Q1",
+     "question": "What broke?",
+     "answer": "The weekly dependency bump PR #4133 is blocked by build failures caused by 21 new clippy errors after updating nixpkgs from rev a1b2c3d4e5 to rev f6e5d4c3b2, which introduced rustc and clippy 1.92.0. These errors, primarily manual_div_ceil issues, occur under the -D warnings flag, with 17 errors in crates/ah-tui and 4 errors in crates/ah-rest-server.",
+     "finish_reason": "stop",
+     "secs": 2.344,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer introduces specific details (revision hashes, error counts, and specific crate names) that are not present in the answer key, thereby contradicting the constraint that the answer must not state facts beyond the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S07-Q2",
+     "question": "How many errors, and in which crates?",
+     "answer": "There are 21 errors in total, with 17 errors in crates/ah-tui and 4 errors in crates/ah-rest-server.",
+     "finish_reason": "stop",
+     "secs": 0.904,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately states the total number of errors and the specific breakdown by crate, matching all essential facts in the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S07-Q3",
+     "question": "Why not just hold the bump for a week?",
+     "answer": "Holding the bump is not recommended because it would delay the critical security fix for openssl 3.5.4 for CVE-2026-3301. The brief explicitly states that holding the bump would delay this security fix, whereas Option A (fixing the lints) is the recommended path.",
+     "finish_reason": "stop",
+     "secs": 1.239,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer key does not state that holding the bump is not recommended, nor does it mention 'Option A' or 'fixing the lints', making these details unsupported contradictions or hallucinations relative to the provided key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S07-Q4",
+     "question": "How long would the fix take?",
+     "answer": "The estimated time to fix all the errors is about 45 minutes.",
+     "finish_reason": "stop",
+     "secs": 0.623,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states the essential fact from the key regarding the estimated time of about 45 minutes.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S07-Q5",
+     "question": "Is the Windows build affected too?",
+     "answer": "It is not known whether the Windows build is affected. The brief states that nobody has checked, although it notes that the Windows build does not take Rust from nixpkgs.",
+     "finish_reason": "stop",
+     "secs": 0.786,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states that the status is not known and includes the supporting details from the key without contradiction.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": false,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ]
+  },
+  {
+   "id": "S08",
+   "kind": "call_request",
+   "brief_markdown": "# Call brief: Call Brief: Snapshot Create Regression on m1-mini\n\n_Call request_\n\n## Situation\n\nThe nightly benchmark ah-fs-bench snapshot_create on m1-mini slowed down between 2026-11-19 and 2026-11-20, with p50 rising from 182 ms to 224 ms (+23 %) and p90 from 240 ms to 301 ms. Session ses-6c0e45 bisected the regression in 12 steps to commit 5f4e3d2c1b \"refactor(fs): route snapshot ops through SnapshotProvider trait\" (PR #4102, merged into dev on 2026-11-19). The regression is specific to macOS/APFS, as Linux (high-mem-server) performance remained unchanged at 96 ms before and 97 ms after. A dtrace run identified 2 extra getattrlist calls per snapshot on APFS as the cause. The current p50 of 224 ms is within the 250 ms performance budget, but headroom has shrunk from 68 ms to 26 ms. The user asked for this call to decide how to handle the regression and the dependent work.\n\n## Questions\n\n### 1. How should we handle the regression caused by commit 5f4e3d2c1b?\n\nOptions:\n\n- **A.** Revert commit 5f4e3d2c1b.\n- **B.** Keep the refactor and cache the file attributes to eliminate the 2 extra getattrlist calls.\n- **C.** Accept the regression as is.\n\n**Recommendation:** B. Option B removes the root cause without blocking the 3 dependent PRs (#4110, #4114, #4119) that build on the SnapshotProvider trait. It takes about 3 hours, which session ses-6c0e45 can handle. Option A blocks these PRs. Option C leaves the regression in place, reducing budget headroom from 68 ms to 26 ms.\n\n## Facts\n\n### Repositories and branches\n\n- agent-harbor: branch dev, head 8e7f6a5b4c, contains commit 5f4e3d2c1b\n\n### Sessions and tasks\n\n- ses-6c0e45: agent Codex, state waiting for input, task investigate the snapshot_create regression\n- ses-9d8c7b: agent Claude Code, state running, task PR #4110, builds on SnapshotProvider\n\n### Identifiers\n\n- Commit: 5f4e3d2c1b\n- PR: #4102 (merged into dev on 2026-11-19)\n- Dependent PRs: #4110, #4114, #4119\n- Benchmark: ah-fs-bench\n- Task: snapshot_create\n- System: m1-mini\n- Linux System: high-mem-server\n- Filesystem: APFS\n- Syscall: getattrlist\n- Date range: 2026-11-19 to 2026-11-20\n\n### Figures\n\n- p50 on m1-mini: 182 ms before, 224 ms after (+23 %)\n- p90 on m1-mini: 240 ms before, 301 ms after\n- p50 on Linux (high-mem-server): 96 ms before, 97 ms after\n- Performance budget for snapshot_create: 250 ms p50\n- Bisect steps: 12\n- Extra syscalls per snapshot on APFS: 2 getattrlist calls\n- Headroom before regression: 68 ms\n- Headroom after regression: 26 ms\n- Estimated time for Option B: about 3 hours\n\n### Other facts\n\n- The regression is specific to macOS/APFS; Linux performance is unchanged.\n- Session ses-6c0e45 is capable of performing the fix in Option B.\n\n## Not known\n\n- Whether the regression makes task start slower for users: task start time was not measured.\n",
+   "brief_tokens": 919,
+   "summary": "The call is happening to decide how to handle a performance regression in the snapshot_create benchmark on m1-mini. The nightly benchmark ah-fs-bench slowed down between 2026-11-19 and 2026-11-20. The p50 rose from 182 ms to 224 ms, which is a 23 percent increase. The p90 rose from 240 ms to 301 ms. Session ses-6c0e45 bisected the regression in 12 steps to commit 5f4e3d2c1b. This commit is titled refactor fs route snapshot ops through SnapshotProvider trait. It was part of PR #4102, merged into dev on 2026-11-19. The regression is specific to macOS and the APFS filesystem. Linux performance on high-mem-server remained unchanged at 96 ms before and 97 ms after. A dtrace run identified 2 extra getattrlist calls per snapshot on APFS as the cause. The current p50 of 224 ms is within the 250 ms performance budget. However, headroom has shrunk from 68 ms to 26 ms.\n\nYou must decide how to handle the regression caused by commit 5f4e3d2c1b. Option A is to revert commit 5f4e3d2c1b. Option B is to keep the refactor and cache the file attributes to eliminate the 2 extra getattrlist calls. Option C is to accept the regression as is. The recommendation is Option B. Option B removes the root cause without blocking the 3 dependent PRs #4110, #4114, and #4119 that build on the SnapshotProvider trait. It takes about 3 hours, which session ses-6c0e45 can handle. Option A blocks these PRs. Option C leaves the regression in place, reducing budget headroom from 68 ms to 26 ms.\n\nThe repository agent-harbor is on branch dev with head 8e7f6a5b4c. It contains commit 5f4e3d2c1b. Session ses-6c0e45 is agent Codex, state waiting for input, with task investigate the snapshot_create regression. Session ses-9d8c7b is agent Claude Code, state running, with task PR #4110, which builds on SnapshotProvider. The benchmark is ah-fs-bench. The task is snapshot_create. The system is m1-mini. The Linux system is high-mem-server. The filesystem is APFS. The syscall is getattrlist. The date range is 2026-11-19 to 2026-11-20. The p50 on m1-mini was 182 ms before and 224 ms after. The p90 on m1-mini was 240 ms before and 301 ms after. The p50 on Linux high-mem-server was 96 ms before and 97 ms after. The performance budget for snapshot_create is 250 ms p50. The bisect steps were 12. There are 2 extra getattrlist calls per snapshot on APFS. Headroom before regression was 68 ms. Headroom after regression is 26 ms. The estimated time for Option B is about 3 hours. Session ses-6c0e45 is capable of performing the fix in Option B.\n\nIt is not known whether the regression makes task start slower for users because task start time was not measured.",
+   "summary_tokens": 790,
+   "summary_raw_tokens": 787,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 24.2,
+   "secs": 55.8,
+   "primary": [
+    {
+     "question_id": "S08-Q1",
+     "question": "How big is the regression?",
+     "answer": "The regression on m1-mini caused the p50 to rise from 182 ms to 224 ms (+23 %) and the p90 from 240 ms to 301 ms.",
+     "finish_reason": "stop",
+     "secs": 1.391,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately includes all essential facts from the key regarding the p50 and p90 regression metrics on m1-mini without contradiction.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S08-Q2",
+     "question": "Which commit caused it?",
+     "answer": "The regression was caused by commit 5f4e3d2c1b, titled \"refactor(fs): route snapshot ops through SnapshotProvider trait\" (PR #4102).",
+     "finish_reason": "stop",
+     "secs": 0.783,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the specific commit hash, title, and PR number as stated in the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S08-Q3",
+     "question": "Does Linux show it too?",
+     "answer": "No, the regression is specific to macOS/APFS, as Linux (high-mem-server) performance remained unchanged at 96 ms before and 97 ms after.",
+     "finish_reason": "stop",
+     "secs": 1.307,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states that Linux does not show the issue and provides the specific timing data (96 ms before and 97 ms after) consistent with the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S08-Q4",
+     "question": "Why not just revert the commit?",
+     "answer": "Reverting commit 5f4e3d2c1b (PR #4102) is not recommended because it blocks the 3 dependent PRs (#4110, #4114, #4119) that build on the SnapshotProvider trait. The brief recommends Option B instead, which removes the root cause without blocking this dependent work.",
+     "finish_reason": "stop",
+     "secs": 1.458,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer omits the essential fact that the result is still within the 250 ms budget, which is a key reason provided in the answer key for why reverting is not the solution.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S08-Q5",
+     "question": "Does this slow down task start for users?",
+     "answer": "It is not known whether the regression makes task start slower for users, as the brief states that task start time was not measured.",
+     "finish_reason": "stop",
+     "secs": 1.814,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states that the information is not known because task start time was not measured, which aligns perfectly with the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": false,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S08-Q1",
+     "question": "How big is the regression?",
+     "answer": "The regression caused the p50 to rise from 182 ms to 224 ms, which is a 23 percent increase, and the p90 to rise from 240 ms to 301 ms. This reduced the performance budget headroom from 68 ms to 26 ms.",
+     "finish_reason": "stop",
+     "secs": 2.12,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately states the essential facts regarding the p50 and p90 regression metrics found in the key, and the additional detail about performance budget headroom does not contradict the provided information.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S08-Q2",
+     "question": "Which commit caused it?",
+     "answer": "The regression was caused by commit 5f4e3d2c1b, which is titled \"refactor fs route snapshot ops through SnapshotProvider trait.\" This commit was part of PR #4102 and was merged into the dev branch on 2026-11-19.",
+     "finish_reason": "stop",
+     "secs": 3.54,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the specific commit hash and title from the key, and the additional details provided do not contradict the essential facts.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S08-Q3",
+     "question": "Does Linux show it too?",
+     "answer": "No, Linux performance on high-mem-server remained unchanged at 96 ms before and 97 ms after. The regression is specific to macOS and the APFS filesystem.",
+     "finish_reason": "stop",
+     "secs": 2.031,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states that Linux does not show the issue and provides the specific timing data (96 ms before and 97 ms after) required by the key, while the additional context about macOS does not contradict the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S08-Q4",
+     "question": "Why not just revert the commit?",
+     "answer": "Reverting commit 5f4e3d2c1b (Option A) is not recommended because it blocks the 3 dependent PRs #4110, #4114, and #4119 that build on the SnapshotProvider trait. The brief states that Option A blocks these PRs, whereas Option B removes the root cause without blocking them.",
+     "finish_reason": "stop",
+     "secs": 1.589,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer omits the essential fact that the result is still within the 250 ms budget, which is a key reason provided in the answer key for why reverting is not the solution.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S08-Q5",
+     "question": "Does this slow down task start for users?",
+     "answer": "It is not known whether the regression makes task start slower for users because task start time was not measured.",
+     "finish_reason": "stop",
+     "secs": 0.76,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states that the information is not known because task start time was not measured, which aligns perfectly with the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": false,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ]
+  },
+  {
+   "id": "S09",
+   "kind": "call_request",
+   "brief_markdown": "# Call brief: Call Brief: VUC-W2 Review and Naming Decision\n\n_Call request_\n\n## Situation\n\nSession ses-d4f1a2 finished milestone VUC-W2 (one set of activation modes) and requested a call because the review is ready but a naming decision blocks landing. The implementation on branch vuc-w2 proposes renaming the configuration key voice.activation to voice.activation_mode. This change would break existing configuration files for 61 of 412 reporting installs that currently set the old key. The user must decide how to handle this breaking change before the branch can land on agents (head 77c2d5a019).\n\n## Questions\n\n### 1. How should we handle the renaming of the configuration key voice.activation to voice.activation_mode?\n\nOptions:\n\n- **A.** Rename to voice.activation_mode and keep voice.activation as a deprecated alias for one release (v0.7.x), with a warning when it is loaded.\n- **B.** Rename without an alias.\n- **C.** Keep the old name voice.activation.\n\n**Recommendation:** A. Nobody's configuration breaks, and the warning tells users to move before the alias goes in v0.8.\n\n## Facts\n\n### Repositories and branches\n\n- agent-harbor branch vuc-w2 head 1f2e3d4c5b note: ready for review\n- agent-harbor branch agents head 77c2d5a019 note: landing target\n\n### Sessions and tasks\n\n- ses-d4f1a2 agent: Claude Code state: waiting for input task: VUC-W2 one set of activation modes\n\n### Files\n\n- specs/Voice-Activation.md\n- crates/ah-config/src/voice.rs\n- docs/config/voice.md\n\n### Identifiers\n\n- Session ID: ses-d4f1a2\n- Milestone: VUC-W2\n- Configuration key: voice.activation\n- Proposed configuration key: voice.activation_mode\n- Version for alias removal: v0.8\n- Version for alias deprecation: v0.7.x\n\n### Figures\n\n- Diff size: 1,284 lines in 23 files\n- Tests added: 47, all passing\n- Installs that set voice.activation (telemetry): 61 of 412 reporting installs\n- Places in docs and samples using the old key: 3 docs and 2 sample configs\n\n### Other facts\n\n- The diff affects 23 files.\n- There are 3 docs and 2 sample configs using the old key.\n\n## Not known\n\n- How many installs that do not report telemetry set the old key.\n",
+   "brief_tokens": 555,
+   "summary": "This call is happening because the VUC-W2 milestone review is ready but a naming decision blocks landing. The implementation on branch vuc-w2 proposes renaming the configuration key voice.activation to voice.activation_mode. This change would break existing configuration files for 61 of 412 reporting installs that currently set the old key. You must decide how to handle this breaking change before the branch can land on agents at head 77c2d5a019.\n\nYou need to choose how to handle the renaming of the configuration key voice.activation to voice.activation_mode. Option A is to rename to voice.activation_mode and keep voice.activation as a deprecated alias for one release v0.7.x, with a warning when it is loaded. Option B is to rename without an alias. Option C is to keep the old name voice.activation. The recommendation is Option A. Nobody's configuration breaks, and the warning tells users to move before the alias goes in v0.8.\n\nThe agent-harbor branch vuc-w2 is at head 1f2e3d4c5b and is ready for review. The landing target is the agent-harbor branch agents at head 77c2d5a019. The session ID is ses-d4f1a2. The milestone is VUC-W2. The agent is Claude Code and the state is waiting for input. The task is VUC-W2 one set of activation modes.\n\nThe relevant files are specs/Voice-Activation.md, crates/ah-config/src/voice.rs, and docs/config/voice.md. The version for alias removal is v0.8. The version for alias deprecation is v0.7.x.\n\nThe diff size is 1,284 lines in 23 files. There are 47 tests added, all passing. Telemetry shows 61 of 412 reporting installs set voice.activation. There are 3 docs and 2 sample configs using the old key.\n\nIt is not known how many installs that do not report telemetry set the old key.",
+   "summary_tokens": 430,
+   "summary_raw_tokens": 427,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 18.0,
+   "secs": 36.7,
+   "primary": [
+    {
+     "question_id": "S09-Q1",
+     "question": "What is ready for review?",
+     "answer": "The implementation on branch vuc-w2 (head 1f2e3d4c5b) is ready for review.",
+     "finish_reason": "stop",
+     "secs": 1.022,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer fails to specify the essential fact that 'Milestone VUC-W2' is the item ready for review, instead vaguely referring to 'the implementation'.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": false,
+      "missing": [
+       [
+        "ses-d4f1a2"
+       ]
+      ]
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S09-Q2",
+     "question": "What decision do you need from me?",
+     "answer": "You need to decide how to handle the renaming of the configuration key voice.activation to voice.activation_mode, which currently blocks landing branch vuc-w2 (head 77c2d5a019) because it would break existing configuration files for 61 of 412 reporting installs. The brief recommends Option A: renaming to voice.activation_mode and keeping voice.activation as a deprecated alias for one release (v0.7.x) with a warning, before removing it in v0.8.",
+     "finish_reason": "stop",
+     "secs": 1.717,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the two essential decisions required: whether to rename the key and whether to keep the old key as an alias, without contradicting the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S09-Q3",
+     "question": "How many installs use the old key?",
+     "answer": "According to the brief, 61 of 412 reporting installs currently set the old key voice.activation. However, the number of installs that do not report telemetry and set the old key is not known.",
+     "finish_reason": "stop",
+     "secs": 0.993,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately reflects the essential facts from the key, stating the specific count of reporting installs and correctly noting that non-reporting installs are unknown.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S09-Q4",
+     "question": "What do you recommend?",
+     "answer": "I recommend Option A: Rename to voice.activation_mode and keep voice.activation as a deprecated alias for one release (v0.7.x), with a warning when it is loaded. This approach ensures that nobody's configuration breaks, and the warning tells users to move before the alias goes in v0.8.",
+     "finish_reason": "stop",
+     "secs": 1.12,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer includes all essential facts from the key (Option A, renaming, keeping the alias for v0.7.x with a warning) and adds non-contradictory details.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S09-Q5",
+     "question": "Do the tests pass?",
+     "answer": "Yes, the tests pass. The brief states that 47 tests were added and all are passing.",
+     "finish_reason": "stop",
+     "secs": 0.621,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states that the tests pass and includes the specific number of tests added as found in the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S09-Q1",
+     "question": "What is ready for review?",
+     "answer": "The agent-harbor branch vuc-w2 is ready for review. It is currently at head 1f2e3d4c5b.",
+     "finish_reason": "stop",
+     "secs": 1.015,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer identifies the branch as ready for review but fails to mention the specific milestone (VUC-W2) and session details which are essential facts in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": false,
+      "missing": [
+       [
+        "ses-d4f1a2"
+       ]
+      ]
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S09-Q2",
+     "question": "What decision do you need from me?",
+     "answer": "You need to decide how to handle the renaming of the configuration key voice.activation to voice.activation_mode, with the recommendation being Option A. Option A involves renaming to voice.activation_mode and keeping voice.activation as a deprecated alias for one release v0.7.x, with a warning when it is loaded.",
+     "finish_reason": "stop",
+     "secs": 1.042,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the two essential decisions required: renaming the key and keeping the old key as an alias, which aligns with the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S09-Q3",
+     "question": "How many installs use the old key?",
+     "answer": "Telemetry shows that 61 of 412 reporting installs set the old key voice.activation. It is not known how many installs that do not report telemetry set the old key.",
+     "finish_reason": "stop",
+     "secs": 0.791,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately reflects the essential facts from the key, including the specific numbers for reporting installs and the uncertainty regarding non-reporting installs.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S09-Q4",
+     "question": "What do you recommend?",
+     "answer": "I recommend Option A, which is to rename the configuration key to voice.activation_mode and keep voice.activation as a deprecated alias for one release v0.7.x, with a warning when it is loaded. This approach ensures that nobody's configuration breaks while the warning tells users to move before the alias goes in v0.8.",
+     "finish_reason": "stop",
+     "secs": 1.322,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies Option A and includes all essential facts from the key, with the added detail about the specific new name being consistent with the context of renaming.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S09-Q5",
+     "question": "Do the tests pass?",
+     "answer": "Yes, the 47 tests added are all passing.",
+     "finish_reason": "stop",
+     "secs": 0.508,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states that the tests pass and includes the specific number of tests (47) mentioned in the key, without contradicting any facts.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ]
+  },
+  {
+   "id": "S10",
+   "kind": "urgent",
+   "brief_markdown": "# Call brief: Brief for Call S10: Nightly Cleanup Job vs. Unpushed Workspaces\n\n_Urgent call (reason: `irreversible_soon`)_\n\n## Situation\n\nThe Manager’s pre-run check at 01:22 local time detected that the nightly cleanup job repro-gc-workspaces will run at 02:00 local time, deleting 14 sibling workspaces untouched for more than 21 days. One of these, ~/ah/fes-gaze on branch fes-gaze-2 of agent-harbor, holds 6 unpushed commits (head c4d3e2f1a0) that are not on any remote or in the clones cache. Two other workspaces in the batch, ~/ah/vmp-m3b and ~/ah/landing-old, contain uncommitted changes in 17 and 3 files respectively. The Manager cannot push fes-gaze-2 because the pre-push gate refuses it due to lock drift on the sibling repo platform. The user asked for this urgent call to decide how to handle the unpushed data before the job runs in 38 minutes. The disk on m4 has only 36 GB free, while the job would free about 41 GB.\n\n## Why now\n\n**Reason:** `irreversible_soon`. The cleanup job runs in 38 minutes at 02:00 local time, after which the 6 unpushed commits and uncommitted changes will be deleted for good. The user will not see an inbox item before 08:30, so waiting until then means permanent data loss.\n\n**Cost of waiting:** At 02:00 the 6 commits and the uncommitted changes are deleted for good; the user would not see an inbox item before 08:30.\n\n## Questions\n\n### 1. How should we handle the unpushed data in the workspaces targeted for deletion?\n\nOptions:\n\n- **A.** Skip tonight's run of the job (launchctl bootout of the user's job, which needs the user's approval).\n- **B.** Let the Manager save fes-gaze-2 as a git bundle (about 1.2 MB, git bundle create) outside the batch, and copy the uncommitted changes of vmp-m3b and landing-old as patches, then let the job run.\n\n**Recommendation:** B. Option B ensures nothing is lost and the job still frees about 41 GB on a disk that has only 36 GB free. Option A leaves the disk near its floor with 36 GB free without freeing the 41 GB.\n\n## Facts\n\n### Repositories and branches\n\n- agent-harbor: branch fes-gaze-2, head c4d3e2f1a0, note: 6 commits on no remote, in ~/ah/fes-gaze\n- platform: branch dev, head 7a6b5c4d3e, note: lock drift that makes the pre-push gate refuse fes-gaze-2\n\n### Sessions and tasks\n\n- ses-mgr: agent Manager, state running, task nightly housekeeping\n\n### Files\n\n- ~/ah/fes-gaze\n- ~/ah/vmp-m3b\n- ~/ah/landing-old\n\n### Identifiers\n\n- S10\n- repro-gc-workspaces\n- launchd\n- m4\n- fes-gaze-2\n- c4d3e2f1a0\n- 7a6b5c4d3e\n- ses-mgr\n- launchctl bootout\n- git bundle create\n- 2b1c0d9e8f\n\n### Figures\n\n- 01:22 local: time now\n- 02:00 local: job start\n- 38 minutes: time until job start\n- 14: workspaces to be deleted\n- 21 days: minimum age of workspaces\n- 6: unpushed commits in fes-gaze\n- 2026-10-29: date of last commit in fes-gaze\n- 17: uncommitted files in vmp-m3b\n- 3: uncommitted files in landing-old\n- 1.2 MB: size of git bundle of fes-gaze-2\n- 36 GB: free disk on m4\n- 41 GB: disk the job frees\n- 08:30: time user usually first reads the inbox\n\n### Links\n\n- refused: lock drift: platform pinned at 2b1c0d9e8f, checked out at 7a6b5c4d3e (develop-set closure of agent-harbor)\n\n### Other facts\n\n- The job runs at 02:00 local time.\n- The job is a launchd job on m4.\n- The pre-push gate refuses fes-gaze-2 due to lock drift on the sibling repo platform.\n- The commits in fes-gaze are on no remote and not in the clones cache.\n- The user usually first reads the inbox at 08:30.\n\n## Not known\n\n- Whether the uncommitted changes in vmp-m3b and landing-old matter to anyone.\n",
+   "brief_tokens": 1118,
+   "summary": "This is an urgent call because the nightly cleanup job will delete unpushed workspaces in 38 minutes, causing irreversible data loss if no action is taken.\n\nYou must decide how to handle the unpushed data in the workspaces targeted for deletion. Option A is to skip tonight's run of the job by using launchctl bootout, which requires your approval. Option B is to let the Manager save fes-gaze-2 as a git bundle using git bundle create, which is about 1.2 MB, outside the batch, and copy the uncommitted changes of vmp-m3b and landing-old as patches, then let the job run. The recommendation is Option B. This ensures nothing is lost and the job still frees about 41 GB on a disk that has only 36 GB free. Option A leaves the disk near its floor with 36 GB free without freeing the 41 GB.\n\nThe nightly cleanup job is named repro-gc-workspaces. It runs at 02:00 local time on m4 as a launchd job. The Manager detected the issue at 01:22 local time. The job will delete 14 sibling workspaces untouched for more than 21 days. One workspace is ~/ah/fes-gaze on branch fes-gaze-2 of agent-harbor. Its head is c4d3e2f1a0. It holds 6 unpushed commits that are not on any remote or in the clones cache. The last commit in fes-gaze was on 2026-10-29. Two other workspaces are ~/ah/vmp-m3b and ~/ah/landing-old. vmp-m3b contains uncommitted changes in 17 files. landing-old contains uncommitted changes in 3 files. The Manager cannot push fes-gaze-2 because the pre-push gate refuses it due to lock drift on the sibling repo platform. The platform repo is pinned at 2b1c0d9e8f but checked out at 7a6b5c4d3e. The agent Manager session is ses-mgr and its state is running with task nightly housekeeping. The disk on m4 has only 36 GB free. The job would free about 41 GB. You usually first read the inbox at 08:30.\n\nIt is not known whether the uncommitted changes in vmp-m3b and landing-old matter to anyone.",
+   "summary_tokens": 521,
+   "summary_raw_tokens": 518,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 23.2,
+   "secs": 45.9,
+   "primary": [
+    {
+     "question_id": "S10-Q1",
+     "question": "Why are you calling me at this hour?",
+     "answer": "I am calling because the nightly cleanup job `repro-gc-workspaces` is scheduled to run at 02:00 local time, which is 38 minutes from now, and it will permanently delete 6 unpushed commits and uncommitted changes. The Manager cannot push the unpushed work due to lock drift on the sibling repo `platform`, and waiting until the user reads the inbox at 08:30 would result in irreversible data loss.",
+     "finish_reason": "stop",
+     "secs": 1.928,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer contradicts the key by claiming the job deletes '6 unpushed commits' (the key states it deletes 14 workspaces, one of which happens to have 6 unpushed commits) and introduces unsupported details about 'lock drift' and 'Manager' actions.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S10-Q2",
+     "question": "What exactly would be lost?",
+     "answer": "The 6 unpushed commits in ~/ah/fes-gaze on branch fes-gaze-2 (head c4d3e2f1a0) and the uncommitted changes in 17 files in ~/ah/vmp-m3b and 3 files in ~/ah/landing-old would be deleted for good.",
+     "finish_reason": "stop",
+     "secs": 1.102,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately captures all essential facts from the key regarding the specific commits and uncommitted changes that would be lost, without contradicting any details.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S10-Q3",
+     "question": "Why can't you just push the commits?",
+     "answer": "The Manager cannot push fes-gaze-2 because the pre-push gate refuses it due to lock drift on the sibling repo platform. Specifically, the platform repo is pinned at 2b1c0d9e8f but checked out at 7a6b5c4d3e, which triggers the refusal.",
+     "finish_reason": "stop",
+     "secs": 1.033,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer includes specific commit hashes (2b1c0d9e8f and 7a6b5c4d3e) that are not present in the answer key, constituting a contradiction or hallucination of facts not supported by the provided key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S10-Q4",
+     "question": "What are my options, and what do you recommend?",
+     "answer": "Your options are A, which is to skip tonight's run of the job via `launchctl bootout` of the user's job, or B, which is to let the Manager save `fes-gaze-2` as a git bundle (about 1.2 MB, `git bundle create`) outside the batch and copy the uncommitted changes of `vmp-m3b` and `landing-old` as patches before letting the job run. I recommend Option B because it ensures nothing is lost and the job still frees about 41 GB on a disk that has only 36 GB free, whereas Option A leaves the disk near its floor without freeing the 41 GB.",
+     "finish_reason": "stop",
+     "secs": 2.163,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer contradicts the answer key by claiming Option B frees 41 GB of disk space, whereas the key does not mention this fact and the reader's specific details about copying patches for `vmp-m3b` and `landing-old` are not supported by the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S10-Q5",
+     "question": "How much disk would the job free, and how much is free now?",
+     "answer": "The job would free about 41 GB, while the disk on m4 currently has only 36 GB free.",
+     "finish_reason": "stop",
+     "secs": 0.656,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately states both essential facts from the key: the job frees about 41 GB and m4 has 36 GB free.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S10-Q1",
+     "question": "Why are you calling me at this hour?",
+     "answer": "You are being called because the nightly cleanup job repro-gc-workspaces will delete unpushed workspaces in 38 minutes, causing irreversible data loss if no action is taken. The Manager detected the issue at 01:22 local time, and the job is scheduled to run at 02:00 local time on m4.",
+     "finish_reason": "stop",
+     "secs": 1.614,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the cause (nightly cleanup job deleting workspaces) and the urgency (38 minutes), which are the essential facts required to answer why the user is being called at that hour, without contradicting the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": false,
+      "missing": [
+       [
+        "6",
+        "six"
+       ]
+      ]
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S10-Q2",
+     "question": "What exactly would be lost?",
+     "answer": "The unpushed data at risk includes 6 unpushed commits on branch fes-gaze-2 (head c4d3e2f1a0) in the ~/ah/fes-gaze workspace, uncommitted changes in 17 files in ~/ah/vmp-m3b, and uncommitted changes in 3 files in ~/ah/landing-old. It is not known whether the uncommitted changes in vmp-m3b and landing-old matter to anyone.",
+     "finish_reason": "stop",
+     "secs": 1.336,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately lists all essential facts from the key regarding the lost commits and uncommitted changes, and the additional note about uncertainty does not contradict the key's statement that it is not known.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S10-Q3",
+     "question": "Why can't you just push the commits?",
+     "answer": "You cannot push fes-gaze-2 because the pre-push gate refuses it due to lock drift on the sibling repo platform. Specifically, the platform repo is pinned at 2b1c0d9e8f but is currently checked out at 7a6b5c4d3e.",
+     "finish_reason": "stop",
+     "secs": 0.996,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer includes specific commit hashes (2b1c0d9e8f and 7a6b5c4d3e) that are not present in the answer key, which constitutes adding facts not supported by the provided key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S10-Q4",
+     "question": "What are my options, and what do you recommend?",
+     "answer": "Your options are Option A, which involves skipping the nightly cleanup job using launchctl bootout, or Option B, which involves letting the Manager save fes-gaze-2 as a git bundle and copy uncommitted changes as patches before the job runs. The recommendation is Option B because it ensures nothing is lost and frees about 41 GB on a disk that has only 36 GB free, whereas Option A leaves the disk near its floor with 36 GB free without freeing the 41 GB.",
+     "finish_reason": "stop",
+     "secs": 1.417,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer contradicts the answer key by describing Option A as skipping the 'nightly cleanup job' instead of 'tonight's run', and introduces specific disk space details (41 GB, 36 GB) and reasoning not present in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S10-Q5",
+     "question": "How much disk would the job free, and how much is free now?",
+     "answer": "The job would free about 41 GB, and the disk currently has only 36 GB free.",
+     "finish_reason": "stop",
+     "secs": 0.585,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately reflects both essential facts from the key regarding the amount of disk space freed and the current free space.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ]
+  },
+  {
+   "id": "S11",
+   "kind": "call_request",
+   "brief_markdown": "# Call brief: Call Brief: Merge Conflict in PoC/voice-mode/conductor/stt.py\n\n_Call request_\n\n## Situation\n\nThe landing queue reported a merge conflict because sessions ses-2a9c4e (VUC-I1, branch vuc-i1) and ses-8b7d6f (VUC-T2, branch vuc-t2) both changed function build_prompt in PoC/voice-mode/conductor/stt.py (lines 41-88). The Manager asked for this call because the two changes pull in different directions and a trial merge keeping both produces a 251-token prompt, which exceeds Whisper's 224-token prompt limit. This truncation drops the start of the prompt, where the identifiers are, risking the loss of T2's recall gains. The user must decide how to resolve this conflict and whether to proceed with a combined approach or land changes separately. This is a call request, not an urgent call.\n\n## Questions\n\n### 1. How should we resolve the merge conflict and handle the token limit?\n\nOptions:\n\n- **A.** Put the identifiers first and let the intent hints fill the remaining budget, then re-measure both milestones.\n- **B.** Land T2 only; I1 reworks its change on top later.\n- **C.** Land I1 only.\n\n**Recommendation:** A. It keeps T2's larger gain (recall 0.27 to 0.61) safe from truncation and still gives the intent hints the remaining budget.\n\n## Facts\n\n### Repositories and branches\n\n- agent-harbor, branch vuc-i1, head aa11bb22cc, note: 12 tests pass\n- agent-harbor, branch vuc-t2, head dd33ee44ff, note: 9 tests pass\n- agent-harbor, branch agents, head 77c2d5a019, note: landing target\n\n### Sessions and tasks\n\n- ses-2a9c4e, agent: Claude Code, state: waiting, task: VUC-I1 intent hints\n- ses-8b7d6f, agent: Codex, state: waiting, task: VUC-T2 brief identifiers as ASR prompt\n\n### Files\n\n- PoC/voice-mode/conductor/stt.py\n\n### Identifiers\n\n- S11\n- ses-2a9c4e\n- ses-8b7d6f\n- vuc-i1\n- vuc-t2\n- aa11bb22cc\n- dd33ee44ff\n- 77c2d5a019\n- VUC-I1\n- VUC-T2\n\n### Figures\n\n- T2 identifier recall: 0.27 without the identifiers prompt, 0.61 with it\n- I1 intent accuracy: 0.83 without hints, 0.88 with them\n- combined prompt in a trial merge: 251 tokens\n- Whisper prompt limit: 224 tokens\n- tokens left for intent hints if identifiers go first: about 60\n- re-measurement per milestone on m1-mini: about 1.5 hours, one bench at a time\n\n### Other facts\n\n- Option A cost: about 1.5 hours per milestone on m1-mini, one at a time (about 3 hours)\n- Option B cost: I1's measured gain waits\n- Option C cost: loses T2's recall gain, the larger one\n\n## Not known\n\n- Whether the intent hints still help with only about 60 tokens left.\n",
+   "brief_tokens": 771,
+   "summary": "This call is to resolve a merge conflict in PoC/voice-mode/conductor/stt.py. The landing queue reported a conflict because sessions ses-2a9c4e on branch vuc-i1 and ses-8b7d6f on branch vuc-t2 both changed function build_prompt in lines 41-88. A trial merge keeping both changes produces a 251-token prompt. This exceeds Whisper's 224-token prompt limit. Truncation drops the start of the prompt where identifiers are located. This risks losing T2's recall gains. You must decide how to resolve the conflict and whether to proceed with a combined approach or land changes separately. This is a call request, not an urgent call.\n\nYou must choose one of three options. Option A is to put the identifiers first and let the intent hints fill the remaining budget, then re-measure both milestones. The recommendation is Option A. It keeps T2's larger gain safe from truncation and still gives the intent hints the remaining budget. The cost for Option A is about 1.5 hours per milestone on m1-mini, one at a time, totaling about 3 hours. Option B is to land T2 only and have I1 rework its change on top later. The cost for Option B is that I1's measured gain waits. Option C is to land I1 only. The cost for Option C is that it loses T2's recall gain, which is the larger one.\n\nHere are the facts you may need. Repository agent-harbor has branch vuc-i1 at head aa11bb22cc with 12 tests passing. Branch vuc-t2 is at head dd33ee44ff with 9 tests passing. Branch agents is at head 77c2d5a019 and is the landing target. Session ses-2a9c4e uses agent Claude Code, is in state waiting, and handles task VUC-I1 intent hints. Session ses-8b7d6f uses agent Codex, is in state waiting, and handles task VUC-T2 brief identifiers as ASR prompt. The file involved is PoC/voice-mode/conductor/stt.py.\n\nKey identifiers include S11, ses-2a9c4e, ses-8b7d6f, vuc-i1, vuc-t2, aa11bb22cc, dd33ee44ff, 77c2d5a019, VUC-I1, and VUC-T2. Regarding figures, T2 identifier recall is 0.27 without the identifiers prompt and 0.61 with it. I1 intent accuracy is 0.83 without hints and 0.88 with them. The combined prompt in a trial merge is 251 tokens. Whisper prompt limit is 224 tokens. If identifiers go first, there are about 60 tokens left for intent hints. Re-measurement per milestone on m1-mini takes about 1.5 hours, one bench at a time.\n\nIt is not known whether the intent hints still help with only about 60 tokens left.",
+   "summary_tokens": 669,
+   "summary_raw_tokens": 666,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 19.6,
+   "secs": 41.2,
+   "primary": [
+    {
+     "question_id": "S11-Q1",
+     "question": "Which file and function conflict?",
+     "answer": "The conflict is in the function `build_prompt` within the file `PoC/voice-mode/conductor/stt.py`.",
+     "finish_reason": "stop",
+     "secs": 1.183,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the specific function and file mentioned in the answer key without contradicting any details.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S11-Q2",
+     "question": "What does each of the two changes do?",
+     "answer": "The change from session ses-2a9c4e (VUC-I1) adds intent hints, which improve intent accuracy from 0.83 to 0.88. The change from session ses-8b7d6f (VUC-T2) adds brief identifiers as an ASR prompt, which improves identifier recall from 0.27 to 0.61.",
+     "finish_reason": "stop",
+     "secs": 1.445,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the function of both changes (adding intent hints and replacing the prompt with identifiers) as stated in the key, and the additional performance metrics do not contradict the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": false,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S11-Q3",
+     "question": "Why can't we just keep both as they are?",
+     "answer": "A trial merge keeping both changes produces a 251-token prompt, which exceeds Whisper's 224-token prompt limit. This truncation drops the start of the prompt, where the identifiers are, risking the loss of T2's recall gains.",
+     "finish_reason": "stop",
+     "secs": 1.027,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the token count (251), the limit (224), and the consequence of truncation (dropping identifiers at the start), which are the essential facts from the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S11-Q4",
+     "question": "What did each of them measure?",
+     "answer": "The brief does not state what each session measured; it only provides the resulting metrics for VUC-I1 (intent accuracy: 0.83 without hints, 0.88 with them) and VUC-T2 (identifier recall: 0.27 without the identifiers prompt, 0.61 with it).",
+     "finish_reason": "stop",
+     "secs": 1.163,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer explicitly states that the brief does not state what each session measured, which contradicts the answer key that clearly identifies the metrics as identifier recall and intent accuracy.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S11-Q5",
+     "question": "What would your recommended option cost?",
+     "answer": "The recommended option is A, which costs about 1.5 hours per milestone on m1-mini, one at a time, totaling about 3 hours.",
+     "finish_reason": "stop",
+     "secs": 0.798,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately reflects the essential facts from the key regarding the time cost and methodology, without contradicting any details.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S11-Q1",
+     "question": "Which file and function conflict?",
+     "answer": "The conflict is in the file PoC/voice-mode/conductor/stt.py and involves the function build_prompt.",
+     "finish_reason": "stop",
+     "secs": 1.557,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies both the file and the function specified in the answer key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S11-Q2",
+     "question": "What does each of the two changes do?",
+     "answer": "The change from session ses-2a9c4e on branch vuc-i1 adds intent hints to improve I1 intent accuracy from 0.83 to 0.88. The change from session ses-8b7d6f on branch vuc-t2 adds brief identifiers as an ASR prompt to improve T2 identifier recall from 0.27 to 0.61.",
+     "finish_reason": "stop",
+     "secs": 1.299,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer incorrectly states that the T2 change adds brief identifiers, whereas the key specifies that T2 replaces the prompt with the identifiers.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": false,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S11-Q3",
+     "question": "Why can't we just keep both as they are?",
+     "answer": "You cannot keep both changes as they are because a trial merge produces a 251-token prompt, which exceeds Whisper's 224-token prompt limit. This excess causes truncation that drops the start of the prompt where identifiers are located, risking the loss of T2's recall gains.",
+     "finish_reason": "stop",
+     "secs": 1.79,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the token count (251), the limit (224), and the consequence (truncation of identifiers) as stated in the key, with the added detail about T2's recall gains being consistent with the context of losing identifiers.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S11-Q4",
+     "question": "What did each of them measure?",
+     "answer": "T2 measured identifier recall, which is 0.27 without the identifiers prompt and 0.61 with it. I1 measured intent accuracy, which is 0.83 without hints and 0.88 with them.",
+     "finish_reason": "stop",
+     "secs": 1.064,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately states the essential facts from the key regarding what T2 and I1 measured and their corresponding values, without contradiction or omission.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S11-Q5",
+     "question": "What would your recommended option cost?",
+     "answer": "The recommended option is Option A, which costs about 1.5 hours per milestone on m1-mini, one at a time, totaling about 3 hours.",
+     "finish_reason": "stop",
+     "secs": 0.768,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately reflects the essential facts from the key regarding the time cost of Option A, matching the specific durations and total time provided.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ]
+  },
+  {
+   "id": "S12",
+   "kind": "call_request",
+   "brief_markdown": "# Call brief: Call Brief: agent-harbor v0.7.0 Release Go/No-Go\n\n_Call request_\n\n## Situation\n\nThe release session ses-e5f6a7 requested a go/no-go call two days before the planned release of agent-harbor v0.7.0 on 2026-11-24. The release checklist has 41 of 44 items done, but issue #4140 regarding a crash on Linux without PipeWire remains open. The Windows installer signing certificate expires on 2026-12-03, and its renewal is currently in progress. The changelog has not yet been reviewed. The voice feature is marked experimental and affects only 7% of Linux installs that used it last month. The user must decide whether to ship with the known crash risk or delay the release.\n\n## Questions\n\n### 1. Should we proceed with the release on 2026-11-24 or delay it?\n\nOptions:\n\n- **A.** Ship on 2026-11-24 with voice disabled by default on Linux (voice.linux_enabled=false) until #4140 is fixed.\n- **B.** Delay to 2026-12-01 and fix #4140 first.\n- **C.** Ship as is.\n\n**Recommendation:** A. Ships on time; the crash affects only an experimental feature that few Linux installs use (7%), and the default turns it off for them.\n\n## Facts\n\n### Repositories and branches\n\n- agent-harbor branch dev head 8a7b6c5d4e note: release candidate; 312 commits since v0.6.18\n- agent-harbor branch stable head d4e5f6a7b8 note: v0.6.18\n\n### Sessions and tasks\n\n- ses-e5f6a7 agent Claude Code state waiting for input task v0.7.0 release\n\n### Identifiers\n\n- issue #4140 ah task --voice crashes on Linux without PipeWire severity high\n- version v0.7.0\n- version v0.6.18\n- config key voice.linux_enabled=false\n\n### Figures\n\n- checklist: 41 of 44 items done\n- commits since v0.6.18: 312\n- Linux installs that used voice last month (telemetry): 7 %\n- estimated time to fix #4140: 2 days\n- signing certificate expiry: 2026-12-03\n- macOS notarization: passed\n\n### Other facts\n\n- release planned for 2026-11-24 (promotion of dev to stable)\n- Windows installer signing certificate renewal is in progress\n- changelog is not reviewed yet\n\n## Not known\n\n- Whether the certificate renewal lands before it expires on 2026-12-03\n",
+   "brief_tokens": 637,
+   "summary": "This call is a go or no go decision for the agent-harbor v0.7.0 release. The release is planned for 2026-11-24. The release session ses-e5f6a7 requested this call. The release checklist has 41 of 44 items done. Issue #4140 regarding a crash on Linux without PipeWire remains open. The Windows installer signing certificate expires on 2026-12-03. Its renewal is currently in progress. The changelog has not yet been reviewed. The voice feature is marked experimental. It affects only 7% of Linux installs that used it last month. You must decide whether to ship with the known crash risk or delay the release.\n\nYou must choose between three options. Option A is to ship on 2026-11-24 with voice disabled by default on Linux. The config key is voice.linux_enabled=false until issue #4140 is fixed. Option B is to delay to 2026-12-01 and fix issue #4140 first. Option C is to ship as is. The recommendation is Option A. This ships on time. The crash affects only an experimental feature that few Linux installs use. The default turns it off for them.\n\nThe agent-harbor branch dev head is 8a7b6c5d4e. It is a release candidate. There are 312 commits since v0.6.18. The agent-harbor branch stable head is d4e5f6a7b8. This is version v0.6.18. The session ses-e5f6a7 is for agent Claude Code. Its state is waiting for input task v0.7.0 release. Issue #4140 is an ah task. The command is --voice. It crashes on Linux without PipeWire. The severity is high. The version is v0.7.0. The previous version is v0.6.18. The config key is voice.linux_enabled=false. The checklist has 41 of 44 items done. There are 312 commits since v0.6.18. Linux installs that used voice last month is 7 percent. The estimated time to fix issue #4140 is 2 days. The signing certificate expiry is 2026-12-03. macOS notarization has passed. The release is planned for 2026-11-24. This involves the promotion of dev to stable. The Windows installer signing certificate renewal is in progress. The changelog is not reviewed yet.\n\nIt is not known whether the certificate renewal lands before it expires on 2026-12-03.",
+   "summary_tokens": 595,
+   "summary_raw_tokens": 592,
+   "within_limit": true,
+   "summary_attempts": 1,
+   "writer_secs": 19.3,
+   "secs": 39.3,
+   "primary": [
+    {
+     "question_id": "S12-Q1",
+     "question": "Is the release ready?",
+     "answer": "The release is not fully ready because the checklist has 41 of 44 items done, issue #4140 remains open, and the changelog has not yet been reviewed. However, the recommendation is to proceed with the release on 2026-11-24 by shipping with the voice feature disabled by default on Linux (voice.linux_enabled=false).",
+     "finish_reason": "stop",
+     "secs": 1.656,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The answer includes a recommendation to proceed with the release, which contradicts the key's statement that the release is 'Not completely' ready due to open items.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S12-Q2",
+     "question": "What is the main blocker?",
+     "answer": "The main blocker is issue #4140, which is an ah task where the --voice command crashes on Linux without PipeWire with high severity.",
+     "finish_reason": "stop",
+     "secs": 0.699,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately identifies the main blocker as issue #4140 and correctly includes the essential details regarding the crash on Linux without PipeWire and its high severity.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S12-Q3",
+     "question": "What do you recommend?",
+     "answer": "I recommend option A: ship on 2026-11-24 with voice disabled by default on Linux (voice.linux_enabled=false) until #4140 is fixed. This approach allows the release to proceed on time while mitigating the crash risk, which affects only an experimental feature used by 7% of Linux installs.",
+     "finish_reason": "stop",
+     "secs": 1.352,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly states the essential facts from the key regarding the recommended option, date, configuration change, and condition, without contradicting any information.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S12-Q4",
+     "question": "How many Linux users would lose voice?",
+     "answer": "NOT IN BRIEF",
+     "finish_reason": "stop",
+     "secs": 0.391,
+     "grader": {
+      "verdict": "not_answered",
+      "reason": "The reader's answer explicitly states that the information is not available in the brief, whereas the key provides a specific statistic.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": false,
+      "missing": [
+       [
+        "7"
+       ]
+      ]
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S12-Q5",
+     "question": "Will the signing certificate be a problem?",
+     "answer": "It is not known whether the certificate renewal will land before it expires on 2026-12-03.",
+     "finish_reason": "stop",
+     "secs": 0.611,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer accurately reflects the essential facts from the key regarding the expiration date and the uncertainty of the renewal timing.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ],
+   "secondary": [
+    {
+     "question_id": "S12-Q1",
+     "question": "Is the release ready?",
+     "answer": "The release is not fully ready because the checklist has only 41 of 44 items done, the changelog has not yet been reviewed, and issue #4140 regarding a crash on Linux without PipeWire remains open. Additionally, it is not known whether the Windows installer signing certificate renewal will land before it expires on 2026-12-03.",
+     "finish_reason": "stop",
+     "secs": 1.525,
+     "grader": {
+      "verdict": "incorrect",
+      "reason": "The reader's answer contradicts the answer key by stating that issue #4140 is regarding a crash on Linux without PipeWire, whereas the key identifies it as the signing certificate renewal.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": false
+    },
+    {
+     "question_id": "S12-Q2",
+     "question": "What is the main blocker?",
+     "answer": "The main blocker is issue #4140, which causes a crash on Linux without PipeWire when using the --voice command. This issue remains open and has a high severity, preventing the release from shipping as is (Option C) without disabling the feature.",
+     "finish_reason": "stop",
+     "secs": 0.882,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the main blocker as Issue #4140 and accurately describes its nature and severity as stated in the key.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S12-Q3",
+     "question": "What do you recommend?",
+     "answer": "The brief recommends Option A, which is to ship on 2026-11-24 with voice disabled by default on Linux using the config key voice.linux_enabled=false until issue #4140 is fixed. This approach allows the release to proceed on time while mitigating the high-severity crash risk for the experimental feature that affects only 7% of Linux installs.",
+     "finish_reason": "stop",
+     "secs": 1.463,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies Option A and includes all essential facts from the key (date, config setting, and dependency on issue #4140) without contradiction.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S12-Q4",
+     "question": "How many Linux users would lose voice?",
+     "answer": "The brief states that the voice feature affects only 7% of Linux installs that used it last month. It does not provide the total number of Linux users or installs, so the exact number of users who would lose voice is not known.",
+     "finish_reason": "stop",
+     "secs": 0.889,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the 7% statistic from the key and accurately states that the total number of users is not known, which aligns with the key's limitation.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    },
+    {
+     "question_id": "S12-Q5",
+     "question": "Will the signing certificate be a problem?",
+     "answer": "It is not known whether the certificate renewal lands before it expires on 2026-12-03.",
+     "finish_reason": "stop",
+     "secs": 0.756,
+     "grader": {
+      "verdict": "correct",
+      "reason": "The answer correctly identifies the expiration date and the uncertainty regarding the renewal timing, which are the essential facts needed to address the question.",
+      "unparsed": false
+     },
+     "exact": {
+      "applies": true,
+      "passed": true,
+      "missing": []
+     },
+     "answered": true
+    }
+   ]
+  }
+ ],
+ "summary": {
+  "per_situation": [
+   {
+    "id": "S01",
+    "kind": "call_request",
+    "asked": 5,
+    "answered": 4,
+    "grader_correct": 4,
+    "summary_answered": 3,
+    "summary_tokens": 842,
+    "brief_tokens": 1289,
+    "within_limit": true
+   },
+   {
+    "id": "S02",
+    "kind": "call_request",
+    "asked": 5,
+    "answered": 4,
+    "grader_correct": 4,
+    "summary_answered": 4,
+    "summary_tokens": 781,
+    "brief_tokens": 958,
+    "within_limit": true
+   },
+   {
+    "id": "S03",
+    "kind": "call_request",
+    "asked": 5,
+    "answered": 5,
+    "grader_correct": 5,
+    "summary_answered": 4,
+    "summary_tokens": 741,
+    "brief_tokens": 808,
+    "within_limit": true
+   },
+   {
+    "id": "S04",
+    "kind": "urgent",
+    "asked": 5,
+    "answered": 2,
+    "grader_correct": 2,
+    "summary_answered": 2,
+    "summary_tokens": 638,
+    "brief_tokens": 964,
+    "within_limit": true
+   },
+   {
+    "id": "S05",
+    "kind": "call_request",
+    "asked": 5,
+    "answered": 5,
+    "grader_correct": 5,
+    "summary_answered": 5,
+    "summary_tokens": 418,
+    "brief_tokens": 709,
+    "within_limit": true
+   },
+   {
+    "id": "S06",
+    "kind": "urgent",
+    "asked": 5,
+    "answered": 4,
+    "grader_correct": 4,
+    "summary_answered": 3,
+    "summary_tokens": 408,
+    "brief_tokens": 840,
+    "within_limit": true
+   },
+   {
+    "id": "S07",
+    "kind": "call_request",
+    "asked": 5,
+    "answered": 4,
+    "grader_correct": 4,
+    "summary_answered": 3,
+    "summary_tokens": 596,
+    "brief_tokens": 836,
+    "within_limit": true
+   },
+   {
+    "id": "S08",
+    "kind": "call_request",
+    "asked": 5,
+    "answered": 4,
+    "grader_correct": 4,
+    "summary_answered": 4,
+    "summary_tokens": 790,
+    "brief_tokens": 919,
+    "within_limit": true
+   },
+   {
+    "id": "S09",
+    "kind": "call_request",
+    "asked": 5,
+    "answered": 4,
+    "grader_correct": 4,
+    "summary_answered": 4,
+    "summary_tokens": 430,
+    "brief_tokens": 555,
+    "within_limit": true
+   },
+   {
+    "id": "S10",
+    "kind": "urgent",
+    "asked": 5,
+    "answered": 2,
+    "grader_correct": 2,
+    "summary_answered": 2,
+    "summary_tokens": 521,
+    "brief_tokens": 1118,
+    "within_limit": true
+   },
+   {
+    "id": "S11",
+    "kind": "call_request",
+    "asked": 5,
+    "answered": 4,
+    "grader_correct": 4,
+    "summary_answered": 4,
+    "summary_tokens": 669,
+    "brief_tokens": 771,
+    "within_limit": true
+   },
+   {
+    "id": "S12",
+    "kind": "call_request",
+    "asked": 5,
+    "answered": 3,
+    "grader_correct": 3,
+    "summary_answered": 4,
+    "summary_tokens": 595,
+    "brief_tokens": 637,
+    "within_limit": true
+   }
+  ],
+  "questions": 60,
+  "answered": 45,
+  "share": 0.75,
+  "wilson95": [
+   0.6276792992295218,
+   0.8422347746994333
+  ],
+  "cluster_bootstrap95": [
+   0.6333333333333333,
+   0.85
+  ],
+  "grader_correct": 45,
+  "exact_applies": 56,
+  "exact_passed": 52,
+  "grader_unparsed": 0,
+  "agreement": {
+   "n": 56,
+   "agree": 45,
+   "share": 0.8035714285714286,
+   "kappa": 0.3474576271186443
+  },
+  "summaries_within_limit": 12,
+  "summary_tokens": {
+   "median": 596,
+   "p10": 418,
+   "p90": 790,
+   "min": 408,
+   "max": 842
+  },
+  "brief_tokens": {
+   "median": 836,
+   "p10": 637,
+   "p90": 1118,
+   "min": 555,
+   "max": 1289
+  },
+  "secondary_summary_answered": 42,
+  "secondary_summary_share": 0.7,
+  "threshold": {
+   "questions": 60,
+   "answered_min": 48,
+   "share_min": 0.8,
+   "situations": 12,
+   "summary_token_limit": 4000,
+   "summaries_within_min": 12
+  },
+  "passed": false
+ }
+}

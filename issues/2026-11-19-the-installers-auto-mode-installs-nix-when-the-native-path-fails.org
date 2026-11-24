@@ -1,0 +1,50 @@
+#+TITLE: The installer's --auto installs Nix (about 1 GB) when the native path fails, and then fails at the store path
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by 172e79376fc (IS-M2); live with the next release
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 3fa6597d860 (the parent of 172e79376fc)
+  :area: =install/install.sh= (the deleted =auto_install=)
+  :END:
+
+* Observed
+
+  =auto_install()= in =install/install.sh= tried an existing Nix, then the
+  native packages, then:
+
+  #+begin_example
+  # 3. Fallback to installing Nix
+  warn "Native packages not available, will install via Nix"
+  if try_nix_install; then
+  #+end_example
+
+  So a host the native path could not serve (an unsupported distribution, a
+  declined prompt, a failed package step) got the Nix installer. Packaging.md's
+  method prompt puts that at "~1GB storage". The install then failed anyway at the
+  baked store path; see
+  =2026-11-19-the-installers-nix-route-installs-a-baked-store-path-no-public-cache-holds.org=.
+
+* Expected
+
+  The operator's decision of 2026-11-19 retires "the installer's --nix and
+  its --auto Nix fallback" (plan, Introduction). A host the native packages
+  do not serve should stop before any change and be told which routes exist
+  (draft §0 A15).
+
+* Resolution
+
+  172e79376fc deletes =auto_install= and the method prompt. =--auto= and
+  =--native= are accepted and change nothing, and an unserved host stops in
+  =print_unsupported_routes=.
+
+  Test: =tests/install-script-nix-route-test=. Its falsifying mutation is
+  "restoring --nix in parse_args, or the auto_install Nix fallback, fails the
+  test". 469 of 469 checks pass at HEAD d9b57eca664 (run 2026-11-19).
+
+  Not live yet: the served script still falls back to Nix until the next
+  release.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.

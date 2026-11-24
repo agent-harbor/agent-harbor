@@ -19,6 +19,7 @@ pub mod convenience;
 pub mod daemon_input;
 pub mod doctor;
 pub mod elements;
+pub mod focus_window;
 pub mod lifecycle;
 #[cfg(target_os = "linux")]
 pub mod linux_pointer;
@@ -90,6 +91,8 @@ pub enum DesktopCommands {
     /// List top-level windows with their workspace identity (title, document,
     /// focus), for window-isolation verification by GUI-class launchers
     Windows(windows::WindowsArgs),
+    /// Bring a window to the front by the id `windows --json` reports (M11)
+    FocusWindow(focus_window::FocusWindowArgs),
     /// Find elements matching role, name, or state filters
     Find(elements::FindElementsArgs),
     /// Get details about a specific element by path

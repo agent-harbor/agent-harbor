@@ -1208,15 +1208,18 @@ impl Default for ProcessConfig {
 /// The mount namespace serves two genuinely different purposes in this product,
 /// and they need different mount trees:
 ///
-/// - [`Sandbox`](Self::Sandbox) is *process isolation*: on top of the
-///   path-preserving bind it also installs a private `/proc`, an isolated `/tmp`
+/// - [`Sandbox`](Self::Sandbox) is *process isolation*: it makes the tree
+///   recursively private (host mounts made or removed after it starts do not
+///   reach it), and on top of the path-preserving bind it also installs a private `/proc`, an isolated `/tmp`
 ///   tmpfs, tmpfs masks over the user's credential directories and prohibited
 ///   devices, and read-only host identity files. That is what `ah sandbox`
 ///   means, and every one of those steps exists to keep an untrusted agent away
 ///   from something.
 /// - [`PathPreservingViewOnly`](Self::PathPreservingViewOnly) is *path
-///   preservation and nothing else*: make the tree private, put the branch's
-///   working copy at the path the repository normally occupies, run the command.
+///   preservation and nothing else*: make the tree a recursive slave of the
+///   caller's (so the view's binds never propagate out, while the caller's
+///   later mounts and unmounts still reach the view), put the branch's working
+///   copy at the path the repository normally occupies, run the command.
 ///   It is what `ah branch exec` / `ah branch enter` need, because
 ///   `specs/Composable-Branch-Agent-Workflow.md` makes the branch (filesystem
 ///   isolation) and the sandbox (process isolation) two *composable* layers:
@@ -1230,8 +1233,9 @@ pub enum MountNamespaceScope {
     /// The full process-isolation mount tree (the default, unchanged behavior).
     #[default]
     Sandbox,
-    /// Only a private mount tree plus the configured binds, so the command sees
-    /// the prepared working copy at the original repository path.
+    /// Only a recursive-slave mount tree plus the configured binds, so the
+    /// command sees the prepared working copy at the original repository path
+    /// and otherwise follows the caller's mount table.
     PathPreservingViewOnly,
 }
 
@@ -2469,9 +2473,15 @@ impl ProcessManager {
 
     /// Mount /proc filesystem correctly for PID namespace
     ///
-    /// In a new mount namespace, the mount tree inherits the parent's mount propagation.
-    /// We need to make the root mount private first, otherwise mount operations will
-    /// propagate back to the parent namespace and fail with EPERM.
+    /// In a new mount namespace the mount tree starts with the parent's
+    /// propagation: when the namespace's user namespace is less privileged than
+    /// the parent's, the kernel has already turned every shared mount it copied
+    /// into a *slave* of the parent's peer group ("locked" propagation, see
+    /// mount_namespaces(7) and `Documentation/filesystems/sharedsubtree.rst`).
+    /// Before mounting anything we cut the outward direction explicitly, so no
+    /// mount made here can propagate back to the parent namespace. How far the
+    /// link to the parent is cut depends on the [`MountNamespaceScope`]; see the
+    /// comment at the propagation change below.
     fn mount_proc(
         &self,
         host: &HostIdentity,
@@ -2480,25 +2490,53 @@ impl ProcessManager {
     ) -> Result<()> {
         info!("Mounting /proc for PID namespace");
 
-        // Make the entire mount tree private to prevent propagation to parent namespace.
-        // This is equivalent to: mount --make-rprivate /
-        // Without this, mounting in a user namespace fails with EPERM because the kernel
-        // refuses to propagate mount events from an unprivileged namespace.
+        // Stop our mounts from propagating out to the parent namespace before
+        // making any. Both choices below do that: a private mount and a slave
+        // mount alike never send mount events to the parent (a slave only
+        // *receives* them), so the binds that follow stay inside this namespace
+        // either way, and neither choice leaves an unprivileged namespace trying
+        // to propagate to a more privileged one.
+        //
+        // - A path-preserving branch view goes recursive SLAVE
+        //   (`mount --make-rslave /`). It promises the caller's filesystem plus
+        //   the branch at the repository path, so it must keep following the
+        //   host: a host unmount has to reach the view, or every mount the host
+        //   had when the view started stays pinned for as long as the command
+        //   runs (an agent session: days). That pinned the ZFS test tree busy on
+        //   a CI host; see issues/2026-11-23-a-branch-view-captures-the-zfs-
+        //   test-trees-mounts-and-the-exact-cleanup-then-refuses-an-empty-test-
+        //   tree-it-cannot-destroy.org.
+        // - The full sandbox stays recursive PRIVATE (`mount --make-rprivate /`).
+        //   That is a deliberate scope decision for now: a hardened view should
+        //   not start seeing new host mounts appear under it. The cost is the
+        //   same pinning of host mounts the branch view had; whether the sandbox
+        //   should go slave too (and then mask what it must not see) is left to
+        //   the sandbox, as recorded in the issue above.
+        let (propagation, propagation_name) =
+            if self.mount_namespace_scope == MountNamespaceScope::PathPreservingViewOnly {
+                (MsFlags::MS_SLAVE, "slave")
+            } else {
+                (MsFlags::MS_PRIVATE, "private")
+            };
         mount(
             None::<&str>,
             "/",
             None::<&str>,
-            MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+            MsFlags::MS_REC | propagation,
             None::<&str>,
         )
         .map_err(|e| {
-            warn!("Failed to make root mount private: {}", e);
-            Error::Execution(format!("Failed to make root mount private: {}", e))
+            warn!("Failed to make root mount tree {}: {}", propagation_name, e);
+            Error::Execution(format!(
+                "Failed to make root mount tree {}: {}",
+                propagation_name, e
+            ))
         })?;
-        debug!("Made root mount tree private");
+        debug!("Made root mount tree {}", propagation_name);
 
-        // A path-preserving view stops here plus the binds: the tree is private,
-        // so the binds cannot escape to the host, and nothing else about the
+        // A path-preserving view stops here plus the binds: the tree is a
+        // recursive slave, so the binds cannot escape to the host while host
+        // mounts and unmounts still reach the view, and nothing else about the
         // caller's filesystem is altered. See [`MountNamespaceScope`] for why a
         // branch view must not be hardened like a sandbox.
         if self.mount_namespace_scope == MountNamespaceScope::PathPreservingViewOnly {
@@ -2573,7 +2611,11 @@ impl ProcessManager {
         self.hide_sensitive_paths(child_env.get("HOME").map(std::ffi::OsStr::to_os_string))?;
 
         // Hide Agent Harbor's own state: databases, key files, recordings and
-        // the vault (`Sensitive-Data-Sources.md` § "Session availability").
+        // the vault (`Sensitive-Data-Sources.md` § "Session availability"),
+        // with the rest of the `sensitive-data` set: the mail and chat client
+        // stores (SDS9) and the person's browser profiles, whose cookie
+        // stores hold the signed-in WebUI's session cookie
+        // (`ah_domain_types::browser_stores`).
         self.hide_agent_harbor_state(child_env, &prepared.protected_config, &mounted_overlays)?;
 
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
@@ -2983,7 +3025,11 @@ impl ProcessManager {
 
     /// Hide Agent Harbor's sensitive state
     /// ([`ah_domain_types::agent_harbor_state`]): the daemon and CLI
-    /// databases, the key files, `recordings/` and the credential vault.
+    /// databases, the key files, `recordings/` and the credential vault, and
+    /// the rest of the `sensitive-data` set it resolves: the mail and chat
+    /// client stores ([`ah_domain_types::client_stores`]) and the person's
+    /// browser profile directories ([`ah_domain_types::browser_stores`]),
+    /// each hidden whole.
     ///
     /// The set is resolved from the environment captured before forking (the
     /// sandbox launcher's `HOME`, XDG directories and `AH_*` overrides), plus
@@ -3062,7 +3108,7 @@ impl ProcessManager {
             }
             self.hide_carrying(path, "0700", &carry).map_err(|e| {
                 Error::Execution(format!(
-                    "failed to hide Agent Harbor state {}: {e}",
+                    "failed to hide sensitive path {}: {e}",
                     path.display()
                 ))
             })?;
@@ -3695,10 +3741,11 @@ impl ProcessManager {
     /// session rather than running with unrestricted network. Returning `Ok`
     /// means the deny-by-default ruleset is active.
     fn setup_egress_firewall(&self) -> Result<()> {
-        let ruleset = build_egress_nft_ruleset(&self.config.egress_allowlist_ips);
+        let admitted = self.egress_admitted_ips();
+        let ruleset = build_egress_nft_ruleset(&admitted);
         info!(
             "Installing per-host egress allowlist firewall ({} allowed IP(s))",
-            self.config.egress_allowlist_ips.len()
+            admitted.len()
         );
         debug!("nftables egress ruleset:\n{}", ruleset);
 
@@ -3775,7 +3822,7 @@ impl ProcessManager {
         let ruleset = dns_filter::build_dynamic_egress_nft_ruleset(
             upstream,
             dns_filter::RESOLVER_FW_MARK,
-            &self.config.egress_allowlist_ips,
+            &self.egress_admitted_ips(),
         );
         debug!("nftables dynamic egress ruleset:\n{}", ruleset);
         self.load_nft_ruleset(&ruleset)?;
@@ -3798,6 +3845,29 @@ impl ProcessManager {
 
         debug!("DNS-informed dynamic egress allowlist active");
         Ok(())
+    }
+
+    /// The addresses the deny-by-default egress chains (EX8 and EX8b) admit
+    /// whole: [`ProcessConfig::egress_allowlist_ips`], and [`SLIRP_HOST_ADDR`]
+    /// when the launch names host loopback ports.
+    ///
+    /// Every `output` base chain on the hook judges a packet, and an `accept`
+    /// in one does not stop another from dropping it: without the host
+    /// address here the allowlist's `policy drop` chain dropped every
+    /// connection to a named host loopback port, so the ports a launch names
+    /// (the daemon's session listener, the SDS10 endpoint brokers, a
+    /// session's connector egress broker) were unreachable from any sandbox
+    /// whose egress is restricted, which is the default posture. Admitting
+    /// the address whole here is narrowed by the host loopback chain
+    /// ([`build_host_loopback_nft_ruleset`]), which drops every other port of
+    /// it, so nothing but the named ports opens.
+    fn egress_admitted_ips(&self) -> Vec<std::net::IpAddr> {
+        let mut ips = self.config.egress_allowlist_ips.clone();
+        let host = std::net::IpAddr::V4(SLIRP_HOST_ADDR);
+        if !self.launch_options.host_loopback_ports.is_empty() && !ips.contains(&host) {
+            ips.push(host);
+        }
+        ips
     }
 
     /// Narrow the host loopback slirp4netns kept to

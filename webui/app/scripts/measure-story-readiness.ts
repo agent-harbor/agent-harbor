@@ -63,7 +63,7 @@ interface RunResult {
   story: string;
   /** The profile requested on the URL. */
   profile: string;
-  /** The profile the page actually ran under (a story's `parameters.network` overrides the URL). */
+  /** The profile the page actually ran under (the URL's profile, which a story's declared default does not replace). */
   effectiveProfile: string | null;
   url: string;
   marks: MarkResult[];

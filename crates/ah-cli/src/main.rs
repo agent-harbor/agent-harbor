@@ -132,6 +132,24 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
     }
 }
 
+/// The notification store's connect hook (SDS3 decision 3c): the file this
+/// process holds the daemon key for (the daemon, or a child it handed the key
+/// to) is keyed with it; any other file is opened as before.
+fn key_notification_store_file(
+    file: &std::path::Path,
+    options: sqlx::sqlite::SqliteConnectOptions,
+) -> sqlx::sqlite::SqliteConnectOptions {
+    match ah_local_db::daemon_db_key::daemon_database_key(file) {
+        Some(key) => ah_local_db::sqlcipher::daemon_keyed_sqlite_connect_options(options, &key),
+        None => options,
+    }
+}
+
+/// The longest `ah` waits at exit for blocking-pool work still running once
+/// its command returned (SESSEND-AREQ1). Every step that is told to stop does
+/// so within one Git command (30 s); this leaves room for that.
+const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Drive `ah` from a thread whose stack we size ourselves.
 ///
 /// This replaces `#[tokio::main]`, which runs `block_on` on the process main
@@ -184,6 +202,21 @@ fn main() -> Result<()> {
     // so it too precedes threads, arguments, configuration and the runtime.
     #[cfg(unix)]
     ah_agents::agent_process_group::watchdog::main_if_requested();
+    // SDS3 decision 3c: a child the daemon started may have been handed the
+    // daemon key on an inherited descriptor. It is read once here, before any
+    // thread or database open, and the descriptor is closed, so nothing this
+    // process starts inherits it. A handoff that cannot be read leaves this
+    // process without the key: its opens of the encrypted file then fail
+    // with `EncryptedWithoutKey`, which names the file.
+    if let Err(error) = ah_local_db::daemon_db_key::install_inherited_daemon_database_key() {
+        // Before logging is set up; stderr is where `ah` reports a startup
+        // failure.
+        let _ =
+            std::io::Write::write_all(&mut std::io::stderr(), format!("ah: {error}\n").as_bytes());
+    }
+    // The notification store opens `daemon.sqlite` with its own pool, outside
+    // `ah_local_db`: key it the same way, from the key this process holds.
+    ah_notification_routing::store::install_sqlite_connect_hook(key_notification_store_file);
     // This process ends when a daemon it runs returns: its shutdown watchdog
     // covers the runtime teardown too.
     ah_cli::daemon::this_process_exits_after_the_daemon();
@@ -237,8 +270,22 @@ fn main() -> Result<()> {
         let result = runtime.block_on(async_main());
         // Join normal runtime shutdown before exposing a private workload's full
         // Windows exit status. Stable ExitCode accepts only u8; truncating a crash
-        // code would misreport the workload. No shutdown_timeout or leaked runtime.
-        drop(runtime);
+        // code would misreport the workload. No leaked runtime.
+        //
+        // The shutdown is bounded (`specs/CLI/session.md` SESSEND-AREQ1): it
+        // waits for every task still on the blocking pool, and one stuck in a
+        // child process without a deadline (a badge attribution Git read)
+        // would otherwise hold the process's exit forever. Work that stops
+        // when told stops well within the bound.
+        let started = std::time::Instant::now();
+        runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
+        if started.elapsed() >= RUNTIME_SHUTDOWN_BOUND {
+            tracing::warn!(
+                bound_ms = RUNTIME_SHUTDOWN_BOUND.as_millis() as u64,
+                "blocking work was still running when the runtime's shutdown bound ran out; \
+                 exiting without it"
+            );
+        }
         result
     })
     .map_err(|error| anyhow::anyhow!("spawn the ah entrypoint thread: {error}"))?;
@@ -728,6 +775,12 @@ async fn run() -> Result<()> {
         overlay: cli.ah_lib_overlay.as_ref().map(std::path::PathBuf::from),
     };
 
+    // The wrappers and the daemon watch their own memory and stop themselves
+    // cleanly before they can take the host down
+    // (specs/Process-Memory-Bounds.md, PMB-AREQ2). Started after logging is
+    // set up, so that the guard's warnings reach the log file.
+    ah_cli::memory_guard::start_for(cli.command.as_ref());
+
     match cli.command {
         None => match config_result.config.startup().ui.as_deref().unwrap_or("tui") {
             "webui" => {
@@ -1013,7 +1066,14 @@ async fn run() -> Result<()> {
                 }
                 result
             }
-            AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,
+            AgentCommands::Replay(args) => {
+                let mut args = args.clone();
+                // The replay viewer's version item and popup name this
+                // binary's version (`specs/Session-Viewer-Status-Bar.md`
+                // § Version popup, "In a replay").
+                args.ah_version = Some(ah_cli::long_version_string());
+                ah_tui::replay::execute(args).await
+            }
             AgentCommands::BranchPoints(args) => {
                 ah_tui::record::execute_branch_points(args.clone()).await
             }
@@ -1275,7 +1335,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::milestone::run(args, &repo_root, &config_result.config).await
+            ah_cli::milestone::run(args, &repo_root, &config_result.config, &ah_lib).await
         }
         Some(Commands::StartingPoints(args)) => args.run(&config_result.config).await,
         Some(Commands::Session { subcommand }) => {
@@ -1340,6 +1400,9 @@ async fn run() -> Result<()> {
                     }
                     ah_cli::use_cmd::desktop::DesktopCommands::Windows(ref windows_args) => {
                         windows_args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::FocusWindow(ref args) => {
+                        args.clone().run().await
                     }
                     ah_cli::use_cmd::desktop::DesktopCommands::Find(ref args) => {
                         args.clone().run().await

@@ -28,13 +28,17 @@
 #   MACOS       the version is right but PKG-AREQ4 is violated: the channel's
 #               macOS entry names or offers an Intel build, or the website
 #               does not say Apple Silicon
+#   RETIRED     the channel still serves a package that PKG-AREQ10 retired:
+#               a package repository that carries the CLI-only
+#               agent-harbor-cli, or a Homebrew tap with the CLI-only formula
+#               Formula/agent-harbor.rb. It is not current, so it fails the run
 #   INFO        informational only: the row is reported but is not a public
 #               channel today, so it never fails the run. Only the GitHub
 #               release repository (channel 2) uses it, while that repository
 #               is internal (specs/Packaging.md, "Not a public channel")
 # and a probe reports the worst status among its checks, in the order
-# UNREADABLE, LAGS, MACOS, OK. INFO is not part of that order: it replaces the
-# whole result of a row that cannot be a failure.
+# UNREADABLE, LAGS, RETIRED, MACOS, OK. INFO is not part of that order: it
+# replaces the whole result of a row that cannot be a failure.
 #
 # Parsing is separate from fetching. The fetchers are `channel_head` and
 # `channel_get`; every parser (`pc_parse_*`) takes text or a file and does no
@@ -77,8 +81,9 @@ pc_valid_version() {
 # Rank of a status, higher is worse.
 pc_rank() {
   case "$1" in
-  UNREADABLE) echo 3 ;;
-  LAGS) echo 2 ;;
+  UNREADABLE) echo 4 ;;
+  LAGS) echo 3 ;;
+  RETIRED) echo 2 ;;
   MACOS) echo 1 ;;
   *) echo 0 ;;
   esac
@@ -392,13 +397,17 @@ pc_parse_nix_version() {
 # Shared verdicts
 # ---------------------------------------------------------------------------
 
-# pc_packages_verdict EXPECTED KEY_PACKAGE: read `name<TAB>version` lines from
-# stdin and print `version<TAB>STATUS<TAB>detail` for the whole repository.
-# A package manager installs the HIGHEST version it is offered, so each
-# package counts at its highest version: a stale "1.0" package outranks 0.6.17
-# and makes the repository LAG. The reported version is KEY_PACKAGE's.
+# pc_packages_verdict EXPECTED KEY_PACKAGE [RETIRED_PACKAGE...]: read
+# `name<TAB>version` lines from stdin and print `version<TAB>STATUS<TAB>detail`
+# for the whole repository. A package manager installs the HIGHEST version it
+# is offered, so each package counts at its highest version: a stale "1.0"
+# package outranks 0.6.17 and makes the repository LAG. The reported version is
+# KEY_PACKAGE's. A RETIRED_PACKAGE (the CLI-only agent-harbor-cli, PKG-AREQ10)
+# must not be in the repository at all: its presence is RETIRED, whatever its
+# version, and it takes no part in the version comparison.
 pc_packages_verdict() {
-  local expected="$1" key_pkg="$2" data name max keyver="" bad=""
+  local expected="$1" key_pkg="$2" data name max keyver="" bad="" retired="" status
+  shift 2
   data="$(cat)"
   if [ -z "$data" ]; then
     printf -- '-\tUNREADABLE\tno packages found in the index\n'
@@ -406,6 +415,12 @@ pc_packages_verdict() {
   fi
   for name in $(printf '%s\n' "$data" | cut -f1 | sort -u); do
     max="$(printf '%s\n' "$data" | awk -F'\t' -v n="$name" '$1 == n { print $2 }' | sort -V | tail -n 1)"
+    case " $* " in
+    *" $name "*)
+      retired="${retired:+$retired, }$name=$max"
+      continue
+      ;;
+    esac
     if [ "$name" = "$key_pkg" ]; then keyver="$max"; fi
     if [ "$max" != "$expected" ]; then
       bad="${bad:+$bad, }$name=$max"
@@ -414,11 +429,11 @@ pc_packages_verdict() {
   if [ -z "$keyver" ]; then
     bad="${bad:+$bad, }$key_pkg absent"
   fi
-  if [ -n "$bad" ]; then
-    printf '%s\tLAGS\thighest version differs from %s: %s\n' "${keyver:--}" "$expected" "$bad"
-  else
-    printf '%s\tOK\t-\n' "$keyver"
-  fi
+  status=OK
+  [ -z "$retired" ] || status=RETIRED
+  [ -z "$bad" ] || status=LAGS
+  printf '%s\t%s\t%s\n' "${keyver:--}" "$status" "$(pc_join "${bad:+highest version differs from $expected: $bad}" \
+    "${retired:+carries the retired $retired (PKG-AREQ10)}")" | sed 's/\t$/\t-/'
 }
 
 # pc_alias_matches HEADERS_A HEADERS_B: succeed when two header blocks describe
@@ -650,7 +665,7 @@ probe_apt() {
     pc_result apt - "$url" UNREADABLE "Packages: $reason"
     return 0
   fi
-  pc_emit_repo apt "$url" "$(pc_parse_apt_packages "$packages" | pc_packages_verdict "$expected" agent-harbor-cli)"
+  pc_emit_repo apt "$url" "$(pc_parse_apt_packages "$packages" | pc_packages_verdict "$expected" agent-harbor agent-harbor-cli)"
 }
 
 # Channel 5: YUM. repomd.xml names the primary metadata, a compressed XML file.
@@ -693,13 +708,16 @@ probe_yum() {
     pc_result yum - "$url" UNREADABLE "primary metadata does not decompress"
     return 0
   fi
-  pc_emit_repo yum "$url" "$(pc_parse_yum_primary "$xml" | pc_packages_verdict "$expected" agent-harbor-cli)"
+  pc_emit_repo yum "$url" "$(pc_parse_yum_primary "$xml" | pc_packages_verdict "$expected" agent-harbor agent-harbor-cli)"
 }
 
 # Channel 6: Arch. The database is a tar of `<pkg>-<ver>/desc` entries.
 probe_arch() {
   local scratch="$1" expected="$2" db reason descs
-  local url="$PC_ARCH_URL/x86_64/agent-harbor.db.tar.gz"
+  # agent-harbor.db is the file pacman fetches (<Server>/<repo>.db); the
+  # .db.tar.gz beside it is repo-add's name for the same bytes, and serving it
+  # alone does not let pacman sync.
+  local url="$PC_ARCH_URL/x86_64/agent-harbor.db"
   db="$(mktemp "${scratch}/arch-db.XXXXXX")"
   if ! reason="$(channel_get "$url" "$db")"; then
     pc_result arch - "$url" UNREADABLE "$reason"
@@ -709,7 +727,7 @@ probe_arch() {
     pc_result arch - "$url" UNREADABLE "the database is not a readable tar.gz of desc entries"
     return 0
   fi
-  pc_emit_repo arch "$url" "$(printf '%s\n' "$descs" | pc_parse_arch_desc | pc_packages_verdict "$expected" agent-harbor-cli)"
+  pc_emit_repo arch "$url" "$(printf '%s\n' "$descs" | pc_parse_arch_desc | pc_packages_verdict "$expected" agent-harbor agent-harbor-cli)"
 }
 
 # Channel 7: Alpine. APKINDEX.tar.gz holds an `APKINDEX` member (and, when the
@@ -726,7 +744,7 @@ probe_apk() {
     pc_result apk - "$url" UNREADABLE "the archive has no readable APKINDEX member"
     return 0
   fi
-  pc_emit_repo apk "$url" "$(printf '%s\n' "$index" | pc_parse_apkindex | pc_packages_verdict "$expected" agent-harbor-cli)"
+  pc_emit_repo apk "$url" "$(printf '%s\n' "$index" | pc_parse_apkindex | pc_packages_verdict "$expected" agent-harbor agent-harbor-cli)"
 }
 
 # Compare one version with the expected one and print the record for a
@@ -741,11 +759,13 @@ pc_single() {
   pc_result "$channel" "$found" "$url" "$status" "$(pc_join "$detail" "$extra")"
 }
 
-# Channel 8: the Homebrew tap. Three sources: the tap's latest release, the
-# formula's RELEASE_VERSION and the cask's version. A formula that carries an
-# x86_64 checksum, or a cask that names Intel, violates PKG-AREQ4.
+# Channel 8: the Homebrew tap. Two sources: the tap's latest release and the
+# cask's version. The CLI-only formula is retired in favour of the cask
+# (PKG-AREQ10): while Formula/agent-harbor.rb is in the tap it is reported as a
+# third line, RETIRED; once it is gone (HTTP 404) there is no line for it. A
+# cask that names Intel violates PKG-AREQ4.
 probe_homebrew() {
-  local scratch="$1" expected="$2" ver reason file xs mac_status mac_detail
+  local scratch="$1" expected="$2" ver reason file mac_status mac_detail
   local formula_url="$PC_TAP_RAW_URL/Formula/agent-harbor.rb" cask_url="$PC_TAP_RAW_URL/Casks/agent-harbor.rb"
 
   if ver="$(probe_release_redirect "$PC_TAP_RELEASES_URL")"; then
@@ -755,21 +775,12 @@ probe_homebrew() {
   fi
 
   file="$(mktemp "${scratch}/formula.XXXXXX")"
-  if ! reason="$(channel_get "$formula_url" "$file")"; then
-    pc_result homebrew-formula - "$formula_url" UNREADABLE "$reason"
-  else
+  if reason="$(channel_get "$formula_url" "$file")"; then
     ver="$(pc_parse_formula_version "$file")"
-    if [ -z "$ver" ]; then
-      pc_result homebrew-formula - "$formula_url" UNREADABLE "no RELEASE_VERSION in the formula"
-    else
-      mac_status=OK mac_detail=""
-      xs="$(sed -n 's/^[[:space:]]*X86_64_SHA256[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | head -n 1)"
-      if [ -n "$xs" ]; then
-        mac_status=MACOS
-        mac_detail="PKG-AREQ4: the formula carries an x86_64 (Intel) macOS checksum"
-      fi
-      pc_single homebrew-formula "$ver" "$formula_url" "$expected" "$mac_status" "$mac_detail"
-    fi
+    pc_result homebrew-formula "${ver:--}" "$formula_url" RETIRED \
+      "the CLI-only formula is retired in favour of the cask (PKG-AREQ10); agent-harbor/homebrew-tap must delete Formula/agent-harbor.rb"
+  elif [ "$reason" != "HTTP 404" ]; then
+    pc_result homebrew-formula - "$formula_url" UNREADABLE "$reason"
   fi
 
   file="$(mktemp "${scratch}/cask.XXXXXX")"
@@ -792,12 +803,13 @@ probe_homebrew() {
 
 # Channel 9: the install script. It embeds no version: the macOS path requests
 # macos/latest/AgentHarbor-latest-<arch>.dmg, so the alias must equal the
-# expected version's DMG; the Nix path installs store paths baked in at build
-# time, and the aarch64-darwin one is named after the version. A mapping of
-# the Intel Mac architecture to a build violates PKG-AREQ4.
+# expected version's DMG (the Linux path installs from channels 4 to 7, and on
+# NixOS it installs nothing). It bakes in no Nix store paths since IS-M2, and a
+# store path an older script still carries is not read. A mapping of the Intel
+# Mac architecture to a build violates PKG-AREQ4.
 probe_install_script() {
   local scratch="$1" expected="$2" script reason base dmg_latest verdict ver status detail
-  local store_ver mac_detail="" found
+  local mac_detail="" found
   script="$(mktemp "${scratch}/install.XXXXXX")"
   if ! reason="$(channel_get "$PC_INSTALL_URL" "$script")"; then
     pc_result install-script - "$PC_INSTALL_URL" UNREADABLE "$reason"
@@ -814,12 +826,6 @@ probe_install_script() {
   verdict="$(pc_download_pair "$expected" "${base%/}/v${expected}/AgentHarbor-${expected}-arm64.dmg" "$dmg_latest")"
   IFS=$'\t' read -r ver status detail <<<"$verdict"
   detail="${detail#-}"
-  store_ver="$(sed -n 's/^STORE_PATH_aarch64_darwin="[^"]*\/nix\/store\/[^-]*-agent-harbor-cli-\([0-9][^"}]*\)}".*/\1/p' "$script" | head -n 1)"
-  if [ -n "$store_ver" ] && [ "$store_ver" != "$expected" ]; then
-    status="$(pc_worst "$status" LAGS)"
-    detail="$(pc_join "$detail" "the baked-in aarch64-darwin Nix store path is version $store_ver")"
-    ver="$store_ver"
-  fi
   if grep -q 'x86_64-darwin' "$script"; then
     status="$(pc_worst "$status" MACOS)"
     mac_detail="PKG-AREQ4: maps an Intel Mac to x86_64-darwin and an x86_64 DMG that is not published"

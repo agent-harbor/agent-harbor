@@ -417,6 +417,40 @@ the agent groups marks by candidate directly:
 Both paths go through one shared implementation in `webui/shared`, so the
 WebUI and the editor extensions handle annotated responses identically.
 
+## WebUI presentation
+
+☐ Proposed (operator, 2026-11-19). The WebUI shows open requests as
+**questions** at the top of the session's central column
+([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+The point of the content directory is that "the agent working on a particular
+session can design something very custom when presenting the user with an
+input request. It can for example, plot some data, ask the user to choose
+between several visual designs, etc." (operator, 2026-11-19). The WebUI must
+make such content comfortable to inspect:
+
+- **Full screen.** Every presented item opens full screen: each image, video
+  and `url` attachment of the question or of an option, and the `custom_form`
+  iframe itself. The full-screen view keeps working in the item: a
+  `custom_form` stays interactive and posts its response from full screen,
+  and annotations ([Annotations](#annotations)) can be drawn there.
+- **Moving between items.** In full screen, `←` and `→` (and on-screen
+  arrows) move through the request's items in order, with the item's caption
+  and, for an option's attachment, the option's label. `Escape` closes and
+  returns focus to the item that opened it.
+- **Comparing variants.** For a [variant comparison](#variant-comparison),
+  full screen also offers a side-by-side mode of two or three candidates at
+  equal scale (default; operator may revise). The candidate can be chosen
+  from full screen, which sets `selectedOptions` exactly as the form does.
+- **Sizing.** Content is laid out at its reference viewport
+  ([Viewport behaviour](#viewport-behaviour)) and scaled to fit, with a 1:1
+  toggle. Nothing presented is cropped without a way to see the rest.
+- **Security unchanged.** Full screen uses the same sandbox, CSP and
+  `postMessage` origin checks as the inline view
+  ([Security and abuse](#security-and-abuse)).
+- _Observed by:_ component tests of the keys and of choosing a candidate in
+  full screen; stories whose stand-ins serve an interactive plot form, a
+  three-design comparison, and video and HTML attachments.
+
 ## Options
 
 ```typescript
@@ -610,10 +644,10 @@ The helper library exposes it as `AhFeedback.submit(response, annotations?)`.
 
 ### Parent → iframe messages
 
-| `type`             | Payload                                                    | Meaning                                                                                        |
-| ------------------ | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `ah.feedback.init` | `{ taskId, feedbackId, locale, theme: "dark" \| "light" }` | Sent immediately after the iframe posts `ready`. Carries the context the page needs to render. |
-| `ah.feedback.echo` | `{ message: string }`                                      | Optional debug hook for round-trip testing.                                                    |
+| `type`             | Payload                                                           | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------ | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah.feedback.init` | `{ taskId, feedbackId, locale, theme: "dark" \| "light", font? }` | Sent immediately after the iframe posts `ready` (once the WebUI's font is read). Carries the context the page needs to render. `font` is `{ family, weight, data: ArrayBuffer }`, the WebUI's sans face, which the page's opaque origin cannot fetch itself; the kit adds it. `font` is optional: the WebUI sends `init` without it when it cannot read the font, and an older WebUI never sends it; the kit then keeps its fallback sans. |
+| `ah.feedback.echo` | `{ message: string }`                                             | Optional debug hook for round-trip testing.                                                                                                                                                                                                                                                                                                                                                                                                |
 
 ### Helper library
 
@@ -648,6 +682,90 @@ The helper handles protocol versioning, message correlation, and the
 `ah.feedback.ready` handshake. Agents that prefer not to depend on it
 can hand-write `postMessage` calls — the envelope is fully specified
 above.
+
+### The feedback kit: a stylesheet and declarative helpers
+
+☐ Proposed (operator, 2026-11-19: "For the feedback forms, do you think we
+can come up with some standard library or a stylesheet that will simplify the
+work of the agent when authoring a custom form? The downside here is that the
+form creating agent must learn how to use our tooling.").
+
+Next to the helper, the server serves a **kit** that makes a well-designed
+form the short path, without hiding plain HTML:
+
+- **`GET /api/v1/feedback-kit.css`** carries:
+  - the WebUI's design tokens for both themes, switched by the `theme` the
+    parent sends in `ah.feedback.init`;
+  - classless defaults for the native elements: text, headings, tables,
+    inputs, selects, radios, checkboxes, sliders and buttons, looking like
+    the WebUI's own controls;
+  - a few layout classes: `ah-stack`, `ah-row`, `ah-grid` (an auto-fit card
+    grid), `ah-card`, `ah-compare` (two or three candidates side by side at
+    equal scale), `ah-callout`, `ah-actions` (the submit row).
+
+  An agent that writes plain semantic HTML and links the stylesheet gets a
+  form that matches the WebUI.
+
+- **Declarative fields in `feedback-client.js`.**
+  - Every form control with a `name` is collected.
+  - A `<button data-ah-submit>` posts `AhFeedback.submit(values)` with those
+    values, typed by the control: numbers for `type=number|range`, booleans
+    for checkboxes, arrays for multi-selects and repeated names.
+  - `data-ah-required` blocks submit until the field is filled.
+  - Script is needed only for behaviour beyond that, such as a chart that
+    redraws on a slider.
+  - `AhFeedback.resize()` is automatic: the helper observes the body's size.
+- **A tiny chart helper**, `AhFeedback.chart(el, spec)`. It draws line, bar
+  and scatter charts as inline SVG in the kit's palette, both themes, from
+  `{type, x, series:[{name, values}], xLabel, yLabel}`. Plotting data, the
+  most common custom content, then needs no library. Any other library must
+  be inside the content directory, because the CSP forbids CDNs
+  ([CSP applied to served content](#csp-applied-to-served-content)).
+- **Templates.** The kit ships template content directories, which are also
+  the Storybook stand-ins' examples
+  ([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)):
+  - a chart with a control;
+  - three designs to compare;
+  - a confirmation with a diff and a diagram;
+  - a notice with a video.
+
+  An agent starts from the nearest template.
+
+- **Learning cost.** The kit is optional, and plain HTML with hand-written
+  `postMessage` keeps working. Its whole reference is one short page,
+  `feedback-kit.md`, served at `GET /api/v1/feedback-kit.md`. The page is
+  the instructions the authoring sub-agent is given (below), so the asking
+  session's context carries none of it.
+- _Observed by:_ a test that a template using only the kit renders, collects
+  its fields and submits the typed values; the Storybook examples are built
+  from the templates.
+
+### Who authors a custom form: a forked sub-agent
+
+☐ Proposed (operator, 2026-11-19: "the guidance should be that custom form
+creation should be executed by a sub-agent created from a fork of the session
+that needs to ask for user input").
+
+When a session needs a `custom_form` (or rich attachments for a structured
+request), it does not author the content itself:
+
+1. It **forks** itself into a sub-agent. The fork inherits the session's
+   context, so it knows what is being asked and why.
+2. The fork receives the kit's reference (`feedback-kit.md`) and the
+   templates.
+3. The fork writes the content directory, checks it, and creates the request.
+   To check it, the fork renders the content in a headless browser and reviews
+   the screenshots, the loop of
+   [ah-lib/guides/Visual-Design-Iteration.md](../ah-lib/guides/Visual-Design-Iteration.md).
+4. The fork returns the request id to the parent. The parent waits for the
+   response as usual ([Feedback lifecycle](#feedback-lifecycle)).
+
+The parent's context stays free of HTML, screenshots and kit details. The
+agents' instructions for asking the user
+([Manager-Agent.md](Manager-Agent.md), the agent prompt that introduces
+feedback requests) state this rule. A structured request with no content
+directory (`question`, `options`, `confirmation`, `information` with plain
+text) needs no fork.
 
 ## Feedback lifecycle
 

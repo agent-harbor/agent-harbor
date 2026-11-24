@@ -86,6 +86,9 @@ export default defineConfig(
             // this `just website-lint` fails on the config file itself before it
             // ever reaches the site sources.
             'apps/*/postcss.config.mjs',
+            // The custom-form helper the REST server serves as it stands
+            // (assets/feedback-kit/, specs/Agent-Feedback.md § The feedback kit).
+            'assets/feedback-kit/*.js',
             'scripts/*.ts',
             'scripts/extractors/*.ts',
             'scripts/cloud-agents/*.ts',
@@ -233,6 +236,14 @@ export default defineConfig(
     files: ['webui/app/src/**/__tests__/*.{ts,tsx}', 'webui/app/src/test/**/*.{ts,tsx}'],
     rules: {
       'import-x/no-unresolved': 'off',
+    },
+  },
+  {
+    // `ah-recording:<scenario>` is a virtual module of the WebUI's Vite plugin
+    // (webui/app/vite/ah-recording-plugin.ts), typed by its ambient declaration.
+    files: ['webui/app/src/**/*.{ts,tsx}'],
+    rules: {
+      'import-x/no-unresolved': ['error', { ignore: ['^ah-recording:'] }],
     },
   },
   {

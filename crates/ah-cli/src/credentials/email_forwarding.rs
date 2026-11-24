@@ -172,7 +172,7 @@ impl LoginMailboxClient {
             let path = format!("{}/", base.path());
             base.set_path(&path);
         }
-        let http = reqwest::Client::builder()
+        let http = ah_rest_client::trust::client_builder(base.as_str())
             .timeout(REQUEST_TIMEOUT)
             .build()
             .context("build the HTTP client")?;

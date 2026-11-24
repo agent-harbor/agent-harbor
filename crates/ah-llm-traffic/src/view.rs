@@ -32,9 +32,10 @@ use ah_rest_api_contract::{SessionEvent, SessionLlmRequestEvent};
 
 use crate::filter::TrafficFilter;
 use crate::model::{
-    ApiKind, BlockKind, BodiesState, CapNotice, ExchangeDetail, ExchangeOrigin, ExchangeState,
-    ExchangeSummary, PartView, TimingPrecision, TrafficAvailability, TrafficLinks, TrafficList,
-    TrafficThread, TrafficUpdate, TunnelSummary, Usage,
+    ApiKind, BlockKind, BodiesState, CapNotice, Conversation, CostLine, ExchangeCost,
+    ExchangeDetail, ExchangeOrigin, ExchangeState, ExchangeSummary, PartView, PromptDelta,
+    TimingPrecision, TrafficAvailability, TrafficLinks, TrafficList, TrafficThread, TrafficUpdate,
+    TunnelSummary, Usage,
 };
 use crate::parse::{self, RequestFacts};
 use crate::sources::SourceTally;
@@ -48,6 +49,155 @@ pub const PREVIEW_CHARS: usize = 200;
 struct Derived {
     detail: ExchangeDetail,
     thread: ThreadInput,
+    /// The request's prompt, hashed per part, for the prompt delta.
+    prompt: Option<PromptPrint>,
+}
+
+/// A request's prompt, hashed: the system prompt, the tools and each message,
+/// so the delta against the previous request of the thread is a comparison of
+/// hashes, not of bodies.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PromptPrint {
+    system: u64,
+    tools: u64,
+    /// Each message's hash and role.
+    messages: Vec<(u64, String)>,
+}
+
+impl PromptPrint {
+    fn of(conversation: &Conversation) -> Option<Self> {
+        if conversation.parse_error.is_some() {
+            return None;
+        }
+        let hash = |value: &dyn erased::Json| threads::stable_hash(&value.json());
+        Some(Self {
+            system: hash(&conversation.system),
+            tools: hash(&conversation.tools),
+            messages: conversation
+                .messages
+                .iter()
+                .map(|message| (hash(&message.blocks), message.role.clone()))
+                .collect(),
+        })
+    }
+}
+
+mod erased {
+    /// A value hashed by its JSON form.
+    pub trait Json {
+        fn json(&self) -> Vec<u8>;
+    }
+    impl<T: serde::Serialize> Json for T {
+        fn json(&self) -> Vec<u8> {
+            serde_json::to_vec(self).unwrap_or_default()
+        }
+    }
+}
+
+/// What `current` added to the prompt since `previous` (the previous request
+/// of its thread, `previous_id`).
+fn prompt_delta(previous_id: &str, previous: &PromptPrint, current: &PromptPrint) -> PromptDelta {
+    let common = previous
+        .messages
+        .iter()
+        .zip(&current.messages)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut changed = Vec::new();
+    if previous.system != current.system {
+        changed.push("system".to_string());
+    }
+    if previous.tools != current.tools {
+        changed.push("tools".to_string());
+    }
+    let grown = common == previous.messages.len();
+    if !grown {
+        changed.push("messages".to_string());
+    }
+    // A grown history starts with the echo of the previous response (an
+    // assistant message), which the previous exchange already shows.
+    let mut added_from = common;
+    if grown
+        && current.messages.get(added_from).is_some_and(|(_, role)| role == "assistant")
+        && current.messages.len() > added_from + 1
+    {
+        added_from += 1;
+    }
+    PromptDelta {
+        previous_id: previous_id.to_string(),
+        added_from_message: added_from as u32,
+        changed_prefix: !changed.is_empty(),
+        changed,
+        removed_messages: (previous.messages.len() - common) as u32,
+    }
+}
+
+/// The API-equivalent cost of an exchange's usage, from the built-in price
+/// table (`ah_llm_cost`), with its split by token category. Anthropic
+/// reports its input without the cached part; the other APIs include it.
+fn cost_usd(
+    api: ApiKind,
+    model: Option<&str>,
+    usage: &Usage,
+    started_at_ms: Option<u64>,
+) -> Option<(f64, ExchangeCost)> {
+    let model = model?;
+    if usage.is_empty() {
+        return None;
+    }
+    let input = usage.input_tokens.unwrap_or(0);
+    let cache_read = usage.cache_read_tokens.unwrap_or(0);
+    let cache_write = usage.cache_write_tokens.unwrap_or(0);
+    let exclusive = api == ApiKind::AnthropicMessages || usage.cache_write_tokens.is_some();
+    let tokens = ah_llm_cost::UsageBreakdown {
+        uncached_input: if exclusive {
+            input
+        } else {
+            input.saturating_sub(cache_read)
+        },
+        cache_read,
+        cache_write_5m: if exclusive { cache_write } else { 0 },
+        cache_write_default: if exclusive { 0 } else { cache_write },
+        output: usage.output_tokens.unwrap_or(0),
+        ..Default::default()
+    };
+    let day = started_at_ms
+        .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64))
+        .map(|time| time.date_naive());
+    let table = ah_llm_cost::PriceTable::builtin_shared()?;
+    let (rates, cost) = table.cost(model, &tokens, day)?;
+    Some((cost.total(), exchange_cost(&tokens, &rates, &cost)))
+}
+
+/// The cost by category, for the RAW LLM view's stacked prompt bar and its
+/// Cost section (LTV-AREQ10).
+fn exchange_cost(
+    tokens: &ah_llm_cost::UsageBreakdown,
+    rates: &ah_llm_cost::ResolvedRates,
+    cost: &ah_llm_cost::CostBreakdown,
+) -> ExchangeCost {
+    let line = |tokens: u64, usd: f64, rate: f64| CostLine {
+        tokens,
+        usd_per_mtok: rate,
+        usd,
+    };
+    let written = tokens.cache_write_5m + tokens.cache_write_1h + tokens.cache_write_default;
+    let written_usd = cost.cache_write_5m + cost.cache_write_1h + cost.cache_write_default;
+    let written_rate = if written > 0 {
+        written_usd * 1_000_000.0 / written as f64
+    } else if rates.cache_write_5m > 0.0 {
+        rates.cache_write_5m
+    } else {
+        rates.cache_write_default
+    };
+    let prompt = tokens.uncached_input + tokens.cache_read + written;
+    ExchangeCost {
+        uncached_input: line(tokens.uncached_input, cost.uncached_input, rates.input),
+        cache_read: line(tokens.cache_read, cost.cache_read, rates.cache_read),
+        cache_write: line(written, written_usd, written_rate),
+        output: line(tokens.output, cost.output, rates.output),
+        without_cache_usd: prompt as f64 * rates.input / 1_000_000.0 + cost.output,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -78,6 +228,9 @@ pub struct TrafficView {
     threads: Vec<TrafficThread>,
     /// The thread id of each entry, by entry index.
     thread_ids: Vec<String>,
+    /// The prompt delta of each entry against the previous request of its
+    /// thread, by entry index.
+    deltas: Vec<Option<PromptDelta>>,
     /// What every traffic source held.
     tally: SourceTally,
     /// The relay's tunnel records, by their sequence number.
@@ -309,19 +462,46 @@ impl TrafficView {
         let (threads, ids) = threads::compute(&inputs);
         self.threads = threads;
         self.thread_ids = ids;
+        self.refresh_deltas();
+    }
+
+    /// Each entry's prompt delta against the previous request of its thread
+    /// (in time order).
+    fn refresh_deltas(&mut self) {
+        let mut deltas = vec![None; self.entries.len()];
+        let mut last: HashMap<String, usize> = HashMap::new();
+        for index in self.time_order() {
+            let thread = self.thread_ids[index].clone();
+            let Some(current) = self.derived(index).prompt.clone() else {
+                continue;
+            };
+            if let Some(&previous) = last.get(&thread) {
+                if let Some(print) =
+                    &self.entries[previous].derived.as_ref().and_then(|d| d.prompt.as_ref())
+                {
+                    deltas[index] = Some(prompt_delta(&self.entries[previous].id, print, &current));
+                }
+            }
+            last.insert(thread, index);
+        }
+        self.deltas = deltas;
     }
 
     fn summary_at(&mut self, index: usize) -> ExchangeSummary {
         let thread_id = self.thread_ids[index].clone();
+        let delta = self.deltas.get(index).cloned().flatten();
         let mut summary = self.derived(index).detail.summary.clone();
         summary.thread_id = thread_id;
+        summary.prompt_delta = delta;
         summary
     }
 
     fn detail_at(&mut self, index: usize) -> ExchangeDetail {
         let thread_id = self.thread_ids[index].clone();
+        let delta = self.deltas.get(index).cloned().flatten();
         let mut detail = self.derived(index).detail.clone();
         detail.summary.thread_id = thread_id;
+        detail.summary.prompt_delta = delta;
         detail
     }
 
@@ -600,6 +780,9 @@ fn derive_proxy(redactor: &TrafficRedactor, entry: &Entry, record: &ProxyRequest
         redactions,
         bodies: BodiesState::Absent,
         origin: ExchangeOrigin::RemoteProxy,
+        prompt_delta: None,
+        cost_usd: None,
+        cost_breakdown: None,
     };
     let thread = ThreadInput {
         id: entry.id.clone(),
@@ -621,6 +804,7 @@ fn derive_proxy(redactor: &TrafficRedactor, entry: &Entry, record: &ProxyRequest
             ..ExchangeDetail::default()
         },
         thread,
+        prompt: None,
     }
 }
 
@@ -827,7 +1011,21 @@ fn derive(redactor: &TrafficRedactor, entry: &Entry) -> Derived {
         redactions: upstream_redactions + redactions,
         bodies,
         origin: ExchangeOrigin::Session,
+        prompt_delta: None,
+        cost_usd: None,
+        cost_breakdown: None,
     };
+    let mut summary = summary;
+    if let Some((total, breakdown)) = cost_usd(
+        summary.api,
+        summary.model.as_deref(),
+        &summary.usage,
+        summary.started_at_ms,
+    ) {
+        summary.cost_usd = Some(total);
+        summary.cost_breakdown = Some(breakdown);
+    }
+    let prompt = conversation.as_ref().and_then(PromptPrint::of);
 
     let key = if !inference {
         ThreadKey::Other
@@ -884,5 +1082,6 @@ fn derive(redactor: &TrafficRedactor, entry: &Entry) -> Derived {
             response_content,
         },
         thread,
+        prompt,
     }
 }

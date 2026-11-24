@@ -311,6 +311,19 @@ builder SHOULD advance from the nearest existing Layer 4 ancestor or from the
 Layer 3 project image, apply only source-level VCS changes, run the configured
 build command, and publish the resulting image atomically.
 
+**Images built from directories (NSP4).** The local image adapter also builds
+an image without a container runtime: `OciLayoutImageBuilder` writes an [OCI
+image layout](https://github.com/opencontainers/image-spec/blob/v1.1.0/image-layout.md)
+directory from an ordered list of layers, each a host directory placed at a
+path in the image and written as one uncompressed tar layer
+(`application/vnd.oci.image.layer.v1.tar`), with the config, manifest and
+index content-addressed by SHA-256 and the layout published by one rename.
+The result is an `oci-image` artifact whose provider-native reference is the
+layout directory (`provider = "oci-layout"`, the manifest digest in its
+metadata). A contracted starting point's image is built this way from the
+remaining repositories only, one layer each, never by deleting from a larger
+image ([Named Starting Points](Named-Starting-Points.md#a-contracted-session-nsp4)).
+
 ### Artifact Identity and Immutability
 
 Starting points have a provider-neutral backing artifact record so schedulers,
@@ -496,6 +509,18 @@ Only one updater may own a `(project, execution-environment, ref)` at a time.
 Concurrent task launches may wait for the in-flight build, use a previous valid
 artifact according to policy, or fall back to on-demand materialization.
 
+For a named starting point (a workspace or a subset of one) the same rule holds
+per `(workspace, starting point, execution-environment, ref)`, and every tracked
+ref of the definition moves the one starting point it keeps current; the previous
+publication is served until its replacement is published
+([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3)).
+Its maintenance loop is the REST server's named starting-point maintenance
+worker, started beside this one and, like it, only when configured
+(`[named-starting-points]`): instead of fetching the tracked refs on its own
+schedule it reads the heads the workspace feed's commit sweep recorded, runs a
+pass after every sweep, and backs off failures with the same policy (one
+minute, doubled per further failure, at most thirty).
+
 ### Image Artifact Cleanup
 
 Image-backed starting points participate in the same logical GC policy as
@@ -560,6 +585,10 @@ Working copy @ HEAD~3             Cached starting point @ HEAD~5
 ```
 
 **Multi-agent tasks**: When a task launches multiple agents, the build command executes only once. The resulting state is snapshotted and all agents start from the same starting point, each in their own isolated workspace branch.
+
+A session forked into a new devcontainer gets its workspace by this delta
+application, through the switch-os materialization
+([Devcontainer-Forking.md](Devcontainer-Forking.md)).
 
 ### Build Cache Warming After Delta
 
@@ -1190,6 +1219,7 @@ Validation expectations for VM/devcontainer review sessions:
 - [Local-Mode.md](Local-Mode.md): Local mode operation
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md): Long-horizon session management
 - [Configuration.md](Configuration.md): Configuration file format
+- [Devcontainer-Forking.md](Devcontainer-Forking.md)
 
 ## Planned Changes: Full Workspace Baselines and Session Subsets
 

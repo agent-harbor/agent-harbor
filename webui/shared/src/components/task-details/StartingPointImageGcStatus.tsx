@@ -19,9 +19,9 @@ export interface StartingPointImageGcStatusProps {
 }
 
 function rootTone(status: TaskDetailsStartingPointImageGcVM): string {
-  if (status.tone === 'error') return 'border-red-500/25 bg-red-500/10';
-  if (status.tone === 'warning') return 'border-amber-500/25 bg-amber-500/10';
-  return 'border-emerald-500/25 bg-emerald-500/10';
+  if (status.tone === 'error') return 'border-status-error/25 bg-status-error/10';
+  if (status.tone === 'warning') return 'border-status-warning/25 bg-status-warning/10';
+  return 'border-status-success/25 bg-status-success/10';
 }
 
 function stateTone(status: TaskDetailsStartingPointImageGcVM): string {

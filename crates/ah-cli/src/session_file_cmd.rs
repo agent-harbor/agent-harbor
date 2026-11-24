@@ -1769,6 +1769,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SessionRepoInventorySample(_)
         | SessionEvent::SessionGitCommitPatchId(_)
         | SessionEvent::SessionGitCommitMessageDigest(_)
+        | SessionEvent::SessionPullRequestMergeObserved(_)
+        | SessionEvent::SessionPullRequestBaseBranch(_)
         | SessionEvent::LlmUsage(_)
         | SessionEvent::AgentSessionReport(_)
         | SessionEvent::LlmUsageTiming(_)
@@ -3857,7 +3859,9 @@ impl SessionFileAgent {
             AgentType::Windsurf => Some(SessionFileAgent::Windsurf),
             AgentType::Zed => Some(SessionFileAgent::Zed),
             AgentType::Muse => Some(SessionFileAgent::Muse),
-            AgentType::MockAgent | AgentType::Unknown(_) => None,
+            // `ah session import` reads no ZCode store until the ZCode
+            // campaign's M8 adds `SessionFileAgent::Zcode` with its watcher.
+            AgentType::Zcode | AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }
 }

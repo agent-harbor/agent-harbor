@@ -1,0 +1,48 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-repository-fetcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Agent Harbor's repository state fetcher: fetches the workspace's remotes into bare mirrors (never the user's checkouts), with no prompts, and publishes a model of each remote's branches, tips and default branch"
+
+[dependencies]
+ah-git-remote-identity = { workspace = true }
+ah-local-db = { workspace = true }
+ah-outbound-address = { workspace = true }
+ah-proc-contain = { workspace = true }
+ah-process-output = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+fs2 = { workspace = true }
+glob = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+ah-test-process-tree = { workspace = true }
+chrono = { workspace = true }
+serial_test = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+# The Reprobuild clone-cache location compares a pool's owner with the
+# daemon's effective user (`geteuid`).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+# The credentials test attaches a pseudo-terminal to the process that runs a
+# round (fetcher_never_prompts_and_reports_auth_required).
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
+nix = { workspace = true, features = ["term", "process", "fs"] }

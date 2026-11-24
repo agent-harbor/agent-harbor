@@ -92,8 +92,10 @@ pub enum CredentialPresence {
 /// Answers whether a connector's vault credential is already sealed, so
 /// `--with` can report only the credentials still to add.
 pub trait CredentialProbe {
-    /// Whether the service credential `name` is in the vault.
-    fn presence(&self, name: &str) -> CredentialPresence;
+    /// Whether the service credential `name` is in the vault: sealed under
+    /// `service` when the manifest declares one (operator decision H; every
+    /// connector credential does), under any service otherwise.
+    fn presence(&self, name: &str, service: Option<&str>) -> CredentialPresence;
 }
 
 /// The probe over the local vault. It lists sealed object ids, which are opaque
@@ -111,7 +113,7 @@ impl VaultCredentialProbe {
 }
 
 impl CredentialProbe for VaultCredentialProbe {
-    fn presence(&self, name: &str) -> CredentialPresence {
+    fn presence(&self, name: &str, service: Option<&str>) -> CredentialPresence {
         let Some(dir) = &self.credentials_dir else {
             return CredentialPresence::Unknown("the credentials directory is not resolved".into());
         };
@@ -121,11 +123,18 @@ impl CredentialProbe for VaultCredentialProbe {
                 "no vault on this device (run `ah login` first)".into(),
             );
         }
-        // A service credential's object id is `svc_<name>_<service>`: the
-        // service is chosen when it is sealed, so any service counts.
-        let prefix = ah_vault::svc_object_id(name, "");
+        // A service credential's object id is `svc_<name>_<service>`. A
+        // declared service names exactly one id; without one the service was
+        // chosen when the credential was sealed, so any service counts.
+        let sealed = |ids: &[String]| match service {
+            Some(service) => ids.contains(&ah_vault::svc_object_id(name, service)),
+            None => {
+                let prefix = ah_vault::svc_object_id(name, "");
+                ids.iter().any(|id| id.starts_with(&prefix))
+            }
+        };
         match vault.service_credential_ids() {
-            Ok(ids) if ids.iter().any(|id| id.starts_with(&prefix)) => CredentialPresence::Present,
+            Ok(ids) if sealed(&ids) => CredentialPresence::Present,
             Ok(_) => CredentialPresence::Missing,
             Err(error) => CredentialPresence::Unknown(format!("the vault is unreadable: {error}")),
         }
@@ -351,6 +360,10 @@ pub struct ConnectorPlan {
 pub struct ConnectorCredential {
     /// The credential name.
     pub name: String,
+    /// The vault service the manifest says it is sealed under (operator
+    /// decision H); `None` when the Extension declares none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
     /// The credential kind token (`api_key`, `bearer_token`, ...).
     pub kind: String,
     /// Whether the vault holds it.
@@ -1084,27 +1097,52 @@ fn plan_connectors(
             Some(manifest) => {
                 let mut credentials = Vec::new();
                 for credential in &manifest.credentials {
-                    let presence = context.credentials.presence(&credential.name);
+                    let presence = context
+                        .credentials
+                        .presence(&credential.name, credential.service.as_deref());
                     let kind = credential_kind_token(credential.kind);
+                    let command = credential.add_command();
                     match &presence {
                         CredentialPresence::Present => {}
                         CredentialPresence::Missing => hints.push(format!(
-                            "connector '{name}' needs credential '{}': ah credentials add \
-                             --service {name} --credential {} --kind {kind}",
-                            credential.name, credential.name
+                            "connector '{name}' needs credential '{}': {command}",
+                            credential.name
                         )),
                         CredentialPresence::Unknown(reason) => hints.push(format!(
                             "connector '{name}' needs credential '{}' ({reason}); once a vault \
-                             exists: ah credentials add --service {name} --credential {} --kind \
-                             {kind}",
-                            credential.name, credential.name
+                             exists: {command}",
+                            credential.name
                         )),
                     }
                     credentials.push(ConnectorCredential {
                         name: credential.name.clone(),
+                        service: credential.service.clone(),
                         kind,
                         presence,
                     });
+                }
+                // The write-scoped credentials only the server's executor of
+                // an approved call uses (`specs/Department-SaaS-Connectors.md`,
+                // "The executor's write credential"): hinted so the operator
+                // seals them too, never part of what a session needs.
+                for credential in &manifest.executor_credentials {
+                    let command = credential.add_command();
+                    match context
+                        .credentials
+                        .presence(&credential.name, credential.service.as_deref())
+                    {
+                        CredentialPresence::Present => {}
+                        CredentialPresence::Missing => hints.push(format!(
+                            "connector '{name}' runs approved calls with executor credential \
+                             '{}': {command}",
+                            credential.name
+                        )),
+                        CredentialPresence::Unknown(reason) => hints.push(format!(
+                            "connector '{name}' runs approved calls with executor credential \
+                             '{}' ({reason}); once a vault exists: {command}",
+                            credential.name
+                        )),
+                    }
                 }
                 plans.push(ConnectorPlan {
                     name: name.to_string(),
@@ -1652,7 +1690,7 @@ pub fn read_marker_identity(root: &Path) -> Result<Option<String>> {
 pub struct UnavailableCredentialProbe;
 
 impl CredentialProbe for UnavailableCredentialProbe {
-    fn presence(&self, _name: &str) -> CredentialPresence {
+    fn presence(&self, _name: &str, _service: Option<&str>) -> CredentialPresence {
         CredentialPresence::Unknown(
             "this host does not read a device vault; run `ah credentials add` where the vault is"
                 .into(),
@@ -2602,8 +2640,55 @@ mod tests {
     #[test]
     fn the_unavailable_probe_reports_unknown_never_missing() {
         assert!(matches!(
-            UnavailableCredentialProbe.presence("any"),
+            UnavailableCredentialProbe.presence("any", None),
             CredentialPresence::Unknown(_)
         ));
+    }
+
+    /// Operator decision H: a declared service names the one vault entry
+    /// `(name, service)` the probe looks for, and the setup hint prints that
+    /// service (never the Extension's name), with `--client-id` for an OAuth
+    /// sign-in. Against a real temporary vault.
+    #[test]
+    fn the_probe_and_the_hint_use_the_declared_vault_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = ah_vault::Vault::open(dir.path());
+        vault.create("probe-test-passphrase").expect("create a vault");
+        vault
+            .seal_service_credential("stripe-restricted-key", "stripe", b"{}")
+            .expect("seal");
+        let probe = VaultCredentialProbe::new(Some(dir.path().to_path_buf()));
+        assert_eq!(
+            probe.presence("stripe-restricted-key", Some("stripe")),
+            CredentialPresence::Present
+        );
+        assert_eq!(
+            probe.presence("stripe-restricted-key", Some("stripe-finance")),
+            CredentialPresence::Missing,
+            "sealed under another service is not the declared credential"
+        );
+        assert_eq!(
+            probe.presence("stripe-restricted-key", None),
+            CredentialPresence::Present,
+            "without a declared service any service counts"
+        );
+
+        let manifest: ah_extensions::schema::ExtraManifest = toml::from_str(
+            "name = \"quickbooks-accounting\"\nversion = \"1.0.0\"\ndescription = \"q\"\n\n\
+             [[credentials]]\nname = \"qbo-oauth\"\nservice = \"quickbooks\"\n\
+             kind = \"oauth_subscription\"\ninject_as = { env = \"QBO\" }\n\n\
+             [[credentials]]\nname = \"figma-pat\"\nkind = \"bearer_token\"\n\
+             inject_as = { env = \"FIGMA\" }\n",
+        )
+        .expect("manifest");
+        assert_eq!(
+            manifest.credentials[0].add_command(),
+            "ah credentials add --service quickbooks --credential qbo-oauth --kind \
+             oauth_subscription --client-id <ID>"
+        );
+        assert_eq!(
+            manifest.credentials[1].add_command(),
+            "ah credentials add --service <service> --credential figma-pat --kind bearer_token"
+        );
     }
 }

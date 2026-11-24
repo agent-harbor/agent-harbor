@@ -12,7 +12,12 @@
  */
 
 import { Show, type JSX } from 'solid-js';
-// Show is used for the counter badge
+
+import {
+  BAR_ICON_ON_FILL_CLASS,
+  BAR_ICON_TONE_CLASS,
+  barIconToneClass,
+} from '../task-details/bar-icon-button.js';
 
 // =============================================================================
 // Types
@@ -25,6 +30,10 @@ export interface InputRequiredIndicatorProps {
   feedbackCount: number;
   /** The bell was clicked (the app lists the waiting items). */
   onActivate: () => void;
+  /** The status bar's size: a 20 px tall button instead of the top bar's 28 px. */
+  compact?: boolean;
+  /** Its list is open: the button shows pressed. */
+  open?: boolean;
 }
 
 // =============================================================================
@@ -35,41 +44,61 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
   const totalCount = () => props.blockedCount + props.feedbackCount;
   const hasBlocked = () => props.blockedCount > 0;
 
+  // Open shows as the pressed fill; the glyph keeps its urgency tone in
+  // every state (STAT-10), so opening the list never hides what waits.
+  const tone = () =>
+    hasBlocked()
+      ? `${BAR_ICON_TONE_CLASS} text-status-waiting ${props.open ? BAR_ICON_ON_FILL_CLASS : 'hover:bg-status-waiting-bg'}`
+      : totalCount() > 0
+        ? `${BAR_ICON_TONE_CLASS} text-brand ${props.open ? BAR_ICON_ON_FILL_CLASS : 'hover:bg-brand-subtle'}`
+        : barIconToneClass(props.open);
+  const title = () =>
+    totalCount() > 0
+      ? `${totalCount()} task${totalCount() > 1 ? 's' : ''} need${totalCount() === 1 ? 's' : ''} input`
+      : 'No input required';
+  const bell = () => (
+    <svg
+      class="h-4 w-4 flex-none"
+      fill="none"
+      stroke="currentColor"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+    >
+      <path
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        stroke-width="2"
+        d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"
+      />
+    </svg>
+  );
+  // The pill takes the glyph's own tone (one amber, one brand; light used two
+  // ambers). Its numeral: dark on the amber in both themes, the inverse text
+  // on the brand fill.
+  const countClass = () =>
+    `rounded-full font-bold ${hasBlocked() ? 'bg-status-waiting-fill text-on-waiting' : 'bg-brand text-on-brand'}`;
+
   return (
     <div class="flex items-center gap-1" data-testid="input-required-indicator">
-      {/* Notification button */}
+      {/* One bell in both bars: its number inside the button, after the bell,
+          so it never runs over a neighbour or the button's edge (the
+          operator, 2026-11-19; TOP-35); one width for no, one or two
+          digits, so what follows never shifts as items arrive (STAT-8).
+          28 px tall in the top bar, 20 px in the status bar. */}
       <button
+        type="button"
         onClick={props.onActivate}
-        class={`relative flex items-center justify-center w-8 h-8 rounded cursor-pointer transition-colors ${
-          hasBlocked()
-            ? 'text-amber-400 hover:bg-amber-500/10'
-            : totalCount() > 0
-              ? 'text-cyan-400 hover:bg-cyan-500/10'
-              : 'text-muted hover:text-primary hover:bg-surface-hover/50'
-        }`}
-        title={
-          totalCount() > 0
-            ? `${totalCount()} task${totalCount() > 1 ? 's' : ''} need${totalCount() === 1 ? 's' : ''} input`
-            : 'No input required'
-        }
+        class={`flex flex-none items-center gap-1 rounded-md cursor-pointer ${props.compact ? 'h-5 min-w-12 px-1' : 'h-7 min-w-7 justify-center px-1.5'} ${tone()}`}
+        title={title()}
+        aria-label={title()}
+        aria-expanded={props.open ?? false}
         data-testid="input-required-trigger"
       >
-        {/* Bell icon */}
-        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            stroke-width="2"
-            d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"
-          />
-        </svg>
-
-        {/* Counter badge */}
+        {bell()}
         <Show when={totalCount() > 0}>
           <span
-            class={`absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-[14px] h-3.5 px-0.5 rounded-full text-[8px] font-bold text-surface-page ${
-              hasBlocked() ? 'bg-amber-400/85' : 'bg-cyan-500/85'
-            }`}
+            class={`inline-flex h-4 min-w-4 items-center justify-center px-1 text-[11px] leading-none tabular-nums ${countClass()}`}
+            data-testid="input-required-count"
           >
             {totalCount()}
           </span>

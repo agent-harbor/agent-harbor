@@ -52,6 +52,13 @@ export type ContributionEventHandler = (event: ContributionEvent) => void | Prom
 // re-exported, to keep a single export site).
 import type { ProviderRef, RepoRef } from './services.js';
 import type { PanelSpan } from './panel-span.js';
+import type { PluginOptionValues } from './plugin-options.js';
+
+/**
+ * A handler a plugin registers to learn that its options changed (protocol 1.2).
+ * It receives the new resolved object, which is also `ctx.options` by then.
+ */
+export type OptionsChangedHandler = (options: PluginOptionValues) => void | Promise<void>;
 
 /**
  * A provider's `service/invoke` handler (X4/X5). Runs **in the provider's own
@@ -82,10 +89,80 @@ export type SubscribeHandler = (repo: RepoRef, sink: EventSink) => Unsubscribe;
  */
 export type WebhookHandler = (event: string, payload: unknown) => void | Promise<void>;
 
+/**
+ * One session as the `sessions.read` capability shows it (protocol 1.3,
+ * specs/Plugin-Framework.md § Host Capabilities, "Sessions read"): what
+ * identifies it and whether it needs someone, never its prompt, events or logs.
+ */
+export interface PluginSession {
+  /** The full session id. */
+  id: string;
+  /** The one-line label the operator gave the launch (`--description`), when set. */
+  description?: string;
+  /** The session's status word (`running`, `completed`, ...). */
+  status: string;
+  /** Whether the session waits for input. */
+  awaitingInput: boolean;
+  /** When the session record last changed (RFC 3339, UTC). */
+  updatedAt: string;
+  /** The host its workspace runs on, when known. */
+  host?: string;
+}
+
+/** What a plugin asks `ctx.sessions.list` for. */
+export interface SessionsQuery {
+  /** Only the sessions in this status (a status word such as `running`); absent: every status. */
+  status?: string;
+}
+
+/**
+ * Why a sessions read was refused or failed: the `code` of the core's (or the
+ * host's) `sessions/result` error. `not-granted`, `shared-tier`, `invalid`,
+ * `unavailable` (no session source, or no answer in time) or `failed`; a later
+ * minor may add codes.
+ */
+export type SessionsErrorCode =
+  | 'not-granted'
+  | 'shared-tier'
+  | 'invalid'
+  | 'unavailable'
+  | 'failed'
+  | (string & {});
+
+/** The `sessions.read` capability's API (protocol 1.3). */
+export interface SessionsApi {
+  /**
+   * The sessions of the tenant this worker runs for, most recently updated
+   * first (at most 1000). Rejects with an `Error` whose `code` is a
+   * {@link SessionsErrorCode} when the plugin was not granted `sessions.read`
+   * (its manifest must declare `"capabilities": { "sessions": ["read"] }`), runs
+   * in the shared tier, or the read fails. Read-only: there is no write.
+   */
+  list(query?: SessionsQuery): Promise<PluginSession[]>;
+}
+
 /** The context handed to a plugin's `activate` function. */
 export interface PluginContext {
   readonly pluginId: string;
   readonly clock: FixedClock;
+  /**
+   * The plugin's settings (protocol 1.2; specs/Plugin-Framework.md § Plugin
+   * Options): a frozen object holding, for every option the manifest declares,
+   * the value configured for this worker's tenant under
+   * `extensions.<name>.options.<key>` or else the option's default. Keys with
+   * neither are absent and undeclared keys are never passed; a `duration`
+   * stays the string as written. A shared-tier worker sees the defaults only.
+   * The host replaces the object when the values change (see
+   * {@link onOptionsChanged}), so read it when needed rather than caching it.
+   */
+  readonly options: PluginOptionValues;
+  /**
+   * Register a handler the host calls, after replacing {@link options}, with the
+   * new object whenever a configuration change alters this worker's resolved
+   * options. The worker is not restarted: the plugin keeps its state and applies
+   * the change itself (a new poll interval, a new repository list).
+   */
+  onOptionsChanged(handler: OptionsChangedHandler): void;
   /** Register one panel contribution. Returns its fully-qualified id. */
   registerPanel(panel: PanelContribution): string;
   /** Push a static/streamed HTML frame to a contribution's WebUI box. */
@@ -161,6 +238,13 @@ export interface PluginContext {
    * verified inbound payload; the provider normalizes + emits to its sinks.
    */
   onWebhook(handler: WebhookHandler): void;
+  /**
+   * Read-only visibility of the tenant's sessions (protocol 1.3, the
+   * `sessions.read` capability). Every call round-trips to the core through the
+   * host; a plugin not granted the capability, or a shared-tier worker, is
+   * refused.
+   */
+  readonly sessions: SessionsApi;
   /** (Consumer) Upsert an actionable inbox item (attributed to this plugin). */
   upsertInbox(contributionId: string, item: unknown): void;
   /** (Consumer) Retract a previously-upserted inbox item by id. */
@@ -251,12 +335,17 @@ export type WorkerToHost =
   // (consumer) cancel a subscription (by host-minted subId):
   | { type: 'unsubscribe'; subId: string }
   // (provider) emit a normalized event for a live subscription:
-  | { type: 'providerEvent'; subId: string; event: unknown };
+  | { type: 'providerEvent'; subId: string; event: unknown }
+  // Protocol 1.3 — ask for the tenant's sessions (`sessions.read`):
+  | { type: 'sessionsQuery'; reqId: string; query: SessionsQuery };
 
 /** Messages the host sends down to a worker. */
 export type HostToWorker =
-  | { type: 'activate'; pluginId: string; clock: FixedClock }
+  | { type: 'activate'; pluginId: string; clock: FixedClock; options?: PluginOptionValues }
   | { type: 'event'; event: ContributionEvent }
+  // Protocol 1.2: the worker's resolved options changed (replaces `ctx.options`
+  // and runs the plugin's `onOptionsChanged` handlers).
+  | { type: 'optionsChanged'; options: PluginOptionValues }
   // X5:
   | { type: 'providersList'; queryId: string; providers: ProviderRef[] }
   | { type: 'serviceResponse'; callId: string; ok: boolean; value?: unknown; error?: string }
@@ -272,4 +361,13 @@ export type HostToWorker =
   // (provider) cancel a subscription:
   | { type: 'providerUnsubscribe'; subId: string }
   // (provider) a verified inbound webhook to normalize + emit:
-  | { type: 'webhookDeliver'; deliveryId: string; event: string; payload: unknown };
+  | { type: 'webhookDeliver'; deliveryId: string; event: string; payload: unknown }
+  // Protocol 1.3 — the answer to a `sessionsQuery`:
+  | {
+      type: 'sessionsResult';
+      reqId: string;
+      ok: boolean;
+      sessions?: PluginSession[];
+      error?: string;
+      code?: SessionsErrorCode;
+    };

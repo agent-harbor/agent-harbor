@@ -35,7 +35,10 @@
 //!
 //! The Connector Tool Gateway (`ah extensions connector-gateway`) stays the
 //! consent boundary in front of this server: tool tiers are enforced there,
-//! not here.
+//! not here. A write tool runs only as the execution of an approved proposal
+//! ([`approved`]): in the process the server's approved-call executor starts
+//! with [`approved::APPROVED_CALL_ENV`], for the one call that carries the same
+//! key.
 //!
 //! With the `test-hooks` feature (enabled only by this crate's own tests) the
 //! crate also provides [`test_support`]: an API base-URL override, a
@@ -44,6 +47,7 @@
 
 #![deny(missing_docs)]
 
+pub mod approved;
 pub mod cli;
 pub mod connectors;
 pub mod handler;
@@ -55,6 +59,7 @@ pub mod server;
 #[cfg(feature = "test-hooks")]
 pub mod test_support;
 
+pub use approved::{APPROVED_CALL_ENV, ApprovedCall, IDEMPOTENCY_META_KEY};
 pub use handler::{AccessMode, ConnectorHandler, ToolCall, ToolDefinition, ToolError, ToolOutput};
 pub use http::{
     ApiBase, HttpClientConfig, HttpConfigError, HttpError, JsonResponse, SaasHttpClient,

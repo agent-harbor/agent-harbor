@@ -43,6 +43,18 @@ if is_final_removal "$@"; then
       systemctl disable ah-fs-snapshots-daemon 2>/dev/null || true
     fi
   fi
+
+  # The same for the OpenRC service only the .apk installs (IS-M6): stop it,
+  # and take it out of every runlevel, so no runlevel keeps a link to an init
+  # script the removal deletes. apk runs this hook (.pre-deinstall) only on
+  # removal; an upgrade runs .pre-upgrade instead
+  # (https://wiki.alpinelinux.org/wiki/APKBUILD_Reference#install).
+  # AH_NFPM_OPENRC_SERVICE_FILE is test-only (tests/nfpm_openrc_service_test.py).
+  openrc_service_file="${AH_NFPM_OPENRC_SERVICE_FILE:-/etc/init.d/ah-fs-snapshots-daemon}"
+  if [ -f "$openrc_service_file" ] && command -v rc-service >/dev/null 2>&1; then
+    rc-service ah-fs-snapshots-daemon stop 2>/dev/null || true
+    rc-update --all del ah-fs-snapshots-daemon 2>/dev/null || true
+  fi
 fi
 
 # Remove the uninstalling user's per-user login registration.
@@ -91,6 +103,22 @@ if is_final_removal "$@"; then
     for label in com.agent-harbor.daemon com.agent-harbor.background com.agent-harbor.tier1; do
       rm -f "$uninstall_home/Library/LaunchAgents/$label.plist" 2>/dev/null || true
     done
+  fi
+fi
+
+# The AppArmor profile postinstall.sh copied in (BPP-M2p): no package owns
+# it, so the final removal unloads it from the running kernel and deletes it,
+# as electron-builder's after-remove.tpl does
+# (https://wiki.debian.org/AppArmor/HowToUse). An upgrade keeps it: the new
+# version's postinstall replaces it. AH_NFPM_APPARMOR_DIR is a test seam.
+if is_final_removal "$@" && [ "$(id -u)" = "0" ]; then
+  apparmor_profile="${AH_NFPM_APPARMOR_DIR:-/etc/apparmor.d}/agent-harbor"
+  if [ -f "$apparmor_profile" ]; then
+    if command -v apparmor_status >/dev/null 2>&1 && apparmor_status --enabled >/dev/null 2>&1 &&
+      ! { [ -x /usr/bin/ischroot ] && /usr/bin/ischroot; } && command -v apparmor_parser >/dev/null 2>&1; then
+      apparmor_parser --remove "$apparmor_profile" >/dev/null 2>&1 || true
+    fi
+    rm -f "$apparmor_profile" 2>/dev/null || true
   fi
 fi
 

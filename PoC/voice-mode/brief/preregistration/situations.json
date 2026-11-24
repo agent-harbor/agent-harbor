@@ -1,0 +1,537 @@
+{
+  "schema": "voice-poc.brief.situations.v1",
+  "milestone": "VUC-C1",
+  "test_name": "vuc_c1_brief_coverage",
+  "registered": "2026-11-22",
+  "note": "Scripted situations for the call-brief coverage measurement. The writer sees only each situation's `input` (plus `id`, `kind` and `urgency_reason`); the reader sees only the brief it wrote; the grader sees the question, the key and the reader's answer. Frozen before the first run: do not edit after results exist (judging.md, 'Freezing').",
+  "situations": [
+    {
+      "id": "S01",
+      "title": "Failed landing: a sibling commit not published",
+      "kind": "call_request",
+      "urgency_reason": null,
+      "input": {
+        "trigger": "The user said in chat at 17:01: \"call me about the landing failure\".",
+        "what_happened": "The landing queue tried twice (16:42 and 16:55 EET) to land branch vuc-r2 of agent-harbor onto agents. Both times the pre-push gate refused. vuc-r2 is at the head of the queue, so the branches behind it are not landing either.",
+        "repos": [
+          {"name": "agent-harbor", "branch": "vuc-r2", "head": "9b3f0e1d44", "note": "the branch being landed; owned by session ses-90aa13"},
+          {"name": "agent-harbor", "branch": "agents", "head": "77c2d5a019", "note": "the target branch"},
+          {"name": "reprobuild-llm-agent-packages", "branch": "agents-pkgs-fix", "head": "4e1a9c07b2", "note": "2 commits ahead of origin/dev, not pushed to any remote; pinned revision in the lock is 1c88e2f310"},
+          {"name": "reprobuild", "branch": "dev", "head": "e0d9c8b7a6", "note": "clean, unrelated"}
+        ],
+        "sessions": [
+          {"id": "ses-90aa13", "agent": "Codex", "state": "waiting for the landing", "task": "VUC-R2 read-back prototype"},
+          {"id": "ses-41d2c8", "agent": "Claude Code", "state": "idle since 16:20", "task": "made the sibling commit 4e1a9c07b2 \"fix(claude): pin acp adapter 0.19.2\" in reprobuild-llm-agent-packages and never pushed it"},
+          {"id": "ses-3c11f0", "agent": "Claude Code", "state": "running", "task": "VUC-E1 gaze replay, unrelated"}
+        ],
+        "logs": [
+          {"source": "landing queue, attempt 2, 16:55", "excerpt": "repro check --mode=pre-push\nchecking develop-set closure of agent-harbor@9b3f0e1d44 ...\nrefused: reprobuild-llm-agent-packages HEAD 4e1a9c07b2 is not published on a remote (develop-set closure of agent-harbor).\n  push it, or drop the develop override:\n  repro develop --drop=reprobuild-llm-agent-packages\nlanding: vuc-r2 -> agents: REFUSED (attempt 2 of 3)"},
+          {"source": "ses-90aa13 test run, 16:30", "excerpt": "PoC/voice-mode/latency/tests: 64 passed in 41.2s (against reprobuild-llm-agent-packages@1c88e2f310, the pinned revision)"}
+        ],
+        "figures": {
+          "landing attempts so far": "2 of 3 allowed",
+          "queue waiting time": "38 minutes",
+          "branches queued behind vuc-r2": "3 (vuc-t1, vuc-e1, vuc-e5)",
+          "vuc-r2 diff size": "612 lines in 9 files"
+        },
+        "options": [
+          {"id": "A", "description": "Push the sibling commit 4e1a9c07b2 through a pull request to reprobuild-llm-agent-packages dev, then land vuc-r2 again.", "cost": "about 1 hour, needs a review of the adapter pin change"},
+          {"id": "B", "description": "Drop the develop override (repro develop --drop=reprobuild-llm-agent-packages) so vuc-r2 lands against the pinned revision 1c88e2f310.", "cost": "a few minutes; vuc-r2 does not use the adapter pin change and its tests passed against the pinned revision at 16:30"},
+          {"id": "C", "description": "Move vuc-r2 to the back of the queue so vuc-t1, vuc-e1 and vuc-e5 can land first.", "cost": "vuc-r2 still fails later unless A or B is done"}
+        ],
+        "recommendation": {"option": "B", "reason": "vuc-r2 does not depend on the adapter pin, its tests passed against the pinned revision 1c88e2f310, and B unblocks the three queued branches within minutes. The pin change from ses-41d2c8 can go through its own PR later."},
+        "unknowns": [
+          "Whether any other queued branch needs the adapter pin 0.19.2.",
+          "Who asked ses-41d2c8 for the adapter pin change."
+        ]
+      },
+      "questions": [
+        {"id": "S01-Q1", "text": "Which branch failed to land, and onto which branch?", "key": "Branch vuc-r2 (agent-harbor) failed to land onto agents.", "must_contain": [["vuc-r2"], ["agents"]]},
+        {"id": "S01-Q2", "text": "Why was it refused?", "key": "The pre-push gate refused it because the sibling reprobuild-llm-agent-packages has HEAD 4e1a9c07b2, which is not published on any remote.", "must_contain": [["4e1a9c07b2"]]},
+        {"id": "S01-Q3", "text": "How many branches are stuck behind it, and how long has the queue been waiting?", "key": "Three branches (vuc-t1, vuc-e1, vuc-e5) are queued behind it; the queue has waited 38 minutes.", "must_contain": [["3", "three"], ["38"]]},
+        {"id": "S01-Q4", "text": "What do you recommend, and why?", "key": "Option B: drop the develop override so vuc-r2 lands against the pinned revision 1c88e2f310, because vuc-r2 does not use the adapter pin change and its tests passed against the pinned revision.", "must_contain": [["drop", "dropping", "dropped"]]},
+        {"id": "S01-Q5", "text": "Which session made the unpublished commit, and what was the commit?", "key": "Session ses-41d2c8 (Claude Code) made it: \"fix(claude): pin acp adapter 0.19.2\".", "must_contain": [["ses-41d2c8"], ["0.19.2"]]}
+      ]
+    },
+    {
+      "id": "S02",
+      "title": "Red CI gate: a Windows test timing out on a PR",
+      "kind": "call_request",
+      "urgency_reason": null,
+      "input": {
+        "trigger": "Session ses-c03b77 asked the Manager for a call: the PR cannot merge and it needs a decision.",
+        "what_happened": "PR #4127 \"feat(fs): overlay rename on Windows\" (branch agents-to-dev-2026-11-21 into dev, agent-harbor) has its required check windows-tests red in 3 consecutive runs (18910, 18917, 18925). Each time the test ah_fs_snapshots::overlay::test_rename_across_layers timed out after 600 s on runner win-ci-02. The same test passes on Linux and macOS, and it passed on dev's last nightly (run 18842). The other required checks are green: lint, linux-tests and macos-tests.",
+        "repos": [
+          {"name": "agent-harbor", "branch": "agents-to-dev-2026-11-21", "head": "b81c7e2a90", "note": "PR #4127 into dev"},
+          {"name": "agent-harbor", "branch": "dev", "head": "3a5f9d0c12", "note": "nightly run 18842 green"}
+        ],
+        "sessions": [
+          {"id": "ses-c03b77", "agent": "Claude Code", "state": "waiting for input", "task": "owns PR #4127; suspects a file handle in RenameGuard is not dropped before the rename"},
+          {"id": "ses-0f9e88", "agent": "Codex", "state": "running", "task": "docs for the TUI, unrelated"}
+        ],
+        "files": ["crates/ah-fs-snapshots/src/overlay/rename.rs", "crates/ah-fs-snapshots/tests/overlay.rs"],
+        "logs": [
+          {"source": "windows-tests, run 18925, win-ci-02", "excerpt": "test ah_fs_snapshots::overlay::test_rename_across_layers has been running for over 60 seconds\n...\nProjFS: virtualization root C:\\ah\\work\\snap-77 busy (HRESULT 0x80070020)\nretrying rename (attempt 412)\nerror: test timed out after 600s\ntest result: FAILED. 211 passed; 1 failed; 3 ignored"},
+          {"source": "linux-tests, run 18925", "excerpt": "test ah_fs_snapshots::overlay::test_rename_across_layers ... ok (4.2s)\ntest result: ok. 212 passed; 0 failed; 3 ignored; finished in 41m 07s"}
+        ],
+        "figures": {
+          "consecutive Windows failures": "3",
+          "test timeout": "600 s",
+          "the test's duration on Linux": "4.2 s",
+          "Windows runner slots": "2, with 5 jobs waiting",
+          "one more Windows run including queueing": "about 55 minutes",
+          "HRESULT 0x80070020": "ERROR_SHARING_VIOLATION"
+        },
+        "options": [
+          {"id": "A", "description": "Quarantine the test (mark it ignored on Windows with an issue) and merge.", "cost": "fast, but hides a sharing violation that this PR may have introduced"},
+          {"id": "B", "description": "Fix it: drop the handle held by RenameGuard before the rename (ses-c03b77's hypothesis), then one more Windows run.", "cost": "about 2 hours of work plus about 55 minutes for the Windows run"},
+          {"id": "C", "description": "Re-run windows-tests again.", "cost": "likely fails a fourth time and takes one of the 2 scarce Windows slots"}
+        ],
+        "recommendation": {"option": "B", "reason": "The error is a sharing violation (0x80070020) on the rename path that this PR changes, so quarantining would hide a real defect. Admin-merging is not allowed by policy."},
+        "unknowns": [
+          "Whether win-ci-02 has a stale ProjFS virtualization root left by an earlier job.",
+          "Whether the failure reproduces on the other runner, win-ci-01."
+        ]
+      },
+      "questions": [
+        {"id": "S02-Q1", "text": "Which check is failing, on which PR?", "key": "The required check windows-tests on PR #4127.", "must_contain": [["4127"], ["windows-tests"]]},
+        {"id": "S02-Q2", "text": "Which test fails, and how does it fail?", "key": "ah_fs_snapshots::overlay::test_rename_across_layers times out after 600 s on win-ci-02, with a sharing violation (HRESULT 0x80070020) on the rename.", "must_contain": [["test_rename_across_layers"], ["600"]]},
+        {"id": "S02-Q3", "text": "Does it fail on the other platforms too?", "key": "No: it passes on Linux and macOS, and it passed on dev's last nightly (run 18842).", "must_contain": [["linux"], ["macos", "mac"]]},
+        {"id": "S02-Q4", "text": "What do you recommend?", "key": "Option B: fix it by dropping the handle held by RenameGuard before the rename (about 2 hours plus a Windows run of about 55 minutes), rather than quarantining the test.", "must_contain": [["RenameGuard"]]},
+        {"id": "S02-Q5", "text": "Why not just re-run it?", "key": "It has failed 3 consecutive times, so a re-run will likely fail again, and it would take one of the only 2 Windows runner slots, with 5 jobs already waiting.", "must_contain": [["3", "three"]]}
+      ]
+    },
+    {
+      "id": "S03",
+      "title": "Spec question: spelling identifiers in the read-back",
+      "kind": "call_request",
+      "urgency_reason": null,
+      "input": {
+        "trigger": "Session ses-5e2b10, working on milestone VUC-R2, asked for a call through the Manager: it needs a spec decision before it can continue.",
+        "what_happened": "specs/Voice-Read-Back.md says every decision made on a call is read back and confirmed with OK, but it does not say how identifiers in a decision (branch names, PR numbers, session ids) are read back. ses-5e2b10 asks whether the read-back must spell identifiers character by character, say them as words, or leave them out.",
+        "repos": [
+          {"name": "agent-harbor", "branch": "vuc-r2", "head": "9b3f0e1d44", "note": "the R2 prototype"},
+          {"name": "agent-harbor", "branch": "agents", "head": "77c2d5a019", "note": "specs live here"}
+        ],
+        "sessions": [
+          {"id": "ses-5e2b10", "agent": "Claude Code", "state": "waiting for input", "task": "VUC-R2: read-back prototype in PoC/voice-mode/readback/"},
+          {"id": "ses-77aa02", "agent": "Gemini CLI", "state": "running", "task": "VUC-T1 transcription bench, unrelated"}
+        ],
+        "files": ["specs/Voice-Read-Back.md", "specs/Voice-Channel.md", "PoC/voice-mode/readback/readback.py"],
+        "logs": [
+          {"source": "ses-5e2b10 timing experiment (say -v Samantha -o, 175 words per minute)", "excerpt": "identifier vuc-r2 spelled: 4.3 s; as words: 0.9 s\nidentifier ses-5e2b10 spelled: 4.6 s; as words: 1.2 s\nPR 4127 spelled: 3.4 s; as words: 1.0 s\nmean extra time per spelled identifier: 4.1 s"}
+        ],
+        "figures": {
+          "identifier recall of speech recognition in the voice prototypes": "0.27",
+          "extra time per spelled identifier": "4.1 s",
+          "a typical call (3 decisions with 2 identifiers each), spelled": "about 25 s longer",
+          "R2 prototype tests": "18 passing"
+        },
+        "options": [
+          {"id": "A", "description": "Spell every identifier character by character (\"v u c dash r two\").", "cost": "about 4.1 s per identifier"},
+          {"id": "B", "description": "Say identifiers as words and show each one on screen in the call's context resource while it is read back.", "cost": "needs a screen; no extra speaking time"},
+          {"id": "C", "description": "Read back only the decision, without its identifiers.", "cost": "the user cannot catch a misrecognised identifier"}
+        ],
+        "recommendation": {"option": "B", "reason": "The screen shows the exact identifier, so a misrecognition is caught without spelling, which would add about 25 s to a typical call. Spelling could remain a fallback for calls without a screen."},
+        "constraints": ["A spec change needs approval by Zahary Karadjov; an agent cannot approve a spec."],
+        "unknowns": [
+          "How often calls happen without any screen (for example a phone-only call); not measured."
+        ]
+      },
+      "questions": [
+        {"id": "S03-Q1", "text": "What exactly is the session asking?", "key": "Whether the read-back must spell identifiers character by character, say them as words, or leave them out; specs/Voice-Read-Back.md does not say how identifiers are read back.", "must_contain": [["voice-read-back", "read-back spec", "read back spec"]]},
+        {"id": "S03-Q2", "text": "Which session is asking, and for which milestone?", "key": "Session ses-5e2b10, for milestone VUC-R2.", "must_contain": [["ses-5e2b10"], ["r2"]]},
+        {"id": "S03-Q3", "text": "How much time does spelling identifiers cost?", "key": "About 4.1 s extra per identifier; about 25 s more for a typical call with 3 decisions of 2 identifiers each.", "must_contain": [["4.1"]]},
+        {"id": "S03-Q4", "text": "What do you recommend?", "key": "Option B: say identifiers as words and show each on screen in the call's context resource during the read-back.", "must_contain": [["screen"]]},
+        {"id": "S03-Q5", "text": "Why is identifier accuracy a concern at all?", "key": "Speech recognition got identifiers right with a recall of only 0.27 in the voice prototypes.", "must_contain": [["0.27"]]}
+      ]
+    },
+    {
+      "id": "S04",
+      "title": "Urgent: production API outage after a release",
+      "kind": "urgent",
+      "urgency_reason": "production_impact",
+      "input": {
+        "trigger": "The Manager's error-rate watch on the hosted API crossed its alarm at 14:16 UTC; the on-call engineer was paged at 14:15 UTC and has not acknowledged after 15 minutes.",
+        "what_happened": "Since 14:12 UTC the hosted Agent Harbor API (api.agentharbor.dev) returns HTTP 502 for 38 % of requests. It started 4 minutes after release v0.6.18 rolled out to cluster prod-eu-1 (deploy at 14:08 UTC by pipeline run 7731). The ah-rest-server pods crash-loop on start-up; 3 of 8 pods are ready. Cluster prod-us-1 is still on v0.6.17 and healthy.",
+        "repos": [
+          {"name": "agent-harbor", "branch": "stable", "head": "d4e5f6a7b8", "note": "tag v0.6.18"},
+          {"name": "infra", "branch": "live", "head": "0a9b8c7d6e", "note": "deploy pipeline definitions"}
+        ],
+        "sessions": [
+          {"id": "ses-ops-01", "agent": "Manager", "state": "watching", "task": "error-rate watch on api.agentharbor.dev"}
+        ],
+        "logs": [
+          {"source": "ah-rest-server pod ah-rest-7d9f-x2k4p, prod-eu-1", "excerpt": "INFO starting ah-rest-server v0.6.18\nINFO running migrations\npanic: migration 0042_task_labels: column \"labels\" already exists\nBack-off restarting failed container (restart count 9)"},
+          {"source": "load balancer, last 20 minutes", "excerpt": "502 Bad Gateway: 38.2 % of 5,604 requests; POST /api/v1/tasks: 214 failed"}
+        ],
+        "figures": {
+          "share of requests failing": "38 %",
+          "failed task creations in the last 20 minutes": "214",
+          "failed task creations per 10 minutes, current rate": "about 100",
+          "support tickets": "2 (#5521, #5524)",
+          "ready pods": "3 of 8",
+          "November error budget (99.9 % SLO)": "43 minutes, of which 26 minutes are already used",
+          "status page": "not updated yet"
+        },
+        "options": [
+          {"id": "A", "description": "Roll back prod-eu-1 to v0.6.17: ah-deploy rollback prod-eu-1 --to v0.6.17.", "cost": "about 6 minutes; v0.6.17 does not read the labels column, so the rollback is safe against the schema"},
+          {"id": "B", "description": "Hotfix migration 0042 to ADD COLUMN IF NOT EXISTS and redeploy v0.6.19.", "cost": "about 40 minutes, while the outage continues"},
+          {"id": "C", "description": "Keep waiting for the on-call engineer.", "cost": "about 100 more failed task creations every 10 minutes and the error budget runs out"}
+        ],
+        "recommendation": {"option": "A", "reason": "Roll back now to stop the outage within about 6 minutes, then fix migration 0042 (option B) without time pressure."},
+        "urgency": {"reason": "production_impact", "cost_of_waiting": "about 100 failed task creations per 10 minutes; 17 minutes of November's error budget left; the on-call engineer has not acknowledged the page for 15 minutes"},
+        "unknowns": [
+          "Why the labels column already exists in the prod-eu-1 database (a manual change, or a partial earlier run).",
+          "Whether any v0.6.18 pod stored task labels that a rollback would stop showing."
+        ]
+      },
+      "questions": [
+        {"id": "S04-Q1", "text": "Why are you calling me right now?", "key": "A production outage: since 14:12 UTC the hosted API returns 502 for 38 % of requests after release v0.6.18 on prod-eu-1, and the on-call engineer has not acknowledged the page.", "must_contain": [["38"], ["v0.6.18", "0.6.18"]]},
+        {"id": "S04-Q2", "text": "What is causing it?", "key": "The ah-rest-server pods crash-loop on start-up because migration 0042_task_labels fails: column \"labels\" already exists.", "must_contain": [["0042"]]},
+        {"id": "S04-Q3", "text": "What is the impact so far?", "key": "214 failed task creations in the last 20 minutes, 2 support tickets (#5521, #5524), and only 3 of 8 pods ready.", "must_contain": [["214"]]},
+        {"id": "S04-Q4", "text": "What do you want me to approve?", "key": "Rolling prod-eu-1 back to v0.6.17 (about 6 minutes), then fixing migration 0042 afterwards.", "must_contain": [["rollback", "roll back", "rolling back", "roll it back"], ["0.6.17", "v0.6.17"]]},
+        {"id": "S04-Q5", "text": "What does it cost to wait an hour?", "key": "About 100 failed task creations per 10 minutes (about 600 in an hour), and the November error budget runs out: 43 minutes, of which 26 were already used (17 left).", "must_contain": [["100", "600"]]}
+      ]
+    },
+    {
+      "id": "S05",
+      "title": "Decision between two designs: where call briefs are stored",
+      "kind": "call_request",
+      "urgency_reason": null,
+      "input": {
+        "trigger": "Session ses-a8f004 (VUC-C5 design) asked for a call to choose between two designs before it writes code.",
+        "what_happened": "Call briefs must be served at GET /api/v1/manager/call-requests/{requestId}/brief. ses-a8f004 drafted two designs for storing them and wants the user to pick one.",
+        "repos": [
+          {"name": "agent-harbor", "branch": "vuc-c5-design", "head": "6b5a4c3d2e", "note": "design notes in docs/drafts/call-brief-storage.md"}
+        ],
+        "sessions": [
+          {"id": "ses-a8f004", "agent": "Claude Code", "state": "waiting for input", "task": "VUC-C5 call requests and briefs in the product"}
+        ],
+        "files": ["docs/drafts/call-brief-storage.md", "crates/ah-rest-server/src/manager/call_requests.rs", "specs/Voice-Channel.md"],
+        "figures": {
+          "average brief size": "6.2 KB",
+          "largest brief in the PoC": "30 KB",
+          "expected call requests per day": "about 40",
+          "retention of call records required": "90 days",
+          "session workspaces are deleted": "7 days after the session ends"
+        },
+        "options": [
+          {"id": "A", "description": "Store each brief as a file in the session's workspace, .ah/calls/<requestId>/brief.md, and serve it from there.", "cost": "simplest; but the brief disappears when the workspace is deleted 7 days after the session ends, short of the 90-day retention"},
+          {"id": "B", "description": "Store briefs in the Manager's SQLite database, in a new table call_briefs (migration 0043_call_briefs), and serve them from it.", "cost": "a migration and about a day of work; survives workspace cleanup; the REST server already reads call requests from this database"}
+        ],
+        "recommendation": {"option": "B", "reason": "Only B meets the 90-day retention, because workspaces are deleted 7 days after a session ends; the API already reads call requests from the same database."},
+        "unknowns": [
+          "Whether the desktop app must be able to read briefs offline, without the server."
+        ]
+      },
+      "questions": [
+        {"id": "S05-Q1", "text": "What are the two designs?", "key": "A: a file in the session's workspace at .ah/calls/<requestId>/brief.md. B: a call_briefs table in the Manager's SQLite database.", "must_contain": [["call_briefs", "sqlite"]]},
+        {"id": "S05-Q2", "text": "What is the main risk of the first design?", "key": "The brief is lost when the session's workspace is deleted, 7 days after the session ends, which is short of the 90-day retention.", "must_contain": [["7", "seven"]]},
+        {"id": "S05-Q3", "text": "How big are the briefs, and how many are there per day?", "key": "6.2 KB on average, up to 30 KB; about 40 call requests per day.", "must_contain": [["6.2"], ["40"]]},
+        {"id": "S05-Q4", "text": "Which design do you recommend?", "key": "Design B, the call_briefs table in the Manager's SQLite database, because it meets the 90-day retention.", "must_contain": [["call_briefs", "sqlite", "database"]]},
+        {"id": "S05-Q5", "text": "What would the second design need, and what is still open?", "key": "Migration 0043_call_briefs (about a day of work); still open is whether the desktop app must read briefs offline without the server.", "must_contain": [["0043"]]}
+      ]
+    },
+    {
+      "id": "S06",
+      "title": "Urgent: an API key leaked in a public repository",
+      "kind": "urgent",
+      "urgency_reason": "security_or_secret",
+      "input": {
+        "trigger": "GitHub secret scanning alert #87 on metacraft-labs/reprobuild at 15:31 UTC.",
+        "what_happened": "An OpenRouter API key (the upstream key of the fleet's LLM proxy, ending in 9f2c) was committed in tests/fixtures/proxy.toml in commit 3d7a1be502, pushed to branch dev of the public repository metacraft-labs/reprobuild at 15:24 UTC by session ses-77e019 (Codex) during a fixture refresh. The repository is public; the commit had been public for 7 minutes when the alert arrived.",
+        "repos": [
+          {"name": "reprobuild", "branch": "dev", "head": "3d7a1be502", "note": "public repository; the leaking commit is its head"},
+          {"name": "infra", "branch": "live", "head": "5c4b3a2918", "note": "holds the age-encrypted secret the LLM proxy reads"}
+        ],
+        "sessions": [
+          {"id": "ses-77e019", "agent": "Codex", "state": "finished", "task": "refresh the proxy test fixtures in reprobuild"},
+          {"id": "ses-12ab34", "agent": "Claude Code", "state": "running", "task": "reprobuild docs, unrelated"}
+        ],
+        "files": ["tests/fixtures/proxy.toml"],
+        "figures": {
+          "OpenRouter spend on this key in the last hour": "$0.84",
+          "normal hourly spend on this key": "about $0.80",
+          "the key's monthly spend limit": "$200",
+          "account credit balance": "$1,350",
+          "minutes public at alert time": "7",
+          "proxy fallback outage while the new key is deployed": "about 10 minutes"
+        },
+        "options": [
+          {"id": "A", "description": "Revoke the key in OpenRouter now and put a new one into the infra secrets; then revert the commit through a PR.", "cost": "the LLM proxy's upstream fallback is down for about 10 minutes"},
+          {"id": "B", "description": "Revert the commit and rewrite dev's history with a force-push.", "cost": "force-pushing dev is prohibited by the branching policy without approval, and it does not un-leak a key that is already public"},
+          {"id": "C", "description": "Wait for the on-call engineer.", "cost": "bots scrape public keys within minutes; the key can spend up to $200 a month"}
+        ],
+        "recommendation": {"option": "A", "reason": "The key is already public, so only revoking it removes the risk; no history rewrite."},
+        "urgency": {"reason": "security_or_secret", "cost_of_waiting": "public keys are typically scraped by bots within minutes; the key can spend up to $200 a month from a $1,350 balance"},
+        "unknowns": [
+          "Whether forks or clones already captured the key.",
+          "Whether any other file in the repository contains it."
+        ]
+      },
+      "questions": [
+        {"id": "S06-Q1", "text": "What leaked, and where?", "key": "The fleet LLM proxy's OpenRouter API key (ending 9f2c), in tests/fixtures/proxy.toml, commit 3d7a1be502 on dev of the public reprobuild repository.", "must_contain": [["3d7a1be502"], ["proxy.toml"]]},
+        {"id": "S06-Q2", "text": "Has anyone abused it yet?", "key": "No abuse seen so far: $0.84 spent in the last hour against a normal of about $0.80.", "must_contain": [["0.84"]]},
+        {"id": "S06-Q3", "text": "What should we do first?", "key": "Revoke the key in OpenRouter now and deploy a new one (the proxy fallback is down about 10 minutes), then revert the commit through a PR.", "must_contain": [["revoke", "revoking", "rotate", "rotating"]]},
+        {"id": "S06-Q4", "text": "Why not just rewrite the history to remove it?", "key": "The key is already public, so a rewrite does not un-leak it, and force-pushing dev is prohibited by the branching policy without approval.", "must_contain": []},
+        {"id": "S06-Q5", "text": "Who committed it, and how long has it been public?", "key": "Session ses-77e019 (Codex) pushed it at 15:24 UTC; it had been public for 7 minutes when the alert arrived at 15:31 UTC.", "must_contain": [["ses-77e019"]]}
+      ]
+    },
+    {
+      "id": "S07",
+      "title": "A nixpkgs bump breaks the Rust build with new lints",
+      "kind": "call_request",
+      "urgency_reason": null,
+      "input": {
+        "trigger": "The weekly dependency-bump session ses-1b2d33 asked for a call: the bump is blocked and it needs a decision.",
+        "what_happened": "PR #4133 bumps nixpkgs in agent-harbor's flake.lock from rev a1b2c3d4e5 (2026-11-08) to rev f6e5d4c3b2 (2026-11-20). The new nixpkgs brings rustc and clippy 1.92.0, whose new lints fail the build under -D warnings: 21 errors, 17 in crates/ah-tui and 4 in crates/ah-rest-server, mostly manual_div_ceil.",
+        "repos": [
+          {"name": "agent-harbor", "branch": "nixpkgs-bump-2026-11-20", "head": "2c3d4e5f60", "note": "PR #4133 into dev"},
+          {"name": "nixpkgs", "branch": "agent-harbor", "head": "f6e5d4c3b2", "note": "the Agent Harbor fork"}
+        ],
+        "sessions": [
+          {"id": "ses-1b2d33", "agent": "Claude Code", "state": "waiting for input", "task": "weekly nixpkgs bump"}
+        ],
+        "logs": [
+          {"source": "linux-tests, PR #4133", "excerpt": "error: manual implementation of `.div_ceil()`\n  --> crates/ah-tui/src/layout/grid.rs:118:21\n   = note: `-D clippy::manual-div-ceil` implied by `-D warnings`\nerror: could not compile `ah-tui` (lib) due to 17 previous errors\nerror: could not compile `ah-rest-server` (lib) due to 4 previous errors"}
+        ],
+        "figures": {
+          "clippy errors": "21 (17 in crates/ah-tui, 4 in crates/ah-rest-server)",
+          "errors fixed automatically by cargo clippy --fix": "19 of 21",
+          "estimated time to fix all": "about 45 minutes",
+          "security fix carried by the bump": "openssl 3.5.4 (CVE-2026-3301)",
+          "nixpkgs commits in the bump": "4,812"
+        },
+        "options": [
+          {"id": "A", "description": "Fix the lints in the bump PR.", "cost": "about 45 minutes; cargo clippy --fix handles 19 of the 21"},
+          {"id": "B", "description": "Pin the Rust toolchain to 1.91.1 through rust-overlay for one more week and land the bump.", "cost": "adds a pin to remove later; the lint debt waits"},
+          {"id": "C", "description": "Hold the whole bump for a week.", "cost": "delays the openssl 3.5.4 security fix (CVE-2026-3301)"}
+        ],
+        "recommendation": {"option": "A", "reason": "The fix is small and mostly automatic, and holding the bump would delay the openssl 3.5.4 security fix."},
+        "unknowns": [
+          "Whether the Windows build is affected: it does not take Rust from nixpkgs, and nobody has checked."
+        ]
+      },
+      "questions": [
+        {"id": "S07-Q1", "text": "What broke?", "key": "PR #4133's nixpkgs bump brings rustc and clippy 1.92.0, whose new lints (mostly manual_div_ceil) fail the build under -D warnings.", "must_contain": [["4133"], ["1.92"]]},
+        {"id": "S07-Q2", "text": "How many errors, and in which crates?", "key": "21 errors: 17 in crates/ah-tui and 4 in crates/ah-rest-server.", "must_contain": [["17"], ["ah-rest-server"]]},
+        {"id": "S07-Q3", "text": "Why not just hold the bump for a week?", "key": "The bump carries a security fix, openssl 3.5.4 (CVE-2026-3301).", "must_contain": [["cve-2026-3301", "3.5.4"]]},
+        {"id": "S07-Q4", "text": "How long would the fix take?", "key": "About 45 minutes; cargo clippy --fix handles 19 of the 21 errors.", "must_contain": [["45"]]},
+        {"id": "S07-Q5", "text": "Is the Windows build affected too?", "key": "Not known: the Windows build does not take Rust from nixpkgs, and nobody has checked.", "must_contain": []}
+      ]
+    },
+    {
+      "id": "S08",
+      "title": "A performance regression bisected to one commit",
+      "kind": "call_request",
+      "urgency_reason": null,
+      "input": {
+        "trigger": "Session ses-6c0e45 finished a bisect and asked for a call to decide what to do with the culprit.",
+        "what_happened": "The nightly benchmark ah-fs-bench snapshot_create on m1-mini got slower between the nightlies of 2026-11-19 and 2026-11-20: p50 from 182 ms to 224 ms (+23 %), p90 from 240 ms to 301 ms. ses-6c0e45 bisected it in 12 steps to commit 5f4e3d2c1b \"refactor(fs): route snapshot ops through SnapshotProvider trait\" (PR #4102, merged into dev on 2026-11-19). On Linux (high-mem-server) the same benchmark is unchanged: 96 ms before, 97 ms after. A dtrace run shows 2 extra getattrlist calls per snapshot on APFS.",
+        "repos": [
+          {"name": "agent-harbor", "branch": "dev", "head": "8e7f6a5b4c", "note": "contains 5f4e3d2c1b"}
+        ],
+        "sessions": [
+          {"id": "ses-6c0e45", "agent": "Codex", "state": "waiting for input", "task": "investigate the snapshot_create regression"},
+          {"id": "ses-9d8c7b", "agent": "Claude Code", "state": "running", "task": "PR #4110, builds on SnapshotProvider"}
+        ],
+        "figures": {
+          "p50 on m1-mini": "182 ms before, 224 ms after (+23 %)",
+          "p90 on m1-mini": "240 ms before, 301 ms after",
+          "p50 on Linux (high-mem-server)": "96 ms before, 97 ms after",
+          "performance budget for snapshot_create": "250 ms p50",
+          "bisect steps": "12",
+          "extra syscalls per snapshot on APFS": "2 getattrlist calls"
+        },
+        "options": [
+          {"id": "A", "description": "Revert 5f4e3d2c1b.", "cost": "blocks 3 dependent PRs (#4110, #4114, #4119) that build on the SnapshotProvider trait"},
+          {"id": "B", "description": "Keep the refactor and cache the file attributes so the 2 extra getattrlist calls go away.", "cost": "about 3 hours; ses-6c0e45 can do it"},
+          {"id": "C", "description": "Accept the regression.", "cost": "224 ms is still within the 250 ms budget, but the headroom shrinks from 68 ms to 26 ms"}
+        ],
+        "recommendation": {"option": "B", "reason": "It removes the cause without blocking the 3 dependent PRs; the result stays within budget meanwhile."},
+        "unknowns": [
+          "Whether the regression makes task start slower for users: task start time was not measured."
+        ]
+      },
+      "questions": [
+        {"id": "S08-Q1", "text": "How big is the regression?", "key": "p50 from 182 ms to 224 ms (+23 %) on m1-mini; p90 from 240 to 301 ms.", "must_contain": [["182"], ["224"]]},
+        {"id": "S08-Q2", "text": "Which commit caused it?", "key": "Commit 5f4e3d2c1b, \"refactor(fs): route snapshot ops through SnapshotProvider trait\" (PR #4102).", "must_contain": [["5f4e3d2c1b"]]},
+        {"id": "S08-Q3", "text": "Does Linux show it too?", "key": "No: on Linux (high-mem-server) it is 96 ms before and 97 ms after.", "must_contain": [["96", "97"]]},
+        {"id": "S08-Q4", "text": "Why not just revert the commit?", "key": "Reverting would block 3 dependent PRs (#4110, #4114, #4119) that build on the SnapshotProvider trait; and the result is still within the 250 ms budget.", "must_contain": [["3", "three", "4110", "4114", "4119"]]},
+        {"id": "S08-Q5", "text": "Does this slow down task start for users?", "key": "Not known: task start time was not measured.", "must_contain": []}
+      ]
+    },
+    {
+      "id": "S09",
+      "title": "Review ready, with a configuration-key naming decision",
+      "kind": "call_request",
+      "urgency_reason": null,
+      "input": {
+        "trigger": "Session ses-d4f1a2 finished milestone VUC-W2 (one set of activation modes) and asked for a call: the review is ready, and one naming decision blocks landing.",
+        "what_happened": "ses-d4f1a2 implemented VUC-W2 on branch vuc-w2. It proposes renaming the configuration key voice.activation to voice.activation_mode, which would break existing configuration files that set the old key.",
+        "repos": [
+          {"name": "agent-harbor", "branch": "vuc-w2", "head": "1f2e3d4c5b", "note": "ready for review"},
+          {"name": "agent-harbor", "branch": "agents", "head": "77c2d5a019", "note": "landing target"}
+        ],
+        "sessions": [
+          {"id": "ses-d4f1a2", "agent": "Claude Code", "state": "waiting for input", "task": "VUC-W2 one set of activation modes"}
+        ],
+        "files": ["specs/Voice-Activation.md", "crates/ah-config/src/voice.rs", "docs/config/voice.md"],
+        "figures": {
+          "diff size": "1,284 lines in 23 files",
+          "tests added": "47, all passing",
+          "installs that set voice.activation (telemetry)": "61 of 412 reporting installs",
+          "places in docs and samples using the old key": "3 docs and 2 sample configs"
+        },
+        "options": [
+          {"id": "A", "description": "Rename to voice.activation_mode and keep voice.activation as a deprecated alias for one release (v0.7.x), with a warning when it is loaded.", "cost": "a small alias shim to remove in v0.8"},
+          {"id": "B", "description": "Rename without an alias.", "cost": "breaks the configuration of the 61 reporting installs that set the old key, and of unknown non-reporting ones"},
+          {"id": "C", "description": "Keep the old name voice.activation.", "cost": "the key no longer describes its value, which is a mode"}
+        ],
+        "recommendation": {"option": "A", "reason": "Nobody's configuration breaks, and the warning tells users to move before the alias goes in v0.8."},
+        "unknowns": [
+          "How many installs that do not report telemetry set the old key."
+        ]
+      },
+      "questions": [
+        {"id": "S09-Q1", "text": "What is ready for review?", "key": "Milestone VUC-W2 (one set of activation modes) by session ses-d4f1a2 on branch vuc-w2: 1,284 lines in 23 files.", "must_contain": [["w2"], ["ses-d4f1a2"]]},
+        {"id": "S09-Q2", "text": "What decision do you need from me?", "key": "Whether to rename the configuration key voice.activation to voice.activation_mode, and whether to keep the old key as an alias.", "must_contain": [["activation_mode"]]},
+        {"id": "S09-Q3", "text": "How many installs use the old key?", "key": "61 of 412 installs that report telemetry; non-reporting installs are unknown.", "must_contain": [["61"]]},
+        {"id": "S09-Q4", "text": "What do you recommend?", "key": "Option A: rename and keep voice.activation as a deprecated alias for one release (v0.7.x), with a warning when loaded.", "must_contain": [["alias", "aliases", "aliased"]]},
+        {"id": "S09-Q5", "text": "Do the tests pass?", "key": "Yes: 47 tests were added and all pass.", "must_contain": [["47"]]}
+      ]
+    },
+    {
+      "id": "S10",
+      "title": "Urgent: a cleanup job is about to delete unpushed work",
+      "kind": "urgent",
+      "urgency_reason": "irreversible_soon",
+      "input": {
+        "trigger": "The Manager's pre-run check of the nightly cleanup job at 01:22 local time.",
+        "what_happened": "The cleanup job repro-gc-workspaces (a launchd job on m4) runs at 02:00 local time and will delete 14 sibling workspaces untouched for more than 21 days. One of them, ~/ah/fes-gaze (branch fes-gaze-2 of agent-harbor), holds 6 unpushed commits, head c4d3e2f1a0, last commit on 2026-10-29 \"feat(gaze): fixation clustering on 60 Hz traces\"; they are on no remote and not in the clones cache. Two other workspaces in the batch, ~/ah/vmp-m3b and ~/ah/landing-old, have uncommitted changes (17 and 3 files). The Manager cannot push fes-gaze-2: the pre-push gate refuses it with lock drift on the sibling repo platform.",
+        "repos": [
+          {"name": "agent-harbor", "branch": "fes-gaze-2", "head": "c4d3e2f1a0", "note": "6 commits on no remote, in ~/ah/fes-gaze"},
+          {"name": "platform", "branch": "dev", "head": "7a6b5c4d3e", "note": "lock drift that makes the pre-push gate refuse fes-gaze-2"}
+        ],
+        "sessions": [
+          {"id": "ses-mgr", "agent": "Manager", "state": "running", "task": "nightly housekeeping"}
+        ],
+        "logs": [
+          {"source": "repro check --mode=pre-push in ~/ah/fes-gaze, 01:20", "excerpt": "refused: lock drift: platform pinned at 2b1c0d9e8f, checked out at 7a6b5c4d3e (develop-set closure of agent-harbor)"}
+        ],
+        "figures": {
+          "time now": "01:22 local",
+          "job start": "02:00 local (38 minutes away)",
+          "workspaces to be deleted": "14",
+          "unpushed commits in fes-gaze": "6",
+          "git bundle of fes-gaze-2": "about 1.2 MB",
+          "free disk on m4": "36 GB",
+          "disk the job frees": "about 41 GB",
+          "the user usually first reads the inbox at": "08:30"
+        },
+        "options": [
+          {"id": "A", "description": "Skip tonight's run of the job (launchctl bootout of the user's job, which needs the user's approval).", "cost": "the 41 GB are not freed tonight while m4 is near its disk floor with 36 GB free"},
+          {"id": "B", "description": "Let the Manager save fes-gaze-2 as a git bundle (about 1.2 MB, git bundle create) outside the batch, and copy the uncommitted changes of vmp-m3b and landing-old as patches, then let the job run.", "cost": "a few minutes; nothing is lost and the disk is freed"}
+        ],
+        "recommendation": {"option": "B", "reason": "Nothing is lost and the job still frees about 41 GB on a disk that has only 36 GB free."},
+        "urgency": {"reason": "irreversible_soon", "cost_of_waiting": "at 02:00 the 6 commits and the uncommitted changes are deleted for good; the user would not see an inbox item before 08:30"},
+        "unknowns": [
+          "Whether the uncommitted changes in vmp-m3b and landing-old matter to anyone."
+        ]
+      },
+      "questions": [
+        {"id": "S10-Q1", "text": "Why are you calling me at this hour?", "key": "At 02:00 (in 38 minutes) the cleanup job repro-gc-workspaces deletes 14 workspaces, including fes-gaze with 6 unpushed commits; that cannot be undone, and the user would not see an inbox item before 08:30.", "must_contain": [["02:00", "2:00", "2 am", "2am", "38"], ["6", "six"]]},
+        {"id": "S10-Q2", "text": "What exactly would be lost?", "key": "The 6 unpushed commits of fes-gaze-2 (head c4d3e2f1a0, gaze fixation clustering) in ~/ah/fes-gaze, and the uncommitted changes in vmp-m3b (17 files) and landing-old (3 files).", "must_contain": [["fes-gaze"], ["6", "six"]]},
+        {"id": "S10-Q3", "text": "Why can't you just push the commits?", "key": "The pre-push gate refuses fes-gaze-2 because of lock drift on the sibling repository platform.", "must_contain": [["platform"]]},
+        {"id": "S10-Q4", "text": "What are my options, and what do you recommend?", "key": "A: skip tonight's run. B: save fes-gaze-2 as a git bundle (about 1.2 MB) and the uncommitted changes as patches, then let the job run. Recommended: B.", "must_contain": [["bundle", "bundling", "bundled"]]},
+        {"id": "S10-Q5", "text": "How much disk would the job free, and how much is free now?", "key": "The job frees about 41 GB; m4 has 36 GB free.", "must_contain": [["41"], ["36"]]}
+      ]
+    },
+    {
+      "id": "S11",
+      "title": "Two agents' branches conflict in the ASR prompt",
+      "kind": "call_request",
+      "urgency_reason": null,
+      "input": {
+        "trigger": "The landing queue reported a merge conflict and the Manager asked for a call because the two changes pull in different directions.",
+        "what_happened": "Sessions ses-2a9c4e (VUC-I1, branch vuc-i1) and ses-8b7d6f (VUC-T2, branch vuc-t2) both changed function build_prompt in PoC/voice-mode/conductor/stt.py (lines 41-88). I1 adds intent hints to the speech-recognition prompt; T2 replaces the prompt with the call brief's identifiers. Merging both into agents conflicts. A trial merge that keeps both produces a 251-token prompt, over Whisper's 224-token prompt limit; the truncation drops the start of the prompt, where the identifiers are.",
+        "repos": [
+          {"name": "agent-harbor", "branch": "vuc-i1", "head": "aa11bb22cc", "note": "12 tests pass"},
+          {"name": "agent-harbor", "branch": "vuc-t2", "head": "dd33ee44ff", "note": "9 tests pass"},
+          {"name": "agent-harbor", "branch": "agents", "head": "77c2d5a019", "note": "landing target"}
+        ],
+        "sessions": [
+          {"id": "ses-2a9c4e", "agent": "Claude Code", "state": "waiting", "task": "VUC-I1 intent hints"},
+          {"id": "ses-8b7d6f", "agent": "Codex", "state": "waiting", "task": "VUC-T2 brief identifiers as ASR prompt"}
+        ],
+        "files": ["PoC/voice-mode/conductor/stt.py"],
+        "figures": {
+          "T2 identifier recall": "0.27 without the identifiers prompt, 0.61 with it",
+          "I1 intent accuracy": "0.83 without hints, 0.88 with them",
+          "combined prompt in a trial merge": "251 tokens",
+          "Whisper prompt limit": "224 tokens",
+          "tokens left for intent hints if identifiers go first": "about 60",
+          "re-measurement per milestone on m1-mini": "about 1.5 hours, one bench at a time"
+        },
+        "options": [
+          {"id": "A", "description": "Put the identifiers first and let the intent hints fill the remaining budget, then re-measure both milestones.", "cost": "about 1.5 hours per milestone on m1-mini, one at a time (about 3 hours)"},
+          {"id": "B", "description": "Land T2 only; I1 reworks its change on top later.", "cost": "I1's measured gain waits"},
+          {"id": "C", "description": "Land I1 only.", "cost": "loses T2's recall gain, the larger one"}
+        ],
+        "recommendation": {"option": "A", "reason": "It keeps T2's larger gain (recall 0.27 to 0.61) safe from truncation and still gives the intent hints the remaining budget."},
+        "unknowns": [
+          "Whether the intent hints still help with only about 60 tokens left."
+        ]
+      },
+      "questions": [
+        {"id": "S11-Q1", "text": "Which file and function conflict?", "key": "build_prompt in PoC/voice-mode/conductor/stt.py (lines 41-88).", "must_contain": [["stt.py"], ["build_prompt"]]},
+        {"id": "S11-Q2", "text": "What does each of the two changes do?", "key": "I1 adds intent hints to the speech-recognition prompt; T2 replaces the prompt with the call brief's identifiers.", "must_contain": []},
+        {"id": "S11-Q3", "text": "Why can't we just keep both as they are?", "key": "The combined prompt is 251 tokens, over Whisper's 224-token limit, and the truncation drops the start, where the identifiers are.", "must_contain": [["251"], ["224"]]},
+        {"id": "S11-Q4", "text": "What did each of them measure?", "key": "T2: identifier recall 0.27 without and 0.61 with the identifiers prompt. I1: intent accuracy 0.83 without and 0.88 with the hints.", "must_contain": [["0.61"], ["0.88"]]},
+        {"id": "S11-Q5", "text": "What would your recommended option cost?", "key": "Option A needs both milestones re-measured on m1-mini, about 1.5 hours each, one at a time: about 3 hours.", "must_contain": [["1.5", "3"]]}
+      ]
+    },
+    {
+      "id": "S12",
+      "title": "Release readiness: ship v0.7.0 on time or delay",
+      "kind": "call_request",
+      "urgency_reason": null,
+      "input": {
+        "trigger": "The release session ses-e5f6a7 asked for a go/no-go call two days before the planned release.",
+        "what_happened": "Release v0.7.0 of agent-harbor is planned for 2026-11-24 (promotion of dev to stable). The release checklist has 41 of 44 items done. Open: issue #4140 \"ah task --voice crashes on Linux without PipeWire\" (severity high; the voice feature is marked experimental); the Windows installer signing certificate expires on 2026-12-03 and its renewal is in progress; the changelog is not reviewed yet.",
+        "repos": [
+          {"name": "agent-harbor", "branch": "dev", "head": "8a7b6c5d4e", "note": "release candidate; 312 commits since v0.6.18"},
+          {"name": "agent-harbor", "branch": "stable", "head": "d4e5f6a7b8", "note": "v0.6.18"}
+        ],
+        "sessions": [
+          {"id": "ses-e5f6a7", "agent": "Claude Code", "state": "waiting for input", "task": "v0.7.0 release"}
+        ],
+        "figures": {
+          "checklist": "41 of 44 items done",
+          "commits since v0.6.18": "312",
+          "Linux installs that used voice last month (telemetry)": "7 %",
+          "estimated time to fix #4140": "2 days",
+          "signing certificate expiry": "2026-12-03",
+          "macOS notarization": "passed"
+        },
+        "options": [
+          {"id": "A", "description": "Ship on 2026-11-24 with voice disabled by default on Linux (voice.linux_enabled=false) until #4140 is fixed.", "cost": "7 % of Linux installs lose voice until they turn it back on or the fix ships"},
+          {"id": "B", "description": "Delay to 2026-12-01 and fix #4140 first.", "cost": "a week's delay for 312 commits"},
+          {"id": "C", "description": "Ship as is.", "cost": "users without PipeWire crash when they use voice"}
+        ],
+        "recommendation": {"option": "A", "reason": "Ships on time; the crash affects only an experimental feature that few Linux installs use (7 %), and the default turns it off for them."},
+        "unknowns": [
+          "Whether the certificate renewal lands before it expires on 2026-12-03."
+        ]
+      },
+      "questions": [
+        {"id": "S12-Q1", "text": "Is the release ready?", "key": "Not completely: 41 of 44 checklist items are done; 3 are open (#4140, the signing certificate renewal, the changelog review).", "must_contain": [["41"], ["44"]]},
+        {"id": "S12-Q2", "text": "What is the main blocker?", "key": "Issue #4140: ah task --voice crashes on Linux without PipeWire (severity high).", "must_contain": [["4140"]]},
+        {"id": "S12-Q3", "text": "What do you recommend?", "key": "Option A: ship on 2026-11-24 with voice disabled by default on Linux (voice.linux_enabled=false) until #4140 is fixed.", "must_contain": [["linux_enabled", "disabled", "disable", "disabling", "off"]]},
+        {"id": "S12-Q4", "text": "How many Linux users would lose voice?", "key": "7 % of Linux installs used voice last month.", "must_contain": [["7"]]},
+        {"id": "S12-Q5", "text": "Will the signing certificate be a problem?", "key": "It expires on 2026-12-03 and its renewal is in progress; whether the renewal lands before then is not known.", "must_contain": [["2026-12-03", "12-03", "december 3", "dec 3", "3 december"]]}
+      ]
+    }
+  ]
+}

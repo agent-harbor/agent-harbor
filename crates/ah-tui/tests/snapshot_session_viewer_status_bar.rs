@@ -139,30 +139,24 @@ const NARROW_WIDTH: u16 = 60;
 const NARROW_HEIGHT: u16 = 24;
 
 /// Give `vm` the live recorder's native status row as
-/// `SwitchableSession::for_live_recording` sets it up: the leader caption in
-/// its three forms (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5) and no
-/// switch affordance (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4), even
-/// though the session has a native view to switch from.
+/// `SwitchableSession::for_live_recording` sets it up: the shortcut widgets
+/// by their post-leader keys and the leader caption, with no switch
+/// affordance (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5,
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4, SVSB-AREQ14).
 fn set_live_recorder_row(vm: &mut SessionViewerViewModel) {
     let keymap = ah_tui::settings::Settings::default().keymap();
     vm.show_switch_affordance = true;
-    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(Some("F4"));
+    // The switch is named by its post-leader key but left out of the row
+    // (SVSB-AREQ4).
+    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(Some("t"));
+    vm.switch_hidden_in_row = true;
     vm.switch_affordance_short = ah_tui::switchable::switch_label_to_activity_short();
-    vm.live_status = Some(LiveStatusRow {
-        leader_caption: ah_tui::live_keys::leader_caption(
-            &keymap,
-            ah_tui::live_keys::LeaderForm::Plain,
-        ),
-        leader_caption_short: ah_tui::live_keys::leader_caption_short(
-            &keymap,
-            ah_tui::live_keys::LeaderForm::Plain,
-        ),
-        leader_key: ah_tui::live_keys::leader_caption_key(
-            &keymap,
-            ah_tui::live_keys::LeaderForm::Plain,
-        ),
-        ..LiveStatusRow::default()
-    });
+    vm.live_status = Some(LiveStatusRow::default());
+    vm.status_shortcuts = ah_tui::live_keys::live_status_shortcuts(
+        &keymap,
+        ah_tui::live_keys::LeaderForm::Plain,
+        None,
+    );
 }
 
 /// A live recording at 60 columns with the live recorder's status row and
@@ -183,19 +177,21 @@ fn narrow_live_recording() -> Buffer {
 }
 
 /// At 60 columns the row keeps the leader caption at its right edge in its
-/// short form (LRK-AREQ5), shows no switch affordance (SVSB-AREQ4), and
-/// switches the health group to its compact labels instead of cutting a word
-/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
+/// compact form (LRK-AREQ5) while All shortcuts, a leader command, is shown;
+/// New conversation (tier 3) has dropped, and the health group takes its
+/// compact labels instead of cutting a word
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow",
+/// SVSB-AREQ14).
 #[test]
 fn session_viewer_status_bar_at_60_columns_degrades_by_whole_segments() {
     let row = status_row(&narrow_live_recording());
     let words = row.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
-        words, "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB Ctrl+6 AH commands",
-        "compact health labels and the short caption, no switch affordance"
+        words, "? All shortcuts 3 halts \u{2022} 5 changes Ctrl+6 \u{2026}",
+        "All shortcuts, compact health labels and the compact caption; no switch (SVSB-AREQ4)"
     );
     assert!(
-        row.ends_with("Ctrl+6 AH commands"),
+        row.ends_with("Ctrl+6 \u{2026}"),
         "the leader caption stays docked at the right edge: {row:?}"
     );
 }
@@ -238,18 +234,18 @@ fn session_viewer_exit_confirmation_keeps_its_prompt_whole_on_a_narrow_row() {
     let cases: &[(u16, &str)] = &[
         (
             100,
-            "\u{26E8} 3 halts prevented \u{2022} \u{25F3} 5 changes recorded \u{00B7} 412 MB \
+            "3 halts prevented \u{2022} 5 changes recorded \u{00B7} 412 MB \
              \u{2022} Press Esc again to quit",
         ),
         (
             60,
-            "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB \u{2022} Press Esc again to quit",
+            "3 halts \u{2022} 5 changes \u{00B7} 412 MB \u{2022} Press Esc again to quit",
         ),
         (
-            40,
-            "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{2022} Press Esc again to quit",
+            51,
+            "3 halts \u{2022} 5 changes \u{2022} Press Esc again to quit",
         ),
-        (34, "\u{26E8} 3 \u{2022} Press Esc again to quit"),
+        (38, "3 halts \u{2022} Press Esc again to quit"),
         (28, "Press Esc again to quit"),
         (24, "Press Esc again to quit"),
     ];

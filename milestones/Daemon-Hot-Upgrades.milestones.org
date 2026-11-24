@@ -538,11 +538,11 @@
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
       file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
     - test_name: e2e_docker_upgrade_strategy_requires_rolling_replacement
-      description: Proves Docker deployments do not advertise in-place daemon hot upgrade without host-side runners.
+      description: Proved Docker deployments did not advertise in-place daemon hot upgrade without host-side runners. Removed on 2026-11-21 with the end-user Docker image (specs/Packaging.md, "Discontinued: the Docker image"; BPP-M2o in milestones/2026-11-02-Background-Process-Packaging.milestones.org).
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
       file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
-    - test_name: e2e_portable_and_appimage_side_by_side_upgrade
-      description: Proves portable/AppImage upgrades require side-by-side paths or report that overwriting live paths voids the guarantee.
+    - test_name: e2e_portable_side_by_side_upgrade
+      description: Proves portable tarball upgrades require side-by-side paths or report that overwriting live paths voids the guarantee. Renamed from e2e_portable_and_appimage_side_by_side_upgrade on 2026-11-18, when its AppImage half was retired with the Linux AppImage activation channel (BPP-M2n in milestones/2026-11-02-Background-Process-Packaging.milestones.org).
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
       file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
 

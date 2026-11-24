@@ -1,0 +1,107 @@
+<!doctype html>
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+Feedback-kit template: a confirmation with a diff and a diagram
+(specs/Agent-Feedback.md § The feedback kit). What will change (the diff,
+previews/diff/index.html), what it touches (assets/dependencies.svg), the
+risk in a callout, and two answers: each button submits its own name and
+value with the fields, typed (data-ah-type="boolean").
+The same diff and diagram can instead be the attachments of a
+`confirmation` request; use this page when the answer needs conditions.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' 'unsafe-inline' data: blob: https:; connect-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'"
+    />
+    <title>Run migration 0042?</title>
+    <link rel="stylesheet" href="/api/v1/feedback-kit.css" />
+    <script src="/api/v1/feedback-client.js"></script>
+    <style>
+      /* The 960 x 640 diff page drawn at the card's width. */
+      .preview {
+        position: relative;
+        overflow: hidden;
+        aspect-ratio: 3 / 2;
+      }
+      .preview iframe {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 960px;
+        max-width: none;
+        height: 640px;
+        border: 0;
+        transform-origin: 0 0;
+      }
+    </style>
+  </head>
+  <body>
+    <form class="ah-stack">
+      <div>
+        <h2 data-ah-title>Run migration 0042 (token families) on staging?</h2>
+        <p class="ah-muted">
+          It adds a table, backfills one column on 1.2 M rows and changes how a reused refresh token
+          is handled.
+        </p>
+      </div>
+
+      <div class="ah-callout ah-warning">
+        <b>The backfill locks <code>refresh_tokens</code> for about 40 s.</b> Sign-ins wait; nothing
+        fails.
+      </div>
+
+      <div class="ah-grid" style="--ah-grid-min: 320px">
+        <figure class="ah-card">
+          <div class="preview">
+            <iframe src="previews/diff/index.html" title="The diff"></iframe>
+          </div>
+          <figcaption>The diff: the new table and the reuse check.</figcaption>
+        </figure>
+        <figure class="ah-card">
+          <img src="assets/dependencies.svg" alt="What depends on the new table" />
+          <figcaption>What depends on the new table (new: dashed).</figcaption>
+        </figure>
+      </div>
+
+      <fieldset>
+        <legend>Conditions</legend>
+        <label><input type="checkbox" name="offPeak" checked /> Only outside 09:00–18:00 UTC</label>
+        <label
+          ><input type="checkbox" name="snapshotFirst" checked /> Snapshot the table first</label
+        >
+      </fieldset>
+
+      <div class="ah-actions">
+        <button
+          type="button"
+          class="ah-danger"
+          name="approved"
+          value="false"
+          data-ah-type="boolean"
+          data-ah-submit
+          data-ah-secondary
+        >
+          Don't run it
+        </button>
+        <button type="submit" name="approved" value="true" data-ah-type="boolean" data-ah-submit>
+          Run on staging
+        </button>
+      </div>
+    </form>
+    <script>
+      function fit() {
+        document.querySelectorAll('.preview').forEach(function (box) {
+          box.firstElementChild.style.transform = 'scale(' + box.clientWidth / 960 + ')';
+        });
+      }
+      window.addEventListener('resize', fit);
+      fit();
+    </script>
+  </body>
+</html>

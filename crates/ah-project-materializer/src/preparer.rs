@@ -483,6 +483,36 @@ impl ProjectMaterializerPreparer {
                 ),
             });
         }
+        if let Some(planned) = &plan.path_selection {
+            // The build inputs name directories a sparse working tree is
+            // restricted to: each must be a path inside the repository,
+            // listed once, and not already covered by a prefix.
+            let inside = |path: &str, prefix: &str| {
+                let prefix = prefix.strip_suffix('/').unwrap_or(prefix);
+                path == prefix || path.starts_with(&format!("{prefix}/"))
+            };
+            let sorted_unique = planned.inputs.windows(2).all(|pair| pair[0] < pair[1]);
+            let bad: Vec<&String> = planned
+                .inputs
+                .iter()
+                .filter(|input| {
+                    crate::validate::classify_path(input).is_err()
+                        || input.ends_with('/')
+                        || planned.prefixes.iter().any(|prefix| inside(input, prefix))
+                })
+                .collect();
+            if !sorted_unique || !bad.is_empty() {
+                return Err(Error::MalformedResponse {
+                    operation: Operation::Plan,
+                    reason: format!(
+                        "the plan's path selection reports build inputs {:?} that are not \
+                         sorted, unique paths inside the repository outside every prefix \
+                         (offending: {bad:?})",
+                        planned.inputs
+                    ),
+                });
+            }
+        }
         Ok(Planned {
             plan,
             isolation: invoked.isolation.unwrap_or(Isolation::Unconfined),

@@ -84,6 +84,48 @@ agent, and through Agent Harbor's ACP server the adapter and Claude Code,
 inherit the brain's environment and need no talker key. The export records the talker (`cloud`) and
 the cases it ran (`cases`: --variants × --utts), and check_brain_results.py
 --cloud gemini --variants ... checks exactly those.
+
+With --browser SERVICE (VMP-M11: the brain's answer spoken on the browser
+paths, ChatGPT and Grok, Q11, decided 2026-11-18 by Zahary Karadjov:
+Gemini in the browser is recorded as not measurable, so it has no browser
+path here; browser_brain.py has the details) the talker is the
+provider's web voice mode, driven by the browser voice backend as
+browser_bench.py drives it (the question's WAV through Chromium's fake
+microphone, the reply from the in-page output tap; a provider's run needs
+--browser-profile or --profile-dir, and --chrome for the installed Google
+Chrome), and the bench plays the conductor's part for the brain: it asks the
+brain at the true end of speech with the question's words (this path has no
+speech recognition of ours), and types the brain's note, in the conductor's
+template, into the same voice conversation through the side channel once
+the page's reply has been quiet for the conductor's grace. Each run declares
+the browser talker (`config.path` "browser-SERVICE", guard.BROWSER_TALKERS)
+and records guard.cloud_talker() in place of a talker host, and its run is
+judged by browser_brain.browser_reasons too (the browser's isolation and
+login, as browser_bench.py's, and the note's delivery). Only the variants
+that ask the brain at once (early, early-facts) apply. --browser local-test
+is the local voice test page: functional runs that check the pipeline, not
+a measurement. check_brain_results.py --browser SERVICE checks the export.
+
+Every export also tabulates the brain's answer spoken (`spoken`, from each
+run's utterance: the first audible reply, `audible_playback`, and the note's
+reply audible, `note_audible`, seconds from the true end of speech): on the
+gpu and cloud paths from the conductor's report, on a browser path from the
+page.
+
+--max-load L (m1-mini mode only; as browser_bench.py's, the operator's
+decision of 2026-11-17 by Zahary Karadjov, "load at most 16") starts a run
+only once m1-mini's 1-minute load is at most L, and rejects a run whose
+recorded load before it is above L; the export records it and the checker
+re-applies it.
+
+With --browser the conversations are paced like a person's (the operator's
+approval of the browser runs, 2026-11-18, Zahary Karadjov): before every
+conversation after the stamp's first, the bench waits a uniformly random
+number of seconds in --pace MIN-MAX (default PROVIDER_PACE for chatgpt and
+grok, 0-0 for local-test), and only then the load guard's wait for a ready
+host. A bench resumed on the same --stamp pauses before its own first
+conversation too, as the stamp has earlier ones. The export records the
+range (`pace`) and each run's pause (`paused_s`).
 """
 
 # cspell:ignore utts getloadavg ncpu
@@ -91,6 +133,7 @@ the cases it ran (`cases`: --variants × --utts), and check_brain_results.py
 import argparse
 import json
 import os
+import random
 import signal
 import statistics
 import subprocess
@@ -109,6 +152,7 @@ sys.path.insert(0, str(HERE.parent / "brain"))
 sys.path.insert(0, str(bench.CONDUCTOR))
 from brain import head_branch, turn_refusal, usage_limit  # noqa: E402,F401  (the brain's reading of a branch and of a refusal)
 from transcripts import normalize  # noqa: E402
+import browser_brain  # noqa: E402  (after the conductor and brain paths: it reads both)
 SCHEMA = "voice-poc.latency.brain.v1"
 
 # Questions that need the workspace (the brain must read it to answer).
@@ -330,8 +374,19 @@ def limit_reason(limit):
 
 
 def talker_of(args):
-    """The conductor's --talker: the cloud talker's spec with --cloud (guard.CLOUD_TALKERS), else --gpu-talker."""
+    """The talker: the browser talker's spec with --browser (guard.BROWSER_TALKERS),
+    the cloud talker's with --cloud (guard.CLOUD_TALKERS; the conductor's --talker),
+    else --gpu-talker."""
+    browser = getattr(args, "browser", None)
+    if browser:
+        return browser_brain.talker_spec(browser)
     return getattr(args, "cloud", None) or args.gpu_talker
+
+
+def remote_of(args):
+    """The talker's spec when it has no host of ours (guard.REMOTE_TALKERS), else None."""
+    talker = talker_of(args)
+    return talker if talker in guard.REMOTE_TALKERS else None
 
 
 def conductor_argv(early, utt, report, brain_url, args):
@@ -344,7 +399,43 @@ def conductor_argv(early, utt, report, brain_url, args):
     return argv
 
 
-def run_one(name, variant, utt, k, args, env, threshold, ready):
+# --pace's default for a provider's web voice mode, seconds between conversations.
+PROVIDER_PACE = (60.0, 180.0)
+
+
+def parse_pace(text):
+    """--pace MIN-MAX as (min, max) seconds; raises ValueError."""
+    lo, sep, hi = (text or "").partition("-")
+    if not sep:
+        raise ValueError(f"--pace {text!r}: expected MIN-MAX seconds, e.g. 60-180")
+    lo, hi = float(lo), float(hi)
+    if lo < 0 or hi < lo:
+        raise ValueError(f"--pace {text!r}: need 0 <= MIN <= MAX")
+    return lo, hi
+
+
+def pace_of(args):
+    """The pause range of a --browser bench: --pace when given, else
+    PROVIDER_PACE for a provider and (0, 0) for the local test page; None
+    without --browser."""
+    browser = getattr(args, "browser", None)
+    if not browser:
+        return None
+    if getattr(args, "pace", None):
+        return parse_pace(args.pace)
+    return (0.0, 0.0) if browser == "local-test" else PROVIDER_PACE
+
+
+def pause(pace, sleep=None):
+    """Wait a uniformly random number of seconds in `pace`; returns it."""
+    secs = round(random.uniform(*pace), 1)
+    if secs > 0:
+        print(f"  pacing: {secs:.1f} s before the next conversation", flush=True)
+        (sleep or time.sleep)(secs)
+    return secs
+
+
+def run_one(name, variant, utt, k, args, env, threshold, ready, paused=None):
     """One brain + conductor run; writes runs/<name>.json (the conductor's
     report with the brain's trace and the bench record) and returns it."""
     out_dir = args.out / "runs"
@@ -354,10 +445,12 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
     before, server_before, health_before = ready
     record = {"name": name, "variant": variant, "utt": utt, "repeat": k, "load_before": before,
               "server_before": server_before, "talker_health_before": health_before, "rc": None,
-              "expected": expected_answer(utt, args.workspace), "brain_agent_argv": brain_agent_argv(args)}
-    cloud = getattr(args, "cloud", None)
+              "expected": expected_answer(utt, args.workspace), "brain_agent_argv": brain_agent_argv(args),
+              "paused_s": paused}
+    cloud = remote_of(args)
+    browser = getattr(args, "browser", None)
     if cloud:
-        # The run declares its cloud talker, so guard judges it as one (guard.cloud_spec_of).
+        # The run declares its cloud or browser talker, so guard judges it as one (guard.cloud_spec_of).
         record["config"] = {"path": cloud}
     trace = []
     warm_limit = None
@@ -383,13 +476,18 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
             proc = None
     if proc is not None:
         try:
-            with open(out_dir / f"{name}.log", "w") as f:
-                try:
-                    record["rc"] = subprocess.run(
-                        [args.python, *conductor_argv(early, utt, report, url, args)], cwd=bench.CONDUCTOR,
-                        stdout=f, stderr=subprocess.STDOUT, env=env, timeout=args.max_wait + 180).returncode
-                except subprocess.TimeoutExpired:
-                    record["rc"] = "timeout"
+            if browser:
+                # The browser's page is the talker and this bench the conductor (browser_brain).
+                record["rc"] = browser_brain.run_turn(args, name, UTTERANCES[utt], wav_of(utt), url, report,
+                                                      brain_env())
+            else:
+                with open(out_dir / f"{name}.log", "w") as f:
+                    try:
+                        record["rc"] = subprocess.run(
+                            [args.python, *conductor_argv(early, utt, report, url, args)], cwd=bench.CONDUCTOR,
+                            stdout=f, stderr=subprocess.STDOUT, env=env, timeout=args.max_wait + 180).returncode
+                    except subprocess.TimeoutExpired:
+                        record["rc"] = "timeout"
             time.sleep(1.0)  # the last telemetry batch (exported every 0.25 s)
             try:
                 trace = fetch_trace(url) or []
@@ -411,11 +509,22 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
                        else run_limit(trace, data.get("brain_requests")))
     record["rejected"] = ([limit_reason(warm_limit)] if warm_limit else []) + (
         threshold.run_reasons(record, data.get("meta")) + measurement_reasons(data, trace, early, record["expected"]))
+    if browser and not warm_limit:
+        record["rejected"] += browser_brain.browser_reasons(data, browser)
+    record["rejected"] += max_load_reasons(record, getattr(args, "max_load", None))
     record["accepted"] = not record["rejected"]
     data["brain_trace"] = trace
     data["bench"] = record
     report.write_text(json.dumps(data, indent=1, default=str))
     return report, data
+
+
+def max_load_reasons(record, max_load):
+    """--max-load: a run whose conductor host's 1-minute load before it is above the limit."""
+    before = ((record.get("load_before") or {}).get("loadavg") or [None])[0]
+    if max_load is not None and isinstance(before, (int, float)) and before > max_load:
+        return [f"conductor host load before {before:.2f} > --max-load {max_load:g}"]
+    return []
 
 
 def measurement_reasons(data, trace, early, expected):
@@ -508,6 +617,13 @@ def accepted_runs(out, stamp):
     return found
 
 
+def stamp_conversations(out, stamp):
+    """How many conversations of `stamp` the cache holds: its runs and its
+    rejected attempts, the records export reads (and check_brain_results'
+    check_pace orders), whether a run was accepted or not."""
+    return sum(1 for d in (out / "runs", out / "runs" / "rejected") for _ in d.glob(f"{stamp}-brain-*.json"))
+
+
 def last_attempt(out, name):
     rejected = out / "runs" / "rejected"
     return max((int(p.stem.rsplit("-a", 1)[1]) for p in rejected.glob(f"{name}-a*.json")), default=0)
@@ -539,8 +655,8 @@ def bench_runs(args):
                HF_HUB_DISABLE_TELEMETRY="1", PYTHONUNBUFFERED="1")
     threshold = threshold_of(args)
     talker = talker_of(args)
-    if talker in guard.CLOUD_TALKERS:
-        # A cloud talker is not probed (no host or /health of ours); it needs its key.
+    if talker in guard.REMOTE_TALKERS:
+        # A cloud or browser talker is not probed (no host or /health of ours); Gemini needs its key.
         if talker == "gemini" and not (os.environ.get("GEMINI_API_KEY") or "").strip():
             raise SystemExit("--cloud gemini needs the Gemini key in the environment: run the bench under "
                              "../keys/with-gemini-key -- (../keys/README.md)")
@@ -548,18 +664,25 @@ def bench_runs(args):
         bench.wait_for_talker(talker)
     done = accepted_runs(args.out, args.stamp)
     everyday = isinstance(threshold, guard.EverydayThreshold)
+    pace = pace_of(args)
+    # Resumed on the same --stamp (after exit 5, or any rerun), the bench
+    # continues the stamp's export: its first conversation is paced too.
+    conversations = stamp_conversations(args.out, args.stamp)
     for variant, utt, k in plan(args.repeat, cases_of(args), alternate=everyday):
         name = run_name(args.stamp, variant, utt, k)
         if name in done:
             continue
         for attempt in range(last_attempt(args.out, name) + 1, last_attempt(args.out, name) + args.attempts + 1):
+            # Paced like a person: a pause before every conversation after the stamp's first, then the load guard.
+            paused = None if pace is None else (pause(pace) if conversations else 0.0)
+            conversations += 1
             try:
                 ready = bench.wait_until_idle(args, talker, threshold)
             except bench.HostsBusy as e:
                 print(f"BLOCKED: {e}", flush=True)
                 return 3
             print(f"{name} (attempt {attempt}): load {ready[0]['loadavg'][0]:.2f}", flush=True)
-            report, data = run_one(name, variant, utt, k, args, env, threshold, ready)
+            report, data = run_one(name, variant, utt, k, args, env, threshold, ready, paused)
             m = measure(data, data["brain_trace"], data["bench"]["expected"]) or {}
             limit = data["bench"].get("limit")
             if limit:
@@ -658,18 +781,66 @@ def summary(runs):
     return out
 
 
+def spoken_summary(runs):
+    """Per case: the brain's answer spoken (SP8, specs/Voice-Backend-System.md
+    "Benchmark Harness"), from each run's utterance (seconds from the true end
+    of speech): the first audible reply (`audible_playback`), when the note
+    was handed to the talker (`note_injected`) and when its reply was audible
+    (`note_audible`), medians, with the IQR and count of the runs that spoke
+    the note."""
+    out = []
+    for variant, utt in CASES:
+        rs = [r for r in runs if r["variant"] == variant and r["utt"] == utt]
+        if not rs:
+            continue
+
+        def vals(key):
+            fe = [((r.get("utterance") or {}).get("from_true_end") or {}).get(key) for r in rs]
+            return [v for v in fe if isinstance(v, (int, float))]
+
+        def med(values):
+            return round(statistics.median(values), 3) if values else None
+
+        note = vals("note_audible")
+        out.append({"variant": variant, "utt": utt, "runs": len(rs), "first_audible_median": med(vals("audible_playback")),
+                    "note_injected_median": med(vals("note_injected")), "note_audible_median": med(note),
+                    "note_audible_iqr": iqr(note), "spoken": len(note)})
+    return out
+
+
+def browser_path(service):
+    """What an export on a browser path records about how it was run (browser_brain)."""
+    return {"service": service, "talker": browser_brain.talker_spec(service), "kind": browser_brain.kind_of(service),
+            "question": "the question's words (UTTERANCES), sent to the brain at the true end of speech",
+            "note_template": browser_brain.NOTE_TEMPLATE, "note_grace_secs": browser_brain.NOTE_GRACE_SECS,
+            "ask_tolerance_secs": browser_brain.ASK_TOLERANCE_SECS}
+
+
+def spoken_rows(body):
+    """The markdown rows of the spoken table (check_brain_results.py looks for each)."""
+    rows = []
+    for s in body.get("spoken") or []:
+        q = s["note_audible_iqr"] or [None, None]
+        rows.append(f"| {s['variant']} | {s['utt']} | {s['spoken']}/{s['runs']} | {fmt(s['first_audible_median'])} | "
+                    f"{fmt(s['note_injected_median'])} | **{fmt(s['note_audible_median'])}** "
+                    f"({fmt(q[0])}–{fmt(q[1])}) |")
+    return rows
+
+
 def run_line(name, data):
     b = data["bench"]
     return {"name": name, "variant": b["variant"], "utt": b["utt"], "repeat": b["repeat"], "accepted": b["accepted"],
             "rejected": b["rejected"], "threshold": b["threshold"], "load_before": b["load_before"],
             "load_after": b["load_after"], "server_before": b["server_before"], "server_after": b["server_after"],
             "talker_health_before": b["talker_health_before"], "talker_recovery": b["talker_recovery"],
+            "paused_s": b.get("paused_s"),
             "talker_clients_max": data.get("meta", {}).get("talker_clients_max"),
             "feed_lag_max": data.get("meta", {}).get("feed_lag_max"), "rc": b["rc"],
             "brain_start_secs": b.get("brain_start_secs"), "expected": b["expected"],
             "brain_trace": data.get("brain_trace", []), "brain_requests": data.get("brain_requests", []),
             "utterance": (data.get("utterances") or [None])[0], "brain_agent_argv": b.get("brain_agent_argv"),
-            "config": b.get("config"), "measured": measure(data, data.get("brain_trace", []), b["expected"])}
+            "config": b.get("config"), "browser": data.get("browser"),
+            "measured": measure(data, data.get("brain_trace", []), b["expected"])}
 
 
 def export(args, stem):
@@ -696,8 +867,12 @@ def export(args, stem):
             "partials_secs": PARTIALS, "repeat": args.repeat, "threshold": threshold_of(args).as_dict(),
             "host_mode": bench.host_mode_of(threshold_of(args)),
             "load_control": control, "cloud": getattr(args, "cloud", None),
+            "browser": getattr(args, "browser", None), "max_load": getattr(args, "max_load", None),
+            "pace": list(pace_of(args)) if pace_of(args) is not None else None,
             "cases": [list(c) for c in cases_of(args)], **brain_route(args), "runs": runs, "rejected": rejected,
-            "summary": summary(runs)}
+            "summary": summary(runs), "spoken": spoken_summary(runs)}
+    if body["browser"]:
+        body["browser_path"] = browser_path(body["browser"])
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     stem.with_suffix(".json").write_text(json.dumps(body, indent=1, default=str) + "\n")
@@ -770,18 +945,48 @@ def markdown(body):
                   "guard.cloud_talker() in their place and the talker host's load column reads –. STT: "
                   "gpu-server-002, as with the gpu talker; its load is not recorded on this path.",
                   f"- Cases: {', '.join(f'{v}/{u}' for v, u in body.get('cases') or [])}."]
+    if body.get("browser"):
+        bp = body.get("browser_path") or browser_path(body["browser"])
+        lines += [f"- Talker: the {body['browser']} web voice mode in a browser (brain_bench.py --browser; "
+                  f"{guard.REMOTE_TALKERS.get(bp['talker'])}): the question's WAV through Chromium's fake microphone, "
+                  "the replies from the in-page output tap (browser_bench.py's backend); no talker host or client "
+                  "count of ours, so each run records guard.cloud_talker() in their place and the talker host's "
+                  "load column reads –. No speech recognition of ours on this path: the brain gets the question's "
+                  "own words at the true end of speech. The brain's note is typed into the same voice conversation "
+                  f"(the conductor's template, on one line) once the page's reply has been quiet for "
+                  f"{bp['note_grace_secs']} s (the conductor's grace).",
+                  f"- Cases: {', '.join(f'{v}/{u}' for v, u in body.get('cases') or [])}."]
+        if bp["kind"] == "functional":
+            lines.append("- **Functional, not a latency measurement**: the local voice test page answers after "
+                         "its own constant delays.")
+    if body.get("pace") is not None:
+        paused = [r["paused_s"] for r in body["runs"] if isinstance(r.get("paused_s"), (int, float))]
+        lines.append(f"- Pacing: before every conversation after the first, a random pause of "
+                     f"{body['pace'][0]:g}–{body['pace'][1]:g} s (`--pace`), then the load guard; the accepted runs' "
+                     f"pauses: {', '.join(f'{p:g}' for p in paused) or 'none'} s.")
+    if body.get("max_load") is not None:
+        lines.append(f"- Load limit: each run started with the conductor host's 1-minute load at most "
+                     f"{body['max_load']:g} (`--max-load`; the operator's decision of 2026-11-17 by Zahary "
+                     "Karadjov, \"load at most 16\").")
     if everyday:
         server = [r["server_before"]["loadavg"][0] for r in body["runs"] if (r.get("server_before") or {}).get("loadavg")]
+        if body.get("browser"):
+            # No talker host and no conductor feed (the browser plays its own fake microphone; guard).
+            talker_rules = ("load average and memory pressure before and after are recorded with no limit; the "
+                            "talker has no host of ours (guard.BROWSER_TALKERS). ")
+        else:
+            talker_rules = ("load average and memory pressure before and after, and its feed lag, are recorded with "
+                            "no limit; so is the talker host's load (gpu-server-002, decided 2026-11-07 by Zahary "
+                            "Karadjov), whose GPUs must be idle before a run; the talker client and recovery rules "
+                            "are guard.IdleThreshold's. ")
         lines += [f"- Conductor host {body['host']} (m1-mini everyday mode, guard.EverydayThreshold): every run's "
-                  "load average and memory pressure before and after, and its feed lag, are recorded with no limit; "
-                  "so is the talker host's load (gpu-server-002, decided 2026-11-07 by Zahary Karadjov), whose "
-                  "GPUs must be idle before a run; the talker client and recovery rules are guard.IdleThreshold's. "
-                  "Only runs that fail outright are discarded. Each question's variants ran back to back, the first "
-                  "rotating by repeat (brain_bench.plan).",
+                  + talker_rules + "Only runs that fail outright are discarded. Each question's variants ran back "
+                  "to back, the first rotating by repeat (brain_bench.plan).",
                   f"- Accepted runs: {len(body['runs'])}; rejected attempts: {len(body['rejected'])}. m1-mini 1-min "
                   f"load of the accepted runs (before and after): {fmt(min(loads) if loads else None)}–"
-                  f"{fmt(max(loads) if loads else None)}; gpu-server-002 before: "
-                  f"{fmt(min(server) if server else None)}–{fmt(max(server) if server else None)}."]
+                  f"{fmt(max(loads) if loads else None)}"
+                  + ("." if body.get("browser") else f"; gpu-server-002 before: "
+                     f"{fmt(min(server) if server else None)}–{fmt(max(server) if server else None)}.")]
     else:
         lines += [f"- Conductor host {body['host']}; every run's load before and after is in the JSON. Load limit: "
                   f"{th['load_fraction']} × logical CPUs (1-minute load average), memory pressure "
@@ -808,10 +1013,20 @@ def markdown(body):
               "| tools (calls) | hooks | other |",
               "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     lines += table_rows(body)
+    if body.get("spoken") is not None:
+        lines += ["", "## The brain's answer spoken, seconds from the true end of speech", "",
+                  "First audible reply = the talker's (or page's) reply to the question; note handed over = the "
+                  "brain's note given to the talker (on a browser path: handed to the side channel); note audible = the "
+                  "talker's reply carrying the note became audible (the first 20 ms window above RMS 300). "
+                  "Medians over the runs (note audible: over the runs that spoke the note, with its IQR).", "",
+                  "| variant | question | spoken | first audible reply | note handed over | note audible (IQR) |",
+                  "| --- | --- | --- | --- | --- | --- |"]
+        lines += spoken_rows(body)
     if everyday:
         lines += ["", "## Runs", "", "In the order they ran.", "",
                   "| run | m1-mini load before/after | memory pressure before/after | "
-                  f"{'talker host (cloud: none)' if body.get('cloud') else 'gpu-server-002'} load before/after "
+                  f"{'talker host (cloud: none)' if body.get('cloud') or body.get('browser') else 'gpu-server-002'} "
+                  "load before/after "
                   "| first useful | first note | sent | note |",
                   "| --- | --- | --- | --- | --- | --- | --- | --- |"]
         for r in sorted(body["runs"], key=lambda r: r["load_before"].get("at") or 0):
@@ -831,6 +1046,37 @@ def markdown(body):
                      f"{fmt(m['first_useful'])} | {fmt(m['first_note'])} | {fmt(m['sent'])} | "
                      f"{(m['note'] or '').replace('|', '/')[:90]} |")
     return "\n".join(lines)
+
+
+def browser_args_problem(args):
+    """Why the --browser, --cloud and --max-load options do not go together, or None."""
+    browser = getattr(args, "browser", None)
+    if browser and getattr(args, "cloud", None):
+        return "--browser and --cloud are exclusive: one talker"
+    if browser:
+        variants = (args.variants or ",".join(VARIANTS)).split(",") if not getattr(args, "list", False) else []
+        late = [v for v in variants if v in VARIANTS and not VARIANTS[v][0]]
+        if late:
+            return (f"--browser asks the brain at once (early variants only); not {', '.join(late)}: pass "
+                    "--variants early-facts (or early)")
+        if browser != "local-test" and not (args.browser_profile or args.profile_dir) and not args.summarize:
+            return "--browser-profile or --profile-dir is required for a provider (the operator's signed-in profile)"
+        if args.browser_profile and args.profile_dir:
+            return "--browser-profile and --profile-dir are exclusive"
+        if args.chrome and browser == "local-test":
+            return "--chrome is for provider runs (the local page keeps Playwright's defaults)"
+    elif args.browser_profile or args.profile_dir or args.chrome or getattr(args, "pace", None):
+        return "--browser-profile, --profile-dir, --chrome and --pace go with --browser"
+    if getattr(args, "pace", None):
+        try:
+            parse_pace(args.pace)
+        except ValueError as e:
+            return str(e)
+    if args.max_load is not None and args.host_mode != "m1-mini":
+        return "--max-load applies with --host-mode m1-mini (the m4 mode has guard.IdleThreshold's load limit)"
+    if args.max_load is not None and not args.max_load > 0:
+        return "--max-load must be a positive load"
+    return None
 
 
 def main():
@@ -857,6 +1103,26 @@ def main():
     ap.add_argument("--cloud", choices=sorted(guard.CLOUD_TALKERS),
                     help="talk through this cloud talker (conductor --talker gemini; the key from "
                          "../keys/with-gemini-key) instead of --gpu-talker")
+    ap.add_argument("--browser", choices=browser_brain.SERVICES,
+                    help="talk through this web voice mode in a browser (browser_brain.py); local-test is the local "
+                         "voice test page (functional runs)")
+    ap.add_argument("--browser-profile", metavar="NAME",
+                    help="--browser: the provider's managed Agent Browser Profile (as browser_bench.py's)")
+    ap.add_argument("--profile-dir", type=Path, help="--browser: a provider's logged-in Chromium profile")
+    ap.add_argument("--chrome", action="store_true",
+                    help="--browser: the installed Google Chrome, not Playwright's Chromium (a provider only)")
+    ap.add_argument("--reply-timeout", type=float, default=60,
+                    help="--browser: seconds to wait for the page's reply (default %(default)s)")
+    ap.add_argument("--note-reply-wait", type=float, default=30,
+                    help="--browser: seconds to watch the page after typing the note (default %(default)s)")
+    ap.add_argument("--keep-wav", action="store_true", help="--browser: keep the fed and captured WAVs")
+    ap.add_argument("--pace", metavar="MIN-MAX",
+                    help="--browser: seconds to pause, uniformly at random, before every conversation after the "
+                         f"first (default {PROVIDER_PACE[0]:g}-{PROVIDER_PACE[1]:g} for a provider, 0-0 for "
+                         "local-test)")
+    ap.add_argument("--max-load", type=float, metavar="L",
+                    help="m1-mini mode: start a run only once the 1-minute load is at most L, and reject a run "
+                         "recorded above it (as browser_bench.py's)")
     ap.add_argument("--stt", default=bench.GPU_STT)
     ap.add_argument("--stt-model", default=bench.STT_MODEL)
     ap.add_argument("--workspace", type=Path, default=WORKSPACE, help="the brain's --cwd (read-only)")
@@ -875,6 +1141,9 @@ def main():
     ap.add_argument("--list", action="store_true")
     args = ap.parse_args()
     args.talker_ssh = args.talker_ssh or urlparse(args.gpu_talker).hostname
+    problem = browser_args_problem(args)
+    if problem:
+        ap.error(problem)
     if args.list:
         for v, (early, facts) in VARIANTS.items():
             print(f"{v:12s} brain-early={early} prefetch-facts={facts}")

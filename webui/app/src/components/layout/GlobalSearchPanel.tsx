@@ -51,18 +51,13 @@ export interface GlobalSearchPanelProps {
 // Constants
 // =============================================================================
 
-const _TYPE_ICON_CLASSES: Record<string, string> = {
-  blue: 'text-blue-400',
-  green: 'text-green-400',
-  amber: 'text-amber-400',
-  purple: 'text-purple-400',
-};
-
+/** A result type's badge: its decorative hue (the theme's categorical
+ *  `--lane-*` set and the command line's `--cmd-op`) over a tint of it. */
 const TYPE_BADGE_CLASSES: Record<string, string> = {
-  blue: 'bg-blue-500/10 text-blue-400',
-  green: 'bg-green-500/10 text-green-400',
-  amber: 'bg-amber-500/10 text-amber-400',
-  purple: 'bg-purple-500/10 text-purple-400',
+  blue: 'bg-[color-mix(in_oklab,var(--lane-5)_10%,transparent)] text-[var(--lane-5)]',
+  green: 'bg-[color-mix(in_oklab,var(--lane-4)_10%,transparent)] text-[var(--lane-4)]',
+  amber: 'bg-[color-mix(in_oklab,var(--lane-3)_10%,transparent)] text-[var(--lane-3)]',
+  purple: 'bg-[color-mix(in_oklab,var(--cmd-op)_10%,transparent)] text-cmd-op',
 };
 
 // =============================================================================
@@ -131,14 +126,14 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
     <Show when={props.isOpen}>
       {/* Backdrop */}
       <div
-        class="fixed inset-0 z-50 bg-black/60 backdrop-blur-md"
+        class="modal-backdrop fixed inset-0 z-[60]"
         onClick={() => props.onClose?.()}
         aria-hidden="true"
       />
 
       {/* Panel */}
-      <div class="fixed inset-x-0 top-[15%] z-50 mx-auto w-full max-w-2xl px-4">
-        <div class="overflow-hidden rounded-xl border border-bdr-subtle bg-surface-page shadow-2xl">
+      <div class="fixed inset-x-0 top-[15%] z-[60] mx-auto w-full max-w-2xl px-4">
+        <div class="popup-surface overflow-hidden rounded-xl">
           {/* Search input */}
           <div class="flex items-center border-b border-bdr-subtle px-4">
             <svg
@@ -170,13 +165,11 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
             <Show when={props.isLoading}>
               <div class="ml-3 h-5 w-5 animate-spin rounded-full border-2 border-muted border-t-brand-primary" />
             </Show>
-            <kbd class="ml-3 shrink-0 rounded border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-xs text-muted">
-              ESC
-            </kbd>
+            <kbd class="kbd ml-3 shrink-0">Esc</kbd>
           </div>
 
           {/* Search controls */}
-          <div class="flex items-center gap-3 px-4 py-2 border-b border-bdr-subtle text-[10px]">
+          <div class="flex items-center gap-3 px-4 py-2 border-b border-bdr-subtle text-[11px]">
             <span class="text-muted">Searches:</span>
             <span class="text-secondary">specs</span>
             <span class="text-muted">·</span>
@@ -189,7 +182,7 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
             </span>
             <div class="ml-auto flex items-center gap-1.5">
               <button
-                class={`px-2 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide transition-colors cursor-pointer ${
+                class={`h-6 rounded px-2 text-[11px] font-semibold transition-colors cursor-pointer ${
                   props.semanticEnabled
                     ? 'bg-brand/10 text-brand border border-brand/30'
                     : 'text-muted border border-bdr hover:text-secondary'
@@ -261,7 +254,7 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
                                         type="button"
                                         class={`flex w-full items-start gap-3 px-4 py-2.5 text-left transition-colors duration-100 ${
                                           isSelected()
-                                            ? 'bg-surface-hover text-heading'
+                                            ? 'bg-surface-hover text-heading shadow-[inset_2px_0_0_var(--brand-primary)]'
                                             : 'text-secondary hover:bg-surface-hover/50'
                                         }`}
                                         onClick={() => props.onSelectResult?.(result)}
@@ -303,16 +296,16 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
           <Show when={props.results.length > 0}>
             <div class="flex items-center gap-4 border-t border-bdr-subtle px-4 py-2 text-xs text-muted">
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">↑↓</kbd>
-                navigate
+                <kbd class="kbd">↑↓</kbd>
+                Navigate
               </span>
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">↵</kbd>
-                select
+                <kbd class="kbd">Enter</kbd>
+                Select
               </span>
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">esc</kbd>
-                close
+                <kbd class="kbd">Esc</kbd>
+                Close
               </span>
             </div>
           </Show>

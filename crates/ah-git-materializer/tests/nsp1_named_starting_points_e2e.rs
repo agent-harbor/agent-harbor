@@ -578,7 +578,7 @@ async fn e2e_nsp1_changed_definition_is_stale() {
     let tools = definition("tools", repositories(&["tool"]));
 
     let stamp = |resolution: &NamedStartingPointResolution| {
-        let heads = tracked_heads(resolution, &GitLsRemote).expect("read tracked heads");
+        let heads = tracked_heads(resolution, &GitLsRemote::default()).expect("read tracked heads");
         PreparationStamp::of(resolution, heads)
     };
     let freshness = |name: &str, current: &PreparationStamp| {

@@ -4,7 +4,7 @@
  *
  * Task details live-data wiring tests.
  *
- * The production task details route renders the connected ActivityTimeline
+ * The production task details route renders the connected ActivityFeed
  * component, which owns the activity SSE subscription. The route should only
  * subscribe to modified-file events for its files panel. Keeping this contract
  * explicit prevents duplicate timeline subscribers in live WebUI sessions.
@@ -83,14 +83,18 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain('const taskSessionGraph = createMemo');
     expect(source, `log: ${logPath}`).toContain('services.api.listSessions({ perPage: 200 })');
     expect(source, `log: ${logPath}`).toContain('const modifiedFilesResult = useModifiedFiles');
-    // The starting-point chips left the status bar (operator, 2026-11-18:
-    // "technical information that's not that relevant"); the page draws none
-    // and no longer fetches the branch-maintenance and image-GC statuses.
-    expect(source, `log: ${logPath}`).not.toContain('<StartingPointSummary');
-    expect(source, `log: ${logPath}`).not.toContain('<StartingPointMaintenanceStatus');
-    expect(source, `log: ${logPath}`).not.toContain('<StartingPointImageGcStatus');
-    expect(source, `log: ${logPath}`).not.toContain('getStartingPointBranchMaintenanceStatus');
-    expect(source, `log: ${logPath}`).not.toContain('getStartingPointImageGcStatus');
+    // The starting-point chips left the status bar (operator, 2026-11-18); the
+    // starting point is the activity timeline's first event instead ("The
+    // starting point is a timeline event"), whose build and image-cleanup
+    // statuses the page reads once per session.
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointSummary ');
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointMaintenanceStatus ');
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointImageGcStatus ');
+    expect(source, `log: ${logPath}`).toContain('<StartingPointCard event={event()} />');
+    expect(source, `log: ${logPath}`).toContain(
+      'services.api.getStartingPointBranchMaintenanceStatus()',
+    );
+    expect(source, `log: ${logPath}`).toContain('services.api.getStartingPointImageGcStatus()');
     expect(source, `log: ${logPath}`).toContain('const liveFocusedSessionId = createMemo');
     expect(source, `log: ${logPath}`).toContain('useModifiedFiles(liveFocusedSessionId');
     expect(source, `log: ${logPath}`).toContain(
@@ -194,13 +198,15 @@ describe('Task details live wiring', () => {
       [
         `route=${routePath}`,
         `strip_secondary=${source.includes('class="hidden px-3 sm:block"')}`,
-        `composer_secondary=${source.includes("'hidden sm:block': centerView() !== 'terminal'")}`,
+        `composer_collapses=${source.includes("collapsed={centerView() !== 'activity'}")}`,
         `activity_still_flex=${source.includes('class="min-h-0 flex-1"')}`,
       ].join('\n'),
     );
 
     expect(source, `log: ${logPath}`).toContain('class="hidden px-3 sm:block"');
-    expect(source, `log: ${logPath}`).toContain("'hidden sm:block': centerView() !== 'terminal'");
+    // The instructions card's bottom row carries the view switch at every width;
+    // in the Terminal view the card collapses to it (the operator, 2026-11-19).
+    expect(source, `log: ${logPath}`).toContain("collapsed={centerView() !== 'activity'}");
     expect(source, `log: ${logPath}`).toContain('class="min-h-0 flex-1"');
   });
 
@@ -208,7 +214,9 @@ describe('Task details live wiring', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const routePath = resolve(testDir, '../tasks/[id].tsx');
     // Storybook renders the production page View (WTA-AREQ5), not a layout of its own.
+    // The stories render through their shared `page()` helper, which mounts the View.
     const storiesPath = resolve(testDir, '../../../stories/pages/TaskDetails.stories.tsx');
+    const storyPagePath = resolve(testDir, '../../../stories/pages/task-details-page.tsx');
     const appShellPath = resolve(testDir, '../../../components/task-details/TaskDetailsShell.tsx');
     // The shell is rendered by the page View (WTA-AREQ8), not by the route module.
     const route = readFileSync(
@@ -216,21 +224,25 @@ describe('Task details live wiring', () => {
       'utf8',
     );
     const stories = readFileSync(storiesPath, 'utf8');
+    const storyPage = readFileSync(storyPagePath, 'utf8');
     const appShell = readFileSync(appShellPath, 'utf8');
     const logPath = writeTestLog(
       'task-details-shared-production-storybook-shell',
       [
         `route=${routePath}`,
         `stories=${storiesPath}`,
+        `story_page=${storyPagePath}`,
         `app_shell=${appShellPath}`,
         `route_uses_shell=${route.includes('<TaskDetailsShell')}`,
-        `storybook_uses_page_view=${stories.includes('<TaskDetailsPageView')}`,
+        `stories_use_page_helper=${stories.includes("from './task-details-page'")}`,
+        `storybook_uses_page_view=${storyPage.includes('<TaskDetailsPageView')}`,
         `app_shell_reexports_shared=${appShell.includes('@agent-harbor/webui-shared/components/task-details/TaskDetailsShell')}`,
       ].join('\n'),
     );
 
     expect(route, `log: ${logPath}`).toContain('<TaskDetailsShell');
-    expect(stories, `log: ${logPath}`).toContain('<TaskDetailsPageView');
+    expect(stories, `log: ${logPath}`).toContain("import { page } from './task-details-page'");
+    expect(storyPage, `log: ${logPath}`).toContain('<TaskDetailsPageView');
     expect(appShell, `log: ${logPath}`).toContain(
       '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell',
     );

@@ -50,10 +50,7 @@ function HostedAuthDenied(props: { authenticated: boolean; requireAdmin: boolean
       >
         <h1 class="text-xl font-semibold text-heading">{title()}</h1>
         <p class="mt-3 text-sm text-secondary">{description()}</p>
-        <A
-          class="mt-6 inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover"
-          href={linkHref()}
-        >
+        <A class="btn btn-primary mt-6" href={linkHref()}>
           {linkText()}
         </A>
       </section>

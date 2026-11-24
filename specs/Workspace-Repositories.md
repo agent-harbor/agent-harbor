@@ -340,11 +340,26 @@ path-prefix selections of a monorepo:
   focuses but does not isolate (Named Starting Points, NSP-AREQ11): the excluded
   paths stay in the repository and readable, and enforced isolation applies to
   whole repositories only.
+- The plan's `path_selection` also reports the prefixes' **build inputs**
+  (`inputs`, added by NSP6; absent when there are none): the other directories
+  of the repository the selected paths need to build, sorted and unique, none
+  equal to or below a prefix. A sparse session view of the subset holds the
+  prefixes and these, and Git's cone rule adds the files directly in the
+  repository's root and in each directory leading to one (manifests, lock
+  files), which therefore need no declaration. The plain Git adapter reads
+  them from the membership file: a repository's
+  `[repositories.<id>.path-inputs]` table maps a directory to the directories
+  it needs (`"apps/web" = ["libs/ui"]`), and the inputs of a selection are
+  those of every declared directory that holds a prefix or lies below one,
+  transitively over the inputs added. An input the repository lacks at the pinned commit is refused
+  with `unknown-path`, naming it as a declared input.
 - The preparer (`ProjectMaterializerPreparer::plan_with_paths`) refuses to send
   `paths` to a materializer whose `describe` reports a schema version below 2
   (`ProjectMaterializerError::UnsupportedSchemaVersion`, naming the version it
   reported and the version needed), and refuses a plan whose `path_selection`
-  does not answer the request, or that reports one when none was asked for.
+  does not answer the request, or that reports one when none was asked for,
+  and one whose `inputs` are not sorted, unique paths inside the repository
+  outside every prefix.
 - The plain Git adapter reports schema version 2. Its `resolve` records each
   repository's directories at the pinned commit in the snapshot
   (`directories`), so `plan` checks the prefixes as a pure function of the
@@ -720,9 +735,29 @@ or scanning the repositories it does not use.
 1. Prepare a full workspace baseline under its own preparation principal, and
    keep it immutable.
 2. Create the session instance as a copy-on-write clone or snapshot of the
-   baseline (ZFS clone, Btrfs snapshot, or AgentHarborFS branch), so warm build
-   artifacts of every repository are
-   present at their original relative paths.
+   baseline, so warm build artifacts of every repository are present at
+   their original relative paths. The instance comes from the provider that
+   captured the baseline, and only from that provider. The provider is
+   selected for the host and the baseline's root by the same selection
+   every other workspace preparation uses
+   ([CLI FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md),
+   `ah_fs_snapshots::provider_for_kind`), honouring the deployment's
+   `fs-snapshots` setting. Session views do not have a selection of their
+   own. The provider is one of:
+
+   | Platform | Copy-on-write providers for session views                                                                              |
+   | -------- | ---------------------------------------------------------------------------------------------------------------------- |
+   | Linux    | ZFS clone (through the snapshots daemon), Btrfs snapshot, AgentHarborFS branch (FUSE)                                  |
+   | macOS    | AgentHarborFS branch (FSKit, FUSE-T fallback); ZFS clone is experimental and hidden: used only when explicitly enabled |
+   | Windows  | AgentHarborFS branch (WinFsp)                                                                                          |
+
+   AgentHarborFS's interpose mode is experimental on all three platforms.
+   It is used only when the deployment names it
+   (`fs-snapshots = agentharborfs-interpose`); `auto` never selects it for
+   a session view.
+   [FS Snapshots Overview](FS-Snapshots/FS-Snapshots-Overview.md#providers-by-platform)
+   gives the full matrix.
+
 3. Rename each repository outside the selection and its dependency closure into
    the instance's **parking directory**, `<session-root>/.ah-parked/<repo-id>`.
    The parking directory is on the same filesystem, so each move is one `rename(2)`
@@ -749,6 +784,28 @@ or scanning the repositories it does not use.
    writable workspace. Parking renames only children of the session root, so the
    root's device/inode pin does not detect a late rename.
 
+**Path subsets of a repository (NSP6).** A session view may hold only a path
+subset of one selected repository: the request names the repository and its
+**sparse directories** (the prefixes and the build inputs `plan` reports for
+them; [Named Starting Points](Named-Starting-Points.md#monorepo-path-subsets-nsp6)).
+After parking and before verification and publication, the repository's working
+tree is restricted with Git's sparse checkout in cone mode (`git sparse-checkout
+set --cone`, <https://git-scm.com/docs/git-sparse-checkout>): files outside the
+cone are marked `skip-worktree`, not deleted, so Git's index and working tree
+stay coherent and `git status` reports nothing. Git leaves the untracked content
+(build outputs) of directories outside the cone where it is; each such directory
+is renamed into the focus parking directory
+`<session-root>/.ah-unfocused/<repo-id>/<its path>`, one `rename(2)` each, and
+that directory is one of the session sandbox's hidden paths like the parking
+directory. Verification checks that Git's sparse checkout lists exactly the
+sparse directories, that Git reports no change to a tracked file, that each
+sparse directory is present and that no directory outside the cone remains. The
+instance record keeps the focus. A path subset is focus-only (Named Starting
+Points, NSP-AREQ11): the repository's object store holds every path, so a
+request whose placement needs `enforced` isolation is refused before an instance
+is recorded (`SessionViewError::EnforcedPathIsolation`), and the session records
+`selection_isolation = "focus"`.
+
 No move journal is kept. The instance is private and disposable: a crash before
 publication discards the instance and re-clones it from the baseline, which is
 cheap by construction. Cleanup respects active references. Never move files in a
@@ -765,10 +822,27 @@ preparation at three abort points (after the clone, after parking, after
 verification); a build without debug assertions contains no abort point and ignores
 the control variable.
 
-On a provider without same-filesystem copy-on-write clones, fall back to
-materializing only the selected closure into a fresh directory and report the
-slower path; never copy and then delete excluded repositories. The session reports
-the path it took (`clone`, with the provider, or `fallback`, with the reason).
+Publishing a baseline has two halves (`SessionViewStore::build_baseline`, which
+checks every repository's layout and commit and runs the recipe, and
+`publish_built_baseline`, which captures the built root and writes the baseline
+record last); only the first half's result reaches the second, so a baseline is
+never captured from a root whose recipe did not finish. The preparation of a named
+starting point runs its cache backend and records its artifacts between them, and
+adds four abort points of its own with the same control and the same release-build
+guarantee ([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3),
+"Crash recovery").
+
+When the selection finds no copy-on-write provider for the baseline's root,
+fall back to materializing only the selected closure into a fresh
+directory, and report the slower path. That happens when only Git
+qualifies, or when the platform's providers are present but cannot serve
+that path: no ZFS dataset or Btrfs subvolume holds it, and the
+AgentHarborFS host cannot be started. Never copy and then delete excluded
+repositories. A provider that cannot serve the root is a reason to fall
+back, not a preparation failure. The session reports the path it took:
+`clone` with the provider, or `fallback` with the reason, including the
+probed providers' capability notes. The fallback is not a platform's
+design: every supported platform has a copy-on-write provider (step 2).
 
 **Server-side preparation under the admitted contract.** A server prepares a
 session's workspace from its admitted execution contract at dispatch: after the
@@ -865,8 +939,16 @@ hidden, so the parking directory is not the only place excluded code exists:
 
 - **Hosted and shared executors — an access boundary.** The session's
   `hidden_paths` also covers the baseline, the provider's snapshot directories
-  (for example `.zfs/snapshot`), and the clones-cache directory of every excluded
-  repository. The executor's clones cache is per tenant, so even a readable cache
+  (`.zfs/snapshot` for ZFS, the snapshot subvolume directory for Btrfs, and
+  the mount's `branches/` tree for AgentHarborFS, apart from the session's
+  own branch directory), AgentHarborFS's `snapshots/` directory, its
+  `.agentharborfs/` control directory (`control`, `aliases/`) and every
+  per-branch `.agentharborfs/control` endpoint, the one inside the session's
+  own branch directory included
+  ([Branch Directory Architecture](AgentHarborFS/Branch-Directory-Architecture.md),
+  "Control Plane"), and the clones-cache directory of every excluded
+  repository. A reachable AgentHarborFS control plane could branch the
+  baseline, so it is hidden like the baseline itself. The executor's clones cache is per tenant, so even a readable cache
   never spans tenants. Full baseline preparation does not authorize a narrower
   session to read every repository. This needs a sandbox backend whose path-class
   cell in the [Sandbox Spec](Sandboxing/Sandbox-Spec.md) capability matrix is
@@ -876,6 +958,19 @@ hidden, so the parking directory is not the only place excluded code exists:
   sessions' instances (fallback instances included), since another session's
   instance may hold this session's excluded repositories not parked; the session's own
   root, a writable path below it, stays reachable.
+  A copy-on-write clone may hold more than the baseline's directory: a ZFS
+  clone is a clone of the whole dataset the baseline was captured from, so the
+  rest of the clone (other baselines, other preparations' state) is hidden as
+  well, the session's root below it staying reachable
+  (`CowProvider::instance_private_paths`; amended 2026-11-19 for NSP4). Today
+  the snapshots daemon mounts clones below `/tmp`, which the session sandbox
+  replaces with a private mount, so this is defense in depth that keeps the
+  guarantee independent of where a provider mounts its clones. An executor whose
+  preparation keeps other state beside the baselines registers it with the
+  store (`SessionViewStore::with_private_paths`), and hosted sessions hide it
+  too: the named starting-point preparer registers its whole state directory
+  and its materializer's cache and state ([Named Starting
+  Points](Named-Starting-Points.md#a-contracted-session-nsp4)).
 - **A developer's own machine — a focus and speed aid, not a boundary.** Only the
   parking directory is hidden. The developer's live checkout and the shared clones
   cache stay readable, as everything else on the machine does. The session records

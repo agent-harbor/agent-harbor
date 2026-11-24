@@ -1,0 +1,42 @@
+#+TITLE: A verification entry without a =test_= prefix fails =test_session_supervision_spec_traceability_complete=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents= (the entry came with 6ad2b149eb; present on origin/agents as fetched 2026-11-19), sup-core working copy on nixos-ci-bare-002
+  :area: =milestones/Agent-Session-Supervision.milestones.org= (M2 Verification), =crates/ah-session-supervision/src/requirements.rs= (=parse_verification_item=)
+  :END:
+
+* Observed
+
+  =just test-rust-package ah-session-supervision= fails one test of 36
+  (exit 100):
+
+  #+begin_example
+  FAIL ah-session-supervision::m0_baseline test_session_supervision_spec_traceability_complete
+  invalid verification registry: MalformedVerificationEntry("an_acp_adapter_without_load_session_is_refused")
+  #+end_example
+
+  The M2 verification list has an entry
+  =test_name: an_acp_adapter_without_load_session_is_refused=.
+  =parse_verification_item= accepts only names starting with =test_=, =e2e_=,
+  =smoke_= or =verify_= (or a =just= command), so the whole registry is refused
+  and the test cannot check any requirement owner. With that one name
+  temporarily given a =test_= prefix, the test passed (1/1) on the M3 P1 tree,
+  so nothing else in the registry is malformed.
+
+* Expected
+
+  =test_session_supervision_spec_traceability_complete= (M0) validates the
+  milestone registry against the requirement manifest; a registry entry the
+  parser cannot read hides every other mismatch. Either the M2 entry is
+  renamed to the test function it names under a recognised prefix, or the
+  parser accepts the repository's other test-name forms. Not specified which:
+  [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] does not
+  require a prefix for =test_name=, while the parser does.
+
+* Archive search
+
+  Searched =issues/= for =traceab=, =verification registry= and the entry's
+  name: no record.

@@ -704,3 +704,141 @@ fn llm_traffic_an_unparsable_request_still_has_object_params() {
         );
     }
 }
+
+/// LTV-AREQ4 (the Turn tab) and the server support of the RAW LLM redesign:
+/// each request's prompt delta against the previous request of its thread.
+#[test]
+fn llm_traffic_prompt_delta_is_what_a_request_added_since_its_threads_previous_one() {
+    let mut view = TrafficView::from_event_list(&session());
+    let summaries = view.summaries();
+    let by_id = |id: &str| summaries.iter().find(|summary| summary.id == id).expect(id);
+    // A thread's first request has no previous one.
+    assert_eq!(by_id("x-m1").prompt_delta, None);
+    assert_eq!(by_id("x-s1").prompt_delta, None);
+    // The sub-agent's second turn grew: the echo of its call (message 1) is
+    // the previous response, so what is new starts with the tool result.
+    let s2 = by_id("x-s2").prompt_delta.clone().expect("a delta");
+    assert_eq!(s2.previous_id, "x-s1");
+    assert_eq!(s2.added_from_message, 2);
+    assert!(!s2.changed_prefix);
+    assert!(s2.changed.is_empty());
+    assert_eq!(s2.removed_messages, 0);
+    // The main thread's system prompt changed (its clock moved): the prompt
+    // was rewritten, not grown, although its messages grew.
+    let m2 = by_id("x-m2").prompt_delta.clone().expect("a delta");
+    assert_eq!(m2.previous_id, "x-m1");
+    assert!(m2.changed_prefix);
+    assert_eq!(m2.changed, ["system"]);
+    assert_eq!(m2.added_from_message, 2);
+    // The detail carries the same delta.
+    assert_eq!(
+        view.detail("x-m2").expect("detail").summary.prompt_delta,
+        Some(m2)
+    );
+    // A history that lost messages (a compaction) is rewritten too.
+    let t0 = 1_762_246_900_000_u64;
+    let long = serde_json::json!([
+        {"role":"user","content":"one"},
+        {"role":"assistant","content":"two"},
+        {"role":"user","content":"three"}]);
+    let compacted = serde_json::json!([{"role":"user","content":"one"},{"role":"user","content":"summary of two and three"}]);
+    let mut events = Vec::new();
+    for (id, at, messages) in [("c1", t0, long), ("c2", t0 + 1_000, compacted)] {
+        let exchange = base(
+            id,
+            at,
+            at + 500,
+            anthropic_request(MAIN_SYSTEM, messages),
+            text_response(&format!("msg_{id}"), "ok"),
+        );
+        events.extend(events_of(&exchange, 4096));
+    }
+    let mut view = TrafficView::from_event_list(&events);
+    let c2 = view.detail("c2").expect("c2").summary.prompt_delta.expect("a delta");
+    assert_eq!(
+        (
+            c2.changed_prefix,
+            c2.changed.clone(),
+            c2.added_from_message,
+            c2.removed_messages
+        ),
+        (true, vec!["messages".to_string()], 1, 2)
+    );
+}
+
+/// The list's cost column: the API-equivalent dollars of each exchange's
+/// usage, from `ah_llm_cost`'s price table, not a WebUI price list.
+#[test]
+fn llm_traffic_cost_is_the_price_tables_api_equivalent() {
+    let t0 = 1_762_246_800_000_u64;
+    let priced = |id: &'static str, model: &str| {
+        base(
+            id,
+            t0,
+            t0 + 500,
+            anthropic_request(
+                MAIN_SYSTEM,
+                serde_json::json!([{"role":"user","content":"hi"}]),
+            )
+            .replace("claude-sonnet-x", model),
+            text_response(&format!("msg_{id}"), "ok").replace("claude-sonnet-x", model),
+        )
+    };
+    let mut events = events_of(&priced("p1", "claude-sonnet-4-5"), 4096);
+    events.extend(events_of(&priced("p2", "a-model-no-table-prices"), 4096));
+    let mut view = TrafficView::from_event_list(&events);
+    let p1 = view.detail("p1").expect("p1").summary;
+    // 100 uncached input, 80 read from the cache, 12 output.
+    let table = ah_llm_cost::PriceTable::builtin().expect("the built-in table");
+    let tokens = ah_llm_cost::UsageBreakdown {
+        uncached_input: 100,
+        cache_read: 80,
+        output: 12,
+        ..Default::default()
+    };
+    let (_, expected) = table.cost("claude-sonnet-4-5", &tokens, None).expect("priced");
+    let cost = p1.cost_usd.expect("a cost");
+    assert!(
+        (cost - expected.total()).abs() < 1e-12,
+        "{cost} vs {}",
+        expected.total()
+    );
+    assert!(cost > 0.0);
+    let listed = view.summaries();
+    assert_eq!(
+        listed
+            .iter()
+            .find(|summary| summary.id == "p1")
+            .and_then(|summary| summary.cost_usd),
+        Some(cost)
+    );
+    assert_eq!(view.detail("p2").expect("p2").summary.cost_usd, None);
+    assert_eq!(view.detail("p2").expect("p2").summary.cost_breakdown, None);
+
+    // The split by category (LTV-AREQ10): tokens × rate per category, summing
+    // to the cost; without the cache the read tokens cost the input rate.
+    let (rates, _) = table.cost("claude-sonnet-4-5", &tokens, None).expect("priced");
+    let split = p1.cost_breakdown.expect("a cost breakdown");
+    assert_eq!(split.uncached_input.tokens, 100);
+    assert_eq!(split.cache_read.tokens, 80);
+    assert_eq!(split.cache_write.tokens, 0);
+    assert_eq!(split.output.tokens, 12);
+    assert_eq!(split.uncached_input.usd_per_mtok, rates.input);
+    assert_eq!(split.cache_read.usd_per_mtok, rates.cache_read);
+    assert!((split.cache_read.usd - 80.0 * rates.cache_read / 1e6).abs() < 1e-12);
+    let sum =
+        split.uncached_input.usd + split.cache_read.usd + split.cache_write.usd + split.output.usd;
+    assert!((sum - cost).abs() < 1e-12, "{sum} vs {cost}");
+    let without = 180.0 * rates.input / 1e6 + split.output.usd;
+    assert!((split.without_cache_usd - without).abs() < 1e-12);
+    assert!(split.without_cache_usd > cost, "the cache saved money");
+    let wire = serde_json::to_value(&p1).expect("serializes");
+    assert!(
+        wire["costBreakdown"]["cacheRead"]["usdPerMtok"].is_number(),
+        "{wire}"
+    );
+    assert!(
+        wire["costBreakdown"]["withoutCacheUsd"].is_number(),
+        "{wire}"
+    );
+}

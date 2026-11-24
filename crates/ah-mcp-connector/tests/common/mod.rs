@@ -368,6 +368,21 @@ impl Session {
             .await
     }
 
+    /// `tools/call` carrying `key` as its idempotency key in `params._meta`,
+    /// as the approved-call executor's call does; the whole answer.
+    pub async fn call_keyed(&mut self, tool: &str, arguments: Value, key: &str) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.connector
+            .request(
+                &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                    "name": tool, "arguments": arguments,
+                    "_meta": {ah_mcp_connector::IDEMPOTENCY_META_KEY: key}}}),
+                &mut self.log,
+            )
+            .await
+    }
+
     /// `tools/call` that must succeed; its structured content.
     pub async fn read(&mut self, tool: &str, arguments: Value) -> Value {
         let answer = self.call(tool, arguments).await;

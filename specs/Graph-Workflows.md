@@ -238,6 +238,24 @@ const result = await sdk.waitOperation(operation);
   where each claim and each outcome is a compare-and-swap as `task_operations`
   dispatch claims are.
 
+  A proposal may also execute against a **stdio connector** (Department SaaS
+  Connectors M7e, operator decision I; this paragraph approved 2026-11-21 by
+  operator, relayed by fm-mgr). When no action is registered under the tool's
+  name, a
+  third effect function beside `send` and `lookup`,
+  `operation_effects::call_stdio_connector`, starts the stdio MCP server the
+  server's own Extension store declares for the proposal's connector, in a new
+  sandbox with the requesting session's sandbox profile, its credentials only
+  through a broker bound to the connector's executor credentials, and performs
+  `initialize` and the one `tools/call` with the proposal id as idempotency
+  key. Its outcome is classified like `send`'s: a server that never answered
+  `initialize` sent nothing (retryable), a tool result is answered, and a
+  server that exited or went quiet after the call was written is ambiguous. A
+  stdio server has no reconciliation lookup, so an ambiguous call is re-sent
+  only when the connector declares the tool `idempotent`
+  ([Department-SaaS-Connectors.md](Department-SaaS-Connectors.md#approval-proposals),
+  "The stdio executor").
+
 - A `wait` operation suspends on a deadline, a wait event, another
   operation of the task (which must already exist, so waits form no cycle), or
   a person's answer, holding no agent process. Events are delivered to

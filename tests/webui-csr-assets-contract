@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# nix/webui-csr.nix builds the WebUI bundle from a hand-assembled source tree
+# (`ah-webui-build-src`) that copies the yarn workspace members and a few
+# single files. Repo-root `assets/*` files are not a workspace member, so a
+# WebUI module that imports one (`../../../../assets/<name>.json?raw`) builds
+# everywhere except inside Nix: release dry run 44838349318 failed Electron
+# Linux x64 with `Could not resolve "../../../../assets/model-names.json?raw"`,
+# and nothing outside a release run builds that derivation.
+#
+# This test reads the WebUI sources and the Nix file as they are (no mocks):
+# every module under webui/ that imports a file from the repo-root `assets/`
+# directory must have that file copied into the Nix build source. Imports that
+# stay inside a workspace member (e.g. `webui/shared/assets/icons`) are not
+# repo-root assets and are not checked. Test files are skipped: the bundle does
+# not include them. Exit 0 on success, 1 on a missing copy.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+nix_file="${root}/nix/webui-csr.nix"
+[ -f "${nix_file}" ] || { echo "webui-csr-assets-contract: ${nix_file} not found" >&2; exit 2; }
+
+# Source files importing a path that climbs out of webui/<pkg>/src/... to the
+# repo-root assets/ directory: resolve each import relative to its file and keep
+# those landing in <root>/assets/.
+mapfile -t imports < <(
+  cd "${root}"
+  git ls-files -z 'webui/*.ts' 'webui/*.tsx' |
+    xargs -0 grep -H -o -E "from '(\.\./)+assets/[^']+'" 2>/dev/null |
+    grep -v -E '(\.test\.|__tests__|/e2e/|\.spec\.)' |
+    while IFS=: read -r file match; do
+      rel="$(sed -E "s/^from '(.*)'$/\1/; s/\?raw$//" <<<"${match}")"
+      resolved="$(realpath -m "$(dirname "${root}/${file}")/${rel}")"
+      case "${resolved}" in
+        "${root}"/assets/*) printf '%s\n' "${resolved#"${root}"/}" ;;
+      esac
+    done | sort -u
+)
+
+[ "${#imports[@]}" -gt 0 ] || { echo "FAIL: found no repo-root assets imports; the scan is broken" >&2; exit 1; }
+
+failures=0
+for asset in "${imports[@]}"; do
+  if grep -F -q "\${../${asset}}" "${nix_file}"; then
+    printf 'ok: %s is copied into the WebUI build source\n' "${asset}"
+  else
+    printf 'FAIL: %s is imported by the WebUI but not copied by nix/webui-csr.nix\n' "${asset}" >&2
+    failures=$((failures + 1))
+  fi
+done
+[ "${failures}" -eq 0 ]

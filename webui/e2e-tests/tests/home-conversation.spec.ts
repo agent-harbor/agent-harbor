@@ -36,23 +36,53 @@ test.describe('home: the conversation page', () => {
     await expect(page.getByTestId('home-mock-badge')).toContainText('conversations');
   });
 
-  test('the sidebar full-width button widens the left sidebar, and Escape narrows it back', async ({
+  test("a double click on the sidebar toggle maximizes the left sidebar; Escape and the toggle's click restore it, its double click hides it", async ({
     page,
   }) => {
     await page.goto(HOME);
     const shell = page.getByTestId('home-page');
-    await page.getByTestId('left-sidebar-fullscreen').click();
+    const toggle = page.getByTestId('task-details-left-sidebar-toggle');
+    await expect(page.getByTestId('left-sidebar-fullscreen')).toHaveCount(0);
+    await toggle.dblclick();
     await expect(shell).toHaveAttribute('data-expanded', 'left');
-    await expect(page.getByTestId('left-sidebar-fullscreen')).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
+    await expect(toggle).toHaveAttribute('data-maximized', '');
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true');
     await page.keyboard.press('Escape');
     await expect(shell).not.toHaveAttribute('data-expanded', 'left');
-    await page.getByTestId('left-sidebar-fullscreen').click();
+    // Maximized, a click restores the normal width.
+    await toggle.dblclick();
     await expect(shell).toHaveAttribute('data-expanded', 'left');
-    await page.getByTestId('left-sidebar-fullscreen').click();
+    await toggle.click();
     await expect(shell).not.toHaveAttribute('data-expanded', 'left');
+    await expect(page.getByTestId('left-sidebar')).toBeVisible();
+    // Maximized, a double click hides it; shown again, it is at its normal width.
+    await toggle.dblclick();
+    await expect(shell).toHaveAttribute('data-expanded', 'left');
+    await toggle.dblclick();
+    await expect(page.getByTestId('left-sidebar')).toBeHidden();
+    await expect(shell).not.toHaveAttribute('data-expanded', 'left');
+    await toggle.click();
+    await expect(page.getByTestId('left-sidebar')).toBeVisible();
+    await expect(shell).not.toHaveAttribute('data-expanded', 'left');
+  });
+
+  test('a double click on the changes toggle maximizes the changes sidebar; toggling the left one restores both', async ({
+    page,
+  }) => {
+    await page.goto(HOME);
+    const shell = page.getByTestId('home-page');
+    const toggle = page.getByTestId('task-details-right-sidebar-toggle');
+    await expect(page.getByTestId('home-changes-fullscreen')).toHaveCount(0);
+    await toggle.dblclick();
+    await expect(shell).toHaveAttribute('data-expanded', 'right');
+    await toggle.click();
+    await expect(shell).not.toHaveAttribute('data-expanded', 'right');
+    await expect(page.getByTestId('home-changes-sidebar')).toBeVisible();
+    await toggle.dblclick();
+    await expect(shell).toHaveAttribute('data-expanded', 'right');
+    await page.getByTestId('task-details-left-sidebar-toggle').click();
+    await expect(shell).not.toHaveAttribute('data-expanded', 'right');
+    await expect(page.getByTestId('home-changes-sidebar')).toBeVisible();
     await expect(page.getByTestId('left-sidebar')).toBeVisible();
   });
 

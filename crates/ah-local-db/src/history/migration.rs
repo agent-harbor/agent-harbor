@@ -13,7 +13,7 @@
 //! rules the milestone states verbatim:
 //!
 //! 1. **Keep a backup before mutating.** [`backup_before_migration`] copies the
-//!    source file (and its `-wal`/`-shm`) to a `*.pre-sds3.bak` sibling before
+//!    source file (and its `-wal`) to a `*.pre-sds3.bak` sibling before
 //!    a single row is dropped. The backup is a complete pre-migration snapshot.
 //! 2. **Idempotent.** The copy skips a conversation already present in the
 //!    target ([`Fts5HistoryStore::has_conversation`]) and upserts by id, so no
@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
-use ah_domain_types::conversation::{ADAPTER_SOURCES, HISTORY_MODEL_SOURCES};
+use ah_domain_types::conversation::ADAPTER_SOURCES;
 use ah_vault_crypto::SymmetricKey;
 use sqlx::{ConnectOptions as _, Connection as _, Executor as _, Row as _};
 use zeroize::Zeroizing;
@@ -97,6 +97,11 @@ pub struct MigrationReport {
     /// again from the start, which rewrites nothing twice, because a
     /// conversation written again merges into the stored one.
     pub cursors_dropped: u64,
+    /// Chat-session records (`chat_sessions`: what a chat or coding session
+    /// keeps beside its transcript) copied into the target by this run.
+    pub sessions_copied: u64,
+    /// Chat-session records already present in the target and skipped.
+    pub sessions_skipped: u64,
 }
 
 /// How many conversations [`copy_conversations`] reads from the legacy store
@@ -104,20 +109,32 @@ pub struct MigrationReport {
 /// listing does.
 pub const COPY_PAGE: usize = super::MAX_SCAN;
 
-/// Copy `source` and any `-wal`/`-shm` to a `*.pre-sds3.bak` sibling, unless
-/// the backup already exists (so a resumed migration does not overwrite the
+/// Copy `source` and any `-wal` to a `*.pre-sds3.bak` sibling, unless the
+/// backup already exists (so a resumed migration does not overwrite the
 /// pristine first snapshot with a half-migrated one). Returns the backup path.
+///
+/// The daemon makes this backup while its own connections have `source` open,
+/// so no copy may close a plain descriptor of a file those connections lock:
+/// on Unix that drops every POSIX lock the process holds on the file
+/// ([`crate::connection::read_sqlite_file_prefix`]). The main file is read
+/// through SQLite's file layer
+/// ([`crate::connection::copy_sqlite_main_file`]). The `-wal` file is copied
+/// as is: SQLite takes no lock on it (a WAL database's locks are on the
+/// database file and the `-shm` wal-index;
+/// <https://www.sqlite.org/walformat.html>, "Locks"). The `-shm` file is not
+/// copied: closing a descriptor of it would drop this process's wal-index
+/// locks, and the first connection to open the backup rebuilds the index
+/// from the `-wal` it finds (<https://www.sqlite.org/walformat.html>, "Recovery").
 pub fn backup_before_migration(source: &Path) -> HistoryResult<PathBuf> {
     let backup = backup_path_for(source);
     if !backup.exists() {
-        copy_file(source, &backup)?;
-        // The journal files are part of the live database state; copy them so
-        // the backup reflects uncheckpointed pages too.
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = sidecar(source, suffix);
-            if sidecar.exists() {
-                copy_file(&sidecar, &sidecar_of(&backup, suffix))?;
-            }
+        crate::connection::copy_sqlite_main_file(source, &backup)
+            .map_err(|error| HistoryError::Index(format!("backup copy failed: {error}")))?;
+        // The WAL holds uncheckpointed pages of the live database; copy it so
+        // the backup reflects them too.
+        let wal = sidecar(source, "-wal");
+        if wal.exists() {
+            copy_file(&wal, &sidecar_of(&backup, "-wal"))?;
         }
     }
     Ok(backup)
@@ -165,8 +182,10 @@ pub async fn copy_conversations(
     target: &Fts5HistoryStore,
 ) -> HistoryResult<MigrationReport> {
     target.adopt_adapter_id_key(legacy.inner().keys().blind_index_key()).await?;
-    // Every source the conversation model serves (SDS8 + SDS9 adapters).
-    let filter = HistoryFilter::of_sources(HISTORY_MODEL_SOURCES);
+    // The adapter sources (SDS9). Agent Harbor's own sources are chat-session
+    // records, carried by `copy_session_records`, and derived from them on
+    // read, as the SDS8 store derives them.
+    let filter = HistoryFilter::of_sources(ADAPTER_SOURCES);
     let ids = legacy.conversation_ids(&filter).await?;
     let mut report = MigrationReport::default();
     for page in ids.chunks(COPY_PAGE) {
@@ -185,7 +204,44 @@ pub async fn copy_conversations(
     let (copied, dropped) = copy_sync_cursors(legacy, target).await?;
     report.cursors_copied = copied;
     report.cursors_dropped = dropped;
+    let (copied, skipped) = copy_session_records(legacy.inner(), target).await?;
+    report.sessions_copied = copied;
+    report.sessions_skipped = skipped;
     Ok(report)
+}
+
+/// Copy every chat-session record of the legacy `chat_sessions` into
+/// `target`'s, skipping one already there. Returns how many were copied and
+/// skipped.
+///
+/// The record carries what the conversation model has no place for (the
+/// origin and surface, the profile, the account key and label, the source
+/// capture, the summary, the payload as written, the sizes as recorded and
+/// the session index's sequence), so every reader of the chat-session seam
+/// ([`super::ChatSessionStore`]) reads the same session from either store.
+/// The session's conversation is copied by [`copy_conversations`] from the
+/// same row, and the sync state (accounts, aliases, sync rows) stays in
+/// `daemon.sqlite`, which the migration does not drop.
+async fn copy_session_records(
+    legacy: &EncryptedChatHistoryStore,
+    target: &Fts5HistoryStore,
+) -> HistoryResult<(u64, u64)> {
+    let (mut copied, mut skipped) = (0u64, 0u64);
+    for id in legacy.all_session_ids().await? {
+        if target.has_session_record(&id).await? {
+            skipped += 1;
+            continue;
+        }
+        let Some(record) = legacy.session_record(&id).await? else {
+            continue;
+        };
+        if target.put_session_record(&record).await? {
+            copied += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok((copied, skipped))
 }
 
 /// Copy the legacy store's sync cursors into `target`, keeping any cursor
@@ -283,10 +339,12 @@ pub async fn drop_legacy_history_tables(store: &EncryptedChatHistoryStore) -> Hi
 /// Returns a report of what was copied. Safe to call repeatedly: a second call
 /// finds the legacy tables empty (recreated empty on open) and is a no-op.
 ///
-/// Not yet called by the daemon. It drops `chat_sessions`, which the
+/// Not yet called by the daemon. It drops `chat_sessions`, whose records it
+/// carries into `history.sqlite` ([`copy_session_records`]), but the
 /// `/api/v1/chat-history/*` tree, the WebUI sidebar and `ah chat-history`
-/// still read through `EncryptedChatHistoryStore`; running it before those
-/// readers move to `history.sqlite` would empty them
+/// are still served by `EncryptedChatHistoryStore` over `daemon.sqlite`, and
+/// some of them still read the table directly; running it before they all
+/// read through the seam and the seam is switched would empty them
 /// (`specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of
 /// the history database (SDS2, SDS3)", "What the live cutover still needs").
 pub async fn migrate_history(
@@ -320,18 +378,68 @@ pub async fn migrate_history(
     Ok(report)
 }
 
+/// How long [`encrypt_sqlite_in_place`] waits for the exclusive lock: long
+/// enough for connections a pool is closing as the daemon starts, short
+/// enough not to delay a start that finds a recorder holding the file.
+pub const EXCLUSIVITY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What [`encrypt_sqlite_in_place`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InPlaceEncryption {
+    /// The file was plaintext and is now a SQLCipher file under the key.
+    Encrypted,
+    /// Another connection (another process, or a connection of this one) has
+    /// the file open, so it was left exactly as it was: converting it would
+    /// replace the file under that connection, whose later writes would go to
+    /// the replaced inode and be lost (SDS3 decision 3b). The text says what
+    /// SQLite reported.
+    InUse(String),
+}
+
 /// Convert a plaintext SQLite database at `path` into a SQLCipher
-/// page-encrypted database keyed with `key`, in place.
+/// page-encrypted database keyed with `key`, in place, **only when no other
+/// connection has it open** (SDS3 decision 3b,
+/// `specs/Encrypted-Chat-History-Database.md` § "Encrypting `daemon.sqlite`
+/// (SDS3)").
 ///
 /// Uses `sqlcipher_export` into an attached keyed database, the conversion
-/// SDS2 proved (`specs/Encrypted-Chat-History-Database.md` § "SDS2 spike
-/// results"): a plaintext database cannot simply be keyed (that fails with
-/// "file is not a database"), so its contents are exported into a fresh keyed
-/// file, which then replaces the original.
+/// SDS2 proved (§ "SDS2 spike results"): a plaintext database cannot simply be
+/// keyed (that fails with "file is not a database"), so its contents are
+/// exported into a fresh keyed file, which then replaces the original.
+///
+/// The exclusivity check is SQLite's own lock, so it is the same on every
+/// platform. The converting connection sets `PRAGMA locking_mode = EXCLUSIVE`
+/// (<https://www.sqlite.org/pragma.html#pragma_locking_mode>) and takes the
+/// write lock, waiting at most [`EXCLUSIVITY_WAIT`] for connections that are
+/// closing. A connection to a WAL
+/// database holds a shared lock on the file for as long as it is open, idle or
+/// not (<https://www.sqlite.org/walformat.html>, "Locks"), so the lock is
+/// granted only when no other connection exists; otherwise the outcome is
+/// [`InPlaceEncryption::InUse`] and nothing changed. Once granted, exclusive
+/// locking mode keeps the lock until the connection closes, so no connection
+/// can start reading the old file during the conversion: one that opens it
+/// meanwhile waits on the lock.
+///
+/// Such a waiter already holds the old file's descriptor, and the rename
+/// would leave it reading and writing the replaced inode. So, still holding
+/// the lock, the old inode's content is overwritten with a short marker that
+/// is not a SQLite header before the lock is released: the waiter then fails
+/// with "file is not a database" instead of writing where nothing reads. The
+/// plaintext pages are gone from the replaced file too (the file system may
+/// keep freed blocks; that is outside what a page-encrypted file can promise).
+///
+/// The database leaves WAL mode first (`journal_mode = DELETE`, which
+/// checkpoints the WAL into the file), so the export sees every committed page
+/// and closing the converting connection writes nothing back. The new file is
+/// in rollback-journal mode; the keyed open that follows sets WAL again under
+/// the migration lock, as it does for any file not in WAL mode.
 ///
 /// A no-op flag is not offered: the caller decides when a database is still
-/// plaintext (a keyed open fails) and calls this once.
-pub async fn encrypt_sqlite_in_place(path: &Path, key: &SymmetricKey) -> HistoryResult<()> {
+/// plaintext ([`crate::sqlite_file_is_plaintext`]) and calls this once.
+pub async fn encrypt_sqlite_in_place(
+    path: &Path,
+    key: &SymmetricKey,
+) -> HistoryResult<InPlaceEncryption> {
     fn sql_error(context: &str, error: sqlx::Error) -> HistoryError {
         HistoryError::Index(format!("{context}: {error}"))
     }
@@ -339,14 +447,60 @@ pub async fn encrypt_sqlite_in_place(path: &Path, key: &SymmetricKey) -> History
     // A stale temp from an interrupted run would make ATTACH fail; remove it.
     let _ = std::fs::remove_file(&encrypted_tmp);
 
+    // Only a WAL database shows an idle connection as a held lock; a
+    // rollback-journal database holds no lock between transactions, so its
+    // readers cannot be seen. Such a file is left for a later start, after an
+    // ordinary open has put it in WAL mode (every `Database::open` does).
+    if !sqlite_file_is_in_wal_mode(path)
+        .map_err(|error| HistoryError::Index(format!("read the database header: {error}")))?
+    {
+        return Ok(InPlaceEncryption::InUse(
+            "the database is not in WAL mode, so connections other than this one cannot be \
+             detected"
+                .to_string(),
+        ));
+    }
+
     let source_url = crate::connection::sqlite_url_from_path(path)
         .map_err(|error| HistoryError::Index(error.to_string()))?;
     let mut conn = sqlx::sqlite::SqliteConnectOptions::from_str(&source_url)
         .map_err(|error| HistoryError::Index(format!("invalid source URL: {error}")))?
+        // The URL creates missing files (`mode=rwc`), which the attached
+        // encrypted copy needs: ATTACH inherits the main database's open
+        // flags. The plaintext file exists (its header was just read).
+        // Set before the first read, so the connection never uses the shared
+        // WAL index and its first lock is the exclusive one.
+        .locking_mode(sqlx::sqlite::SqliteLockingMode::Exclusive)
+        // The exclusivity check waits only for connections that are closing
+        // (a pool this process dropped a moment ago); a holder is reported.
+        .busy_timeout(EXCLUSIVITY_WAIT)
         .disable_statement_logging()
         .connect()
         .await
         .map_err(|error| sql_error("open plaintext database", error))?;
+
+    if let Err(error) = conn.execute("BEGIN EXCLUSIVE").await {
+        // SQLITE_BUSY (5) or SQLITE_LOCKED (6), extended codes included.
+        let in_use = matches!(
+            &error,
+            sqlx::Error::Database(db)
+                if db.code().and_then(|code| code.parse::<i32>().ok())
+                    .is_some_and(|code| matches!(code & 0xff, 5 | 6))
+        );
+        let _ = conn.close().await;
+        return if in_use {
+            Ok(InPlaceEncryption::InUse(error.to_string()))
+        } else {
+            Err(sql_error("lock the plaintext database", error))
+        };
+    }
+    // The lock stays after the commit (exclusive locking mode).
+    conn.execute("COMMIT")
+        .await
+        .map_err(|error| sql_error("commit the exclusive lock", error))?;
+    conn.execute("PRAGMA journal_mode = DELETE")
+        .await
+        .map_err(|error| sql_error("leave WAL mode", error))?;
 
     // The raw-key blob literal SQLCipher expects (`"x'<64 hex>'"`), wiped on
     // drop. Spliced, not bound: ATTACH ... KEY takes no parameters.
@@ -366,9 +520,21 @@ pub async fn encrypt_sqlite_in_place(path: &Path, key: &SymmetricKey) -> History
     conn.execute("DETACH DATABASE encrypted")
         .await
         .map_err(|error| sql_error("detach", error))?;
+
+    // Windows refuses to replace a file that is open, so there the converting
+    // connection closes first; the exclusive lock was the check, and an open
+    // by another process now makes the rename fail rather than lose writes.
+    #[cfg(windows)]
     conn.close()
         .await
         .map_err(|error| sql_error("close plaintext database", error))?;
+
+    // The old inode, kept open so it can be neutralized after the rename.
+    #[cfg(not(windows))]
+    let old_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| HistoryError::Index(format!("open the plaintext file: {error}")))?;
 
     // Replace the plaintext file with the encrypted one and drop the plaintext
     // journal sidecars, which belong to the old file.
@@ -377,5 +543,47 @@ pub async fn encrypt_sqlite_in_place(path: &Path, key: &SymmetricKey) -> History
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(sidecar(path, suffix));
     }
-    Ok(())
+
+    #[cfg(not(windows))]
+    {
+        use std::io::Write as _;
+        let mut old_file = old_file;
+        old_file
+            .set_len(0)
+            .and_then(|()| old_file.write_all(REPLACED_FILE_MARKER))
+            .and_then(|()| old_file.sync_all())
+            .map_err(|error| {
+                HistoryError::Index(format!("overwrite the replaced plaintext file: {error}"))
+            })?;
+        drop(old_file);
+        conn.close()
+            .await
+            .map_err(|error| sql_error("close plaintext database", error))?;
+    }
+    Ok(InPlaceEncryption::Encrypted)
 }
+
+/// Whether the SQLite file at `path` is in WAL mode: its header's file format
+/// write and read versions (bytes 18 and 19) are 2
+/// (<https://www.sqlite.org/fileformat2.html#the_database_header>).
+///
+/// Read through SQLite's file layer, so it does not drop the locks this
+/// process's connections hold on the file
+/// ([`crate::connection::read_sqlite_file_prefix`]).
+fn sqlite_file_is_in_wal_mode(path: &Path) -> std::io::Result<bool> {
+    let mut header = [0u8; 20];
+    if crate::connection::read_sqlite_file_prefix(path, &mut header)? < header.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("{} is shorter than a SQLite header", path.display()),
+        ));
+    }
+    Ok(header[18] == 2 && header[19] == 2)
+}
+
+/// What the replaced plaintext inode holds after [`encrypt_sqlite_in_place`]:
+/// not a SQLite header, so a connection still holding that inode fails with
+/// "file is not a database".
+#[cfg(not(windows))]
+const REPLACED_FILE_MARKER: &[u8] =
+    b"agent-harbor: replaced by an encrypted copy of this database (SDS3)\n";

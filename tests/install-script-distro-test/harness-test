@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The local parts of tests/install-script-distro-test/distro-test.sh: the
+# GitHub Actions matrix, what it hands docker, and how it judges an outcome.
+#
+# Mock justification (Code Quality Guidelines, "mocks must be justified"):
+# `docker` is a fake that records its arguments and its stdin and answers with
+# a scripted output and exit status. The property under test is the harness's
+# own logic (the bundle reaches the container's sh on stdin with the right
+# arguments; a wrong exit status or a missing message fails the run; an
+# unexpected pass of a known failure fails it too). Real containers would test
+# the distributions, not the harness, and need the network; that unmocked
+# counterpart is the harness itself, run by nix-ci test-distro and by
+# `just test-install-script-distro` / `-distro-dry-run`.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+harness="${root}/tests/install-script-distro-test/distro-test.sh"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/install-script-distro-harness.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+failures=0
+checks=0
+fail() {
+  printf 'FAIL %s\n' "$1" | tee -a "$log" >&2
+  failures=$((failures + 1))
+}
+pass() { checks=$((checks + 1)); }
+expect_contains() { case "$2" in *"$3"*) pass ;; *) fail "[$1] missing: $3" ;; esac }
+
+# The fake docker: `run` records its argv and the first line of its stdin,
+# then prints $FAKE_DOCKER_OUTPUT and exits $FAKE_DOCKER_STATUS; `rm` records.
+bin="${work}/bin"
+mkdir -p "$bin"
+cat >"${bin}/docker" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${FAKE_DOCKER_LOG:?}"
+if [ "$1" = run ]; then
+  printf 'STDIN %s\n' "$(head -n 1)" >>"${FAKE_DOCKER_LOG:?}"
+  cat >/dev/null
+  printf '%s\n' "${FAKE_DOCKER_OUTPUT:-}"
+  exit "${FAKE_DOCKER_STATUS:-0}"
+fi
+exit 0
+EOF
+chmod +x "${bin}/docker"
+
+out="" rc=0 calls=""
+# run_harness ENV... -- ARGS...: run the harness with the fake docker first on PATH.
+run_harness() {
+  local envs=()
+  while [[ "$1" != "--" ]]; do
+    envs+=("$1")
+    shift
+  done
+  shift
+  : >"${work}/docker.log"
+  out="$(env PATH="${bin}:${PATH}" AH_TEST_LOG_DIR="${work}/logs" FAKE_DOCKER_LOG="${work}/docker.log" \
+    "${envs[@]}" "$harness" "$@" 2>&1)"
+  rc=$?
+  calls="$(cat "${work}/docker.log")"
+  printf '$ %s %s -> %s\n%s\n--- docker:\n%s\n' "${envs[*]}" "$*" "$rc" "$out" "$calls" >>"$log"
+}
+
+# --- the matrix ------------------------------------------------------------------
+run_harness -- matrix
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | python3 -c 'import json,sys; m=json.load(sys.stdin); assert len(m["include"]) >= 10; assert all(set(e)=={"distro","safe_name"} for e in m["include"])'; then
+  pass
+else
+  fail "[matrix all] not a valid GitHub Actions matrix: $out"
+fi
+expect_contains "matrix all" "$out" '{"distro":"quay.io/centos/centos:stream9","safe_name":"quay-io-centos-centos-stream9"}'
+run_harness -- matrix ubuntu:24.04,alpine:3.20
+if [ "$out" = '{"include":[{"distro":"ubuntu:24.04","safe_name":"ubuntu-24-04"},{"distro":"alpine:3.20","safe_name":"alpine-3-20"}]}' ]; then pass; else fail "[matrix list] got: $out"; fi
+run_harness -- matrix ubuntu:9.99
+if [ "$rc" -eq 2 ]; then pass; else fail "[matrix unknown] exit $rc, want 2"; fi
+expect_contains "matrix unknown" "$out" "no expected outcome for ubuntu:9.99"
+
+# --- what docker is handed --------------------------------------------------------
+run_harness FAKE_DOCKER_OUTPUT="[INFO] Verified: agentharborfs-fuse --help" -- run ubuntu:24.04
+if [ "$rc" -eq 0 ]; then pass; else fail "[installed] exit $rc: $out"; fi
+expect_contains "docker argv" "$calls" "--rm -i --name ah-distro-test-"
+expect_contains "docker argv" "$calls" "--entrypoint sh ubuntu:24.04 -s -- --yes"
+expect_contains "docker stdin" "$calls" "STDIN #!/bin/sh"
+case "$calls" in *--dry-run*) fail "[docker argv] --dry-run without --dry-run" ;; *) pass ;; esac
+expect_contains "docker cleanup" "$calls" "rm -f ah-distro-test-"
+
+run_harness FAKE_DOCKER_OUTPUT="sudo apt-get install -y agent-harbor tmux" -- run --dry-run ubuntu:24.04
+if [ "$rc" -eq 0 ]; then pass; else fail "[dry-run] exit $rc: $out"; fi
+expect_contains "dry-run argv" "$calls" "-s -- --yes --dry-run"
+
+printf '#!/bin/sh\necho prebuilt\n' >"${work}/given.sh"
+run_harness FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run --bundle "${work}/given.sh" debian:12
+expect_contains "--bundle" "$calls" "STDIN #!/bin/sh"
+if [ "$rc" -eq 0 ]; then pass; else fail "[--bundle] exit $rc"; fi
+
+# --- judging outcomes --------------------------------------------------------------
+# Installed is expected, but the verification line is missing.
+run_harness FAKE_DOCKER_OUTPUT="[INFO] something else" -- run ubuntu:24.04
+if [ "$rc" -eq 1 ]; then pass; else fail "[no verification] exit $rc, want 1"; fi
+expect_contains "no verification" "$out" "FAIL ubuntu:24.04"
+# Installed is expected, the installer failed.
+run_harness FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run ubuntu:24.04
+if [ "$rc" -eq 1 ]; then pass; else fail "[installer failed] exit $rc, want 1"; fi
+# A refused distribution, refused.
+run_harness FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="Nothing was installed. Agent Harbor is also available as:" -- run gentoo/stage3:latest
+if [ "$rc" -eq 0 ]; then pass; else fail "[refused] exit $rc: $out"; fi
+# A refused distribution that installed: a failure of the test.
+run_harness FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run gentoo/stage3:latest
+if [ "$rc" -eq 1 ]; then pass; else fail "[refused but installed] exit $rc, want 1"; fi
+# A known failure that now passes: the row must be updated, so the test fails.
+run_harness FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run archlinux:latest
+if [ "$rc" -eq 1 ]; then pass; else fail "[known failure passes] exit $rc, want 1"; fi
+run_harness FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="[ERROR] Command failed: pacman -Syu --needed --noconfirm" -- run archlinux:latest
+if [ "$rc" -eq 0 ]; then pass; else fail "[known failure] exit $rc: $out"; fi
+# Every image is run, and each failure counted.
+run_harness FAKE_DOCKER_OUTPUT="nothing" -- run ubuntu:24.04 debian:12
+expect_contains "two failures" "$out" "2 distribution(s) did not have the expected outcome"
+if [ "$(printf '%s\n' "$calls" | grep -c '^run ')" -eq 2 ]; then pass; else fail "[two images] docker run count: $calls"; fi
+
+if [ "$failures" -ne 0 ]; then
+  printf 'install-script-distro-harness: %s of %s checks failed; log: %s\n' "$failures" "$((checks + failures))" "$log" >&2
+  exit 1
+fi
+printf 'ok: %s checks: the distro harness hands each container the bundle and judges its outcome\n' "$checks"

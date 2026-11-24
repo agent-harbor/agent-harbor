@@ -22,6 +22,7 @@
  */
 
 import { CapabilityBroker, grantsFromManifest, type CapabilityGrants } from './capabilities.js';
+import { validateOptionDecls } from './plugin-options.js';
 import { PROTOCOL_MAJOR, PROTOCOL_MINOR } from './protocol.js';
 import {
   parseInterfaceVersion,
@@ -61,6 +62,8 @@ export type InstallError =
       host: string;
     }
   | { kind: 'malformed-manifest' }
+  /** The manifest's `options` declaration is invalid; each error names the option. */
+  | { kind: 'invalid-options'; plugin: string; errors: string[] }
   | { kind: 'capability-denied'; plugin: string; capability: string };
 
 export class InstallRejected extends Error {
@@ -120,6 +123,11 @@ export function requestedCapabilities(caps: unknown): string[] {
   }
   if (c['webhook'] === true) out.push('webhook');
   if (c['poll'] === true) out.push('poll');
+  // Protocol 1.3: read-only visibility of the tenant's sessions, prompted for on
+  // its own (never folded into `data.read`).
+  if (Array.isArray(c['sessions']) && (c['sessions'] as unknown[]).includes('read')) {
+    out.push('sessions.read');
+  }
   return out;
 }
 
@@ -177,6 +185,14 @@ export function planInstall(host: HostContract, manifest: unknown): InstallPlan 
         });
       }
     }
+  }
+
+  // The declared options must be valid (protocol 1.2): an unknown type,
+  // `secret-ref`, a duplicate key or a default invalid for its type rejects the
+  // install, as `plan_install` does in Rust.
+  const optionErrors = validateOptionDecls(pluginId, m);
+  if (optionErrors.length > 0) {
+    throw new InstallRejected({ kind: 'invalid-options', plugin: pluginId, errors: optionErrors });
   }
 
   const caps = m['capabilities'];

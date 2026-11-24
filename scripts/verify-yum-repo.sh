@@ -33,7 +33,7 @@
 #   - e2e_yum_repo_install: Add repo, dnf makecache, install all package variants:
 #       * agent-harbor (complete CLI suite)
 #       * agent-harbor-fs (FUSE filesystem host)
-#       * agent-harbor-cli (CLI tools)
+#       * agent-harbor-ai-tools (AI coding agents)
 #       * agent-harbor-gui (Desktop GUI)
 #   - verify_repo_gpg_signatures: Verify repository metadata is properly signed
 #
@@ -51,6 +51,11 @@
 #   - https://dnf.readthedocs.io/en/latest/conf_ref.html
 
 set -euo pipefail
+
+# The installed-package check shared by the four repository scripts; each
+# docker run mounts it read-only at /opt/ah-verify.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERIFY_HELPER="${SCRIPT_DIR}/lib/verify-installed-cli.sh"
 
 # Parse arguments
 SKIP_GUI=false
@@ -144,6 +149,7 @@ if [[ "${REPO_MODE}" == "local" ]]; then
   # For local testing, we mount the repository and serve it via a simple HTTP server
   docker run --rm --network host \
     -v "${REPO_DIR_ABS}:/srv/repo:ro" \
+    -v "${VERIFY_HELPER}:/opt/ah-verify/verify-installed-cli.sh:ro" \
     -e "SKIP_GUI=${SKIP_GUI}" \
     fedora:40 \
     bash -c '
@@ -211,9 +217,9 @@ EOF
             echo "[5/8] Verifying all packages are available..."
             # Determine which packages to verify based on SKIP_GUI flag
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools"
             else
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools agent-harbor-gui"
             fi
             MISSING_PACKAGES=""
             for pkg in $PACKAGES; do
@@ -245,13 +251,11 @@ EOF
             fi
 
             echo "[8/9] Verifying installation..."
-            VERSION_OUTPUT=$(ah --version)
-            echo "      ah --version: ${VERSION_OUTPUT}"
-
-            if [[ -z "${VERSION_OUTPUT}" ]]; then
-                echo "ERROR: ah --version returned empty output" >&2
-                exit 1
-            fi
+            # ah and oq run, and /usr/bin/ah and /usr/bin/oq belong to the
+            # nFPM agent-harbor package, not to a same-named package without
+            # them (scripts/lib/verify-installed-cli.sh).
+            . /opt/ah-verify/verify-installed-cli.sh
+            verify_installed_cli rpm agent-harbor
 
             # Verify GUI package installed its binary (only if not skipped)
             if [[ "${SKIP_GUI}" != "true" ]]; then
@@ -286,10 +290,10 @@ EOF
             echo ""
             echo "=== All YUM repository verification tests passed ==="
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools"
                 echo "    Skipped: agent-harbor-gui"
             else
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, agent-harbor-gui"
             fi
         '
 else
@@ -297,6 +301,7 @@ else
   # REPO_URL is passed via env var so we can use single-quoted bash -c
   # (avoiding the fragile \" and \$ escaping that double-quoted bash -c requires).
   docker run --rm --network host \
+    -v "${VERIFY_HELPER}:/opt/ah-verify/verify-installed-cli.sh:ro" \
     -e "SKIP_GUI=${SKIP_GUI}" \
     -e "REPO_URL=${REPO_URL}" \
     fedora:40 \
@@ -340,9 +345,9 @@ EOF
             echo "[5/8] Verifying all packages are available..."
             # Determine which packages to verify based on SKIP_GUI flag
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools"
             else
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools agent-harbor-gui"
             fi
             MISSING_PACKAGES=""
             for pkg in $PACKAGES; do
@@ -374,13 +379,11 @@ EOF
             fi
 
             echo "[8/9] Verifying installation..."
-            VERSION_OUTPUT=$(ah --version)
-            echo "      ah --version: ${VERSION_OUTPUT}"
-
-            if [[ -z "${VERSION_OUTPUT}" ]]; then
-                echo "ERROR: ah --version returned empty output" >&2
-                exit 1
-            fi
+            # ah and oq run, and /usr/bin/ah and /usr/bin/oq belong to the
+            # nFPM agent-harbor package, not to a same-named package without
+            # them (scripts/lib/verify-installed-cli.sh).
+            . /opt/ah-verify/verify-installed-cli.sh
+            verify_installed_cli rpm agent-harbor
 
             # Verify GUI package installed its binary (only if not skipped)
             if [[ "${SKIP_GUI}" != "true" ]]; then
@@ -411,10 +414,10 @@ EOF
             echo ""
             echo "=== All YUM repository verification tests passed ==="
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools"
                 echo "    Skipped: agent-harbor-gui"
             else
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, agent-harbor-gui"
             fi
         '
 fi

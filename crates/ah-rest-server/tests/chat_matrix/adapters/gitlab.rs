@@ -62,7 +62,7 @@ impl GitLabMatrixAdapter {
 }
 
 /// Copied from gitlab_m1.rs — kept distinct to avoid blast-radius on
-/// existing tests.
+/// existing tests. Returns the install's id, which its hook URL carries.
 #[allow(clippy::too_many_arguments)]
 async fn seed_install_and_binding(
     channel_store: &dyn ChannelStore,
@@ -73,7 +73,7 @@ async fn seed_install_and_binding(
     project_id: u64,
     workspace_id: &str,
     platform_org_id: &str,
-) {
+) -> i64 {
     let tenant = TenantContext::default();
     let channel = channel_store
         .create(
@@ -95,7 +95,7 @@ async fn seed_install_and_binding(
         .await
         .expect("create channels row");
 
-    install_store
+    let install = install_store
         .create(CreateOrgInstallParams {
             channel_id: channel.record.id.clone(),
             channel_type: "gitlab".to_string(),
@@ -127,7 +127,12 @@ async fn seed_install_and_binding(
         })
         .await
         .expect("create chat_project_bindings row");
+    install.id
 }
+
+/// The `extras` key holding the `chat_org_installs` id of the install a
+/// context's deliveries go to (its hook URL carries it).
+const HOOK_INSTALL_ID: &str = "hook_install_id";
 
 fn sign_for_test(body: &[u8], now: i64) -> String {
     compute_signature(SIGNING_SECRET.as_bytes(), body, now)
@@ -185,7 +190,7 @@ impl ChatMatrixAdapter for GitLabMatrixAdapter {
         let suffix = self.delivery_seed.load(Ordering::SeqCst);
         let webhook_secret = format!("wh-matrix-gitlab-{suffix}");
         let project_id = self.next_project_id();
-        seed_install_and_binding(
+        let hook_install_id = seed_install_and_binding(
             state.channel_store.as_ref(),
             state.chat_org_installs.as_ref(),
             state.chat_project_bindings.as_ref(),
@@ -208,6 +213,7 @@ impl ChatMatrixAdapter for GitLabMatrixAdapter {
         let mut extras = HashMap::new();
         extras.insert("project_id".to_string(), project_id.to_string());
         extras.insert("issue_iid".to_string(), issue_iid.to_string());
+        extras.insert(HOOK_INSTALL_ID.to_string(), hook_install_id.to_string());
 
         ChatMatrixContext {
             channel_type: "gitlab".to_string(),
@@ -235,7 +241,19 @@ impl ChatMatrixAdapter for GitLabMatrixAdapter {
             .map_err(|_| anyhow::anyhow!("gitlab project_id parse"))?;
         let issue_iid: u32 = ctx.extras.get("issue_iid").and_then(|v| v.parse().ok()).unwrap_or(7);
         let env = note_hook_envelope(project_id, issue_iid, body);
-        post_webhook(addr, &ctx.webhook_secret, &self.next_delivery_id(), &env).await
+        let hook_install_id: i64 = ctx
+            .extras
+            .get(HOOK_INSTALL_ID)
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| anyhow::anyhow!("gitlab context has no hook install id"))?;
+        post_webhook(
+            addr,
+            hook_install_id,
+            &ctx.webhook_secret,
+            &self.next_delivery_id(),
+            &env,
+        )
+        .await
     }
 
     fn seed_thread_with_comments(&self, ctx: &ChatMatrixContext, count: usize) {
@@ -347,8 +365,12 @@ fn synthetic_install(
     }
 }
 
+/// Posts a delivery to the install's hook URL as the server registers it, the
+/// only GitLab hook URL it serves:
+/// `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`.
 async fn post_webhook(
     addr: SocketAddr,
+    install_id: i64,
     webhook_secret: &str,
     delivery_id: &str,
     body: &serde_json::Value,
@@ -356,7 +378,7 @@ async fn post_webhook(
     let body_bytes = serde_json::to_vec(body)?;
     let now = chrono::Utc::now().timestamp();
     let sig = sign_for_test(&body_bytes, now);
-    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{webhook_secret}");
+    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{install_id}/{webhook_secret}");
     let resp = reqwest::Client::new()
         .post(&url)
         .header(GITLAB_SIGNATURE_HEADER, &sig)
@@ -407,7 +429,7 @@ impl GitLabMatrixAdapter {
         let project_a = self.next_project_id();
         let project_b = self.next_project_id();
 
-        seed_install_and_binding(
+        let hook_install_a = seed_install_and_binding(
             state.channel_store.as_ref(),
             state.chat_org_installs.as_ref(),
             state.chat_project_bindings.as_ref(),
@@ -418,7 +440,7 @@ impl GitLabMatrixAdapter {
             "matrix-tenant-a",
         )
         .await;
-        seed_install_and_binding(
+        let hook_install_b = seed_install_and_binding(
             state.channel_store.as_ref(),
             state.chat_org_installs.as_ref(),
             state.chat_project_bindings.as_ref(),
@@ -442,9 +464,11 @@ impl GitLabMatrixAdapter {
         let mut extras_a = HashMap::new();
         extras_a.insert("project_id".to_string(), project_a.to_string());
         extras_a.insert("issue_iid".to_string(), issue_a.to_string());
+        extras_a.insert(HOOK_INSTALL_ID.to_string(), hook_install_a.to_string());
         let mut extras_b = HashMap::new();
         extras_b.insert("project_id".to_string(), project_b.to_string());
         extras_b.insert("issue_iid".to_string(), issue_b.to_string());
+        extras_b.insert(HOOK_INSTALL_ID.to_string(), hook_install_b.to_string());
 
         SelfHostedFixture {
             adapter_a: ChatMatrixContext {

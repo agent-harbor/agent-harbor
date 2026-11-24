@@ -94,6 +94,8 @@ Configuration keys:
   - **Sources**: Configuration.md (lines 172, 183), CLI.md (line 77)
 - `working-copy` (string: "auto"|"cow-overlay"|"worktree"|"in-place") - Working copy strategy
   - **Sources**: Configuration.md (lines 173, 184), CLI.md (line 78)
+- `execution-environment` (string: "auto"|"host"|"devcontainer"|"vm-guest") - Where Agent Harbor runs; selects the devcontainer or VM-guest provider rules. VM guest images set `vm-guest` at system scope, enforced
+  - **Sources**: Configuration.md (§ Filesystem Snapshots), CLI-FS-Snapshot-Provider-Selection.md (§ Inside a devcontainer, § Inside a VM guest)
 
 **Subsystem Config Types**: `FsSnapshotsConfig`, `SandboxConfig`
 
@@ -606,6 +608,53 @@ resolves and floors them and passes them to the recorder, which owns the launch:
 **Subsystem Config Type**: `ProxySilenceSettings` and `InvestigatorSettings` (inside
 `AntiHaltingSettings`)
 
+### 6g. Repository State Fetcher (ah-config-types, ah-repository-fetcher, ah-rest-server, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`RepositoryFetcherConfig`, its `validate`, and
+`resolve_repository_fetcher`); applied to `ah_repository_fetcher::FetcherConfig` by
+`ah_rest_server::repository_fetcher::apply_repository_fetcher_settings`, which both the REST
+server's TOML file (`[repository-fetcher]`, unknown keys refused) and the daemon's own
+configuration (`ah-cli` `repository_fetcher_config`) go through (milestone RSF-M1 stage 4)
+
+Configuration keys (all security-critical, `TrustedScopesOnly`: a repository's or an
+un-enrolled workspace file's value is ignored and reported by `ah config --explain-security`;
+the daemon reads the section only from the system, managed and user files). Durations are
+strings in the configuration duration syntax and must be positive:
+
+- `repository-fetcher.enabled` (boolean, default `true`) - Background fetching; off, the
+  model keeps its last state and `ah workspace repos` marks it as not being refreshed
+- `repository-fetcher.interval` (duration, default `5m` daemon, `1m` server) - Round interval
+  of an active remote
+- `repository-fetcher.dormant-interval` (duration, default `1h`) - Round interval of a dormant
+  remote
+- `repository-fetcher.active-window` (duration, default `7d`) - How recently a checkout must
+  have been used for its remotes to be active
+- `repository-fetcher.max-concurrent` (integer ≥ 1, default `4`) - Rounds at once
+- `repository-fetcher.max-per-host` (integer ≥ 1, default `2`) - Rounds at once against one
+  host
+- `repository-fetcher.probe-timeout` (duration, default `60s`) - Probe limit; also the longest
+  wait for a Reprobuild pool's lock
+- `repository-fetcher.fetch-timeout` (duration, default `10m`) - Fetch limit
+- `repository-fetcher.max-backoff` (duration, default `1h`) - Longest wait after failures
+- `repository-fetcher.filter` (`blob:none` | `none`, default `blob:none` daemon, `none`
+  server) - Partial-clone filter of daemon-owned mirrors
+- `repository-fetcher.exclude` (array of globs, default empty) - Remotes (canonical form) or
+  local paths never fetched; each glob is compiled when the section is read
+- `repository-fetcher.mirror-retention` (duration, default `30d`) - When an unused mirror, or
+  the fetcher's refs in a Reprobuild pool, is deleted
+- `repository-fetcher.mirror-location` (`daemon` | `reprobuild-clones`, default `daemon`) -
+  Where remotes are fetched; a multi-tenant server refuses to start with `reprobuild-clones`
+- `repository-fetcher.reprobuild-clones-root` (absolute path, default Reprobuild's cache-root
+  resolution) - The `…/reprobuild/clones` directory
+  - **Sources** (every key): Configuration.md §"`[repository-fetcher]` Section",
+    Repository-State-Fetcher.md §"Configuration", §"Reprobuild clone-cache mode"
+
+A malformed or out-of-range value stops the REST server; in the daemon it turns the fetcher
+off (logged with the key) and the rest of the daemon runs.
+
+**Subsystem Config Type**: `RepositoryFetcherConfig` → `RepositoryFetcherSettings` →
+`ah_repository_fetcher::FetcherConfig` (`ServerConfig::repository_fetcher`)
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays
@@ -632,6 +681,16 @@ Configuration keys:
 
 **Subsystem Config Type**: `TomlWorkspaceFeedConfig` → `ServerConfig::workspace_feed_fetch_allow`
 
+- `named-starting-points.state-dir` (absolute path; required to enable the section),
+  `named-starting-points.environment` (identifier, default `local`) and
+  `named-starting-points.refresh-cadence-secs` (positive integer, default 900) - Start the
+  named starting-point maintenance worker, which keeps the named starting points of enrolled
+  workspaces prepared and current; absent, no worker runs. A malformed value stops the server.
+  - **Sources**: Configuration.md §"`[named-starting-points]` Section (server)",
+    Named-Starting-Points.md §"Preparation" ("What triggers maintenance")
+
+**Subsystem Config Type**: `TomlNamedStartingPointsConfig` → `ServerConfig::named_starting_points`
+
 - `llm-proxy.allow-plain-http` (boolean, default `false`) - Issue device and service proxy
   tokens to requests that reached the server over plain HTTP from another host (otherwise
   `403 llm_proxy_plain_http_refused`). `ah-rest-server` reads it from its `--config` TOML file;
@@ -642,11 +701,11 @@ Configuration keys:
 
 **Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`
 
-- `usage-summary.keep-alive-millis` (integer, default `15000`, positive) - How often the
-  usage-summary stream sends a `: keep-alive` comment while it has nothing else to send.
-  `ah-rest-server` reads it from its `--config` TOML file
+- `usage-summary.keep-alive-millis` (integer, default `15000`, positive) - Retained for existing
+  configuration files; it has no effect since the usage-summary stream was removed.
+  `ah-rest-server` still reads it from its `--config` TOML file
   - **Sources**: Configuration.md §"`[usage-summary]` Section (server)", REST-Service/API.md
-    §"The usage-summary stream"
+    §"Session watch streams"
 
 **Subsystem Config Type**: `TomlUsageSummaryConfig` → `ServerConfig::usage_summary_keep_alive_millis`
 

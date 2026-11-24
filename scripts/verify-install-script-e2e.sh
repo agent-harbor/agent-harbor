@@ -2,11 +2,15 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# End-to-end verification of install.sh using test repositories.
+# End-to-end verification of the install script using test repositories.
 #
-# This script tests install.sh by running it inside a Docker container with
-# repository URLs pointing to a local test repository server. It verifies that:
-#   1. install.sh correctly detects the distribution
+# This script bundles install/ (scripts/bundle-install-script.sh), the script
+# served at install.agent-harbor.com, and pipes it into `sh` inside a Docker
+# container, as `curl -fsSL https://install.agent-harbor.com | sh -s -- --yes`
+# does, with repository URLs pointing to a local test repository server. The
+# container's own sh runs it: dash on Debian and Ubuntu, busybox ash on Alpine
+# (which has no bash until the script installs it). It verifies that:
+#   1. the script correctly detects the distribution
 #   2. The repository is properly configured
 #   3. Packages are installed successfully
 #   4. Installed binaries work (ah --version, ah webui smoke test)
@@ -16,7 +20,7 @@
 #
 # Options:
 #   --repo-url URL          Base URL for test repositories (default: http://host.docker.internal:8080)
-#   --install-script PATH   Path to install.sh (default: scripts/install.sh)
+#   --install-script PATH   Script to test (default: the bundle of install/, built here)
 #   --skip-webui            Skip the webui smoke test
 #   -h, --help              Show this help message
 #
@@ -44,7 +48,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Default values
 REPO_BASE_URL="http://host.docker.internal:8080"
-INSTALL_SCRIPT="${SCRIPT_DIR}/install.sh"
+INSTALL_SCRIPT="" # empty: bundle install/ into a scratch directory
 SKIP_WEBUI=false
 TEST_ALL=false
 
@@ -86,7 +90,7 @@ End-to-end verification of install.sh using test repositories.
 
 Options:
   --repo-url URL          Base URL for test repositories (default: http://host.docker.internal:8080)
-  --install-script PATH   Path to install.sh (default: scripts/install.sh)
+  --install-script PATH   Script to test (default: the bundle of install/, built here)
   --skip-webui            Skip the webui smoke test
   --test-all              Test all supported distros
   -h, --help              Show this help message
@@ -181,6 +185,17 @@ test_distro() {
   log_step "Testing install.sh on ${distro}"
   log_info "Distro type: ${distro_type}"
 
+  # The script under test: the bundle of install/ unless one was given.
+  if [[ -z "${INSTALL_SCRIPT}" ]]; then
+    BUNDLE_DIR="$(mktemp -d)"
+    trap 'rm -rf "${BUNDLE_DIR:?}"' EXIT
+    if ! "${SCRIPT_DIR}/bundle-install-script.sh" "${BUNDLE_DIR}" >&2; then
+      log_error "bundle-install-script.sh failed"
+      return 1
+    fi
+    INSTALL_SCRIPT="${BUNDLE_DIR}/install.sh"
+  fi
+
   # Validate install script exists
   if [[ ! -f "${INSTALL_SCRIPT}" ]]; then
     log_error "install.sh not found: ${INSTALL_SCRIPT}"
@@ -208,7 +223,6 @@ test_distro() {
   # Prepare environment variables for the container
   local env_vars=()
   env_vars+=("-e" "SKIP_GPG_CHECK=true")
-  env_vars+=("-e" "SKIP_VERIFY=false")
   env_vars+=("-e" "NO_COLOR=true")
 
   case "${distro_type}" in
@@ -291,8 +305,8 @@ set -eu
 echo "=== Testing install.sh on '"${distro}"' ==="
 echo ""
 
-echo "[1/5] Running install.sh..."
-sh /install.sh
+echo "[1/5] Running the install script, piped into sh as curl | sh does..."
+sh -s -- --yes < /install.sh
 echo ""
 
 echo "[2/5] Verifying ah --version..."

@@ -2,7 +2,7 @@
 source: crates/ah-tui/tests/snapshot_agent_question_card.rs
 expression: text
 ---
- Agent Activity  question-session
+ Agent Activity  question-session  · Default
 
 
 
@@ -21,4 +21,4 @@ expression: text
    │   ( ) 2. API key                                                       │
    │   ( ) 3. Device code                                                   │
    ╰────────────────────────────────────────────────────────────────────────╯
- ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB
+ ? All shortcuts         0 halts prevented • 0 changes recorded · 0 MB

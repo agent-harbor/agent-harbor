@@ -1,5 +1,5 @@
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  Codex session                                                                      ║
+║ Agent Activity  Codex session  · Default                                                           ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
@@ -28,5 +28,5 @@
 ║  │ ╭─────────┬───────────╮                                                 ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                                                 ╰──────┴───────────╯    ║
-║ ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                           F4 Switch to Codex TUI ║
+║ ? All shortcuts        0 halts prevented • 0 changes recorded · 0 MB        F4 Switch to Codex TUI ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

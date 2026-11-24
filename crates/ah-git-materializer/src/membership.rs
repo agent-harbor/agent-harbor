@@ -20,6 +20,9 @@
 //! depends-on = ["shared"]
 //! credential = "github-org"    # a credential reference, never a secret
 //!
+//! [repositories.frontend.path-inputs]  # a monorepo's build inputs by path
+//! "apps/web" = ["libs/ui"]     # selecting apps/web also needs libs/ui
+//!
 //! [repositories.frontend.llm-policy]
 //! classification = "proprietary"
 //! allowed-accounts = ["company-a-work"]
@@ -88,6 +91,19 @@ pub struct RepositoryEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub llm_policy: Option<ah_config_types::repo::RepoLlmPolicyConfig>,
+    /// The build inputs of a monorepo's paths (`[repositories.<id>.path-inputs]`):
+    /// a directory of the repository → the other directories it needs to
+    /// build. A path-prefix selection's `plan` reports, for its prefixes, the
+    /// inputs of every declared directory that contains a prefix or lies
+    /// below one, transitively (`specs/Workspace-Repositories.md`
+    /// § "Path-prefix selections"). Keys and values are paths inside the
+    /// repository; whether they exist is checked when a selection is planned.
+    #[serde(
+        default,
+        rename = "path-inputs",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub path_inputs: BTreeMap<String, Vec<String>>,
 }
 
 fn default_ref() -> String {
@@ -139,6 +155,16 @@ impl Membership {
             if let Some(track) = &repo.track {
                 check_tracked_branches(track).map_err(|e| format!("repository {id}: {e}"))?;
             }
+            for (path, inputs) in &repo.path_inputs {
+                for checked in std::iter::once(path).chain(inputs) {
+                    let normalized = checked.strip_suffix('/').unwrap_or(checked);
+                    if let Err((class, why)) = classify_path(normalized) {
+                        return Err(format!(
+                            "repository {id} declares path input {checked:?} ({class}: {why})"
+                        ));
+                    }
+                }
+            }
             for dependency in &repo.depends_on {
                 if !self.repositories.contains_key(dependency) {
                     return Err(format!(
@@ -178,6 +204,26 @@ mod tests {
         assert!(Membership::parse(text).is_err());
         let text = "[repositories.a]\npath = \"a\"\nurl = \"u\"\n";
         assert!(Membership::parse(text).is_ok());
+    }
+
+    /// NSP6: `path-inputs` is parsed, and a path outside the repository in
+    /// it is refused.
+    #[test]
+    fn path_inputs_are_parsed_and_checked() {
+        let text = "[repositories.m]\npath = \"m\"\nurl = \"u\"\n\
+                    [repositories.m.path-inputs]\n\"apps/web\" = [\"libs/ui\"]\n";
+        let membership = Membership::parse(text).expect("parses");
+        assert_eq!(
+            membership.repositories["m"].path_inputs["apps/web"],
+            vec!["libs/ui".to_string()]
+        );
+        for bad in ["../x", "/abs", "a/.git/b", ""] {
+            let text = format!(
+                "[repositories.m]\npath = \"m\"\nurl = \"u\"\n\
+                 [repositories.m.path-inputs]\n\"apps/web\" = [\"{bad}\"]\n"
+            );
+            assert!(Membership::parse(&text).is_err(), "{bad:?} accepted");
+        }
     }
 
     /// RAR2: a repository entry carries its LLM policy table, and a misspelled

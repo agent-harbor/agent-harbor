@@ -113,6 +113,7 @@ use ah_credentials::held::{
     HeldFailure, HeldLoginShape, HeldLogins, RefreshEndpoints, accounts_serving,
 };
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
+use ah_credentials::pool_admission::{HoldCause, PoolVerdict};
 use ah_credentials::provider_headers::{
     AuthMode, ProviderKind, credential_info_from_stored, opencode_provider_key_info,
     provider_headers,
@@ -127,7 +128,7 @@ use futures::future::BoxFuture;
 
 use super::capture::{AccountEventLine, CaptureSession, CaptureSessionRequest, CaptureSessions};
 use super::selection::{
-    BACKOFF_WITHOUT_RESET, BindingDecision, LimitBook, OrderInputs, SelectionReason,
+    AccountLoad, BACKOFF_WITHOUT_RESET, BindingDecision, LimitBook, OrderInputs, SelectionReason,
     SelectionSettings, candidate_order_admitted, candidate_order_explained, replay_bound,
 };
 use super::switch_coordinator::{PassOnCause, SwitchReason};
@@ -1352,6 +1353,11 @@ pub struct SelectionRequest {
     pub named: Option<String>,
     /// The proxy's affinity record for the session's AH session id.
     pub session_affinity: Option<String>,
+    /// The AH session still has a live capture session on the
+    /// [`Self::session_affinity`] account: the opening continues a session
+    /// live there, which is no new binding
+    /// ([`super::selection::OrderInputs::session_affinity_live`]).
+    pub session_affinity_live: bool,
     /// The proxy's record of the agent conversation the session continues
     /// (`continues_native_session`, decision Q119).
     pub native_session_affinity: Option<String>,
@@ -1371,6 +1377,16 @@ pub struct SelectionRequest {
     /// request; interactive when absent): what happens when no account
     /// passes the five-hour admission gate.
     pub launch_class: ah_credentials::LaunchClass,
+    /// The strategy that orders the scored selection
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1): `balanced`
+    /// unless the capture-session request or the operator's switch names
+    /// another. A strategy replaces only the ordering of step 4
+    /// ([`super::selection::order_by_strategy`]).
+    pub strategy: ah_domain_types::AccountStrategy,
+    /// When each account was last used by a session of this proxy host
+    /// ([`CaptureSessions::last_used_by_account`]): what `round-robin` orders
+    /// by. Read only for that strategy.
+    pub recency: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
 }
 
 impl SelectionRequest {
@@ -1380,6 +1396,7 @@ impl SelectionRequest {
             agent,
             named: None,
             session_affinity: None,
+            session_affinity_live: false,
             native_session_affinity: None,
             associated_account: None,
             policy: None,
@@ -1387,6 +1404,8 @@ impl SelectionRequest {
             exclude: Vec::new(),
             alternates_only: false,
             launch_class: ah_credentials::LaunchClass::Interactive,
+            strategy: ah_domain_types::AccountStrategy::Balanced,
+            recency: std::collections::HashMap::new(),
         }
     }
 }
@@ -1415,12 +1434,72 @@ impl SelectedCredential {
     }
 }
 
+/// A limit an account has just entered, with the sessions live on this host
+/// at that instant (OBS-AREQ17 items 3 and 4,
+/// [`RemoteAccounts::limit_entry`]).
+pub(crate) struct LimitEntry {
+    accounts: Arc<RemoteAccounts>,
+    agent: AgentSoftware,
+    name: String,
+    window: &'static str,
+    five_hour: ah_account_limits::FiveHourLimitState,
+    live: Vec<((AgentSoftware, String), Option<SelectionReason>)>,
+    via_detour: bool,
+}
+
+impl LimitEntry {
+    /// Count the entry: one `account_limit_events_total` by window and cause
+    /// (`placed` when at least one live session on the account was bound by
+    /// Agent Harbor's choice, `forced` when all of them were forced, `outside`
+    /// with none); for a weekly window also the live sessions it interrupts,
+    /// under the account's 5-hour state. The sessions are mapped to accounts
+    /// exactly as `account_live_sessions` counts them (decision Q39: a
+    /// session bound to a held login counts toward the login's account).
+    pub(crate) async fn count(self) {
+        let mut placed = super::selection::LiveBindings::new();
+        let mut forced = super::selection::LiveBindings::new();
+        for (key, reason) in self.live {
+            // A session whose record has no reason is counted as placed: the
+            // conservative reading for the measure (MAS-AREQ2) it feeds.
+            let class = if reason.is_some_and(SelectionReason::is_forced) {
+                &mut forced
+            } else {
+                &mut placed
+            };
+            *class.entry(key).or_insert(0) += 1;
+        }
+        let source = &self.accounts.source;
+        let on_account = |load: std::collections::HashMap<(AgentSoftware, String), u32>| {
+            load.get(&(self.agent, self.name.clone())).copied().unwrap_or(0)
+        };
+        let placed = on_account(source.load_by_account(&placed).await)
+            .saturating_add(u32::from(self.via_detour));
+        let forced = on_account(source.load_by_account(&forced).await);
+        let counters = &self.accounts.selection_counters;
+        counters.record_limit_event(
+            self.agent.cli_arg(),
+            self.window,
+            super::selection::LimitCause::of_live(placed, forced),
+        );
+        if self.window == super::selection::LIMIT_WINDOW_WEEKLY {
+            counters.record_interrupted(
+                self.agent.cli_arg(),
+                &self.name,
+                self.five_hour.as_str(),
+                placed.saturating_add(forced),
+            );
+        }
+    }
+}
+
 /// What [`RegistryCredentialSource`] ranked for one selection request.
 enum Ranked {
     /// The named account, permitted by the policy.
     Named {
         config: CredentialsConfig,
         account: Box<Account>,
+        /// Its live sessions on this host and its cap in force (OBS-AREQ17).
+        load: AccountLoad,
     },
     /// The accounts to try, in order, each with why.
     Order {
@@ -1459,6 +1538,13 @@ pub trait UpstreamCredentialSource: Send + Sync {
         _book: &'a LimitBook,
     ) -> BoxFuture<'a, Result<Vec<(AgentSoftware, String)>, InjectionError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Every account this source serves, as (the account's own agent, name),
+    /// whatever its status: the agents and accounts the metrics export at 0
+    /// before their first event (OBS-AREQ17). The default knows none.
+    fn served_accounts(&self) -> BoxFuture<'_, Vec<(AgentSoftware, String)>> {
+        Box::pin(async { Vec::new() })
     }
 
     /// The proxy host's selection and switching settings, read now.
@@ -1529,6 +1615,12 @@ pub struct RegistryCredentialSource {
     /// calibration exists, so such a window is gated in percentage points
     /// (capacity 100, the operator's ruling of 2026-11-15).
     five_hour_capacity: Arc<std::collections::HashMap<String, f64>>,
+    /// The claim owner's view of the pool members in use (VAR-AREQ3, Q120,
+    /// Q122): with it, an account held back only by its tried member's own
+    /// fault stays admissible while its pool has an unused, usable member
+    /// ([`ah_credentials::pool_admission`]). `None` (no claim owner is
+    /// configured on this host) is the selection without the pool.
+    pool: Option<Arc<dyn ah_credentials::pool_admission::PoolMemberUse>>,
 }
 
 impl RegistryCredentialSource {
@@ -1561,7 +1653,20 @@ impl RegistryCredentialSource {
             google,
             cursor,
             five_hour_capacity: Arc::default(),
+            pool: None,
         }
+    }
+
+    /// Enable the pool's admission hook (VAR-AREQ3, milestone M27.2) with
+    /// the claim owner's view of the members in use. The hook changes only
+    /// which accounts are held back before the scored selection; the
+    /// selection order is unchanged (Q121).
+    pub fn with_pool_admission(
+        mut self,
+        in_use: Arc<dyn ah_credentials::pool_admission::PoolMemberUse>,
+    ) -> Self {
+        self.pool = Some(in_use);
+        self
     }
 
     /// Admission reads `capacities` (account name to `C-hat`, in the
@@ -1698,7 +1803,11 @@ impl RegistryCredentialSource {
     ) -> Result<SelectedCredential, InjectionError> {
         let agent = request.agent;
         let (config, order) = match self.ranked(request, book, true).await? {
-            Ranked::Named { config, account } => {
+            Ranked::Named {
+                config,
+                account,
+                load,
+            } => {
                 // A named account is ranked by nobody, but its weekly window
                 // is still the one the binding metric buckets by.
                 let weekly = ah_credentials::weekly_expiry(
@@ -1711,7 +1820,7 @@ impl RegistryCredentialSource {
                 let credential = self.resolve_account(config, *account).await?;
                 return Ok(SelectedCredential::new(
                     credential,
-                    BindingDecision::unranked(SelectionReason::Named, weekly),
+                    BindingDecision::unranked(SelectionReason::Named, weekly).with_load(load),
                 ));
             }
             Ranked::Order { config, order } => (config, order),
@@ -1803,9 +1912,20 @@ impl RegistryCredentialSource {
                 }
                 _ => {}
             }
+            // OBS-AREQ17: a named binding counts over the cap like any other.
+            let load = AccountLoad {
+                live: live_load(std::slice::from_ref(&account), &all, &request.live)
+                    .get(&account.name)
+                    .copied()
+                    .unwrap_or(0),
+                cap: book.bound(account.agent, &account.name).unwrap_or_else(|| {
+                    self.selection_settings().weights_for(&agent).max_concurrent_per_account
+                }),
+            };
             return Ok(Ranked::Named {
                 config,
                 account: Box::new(account),
+                load,
             });
         }
 
@@ -1854,15 +1974,43 @@ impl RegistryCredentialSource {
                 book.health().record_verified(account.agent, &account.name, at);
             }
         }
-        let limited: std::collections::HashSet<String> = agent_accounts
+        // Each held account with its cause: a usage limit is the account's,
+        // shared by every member (Q86); an unhealthy account without one is
+        // held for its tried credential's own authentication fault (Q95).
+        let holds: std::collections::BTreeMap<String, HoldCause> = agent_accounts
             .iter()
-            .filter(|account| {
-                book.is_unhealthy(account.agent, &account.name)
-                    || account_limited_until(view.as_ref(), book, account.agent, &account.name, now)
-                        .is_some()
+            .filter_map(|account| {
+                if account_limited_until(view.as_ref(), book, account.agent, &account.name, now)
+                    .is_some()
+                {
+                    Some((account.name.clone(), HoldCause::SharedLimit))
+                } else if book.is_unhealthy(account.agent, &account.name) {
+                    Some((account.name.clone(), HoldCause::TriedMember))
+                } else {
+                    None
+                }
             })
-            .map(|account| account.name.clone())
             .collect();
+        // The pool's admission hook (VAR-AREQ3, Q120; `held_after_pool`).
+        let (limited, pooled) =
+            super::selection::held_after_pool(&agent_accounts, &holds, self.pool.as_deref());
+        for (name, verdict) in pooled.iter().flat_map(|pooled| &pooled.verdicts) {
+            match verdict {
+                PoolVerdict::Kept { member_id } => tracing::info!(
+                    account = %name,
+                    member = %member_id,
+                    "remote proxy: the account's pool keeps it admissible"
+                ),
+                PoolVerdict::Held { skipped } => tracing::debug!(
+                    account = %name,
+                    skipped = ?skipped
+                        .iter()
+                        .map(|m| (m.member_id.as_str(), m.reason.as_str()))
+                        .collect::<Vec<_>>(),
+                    "remote proxy: no usable pool member keeps the account admissible"
+                ),
+            }
+        }
         // An account its organization refused (spec § The organization
         // refusal) is no last resort: unlike a limited one it never serves
         // again by itself, so neither the load fallback nor an affinity or
@@ -1875,6 +2023,9 @@ impl RegistryCredentialSource {
                 .map(|account| account.name.clone()),
         );
         let mut live = live_load(&agent_accounts, &all, &request.live);
+        // This host's own live sessions, before the other devices' load: what
+        // `account_live_sessions` exports, for the over-cap count (OBS-AREQ17).
+        let local_live = live.clone();
         add_other_devices_load(&mut live, &agent_accounts, view.as_ref(), now);
         // The operator's overdue-boost `N`, `τ` and `B` for this agent
         // (`MAS-AREQ7`); the per-account targets reach the candidates through
@@ -1886,6 +2037,7 @@ impl RegistryCredentialSource {
             policy: policy.as_ref(),
             default_account: config.default_account_for_agent(agent.cli_arg()),
             session_affinity: request.session_affinity.as_deref(),
+            session_affinity_live: request.session_affinity_live,
             native_session_affinity: request.native_session_affinity.as_deref(),
             associated_account: request.associated_account.as_deref(),
             exclude: &exclude,
@@ -1898,6 +2050,10 @@ impl RegistryCredentialSource {
             rotation: &rotation,
             now,
         };
+        // The reset ordering's population at this opening (OBS-AREQ17): only
+        // the admission-gated ranking of an opening measures it.
+        let mut reset_order = super::selection::ResetOrderFacts::default();
+        let mut bounds: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let order = if gated {
             let admission = ah_credentials::AdmissionInputs {
                 gate_states: book.gate_states(
@@ -1919,9 +2075,12 @@ impl RegistryCredentialSource {
             };
             let admitted = candidate_order_admitted(&inputs, &admission)
                 .map_err(|error| policy_error(error.to_string()))?;
-            book.store_gate_states(&admitted.gate_states, |name| {
+            let agent_of = |name: &str| {
                 agent_accounts.iter().find(|account| account.name == name).map(|a| a.agent)
-            });
+            };
+            book.store_gate_states(&admitted.gate_states, agent_of);
+            book.store_bounds(&admitted.bounds, agent_of);
+            bounds.extend(admitted.bounds.iter().cloned());
             if let Some(wait) = admitted.deferred {
                 return Err(InjectionError::AdmissionDeferred {
                     agent: agent.cli_arg().to_string(),
@@ -1929,9 +2088,30 @@ impl RegistryCredentialSource {
                     cause: wait.cause,
                 });
             }
+            reset_order = admitted.reset_order;
             admitted.ranked
         } else {
             candidate_order_explained(&inputs).map_err(|error| policy_error(error.to_string()))?
+        };
+        // ASTR-AREQ1: a strategy other than `balanced` replaces only the
+        // ordering of the scored step; what the scored selection admitted and
+        // excluded is unchanged.
+        let order = {
+            let headroom = |name: &str| {
+                agent_accounts.iter().find(|account| account.name == name).and_then(|account| {
+                    super::selection::binding_headroom(
+                        &ah_credentials::LimitSnapshotSource::account_limits(&snapshots, account),
+                    )
+                })
+            };
+            super::selection::order_by_strategy(
+                order,
+                request.strategy,
+                &super::selection::StrategyReadings {
+                    headroom: &headroom,
+                    last_used: &request.recency,
+                },
+            )
         };
         let order = order
             .into_iter()
@@ -1939,7 +2119,20 @@ impl RegistryCredentialSource {
                 agent_accounts
                     .iter()
                     .find(|account| account.name == ranked.name)
-                    .map(|account| (account.clone(), BindingDecision::of(&ranked)))
+                    .map(|account| {
+                        let load = AccountLoad {
+                            live: local_live.get(&account.name).copied().unwrap_or(0),
+                            cap: bounds
+                                .get(&account.name)
+                                .copied()
+                                .or_else(|| book.bound(account.agent, &account.name))
+                                .unwrap_or(weights.max_concurrent_per_account),
+                        };
+                        (
+                            account.clone(),
+                            BindingDecision::of_admitted(&ranked, &reset_order).with_load(load),
+                        )
+                    })
             })
             .collect();
         Ok(Ranked::Order { config, order })
@@ -2729,6 +2922,24 @@ impl UpstreamCredentialSource for RegistryCredentialSource {
         Box::pin(self.permitted_impl(request, book))
     }
 
+    fn served_accounts(&self) -> BoxFuture<'_, Vec<(AgentSoftware, String)>> {
+        Box::pin(async move {
+            let Ok(config) = self.load_config() else {
+                return Vec::new();
+            };
+            let registry = AccountRegistry::new(config);
+            if registry.load().await.is_err() {
+                return Vec::new();
+            }
+            registry
+                .all_accounts()
+                .await
+                .into_iter()
+                .map(|account| (account.agent, account.name))
+                .collect()
+        })
+    }
+
     fn settings(&self) -> SelectionSettings {
         self.selection_settings()
     }
@@ -2787,6 +2998,30 @@ fn read_credentials_config(path: &Path) -> anyhow::Result<CredentialsConfig> {
     }
 }
 
+/// What an operator-initiated switch did ([`RemoteAccounts::operator_switch`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OperatorSwitched {
+    /// The account the session was on.
+    pub(crate) previous: String,
+    /// The account its next request uses.
+    pub(crate) account: String,
+}
+
+/// Why an operator-initiated switch moved nothing
+/// ([`RemoteAccounts::operator_switch`]); the first three are the `409`
+/// reasons of `POST /api/v1/sessions/{id}/account-switch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OperatorSwitchRefusal {
+    /// The session was launched with a named account.
+    Pinned,
+    /// No permitted alternate that is not limited.
+    NoAlternate,
+    /// The named target cannot be the session's account.
+    TargetNotPermitted,
+    /// The host could not decide (its credential store is unavailable).
+    Failed,
+}
+
 /// What account selection and runtime switching share across the
 /// connections of one `serve-remote` process: the credential source, the
 /// limit book and the capture-session table (for the live load and the
@@ -2810,6 +3045,9 @@ pub(crate) struct RemoteAccounts {
     /// The new bindings made, by decision reason and the days to the
     /// account's weekly reset (`MAS-AREQ7`, `super::observability`).
     pub(crate) bindings: super::observability::BindingCounters,
+    /// The selection and admission counters of OBS-AREQ17 (EWS11,
+    /// `super::observability::SelectionCounters`).
+    pub(crate) selection_counters: super::observability::SelectionCounters,
     /// Where the usage record of every inference request goes
     /// (`super::usage_feed`, LRC-AREQ1): the server, when the proxy verifies
     /// tokens with one. Set once; unset, no record is emitted.
@@ -2824,6 +3062,9 @@ pub(crate) struct RemoteAccounts {
     /// of every capture session is recorded in it; `serve-remote` opens it on
     /// a file in its state directory so a restart rebuilds the counters.
     pub(crate) cold_cache: Arc<crate::cold_cache_loss::ColdCacheFeed>,
+    /// The usage metrics of every upstream response relayed or replayed
+    /// (`super::usage_metrics`, EWS12).
+    pub(crate) usage_metrics: super::usage_metrics::UsageCounters,
 }
 
 impl RemoteAccounts {
@@ -2836,22 +3077,106 @@ impl RemoteAccounts {
         request: &CaptureSessionRequest,
         agent: AgentSoftware,
     ) -> Result<SelectedCredential, InjectionError> {
+        let session_affinity = self.sessions.affinity(agent, &request.ah_session_id);
+        let now = chrono::Utc::now();
+        // A reopening of an AH session whose capture session is still live on
+        // its affinity account continues that session: no new binding, so no
+        // concurrency bound or gate refuses it (`MAS-INV5`).
+        let session_affinity_live = session_affinity.as_deref().is_some_and(|account| {
+            self.sessions.is_live_on(agent, &request.ah_session_id, account, now)
+        });
         let selection = SelectionRequest {
             agent,
             named: request.account.clone(),
-            session_affinity: self.sessions.affinity(agent, &request.ah_session_id),
+            session_affinity,
+            session_affinity_live,
             native_session_affinity: request
                 .continues_native_session
                 .as_deref()
                 .and_then(|conversation| self.sessions.native_affinity(agent, conversation)),
             associated_account: request.associated_account.clone(),
             policy: request.llm_policy.clone(),
-            live: self.sessions.live_bindings(chrono::Utc::now()),
+            live: self.sessions.live_bindings(now),
             exclude: Vec::new(),
             alternates_only: false,
             launch_class: request.launch_class.unwrap_or(ah_credentials::LaunchClass::Interactive),
+            strategy: request.strategy(),
+            recency: self.sessions.last_used_by_account(),
         };
-        self.source.select(&selection, &self.book).await
+        let selected = self.source.select(&selection, &self.book).await;
+        self.record_admission(agent, request.account.is_some(), &selected);
+        selected
+    }
+
+    /// The limit `window` (a limit-event label) that `name` of `agent` (the
+    /// account's own agent) has just entered, with what holds at this instant:
+    /// the sessions live on this host and the reasons they were bound for, and
+    /// the account's 5-hour state (AL48-SEL, read from the snapshot the
+    /// selection reads). [`LimitEntry::count`] records it.
+    ///
+    /// `via_detour` says the response that showed the limit answered a request
+    /// detoured to this account (decision Q95): that request's session is
+    /// bound to another account, and it is counted as one placed session here.
+    pub(crate) fn limit_entry(
+        self: &Arc<Self>,
+        agent: AgentSoftware,
+        name: &str,
+        window: &'static str,
+        via_detour: bool,
+    ) -> LimitEntry {
+        let five_hour = ah_credentials::LimitSnapshotSource::five_hour_limit(
+            &self.book.snapshots(),
+            &ah_account_limits::account_id(agent, name),
+        );
+        LimitEntry {
+            accounts: Arc::clone(self),
+            agent,
+            name: name.to_string(),
+            window,
+            five_hour,
+            live: self.sessions.live_reasons(chrono::Utc::now()),
+            via_detour,
+        }
+    }
+
+    /// [`Self::limit_entry`], counted now.
+    pub(crate) async fn note_limit_entry(
+        self: &Arc<Self>,
+        agent: AgentSoftware,
+        name: &str,
+        window: &'static str,
+        via_detour: bool,
+    ) {
+        self.limit_entry(agent, name, window, via_detour).count().await;
+    }
+
+    /// Count the admission decision of one capture-session opening of `agent`
+    /// (OBS-AREQ17, `admission_decisions_total`): the decision of the account
+    /// it bound ([`BindingDecision::admission_decision`]), `deferred` for the
+    /// `409` wait, `denied` for an unnamed opening refused otherwise. A named
+    /// opening is bound (or refused) without admission (`MAS-INV5`) and counts
+    /// nothing; so do affinity and associated bindings.
+    fn record_admission(
+        &self,
+        agent: AgentSoftware,
+        named: bool,
+        selected: &Result<SelectedCredential, InjectionError>,
+    ) {
+        use super::selection::{AdmissionCause, AdmissionDecision};
+        let decision = match selected {
+            Ok(selected) => selected.decision.admission_decision(),
+            Err(InjectionError::AdmissionDeferred { cause, .. }) => Some((
+                AdmissionDecision::Deferred,
+                AdmissionCause::of_deferral(cause),
+            )),
+            // An opening whose candidates are all at the cap is bound by the
+            // load fallback, so no refusal is the cap's in today's code.
+            Err(_) if !named => Some((AdmissionDecision::Denied, AdmissionCause::Other)),
+            Err(_) => None,
+        };
+        if let Some((decision, cause)) = decision {
+            self.selection_counters.record_admission(agent.cli_arg(), decision, cause);
+        }
     }
 
     /// Count a new binding of `credential`'s account (`MAS-AREQ7`) and record
@@ -2867,6 +3192,15 @@ impl RemoteAccounts {
     ) {
         let agent = credential.agent();
         self.bindings.record(agent.cli_arg(), credential.account_name(), decision);
+        // OBS-AREQ17 item 1: counted at the same point and under the same
+        // agent as `account_bindings_total`, so the four outcomes add up to it.
+        self.selection_counters
+            .record_reset_order(agent.cli_arg(), decision.reset_order);
+        // OBS-AREQ17 item 2: a binding made while the account already held as
+        // many live sessions as its cap, by the binding's reason.
+        if decision.load.is_some_and(AccountLoad::at_or_over_cap) {
+            self.selection_counters.record_over_cap(agent.cli_arg(), decision.reason);
+        }
         let Some(dir) = self.source.health_store() else {
             return;
         };
@@ -3106,6 +3440,107 @@ impl RemoteAccounts {
         }
     }
 
+    /// The operator-initiated switch of `session`
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Operator-initiated
+    /// switch): move it to `target`, or, with none, to the account `strategy`
+    /// chooses under the session's policy, excluding the current and the
+    /// limited accounts. Performed before any fault, for the session's next
+    /// request: every connection of the session reads its binding again at its
+    /// next request ([`ConnectionInjection::current_credential`]) while a
+    /// request in flight finishes on the old account. Re-bound as a fault's
+    /// switch is: the durable binding, the AH session's affinity record, the
+    /// `account_switched` event (reason `operator`) and the switch counter.
+    ///
+    /// Refused, with nothing moved: a session launched with a named account
+    /// ([`OperatorSwitchRefusal::Pinned`]); no permitted alternate that is
+    /// not limited ([`OperatorSwitchRefusal::NoAlternate`]); a target the
+    /// policy does not permit, that is limited or unhealthy, that the host
+    /// cannot present, or that already is the session's account
+    /// ([`OperatorSwitchRefusal::TargetNotPermitted`]).
+    ///
+    /// Serialized with the selections of new sessions and the other moves of
+    /// sessions (the selection turn), so the switch counts in the live load of
+    /// the next selection and two switches of one session do not interleave.
+    pub(crate) async fn operator_switch(
+        &self,
+        session: &CaptureSession,
+        target: Option<&str>,
+        strategy: ah_domain_types::AccountStrategy,
+    ) -> Result<OperatorSwitched, OperatorSwitchRefusal> {
+        if session.is_named() {
+            return Err(OperatorSwitchRefusal::Pinned);
+        }
+        let _turn = self.selection_turn.lock().await;
+        let agent = session.agent();
+        let now = chrono::Utc::now();
+        // A session recorded before proxy-side selection has no account yet:
+        // it is bound now, so there is an account to move away from.
+        if session.binding().account.is_none() {
+            self.credential_for(session).await.map_err(|_| OperatorSwitchRefusal::Failed)?;
+        }
+        let Some(previous) = session.binding().account else {
+            return Err(OperatorSwitchRefusal::Failed);
+        };
+        let selected = match target {
+            Some(target) => {
+                if target == previous {
+                    return Err(OperatorSwitchRefusal::TargetNotPermitted);
+                }
+                // A named choice is checked against the session's policy and
+                // resolved to a credential by the one selection path.
+                let request = SelectionRequest {
+                    named: Some(target.to_string()),
+                    policy: session.llm_policy().cloned(),
+                    ..SelectionRequest::unnamed(agent)
+                };
+                let selected =
+                    self.source.select(&request, &self.book).await.map_err(
+                        |error| match error {
+                            InjectionError::CredentialStoreUnavailable => {
+                                OperatorSwitchRefusal::Failed
+                            }
+                            _ => OperatorSwitchRefusal::TargetNotPermitted,
+                        },
+                    )?;
+                // A target that is limited or unhealthy cannot continue the
+                // session, as an alternate never is.
+                let account = selected.credential.account_name();
+                let credential_agent = selected.credential.agent();
+                if self.book.is_unhealthy(credential_agent, account)
+                    || account_limited_until(
+                        self.source.limit_view().as_ref(),
+                        &self.book,
+                        credential_agent,
+                        account,
+                        now,
+                    )
+                    .is_some()
+                {
+                    return Err(OperatorSwitchRefusal::TargetNotPermitted);
+                }
+                selected
+            }
+            None => {
+                let request = SelectionRequest {
+                    policy: session.llm_policy().cloned(),
+                    live: self.sessions.live_bindings(now),
+                    exclude: vec![previous.clone()],
+                    alternates_only: true,
+                    strategy,
+                    recency: self.sessions.last_used_by_account(),
+                    ..SelectionRequest::unnamed(agent)
+                };
+                self.source.select(&request, &self.book).await.map_err(|error| match error {
+                    InjectionError::CredentialStoreUnavailable => OperatorSwitchRefusal::Failed,
+                    _ => OperatorSwitchRefusal::NoAlternate,
+                })?
+            }
+        };
+        let account = selected.credential.account_name().to_string();
+        self.rebind(session, &account, &previous, SwitchReason::Operator);
+        Ok(OperatorSwitched { previous, account })
+    }
+
     /// When every account `session` may use is limited at `now_ms`, the
     /// earliest time (Unix ms) one of them is released; `None` when one is
     /// not limited, when the session is named (its own account's answer
@@ -3266,6 +3701,38 @@ impl ConnectionInjection {
         if let Err(error) = self.accounts.cold_cache.record(exchange) {
             tracing::warn!(%error, "cannot record the exchange in the account cache ledger");
         }
+    }
+
+    /// The account an attempt is presented as: a detour's, else the
+    /// session's bound one now.
+    fn attempt_identity(&self, detour: Option<&str>) -> crate::mitm::AttemptAccount {
+        let credential = self.attempt_credential(detour);
+        crate::mitm::AttemptAccount {
+            agent: credential.agent().cli_arg().to_string(),
+            account: credential.account_name().to_string(),
+        }
+    }
+
+    /// Count one upstream response in the usage metrics (EWS12), under the
+    /// account `attempt` was sent on.
+    fn record_usage_metrics(
+        &self,
+        origin_host: &str,
+        path: &str,
+        status: u16,
+        request_body: &[u8],
+        response_body: &[u8],
+        attempt: &crate::mitm::AttemptAccount,
+    ) {
+        self.accounts.usage_metrics.record(&super::usage_metrics::UsageExchange {
+            agent: &attempt.agent,
+            account: &attempt.account,
+            origin_host,
+            path: path.split(['?', '#']).next().unwrap_or(""),
+            status,
+            request_body,
+            response_body,
+        });
     }
 
     fn set_credential(&self, credential: UpstreamCredential) {
@@ -3895,6 +4362,20 @@ impl ConnectionInjection {
                 self.accounts
                     .book
                     .mark_limited(account_agent, &account, reset.reset_at_ms as i64);
+                // OBS-AREQ17 item 4: a limit entered with this answer (the
+                // repeats while it holds enter nothing).
+                let window = reset.limiting_window().map(super::selection::limit_event_window_of);
+                if let Some(label) = self.accounts.book.limit_entry_of_answer(
+                    account_agent,
+                    &account,
+                    window,
+                    reset.reset_at_ms as i64,
+                    now_ms as i64,
+                ) {
+                    self.accounts
+                        .note_limit_entry(account_agent, &account, label, history.detour.is_some())
+                        .await;
+                }
             }
             // Decision Q95: a 401 is not held back here; account health
             // (recorded above) decides whether it marks the account.
@@ -3905,7 +4386,23 @@ impl ConnectionInjection {
             UpstreamFault::AuthFailure { .. } if organization_refused => {}
             // An account-level 403 (suspended, out of credit) names its cause
             // in the body: held back as before.
-            UpstreamFault::LimitWithoutReset | UpstreamFault::AuthFailure { .. } => {
+            UpstreamFault::LimitWithoutReset => {
+                self.accounts.book.mark_limited(account_agent, &account, backoff_until);
+                // OBS-AREQ17 item 4: a limit that names no window.
+                if let Some(label) = self.accounts.book.limit_entry_of_answer(
+                    account_agent,
+                    &account,
+                    None,
+                    backoff_until,
+                    now_ms as i64,
+                ) {
+                    self.accounts
+                        .note_limit_entry(account_agent, &account, label, history.detour.is_some())
+                        .await;
+                }
+            }
+            // An account fault, not a limit: held back, not a limit event.
+            UpstreamFault::AuthFailure { .. } => {
                 self.accounts.book.mark_limited(account_agent, &account, backoff_until);
             }
             UpstreamFault::Overload { .. } | UpstreamFault::Other => {
@@ -4292,12 +4789,42 @@ impl UpstreamRequestHooks for ConnectionInjection {
         // account's, whichever agent's session met them (decision Q39).
         let credential = self.attempt_credential(detour);
         let account = credential.account_name().to_string();
+        // RUM-AREQ4: the API-key rate-limit headroom the response reports.
+        self.accounts.usage_metrics.observe_rate_limits(
+            credential.agent().cli_arg(),
+            &account,
+            headers,
+            chrono::Utc::now(),
+        );
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let observations = self.accounts.book.observe_headers(
             credential.agent(),
             &account,
             headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
-            chrono::Utc::now().timestamp_millis(),
+            now_ms,
         );
+        // OBS-AREQ17 item 4: the windows this response shows entering a limit.
+        // The hook is synchronous, so the sessions live at this instant are
+        // read now and counted by a task (the account mapping is async).
+        for label in self.accounts.book.limit_entries_of_readings(
+            credential.agent(),
+            &account,
+            &observations,
+            now_ms,
+        ) {
+            let entry =
+                self.accounts.limit_entry(credential.agent(), &account, label, detour.is_some());
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn(entry.count());
+                }
+                Err(_) => tracing::warn!(
+                    account = %account,
+                    window = label,
+                    "remote proxy: a limit entry outside a runtime is not counted"
+                ),
+            }
+        }
         // Sink (c), milestone AL17: every proxied response's windows reach
         // the server, except those of a response that refused the
         // credential (AL-INVALID-FIX), as on every other sink.
@@ -4331,6 +4858,27 @@ impl UpstreamRequestHooks for ConnectionInjection {
         Box::pin(self.decide_replay(status, headers, body, history))
     }
 
+    /// A replayed or detoured fault answer is an upstream response of the
+    /// account it was sent on (RUM-AREQ2); it carries no usage, so it counts
+    /// one `absent` exchange there and no token.
+    fn record_replayed_fault(
+        &self,
+        origin_host: &str,
+        path: &str,
+        status: u16,
+        request_body: &[u8],
+        attempt: Option<&crate::mitm::AttemptAccount>,
+    ) {
+        // The attempt's account was read before the decision; a decision that
+        // switched the session must not move the fault to the new account.
+        let attempt = attempt.cloned().unwrap_or_else(|| self.attempt_identity(None));
+        self.record_usage_metrics(origin_host, path, status, request_body, &[], &attempt);
+    }
+
+    fn attempt_account(&self, detour: Option<&str>) -> Option<crate::mitm::AttemptAccount> {
+        Some(self.attempt_identity(detour))
+    }
+
     /// The exchange is logged against the account its last attempt was
     /// presented as: a detour's account (decision Q95), not the session's.
     fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>) {
@@ -4350,6 +4898,18 @@ impl UpstreamRequestHooks for ConnectionInjection {
         detour: Option<&str>,
     ) {
         self.record_cold_cache(capture, request_body, response_body, detour);
+        // A proxy-made answer (a switch's local answer) is not an upstream
+        // response: the fault it replaced was counted by the replay loop.
+        if !capture.local_answer {
+            self.record_usage_metrics(
+                capture.origin_host.as_str(),
+                &capture.path,
+                capture.status,
+                request_body,
+                response_body,
+                &self.attempt_identity(detour),
+            );
+        }
         let sink = self.accounts.usage.get();
         let holder = self.accounts.context.get();
         if sink.is_none() && holder.is_none() {
@@ -5297,9 +5857,11 @@ mod tests {
             coordinator: SwitchCoordinator::default(),
             traffic: Default::default(),
             bindings: Default::default(),
+            selection_counters: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: Default::default(),
+            usage_metrics: Default::default(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(
@@ -5714,9 +6276,11 @@ mod tests {
             coordinator: super::super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
             bindings: Default::default(),
+            selection_counters: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: Default::default(),
+            usage_metrics: Default::default(),
         };
         (session, accounts)
     }

@@ -33,15 +33,15 @@ import {
 } from '~/viewmodel/org-chart-vm';
 
 const HEALTH_CLASS: Record<HeartbeatHealth, string> = {
-  healthy: 'bg-green-900/30 text-green-300',
-  running: 'bg-cyan-500/20 text-cyan-300',
-  misfired: 'bg-amber-400/10 text-amber-400',
-  failed: 'bg-red-900/30 text-red-300',
-  skipped: 'bg-surface-hover text-secondary',
-  cancelled: 'bg-surface-hover text-secondary',
-  paused: 'bg-yellow-900/30 text-yellow-400',
-  disabled: 'bg-surface-hover text-muted',
-  'not-observed': 'border border-dashed border-bdr-subtle text-secondary',
+  healthy: 'chip-success',
+  running: 'chip-active',
+  misfired: 'chip-warning',
+  failed: 'chip-error',
+  skipped: 'chip-skipped',
+  cancelled: 'chip-neutral',
+  paused: 'chip-paused',
+  disabled: 'chip-neutral',
+  'not-observed': 'chip-neutral border border-dashed border-bdr-interactive',
 };
 
 export interface HeartbeatTimelineProps {
@@ -73,8 +73,8 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
         <p
           class="rounded border px-3 py-2 text-sm"
           classList={{
-            'border-green-500/30 bg-green-900/20 text-green-400': outcome().ok,
-            'border-red-500/30 bg-red-900/20 text-red-400': !outcome().ok,
+            'border-status-success/40 bg-status-success-bg text-status-success-text': outcome().ok,
+            'border-status-error/40 bg-status-error-bg text-status-error-text': !outcome().ok,
           }}
           role={outcome().ok ? 'status' : 'alert'}
           data-testid="run-now-outcome"
@@ -110,7 +110,7 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
               >
                 <div class="flex flex-wrap items-center gap-2">
                   <span
-                    class={`rounded px-2 py-0.5 text-xs font-semibold ${HEALTH_CLASS[health()]}`}
+                    class={`chip ${HEALTH_CLASS[health()]}`}
                     data-testid={`heartbeat-health-${heartbeat.id}`}
                   >
                     {HEARTBEAT_HEALTH_LABEL[health()]}
@@ -161,7 +161,7 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
                 <div class="mt-2 flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    class="rounded border border-bdr-subtle px-3 py-1 text-xs font-medium text-heading hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+                    class="rounded border border-bdr-subtle px-3 py-1 text-xs font-medium text-heading hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-brand-primary disabled:cursor-not-allowed disabled:opacity-50"
                     disabled={blocked() !== undefined || pending()}
                     title={blocked()}
                     aria-describedby={blocked() ? `run-now-reason-${heartbeat.id}` : undefined}
@@ -179,7 +179,7 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
                     {sessionId => (
                       <A
                         href={`/tasks/${encodeURIComponent(sessionId())}`}
-                        class="text-xs text-cyan-400 underline hover:text-cyan-300"
+                        class="text-xs text-brand underline hover:text-brand-hover"
                         data-testid={`session-link-${heartbeat.id}`}
                       >
                         Session transcript

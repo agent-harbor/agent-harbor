@@ -707,7 +707,7 @@ fn vm_session_daemon_options_start_fleet_enabled_daemon_with_payload_identity() 
     assert_eq!(opts.spawn_args, expected_args);
     assert_eq!(
         opts.overall_timeout,
-        ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        ah_server::client::daemon_discovery_timeout()
     );
     assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
     assert!(opts.spawn_env.contains(&(
@@ -1915,8 +1915,12 @@ fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
 /// @tag cli
 /// @tag unit
 #[test]
-#[serial_test::parallel(env)]
+#[serial_test::serial(env)]
 fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    // Resolving a role writes the built-in Extensions' on-disk copies into
+    // `$AH_HOME/cache/builtin-extensions`: this test's own.
+    let _profile = crate::test_env::TestUserProfile::enter();
     let mut args = AgentStartArgs::default_for_vm_provisioning();
     args.role = Some("reviewer".to_string());
     args.prompt = None;
@@ -8220,6 +8224,8 @@ async fn test_mcp_config_tilde_expansion() {
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
+        blacklist: Vec::new(),
+        mount_ro: Vec::new(),
     };
 
     let result = args
@@ -8371,6 +8377,8 @@ async fn test_mcp_config_absolute_path() {
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
+        blacklist: Vec::new(),
+        mount_ro: Vec::new(),
     };
 
     let result = args
@@ -9235,8 +9243,8 @@ fn recorded_acp_direct_route_targets_only_the_daemon_task_manager_socket() {
     );
     assert!(
         !decide(AgentSoftware::Acp, true, Some(&local_task_create)),
-        "a local `ah task create` socket is not the daemon's and must keep the daemon-client \
-         route; log: {}",
+        "a local `ah task create` socket is not the daemon's and gets no direct route to \
+         itself; log: {}",
         log.display()
     );
     assert!(
@@ -9252,48 +9260,93 @@ fn recorded_acp_direct_route_targets_only_the_daemon_task_manager_socket() {
 
 /// The event route a recorded ACP launch reports — and applies — is the one
 /// it gets: a caller's explicit direct route stays direct (the REST executor
-/// owns that socket, so no daemon is named), only a launch adding the route
-/// names the daemon owning it, and only a socket that is not the daemon's
-/// keeps the daemon-client route.
+/// owns that socket, so no daemon is named), a recorder socket that is the
+/// daemon's gets the direct route naming its daemon, any other recorder
+/// socket gets the direct route to the daemon's own socket in its place, and
+/// only a daemon that advertises no socket leaves the daemon-client route, to
+/// this launch's daemon, both of whose coordinates it names.
 ///
 /// Before this distinction the launch logged "keeps the daemon-client event
-/// route" for a REST-executor launch whose route stayed direct.
+/// route" for a REST-executor launch whose route stayed direct. Before the
+/// daemon's own socket replaced the recorder's other one, such a launch kept
+/// the daemon-client route: resolved after the `AH_HOME` scrub it reported
+/// to (and started) the default daemon of the wrapper's `HOME`, and pointed
+/// at the launch's daemon it was a second sequenced producer of the session
+/// whose frames the daemon dropped as replays.
 ///
 /// @tag acp
 /// @tag recorder
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
 #[test]
 #[serial_test::parallel(env)]
 fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
     let log = create_test_log("recorded-acp-event-route");
     let pid_file = PathBuf::from("/run/ah/server.pid");
-    let routes = [(true, false), (true, true), (false, true), (false, false)].map(
-        |(caller_requested, adds_route)| {
-            let route = recorded_acp_event_route(caller_requested, adds_route, pid_file.clone());
-            format!("caller_requested={caller_requested} adds_route={adds_route} -> {route:?}")
-        },
-    );
-    std::fs::write(&log, routes.join("\n")).expect("write the test log");
+    let control_sock = PathBuf::from("/run/ah/control.sock");
+    let daemon_socket = PathBuf::from("/run/ah/task-manager.sock");
+    let route = |caller_requested, adds_route, known_socket: bool| {
+        recorded_acp_event_route(
+            caller_requested,
+            adds_route,
+            pid_file.clone(),
+            control_sock.clone(),
+            known_socket.then(|| daemon_socket.clone()),
+        )
+    };
+    let mut lines = Vec::new();
+    for caller_requested in [true, false] {
+        for adds_route in [true, false] {
+            for known_socket in [true, false] {
+                lines.push(format!(
+                    "caller_requested={caller_requested} adds_route={adds_route} \
+                     known_socket={known_socket} -> {:?}",
+                    route(caller_requested, adds_route, known_socket)
+                ));
+            }
+        }
+    }
+    std::fs::write(&log, lines.join("\n")).expect("write the test log");
 
-    for caller_requested_and_daemon_socket in [false, true] {
+    for adds_route in [false, true] {
+        for known_socket in [false, true] {
+            assert_eq!(
+                route(true, adds_route, known_socket),
+                RecordedAcpEventRoute::DirectAsRequested,
+                "a caller's direct route is neither replaced nor reported as daemon-client; \
+                 log: {}",
+                log.display()
+            );
+        }
+    }
+    for known_socket in [false, true] {
         assert_eq!(
-            recorded_acp_event_route(true, caller_requested_and_daemon_socket, pid_file.clone()),
-            RecordedAcpEventRoute::DirectAsRequested,
-            "a caller's direct route is neither replaced nor reported as daemon-client; log: {}",
+            route(false, true, known_socket),
+            RecordedAcpEventRoute::DirectToDaemon {
+                daemon_pid_file: pid_file.clone()
+            },
+            "log: {}",
             log.display()
         );
     }
     assert_eq!(
-        recorded_acp_event_route(false, true, pid_file.clone()),
-        RecordedAcpEventRoute::DirectToDaemon {
-            daemon_pid_file: pid_file.clone()
+        route(false, false, true),
+        RecordedAcpEventRoute::DirectToDaemonSocket {
+            daemon_pid_file: pid_file.clone(),
+            daemon_socket: daemon_socket.clone(),
         },
-        "log: {}",
+        "a recorder socket that is not the daemon's is replaced by the daemon's own; log: {}",
         log.display()
     );
     assert_eq!(
-        recorded_acp_event_route(false, false, pid_file),
-        RecordedAcpEventRoute::DaemonClient,
-        "log: {}",
+        route(false, false, false),
+        RecordedAcpEventRoute::DaemonClient {
+            daemon: ah_core::task_manager_wire::AcpClientDaemon {
+                pid_file: pid_file.clone(),
+                control_sock: control_sock.clone(),
+            }
+        },
+        "with no daemon socket known, the daemon-client route names this launch's daemon; \
+         log: {}",
         log.display()
     );
 }
@@ -9304,10 +9357,12 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
 /// that has not published yet the recorder's cold-start socket is the one.
 ///
 /// A recorder handed the default socket while a running daemon publishes a
-/// custom one therefore keeps the daemon-client route, as before the direct
-/// route existed. Before this distinction the default socket was always a
-/// candidate, so that launch got a direct route to a socket nobody binds and
-/// failed at once; the first assertion failed on that code.
+/// custom one is therefore not given the direct route to the default socket
+/// (the wrapper is handed the published one instead,
+/// `RecordedAcpEventRoute::DirectToDaemonSocket`). Before this distinction
+/// the default socket was always a candidate, so that launch got a direct
+/// route to a socket nobody binds and failed at once; the first assertion
+/// failed on that code.
 ///
 /// @tag acp
 /// @tag recorder
@@ -9368,7 +9423,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         observe("running daemon on a custom socket"),
         (false, true),
         "the running daemon owns only the socket it publishes: a recorder handed the default \
-         socket keeps the daemon-client route; log: {}",
+         socket gets no direct route to it; log: {}",
         log.display()
     );
 
@@ -11689,6 +11744,8 @@ fn vm_orch_test_args(
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
+        blacklist: Vec::new(),
+        mount_ro: Vec::new(),
     }
 }
 
@@ -17521,8 +17578,10 @@ fn a_direct_launchs_browser_network_is_never_wider_than_its_sandbox() {
 }
 
 /// The launcher pins the conversation a Claude Code launch names itself,
-/// started (`--session-id`, the Manager's proxy-fed baseline) or resumed in
-/// place, and a new one for a fork or any other agent.
+/// started (`--session-id`, the Manager's proxy-fed baseline), resumed in
+/// place, or forked under an id the fork names (`--fork-session
+/// --session-id F`, the baseline's forks), and a new one for a fork that
+/// names none or any other agent.
 #[test]
 fn a_launch_keeps_the_conversation_its_arguments_name() {
     const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
@@ -17542,10 +17601,75 @@ fn a_launch_keeps_the_conversation_its_arguments_name() {
         ),
         None
     );
+    const FORK: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+    assert_eq!(
+        launch_own_conversation(
+            AgentSoftware::Claude,
+            &args(&["--resume", ID, "--fork-session", "--session-id", FORK])
+        )
+        .as_deref(),
+        Some(FORK),
+        "a fork's own id is pinned, not a new one"
+    );
     assert_eq!(
         launch_own_conversation(AgentSoftware::Codex, &args(&["--session-id", ID])),
         None
     );
+}
+
+/// The Manager's fork launch, as the executor renders it from a
+/// `managerFeed` setting that names the fork's conversation F (the feed spec
+/// in `--manager-feed`, Claude Code's own arguments after `--`, which the
+/// `ah claude` launcher hands on as `passthrough_args`): the launcher accepts
+/// it and pins F as the conversation it runs under. A fork spec naming F
+/// whose arguments fork under another id, or under none, is refused; a spec
+/// naming no F (a host from before forks named theirs) and no spec pass as
+/// before. The executor's own test
+/// (`task_executor_manager_feed_fork_names_its_own_conversation`) checks that
+/// it renders exactly these arguments.
+#[test]
+fn a_manager_fork_launch_pins_the_conversation_its_spec_names() {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    const FORK: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+    const OTHER: &str = "5b1f3c1e-0000-4000-8000-000000000001";
+    let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+    let spec = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(&format!(
+        r#"{{"role":"fork","baseline_conversation":"{ID}","fork_conversation":"{FORK}","state_dir":"/var/lib/ah/feed/c"}}"#
+    ))
+    .expect("the fork's feed spec");
+    let spec = &spec;
+    let passthrough = args(&[
+        "--resume",
+        ID,
+        "--fork-session",
+        "--session-id",
+        FORK,
+        "--strict-mcp-config",
+    ]);
+    assert!(manager_feed_fork_check(Some(spec), &passthrough).is_ok());
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Claude, &passthrough).as_deref(),
+        Some(FORK),
+        "the launcher pins F, not a random id"
+    );
+
+    for passthrough in [
+        args(&["--resume", ID, "--fork-session", "--session-id", OTHER]),
+        args(&["--resume", ID, "--fork-session"]),
+        args(&["--resume", ID]),
+    ] {
+        let error = manager_feed_fork_check(Some(spec), &passthrough).expect_err("refused");
+        assert!(error.to_string().contains(FORK), "{error}");
+    }
+
+    let unnamed = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(&format!(
+        r#"{{"role":"fork","baseline_conversation":"{ID}","state_dir":"/var/lib/ah/feed/c"}}"#
+    ))
+    .expect("spec");
+    assert!(
+        manager_feed_fork_check(Some(&unnamed), &args(&["--resume", ID, "--fork-session"])).is_ok()
+    );
+    assert!(manager_feed_fork_check(None, &args(&["--resume", ID])).is_ok());
 }
 
 /// The Manager's feed stage reads Anthropic Messages only and runs in the
@@ -17835,4 +17959,101 @@ fn acp_stdio_is_for_a_local_promptless_acp_launch_only() {
             .expect_err("refused");
         assert!(error.to_string().contains("--acp-stdio"), "{error}");
     }
+}
+
+/// `--blacklist` and `--mount-ro` (the REST server's launch surface for a task's
+/// `sandbox.blacklist-paths` and `sandbox.ro-paths`) reach the launch, and a
+/// launch that could not enforce them is refused rather than started without
+/// them: off the Linux sandbox, a hidden path outside the static posture (which
+/// alone hides), and an entry that is not one absolute directory.
+#[test]
+#[serial_test::parallel(env)]
+fn blacklist_and_mount_ro_reach_the_launch_or_are_refused() {
+    use crate::sandbox::SandboxModeArg::{Dynamic, Static};
+    let args = capture_test_args(
+        "claude",
+        &[
+            "--sandbox-mode",
+            "static",
+            "--blacklist",
+            "/srv/root",
+            "--mount-ro",
+            "/srv/root/own-trace",
+            "--mount-rw",
+            "/srv/root/own-report",
+        ],
+    );
+    assert_eq!(args.blacklist, vec![PathBuf::from("/srv/root")]);
+    assert_eq!(args.mount_ro, vec![PathBuf::from("/srv/root/own-trace")]);
+
+    let problem = |linux: bool, mode, blacklist: &[&str], mount_ro: &[&str]| {
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        sandbox_path_classes_problem(linux, mode, &paths(blacklist), &paths(mount_ro))
+    };
+    assert_eq!(
+        problem(true, Static, &["/srv/root"], &["/srv/root/own-trace"]),
+        None
+    );
+    assert_eq!(
+        problem(false, Dynamic, &[], &[]),
+        None,
+        "nothing asked, nothing refused"
+    );
+    assert_eq!(
+        problem(true, Dynamic, &[], &["/srv/root/own-trace"]),
+        None,
+        "a read-only bind works in both postures"
+    );
+    for (linux, mode, blacklist, mount_ro, expected) in [
+        (false, Static, &["/srv/root"][..], &[][..], "Linux sandbox"),
+        (false, Static, &[][..], &["/srv/x"][..], "Linux sandbox"),
+        (true, Dynamic, &["/srv/root"][..], &[][..], "static posture"),
+        (
+            true,
+            Static,
+            &["~/.ssh"][..],
+            &[][..],
+            "not an absolute path",
+        ),
+        (true, Static, &[][..], &["/srv/root/../etc"][..], "'..'"),
+        (true, Static, &["/"][..], &[][..], "root directory"),
+    ] {
+        let refused = problem(linux, mode, blacklist, mount_ro).unwrap_or_else(|| {
+            panic!("{blacklist:?} {mount_ro:?} on linux={linux} {mode:?} was accepted")
+        });
+        assert!(refused.contains(expected), "{refused}");
+    }
+}
+
+/// What `ah agent start`'s Linux sandbox binds read-only: the granted data
+/// sources, the workspace under `--read-only-workspace`, and every `--mount-ro`
+/// path (a REST task's `ro-paths`), each once, in that order.
+#[test]
+#[serial_test::parallel(env)]
+fn the_sandbox_binds_the_data_sources_the_read_only_workspace_and_every_mount_ro_path_read_only() {
+    let data = vec![PathBuf::from("/srv/data")];
+    let mount_ro = vec![
+        PathBuf::from("/srv/traces/own"),
+        PathBuf::from("/srv/manuals"),
+    ];
+    let workspace = std::path::Path::new("/ws");
+    assert_eq!(
+        sandbox_read_only_paths(&data, Some(workspace), &mount_ro),
+        vec![
+            PathBuf::from("/srv/data"),
+            PathBuf::from("/ws"),
+            PathBuf::from("/srv/traces/own"),
+            PathBuf::from("/srv/manuals")
+        ]
+    );
+    assert_eq!(
+        sandbox_read_only_paths(&[], None, &mount_ro),
+        mount_ro,
+        "--mount-ro alone"
+    );
+    assert_eq!(
+        sandbox_read_only_paths(&data, None, &[]),
+        data,
+        "no --mount-ro, as before"
+    );
 }

@@ -2,8 +2,9 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The dashboard at `/dashboard`: the home sidebar's full-screen mode
- * (specs/WebUI-PRD.md, WHOME-AREQ3). It is the very route at `/`, re-exported,
+ * The dashboard at `/dashboard`, a page of its own that the menu leads to (the
+ * operator, 2026-11-18: the sidebar's full-screen gesture widens the sidebar in
+ * place and never comes here). It is the very route at `/`, re-exported,
  * so it follows that route's variant: `scripts/build-csr.sh` promotes
  * `index.csr.tsx` to `index.tsx` for the Electron bundle, and `/dashboard` then
  * shows the same team-scoped dashboard as `/`.

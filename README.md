@@ -97,38 +97,27 @@ A single stateless supervisor or a long-lived chat session that relies on lossy 
 curl -fsSL https://install.agent-harbor.com | sh
 ```
 
-**Windows (PowerShell)**
+**Windows**
 
-```powershell
-irm https://install.agent-harbor.com/windows | iex
-```
+A PowerShell installer for Windows is coming; it is not published yet.
 
 <details>
-<summary><strong>Alternative Installation Channels (Homebrew, Nix, APT, DNF, Scoop, Docker)</strong></summary>
+<summary><strong>Alternative Installation Channels (Homebrew, NixOS, APT, DNF/YUM, Arch, Alpine, Docker)</strong></summary>
 
 ```bash
-# macOS / Linux (Homebrew)
-brew install metacraft-labs/metacraft/agent-harbor
+# macOS on Apple Silicon (Homebrew): the cask, the same app as the DMG, with `ah`
+brew install --cask agent-harbor/tap/agent-harbor
 
-# Nix / NixOS (with flake support enabled)
-nix profile install github:agent-harbor/agent-harbor
+# NixOS: the services.agent-harbor module of github:agent-harbor/nixpkgs
+# (see https://github.com/agent-harbor/nixpkgs#installing)
 
-# Debian / Ubuntu (APT)
-curl -fsSL https://get.agent-harbor.com/sh | sh
-
-# Fedora / RHEL (DNF)
-sudo dnf install agent-harbor
-
-# Windows Scoop
-scoop bucket add metacraft https://github.com/metacraft-labs/metacraft-desktop-packages
-scoop install metacraft/agent-harbor
-
-# Docker (supports amd64 and arm64)
-docker pull ghcr.io/agent-harbor/agent-harbor:latest
-docker run -d -p 3000:3000 ghcr.io/agent-harbor/agent-harbor webui --host 0.0.0.0
+# Debian / Ubuntu (APT), Fedora / RHEL (DNF/YUM), Arch (pacman), Alpine (apk):
+# the install script adds the repository (apt, yum, arch or apk.agent-harbor.com)
+# and installs the package. --dry-run prints the commands without running them.
+curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
 ```
 
-For Home Manager upgrades, docker-compose (`packaging/docker/docker-compose.yml`), and installed-version activation notes, see [Installing and Upgrading](https://docs.agent-harbor.com/getting-started/installation).
+To upgrade, run the install script again (it offers the upgrade when Agent Harbor is already installed), or use your package manager (`apt upgrade`, `dnf upgrade`, `pacman -Syu`, `apk upgrade`, `brew upgrade`). See [Installation](https://docs.agent-harbor.com/getting-started/installation) for the manual repository setup and the signing key.
 
 </details>
 
@@ -187,6 +176,27 @@ The hosted service at [agent-harbor.com](https://agent-harbor.com) employs **Tru
 If you prefer to run your own infrastructure, we also provide ready-to-use cloud images for the **self-hosted Agent Harbor OSS edition**, which is well suited for a single organization:
 
 - **Prepared Cloud Images** on **AWS (AMI)**, **Google Cloud (GCP)**, **Microsoft Azure**, **Hetzner Cloud**, **DigitalOcean**, and **Oracle Cloud Infrastructure (OCI)**.
+- **1-Click launchers** (the images and release artifacts behind the _(provisional)_ links are not published yet; the templates are in [`packaging/cloud-launchers/`](./packaging/cloud-launchers/)). Full guide and per-cloud Terraform quickstarts: [`docs/guides/self-hosted-cloud-launchers.md`](./docs/guides/self-hosted-cloud-launchers.md).
+
+  | Cloud           | Launch _(provisional)_                                                                                                                                                                                                                                             | Template                                                                                 |
+  | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+  | AWS             | [Launch Stack](https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fagent-harbor-releases.s3.us-east-1.amazonaws.com%2Flatest%2Fcloudformation.yaml&stackName=agent-harbor-hub)           | [`aws/cloudformation.yaml`](./packaging/cloud-launchers/aws/cloudformation.yaml)         |
+  | Google Cloud    | [Open in Cloud Shell](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/agent-harbor/agent-harbor&cloudshell_git_branch=stable&cloudshell_workspace=packaging/cloud-launchers/terraform/gcp&cloudshell_tutorial=tutorial.md) | [`terraform/gcp/tutorial.md`](./packaging/cloud-launchers/terraform/gcp/tutorial.md)     |
+  | Microsoft Azure | [Deploy to Azure](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fazuredeploy.json)                                                                                | [`azure/azuredeploy.json`](./packaging/cloud-launchers/azure/azuredeploy.json)           |
+  | Oracle Cloud    | [Deploy to Oracle Cloud](https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agent-harbor/agent-harbor/releases/latest/download/stack.zip)                                                                                            | [`oci/main.tf`](./packaging/cloud-launchers/oci/main.tf)                                 |
+  | Hetzner Cloud   | `launch-hcloud.sh` or Terraform                                                                                                                                                                                                                                    | [`hetzner/launch-hcloud.sh`](./packaging/cloud-launchers/hetzner/launch-hcloud.sh)       |
+  | DigitalOcean    | Marketplace listing not submitted yet; Terraform                                                                                                                                                                                                                   | [`digitalocean/packer.pkr.hcl`](./packaging/cloud-launchers/digitalocean/packer.pkr.hcl) |
+
+  Terraform quickstart (every cloud has a module under [`packaging/cloud-launchers/terraform/`](./packaging/cloud-launchers/terraform/); AWS shown):
+
+  ```bash
+  cd packaging/cloud-launchers/terraform/aws
+  terraform init && terraform apply -var vpc_id=vpc-0123456789abcdef0 -var subnet_id=subnet-0123456789abcdef0 \
+    -var ssh_cidr=203.0.113.7/32 -var "ssh_public_key=$(cat ~/.ssh/id_ed25519.pub)"
+  ```
+
+  Every launcher also takes a database parameter (`database_backend` in Terraform, `DatabaseBackend` in CloudFormation, `databaseBackend` in ARM/Bicep; `sqlite` by default, or `postgresql`). PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance PostgreSQL and the hub fail to start. See [the guide](./docs/guides/self-hosted-cloud-launchers.md#choosing-the-database).
+
 - **Docker Compose, Kubernetes, or NixOS / ReproOS modules**.
 - **Direct CLI Server**:
 

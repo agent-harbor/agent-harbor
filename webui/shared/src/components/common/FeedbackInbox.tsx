@@ -92,17 +92,17 @@ function MediaGallery(props: { attachments: MediaAttachment[]; compact?: boolean
               <button
                 onClick={() => setCarouselIdx(i => Math.max(0, i - 1))}
                 disabled={carouselIdx() === 0}
-                class="text-[9px] text-muted hover:text-primary cursor-pointer disabled:opacity-30"
+                class="btn btn-ghost btn-sm"
               >
                 ← prev
               </button>
-              <span class="text-[8px] text-muted">
+              <span class="text-[11px] tabular-nums text-secondary">
                 {carouselIdx() + 1} / {props.attachments.length}
               </span>
               <button
                 onClick={() => setCarouselIdx(i => Math.min(props.attachments.length - 1, i + 1))}
                 disabled={carouselIdx() === props.attachments.length - 1}
-                class="text-[9px] text-muted hover:text-primary cursor-pointer disabled:opacity-30"
+                class="btn btn-ghost btn-sm"
               >
                 next →
               </button>
@@ -126,7 +126,7 @@ function MediaItem(props: { attachment: MediaAttachment; maxHeight: number }): J
         <img
           src={a.src}
           alt={a.caption ?? ''}
-          class="rounded border border-white/[0.06] object-contain"
+          class="rounded border border-bdr object-contain"
           style={{
             'max-width': '100%',
             'max-height': `${h()}px`,
@@ -138,14 +138,14 @@ function MediaItem(props: { attachment: MediaAttachment; maxHeight: number }): J
         <video
           src={a.src}
           controls
-          class="rounded border border-white/[0.06]"
+          class="rounded border border-bdr"
           style={{ 'max-width': '100%', 'max-height': `${h()}px` }}
         />
       </Show>
       <Show when={a.type === 'url'}>
         <iframe
           src={a.src}
-          class="rounded border border-white/[0.06] bg-white"
+          class="rounded border border-bdr bg-surface-inset"
           style={{
             width: typeof w() === 'number' ? `${w()}px` : '100%',
             height: `${h()}px`,
@@ -156,7 +156,7 @@ function MediaItem(props: { attachment: MediaAttachment; maxHeight: number }): J
         />
       </Show>
       <Show when={a.caption}>
-        <span class="text-[8px] text-muted block mt-0.5">{a.caption}</span>
+        <span class="mt-0.5 block text-[11px] text-secondary">{a.caption}</span>
       </Show>
     </div>
   );
@@ -185,17 +185,17 @@ function FeedbackItem(props: {
   }
 
   return (
-    <div class="px-3 py-2.5 border-b border-white/[0.04] hover:bg-surface-hover/20 transition-colors">
+    <div class="border-b border-bdr-subtle px-3 py-2.5">
       {/* Context */}
       <div class="flex items-center gap-1.5 mb-1.5">
-        <span class="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse flex-shrink-0" />
-        <span class="text-[9px] text-muted truncate">{r.taskName}</span>
-        <span class="text-[9px] text-muted">·</span>
-        <span class="text-[9px] text-muted truncate">{r.sessionName}</span>
+        <span class="h-1.5 w-1.5 flex-shrink-0 rounded-full bg-question-edge" />
+        <span class="truncate text-[11px] text-secondary">{r.taskName}</span>
+        <span class="text-[11px] text-secondary">·</span>
+        <span class="truncate text-[11px] text-secondary">{r.sessionName}</span>
       </div>
 
       {/* Question */}
-      <p class="text-[11px] text-primary leading-relaxed mb-2">{r.question}</p>
+      <p class="mb-2 text-[13px] leading-relaxed text-primary">{r.question}</p>
 
       {/* Question media attachments */}
       <Show when={r.attachments && r.attachments.length > 0}>
@@ -212,14 +212,10 @@ function FeedbackItem(props: {
             onKeyDown={e => {
               if (e.key === 'Enter') submit();
             }}
-            placeholder="Type your answer..."
-            class="flex-1 text-[10px] bg-transparent border border-white/[0.08] rounded px-2 py-1 text-primary placeholder-muted outline-none focus:border-cyan-500/30"
+            placeholder="Type your answer…"
+            class="h-7 flex-1 rounded border border-bdr-interactive bg-surface-input px-2 text-xs text-primary placeholder:text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
           />
-          <button
-            onClick={submit}
-            disabled={!text().trim()}
-            class="text-[9px] px-2 py-1 rounded bg-cyan-500/20 text-cyan-400 cursor-pointer hover:bg-cyan-500/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-          >
+          <button onClick={submit} disabled={!text().trim()} class="btn btn-primary btn-sm h-7">
             Send
           </button>
         </div>
@@ -234,10 +230,10 @@ function FeedbackItem(props: {
                   setSelectedOption(opt.id);
                   props.onRespond(r.id, { selectedOptionId: opt.id });
                 }}
-                class={`w-full text-left text-[10px] px-2 py-1.5 rounded border cursor-pointer transition-colors ${
+                class={`w-full cursor-pointer rounded border px-2 py-1.5 text-left text-xs text-primary transition-colors ${
                   selectedOption() === opt.id
-                    ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
-                    : 'border-white/[0.06] text-secondary hover:bg-surface-hover/30'
+                    ? 'border-brand bg-brand/10'
+                    : 'border-bdr-interactive hover:bg-surface-hover'
                 }`}
               >
                 <span class="font-medium">{opt.label}</span>
@@ -254,13 +250,13 @@ function FeedbackItem(props: {
         <div class="flex gap-2">
           <button
             onClick={() => props.onRespond(r.id, { confirmed: true })}
-            class="text-[9px] px-3 py-1 rounded bg-green-500/20 text-green-400 cursor-pointer hover:bg-green-500/30 transition-colors"
+            class="btn btn-primary btn-sm"
           >
             Approve
           </button>
           <button
             onClick={() => props.onRespond(r.id, { confirmed: false })}
-            class="text-[9px] px-3 py-1 rounded bg-red-500/20 text-red-400 cursor-pointer hover:bg-red-500/30 transition-colors"
+            class="btn btn-secondary btn-sm"
           >
             Reject
           </button>
@@ -268,10 +264,7 @@ function FeedbackItem(props: {
       </Show>
 
       <Show when={r.type === 'information'}>
-        <button
-          onClick={() => props.onDismiss(r.id)}
-          class="text-[9px] px-3 py-1 rounded bg-surface-hover text-muted cursor-pointer hover:text-primary transition-colors"
-        >
+        <button onClick={() => props.onDismiss(r.id)} class="btn btn-primary btn-sm">
           Acknowledge
         </button>
       </Show>
@@ -295,10 +288,10 @@ export function FeedbackInbox(props: FeedbackInboxProps): JSX.Element {
         class={`relative flex items-center justify-center w-8 h-8 rounded cursor-pointer transition-colors ${
           isOpen()
             ? 'bg-surface-hover text-primary'
-            : 'text-muted hover:text-primary hover:bg-surface-hover/50'
+            : 'text-secondary hover:text-primary hover:bg-surface-hover'
         }`}
-        title={count() > 0 ? `${count()} pending feedback` : 'No pending feedback'}
-        aria-label="Feedback inbox"
+        title={count() > 0 ? `${count()} open questions` : 'No open questions'}
+        aria-label="Questions inbox"
         data-testid="feedback-inbox-trigger"
       >
         {/* Bell SVG */}
@@ -313,7 +306,7 @@ export function FeedbackInbox(props: FeedbackInboxProps): JSX.Element {
 
         {/* Counter badge */}
         <Show when={count() > 0}>
-          <span class="absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-cyan-500 text-[8px] font-bold text-surface-page">
+          <span class="absolute -right-0.5 -top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-brand px-1 text-[11px] font-semibold leading-none text-inverse">
             {count()}
           </span>
         </Show>
@@ -323,15 +316,13 @@ export function FeedbackInbox(props: FeedbackInboxProps): JSX.Element {
       <Show when={isOpen()}>
         <div class="fixed inset-0 z-40" onClick={() => setIsOpen(false)} />
         <div
-          class="absolute top-full right-0 mt-1 z-50 w-96 max-h-[500px] bg-surface-page border border-bdr rounded-lg shadow-lg shadow-black/50 overflow-hidden flex flex-col"
+          class="popup-surface absolute top-full right-0 mt-1 z-50 w-96 max-h-[500px] overflow-hidden flex flex-col"
           data-testid="feedback-inbox-panel"
         >
           {/* Header */}
-          <div class="px-3 py-2 border-b border-white/[0.06] flex items-center justify-between flex-shrink-0">
-            <span class="text-[10px] font-bold uppercase tracking-wider text-muted">
-              Feedback Requests
-            </span>
-            <span class="text-[10px] text-muted">{count()} pending</span>
+          <div class="flex flex-shrink-0 items-center justify-between border-b border-bdr-subtle px-3 py-2">
+            <span class="text-xs font-semibold text-heading">Questions</span>
+            <span class="text-xs text-secondary">{count()} open</span>
           </div>
 
           {/* Request list */}
@@ -339,8 +330,8 @@ export function FeedbackInbox(props: FeedbackInboxProps): JSX.Element {
             <Show
               when={count() > 0}
               fallback={
-                <div class="flex items-center justify-center py-8 text-[11px] text-muted">
-                  No pending feedback
+                <div class="flex items-center justify-center py-8 text-xs text-secondary">
+                  No open questions
                 </div>
               }
             >

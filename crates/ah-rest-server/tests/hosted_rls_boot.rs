@@ -1586,6 +1586,54 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
                 names.request
             ),
         ),
+        // FSA12 after SDS3: the content store. `conversations` keeps the
+        // owner policy that also admits the tenant's coding sessions (`''`);
+        // unforced, widened to every row, or narrowed to the strict
+        // predicate (which would hide every coding session), it refuses the
+        // boot. `history_sync_cursors` keeps the strict predicate: given the
+        // `''` arm, it refuses the boot.
+        (
+            "conversations",
+            "ALTER TABLE public.conversations NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.conversations FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "conversations",
+            "ALTER POLICY ah_history_owner ON public.conversations USING (true)".to_string(),
+            format!(
+                "ALTER POLICY ah_history_owner ON public.conversations \
+                 USING (owner_user_id = '' OR owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "conversations",
+            format!(
+                "ALTER POLICY ah_history_owner ON public.conversations \
+                 USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+            format!(
+                "ALTER POLICY ah_history_owner ON public.conversations \
+                 USING (owner_user_id = '' OR owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = '' OR owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "history_sync_cursors",
+            format!(
+                "ALTER POLICY ah_history_owner ON public.history_sync_cursors \
+                 USING (owner_user_id = '' OR owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+            format!(
+                "ALTER POLICY ah_history_owner ON public.history_sync_cursors \
+                 USING (owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+        ),
         // The exact sequence set `login_requests` may hold must still refuse
         // on `events`, whose id sequence nobody may use.
         (
@@ -3293,6 +3341,115 @@ async fn hosted_server_refuses_drifted_vault_relations() {
         restored_error, None,
         "the undrifted (reverted) vault catalog must boot"
     );
+}
+
+/// Public-Telemetry-Badges M6 on the real-hosted plane: the write
+/// `POST /api/v1/user/badge-observations` makes
+/// (`BadgeLedgerStore::record_session_less_merges` on the badge service
+/// pool, `AppState::badge_store_pool`) applies a session-less merge
+/// observation to the caller's own row only, under forced row-level
+/// security: alice's observation of a request alice and bob both have rows
+/// of marks only alice's row merged and drops only alice's rollup; a request
+/// alice has no row of inserts nothing; a repeat changes nothing. The
+/// route's caller rule, limits and answers are those of
+/// `tests/badge_observations_route.rs`, which runs the same handler over the
+/// single-database plane.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_badge_observations_change_only_the_callers_rows() {
+    use ah_domain_types::telemetry_badge::{
+        BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation,
+        BadgePullRequestStatus, BadgeSessionLessMerge,
+    };
+    use ah_local_db::{
+        BadgeLedgerStore, BadgeObserver, BadgeUserRollupStore, MaterializedBadgeRollup,
+    };
+
+    let mut log = FailureLog::new("badge-observations-hosted");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_badgeobs_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, _worker_url, _maintenance_url) =
+        prepare_hosted_database(&db_url, &names).await;
+    let badge_role =
+        ah_local_db::hosted_badge_service_role(&names.request).expect("derive badge role");
+    let badge_pool = ah_local_db::connect_badge_service_pool(&serving_url, &badge_role, 2)
+        .await
+        .expect("badge service pool");
+    let ledger = BadgeLedgerStore::new(&badge_pool);
+    let rollups = BadgeUserRollupStore::new(&badge_pool);
+    let org = uuid::Uuid::new_v4().to_string();
+    let none = BadgeOrgExclusions::default();
+    let head = "1".repeat(40);
+    for (user, number) in [("alice", 7), ("bob", 7), ("bob", 8)] {
+        ledger
+            .record_pull_request(
+                &BadgeObserver {
+                    user_id: user,
+                    org_id: &org,
+                    exclusions: &none,
+                },
+                &BadgePullRequestObservation {
+                    session_id: format!("s-{user}-{number}"),
+                    repo_fingerprint: "a".repeat(64),
+                    forge_kind: "github".to_string(),
+                    pr_number: number,
+                    head_sha: Some(head.clone()),
+                    action: BadgePullRequestAction::Opened,
+                    observed_at: 100,
+                },
+            )
+            .await
+            .expect("opened");
+    }
+    for user in ["alice", "bob"] {
+        rollups
+            .put(
+                user,
+                &MaterializedBadgeRollup {
+                    bucket_start: 300,
+                    config_revision: 0,
+                    rollup: "{}".into(),
+                },
+            )
+            .await
+            .expect("materialize");
+    }
+    let merge = |number: u64| BadgeSessionLessMerge {
+        repo_fingerprint: "a".repeat(64),
+        forge_kind: "github".to_string(),
+        pr_number: number,
+        head_sha: head.clone(),
+        observed_at: 500,
+    };
+    let changed = ledger.record_session_less_merges("alice", &[merge(7)]).await.expect("apply");
+    let repeat = ledger.record_session_less_merges("alice", &[merge(7)]).await.expect("repeat");
+    let not_hers = ledger.record_session_less_merges("alice", &[merge(8)]).await.expect("other");
+    let alice = ledger.pull_requests("alice").await.expect("alice's rows");
+    let bob = ledger.pull_requests("bob").await.expect("bob's rows");
+    let alice_rollup = rollups.get("alice").await.expect("alice's rollup");
+    let bob_rollup = rollups.get("bob").await.expect("bob's rollup");
+    log.record(format!(
+        "changed={changed} repeat={repeat} not_hers={not_hers} alice={alice:?} bob={bob:?}"
+    ));
+    badge_pool.close().await;
+    fixture.release().await;
+
+    assert_eq!((changed, repeat, not_hers), (1, 0, 0));
+    assert_eq!(alice.len(), 1, "nothing inserted for alice");
+    assert_eq!(alice[0].status, BadgePullRequestStatus::Merged);
+    assert_eq!(alice[0].merged_at, Some(500));
+    assert!(!alice[0].forge_verified);
+    assert!(
+        bob.iter().all(|row| row.status == BadgePullRequestStatus::Opened),
+        "bob's rows are untouched: {bob:?}"
+    );
+    assert!(alice_rollup.is_none(), "a change drops the caller's rollup");
+    assert!(bob_rollup.is_some(), "and no one else's");
 }
 
 /// The public telemetry badge relations (`specs/Hosted-Tenant-Isolation.md`
@@ -5038,6 +5195,189 @@ async fn hosted_server_refuses_drifted_share_grant_resolver() {
     assert_eq!(
         restored_error, None,
         "the undrifted (reverted) share_grants/resolver catalog must boot"
+    );
+}
+
+/// The webhook install resolvers (operator decisions of 2026-11-17 and
+/// 2026-11-18; `specs/Hosted-Tenant-Isolation.md`, "SECURITY DEFINER
+/// resolvers") and their owner-only policy on `chat_org_installs` are
+/// converged by ah-migrate only, so the boot posture check is the only thing
+/// that notices drift. Independent drifts, one at a time, each reverted
+/// exactly: the GitHub resolver made SECURITY INVOKER, its body changed to
+/// return revoked installs too, an
+/// installation-id-only overload of the GitLab resolver added (no secret),
+/// EXECUTE on the GitLab resolver granted to PUBLIC, its body changed to
+/// ignore the routing secret; and on the table the owner-only resolver policy
+/// dropped. Each must refuse the real hosted boot naming the resolver or the
+/// relation; the reverted catalog must boot again.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_chat_install_resolvers() {
+    let mut log = FailureLog::new("chat-install-resolver-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_chat_install_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let github = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION,
+        ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENT_TYPES
+    );
+    let gitlab = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+        ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENT_TYPES
+    );
+    let definition = |function: &str, arguments: &str, body: &str| {
+        format!(
+            "CREATE OR REPLACE FUNCTION public.{function}({arguments}) \
+             RETURNS {} LANGUAGE sql STABLE SECURITY DEFINER SET search_path = {} \
+             AS $resolver${body}$resolver$",
+            ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_RESULT,
+            ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_SEARCH_PATH,
+        )
+    };
+    let github_definition = |body: &str| {
+        definition(
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION,
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENTS,
+            body,
+        )
+    };
+    let gitlab_definition = |body: &str| {
+        definition(
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENTS,
+            body,
+        )
+    };
+    let github_body = ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_BODY;
+    let gitlab_body = ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_BODY;
+    let ignores_revocation = github_body.replace("AND install_row.revoked_at IS NULL", "");
+    assert_ne!(
+        ignores_revocation, github_body,
+        "the GitHub body drift must actually drop the revocation predicate"
+    );
+    let ignores_secret = gitlab_body.replace(
+        "AND (install_row.install_metadata::jsonb ->> 'webhook_secret') = p_secret",
+        "",
+    );
+    assert_ne!(
+        ignores_secret, gitlab_body,
+        "the GitLab body drift must actually drop the secret predicate"
+    );
+    let github_refusal = format!(
+        "GitHub webhook install resolver `{}`",
+        ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION
+    );
+    let gitlab_refusal = format!(
+        "GitLab webhook install resolver `{}`",
+        ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION
+    );
+    let table_refusal = "signed-request tenant relation `chat_org_installs`".to_string();
+    // (expected refusal, drift, exact revert)
+    let drifts = [
+        (
+            &github_refusal,
+            format!("ALTER FUNCTION {github} SECURITY INVOKER"),
+            format!("ALTER FUNCTION {github} SECURITY DEFINER"),
+        ),
+        (
+            &github_refusal,
+            github_definition(&ignores_revocation),
+            github_definition(github_body),
+        ),
+        (
+            &gitlab_refusal,
+            format!(
+                "CREATE FUNCTION public.{}(p_install_id bigint) RETURNS {} \
+                 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public \
+                 AS $$ SELECT id, org_id FROM public.chat_org_installs WHERE id = p_install_id $$",
+                ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+                ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_RESULT,
+            ),
+            format!(
+                "DROP FUNCTION public.{}(bigint)",
+                ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION
+            ),
+        ),
+        (
+            &gitlab_refusal,
+            format!("GRANT EXECUTE ON FUNCTION {gitlab} TO PUBLIC"),
+            format!("REVOKE EXECUTE ON FUNCTION {gitlab} FROM PUBLIC"),
+        ),
+        (
+            &gitlab_refusal,
+            gitlab_definition(&ignores_secret),
+            gitlab_definition(gitlab_body),
+        ),
+        (
+            &table_refusal,
+            format!(
+                "DROP POLICY {} ON public.chat_org_installs",
+                ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_POLICY
+            ),
+            format!(
+                "CREATE POLICY {} ON public.chat_org_installs FOR SELECT TO {} USING (true)",
+                ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_POLICY,
+                names.owner
+            ),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (expected, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push(((*expected).clone(), drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (expected, drift, error) in refusals {
+        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
+        assert!(
+            error.contains(&expected) && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `{expected}`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) chat_org_installs/resolver catalog must boot"
     );
 }
 

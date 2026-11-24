@@ -10,39 +10,28 @@
 # GPG for package authenticity verification.
 #
 # =============================================================================
-# PACKAGE MODEL (Nix Bundler Approach)
+# PACKAGE MODEL (nFPM packages; specs/Packaging.md § Linux Packaging)
 # =============================================================================
 #
-# Agent Harbor uses NixOS bundlers to create self-contained .pkg.tar.zst packages.
-# Each package bundles ALL dependencies from the Nix store, making them
-# fully portable across Linux distributions without requiring system packages.
+# The repository serves the release's nFPM packages, each declaring its
+# Arch dependencies (depends):
 #
-# This differs from traditional Arch packaging where packages declare
-# dependencies (e.g., "depends: fuse3") that must be installed separately.
-# With Nix bundlers, fuse3 and all other dependencies are bundled INTO
-# the package itself.
+#   Package                | Contents
+#   -----------------------|---------------------------------------------------
+#   agent-harbor           | The one Agent Harbor package: ah, oq, the snapshot
+#                          | daemon, llm-api-proxy, ah-lib and the Electron app.
+#                          | Depends on the two below at its own version.
+#   agent-harbor-fs        | AgentHarborFS (agentharborfs-fuse, -daemon, shim)
+#   agent-harbor-ai-tools  | codex, codex-acp, claude-code-acp
 #
-# Available Packages:
+#   pacman has no optional dependencies that nFPM can write, so the
+#   desktop-automation stack, nodejs and chromium are hard dependencies here.
 #
-#   Package                | Description                              | Contents
-#   -----------------------|------------------------------------------|----------------------------------
-#   agent-harbor-fs        | FUSE filesystem host only                | agentharborfs-fuse binary (self-contained)
-#   agent-harbor-cli       | CLI tools                                | ah, ah-fs-snapshots-daemon
-#   agent-harbor-ai-tools  | AI coding agents (M20)                   | codex, codex-acp, claude-code-acp
-#   agent-harbor           | Full suite (combined package)            | Everything from fs + cli + ai-tools
-#   agent-harbor-gui       | Desktop GUI (Electron, separate build)   | Electron app with bundled Chromium
-#
-# Installation Recommendations:
-#
-#   - Just filesystem operations: Install agent-harbor-fs
-#   - CLI tools for development: Install agent-harbor-cli
-#   - AI coding assistants only: Install agent-harbor-ai-tools
-#   - Complete CLI suite: Install agent-harbor (includes ai-tools)
-#   - Desktop GUI: Install agent-harbor-gui (works standalone or with CLI)
-#
-# Note: Unlike traditional meta packages (empty packages with just depends),
-# the agent-harbor package is a COMBINED package that physically includes
-# all binaries. This is because Nix bundlers create self-contained archives.
+# The CLI-only agent-harbor-cli (up to v0.6.17) is retired, and electron-builder
+# builds no Linux package besides the AppImage (BPP-M2p, PKG-AREQ10): the
+# release's scripts/check-repo-package-names.py refuses an input that holds a
+# package no packaging/nfpm/*.yaml declares, or two files of one name, version
+# and architecture, before this script runs.
 #
 # =============================================================================
 #
@@ -73,10 +62,11 @@
 # Repository Structure (output):
 #   dist/arch-repo/
 #     x86_64/                     Architecture directory
-#       agent-harbor.db           Symlink to latest database
+#       agent-harbor.db           Repository database, the file pacman fetches
+#                                 (a copy of agent-harbor.db.tar.gz, not repo-add's symlink)
 #       agent-harbor.db.tar.gz    Repository database
 #       agent-harbor.db.tar.gz.sig GPG signature (if signed)
-#       agent-harbor.files        Symlink to latest files db
+#       agent-harbor.files        Files database, a copy of agent-harbor.files.tar.gz
 #       agent-harbor.files.tar.gz Files database
 #       agent-harbor.files.tar.gz.sig GPG signature (if signed)
 #       *.pkg.tar.zst             Package files
@@ -332,7 +322,7 @@ for ARCH_DIR in "${OUTPUT_DIR}"/*/; do
     cd "${ARCH_DIR}"
 
     # Remove any existing database files to start fresh
-    rm -f "${REPO_NAME}.db"* "${REPO_NAME}.files"*
+    rm -f "${REPO_NAME:?}.db"* "${REPO_NAME:?}.files"*
 
     # Add all packages to the repository
     # repo-add automatically handles versioning and creates symlinks
@@ -344,6 +334,18 @@ for ARCH_DIR in "${OUTPUT_DIR}"/*/; do
     if [[ ${#PKG_LIST[@]} -gt 0 ]]; then
       repo-add "${REPO_ADD_ARGS[@]}" "${REPO_NAME}.db.tar.gz" "${PKG_LIST[@]}"
     fi
+
+    # pacman fetches <repo>.db and <repo>.files (and their .sig when the
+    # database is signed; https://man.archlinux.org/man/pacman.conf.5), which
+    # repo-add makes symlinks to the .tar.gz files. The upload (rclone sync,
+    # scripts/upload-repo-cloudflare.sh) skips symlinks, so each is replaced
+    # by a regular copy of its target here, before upload.
+    for link in "${REPO_NAME}.db" "${REPO_NAME}.db.sig" "${REPO_NAME}.files" "${REPO_NAME}.files.sig"; do
+      [[ -L "${link}" ]] || continue
+      target="$(readlink "${link}")"
+      rm -f "${link:?}"
+      cp "${target}" "${link}"
+    done
   )
 
   log_info "  Database created: ${ARCH_DIR}/${REPO_NAME}.db.tar.gz"
@@ -401,41 +403,26 @@ sudo pacman -S agent-harbor
 
 ## Available Packages
 
-Agent Harbor uses Nix bundlers to create fully self-contained packages. Each package
-bundles ALL dependencies internally (including fuse3, glibc, etc.), making them
-portable without requiring system packages.
+| Package | Contents | Use Case |
+|---------|----------|----------|
+| `agent-harbor` | `ah`, `oq`, the snapshot daemon, ah-lib and the desktop app | Agent Harbor: the package to install |
+| `agent-harbor-fs` | AgentHarborFS (`agentharborfs-fuse`, `agentharborfs-daemon`) | Installed with `agent-harbor`; alone for filesystem mounts only |
+| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp` | Installed with `agent-harbor` |
 
-### CLI Packages
+`agent-harbor` installs the other two at its own version. The CLI-only `agent-harbor-cli` of
+v0.6.17 and earlier is retired.
 
-| Package | Description | Use Case |
-|---------|-------------|----------|
-| `agent-harbor-fs` | FUSE filesystem host only | Minimal install for just the filesystem |
-| `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon, sandbox-tools) | Development and automation |
-| `agent-harbor` | Complete CLI suite (combined) | Recommended for most users |
-
-### GUI Packages
-
-| Package | Description | Use Case |
-|---------|-------------|----------|
-| `agent-harbor-gui` | Desktop application (Electron) | GUI users, works standalone or with CLI |
-
-> **Note:** Unlike traditional Arch packages, these do NOT have inter-package
-> dependencies. Each package is self-contained and can be installed independently.
+Arch has no optional dependencies, so `agent-harbor` also installs the desktop-automation stack
+(`sway`, `wtype`, `grim`, `wf-recorder`, `ffmpeg`, `tesseract`), `nodejs` and `chromium`.
 
 ### Install Options
 
 ```bash
-# Complete CLI suite (recommended for most users)
+# Agent Harbor (recommended)
 sudo pacman -S agent-harbor
 
-# Just CLI tools
-sudo pacman -S agent-harbor-cli
-
-# Just FUSE filesystem host
+# AgentHarborFS alone
 sudo pacman -S agent-harbor-fs
-
-# Desktop GUI application
-sudo pacman -S agent-harbor-gui
 ```
 
 ## Supported Distributions

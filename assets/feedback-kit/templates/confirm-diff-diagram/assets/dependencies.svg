@@ -1,0 +1,43 @@
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+What the migration touches: the new table (dashed, green) and who depends on it.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="480" viewBox="0 0 960 480" font-family="system-ui, sans-serif" font-size="15">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect width="960" height="480" fill="#f8fafc"/>
+  <text x="24" y="34" font-size="18" font-weight="600" fill="#0f172a">Dependencies of migration 0042</text>
+  <text x="24" y="56" font-size="13" fill="#64748b">Arrows point from a module to what it depends on. New: dashed green.</text>
+  <g fill="#fff" stroke="#94a3b8" stroke-width="1.5">
+    <rect x="60" y="110" width="200" height="56" rx="8"/>
+    <rect x="60" y="230" width="200" height="56" rx="8"/>
+    <rect x="60" y="350" width="200" height="56" rx="8"/>
+    <rect x="380" y="230" width="200" height="56" rx="8" stroke="#16a34a" stroke-dasharray="6 4" fill="#f0fdf4"/>
+    <rect x="700" y="110" width="200" height="56" rx="8"/>
+    <rect x="700" y="230" width="200" height="56" rx="8" stroke="#16a34a" stroke-dasharray="6 4" fill="#f0fdf4"/>
+    <rect x="700" y="350" width="200" height="56" rx="8"/>
+  </g>
+  <g fill="#0f172a" text-anchor="middle">
+    <text x="160" y="143">auth/refresh.ts</text>
+    <text x="160" y="263">auth/sessions.ts</text>
+    <text x="160" y="383">admin/revoke.ts</text>
+    <text x="480" y="263">repo/families.ts</text>
+    <text x="800" y="143">table users</text>
+    <text x="800" y="263">table token_families</text>
+    <text x="800" y="383">table refresh_tokens</text>
+  </g>
+  <g stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#arrow)">
+    <path d="M260 146 C 320 170, 330 240, 380 252"/>
+    <path d="M260 258 L380 258"/>
+    <path d="M260 372 C 320 350, 330 280, 380 268"/>
+    <path d="M580 258 L700 258"/>
+    <path d="M800 230 L800 166"/>
+    <path d="M800 350 L800 286"/>
+    <path d="M260 130 C 420 90, 560 120, 700 380" stroke-dasharray="3 4"/>
+  </g>
+</svg>

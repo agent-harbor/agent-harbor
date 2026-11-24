@@ -244,6 +244,12 @@ pub enum BadgePullRequestAction {
     Updated,
     /// The session merged the request.
     Merged,
+    /// A session's checkout showed the request merged into its repository's
+    /// default branch (§ "Merges observed in Git"). Like `Updated` it only
+    /// changes a request the ledger already has: it marks the observer's own
+    /// row merged when the observed head is one the row's user produced or
+    /// last saw, and never admits a request.
+    MergeObserved,
 }
 
 impl BadgePullRequestAction {
@@ -253,6 +259,7 @@ impl BadgePullRequestAction {
             Self::Opened => "opened",
             Self::Updated => "updated",
             Self::Merged => "merged",
+            Self::MergeObserved => "merge_observed",
         }
     }
 }
@@ -328,6 +335,29 @@ pub struct BadgeForgeMerge {
     pub head_sha: String,
     /// When the forge merged the request, Unix seconds.
     pub merged_at: u64,
+}
+
+/// A merge the periodic detector observed in Git for one badge owner,
+/// recorded in no session (`specs/Public-Telemetry-Badges.md` §2 item 2,
+/// "Session-less merge observations"), reduced to what the ledger keys on.
+/// It goes through the same update-only rule as a session's
+/// `merge_observed`: it can only mark the owner's own row of the request
+/// merged, at a head the owner's sessions produced or last saw on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeSessionLessMerge {
+    /// The fingerprint of the request's repository (64 lowercase hex
+    /// characters). Private (module documentation).
+    pub repo_fingerprint: String,
+    /// The forge label (`github`, `gitlab`, `gitea`, `other`).
+    pub forge_kind: String,
+    /// The request's number (never 0).
+    pub pr_number: u64,
+    /// The head commit the detector checked (40 or 64 lowercase hex
+    /// characters).
+    pub head_sha: String,
+    /// When the fetch round that showed the merge confirmed it, Unix
+    /// seconds (on a server, never later than the request's receipt).
+    pub observed_at: u64,
 }
 
 /// A deduplicated commit of one user's ledger (`badge_attributed_commits`).

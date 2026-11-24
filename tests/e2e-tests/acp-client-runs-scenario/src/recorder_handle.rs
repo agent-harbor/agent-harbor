@@ -466,6 +466,12 @@ pub struct RecorderOptions {
     /// recorded child's), for a test that must not inherit the session
     /// variables of the process running it.
     pub env_remove: Vec<String>,
+
+    /// The LLM proxy's notification socket (`ah agent record
+    /// --notification-socket`): the recorder connects to it and keeps the
+    /// session's LLM traffic in the `.ahr` (the proxy runs with
+    /// `--record-llm-traffic-in-ahr`; specs/LLM-Request-Capture.md).
+    pub notification_socket: Option<PathBuf>,
 }
 
 /// Response from a snapshot request.
@@ -637,6 +643,9 @@ impl RecorderHandle {
         }
         if let Some(ref session_id) = options.session_id {
             cmd.arg("--session-id").arg(session_id);
+        }
+        if let Some(ref socket) = options.notification_socket {
+            cmd.arg("--notification-socket").arg(socket);
         }
         for name in &options.env_remove {
             cmd.env_remove(name);

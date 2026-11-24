@@ -17,9 +17,15 @@
 # - checks.ah-fleet-hub-test: NixOS VM test for the OSS fleet hub + declarative enrollment
 # - checks.ah-fleet-hub-alone-eval-test: evaluation test of the hub module imported alone
 # - checks.ah-fleet-hub-volume-eval-test: evaluation test of the hub's appliance mode
+# - checks.ah-oss-hub-appliance-eval-test: evaluation test of the OSS Hub appliance
+#   image configurations (nix/ah-oss-hub-images.nix), both architectures
+# - checks.ah-oss-hub-image-formats-test: runs the provider disk format conversions
+#   (nix/image-formats.nix) on a 64 MiB synthetic disk and verifies each output
 # - checks.ah-fleet-hub-volume-test: NixOS VM test of the hub's appliance mode (separate data volume)
+# - checks.ah-oss-hub-appliance-boot-test: NixOS VM test that boots the OSS Hub appliance
+#   configuration on a launcher's cloud-init document and a blank data volume
 
-{ inputs, ... }:
+{ inputs, self, ... }:
 {
   flake = {
     # Export NixOS modules
@@ -98,6 +104,16 @@
             ahPackage = self'.packages.ah;
           };
         }
+        // pkgs.lib.optionalAttrs (self'.packages ? ah) {
+          # One-Click-Cloud-Launchers M6: the appliance configuration booted
+          # with cloud-init on the launchers' documents and a second disk (the
+          # evaluation counterpart is ah-oss-hub-appliance-eval-test).
+          # `just test-nixos-oss-hub-appliance` runs it against a local build.
+          ah-oss-hub-appliance-boot-test = import ./nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix {
+            inherit pkgs system;
+            ahPackage = self'.packages.ah;
+          };
+        }
         // {
           # Test the Admin API service module and runtime EnvironmentFile boundary.
           ah-admin-api-test = import ./nixos-modules/tests/ah-admin-api-test.nix {
@@ -143,6 +159,34 @@
           ah-fleet-hub-volume-eval-test = import ./nixos-modules/tests/ah-fleet-hub-volume-eval-test.nix {
             inherit pkgs system;
           };
+
+          # Evaluation test (no VM, nothing built) of the OSS Hub appliance image
+          # configurations for both architectures: the 20 GiB root, the ah-data
+          # volume at /var/lib/ah (nosuid,nodev), the hub/load balancer/PostgreSQL
+          # units, cloud-init, the firewall (One-Click-Cloud-Launchers M6).
+          ah-oss-hub-appliance-eval-test = import ./nixos-modules/tests/ah-oss-hub-appliance-eval-test.nix {
+            inherit pkgs;
+            configurations = self.nixosConfigurations;
+            inherit (self) packages;
+          };
+
+          # Conversion check of the OSS Hub image's provider disk formats (raw,
+          # fixed VHD, GCE tarball, raw.xz) on a 64 MiB synthetic disk, through
+          # the same functions the release outputs use (nix/image-formats.nix;
+          # One-Click-Cloud-Launchers M6).
+          ah-oss-hub-image-formats-test = import ./nixos-modules/tests/ah-oss-hub-image-formats-test.nix {
+            inherit pkgs;
+          };
+
+          # Evaluation test (no VM, a stub binary) of the TLS modes of the load
+          # balancer (acme / internal-ca / custom) and of the fleet hub's
+          # selection among them and its internal-CA first boot
+          # (One-Click-Cloud-Launchers M2).
+          ah-load-balancer-tls-modes-eval-test =
+            import ./nixos-modules/tests/ah-load-balancer-tls-modes-eval-test.nix
+              {
+                inherit pkgs system;
+              };
 
           # Test the PostgreSQL service module
           ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {

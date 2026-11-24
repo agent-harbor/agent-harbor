@@ -137,7 +137,7 @@ fn preferences_path(
 
 /// Read the current preferences from disk, returning defaults when the file
 /// does not yet exist.
-fn read_preferences(
+pub(crate) fn read_preferences(
     config: &ServerConfig,
     tenant_ctx: &TenantContext,
     principal: &AuthenticatedTenantPrincipal,

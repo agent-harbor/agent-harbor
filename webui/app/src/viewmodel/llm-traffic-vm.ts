@@ -2,49 +2,26 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The LLM traffic page's view model (`specs/LLM-Traffic-Visualizer.md`
- * § "WebUI page").
+ * The LLM traffic view's wire-level functions (`specs/LLM-Traffic-Visualizer.md`
+ * § "WebUI page" and § "WebUI redesign: the LLM view").
  *
  * Pure functions over the wire model: the time order and live upsert, the
- * client-side filters, the lane gutter, the collapsible conversation
- * sections, and the URL state. The filter and the lane layout mirror the Rust
- * `ah-llm-traffic` crate and the terminal view, so the three surfaces show
- * the same thing; the body search (`q`) is the server's.
+ * lane gutter, the URL state and the availability wording. The lane layout
+ * mirrors the Rust `ah-llm-traffic` crate and the terminal view; the list's
+ * columns, filters and totals are in `llm-traffic-table.ts`, the detail's
+ * turn, diff and events in `llm-traffic-turn.ts`; the body search is the
+ * server's.
  */
 
 import type {
   LlmTrafficAvailability,
-  LlmTrafficBlock,
-  LlmTrafficExchangeDetail,
   LlmTrafficExchangeSummary,
   LlmTrafficFilter,
   LlmTrafficList,
-  LlmTrafficPart,
   LlmTrafficSourceKind,
-  LlmTrafficState,
   LlmTrafficThread,
   LlmTrafficTunnel,
 } from '@agent-harbor/rest-client';
-
-/** The filters the page applies itself; `q` goes to the server. */
-export interface TrafficPageFilter {
-  q: string;
-  model: string;
-  thread: string;
-  state: '' | LlmTrafficState;
-  errors: boolean;
-  /** Show non-inference traffic (the `other` thread). */
-  all: boolean;
-}
-
-export const EMPTY_FILTER: TrafficPageFilter = {
-  q: '',
-  model: '',
-  thread: '',
-  state: '',
-  errors: false,
-  all: false,
-};
 
 /** The page's data: every exchange, the threads, and the search result. */
 export interface TrafficPageData {
@@ -74,61 +51,6 @@ export function upsertExchange(
 ): LlmTrafficList {
   const others = list.exchanges.filter(existing => existing.id !== summary.id);
   return { ...list, exchanges: sortExchanges([...others, summary]) };
-}
-
-function threadOf(threads: LlmTrafficThread[], summary: LlmTrafficExchangeSummary) {
-  return threads.find(thread => thread.id === summary.threadId);
-}
-
-/** Whether `summary` passes the page's filters (`TrafficFilter::matches`). */
-export function matchesFilter(
-  summary: LlmTrafficExchangeSummary,
-  threads: LlmTrafficThread[],
-  filter: TrafficPageFilter,
-  qMatches: TrafficSearchResult | null,
-): boolean {
-  const isOther = threadOf(threads, summary)?.kind === 'other';
-  if (!filter.all && (!summary.inference || isOther) && filter.thread !== summary.threadId)
-    return false;
-  if (filter.errors && summary.state !== 'error' && summary.state !== 'incomplete') return false;
-  if (filter.state && summary.state !== filter.state) return false;
-  if (filter.model && summary.model !== filter.model) return false;
-  if (filter.thread && summary.threadId !== filter.thread) return false;
-  if (filter.q.trim()) {
-    // The search covered every exchange known when it ran; one that arrived
-    // after it (or before its answer) is matched on its summary.
-    if (qMatches?.searched.has(summary.id)) return qMatches.matched.has(summary.id);
-    const needle = filter.q.trim().toLowerCase();
-    const fields = [
-      summary.id,
-      summary.preview,
-      summary.route,
-      summary.model ?? '',
-      summary.account ?? '',
-    ];
-    const inTools = (summary.toolCalls ?? []).some(call =>
-      call.name.toLowerCase().includes(needle),
-    );
-    if (!inTools && !fields.some(field => field.toLowerCase().includes(needle))) return false;
-  }
-  return true;
-}
-
-/** The exchanges the filters keep, in time order. */
-export function visibleExchanges(
-  data: TrafficPageData,
-  filter: TrafficPageFilter,
-): LlmTrafficExchangeSummary[] {
-  return sortExchanges(data.list.exchanges).filter(summary =>
-    matchesFilter(summary, data.list.threads, filter, data.qMatches),
-  );
-}
-
-/** The distinct models, for the model select. */
-export function modelsOf(exchanges: LlmTrafficExchangeSummary[]): string[] {
-  return [
-    ...new Set(exchanges.map(summary => summary.model).filter((m): m is string => !!m)),
-  ].sort();
 }
 
 /** One cell of the lane gutter. */
@@ -198,176 +120,6 @@ export function laneCells(
   );
 }
 
-/** One collapsible section of the conversation tab. */
-export interface ConversationSection {
-  key: string;
-  title: string;
-  /** `role` of the message, `system`, `tools`, `response`, … */
-  role: string;
-  kind: LlmTrafficBlock['kind'] | 'system' | 'tools' | 'earlier' | 'note';
-  body: string;
-  collapsedByDefault: boolean;
-}
-
-function prettyJson(text: string): string {
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
-  }
-}
-
-function blockTitle(role: string, block: LlmTrafficBlock): string {
-  switch (block.kind) {
-    case 'text':
-      return `${role} · text`;
-    case 'thinking':
-      return `${role} · thinking`;
-    case 'tool_use':
-      return `${role} · tool call ${block.toolName ?? '?'}`;
-    case 'tool_result':
-      return `${role} · tool result${block.isError ? ' (error)' : ''}`;
-    case 'image':
-      return `${role} · image`;
-    default:
-      return `${role} · other`;
-  }
-}
-
-function blockBody(block: LlmTrafficBlock): string {
-  const id = block.toolId ? `[${block.toolId}]\n` : '';
-  switch (block.kind) {
-    case 'tool_use':
-      return id + prettyJson(block.input ?? '');
-    case 'tool_result':
-      return id + (block.text ?? '');
-    case 'other':
-      return prettyJson(block.raw ?? '');
-    default:
-      return block.text ?? '';
-  }
-}
-
-/**
- * The conversation tab's sections (mirrors the terminal view): system prompt
- * and tool definitions collapsed, messages before the last two behind one
- * "N earlier messages" section, every block collapsible.
- */
-export function conversationSections(detail: LlmTrafficExchangeDetail): ConversationSection[] {
-  const sections: ConversationSection[] = [];
-  const conversation = detail.conversation;
-  if (!conversation) {
-    sections.push({
-      key: 'none',
-      title:
-        detail.summary.bodies === 'absent'
-          ? 'No bodies: traffic capture was off for this session'
-          : 'The request has no parsable body',
-      role: 'note',
-      kind: 'note',
-      body: '',
-      collapsedByDefault: false,
-    });
-    return sections;
-  }
-  if (conversation.parseError) {
-    sections.push({
-      key: 'parse',
-      title: `Request not parsed: ${conversation.parseError} (see the Request tab)`,
-      role: 'note',
-      kind: 'note',
-      body: '',
-      collapsedByDefault: false,
-    });
-  }
-  if (conversation.system.length > 0) {
-    const text = conversation.system.map(block => block.text ?? '').join('\n\n');
-    sections.push({
-      key: 'system',
-      title: `System prompt (${text.length} chars)`,
-      role: 'system',
-      kind: 'system',
-      body: text,
-      collapsedByDefault: true,
-    });
-  }
-  if (conversation.tools.length > 0) {
-    sections.push({
-      key: 'tools',
-      title: `Tools (${conversation.tools.length})`,
-      role: 'tools',
-      kind: 'tools',
-      body: conversation.tools
-        .map(tool =>
-          tool.description ? `${tool.name} — ${tool.description.split('\n')[0]}` : tool.name,
-        )
-        .join('\n'),
-      collapsedByDefault: true,
-    });
-  }
-  const earlier = Math.max(0, conversation.messages.length - 2);
-  if (earlier > 0) {
-    sections.push({
-      key: 'earlier',
-      title: `${earlier} earlier messages`,
-      role: 'earlier',
-      kind: 'earlier',
-      body: conversation.messages
-        .slice(0, earlier)
-        .flatMap(message =>
-          message.blocks.map(
-            block => `${blockTitle(message.role, block)}: ${blockBody(block).split('\n')[0]}`,
-          ),
-        )
-        .join('\n'),
-      collapsedByDefault: true,
-    });
-  }
-  conversation.messages.slice(earlier).forEach((message, offset) => {
-    message.blocks.forEach((block, index) => {
-      sections.push({
-        key: `m${earlier + offset}b${index}`,
-        title: blockTitle(message.role, block),
-        role: message.role,
-        kind: block.kind,
-        body: blockBody(block),
-        collapsedByDefault: false,
-      });
-    });
-  });
-  const response = detail.responseContent;
-  if (response) {
-    response.blocks.forEach((block, index) => {
-      sections.push({
-        key: `r${index}`,
-        title: blockTitle('assistant', block),
-        role: 'response',
-        kind: block.kind,
-        body: blockBody(block),
-        collapsedByDefault: false,
-      });
-    });
-  }
-  return sections;
-}
-
-/** The facts line of a parsed response. */
-export function responseFacts(detail: LlmTrafficExchangeDetail): string[] {
-  const response = detail.responseContent;
-  if (!response) return [];
-  const facts: string[] = [];
-  if (response.stopReason) facts.push(`stop: ${response.stopReason}`);
-  if (response.error) facts.push(`error: ${response.error}`);
-  if (response.parseError) facts.push(`not parsed: ${response.parseError}`);
-  if (response.eventCount > 0) facts.push(`${response.eventCount} stream events`);
-  return facts;
-}
-
-/** A part's body, pretty-printed when it is JSON. */
-export function partBody(part: LlmTrafficPart | undefined): string {
-  return part ? prettyJson(part.body) : '';
-}
-
 /** `HH:MM:SS.mmm` in the viewer's time zone (UTC when `utc`). */
 export function formatClock(ms: number | undefined, utc = false): string {
   if (ms === undefined) return '--:--:--.---';
@@ -379,18 +131,6 @@ export function formatClock(ms: number | undefined, utc = false): string {
   return `${pad(h)}:${pad(m)}:${pad(s)}.${pad(milli, 3)}`;
 }
 
-/** A duration for the list. */
-export function formatDuration(ms: number | undefined): string {
-  if (ms === undefined) return '–';
-  return ms < 10_000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
-}
-
-/** A token count for the list. */
-export function formatTokens(value: number | undefined): string {
-  if (value === undefined) return '–';
-  return value >= 10_000 ? `${Math.round(value / 1000)}k` : String(value);
-}
-
 /** The status cell: the HTTP status, and the state when it is not complete. */
 export function stateLabel(summary: LlmTrafficExchangeSummary): string {
   if (summary.state === 'complete')
@@ -398,18 +138,10 @@ export function stateLabel(summary: LlmTrafficExchangeSummary): string {
   return summary.status !== undefined ? `${summary.status} ${summary.state}` : summary.state;
 }
 
-/** The task page at the exchange's moment (`/tasks/{id}?at=<ms>`). */
-export function timelineHref(
-  sessionId: string,
-  summary: LlmTrafficExchangeSummary,
-): string | undefined {
-  if (summary.startedAtMs === undefined) return undefined;
-  return `/tasks/${encodeURIComponent(sessionId)}?at=${summary.startedAtMs}`;
-}
-
-/** The URL query the page keeps its state in. */
+/** The URL query the view keeps its state in: the filter box's text and the exchange. */
 export interface TrafficUrlState {
-  filter: TrafficPageFilter;
+  /** The filter box's text (`?q=`). */
+  query: string;
   selected: string | undefined;
 }
 
@@ -420,39 +152,39 @@ function param(params: Params, key: string): string {
   return typeof value === 'string' ? value : Array.isArray(value) ? (value[0] ?? '') : '';
 }
 
-const STATES: LlmTrafficState[] = ['complete', 'incomplete', 'error', 'partial'];
-
-/** Read the page's state from its URL query. */
+/**
+ * Read the view's state from its URL query (`?q=…&x=…`). A link from before
+ * the filter box (`?errors=1&all=1&model=…&thread=…&state=…`) reads as the
+ * same query.
+ */
 export function readUrlState(params: Params): TrafficUrlState {
-  const state = param(params, 'state');
+  const terms: string[] = [];
+  if (param(params, 'model')) terms.push(`model:${param(params, 'model')}`);
+  if (param(params, 'thread')) terms.push(`thread:${param(params, 'thread')}`);
+  if (param(params, 'state')) terms.push(`state:${param(params, 'state')}`);
+  if (param(params, 'errors') === '1') terms.push('state:error,incomplete');
+  if (param(params, 'all') === '1') terms.push('kind:inference,other');
+  const q = param(params, 'q');
   return {
-    filter: {
-      q: param(params, 'q'),
-      model: param(params, 'model'),
-      thread: param(params, 'thread'),
-      state: (STATES as string[]).includes(state) ? (state as LlmTrafficState) : '',
-      errors: param(params, 'errors') === '1',
-      all: param(params, 'all') === '1',
-    },
+    query: [q, ...terms].filter(Boolean).join(' '),
     selected: param(params, 'x') || undefined,
   };
 }
 
-/** The query values for the page's state (`undefined` removes a key). */
+/** The query values for the view's state (`undefined` removes a key, the legacy ones included). */
 export function writeUrlState(state: TrafficUrlState): Record<string, string | undefined> {
-  const { filter } = state;
   return {
-    q: filter.q || undefined,
-    model: filter.model || undefined,
-    thread: filter.thread || undefined,
-    state: filter.state || undefined,
-    errors: filter.errors ? '1' : undefined,
-    all: filter.all ? '1' : undefined,
+    q: state.query.trim() || undefined,
     x: state.selected,
+    model: undefined,
+    thread: undefined,
+    state: undefined,
+    errors: undefined,
+    all: undefined,
   };
 }
 
-/** The server filter for a body search. */
+/** The server filter for a body search (`body:` terms). */
 export function serverSearchFilter(q: string): LlmTrafficFilter {
   return { q, inference: false };
 }

@@ -149,3 +149,54 @@
   6, =gw_script_action_wait= 4, =install_placement_info= 4,
   =telemetry_otel_api= 2, the others 1 each), so they predate the AQ6
   handoff-host routes.
+
+* Also observed (2026-11-21)
+
+  Linux x86_64, debug build, in a clean worktree of =origin/agents= at
+  =7b616a5397=, each failing binary run alone through
+  =just test-rust-package-focused ah-rest-server -E 'binary(=<binary>)'=, the
+  same class aborts these tests, which this record did not name yet. Each has
+  =thread '<test>' has overflowed its stack= on stderr. The same tests abort
+  identically in the M3 P2 tree (=sup-core= plus uncommitted M3 P2 work) in a
+  full =just test-rust-package ah-rest-server= run:
+
+  #+begin_example
+  SIGABRT complete_rest_m17_feedback test_scenario_control_plane_delivers_to_live_session_without_resuming
+  SIGABRT domain_approvals verify_domain_approvals_rest_list_and_resolve
+  SIGABRT email_first_message email_new_address_hard_bounce_suppresses_resend
+  SIGABRT feedback_channel_symmetry test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_after_restart
+  SIGABRT feedback_channel_symmetry test_a_retraction_that_fails_transiently_is_retried_until_it_succeeds
+  SIGABRT gw_script_action_wait e2e_gw_operation_progress_without_polling
+  SIGABRT gw_script_action_wait e2e_gw_script_action_and_wait_recovery
+  SIGABRT hosted_boot_pg hosted_chat_org_installs_are_org_scoped_and_serve_placement_info
+  SIGABRT sudo_broker_rest e2e_rest_launch_task_with_sudo_armed
+  SIGABRT telemetry_otel_api otel_health_routes_refuse_callers_who_do_not_administer_the_host
+  SIGABRT tenant_isolation test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant
+  SIGABRT tenant_isolation test_agentharborfs_routes_are_isolated_by_authenticated_tenant
+  SIGABRT wa1_task_workspace_scope test_task_workspace_identity_reaches_session_configuration
+  #+end_example
+
+  Per binary on the clean tree: =account_limits_api= 1 of 33 failed,
+  =complete_rest_m12_time_travel= 1 of 3, =complete_rest_m17_feedback= 6 of 14
+  (2 more timed out),
+  =complete_rest_m8_branches= 1 of 2, =domain_approvals= 1 of 1,
+  =email_first_message= 1 of 8, =ep1_session_repository_layer= 1 of 2,
+  =feedback_channel_symmetry= 6 of 13, =gw_script_action_wait= 4 of 5,
+  =install_placement_info= 3 of 6, =sudo_broker_rest= 1 of 2 (the other timed
+  out), =telemetry_otel_api= 2 of 3, =tenant_isolation= 33 of 74,
+  =wa1_task_workspace_scope= 1 of 1, =wa5_admission= 1 of 3. These are all
+  overflows of this class. =hosted_boot_pg= has one overflow too,
+  =hosted_chat_org_installs_are_org_scoped_and_serve_placement_info= (listed
+  above, at test 21 of 51; no record named it). Its other 31 failures are the
+  =PlatformMigration= preparation failure of
+  =2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org=,
+  and one that needs =node_modules=, which the clean worktree lacked. The
+  overflow of =hosted_rls_boot=
+  (=hosted_badge_relations_are_reachable_only_through_the_badge_service_role=)
+  has its own record,
+  =2026-11-17-hosted-rls-boot-badge-relations-test-overflows-its-stack.org=.
+  So does =gw_operations=
+  (=2026-11-07-gw-operations-e2e-test-overflows-its-stack.org=). It overflows
+  in the full package run. Run alone, it instead times out waiting for its
+  TypeScript driver's =ts-progress.json=, the variant that record describes
+  when the loop driver is not built.

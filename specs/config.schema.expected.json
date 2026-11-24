@@ -1510,6 +1510,49 @@
         "null"
       ]
     },
+    "multiplexer-navigation": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "`[multiplexer.navigation]`, read into this key when its layer loads (`ah_config_types::multiplexer_navigation::normalize_layer`): the user's commands that focus a session's pane the multiplexer backend cannot reach. See `specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md` § External focus commands.",
+      "properties": {
+        "command-timeout": {
+          "description": "Seconds before either command is abandoned (default 5).",
+          "format": "uint64",
+          "maximum": 60.0,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "focus-command": {
+          "description": "Run to focus a session's pane that the backend cannot focus itself: an argv array, never passed to a shell. Each element may contain the placeholders `{session_id}`, `{session_name}`, `{host}`, `{multiplexer}`, `{mux_session}`, `{window}`, `{window_id}`, `{pane}` and `{local_host}`; an element whose placeholder has no value is dropped. Exit status 0 means the pane is in front.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "locate-command": {
+          "description": "Run to find a session's pane when Agent Harbor has no complete record of it: prints one JSON object with any of `host`, `multiplexer`, `mux_session`, `window`, `window_id` and `pane`.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "plugin-host": {
       "additionalProperties": false,
       "default": null,
@@ -1818,6 +1861,161 @@
             {
               "type": "null"
             }
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "repository-fetcher": {
+      "additionalProperties": false,
+      "description": "Minimal repository fetcher section for schema generation (mirrors `ah_config_types::repository_fetcher::RepositoryFetcherConfig`, field for field and with the same descriptions). Every key is security-critical (`TrustedScopesOnly`).",
+      "properties": {
+        "active-window": {
+          "description": "How recently a checkout must have been used for its remotes to be active, a positive duration (default 7d).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dormant-interval": {
+          "description": "Round interval of a dormant remote, a positive duration (default 1h).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Background fetching (default on). Off: no rounds; the model keeps its last state, shown as not being refreshed.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "exclude": {
+          "description": "Remotes (canonical form, e.g. github.com/org/*) or local paths never fetched (default none).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "fetch-timeout": {
+          "description": "Kill a fetch after this, a positive duration (default 10m).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "description": "`repository-fetcher.filter` values (mirrors `ah_config_types::repository_fetcher::FetcherFilter`).",
+              "oneOf": [
+                {
+                  "description": "Commits and trees only; blobs fetched on demand (<https://git-scm.com/docs/partial-clone>).",
+                  "enum": [
+                    "blob:none"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "Every object (full mirrors).",
+                  "enum": [
+                    "none"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Partial-clone filter of daemon-owned mirrors (default blob:none on the daemon, none on a server)."
+        },
+        "interval": {
+          "description": "Round interval of an active remote, a positive duration (default 5m on the daemon, 1m on a server).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max-backoff": {
+          "description": "Longest wait after failures, a positive duration (default 1h).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max-concurrent": {
+          "description": "Rounds at once, at least 1 (default 4).",
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max-per-host": {
+          "description": "Rounds at once against one host, at least 1 (default 2).",
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mirror-location": {
+          "anyOf": [
+            {
+              "description": "`repository-fetcher.mirror-location` values (mirrors `ah_config_types::repository_fetcher::FetcherMirrorLocation`).",
+              "oneOf": [
+                {
+                  "description": "Daemon-owned bare mirrors.",
+                  "enum": [
+                    "daemon"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "The user's existing Reprobuild clone caches, with daemon-owned mirrors for the remotes that have none. Refused on a multi-tenant server.",
+                  "enum": [
+                    "reprobuild-clones"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where remotes are fetched: daemon-owned bare mirrors, or the user's existing Reprobuild clone caches (default daemon)."
+        },
+        "mirror-retention": {
+          "description": "Delete a daemon-owned mirror (or, in a Reprobuild pool, the fetcher's own refs) whose remote has been out of the set this long. A positive duration (default 30d).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "probe-timeout": {
+          "description": "Kill a probe after this; also the longest wait for a Reprobuild pool's lock. A positive duration (default 60s).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reprobuild-clones-root": {
+          "description": "The absolute path of the .../reprobuild/clones directory for reprobuild-clones (default: Reprobuild's cache-root resolution).",
+          "type": [
+            "string",
+            "null"
           ]
         }
       },
@@ -2234,6 +2432,13 @@
             "additionalProperties": false,
             "description": "The cache algebra declaration; absent means whole-workspace.",
             "properties": {
+              "backend": {
+                "description": "The id of the registered cache backend that implements the cache algebra for this starting point; absent, the backend Agent Harbor ships for the mode.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "mode": {
                 "description": "`composable` or `whole-workspace`; kept as written so that another value is refused with its own reason.",
                 "type": [
@@ -2475,7 +2680,7 @@
               ]
             },
             "drop-order": {
-              "description": "The order in which widgets give up their space on a narrow row, replacing steps 6 to 12 of \"When the row is too narrow\"; a widget it does not list drops before every listed one.",
+              "description": "The order in which widgets give up their space on a narrow row, replacing steps 7 to 12 of \"When the row is too narrow\"; a widget it does not list drops before every listed one.",
               "items": {
                 "type": "string"
               },
@@ -2524,7 +2729,7 @@
               "description": "The blank columns at the two ends of the native views' status row: `\"auto\"` (the default) measures them from the third-party agent's own screen (SVSB-AREQ5); `<n>` sets both ends, `[<left>, <right>]` each, 0 to 4."
             },
             "template": {
-              "description": "The widgets the status row shows, in order, in every view: widget names in braces separated by spaces, `{spacer}` where the right-aligned group starts (SVSB-AREQ8). Unset: each view's default template.",
+              "description": "The widgets the status row shows, in order, in every view: widget names in braces separated by spaces; up to two `{spacer}`s split it into the left, centre and right groups (SVSB-AREQ8, SVSB-AREQ14). Unset: each view's default template.",
               "type": [
                 "string",
                 "null"
@@ -2548,6 +2753,20 @@
               "description": "The native post-record viewer's template; wins over `template`.",
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "tiers": {
+              "additionalProperties": {
+                "description": "A shortcut widget's tier in `tui.status-bar.tiers`: 1 (dropped last) to 3 (dropped first).",
+                "format": "uint8",
+                "maximum": 3.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              "description": "A shortcut widget's tier, overriding its default (SVSB-AREQ14): `{ tools = 2 }`. Tier 3 widgets drop first, tier 1 last; a contributed widget given a tier is a shortcut. `drop-order` wins for the widgets it lists.",
+              "type": [
+                "object",
                 "null"
               ]
             }

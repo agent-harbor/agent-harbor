@@ -38,6 +38,24 @@
   carried leftover mutation edits from the interrupted mutation run, so a recovery that
   restored the old worktree blindly would have kept mutated code.
 
+* Update (2026-11-18, evening): cause and consequence
+
+  Reported by agent-upgrades' manager and confirmed on nixos-ci-bare-002:
+
+  - The snapshots daemon marked the resource intents of both of the host's large branches
+    =terminated= with the reason "reaped intent whose durable on-disk data no longer exists"
+    while the datasets did exist (the clone and its origin snapshot). That is the mismatch
+    recorded above: the intent says reaped, the pool disagrees, and neither =ah gc= nor
+    =ah branch rm= reclaims what the intent no longer owns. The unknown in the Observed
+    section is therefore narrowed to "the reconciler's reaped-intent decision", not to a
+    manual removal.
+  - The branch's origin snapshot pinned 1.12 TB (see the companion issue
+    =2026-11-18-a-cow-overlay-branch-of-a-directory-that-is-not-its-own-dataset-clones-the-whole-parent-dataset.org=),
+    which filled the pool (0 B free on /, /home and /nix) and made =ah branch rm= fail with
+    "database or disk is full", so the leak could not be cleaned by the tool built for it.
+  - The operator decided to release the branch; the clone and snapshot were destroyed with
+    =zfs destroy= in a root pane because =ah branch rm= could not write its database.
+
 * Expected
 
   A branch that a live session or an open supervision obligation names is never marked

@@ -28,28 +28,28 @@ const ExecutorSummaryStory = (props: { data: ExecutorSummaryResponse | null }) =
   return (
     <div class="flex flex-col items-start gap-4">
       {/* Badge */}
-      <div class="flex items-center gap-2 rounded-lg bg-gray-950/80 px-3 py-1.5 font-mono text-sm">
+      <div class="flex items-center gap-2 rounded-lg bg-surface-section px-3 py-1.5 font-mono text-sm">
         <span class={`text-base ${vm().statusColor}`} aria-hidden="true">
           {vm().isEmpty ? '\u25CB' : '\u25CF'}
         </span>
-        <span class="text-gray-300">{vm().hasData ? vm().countText : 'Loading...'}</span>
+        <span class="text-primary">{vm().hasData ? vm().countText : 'Loading...'}</span>
       </div>
 
       {/* Dropdown (always visible in stories) */}
-      <div class="min-w-[200px] rounded-lg border border-white/10 bg-gray-900 p-3 shadow-xl">
-        <h3 class="mb-2 font-mono text-xs font-semibold uppercase tracking-wider text-gray-400">
+      <div class="min-w-[200px] rounded-lg popup-surface p-3">
+        <h3 class="mb-2 font-mono text-xs font-semibold uppercase tracking-wider text-secondary">
           Executor Fleet
         </h3>
 
         <Show
           when={vm().hasData && !vm().isEmpty}
-          fallback={<p class="py-2 text-center font-mono text-sm text-gray-500">No executors</p>}
+          fallback={<p class="py-2 text-center font-mono text-sm text-muted">No executors</p>}
         >
           <div class="space-y-1.5">
             <For each={vm().osBadges}>
               {badge => (
-                <div class="flex items-center justify-between rounded px-2 py-1 hover:bg-gray-800/50">
-                  <span class="font-mono text-sm text-gray-300">{badge.label}</span>
+                <div class="flex items-center justify-between rounded px-2 py-1 hover:bg-surface-hover">
+                  <span class="font-mono text-sm text-primary">{badge.label}</span>
                   <span class={`font-mono text-sm font-medium ${badge.color}`}>
                     {badge.countText}
                   </span>
@@ -57,9 +57,9 @@ const ExecutorSummaryStory = (props: { data: ExecutorSummaryResponse | null }) =
               )}
             </For>
 
-            <div class="mt-2 border-t border-white/10 pt-2">
+            <div class="mt-2 border-t border-bdr pt-2">
               <div class="flex items-center justify-between px-2">
-                <span class="font-mono text-sm font-semibold text-gray-300">Total</span>
+                <span class="font-mono text-sm font-semibold text-primary">Total</span>
                 <span class={`font-mono text-sm font-bold ${vm().statusColor}`}>
                   {vm().countText}
                 </span>
@@ -86,7 +86,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="bg-gray-950 p-8 rounded-xl">
+      <div class="bg-surface-page p-8 rounded-xl">
         <Story />
       </div>
     ),

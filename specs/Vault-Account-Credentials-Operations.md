@@ -305,7 +305,8 @@ normally) and `credentials`:
       "secret_here": false,
       "active_here": false,
       "local_copy": null,
-      "in_vault": true
+      "in_vault": true,
+      "pool_member": true
     }
   ]
 }
@@ -317,7 +318,14 @@ of the model); `local_copy` is `null` or `retired`; `conflict` (✓ added in
 phase 1, 2026-10-27) is `null`, `account_identity_mismatch` or
 `concurrent_creation` ([Vault-Account-Credentials.md § Merging concurrent
 edits](Vault-Account-Credentials.md#merging-concurrent-edits-q88)), shown in
-text as `conflict: <code>`. Nothing in the vault marks the custodian, so
+text as `conflict: <code>`. `pool_member` (✓ added with VAR-AREQ3,
+milestone M27.1, 2026-11-19) marks a member of the account's pool: a
+non-reusable credential, active and recorded in the vault; a reusable
+credential never is ([Vault-Account-Credentials.md § Pooled credentials,
+admission and central assignment](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3),
+Q124, Q126). It is in both `list --json` and the `status --json` array, so
+`status` lists each member with its holder and state and never a token.
+Nothing in the vault marks the custodian, so
 `list` names a credential `held by <device>, not served` when its holder is
 the custodian as this device knows it: a holder of a credential the proxy
 serves, or this device when its store is the proxy's. The approved Q79

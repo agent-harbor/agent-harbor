@@ -13,6 +13,8 @@
 import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import type { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm.js';
+import { trackScrollbarActivity } from '../../lib/scrollbar-activity.js';
+import { barIconButtonClass } from './bar-icon-button.js';
 
 export interface TaskDetailsShellProps {
   layout: TaskDetailsLayoutVM;
@@ -50,35 +52,185 @@ export interface TaskDetailsShellProps {
 
 export interface TaskDetailsSidebarToggleButtonProps {
   side: 'left' | 'right';
+  /** Whether the sidebar shows (`aria-pressed`). */
   active: boolean;
+  /** Toggles the sidebar's visibility. */
   onClick: () => void;
   label?: string;
   class?: string;
+  /** Whether the sidebar is maximized (the shell's `expanded` side). */
+  maximized?: boolean;
+  /**
+   * Whether the OTHER sidebar is maximized, hiding this one and the centre.
+   * Toggling this sidebar then leaves that full screen: the other sidebar
+   * returns to its normal width and this one shows beside it (the operator,
+   * 2026-11-19).
+   */
+  otherMaximized?: boolean;
+  /**
+   * Maximizes (`true`) or restores (`false`) the sidebar; restoring also
+   * leaves the other sidebar's full screen. Given, the button takes the
+   * operator's click semantics (2026-11-19), see {@link sidebarToggleAction}:
+   * at the normal width a single click toggles the sidebar and a double click
+   * (or Shift+Enter / Shift+Space) maximizes it, showing it first; maximized,
+   * a single click restores its normal width and a double click hides it
+   * completely. A single click then waits {@link SIDEBAR_TOGGLE_DOUBLE_CLICK_MS}
+   * for a second one.
+   */
+  onMaximizedChange?: (maximized: boolean) => void;
 }
+
+/** How long a sidebar toggle's single click waits for a second click (a double click). */
+export const SIDEBAR_TOGGLE_DOUBLE_CLICK_MS = 220;
+
+/** A sidebar's state, as its toggle sees it. */
+export type SidebarToggleState = 'hidden' | 'normal' | 'maximized' | 'other-maximized';
+
+/** What a toggle's gesture does to its sidebar. */
+export type SidebarToggleAction = 'show' | 'hide' | 'maximize' | 'restore' | 'hide-from-maximized';
+
+/**
+ * The operator's toggle semantics (2026-11-19): "a single click while the
+ * sidebar is shown full screen should bring it back to its normal state,
+ * while a double click should hide it completely"; at the normal width a
+ * single click toggles and a double click maximizes; and "if one of the
+ * sidebars is in full screen, toggling the other should also break the full
+ * screen and bring back the first one to a normal expanded state".
+ */
+export function sidebarToggleAction(
+  state: SidebarToggleState,
+  gesture: 'single' | 'double',
+): SidebarToggleAction {
+  if (state === 'maximized') return gesture === 'single' ? 'restore' : 'hide-from-maximized';
+  if (gesture === 'double') return 'maximize';
+  if (state === 'normal') return 'hide';
+  // Hidden, or hidden behind the other sidebar's full screen: show it (which
+  // leaves that full screen).
+  return 'show';
+}
+
+/** Whether a key event is the toggle's keyboard double click (Shift+Enter or Shift+Space). */
+const isMaximizeKey = (e: KeyboardEvent) =>
+  e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'Enter' || e.key === ' ');
 
 export function TaskDetailsSidebarToggleButton(
   props: TaskDetailsSidebarToggleButtonProps,
 ): JSX.Element {
-  const label = () =>
+  const baseLabel = () =>
     props.label ?? (props.side === 'left' ? 'Toggle task list' : 'Toggle files panel');
+  const state = (): SidebarToggleState =>
+    props.maximized
+      ? 'maximized'
+      : props.otherMaximized
+        ? 'other-maximized'
+        : props.active
+          ? 'normal'
+          : 'hidden';
+  const label = () => {
+    if (!props.onMaximizedChange) return baseLabel();
+    return state() === 'maximized'
+      ? `${baseLabel()}: click to restore the normal width, double-click or Shift+Enter to hide`
+      : `${baseLabel()} (double-click or Shift+Enter to maximize)`;
+  };
   const guideX = () => (props.side === 'left' ? '9' : '15');
 
+  // The single click, deferred until a double click can no longer follow it.
+  let pending: ReturnType<typeof setTimeout> | undefined;
+  // The sidebar's state when the click (or double click) began: a double click
+  // acts on the state its first click saw, so a slow double click, whose first
+  // click has already run, still lands where it should.
+  let stateAtFirstClick: SidebarToggleState | undefined;
+  const cancelPending = () => {
+    if (pending !== undefined) clearTimeout(pending);
+    pending = undefined;
+  };
+  onCleanup(cancelPending);
+
+  const apply = (action: SidebarToggleAction) => {
+    switch (action) {
+      case 'show':
+        if (props.otherMaximized) props.onMaximizedChange?.(false);
+        if (!props.active) props.onClick();
+        break;
+      case 'hide':
+        props.onClick();
+        break;
+      case 'maximize':
+        if (!props.active) props.onClick();
+        props.onMaximizedChange?.(true);
+        break;
+      case 'restore':
+        props.onMaximizedChange?.(false);
+        if (!props.active) props.onClick();
+        break;
+      case 'hide-from-maximized':
+        props.onMaximizedChange?.(false);
+        if (props.active) props.onClick();
+        break;
+    }
+  };
+
+  const onClick = (e: MouseEvent) => {
+    if (!props.onMaximizedChange) {
+      props.onClick();
+      return;
+    }
+    // The second click of a double click: the dblclick event acts.
+    if (e.detail >= 2) return;
+    stateAtFirstClick = state();
+    cancelPending();
+    // A keyboard activation (Enter, Space) has no double click to wait for.
+    if (e.detail === 0) {
+      stateAtFirstClick = undefined;
+      apply(sidebarToggleAction(state(), 'single'));
+      return;
+    }
+    pending = setTimeout(() => {
+      pending = undefined;
+      apply(sidebarToggleAction(state(), 'single'));
+    }, SIDEBAR_TOGGLE_DOUBLE_CLICK_MS);
+  };
+  const onDblClick = () => {
+    if (!props.onMaximizedChange) return;
+    cancelPending();
+    const was = stateAtFirstClick ?? state();
+    stateAtFirstClick = undefined;
+    apply(sidebarToggleAction(was, 'double'));
+  };
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (!props.onMaximizedChange || !isMaximizeKey(e)) return;
+    // Prevented, the key does not also activate the button (a click).
+    e.preventDefault();
+    if (e.repeat) return;
+    cancelPending();
+    apply(sidebarToggleAction(state(), 'double'));
+  };
+  const onKeyUp = (e: KeyboardEvent) => {
+    // Space activates a button on its release.
+    if (props.onMaximizedChange && isMaximizeKey(e)) e.preventDefault();
+  };
+
+  // `touch-manipulation`: a double tap on a touch screen is the button's
+  // double click (maximize), never the browser's double-tap zoom.
   return (
     <button
       type="button"
-      onClick={props.onClick}
+      onClick={onClick}
+      onDblClick={onDblClick}
+      onKeyDown={onKeyDown}
+      onKeyUp={onKeyUp}
       class={`
-        rounded p-1.5 transition-colors duration-150 cursor-pointer
-        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
-        ${props.active ? 'text-brand' : 'text-muted hover:text-primary'}
+        ${barIconButtonClass({ on: props.active })} cursor-pointer touch-manipulation select-none
         ${props.class ?? ''}
       `}
       title={label()}
       aria-label={label()}
-      aria-pressed={props.active}
+      aria-pressed={props.active && !props.otherMaximized}
+      aria-keyshortcuts={props.onMaximizedChange ? 'Shift+Enter Shift+Space' : undefined}
+      data-maximized={props.maximized ? '' : undefined}
       data-testid={`task-details-${props.side}-sidebar-toggle`}
     >
-      <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+      <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
         <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
         <line x1={guideX()} y1="3" x2={guideX()} y2="21" stroke-width="1.5" />
       </svg>
@@ -95,12 +247,15 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
 }
 
 const MIN_SIDEBAR = 220;
+/** The width of a resize handle between two columns (its `w-1`), px. */
+const HANDLE_PX = 4;
 const MIN_CENTER = 360;
 
 /**
  * The widths the two sidebars get in a shell `width` px wide: what the viewer
  * dragged them to, narrowed (the right one first, then the left, never below
- * {@link MIN_SIDEBAR}) so that the centre keeps {@link MIN_CENTER} px. A
+ * {@link MIN_SIDEBAR}) so that the centre keeps {@link MIN_CENTER} px beside
+ * them and their resize handles (LSB-40, WUI-SH-5: at 900 the centre is 360). A
  * sidebar the viewer turned on therefore always shows, whatever the window's
  * breakpoint (the operator, 2026-11-18: "The button for toggling the right
  * sidebar also still doesn't work" — below the `xl` breakpoint it used to be
@@ -115,7 +270,9 @@ export function fitSidebarWidths(input: {
 }): { left: number; right: number } {
   let left = input.leftVisible ? input.left : 0;
   let right = input.rightVisible ? input.right : 0;
-  let excess = left + right + MIN_CENTER - input.width;
+  // Each visible sidebar's resize handle takes its width too.
+  const handles = HANDLE_PX * (Number(input.leftVisible) + Number(input.rightVisible));
+  let excess = left + right + handles + MIN_CENTER - input.width;
   if (excess > 0 && input.rightVisible) {
     const give = Math.min(excess, Math.max(0, right - MIN_SIDEBAR));
     right -= give;
@@ -127,6 +284,9 @@ export function fitSidebarWidths(input: {
   }
   return { left, right };
 }
+
+/** How far past the centre's minimum a drag must go to widen a sidebar to the full width. */
+export const FULL_WIDTH_OVERSHOOT = 80;
 
 /** How far an arrow key moves a handle. */
 export const RESIZE_KEY_STEP = 24;
@@ -209,6 +369,8 @@ function ResizeHandle(props: {
       props.onToggleFull();
     }
   };
+  // At rest a 1 px subtle line in a 4 px transparent hit area; the brand
+  // tint fills it on hover and focus (LSB-55, WUI-SH-4).
   return (
     <div
       role="separator"
@@ -219,7 +381,7 @@ function ResizeHandle(props: {
       aria-valuemin={Math.round(props.min)}
       aria-valuemax={Math.round(Math.max(props.min, props.max))}
       title="Drag or use the arrow keys to resize; double-click or Enter for full width"
-      class={`group relative w-1 flex-none cursor-col-resize touch-none bg-bdr-subtle/40 transition-colors hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none ${props.class ?? ''}`}
+      class={`group relative w-1 flex-none cursor-col-resize touch-none transition-colors before:absolute before:inset-y-0 before:left-1/2 before:w-px before:-translate-x-1/2 before:bg-bdr-subtle hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none ${props.class ?? ''}`}
       data-testid={`task-details-${props.side}-resize-handle`}
       onPointerDown={start}
       onKeyDown={onKeyDown}
@@ -231,13 +393,25 @@ function ResizeHandle(props: {
 function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   let root: HTMLDivElement | undefined;
   const [left, setLeft] = createSignal(288);
-  const [right, setRight] = createSignal(384);
+  // The right sidebar's width as dragged; until then an even split of the room
+  // the left sidebar leaves between the centre and it, so the changes
+  // sidebar's tab bar fits one row (the operator, 2026-11-19).
+  const [rightDragged, setRight] = createSignal<number | null>(null);
   const [dragging, setDragging] = createSignal(false);
   // The shell's own width, followed as the window (or the Storybook canvas) resizes.
   const [rootWidth, setRootWidth] = createSignal(1440);
   const width = () => rootWidth();
+  // The room the centre and the right sidebar share: the shell less the left
+  // sidebar and the resize handles (RS-AREQ19: the two equal within 1 px).
+  const shared = () =>
+    width() -
+    (props.layout.isTaskListVisible ? left() + HANDLE_PX : 0) -
+    (props.layout.isFilesVisible ? HANDLE_PX : 0);
+  const right = () => rightDragged() ?? Math.max(MIN_SIDEBAR, Math.floor(shared() / 2));
   onMount(() => {
     if (!root) return;
+    // A dragged quiet scrollbar stays shown when the pointer leaves its area.
+    onCleanup(trackScrollbarActivity(root));
     setRootWidth(root.clientWidth || 1440);
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => setRootWidth(root?.clientWidth || 1440));
@@ -252,28 +426,46 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       leftVisible: props.layout.isTaskListVisible,
       rightVisible: props.layout.isFilesVisible,
     });
+  // The centre's minimum with the resize handles beside it (as fitSidebarWidths).
+  const centreFloor = () =>
+    MIN_CENTER +
+    HANDLE_PX * (Number(props.layout.isTaskListVisible) + Number(props.layout.isFilesVisible));
   const clamp = (w: number, other: number) =>
-    Math.max(MIN_SIDEBAR, Math.min(w, width() - other - MIN_CENTER));
-  const otherWidth = (side: 'left' | 'right') =>
-    side === 'left'
-      ? props.layout.isFilesVisible
-        ? right()
-        : 0
-      : props.layout.isTaskListVisible
-        ? left()
-        : 0;
+    Math.max(MIN_SIDEBAR, Math.min(w, width() - other - centreFloor()));
+  // The other sidebar's width as drawn (fitted to the shell), not as dragged:
+  // below the widths that fit both, the drawn one is narrower, and measuring
+  // against the dragged one would stop (and widen) a sidebar too early.
+  const otherWidth = (side: 'left' | 'right') => fitted()[side === 'left' ? 'right' : 'left'];
   const toggleFull = (side: 'left' | 'right') =>
     props.onExpandedChange?.(props.expanded === side ? null : side);
-  // Dragging a sidebar past the centre's minimum widens it to the full width.
+  // Where the pointer would have put the edge, unclamped, since the drag began:
+  // the width stops at the centre's minimum, but the pointer goes on.
+  let raw: number | undefined;
+  // Dragging a sidebar past the centre's minimum (by FULL_WIDTH_OVERSHOOT)
+  // widens it to the full width, with the fast animation.
   const drag = (side: 'left' | 'right', dx: number) => {
-    setDragging(true);
+    // Once widened, the rest of the drag is ignored and leaves the widening's
+    // animation running (a drag turns transitions off).
     if (props.expanded) return;
-    const raw = side === 'left' ? left() + dx : right() - dx;
-    if (raw > width() - otherWidth(side) - MIN_CENTER + 80) {
+    // A drag of either sidebar ends the even split: the right one keeps the
+    // width it is drawn at from then on.
+    if (rightDragged() === null) setRight(fitted().right);
+    setDragging(true);
+    // From the width as drawn, which a narrow shell fits below the dragged one.
+    raw = (raw ?? fitted()[side]) + (side === 'left' ? dx : -dx);
+    if (raw > width() - otherWidth(side) - centreFloor() + FULL_WIDTH_OVERSHOOT) {
+      raw = undefined;
+      setDragging(false);
       props.onExpandedChange?.(side);
       return;
     }
-    (side === 'left' ? setLeft : setRight)(clamp(raw, otherWidth(side)));
+    const next = clamp(raw, otherWidth(side));
+    if (side === 'left') setLeft(next);
+    else setRight(next);
+  };
+  const dragEnd = () => {
+    raw = undefined;
+    setDragging(false);
   };
   onMount(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -291,7 +483,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     const hidden = props.expanded !== null && props.expanded !== undefined && !full;
     return {
       width: full ? '100%' : hidden ? '0px' : `${fitted()[side]}px`,
-      transition: dragging() ? 'none' : 'width 160ms ease-out',
+      transition: dragging() ? 'none' : 'width 150ms ease-out',
     };
   };
   const centerHidden = () => props.expanded === 'left' || props.expanded === 'right';
@@ -305,13 +497,16 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
       ref={root}
-      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-section ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
       data-expanded={props.expanded ?? undefined}
     >
       <Show when={props.layout.isTaskListVisible}>
         <aside
-          class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-overlay`}
+          // No border of its own: the resize handle after it draws the one
+          // 1 px line between it and the centre (a border beside the handle's
+          // line read as a double rule), and maximized it has no neighbour.
+          class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden bg-surface-section`}
           style={sideStyle('left')}
           data-testid="task-details-task-list-panel"
         >
@@ -322,9 +517,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             side="left"
             value={left()}
             min={MIN_SIDEBAR}
-            max={width() - otherWidth('left') - MIN_CENTER}
+            max={width() - otherWidth('left') - centreFloor()}
             onDrag={dx => drag('left', dx)}
-            onDragEnd={() => setDragging(false)}
+            onDragEnd={dragEnd}
             onToggleFull={() => toggleFull('left')}
             class={leftNarrowHidden() ? 'hidden md:block' : undefined}
           />
@@ -332,7 +527,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       </Show>
 
       <section
-        class="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-overlay"
+        class="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-section"
         classList={{ hidden: centerHidden() }}
         data-testid="task-details-activity-panel"
       >
@@ -345,15 +540,15 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             side="right"
             value={right()}
             min={MIN_SIDEBAR}
-            max={width() - otherWidth('right') - MIN_CENTER}
+            max={width() - otherWidth('right') - centreFloor()}
             onDrag={dx => drag('right', dx)}
-            onDragEnd={() => setDragging(false)}
+            onDragEnd={dragEnd}
             onToggleFull={() => toggleFull('right')}
             class={rightNarrowHidden() ? 'hidden md:block' : undefined}
           />
         </Show>
         <aside
-          class={`@container ${rightNarrowHidden() ? 'hidden md:flex' : 'flex'} min-w-0 flex-none flex-col overflow-hidden bg-surface-page`}
+          class={`@container ${rightNarrowHidden() ? 'hidden md:flex' : 'flex'} min-w-0 flex-none flex-col overflow-hidden bg-surface-section`}
           style={sideStyle('right')}
           data-testid="task-details-files-panel"
         >
@@ -367,14 +562,15 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
 function FixedShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
-      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      ref={element => onMount(() => onCleanup(trackScrollbarActivity(element)))}
+      class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-section ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
     >
       <Show when={props.layout.isTaskListVisible}>
         <aside
           class={`
             ${props.taskListAlwaysVisible ? 'flex' : 'hidden'} w-72 flex-shrink-0 flex-col overflow-hidden border-r ${props.taskListAlwaysVisible ? '' : 'lg:flex'}
-            border-bdr-subtle bg-surface-overlay
+            border-bdr-subtle bg-surface-section
           `}
           data-testid="task-details-task-list-panel"
         >
@@ -384,7 +580,7 @@ function FixedShell(props: TaskDetailsShellProps): JSX.Element {
 
       <section
         class={`
-          flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-overlay
+          flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-section
           ${props.layout.isFilesVisible ? 'xl:border-r xl:border-bdr-subtle' : ''}
         `}
         data-testid="task-details-activity-panel"
@@ -394,7 +590,7 @@ function FixedShell(props: TaskDetailsShellProps): JSX.Element {
 
       <Show when={props.layout.isFilesVisible}>
         <aside
-          class={`${props.filesAlwaysVisible ? 'flex' : 'hidden xl:flex'} min-w-0 w-96 flex-none flex-col overflow-hidden bg-surface-page`}
+          class={`${props.filesAlwaysVisible ? 'flex' : 'hidden xl:flex'} min-w-0 w-96 flex-none flex-col overflow-hidden bg-surface-section`}
           data-testid="task-details-files-panel"
         >
           {props.files}

@@ -11,6 +11,7 @@
 //! of these tests called the fake's own methods and would have passed with the
 //! handlers deleted.
 
+use std::io::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,6 +23,7 @@ use anyhow::Result;
 
 #[path = "common/mod.rs"]
 mod common;
+use common::isolated_home::IsolatedHome;
 use common::rest_harness::RestHarness;
 use common::test_controller::TestTaskController;
 
@@ -274,8 +276,29 @@ async fn test_onboard_signin_status_reports_daemon_enrollment_state() -> Result<
 /// production injection lives in the daemon's server bootstrap; this asserts
 /// the two halves of that contract from the server's side, with the REAL CLI
 /// backend rather than the fake, so a regression in either is visible here.
+///
+/// The real backend acts on this machine: switching autostart writes the user
+/// configuration and the per-user login registration. It runs inside an
+/// [`IsolatedHome`] — `AH_HOME`, `HOME`, `XDG_CONFIG_HOME` and `_AH_TEST_HOME`
+/// all in a per-test directory, the supervisor commands stood in for — because
+/// without it this test once left an enabled `agent-harbor-daemon.service`,
+/// `ExecStart` naming this test executable, in the developer's own
+/// `~/.config/systemd/user`. The engine now refuses that from any test
+/// (`ah_core::resident::RealHostGuard`); the isolation is what lets this one
+/// still reach a real answer.
 #[tokio::test]
+#[serial_test::serial(ah_home)]
 async fn the_onboarding_endpoints_are_live_only_when_a_backend_is_injected() -> Result<()> {
+    let isolated = IsolatedHome::enter()?;
+    let log_path =
+        test_log_path("the_onboarding_endpoints_are_live_only_when_a_backend_is_injected")?;
+    let mut log = std::fs::File::create(&log_path)?;
+    let hint = || {
+        let size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", log_path.display())
+    };
+    writeln!(log, "isolated root {}", isolated.root().display())?;
+
     // Without one: a plain refusal, not a panic and not a misleading answer.
     let bare = RestHarness::start(Arc::new(TestTaskController::new())).await;
     let response = reqwest::Client::new()
@@ -315,6 +338,7 @@ async fn the_onboarding_endpoints_are_live_only_when_a_backend_is_injected() -> 
         .await?;
     assert!(response.status().is_success(), "got {}", response.status());
     let modes: serde_json::Value = response.json().await?;
+    writeln!(log, "modes answer {modes}")?;
     for mode in [
         "autostart",
         "acceptRemoteTasks",
@@ -323,11 +347,51 @@ async fn the_onboarding_endpoints_are_live_only_when_a_backend_is_injected() -> 
     ] {
         assert!(
             modes.get(mode).is_some(),
-            "every mode must be described; got {modes}"
+            "every mode must be described; got {modes}; {}",
+            hint()
         );
     }
     harness.shutdown();
+
+    // Whatever the switch did, it did inside the isolated home: the setting
+    // (when written) is in the isolated user configuration, and the only
+    // registration paths it could touch are below the isolated home.
+    let config =
+        std::fs::read_to_string(isolated.ah_home().join("config.toml")).unwrap_or_default();
+    writeln!(log, "isolated config.toml:\n{config}")?;
+    writeln!(log, "supervisor calls:\n{}", isolated.supervisor_calls())?;
+    let registration = isolated
+        .home()
+        .join(".config/systemd/user")
+        .join(ah_core::resident::DAEMON_APP.systemd_unit_name);
+    writeln!(
+        log,
+        "isolated registration {} exists: {}",
+        registration.display(),
+        registration.exists()
+    )?;
+    if cfg!(target_os = "linux") {
+        assert!(
+            registration.exists(),
+            "with the home redirected, the real backend registers the startup service in the \
+             isolated home; {}",
+            hint()
+        );
+        assert!(
+            config.contains("autostart = false"),
+            "and records the setting in the isolated user configuration; {}",
+            hint()
+        );
+    }
     Ok(())
+}
+
+/// A unique log file for one test, under the workspace's test-log directory.
+fn test_log_path(name: &str) -> std::io::Result<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-logs/ah-rest-server/onboard-modes-m6");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("{name}-{}.log", std::process::id())))
 }
 
 /// `POST /api/onboard/sign-in` starts a device-flow grant and answers with

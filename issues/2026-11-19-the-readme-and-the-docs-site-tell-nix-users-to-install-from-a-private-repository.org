@@ -1,0 +1,61 @@
+#+TITLE: The README and the docs site tell Nix users to install from github:agent-harbor/agent-harbor, a private repository
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-20) by 14a3d1c2fd8 (IS-M2, draft D8 to D11, approved by Zahary Karadjov 2026-11-20)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents); github.com probed anonymously 2026-11-19
+  :area: =README.md= § Installation; =apps/docs.agent-harbor.com/app/getting-started/installation/page.mdx=, =app/guides/troubleshooting/page.mdx=, =app/project/page.mdx=
+  :END:
+
+* Observed
+
+  - =README.md=, under "# Nix / NixOS (with flake support enabled)":
+    =nix profile install github:agent-harbor/agent-harbor=.
+  - The docs site's installation page ("Install Agent Harbor"), its
+    troubleshooting page (=nix run github:agent-harbor/agent-harbor -- --help=
+    and the same =nix profile install=), and its project page.
+
+  =https://github.com/agent-harbor/agent-harbor= answers 404 to an anonymous
+  =curl -sI= (2026-11-19). The repository is internal (also recorded in
+  =2026-11-13-the-github-release-repository-is-internal-…=), so the flake
+  cannot be fetched by anyone outside the organisation, and every one of
+  these commands fails for a public reader. The public route for Nix users
+  is the =services.agent-harbor= module of =github:agent-harbor/nixpkgs=
+  (200 to the same probe).
+
+* Expected
+
+  - The operator's decision of 2026-11-19 (Zahary Karadjov): "Nix users
+    should install agent harbor through our nixos modules in our nixpkgs
+    fork".
+  - [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ1 speaks of public
+    channels. =metacraft-dev-guidelines/policies/public-docs-referencing-specs.md=
+    §2.1: public documentation must not present links its readers cannot
+    open.
+
+* Plan
+
+  Fixed by IS-M2's deliverable "Specs and docs as approved: …, and D1 and D6
+  to D11". D8 replaces =README.md='s two lines, and D9, D10 and D11 replace
+  the docs site's installation, troubleshooting and project pages. The text
+  awaits the operator's approval. The draft's open question Q5 asks whether
+  the same pages' other inaccuracies (the =metacraft-labs/metacraft= tap
+  name, =get.agent-harbor.com/sh=, Scoop and Winget) are in scope too.
+
+* Resolution
+
+  14a3d1c2fd8 lands the approved text (Zahary Karadjov, 2026-11-20). D8
+  points =README.md='s NixOS line at the =services.agent-harbor= module of
+  =github:agent-harbor/nixpkgs=. D9, D10 and D11 replace the docs site's
+  installation, troubleshooting and project pages. At 0ab06ee601d none of
+  the four files names =github:agent-harbor/agent-harbor=.
+
+  Not part of this issue: the same pages' other stale facts (draft Q5: the
+  tap name, =get.agent-harbor.com/sh=, Scoop and Winget). They are planned
+  as IS-M8 in the same milestone file.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.
+  - =2026-11-13-the-github-release-repository-is-internal-so-channel-2-and-the-windows-installers-have-no-anonymous-source.org=.

@@ -17,6 +17,7 @@ pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
+pub mod chat_install_resolvers;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
@@ -26,6 +27,8 @@ pub mod connection;
 pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
+pub mod credential_pool_claims;
+pub mod daemon_db_key;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
@@ -55,6 +58,7 @@ pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod llm_proxy;
+pub mod llm_proxy_usage_bindings;
 pub mod manager_item_evaluations;
 pub mod migrations;
 pub mod models;
@@ -69,6 +73,7 @@ pub mod quarantine;
 pub mod rate_limit_parking;
 pub mod recording_generations;
 pub mod recording_summaries;
+pub mod repository_fetcher;
 pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
@@ -82,6 +87,7 @@ pub mod session_handles;
 pub mod session_obligations;
 pub mod session_parentage;
 pub mod session_suggestions;
+pub mod session_wait_state;
 pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
@@ -104,6 +110,7 @@ pub mod vault_storage;
 pub mod vm_lifecycle;
 pub mod webui_sessions;
 pub mod workflow_runs;
+pub mod workspace_breakers;
 pub mod workspace_catalog;
 pub mod workspace_feed;
 pub mod workspace_references;
@@ -149,6 +156,31 @@ pub enum Error {
     #[error("{0}")]
     DataSourcePolicy(ah_domain_types::DisjointDataSourcePolicy),
 
+    /// SDS3: the SQLite file is not plaintext (it is a SQLCipher file, the
+    /// daemon's encrypted `daemon.sqlite`) and the open carries no key.
+    /// Nothing was opened, created or changed. Only the daemon holds the
+    /// daemon key (decision 3c): a process that meets this reaches the
+    /// database through the daemon, or is handed the key by it.
+    #[error(
+        "{} is encrypted and this process has no key for it; only the Agent Harbor daemon \
+         opens it (reach it through the daemon)",
+        path.display()
+    )]
+    EncryptedWithoutKey {
+        /// The file the open refused.
+        path: std::path::PathBuf,
+    },
+
+    /// SDS3 decision 3b: a plaintext SQLite file was not converted to an
+    /// encrypted one because another connection has it open. Nothing changed.
+    #[error("{} is open elsewhere, so it was not encrypted: {reason}", path.display())]
+    DatabaseInUse {
+        /// The file left plaintext.
+        path: std::path::PathBuf,
+        /// What SQLite reported.
+        reason: String,
+    },
+
     /// Session-Handles.md SH-AREQ5: the name is held by another live session
     /// of the same scope, and the claim did not ask to take it over. Nothing
     /// was written.
@@ -179,10 +211,10 @@ impl Error {
 
 /// Database connection and management.
 pub use connection::{
-    Database, DatabaseBackend, HealthCheckResult, MigrationLockWait, PoolConfig, PoolStats,
-    PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext, SslMode,
-    TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
-    sqlite_file_is_plaintext,
+    DaemonDatabaseKeying, Database, DatabaseBackend, HealthCheckResult, MigrationLockWait,
+    PoolConfig, PoolStats, PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext,
+    SslMode, TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
+    sqlite_file_is_plaintext, sqlite_file_of_url,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and
@@ -254,13 +286,27 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+pub use credential_pool_claims::{
+    CredentialPoolClaimStore, NewPoolClaim, PoolClaim, PoolClaimRelease, PoolClaimState,
+    ReserveOutcome,
+};
+/// The remote proxy's stored usage bindings (LRC-AREQ1, "A binding outlasts a
+/// hub restart").
+pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 /// The spend ledger: per-turn spend entries and the window rollups of every
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerEntry,
-    SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes,
-    SpendWindowRollup, SpendWindowShare,
+    BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
+    BudgetApprovalOutcome, BudgetCeilingBase, BudgetRaisedCeiling, SpendApprovalUnit,
+    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
+    SpendTurnScopes, SpendWindowRollup, SpendWindowShare, below_hard_threshold, minimum_top_up,
+};
+/// The recorded state of each workspace's spend circuit breaker, one row per
+/// window epoch, written on a transition (specs/Spend-Circuit-Breakers.md
+/// "Workspace-Template Circuit Breaker").
+pub use workspace_breakers::{
+    WorkspaceBreakerReading, WorkspaceBreakerRecord, WorkspaceBreakerState, WorkspaceBreakerStore,
 };
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
@@ -271,7 +317,8 @@ pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 pub use llm_proxy::{
     ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LLM_USAGE_WRITE_SCOPE, LlmProxyStore,
     NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow,
-    RevokedDeviceRow, SERVICE_TOKEN_SCOPES,
+    RevokedDeviceRow, SERVICE_TOKEN_SCOPES, SESSION_LAUNCHERS_CHUNK, session_launchers_on,
+    session_launchers_sql,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -336,6 +383,14 @@ pub use binding_budgets::{BUDGET_UNITS, BindingBudgets, StoredBindingBudget};
 /// against. It is a locator only — cleanup authority stays in
 /// `resource_intents`.
 pub use branch_workspaces::{BranchWorkspace, BranchWorkspaceStore, NewBranchWorkspace};
+pub use chat_install_resolvers::{
+    HOSTED_CHAT_INSTALL_RESOLVER_POLICY, HOSTED_CHAT_INSTALL_RESOLVER_RESULT,
+    HOSTED_CHAT_INSTALL_RESOLVER_SEARCH_PATH, HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENT_TYPES,
+    HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENTS, HOSTED_GITHUB_INSTALL_RESOLVER_BODY,
+    HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION, HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENT_TYPES,
+    HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENTS, HOSTED_GITLAB_INSTALL_RESOLVER_BODY,
+    HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+};
 /// CFG7 database virtual-files source: named-file store keyed by
 /// `(org_id, scope, scope_key, name)` that holds the content an `ah-db://`
 /// file-reference points at (a reviewer prompt, an org constraints spec, a
@@ -389,6 +444,12 @@ pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
     RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
 };
+pub use repository_fetcher::{
+    BackoffSettings, BranchMove, CheckoutActivity, CheckoutRemote, InterestRecord, KeepRecord,
+    MirrorKind, RemoteRecord, RemoteRegistration, RemoteState, RemoteTier, RepositoryFetcherStore,
+    RepositoryFetcherStoreError, RepositoryFetcherStoreResult, RoundOutcome, RoundRecorded,
+    backoff_secs,
+};
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
@@ -398,6 +459,9 @@ pub use session_delivery_operations::{
 };
 pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
+};
+pub use session_wait_state::{
+    SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin, WaitStateProgress,
 };
 pub use share_grants::{
     HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS, HOSTED_SHARE_GRANT_RESOLVER_BODY,
@@ -464,11 +528,11 @@ pub use session_obligations::{
     ActivationPayloadIdentity, ActivationPayloadSource, AllocatedStart, AllocationFence,
     AllocationFenceAbsenceProof, ContinuationAdmission, ContinuationAdmissionResult,
     ContinuationApproval, ContinuationEffectIds, ExecutionIdentity, ForkAdmission,
-    HOSTED_SESSION_SUPERVISION_LEDGER_TABLES, LaunchFence, LaunchFenceAbsenceProof,
-    LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdentities,
-    NewSessionObligation, ObligationManagementMode, PayloadPinState, PrerequisiteReadyProof,
-    RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryStatusUpdate,
-    RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
+    HOSTED_SESSION_SUPERVISION_LEDGER_TABLES, InstructionConsumption, LaunchFence,
+    LaunchFenceAbsenceProof, LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS,
+    NativeSessionIdentities, NewSessionObligation, ObligationManagementMode, PayloadPinState,
+    PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
     SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
     StartEffects, StartPhase, StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
     redact_launch_arguments,
@@ -487,11 +551,12 @@ pub use session_workspace_cleanups::{
 /// settings, the per-user deduplicated commit / request ledger, and the
 /// materialized per-user rollup.
 pub use telemetry_badges::{
-    BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
-    BadgeOwnedSessionRow, BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome,
-    HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY, HostedBadgeRelation, HostedBadgeScope,
-    MaterializedBadgeRollup, PullRequestLedgerOutcome, StoredTelemetryBadgeConfig,
-    TelemetryBadgeConfigStore, connect_badge_service_pool, hosted_badge_service_role,
+    BADGE_REQUEST_EVENT_KINDS, BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore,
+    BadgeOwnedSession, BadgeOwnedSessionRow, BadgeRequestEventPayload, BadgeSessionOwnership,
+    BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY,
+    HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup, PullRequestLedgerOutcome,
+    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore, badge_owned_request_events_sql,
+    connect_badge_service_pool, hosted_badge_service_role,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
@@ -633,7 +698,7 @@ pub use executor_credential_grants::{
 };
 pub use hosted_executor_assignments::{
     END_SESSION_COMMAND_TTL_SECS, HostedExecutorAssignment, HostedExecutorAssignmentStore,
-    NewHostedExecutorAssignment, end_session_command_id,
+    NewHostedExecutorAssignment, end_session_command_id, hosted_session_deadline,
 };
 
 /// Durable startup image-GC reconciliation status, and the read side of the
@@ -663,7 +728,8 @@ pub use command_journal::{
 /// shared-DB event log + per-consumer cursor an SSE/WebSocket consumer resumes
 /// from on reconnect to ANY replica.
 pub use session_events::{
-    ACCOUNT_EVENT_KINDS, SessionEvent, SessionEventError, SessionEventResult, SessionEventStore,
+    ACCOUNT_EVENT_KINDS, AppendedSessionEvent, SessionEvent, SessionEventError, SessionEventHook,
+    SessionEventResult, SessionEventStore, SharedSessionEventHook,
 };
 
 /// Executor event-spool + append-ack contract + data-class drop policy
@@ -808,6 +874,7 @@ pub use models::{
     StartingPointFilter,
     StartingPointRecord,
     StartingPointStore,
+    TASK_LAUNCH_PARAMS_BY_SESSION_SQL,
     TaskFilter,
     TaskId,
     TaskLaunchParamsRecord,
@@ -877,8 +944,10 @@ pub use chat_history::{
 /// owner policy (FSA12, `specs/Encrypted-Chat-History-Database.md`
 /// "Tenant-scoped history"; `specs/Hosted-Tenant-Isolation.md`).
 pub use chat_history::{
-    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL, SINGLE_USER_OWNER,
-    SYNC_STATE_TABLES, hosted_history_owner_predicate,
+    HISTORY_CONTENT_TABLES, HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL,
+    SINGLE_USER_OWNER, SYNC_STATE_TABLES, TENANT_WIDE_OWNER, history_relation_holds_tenant_rows,
+    hosted_history_owner_predicate, hosted_history_owner_predicate_deparsed,
+    hosted_history_owner_predicate_of, is_hosted_history_owner_relation,
 };
 
 /// Where the chat history master key lives and how it is loaded (OS store
@@ -2808,6 +2877,151 @@ mod spend_ledger_tests {
             .await
             .unwrap_or_else(|error| panic!("open and migrate PostgreSQL: {error}"));
         assert_eq!(postgres.backend(), DatabaseBackend::Postgres);
+        exercise(&postgres, "postgres").await;
+    }
+}
+
+#[cfg(test)]
+mod workspace_breaker_tests {
+    use super::*;
+    use ah_domain_types::spend::SpendWindowKind;
+
+    /// 2026-11-01T00:00:00Z and 2026-12-01T00:00:00Z: two monthly epochs.
+    const NOVEMBER_MS: i64 = 1_793_491_200_000;
+    const DECEMBER_MS: i64 = 1_796_083_200_000;
+
+    fn reading(
+        workspace: &str,
+        start_ms: i64,
+        state: WorkspaceBreakerState,
+        spent: u64,
+        at_ms: i64,
+    ) -> WorkspaceBreakerReading {
+        WorkspaceBreakerReading {
+            org_id: "org-breakers".to_string(),
+            workspace_uid: workspace.to_string(),
+            window_kind: SpendWindowKind::Monthly,
+            window_start_ms: start_ms,
+            state,
+            ceiling_microdollars: (state != WorkspaceBreakerState::Unlimited).then_some(10_000_000),
+            spent_microdollars: spent,
+            measured_at_ms: at_ms,
+        }
+    }
+
+    async fn exercise(db: &Database, backend: &str) {
+        let store = WorkspaceBreakerStore::new(db.pool());
+        // Unique per run: the PostgreSQL database may outlive one test run.
+        let run = uuid::Uuid::new_v4();
+        let ws = format!("ws-{backend}-{run}");
+        let armed = WorkspaceBreakerState::Armed;
+        let tripped = WorkspaceBreakerState::Tripped;
+
+        // The epoch's first measurement is a transition; the same state again
+        // is not, and writes nothing (the first reading's figures stay).
+        assert!(store.record(&reading(&ws, NOVEMBER_MS, armed, 1, 100)).await.unwrap());
+        assert!(!store.record(&reading(&ws, NOVEMBER_MS, armed, 5, 200)).await.unwrap());
+        let row = store
+            .get("org-breakers", &ws, SpendWindowKind::Monthly, NOVEMBER_MS)
+            .await
+            .unwrap()
+            .expect("recorded");
+        assert_eq!(row.reading.state, armed, "{backend}");
+        assert_eq!(row.reading.spent_microdollars, 1, "{backend}");
+        assert_eq!(row.reading.measured_at_ms, 100, "{backend}");
+
+        // The trip is recorded once, however many measurements observe it.
+        assert!(
+            store
+                .record(&reading(&ws, NOVEMBER_MS, tripped, 10_000_000, 300))
+                .await
+                .unwrap()
+        );
+        for at in [400, 500, 600] {
+            assert!(
+                !store.record(&reading(&ws, NOVEMBER_MS, tripped, 11_000_000, at)).await.unwrap(),
+                "{backend}: a trip already recorded is not recorded again"
+            );
+        }
+        let row = store
+            .get("org-breakers", &ws, SpendWindowKind::Monthly, NOVEMBER_MS)
+            .await
+            .unwrap()
+            .expect("recorded");
+        assert_eq!(row.reading.state, tripped, "{backend}");
+        assert_eq!(row.reading.spent_microdollars, 10_000_000, "{backend}");
+        assert_eq!(row.reading.measured_at_ms, 300, "{backend}");
+
+        // A raised ceiling re-arms the epoch, and a later trip is new.
+        assert!(store.record(&reading(&ws, NOVEMBER_MS, armed, 11_000_000, 700)).await.unwrap());
+        assert!(
+            store
+                .record(&reading(&ws, NOVEMBER_MS, tripped, 12_000_000, 800))
+                .await
+                .unwrap()
+        );
+
+        // The next epoch has a row of its own, and its trip is a transition.
+        assert!(
+            store
+                .record(&reading(&ws, DECEMBER_MS, tripped, 20_000_000, 900))
+                .await
+                .unwrap()
+        );
+        let rows = store.list("org-breakers", &ws).await.unwrap();
+        assert_eq!(rows.len(), 2, "{backend}: one row per epoch");
+        assert_eq!(rows[0].reading.window_start_ms, NOVEMBER_MS);
+        assert_eq!(rows[1].reading.window_start_ms, DECEMBER_MS);
+
+        // An unlimited window records no ceiling.
+        let other = format!("ws-{backend}-{run}-unlimited");
+        let unlimited = WorkspaceBreakerState::Unlimited;
+        assert!(store.record(&reading(&other, NOVEMBER_MS, unlimited, 99, 10)).await.unwrap());
+        let row = store
+            .get(
+                "org-breakers",
+                &other,
+                SpendWindowKind::Monthly,
+                NOVEMBER_MS,
+            )
+            .await
+            .unwrap()
+            .expect("recorded");
+        assert_eq!(row.reading.state, unlimited);
+        assert_eq!(row.reading.ceiling_microdollars, None);
+
+        // Fail-closed inputs: no lifecycle windows, no empty identities.
+        let mut lifecycle = reading(&ws, 0, armed, 0, 1);
+        lifecycle.window_kind = SpendWindowKind::PerCampaign;
+        assert!(store.record(&lifecycle).await.is_err());
+        assert!(store.record(&reading("", NOVEMBER_MS, armed, 0, 1)).await.is_err());
+    }
+
+    /// A workspace breaker's window epoch records each transition once: the
+    /// first measurement, a trip, a re-arm by a raised ceiling and a re-trip,
+    /// never a repeated state; a new epoch gets its own row. On SQLite and
+    /// on PostgreSQL.
+    ///
+    /// @tag spend-circuit-breakers
+    /// @spec specs/Spend-Circuit-Breakers.md#workspace-template-circuit-breaker
+    #[tokio::test]
+    async fn workspace_breaker_states_record_each_transition_once_per_epoch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sqlite =
+            Database::open_sqlite_path(&dir.path().join("breakers.db"), &PoolConfig::default())
+                .await
+                .expect("open and migrate SQLite");
+        exercise(&sqlite, "sqlite").await;
+
+        let url = std::env::var("DATABASE_URL")
+            .expect("just test-rust-package must provide an ephemeral PostgreSQL DATABASE_URL");
+        assert!(
+            url.starts_with("postgres://") || url.starts_with("postgresql://"),
+            "package test DATABASE_URL must target PostgreSQL"
+        );
+        let postgres = Database::open_postgres(&url, &crate::connection::PostgresConfig::default())
+            .await
+            .unwrap_or_else(|error| panic!("open and migrate PostgreSQL: {error}"));
         exercise(&postgres, "postgres").await;
     }
 }

@@ -1239,6 +1239,10 @@
           claude-code-acp-package
           claude-code-acp-alias
           codex-versions
+          # The prebuilt upstream codex at `codex-default`; nix/packages.nix
+          # bundles it in `ai-coding-agents` (operator decision C1 (a),
+          # 2026-11-20).
+          codex-default-package
           goose-versions
           goose-default-package
           opencode-versions
@@ -1499,10 +1503,52 @@
           pkgs.playwright-driver.browsers
         ];
 
+        # Offline validators for the one-click cloud launcher templates under
+        # packaging/cloud-launchers/ (`just validate-cloud-launchers`, run by
+        # packaging/cloud-launchers/validate-offline.sh). None of them touches
+        # a cloud or needs credentials; `tofu init` downloads provider plugins
+        # from the public registry, nothing else needs the network.
+        #   * opentofu  - `tofu validate` is the same HCL + provider-schema
+        #                 check as `terraform validate`; chosen over nixpkgs
+        #                 `terraform`, which is BUSL-licensed (unfree) and has
+        #                 no binary-cache build, so it would compile from
+        #                 source on every fresh machine.
+        #   * cfn-lint  - CloudFormation template linter (aws/cloudformation.yaml);
+        #                 only exposed as a python package at this nixpkgs pin.
+        #   * bicep     - Bicep compiler (azure/main.bicep -> azuredeploy.json).
+        #                 nixpkgs ships the upstream self-contained binary, which
+        #                 the binary cache serves, so there is no dotnet build.
+        #   * packer    - `packer validate` for digitalocean/packer.pkr.hcl.
+        #                 BUSL-licensed (nixpkgs unfree, allowed by this flake's
+        #                 `allowUnfree`); not in the binary cache, so the first
+        #                 realisation compiles the Go sources.
+        #   * cloud-init - its `schema` checker validates the rendered user-data.
+        #                 Linux only: nixpkgs builds it against dmidecode, which
+        #                 is unavailable on Darwin, so evaluating the dev shell
+        #                 there fails outright. The user-data check reports that
+        #                 the tool is absent (`validator("cloud-init")`).
+        cloudLauncherValidators = [
+          pkgs.opentofu
+          (pkgs.python3Packages.toPythonApplication pkgs.python3Packages.cfn-lint)
+          pkgs.bicep
+          pkgs.packer
+        ]
+        ++ lib.optionals isLinux [ pkgs.cloud-init ];
+
         # Data processing and query tools
         # JSON, YAML, and other structured data manipulation utilities
         dataProcessingTools = [
           pkgs.jq
+        ];
+
+        # Metrics exposition validators: `promtool check metrics` reads the
+        # proxy's Prometheus exposition the way the fleet's scraper does
+        # (`specs/Remote-LLM-Proxy-Usage-Metrics.md` RUM-T-7,
+        # crates/llm-api-proxy/tests/remote_usage_metrics.rs).
+        # https://prometheus.io/docs/prometheus/latest/command-line/promtool/
+        metricsValidators = [
+          # promtool is in the `cli` output, not the server's `out`.
+          pkgs.prometheus.cli
         ];
 
         # Native build tooling for Rust crates needing system libs

@@ -818,9 +818,11 @@ impl RemoteProxyServer {
             coordinator: super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
             bindings: Default::default(),
+            selection_counters: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: open_cold_cache_feed(&capture_root),
+            usage_metrics: Default::default(),
         });
         // Account health (decision Q95) is kept in the store's health file,
         // restored here so an unhealthy mark survives a restart, and read by
@@ -936,6 +938,17 @@ impl RemoteProxyServer {
             .capture_sessions
             .set_closed_observer(Arc::new(move |id: &str| closed.end_session(id)));
         self.shared.accounts.context.set(holder).is_ok()
+    }
+
+    /// Perform the operator's account switches the hub queues for this proxy
+    /// (`super::switch_asks`, `specs/Remote-LLM-Proxy-Account-Selection.md`
+    /// § Operator-initiated switch): poll `source` and answer on it. The task
+    /// owns what it reads, so it outlives a call to [`Self::run`].
+    pub fn start_switch_poller(
+        &self,
+        source: Arc<dyn super::switch_asks::SwitchAskSource>,
+    ) -> tokio::task::JoinHandle<()> {
+        super::switch_asks::SwitchAskPoller::start(Arc::clone(&self.shared.accounts), source)
     }
 
     /// The liveness check of the context breakdown poller: whether a capture
@@ -1167,7 +1180,25 @@ async fn handle_connection(
     let device = match authenticate(shared.verifier.as_ref(), &head.headers).await {
         Ok(device) => device,
         Err(failure) => {
-            tracing::info!(%peer, reason = failure.describe(), "refused unauthenticated request");
+            if matches!(failure, AuthFailure::Unavailable) {
+                // The verifier could not decide: not the client's fault, and
+                // the verifier's own failure is already logged at WARN.
+                tracing::info!(%peer, reason = failure.code(), "refused a request while the verifier is unavailable");
+            } else {
+                // specs/Fleet-Observability.md § 3.5: the token did not resolve
+                // to a device, so the refusal names a prefix of its digest.
+                let token_sha256 = proxy_credentials(&head.headers)
+                    .ok()
+                    .map(|credentials| credentials.token.sha256_hex());
+                crate::log_events::log_request_refused(
+                    &peer,
+                    failure.code(),
+                    token_sha256.as_deref().map_or(
+                        crate::log_events::RefusedClient::NoCredential,
+                        crate::log_events::RefusedClient::CredentialSha256,
+                    ),
+                );
+            }
             if let AuthFailure::Rejected(rejection) = &failure {
                 // The token is revoked, expired or unknown now: whatever was
                 // issued under it stops (module documentation, "Revocation").
@@ -1428,7 +1459,9 @@ impl Refusal {
 
     fn capture_session(error: &CaptureSessionError) -> Self {
         let (status, reason) = match error {
-            CaptureSessionError::InvalidRequest(_) => (400, "Bad Request"),
+            CaptureSessionError::InvalidRequest(_) | CaptureSessionError::UnknownStrategy(_) => {
+                (400, "Bad Request")
+            }
             CaptureSessionError::Rejected | CaptureSessionError::Expired => (403, "Forbidden"),
             CaptureSessionError::Storage(_) => (503, "Service Unavailable"),
         };

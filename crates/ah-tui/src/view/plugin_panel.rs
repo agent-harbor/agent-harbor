@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use ah_plugin_protocol::container::{PanelContainer, Scope};
 use ah_plugin_protocol::messages::{
-    ContributionEventParams, ContributionOpenParams, ContributionResizeParams,
+    BoxSize, ContributionEventParams, ContributionOpenParams, ContributionResizeParams,
 };
 use ah_plugin_protocol::slot::PlacedSlot;
 use ratatui::buffer::Buffer;
@@ -50,18 +50,28 @@ pub fn composite_plugin_tui_frame(
 /// open contribution. Each render **re-composites** the focused panel's most
 /// recent frame through the VT parser (so streamed updates are live), draws the
 /// container-owned tab strip, and clips every panel to its `Rect`. Key events are
-/// forwarded to the focused contribution only, and a layout change yields
-/// `contribution/resize` messages the host relays to the plugins.
+/// forwarded to the focused contribution only, and the real box each panel is
+/// drawn into is reported to its plugin as `contribution/resize` (see
+/// [`take_box_reports`]).
 ///
 /// Everything is gated behind `experimental.plugins`: when disabled, [`render`]
 /// draws nothing and no plugin content ever reaches the screen.
 ///
 /// [`render`]: LivePluginPanels::render
+/// [`take_box_reports`]: LivePluginPanels::take_box_reports
 #[derive(Debug, Clone)]
 pub struct LivePluginPanels {
     container: PanelContainer,
     /// The latest ANSI frame per contribution id (the streamed live frame).
     frames: HashMap<String, Vec<u8>>,
+    /// The box last reported to the host per contribution id
+    /// (`contribution/resize`), so an unchanged box is never resent.
+    reported: HashMap<String, BoxSize>,
+    /// Whether the screen has laid the container out ([`place`]) at least
+    /// once. Until then its area is a placeholder, not a box to report.
+    ///
+    /// [`place`]: LivePluginPanels::place
+    placed: bool,
 }
 
 impl LivePluginPanels {
@@ -75,6 +85,8 @@ impl LivePluginPanels {
         Self {
             container: PanelContainer::new(area, scope, time_range, theme),
             frames: HashMap::new(),
+            reported: HashMap::new(),
+            placed: false,
         }
     }
 
@@ -114,19 +126,79 @@ impl LivePluginPanels {
     }
 
     /// Re-lay-out for a new area, returning a `contribution/resize` per panel
-    /// whose box changed (so the host asks the plugin to re-render to the new size).
+    /// whose box changed in the container. The live dashboard does not send
+    /// these: it lays the container out with [`place`] while drawing and
+    /// reports the drawn boxes with [`take_box_reports`].
+    ///
+    /// [`place`]: LivePluginPanels::place
+    /// [`take_box_reports`]: LivePluginPanels::take_box_reports
     pub fn on_resize(&mut self, area: Rect) -> Vec<ContributionResizeParams> {
         self.container.set_area(area)
     }
 
     /// Reposition the container to `area` for **render-time** layout, updating
-    /// each open panel's box. Unlike [`on_resize`], this discards the
-    /// `contribution/resize` messages: the host relays those over the event path
-    /// (e.g. when the terminal resizes), whereas this is the pure layout
-    /// reposition the Analytics screen performs while drawing so the composited
-    /// box always lands in the host-allocated `Rect`.
+    /// each open panel's box. The Analytics screen calls this while drawing, so
+    /// the composited box always lands in the host-allocated `Rect` and the box
+    /// [`take_box_reports`] reports is the one actually drawn. Unlike
+    /// [`on_resize`], it returns no `contribution/resize`: the dashboard reports
+    /// boxes after the frame with [`take_box_reports`], which deduplicates them.
+    ///
+    /// [`take_box_reports`]: LivePluginPanels::take_box_reports
+    /// [`on_resize`]: LivePluginPanels::on_resize
     pub fn place(&mut self, area: Rect) {
         let _ = self.container.set_area(area);
+        self.placed = true;
+    }
+
+    /// The `contribution/resize` messages that tell each plugin the real size of
+    /// its box (`specs/Plugin-Framework.md` § Box size), and records them as
+    /// reported.
+    ///
+    /// The box is the container's content `Rect` as the screen last laid it out
+    /// with [`place`] (the band less the tab strip), never the terminal's size.
+    /// A contribution is reported once it has a frame (the dashboard opens a
+    /// contribution on its first frame, so this is right after that frame is
+    /// drawn) and again whenever its box differs from the one last reported; an
+    /// unchanged box yields nothing. Nothing is reported before the first
+    /// layout, nor for an empty box (a terminal too small to show the band).
+    ///
+    /// [`place`]: LivePluginPanels::place
+    pub fn take_box_reports(&mut self) -> Vec<ContributionResizeParams> {
+        if !self.placed {
+            return Vec::new();
+        }
+        let content = self.container.content_rect();
+        if content.width == 0 || content.height == 0 {
+            return Vec::new();
+        }
+        let size = BoxSize::new(content.width, content.height);
+        let mut out = Vec::new();
+        for panel in self.container.panels() {
+            let id = &panel.contribution_id;
+            if !self.frames.contains_key(id) || self.reported.get(id) == Some(&size) {
+                continue;
+            }
+            self.reported.insert(id.clone(), size);
+            out.push(ContributionResizeParams {
+                contribution_id: id.clone(),
+                box_size: size,
+                extra: Default::default(),
+            });
+        }
+        out
+    }
+
+    /// Forget which boxes were reported, so [`take_box_reports`] reports every
+    /// contribution with a frame again at its current box. The feed calls this
+    /// when its frame stream (re)connects: the server it now talks to may be a
+    /// new process that never received a box (a restarted `ah-rest-server` keeps
+    /// no box across the restart), and the plugin would otherwise render for its
+    /// `minSize` until the box next changes. Within one connection an unchanged
+    /// box is still sent once.
+    ///
+    /// [`take_box_reports`]: LivePluginPanels::take_box_reports
+    pub fn forget_box_reports(&mut self) {
+        self.reported.clear();
     }
 
     /// Render the container: the tab strip plus the focused panel's latest frame,
@@ -348,6 +420,87 @@ mod tests {
         for y in 0..5 {
             assert_eq!(row_text(&buf, y, 20), "");
         }
+    }
+
+    /// The box a plugin is told is the container's content rect as the screen
+    /// laid it out, sent once it has a frame and again only when it changes.
+    #[test]
+    fn box_reports_carry_the_drawn_content_rect_once_per_change() {
+        // Opened the way the live feed opens a contribution: over a placeholder
+        // area, before the screen has laid the container out.
+        let mut panels = LivePluginPanels::new(Rect::new(0, 0, 1, 1), Scope::Global, "24h", "dark");
+        panels.open("plug:a");
+        panels.set_frame("plug:a", b"A".to_vec());
+        assert!(
+            panels.take_box_reports().is_empty(),
+            "nothing is reported before the first layout"
+        );
+
+        // The Analytics band of a 120 x 40 terminal: 118 columns (inside the
+        // screen border), 7 rows of which the tab strip takes one.
+        panels.place(Rect::new(1, 31, 118, 7));
+        let first = panels.take_box_reports();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].contribution_id, "plug:a");
+        assert_eq!(first[0].box_size, BoxSize::new(118, 6));
+
+        // Unchanged: every later frame lays the band out again, nothing is resent.
+        assert!(panels.take_box_reports().is_empty());
+        panels.place(Rect::new(1, 31, 118, 7));
+        panels.set_frame("plug:a", b"A2".to_vec());
+        assert!(panels.take_box_reports().is_empty(), "same box, no resend");
+        // Moving the band without resizing it is not a new box either.
+        panels.place(Rect::new(1, 21, 118, 7));
+        assert!(panels.take_box_reports().is_empty(), "same size, no resend");
+
+        // A terminal resized to 80 columns.
+        panels.place(Rect::new(1, 21, 78, 7));
+        let second = panels.take_box_reports();
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0].box_size, BoxSize::new(78, 6));
+        assert!(panels.take_box_reports().is_empty());
+    }
+
+    /// A contribution without a frame is not reported; one opened later is
+    /// reported on its own first frame, and the others are not resent.
+    #[test]
+    fn box_reports_wait_for_each_contributions_first_frame() {
+        let mut panels = LivePluginPanels::new(Rect::new(0, 0, 1, 1), Scope::Global, "24h", "dark");
+        panels.open("plug:a");
+        panels.place(Rect::new(1, 1, 50, 5));
+        assert!(panels.take_box_reports().is_empty(), "no frame yet");
+        panels.set_frame("plug:a", b"A".to_vec());
+        let a = panels.take_box_reports();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].box_size, BoxSize::new(50, 4));
+
+        panels.open("plug:b");
+        assert!(panels.take_box_reports().is_empty(), "b has no frame yet");
+        panels.set_frame("plug:b", b"B".to_vec());
+        let b = panels.take_box_reports();
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert_eq!(b[0].contribution_id, "plug:b");
+        assert_eq!(b[0].box_size, BoxSize::new(50, 4));
+    }
+
+    /// A band too small to hold any content row reports nothing, and the box
+    /// is reported once the band has room again.
+    #[test]
+    fn box_reports_skip_an_empty_box() {
+        let mut panels = LivePluginPanels::new(Rect::new(0, 0, 1, 1), Scope::Global, "24h", "dark");
+        panels.open("plug:a");
+        panels.set_frame("plug:a", b"A".to_vec());
+        panels.place(Rect::new(0, 0, 80, 1));
+        assert!(
+            panels.take_box_reports().is_empty(),
+            "only the tab strip fits"
+        );
+        panels.place(Rect::new(0, 0, 0, 7));
+        assert!(panels.take_box_reports().is_empty(), "no column fits");
+        panels.place(Rect::new(0, 0, 80, 7));
+        let r = panels.take_box_reports();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].box_size, BoxSize::new(80, 6));
     }
 
     #[test]

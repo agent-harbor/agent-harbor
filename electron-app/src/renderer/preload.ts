@@ -12,6 +12,16 @@ contextBridge.exposeInMainWorld('agentHarborConfig', {
   isElectron: true,
   apiBaseUrl: process.env.WEBUI_URL || 'http://localhost:3001',
   platform: process.platform,
+  // Whether the window is in full screen (macOS hides the traffic lights
+  // there, so the WebUI drops its window-controls safe area). Returns the
+  // unsubscribe function.
+  onFullScreenChange: (listener: (fullScreen: boolean) => void) => {
+    const forward = (_event: unknown, fullScreen: unknown) => listener(fullScreen === true);
+    ipcRenderer.on('window:full-screen', forward);
+    return () => {
+      ipcRenderer.removeListener('window:full-screen', forward);
+    };
+  },
 });
 
 // Expose Electron APIs for onboarding wizard (M30)

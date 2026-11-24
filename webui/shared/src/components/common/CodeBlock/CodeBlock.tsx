@@ -16,9 +16,8 @@
  * across ThoughtCard, RanCard, and other components.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Accent: brand-primary
+ * - Backgrounds: surface tokens (bg-surface-inset, bg-surface-elevated)
  * - Typography: JetBrains Mono for code
  * - Animations: 0.2s for interactions
  */

@@ -87,14 +87,43 @@ thread_local! {
         RefCell::new(ThreadClient { owner_pid: 0, client: None, broken: false })
     };
 
-    /// Whether this thread has accessed [`CLIENT`] from [`with_client`].
+    /// Whether this thread has accessed [`CLIENT`] (from [`with_client`] or
+    /// [`adopt_connection_in_forked_child`]); see [`client_touched`].
     ///
     /// `CLIENT` has a destructor, so the first access on a thread registers
-    /// it with the C library (`__cxa_thread_atexit_impl`), which allocates.
-    /// A hook that may run in a signal handler touches `CLIENT` only once
-    /// this is set, i.e. once that registration is behind it. A `Cell<bool>`
-    /// with a constant initialiser needs no registration of its own.
+    /// it with the C library (`__cxa_thread_atexit_impl`), which allocates
+    /// and takes the dynamic loader's lock. A hook that may run in a signal
+    /// handler, or that runs on threads that never report anything, touches
+    /// `CLIENT` only once this is set, i.e. once that registration is behind
+    /// it. A `Cell<bool>` with a constant initialiser needs no registration
+    /// of its own.
     static CLIENT_TOUCHED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread's [`CLIENT`] slot has been accessed, so that its
+/// destructor is registered already and another access registers nothing.
+///
+/// Until it is, the slot holds its initial value (no connection,
+/// `owner_pid` 0), which is what the hooks that only *look* at it (`close`,
+/// `dup2`, `dup3`, `close_range`, `closefrom`) can answer from without
+/// touching it. They must not be the first access: glibc's
+/// `__cxa_thread_atexit_impl` locks `GL(dl_load_lock)` to find the object
+/// the destructor belongs to
+/// (<https://sourceware.org/git/?p=glibc.git;a=blob;f=stdlib/cxa_thread_atexit_impl.c>,
+/// `__rtld_lock_lock_recursive (GL(dl_load_lock))`), and `dlopen` holds that
+/// lock for the whole of a library's constructors. A constructor that starts
+/// a thread and waits for it (LTTng-UST's, loaded by CoreCLR, waits for its
+/// listener threads, which `close` a socket first) then waits for ever on a
+/// thread that waits for the loader lock. Threads that report something
+/// connect, which needs the slot; only they pay the registration.
+/// @spec specs/Command-Execution-Tracing.md § "2. Fail-Open Connection Strategy"
+fn client_touched() -> bool {
+    CLIENT_TOUCHED.try_with(Cell::get).unwrap_or(false)
+}
+
+/// Record that this thread has accessed [`CLIENT`] (see [`client_touched`]).
+fn note_client_touched() {
+    let _ = CLIENT_TOUCHED.try_with(|touched| touched.set(true));
 }
 
 struct ThreadClient {
@@ -131,7 +160,16 @@ const RECORDER_FD_FLOOR: i32 = 1000;
 /// is dropped by its first `with_client`, whose `Drop` checks the identity
 /// first. What runs here is `getpid`, and at most `fstat` and `close` from
 /// that `Drop`: nothing that locks or allocates.
+///
+/// A thread that never accessed `CLIENT` has no connection to forget, and
+/// must not make this its first access ([`client_touched`]): the hook runs on
+/// every thread that closes a descriptor, LTTng-UST's listener threads among
+/// them, which close a socket while the thread that started them still holds
+/// the loader lock.
 fn forget_client_in(first: i32, last: i32) {
+    if !client_touched() {
+        return;
+    }
     let me = unsafe { libc::getpid() } as u32;
     let _ = CLIENT.try_with(|cell| {
         // Borrowed further up this thread's stack means the call came from
@@ -149,8 +187,16 @@ fn forget_client_in(first: i32, last: i32) {
 /// `false` in a child forked or vforked from the process this thread's
 /// connection belongs to, before the child connected itself. Such a child
 /// must not change the shim's state: after `vfork` it is the parent's.
+///
+/// `true` on a thread that never accessed `CLIENT` ([`client_touched`]): its
+/// slot still has `owner_pid` 0, and reading it would register the slot's
+/// destructor (a `vfork` child runs on its parent's thread, so it sees that
+/// thread's flag and slot alike).
 #[cfg(target_os = "linux")]
 fn in_connection_owning_process() -> bool {
+    if !client_touched() {
+        return true;
+    }
     let me = unsafe { libc::getpid() } as u32;
     CLIENT
         .try_with(|cell| {
@@ -202,14 +248,14 @@ impl Drop for TraceGuard {
 /// Lock-free and fixed-size (see [`ChildTable`]): the wait hooks run inside
 /// `SIGCHLD` handlers, where neither a lock nor an allocation is allowed, and
 /// the `fork` hook's child must not inherit a lock in a locked state.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 static SPAWNED_CHILDREN: ChildTable = ChildTable::new();
 
 /// `CommandEnd`s produced where they could not be sent: a wait hook on a
 /// thread with no connection of its own, or one that interrupted this
 /// thread's own trace traffic. Drained by the next hook that holds a usable
 /// connection (see [`drain_pending_ends`]).
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 static PENDING_ENDS: PendingEnds = PendingEnds::new();
 
 /// The recorder's socket path, or `None` if the shim is not Ready. Takes no
@@ -256,6 +302,16 @@ where
         None => return,
     };
 
+    // A thread that has no connection yet and would not open one (no
+    // recorder, or the child of a multithreaded fork, both checked below in
+    // the same order) does nothing here; it must not register `CLIENT`'s
+    // destructor just to find that out (see `client_touched`).
+    if !client_touched()
+        && (crate::fork_window::in_child_of_threaded_parent() || shim_socket_path().is_none())
+    {
+        return;
+    }
+
     // `try_with` instead of `with`: during thread shutdown the CLIENT
     // slot may already be destroyed, in which case any access panics with
     // AccessError. We treat that as "no client available" and fail open.
@@ -269,7 +325,7 @@ where
         };
         // From here on a hook in a signal handler on this thread may borrow
         // `CLIENT` without allocating (see `CLIENT_TOUCHED`).
-        let _ = CLIENT_TOUCHED.try_with(|touched| touched.set(true));
+        note_client_touched();
 
         // Detect post-fork. The inherited fd is shared with the parent;
         // writing to it would interleave with the parent's traffic at byte
@@ -413,11 +469,11 @@ fn drain_pending_ends(tc: &mut ThreadClient, me: u32) {
 /// never inside a trace operation on this thread. The signal-context
 /// counterpart of [`with_client`]: it never connects, allocates, locks or
 /// reads the environment. `f` gets the calling process's pid too.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn with_client_signal_safe(f: impl FnOnce(&mut ThreadClient, u32)) {
     // Never the first access to `CLIENT` on this thread (it would register
     // the slot's destructor, which allocates).
-    if !CLIENT_TOUCHED.try_with(|touched| touched.get()).unwrap_or(false) {
+    if !client_touched() {
         return;
     }
     // Inside a trace operation on this thread (the signal interrupted one, or
@@ -440,7 +496,7 @@ fn with_client_signal_safe(f: impl FnOnce(&mut ThreadClient, u32)) {
 /// async-signal-safe functions (the wait family, `_exit`) may call it from a
 /// signal handler. Ends it cannot send stay queued for the next
 /// [`with_client`] on any thread of this process.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn flush_pending_ends_signal_safe() {
     if !PENDING_ENDS.any() {
         return;
@@ -612,7 +668,7 @@ pub fn send_command_end(pid: libc::pid_t, status: libc::c_int) {
 /// same bound `my_fork` uses: `close`, `dup2` and `fcntl` are
 /// async-signal-safe, so this may run in a signal handler that interrupted a
 /// holder on its own thread, and a blocking `lock` would never return there.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn lock_shim_state_for_update() -> Option<std::sync::MutexGuard<'static, ShimState>> {
     let state = crate::core::get_or_initialize_shim_state()?;
     let patient =
@@ -626,7 +682,7 @@ fn lock_shim_state_for_update() -> Option<std::sync::MutexGuard<'static, ShimSta
 /// insertion that would grow the table either (the table is created with
 /// spare capacity, `core::FD_TABLE_CAPACITY`). A mapping skipped either way
 /// only leaves a duplicated stdout/stderr descriptor untraced.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn update_fd_mapping(oldfd: i32, newfd: i32) {
     if let Some(ref mut state_guard) = lock_shim_state_for_update() {
         if let ShimState::Ready { fd_table, .. } = &mut **state_guard {
@@ -899,15 +955,24 @@ const FORKED_CHILD_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration
 /// the environment for a self-report. The connection the parent's thread had
 /// is the parent's; dropping the child's copy closes only the child's
 /// descriptor.
+///
+/// With no connection to adopt on a thread that never accessed `CLIENT`
+/// ([`client_touched`]) the slot already says "no connection", and
+/// `owner_pid` 0 counts as this process everywhere it is read, so it is left
+/// untouched rather than registered here.
 fn adopt_connection_in_forked_child(client: Option<CommandTraceClient<ShimIO>>) {
     let me = unsafe { libc::getpid() } as u32;
     SELF_REPORTED_PID.store(me, Ordering::Relaxed);
+    if client.is_none() && !client_touched() {
+        return;
+    }
     let _ = CLIENT.try_with(|cell| {
         if let Ok(mut tc) = cell.try_borrow_mut() {
             tc.client = client;
             tc.owner_pid = me;
         }
     });
+    note_client_touched();
 }
 
 stackable_hooks::hook! {
@@ -1815,7 +1880,7 @@ stackable_hooks::hook! {
 /// frame is built on the stack, and it goes out only over a connection this
 /// thread already has ([`queue_command_end`]). It never connects, allocates,
 /// locks or reads the environment.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn process_wait_result(pid: libc::pid_t, status: libc::c_int) {
     // Only actual terminations: a stopped child is still running and stays
     // tracked.
@@ -1972,7 +2037,7 @@ fn send_self_command_end(exit_code: i32) {
 /// drain it, and in a `vfork` child (CPython's `subprocess` calls `_exit` there
 /// when `exec` fails) the queue is the parent's memory, where an entry owned
 /// by the child would hold a slot for good.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn send_self_end_signal_safe(exit_code: libc::c_int) {
     let _errno = signal_safe::ErrnoGuard::save();
     let pid = unsafe { libc::getpid() };
@@ -2025,7 +2090,7 @@ stackable_hooks::hook! {
 // reports do (see `send_self_end_signal_safe`). A process with none (a forked
 // child that never traced anything) is reported by its parent's wait hook
 // instead.
-// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 stackable_hooks::hook! {
     unsafe fn _exit(status: libc::c_int) -> ! => my_underscore_exit {
         send_self_end_signal_safe(status);

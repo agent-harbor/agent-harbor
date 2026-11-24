@@ -30,6 +30,7 @@ as `crm_contact_pii`.
 
 ```sh
 ah credentials add --service hubspot --credential hubspot-oauth --kind oauth_subscription --client-id <ID>
+ah credentials add --service hubspot --credential hubspot-write-oauth --kind oauth_subscription --client-id <ID>
 ah claude --with hubspot-crm "Summarise the sales pipeline's stage conversion"
 ```
 
@@ -37,7 +38,11 @@ ah claude --with hubspot-crm "Summarise the sales pipeline's stage conversion"
 
 - A launch with this connector is refused while its credential would reach
   the sandbox in cleartext (Department SaaS Connectors milestone M7d).
-- Approved proposals are held but not yet executed against HubSpot (M7e).
+- `hubspot-write-oauth` carries the write scopes
+  (`crm.objects.deals.write`, `crm.objects.contacts.write`,
+  `automation.sequences.enrollments.write`) that only the server's executor
+  of an approved proposal receives, never the session (M7e); an approved
+  write runs with it, once, in a fresh sandbox (milestone M5).
 - Marketing email drafts in the portal are not offered: whether a staging
   draft needs approval is still to be decided, so the tool is in no tier and
   is refused.

@@ -227,6 +227,80 @@ pub struct ExchangeSummary {
     /// Where the record came from.
     #[serde(default)]
     pub origin: ExchangeOrigin,
+    /// What the request added to the prompt since the previous request of its
+    /// thread; absent for a thread's first request and without a parsed body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_delta: Option<PromptDelta>,
+    /// The API-equivalent cost of the exchange's usage (USD), from the price
+    /// table of `ah_llm_cost`; absent without usage or for an unpriced model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// How [`Self::cost_usd`] splits by token category (uncached input,
+    /// cache read, cache write, output) at the price table's rates, and what
+    /// the prompt would have cost without the provider's prompt cache
+    /// (`specs/LLM-Traffic-Visualizer.md` LTV-AREQ10); absent when unpriced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_breakdown: Option<ExchangeCost>,
+}
+
+/// One token category of an exchange's cost: the tokens, the rate (USD per
+/// million tokens) and their product.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CostLine {
+    pub tokens: u64,
+    pub usd_per_mtok: f64,
+    pub usd: f64,
+}
+
+/// An exchange's API-equivalent cost by token category
+/// (`specs/LLM-Traffic-Visualizer.md` LTV-AREQ10): what the provider served
+/// from its prompt cache, what it wrote to it, what it billed uncached, and
+/// the output.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExchangeCost {
+    pub uncached_input: CostLine,
+    pub cache_read: CostLine,
+    /// Writes at their lifetimes' rates, summed (the rate is the tokens'
+    /// average).
+    pub cache_write: CostLine,
+    pub output: CostLine,
+    /// The prompt's every token at the uncached input rate, plus the output:
+    /// the cost without the prompt cache.
+    pub without_cache_usd: f64,
+}
+
+/// What a request added to the prompt since the previous request of its
+/// thread (`specs/LLM-Traffic-Visualizer.md` LTV-AREQ4, the Turn tab): a
+/// coding agent resends the whole history every turn, so what is new is the
+/// tail from `added_from_message` on. When the prefix changed (the system
+/// prompt, the tools or an earlier message differ: compaction, a
+/// cache-busting edit), the prompt was rewritten rather than grown, which is
+/// what explains a cache miss.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PromptDelta {
+    /// The previous exchange of the thread.
+    pub previous_id: String,
+    /// The index of the first message the request added. The previous
+    /// request's messages, and the echo of its response, come before it.
+    pub added_from_message: u32,
+    /// Whether the prompt was rewritten rather than grown.
+    pub changed_prefix: bool,
+    /// What changed in the prefix: `system`, `tools`, `messages`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<String>,
+    /// How many of the previous request's messages the request no longer has.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub removed_messages: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// What kind of conversation a thread is.

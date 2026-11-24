@@ -2,54 +2,56 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * TOM Select dark theme styles for Agent Harbor WebUI.
- * Matches the neon-cyberpunk aesthetic of agent-harbor.com.
+ * TOM Select styles for Agent Harbor WebUI, on the theme tokens.
  */
 
 /* TOM Select base styles - imported dynamically */
 @import 'tom-select/dist/css/tom-select.bootstrap5.css';
 
 /* =============================================================================
- * Custom TOM Select Dark Theme
+ * TOM Select on the theme tokens (both themes): the control is an input (the
+ * input fill, the >= 3:1 interactive boundary, the brand edge on focus), the
+ * dropdown the popup surface, a chosen item a neutral chip with primary text.
  * =============================================================================
  */
 
 .ts-wrapper .ts-control {
-  border: 1px solid #374151;
+  border: 1px solid var(--border-interactive);
   border-radius: 0.5rem;
   padding: 0.5rem 0.75rem;
   font-size: 0.875rem;
-  background-color: #111827;
-  color: #d1d5db;
+  background-color: var(--surface-input);
+  color: var(--text-primary);
   transition:
     border-color 0.2s,
     box-shadow 0.2s;
 }
 
 .ts-wrapper .ts-control::placeholder {
-  color: #6b7280;
+  color: var(--text-muted);
 }
 
 .ts-wrapper.focus .ts-control {
-  border-color: #00fff7;
-  box-shadow: 0 0 0 2px rgba(0, 255, 247, 0.3);
+  border-color: var(--brand-primary);
+  box-shadow: 0 0 0 1px var(--brand-primary);
 }
 
 .ts-wrapper .ts-control > input {
-  color: #d1d5db;
+  color: var(--text-primary);
 }
 
 .ts-wrapper .ts-control > input::placeholder {
-  color: #6b7280;
+  color: var(--text-muted);
 }
 
-/* Dropdown container */
+/* Dropdown container: the popup surface */
 .ts-dropdown {
-  border: 1px solid #374151;
+  border: 1px solid var(--border-popup);
   border-radius: 0.5rem;
-  box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-popup);
   margin-top: 0.25rem;
-  background-color: #1f2937;
+  background-color: var(--surface-popup);
+  color: var(--text-primary);
 }
 
 /* Dropdown content scroll constraint */
@@ -62,75 +64,75 @@
 .ts-dropdown .option {
   padding: 0.5rem 0.75rem;
   font-size: 0.875rem;
-  color: #d1d5db;
+  color: var(--text-primary);
   cursor: pointer;
   transition: background-color 0.15s;
 }
 
 .ts-dropdown .option:hover {
-  background-color: rgba(0, 255, 247, 0.1);
+  background-color: var(--surface-hover);
 }
 
 .ts-dropdown .option.active {
-  background-color: rgba(0, 255, 247, 0.2);
-  color: #00fff7;
+  background-color: color-mix(in oklab, var(--brand-primary) 16%, var(--surface-popup));
+  color: var(--text-heading);
 }
 
 .ts-dropdown .option.selected {
-  background-color: rgba(0, 255, 247, 0.15);
-  color: #00fff7;
-  font-weight: 500;
+  background-color: color-mix(in oklab, var(--brand-primary) 10%, var(--surface-popup));
+  color: var(--text-heading);
+  font-weight: 600;
 }
 
-/* Selected items (tags/pills) */
+/* Selected items (tags/pills): a neutral chip, primary text, in both themes */
 .ts-wrapper.multi .ts-control > div {
-  background-color: #374151;
-  color: #d1d5db;
-  border: 1px solid #4b5563;
+  background-color: var(--surface-hover);
+  color: var(--text-primary);
+  border: 1px solid var(--border-interactive);
   border-radius: 0.375rem;
   padding: 0.125rem 0.5rem;
   font-size: 0.75rem;
 }
 
 .ts-wrapper.multi .ts-control > div.active {
-  background-color: rgba(0, 255, 247, 0.2);
-  border-color: #00fff7;
-  color: #00fff7;
+  background-color: color-mix(in oklab, var(--brand-primary) 16%, var(--surface-input));
+  border-color: var(--brand-primary);
+  color: var(--text-heading);
 }
 
 /* Remove button styling */
 .ts-wrapper.multi .ts-control > div .remove {
-  color: #9ca3af;
-  border-left-color: #4b5563;
+  color: var(--text-secondary);
+  border-left-color: var(--border-interactive);
 }
 
 .ts-wrapper.multi .ts-control > div .remove:hover {
-  color: #ef4444;
-  background-color: rgba(239, 68, 68, 0.1);
+  color: var(--status-error);
+  background-color: color-mix(in oklab, var(--status-error) 12%, transparent);
 }
 
 /* Dropdown header/footer if used */
 .ts-dropdown .dropdown-header {
-  background-color: #111827;
-  border-bottom: 1px solid #374151;
-  color: #9ca3af;
+  background-color: var(--surface-popup);
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-muted);
 }
 
 /* No results message */
 .ts-dropdown .no-results {
-  color: #6b7280;
+  color: var(--text-muted);
   padding: 0.5rem 0.75rem;
   font-size: 0.875rem;
 }
 
 /* Loading indicator */
 .ts-wrapper.loading .ts-control::after {
-  border-color: #00fff7 transparent transparent transparent;
+  border-color: var(--brand-primary) transparent transparent transparent;
 }
 
 /* Disabled state */
 .ts-wrapper.disabled .ts-control {
-  background-color: #0d1117;
+  background-color: var(--surface-inset);
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -146,7 +148,7 @@
 /* Compact control: less padding, smaller text */
 .h-7 .ts-wrapper .ts-control {
   padding: 0.125rem 0.375rem;
-  font-size: 0.625rem;
+  font-size: 0.6875rem;
   min-height: unset;
   line-height: 1.25rem;
   border: none;
@@ -165,7 +167,7 @@
 
 /* Compact control input */
 .h-7 .ts-wrapper .ts-control > input {
-  font-size: 0.625rem;
+  font-size: 0.6875rem;
 }
 
 /* Compact dropdown: constrained width, smaller options */
@@ -182,7 +184,7 @@
 /* Compact selected items — single line, no wrapping */
 .h-7 .ts-wrapper.multi .ts-control > div {
   padding: 0 0.25rem;
-  font-size: 0.625rem;
+  font-size: 0.6875rem;
   margin: 0.0625rem;
 }
 
@@ -191,7 +193,7 @@
   min-height: 1.5rem;
   height: auto;
   padding: 0.125rem 0.25rem;
-  font-size: 0.625rem;
+  font-size: 0.6875rem;
   border: none;
   background-color: transparent;
   box-shadow: none;
@@ -204,7 +206,7 @@
 }
 
 .min-w-0 .ts-wrapper .ts-control > input {
-  font-size: 0.625rem;
+  font-size: 0.6875rem;
 }
 
 /* Model selector dropdown: adequate width for model names + buttons */

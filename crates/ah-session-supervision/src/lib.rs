@@ -10,8 +10,11 @@ pub mod capability_selection;
 pub mod inventory;
 pub mod launch;
 pub mod model_check;
+pub mod oom_evidence;
 pub mod production_inventory;
 pub mod production_launch;
+pub mod recovery_decision;
+pub mod recovery_instruction_text;
 pub mod recovery_registry_report;
 pub mod requirements;
 pub mod runtime;
@@ -41,6 +44,10 @@ pub use model_check::{
     ExpectedModelOutcome, ModelCase, ModelCaseReport, ModelCheckReport, ModelSuite,
     TLA2TOOLS_SHA256, TLA2TOOLS_VERSION, run_model_suite,
 };
+pub use oom_evidence::{
+    CgroupMemoryEvents, CgroupOomWatch, MEMORY_EVENTS_FILE, MemoryEventsError, parse_memory_events,
+    read_memory_events,
+};
 pub use production_inventory::{
     PRODUCTION_LAUNCH_INVENTORY, ProductionLaunchClassification, ProductionLaunchInventoryEntry,
     ProductionLaunchSurface, validate_production_launch_inventory,
@@ -51,6 +58,13 @@ pub use production_launch::{
     capability_revision, daemon_boot_id, environment_key_allowlist, local_executor_id,
     prompt_placeholder, redact_launch_arguments,
 };
+pub use recovery_decision::{
+    BlockReason, BootObservation, ContinuationInput, ExecutionLiveness, NoInstructionReason,
+    ObligationSnapshot, OpenRecoveryClaim, OpenSpecDecision, ReconcileReason, RecoveryAction,
+    RecoveryDecision, RecoveryDecisionInput, SupervisionObservations, TerminalBasis,
+    classify_with_observations, decide_recovery,
+};
+pub use recovery_instruction_text::render_recovery_instruction;
 pub use recovery_registry_report::{
     RegistryCapabilityRow, registry_capability_rows, render_registry_capability_report_markdown,
     validate_inventory_against_registry,

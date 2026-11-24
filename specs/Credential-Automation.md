@@ -519,6 +519,20 @@ demand or routes instead.
 
 Serves: CRED-AREQ2, CRED-AREQ4, CRED-AREQ5.
 
+**Policy** (decided 2026-11-16 by Zahary Karadjov; [Browser-Command.md
+BRW-AREQ3](Browser-Automation/Browser-Command.md#brw-areq3-look-like-one-consistent-person-captchas-go-to-a-granted-solver-or-to-the-person-each-site-has-a-mode-statusapproved),
+amended 2026-11-18): every browser Agent Harbor drives toward a provider, the login browser
+included, is indistinguishable from a regular end-user browser, so a provider has no basis on
+which to block it. It presents the browser engine it really runs, consistently, and removes every
+automation tell a site can observe. It neither invents a fingerprint that engine does not have nor
+rotates one. A provider that still tells the login browser apart from a regular end-user browser
+is a defect to fix, not an accepted limit. The measures below are how the login browser meets the
+policy; they are not a complete list of what it must hide.
+
+This section, the refusal rule in [Per-Provider Login Adapters](#per-provider-login-adapters-m2),
+"Automation posture (as implemented)" and the Product Path's **Posture** were amended on
+2026-11-18 by Zahary Karadjov to state this policy (approved as written).
+
 Browser automation separates **session use** (driving an already-authenticated session) from
 **session acquisition** (interactive login uses a real, non-Electron browser because identity
 providers block embedded frameworks; see [Browser-Automation/README.md](Browser-Automation/README.md)):
@@ -528,9 +542,10 @@ providers block embedded frameworks; see [Browser-Automation/README.md](Browser-
    browser profile lets web/chat sessions use an already-authenticated session with its stable
    `Fingerprint`, avoiding repeated login ceremonies that trigger anti-bot challenges.
 2. **Stock-browser acquisition:** When a login ceremony is required, drive stock Chrome/Chromium
-   with automation signals suppressed (`AutomationControlled` disabled, no `--enable-automation`,
-   warmed persistent profile, stable [Agent-Browser-Profiles v2](Agent-Browsers/Agent-Browser-Profiles.md)
-   fingerprint, and human cadence via `ah-automation-pacing`).
+   with every automation tell a site can observe removed (among them `AutomationControlled`
+   disabled, no `--enable-automation`, and a user agent and client hints that agree), a warmed
+   persistent profile, a stable [Agent-Browser-Profiles v2](Agent-Browsers/Agent-Browser-Profiles.md)
+   fingerprint, and human cadence via `ah-automation-pacing`.
 3. **Minimal scriptable surface:** Prefer accessibility-tree inspection, synthetic input, and the
    AH-managed login passkey over heavy DOM scripting; keep login origins out of the MITM inference
    proxy so TLS/JA3-JA4 and HTTP/2 fingerprints stay native.
@@ -572,7 +587,9 @@ Every adapter fails closed:
   token endpoint receives the verifier. Discovery endpoints must be on the origin the adapter was
   pointed at.
 - **A vendor's refusal of an automated browser stops the run.** No signal is faked in the
-  adapter. For Google it becomes an escalation to the real browser.
+  adapter. For Google it becomes an escalation to the real browser. The refusal is also a defect
+  against the login posture ([policy](#login-browser-engine--anti-detection)): it is recorded as
+  an issue and fixed in the posture, never accepted as the vendor's limit.
 - **Scope is enforced before any write.** An executor-scoped capture without an executor id is a
   scope violation and nothing is written; a capture whose declared kind disagrees with the
   M1 classifier is not stored.
@@ -603,9 +620,11 @@ a user agent free of `HeadlessChrome` and `Electron/` tokens, and with every log
 proxy bypass list so it never goes through the inspecting proxy. The definition is one file,
 `crates/ah-credentials/data/login-browser-posture.json`, read by the Rust `LoginBrowserPosture`
 and by the Playwright harness and by the Rust `CdpLoginTransport` that `ah credentials login` starts
-(see "Product Path" below). It suppresses those signals and nothing else:
-fingerprint stability, a warmed profile, human cadence and the stock-Chrome fallback for session
-use remain future work, and whether a real vendor accepts the posture is a live question.
+(see "Product Path" below). It suppresses those signals and nothing else, so it does not yet
+meet the [policy](#login-browser-engine--anti-detection): fingerprint stability, a warmed
+profile, human cadence, the stock-Chrome fallback for session use, and client hints that agree
+with the user agent (Product Path, **Posture**) are open work, each a defect against the policy
+until it is done. A real vendor that refuses the posture is a defect of the same kind.
 
 ### Product Path: `ah credentials login` (M2)
 
@@ -646,12 +665,18 @@ flags select the profile and executable.
   operator.
 
 **Posture.** The browser is launched with `LoginBrowserPosture`: `--disable-blink-features=AutomationControlled`,
-no `--enable-automation`, the reported user agent cleaned of `HeadlessChrome` / `Electron/` and
-presented through `Emulation.setUserAgentOverride` (the launch stops if nothing real is left), and
-the vendor host and `--login-host` hosts on the proxy bypass list. Client-hint brands are not
-rewritten and nothing else is spoofed. `--headless` is accepted only against a loopback vendor (a
-hermetic mock), the rule browser enrollment already follows: a provider's pages run in a window
-the operator sees.
+no `--enable-automation`, and the vendor host and `--login-host` hosts on the proxy bypass list.
+What a vendor can read of the browser's identity is one regular browser's: the user agent string,
+the user-agent client hints (`Sec-CH-UA*` headers and `navigator.userAgentData`), and what every
+page and worker of the session reports agree with each other and with a regular build of the
+engine that runs. When the reported user agent carries a token a regular browser does not
+(`HeadlessChrome`, `Electron/`), the token is removed and the result is presented through
+[`Emulation.setUserAgentOverride`](https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride)
+together with matching `userAgentMetadata`, built from the browser's own metadata less the same
+tokens; the launch stops if nothing real is left. When nothing needs removing, no override is
+applied. Nothing else is spoofed: the browser presents the engine it is. `--headless` is accepted
+only against a loopback vendor (a hermetic mock), the rule browser enrollment already follows: a
+provider's pages run in a window the operator sees.
 
 **Flow.**
 

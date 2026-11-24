@@ -518,8 +518,16 @@ pub struct DoctorArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct RunScriptArgs {
-    /// Script path. Reads stdin when omitted.
+    /// Script path. Reads stdin when omitted. With `--pack`, the name of one
+    /// of the pack's scripts.
     pub script_path: Option<PathBuf>,
+
+    /// Run a script of this installed or bundled site pack (`<pack>` or
+    /// `<extension>/<pack>`) instead of a file: SCRIPT_PATH names the script.
+    /// The pack runs only when it is signed or a person approved this exact
+    /// version, and only on its declared domains.
+    #[arg(long, value_name = "PACK")]
+    pub pack: Option<String>,
 
     /// Profile name used when resolving or auto-creating an instance
     #[arg(long)]
@@ -1157,13 +1165,68 @@ impl RunScriptArgs {
         // runtime. When `--os` is absent or equals the host OS, fall through to
         // the unchanged local path below.
         if let Some(guest_os) = crate::browser_guest::guest_dispatch_target(self.os) {
+            if self.pack.is_some() {
+                // A guest runs the Playwright backend, which cannot confine a
+                // run to the pack's domains.
+                bail!(
+                    "--pack does not run in a guest VM (--os): only the Electron automation host confines a pack to its domains"
+                );
+            }
             return run_script_in_guest(self, guest_os).await;
         }
 
         let timeout = validate_command_timeout(self.timeout)?;
         let service = self.service.clone();
-        let user_script = read_user_script(self.script_path.as_deref())?;
-        let script = prepare_browser_script(service.as_deref(), &user_script)?;
+        // A site pack's script (`--pack`): inside an agent session the
+        // daemon's browser host runs the gate on its own store, so only the
+        // names travel; otherwise the gate runs here, before anything is
+        // launched, and the script is the pack's own bytes.
+        let pack = match self.pack.as_deref() {
+            None => None,
+            Some(reference) => {
+                if self.service.is_some() {
+                    bail!(
+                        "--pack runs the pack's own script; --service cannot be combined with it"
+                    );
+                }
+                let script_name = self
+                    .script_path
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| anyhow!("--pack needs the name of one of the pack's scripts"))?
+                    .to_string();
+                Some((reference.to_string(), script_name))
+            }
+        };
+        let mut options = BrowserScriptOptions::default();
+        let mut pack_run = None;
+        let script = match &pack {
+            Some((reference, script_name))
+                if crate::browser_session::SessionBrowserClient::from_env()?.is_some() =>
+            {
+                options.session_site_pack =
+                    Some(ah_rest_server::browser_hosts::BrowserRunSitePack {
+                        pack: reference.clone(),
+                        script: script_name.clone(),
+                    });
+                String::new()
+            }
+            Some((reference, script_name)) => {
+                let profile = resolve_profile_seed(self.profile.as_deref(), None)?;
+                let gated = crate::browser_site_pack::gate(reference, script_name, &profile)
+                    .await
+                    .map_err(|refusal| anyhow!("{refusal}"))?;
+                options.site_pack = Some(gated.scope.clone());
+                let script = gated.script.clone();
+                pack_run = Some(gated);
+                script
+            }
+            None => {
+                let user_script = read_user_script(self.script_path.as_deref())?;
+                prepare_browser_script(service.as_deref(), &user_script)?
+            }
+        };
         let output_dir = self.output_dir.clone().unwrap_or_else(default_artifact_output_dir);
         let mut run = BrowserCommandRun::prepare(CommandRunOptions {
             command: "run-script",
@@ -1179,9 +1242,12 @@ impl RunScriptArgs {
         })
         .await?;
 
-        let execution = execute_browser_script(&mut run, &script, BrowserScriptOptions::default())
+        let execution = execute_browser_script(&mut run, &script, options)
             .await
             .unwrap_or_else(BrowserScriptExecution::from_error);
+        if let Some(pack_run) = &pack_run {
+            crate::browser_site_pack::audit_run(pack_run, &run.profile_name, &execution.events);
+        }
         let artifacts = materialize_artifacts(&execution.artifacts, &output_dir)?;
         let result = json!({ "payload": execution.result.clone().unwrap_or(Value::Null) });
         run.finish(
@@ -1236,16 +1302,59 @@ async fn internal_run() -> Result<()> {
         exact_name: Some(request.instance_name.clone()),
     })
     .await?;
-    let execution = execute_browser_script(
-        &mut run,
-        &request.run.script,
-        BrowserScriptOptions {
-            include_body: request.run.include_body,
-            ..Default::default()
+    let mut options = BrowserScriptOptions {
+        include_body: request.run.include_body,
+        ..Default::default()
+    };
+    // A session's `run-script --pack`: the gate runs here, outside the
+    // session's sandbox, on the daemon's own store and database, and the
+    // script is the pack's own bytes (`crate::browser_site_pack`).
+    let mut pack_run = None;
+    let mut refusal = None;
+    let script = match &request.run.site_pack {
+        None => request.run.script.clone(),
+        Some(_) if !request.run.script.is_empty() => {
+            refusal = Some((
+                "INVALID_ARGUMENT",
+                "a site pack's run carries no script".to_string(),
+            ));
+            String::new()
+        }
+        Some(pack) => {
+            match crate::browser_site_pack::gate(&pack.pack, &pack.script, &request.run.profile)
+                .await
+            {
+                Ok(gated) => {
+                    options.site_pack = Some(gated.scope.clone());
+                    let script = gated.script.clone();
+                    pack_run = Some(gated);
+                    script
+                }
+                Err(refused) => {
+                    refusal = Some((refused.code, refused.message));
+                    String::new()
+                }
+            }
+        }
+    };
+    let execution = match refusal {
+        Some((code, message)) => BrowserScriptExecution {
+            result: None,
+            artifacts: Vec::new(),
+            events: Vec::new(),
+            error: Some(BrowserScriptError {
+                code: code.to_string(),
+                message,
+                refusal: None,
+            }),
         },
-    )
-    .await
-    .unwrap_or_else(BrowserScriptExecution::from_error);
+        None => execute_browser_script(&mut run, &script, options)
+            .await
+            .unwrap_or_else(BrowserScriptExecution::from_error),
+    };
+    if let Some(pack_run) = &pack_run {
+        crate::browser_site_pack::audit_run(pack_run, &run.profile_name, &execution.events);
+    }
     if run.instance_created && !keep {
         let registry = Registry::open(EntityKind::Browser)?;
         if let Err(error) = kill_one(&registry, &run.instance_id) {
@@ -1872,6 +1981,16 @@ pub(crate) struct BrowserScriptOptions {
     /// person (`crate::browser_handoff::TerminalViewHost`). Set only by
     /// [`run_person_sign_in`].
     terminal_view_host: Option<std::sync::Arc<crate::browser_handoff::TerminalViewHost>>,
+    /// A site pack's run (`run-script --pack`): its scope (`name`,
+    /// `domains`, `defaultMode`), sent to the Electron host as
+    /// `options.sitePack`, which confines the run to the pack's domains.
+    /// Set only after the pack passed the trust gate
+    /// (`crate::browser_site_pack::gate`).
+    pub(crate) site_pack: Option<Value>,
+    /// Inside an agent session: the pack and script a `run-script --pack`
+    /// names, for the daemon's browser host, which runs the gate on its own
+    /// store and sends the script itself (`crate::browser_session`).
+    pub(crate) session_site_pack: Option<ah_rest_server::browser_hosts::BrowserRunSitePack>,
 }
 
 /// The environment variable the daemon sets for the `ah browser` helpers it
@@ -1900,8 +2019,15 @@ fn script_options_json(timeout: Duration, options: &BrowserScriptOptions) -> Val
     if let Some(site) = options.person_sign_in_site.as_deref() {
         value[PERSON_SIGN_IN_OPTION] = json!({ "site": site });
     }
+    if let Some(scope) = &options.site_pack {
+        value[SITE_PACK_OPTION] = scope.clone();
+    }
     value
 }
+
+/// The `sessionEvalScript` option of a site pack's run
+/// ([`BrowserScriptOptions::site_pack`]).
+pub(crate) const SITE_PACK_OPTION: &str = "sitePack";
 
 /// The `sessionEvalScript` option of a sign-in run
 /// ([`BrowserScriptOptions::person_sign_in_site`]).
@@ -2027,6 +2153,8 @@ impl Default for BrowserScriptOptions {
             refuse_file_inputs: daemon_hosted_run(),
             person_sign_in_site: None,
             terminal_view_host: None,
+            site_pack: None,
+            session_site_pack: None,
         }
     }
 }
@@ -2347,7 +2475,9 @@ impl BrowserScriptExecution {
             events: Vec::new(),
             error: Some(BrowserScriptError {
                 code: "INTERNAL".to_string(),
-                message: error.to_string(),
+                // The whole chain: the context alone ("finding Electron
+                // automation host") would hide what is missing (BPP-M2p).
+                message: format!("{error:#}"),
                 refusal: None,
             }),
         }
@@ -2390,6 +2520,24 @@ fn site_modes_unenforced_execution(backend: &str, profile: &str) -> BrowserScrip
     }
 }
 
+/// The local and Playwright test backends cannot confine a site pack's run
+/// to its declared domains (only the Electron host does), so they refuse it.
+fn site_pack_unenforced_execution(backend: &str) -> BrowserScriptExecution {
+    BrowserScriptExecution {
+        result: None,
+        artifacts: Vec::new(),
+        events: Vec::new(),
+        error: Some(BrowserScriptError {
+            code: "SITE_MODE_REFUSED".to_string(),
+            message: format!(
+                "a site pack's run is confined to its declared domains, which only the Electron \
+                 automation host enforces; the {backend} script backend cannot run it"
+            ),
+            refusal: Some(json!({ "reason": "engine-cannot-enforce" })),
+        }),
+    }
+}
+
 fn electron_ready_timeout_execution(
     error: &anyhow::Error,
     timeout: Duration,
@@ -2428,6 +2576,9 @@ async fn execute_browser_script(
         return execute_browser_script_via_host(run, &local, &endpoint, script, options).await;
     }
     if let Some(label @ ("local" | "playwright")) = backend.as_deref() {
+        if options.site_pack.is_some() {
+            return Ok(site_pack_unenforced_execution(label));
+        }
         if !local.site_policy.is_unrestricted() {
             return Ok(site_modes_unenforced_execution(label, &local.profile.name));
         }
@@ -4318,8 +4469,8 @@ fn bare_electron_missing_app_error(binary_path: &Path, app_entry: &Path) -> anyh
     let relative_hint = Path::new("electron-app").join("dist-electron").join("index.js");
     anyhow!(
         "Resolved bare Electron binary at {}, but no built Agent Harbor Electron app entry was \
-         found at {}. Browser automation needs either an installed Agent Harbor GUI application \
-         or a development checkout with {}. Run the Electron app build before using browser \
+         found at {}. Browser automation needs either the Agent Harbor app of the installed \
+         agent-harbor package or a development checkout with {}. Run the Electron app build before using browser \
          automation from a checkout.",
         binary_path.display(),
         app_entry.display(),

@@ -62,6 +62,7 @@ pub mod server;
 pub mod server_verifier;
 pub mod shim_link;
 pub mod state;
+pub mod switch_asks;
 pub(crate) mod switch_coordinator;
 #[cfg(all(test, unix))]
 pub(crate) mod test_process;
@@ -69,6 +70,7 @@ pub mod token_answers;
 pub mod traffic_report;
 pub mod transient;
 pub mod usage_feed;
+pub mod usage_metrics;
 
 pub use auth::{
     AuthenticatedDevice, DeviceIdentity, DeviceToken, DeviceTokenVerifier, StaticTokenVerifier,
@@ -96,4 +98,7 @@ pub use state::{
     CaCustody, CaMetadata, CaStateDir, CredentialEvidence, KeyLocation, KeySource, KeySourceRecord,
     ProxyCa,
 };
-pub use usage_feed::{UsageForwarder, UsagePoster, UsageSink};
+pub use usage_feed::{
+    BacklogBounds, FeedClock, RetryPolicy, TokioClock, UsageFeedConfig, UsageForwarder,
+    UsagePoster, UsageSink,
+};

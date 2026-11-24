@@ -135,6 +135,40 @@ DESCRIPTION
   `publication.approve` grant).
 ```
 
+An Extension that declares `[[site_packs]]` is refused here, outward and with
+`--org-internal` alike: it leaves the workspace only through
+`ah extensions site-pack`, which waits for a person's approval of each pack's
+exact version.
+
+### ah extensions site-pack
+
+```text
+ah extensions site-pack promote <DIR> [--org-set <DIR>] [--as <PUBLISHER>]
+ah extensions site-pack publish <DIR> --marketplace <REGISTRY> [--org-set <DIR>] [--as <PUBLISHER>]
+ah extensions site-pack history <EXTENSION> [--org-set <DIR>]
+
+DESCRIPTION
+  `promote` adds the site-pack Extension at <DIR> (for example a pack an agent wrote
+  in the workspace's tools/) to the organization's set, <workspace>/.ah/org/extras by
+  default, once a person holding `org.change` approved each pack's exact version for
+  that set. Until then it raises the approval request (or names the pending one),
+  writes nothing and exits non-zero; run it again after the approval.
+
+  `publish` sends the Extension to the registry at <REGISTRY> once each pack's exact
+  version is in the organization's set with an approved promotion and a person holding
+  `publication.approve` approved it for that registry. Until then it raises the
+  approval request, sends nothing and exits non-zero.
+
+  `history` prints every version of the Extension's packs in the organization's set:
+  its hash, the approval request and the person who approved it.
+
+  With --json, a refusal prints {"status": "refused", "code", "message",
+  "approvalRequests"} before exiting non-zero.
+```
+
+The formats, the gates and why each uses its grant are in
+[Extensions → Promotion and publication](../Extensions.md#promotion-and-publication-sp2).
+
 ### Planned Changes: Enabled Practices
 
 ✓ **Per-scope enable and disable** (Enabled-Practices EP1). Two subcommands

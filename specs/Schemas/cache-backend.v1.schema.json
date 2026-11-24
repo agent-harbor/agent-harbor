@@ -1,0 +1,943 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agent-harbor.com/cache-backend.v1.schema.json",
+  "title": "Cache Backend Protocol, version 1",
+  "description": "The cache algebra backend contract (specs/Named-Starting-Points.md, Cache algebra, The backend contract). One JSON request on a backend process's stdin, one JSON response on its stdout. Each operation's request and response is a definition below; a document is validated against the definition of its operation and direction. The root accepts any of them. describe reports schema_version, the revision of this version-1 schema (3: revision 2 adds contract's paths; revision 3 adds export's delivery and the inspect operation, for targets without images).",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/describe_request"
+    },
+    {
+      "$ref": "#/$defs/describe_response"
+    },
+    {
+      "$ref": "#/$defs/produce_request"
+    },
+    {
+      "$ref": "#/$defs/produce_response"
+    },
+    {
+      "$ref": "#/$defs/combine_request"
+    },
+    {
+      "$ref": "#/$defs/combine_response"
+    },
+    {
+      "$ref": "#/$defs/compatible_request"
+    },
+    {
+      "$ref": "#/$defs/compatible_response"
+    },
+    {
+      "$ref": "#/$defs/contract_request"
+    },
+    {
+      "$ref": "#/$defs/contract_response"
+    },
+    {
+      "$ref": "#/$defs/export_request"
+    },
+    {
+      "$ref": "#/$defs/export_response"
+    },
+    {
+      "$ref": "#/$defs/import_request"
+    },
+    {
+      "$ref": "#/$defs/import_response"
+    },
+    {
+      "$ref": "#/$defs/inspect_request"
+    },
+    {
+      "$ref": "#/$defs/inspect_response"
+    },
+    {
+      "$ref": "#/$defs/error_response"
+    }
+  ],
+  "$defs": {
+    "protocol_version": {
+      "description": "The protocol version this schema describes. A document carrying another version is refused with unsupported-protocol-version, naming the version found.",
+      "const": 1
+    },
+    "repository_id": {
+      "description": "Stable repository identifier within one workspace.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "identity": {
+      "description": "A backend-chosen opaque artifact identity: safe as a file name and in logs.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:+-]{0,199}$"
+    },
+    "digest": {
+      "description": "sha256:<lowercase hex>.",
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "absolute_path": {
+      "description": "An absolute path on the backend's host. Incidental: never part of an identity.",
+      "type": "string",
+      "minLength": 1
+    },
+    "member": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "description": "Relative to the workspace root, /-separated, no empty, '.' or '..' component.",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "revision",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "members": {
+      "description": "Repository id to revision and layout path.",
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/repository_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/member"
+      },
+      "minProperties": 1
+    },
+    "mode": {
+      "enum": [
+        "composable",
+        "whole-workspace"
+      ]
+    },
+    "artifact_part": {
+      "description": "A per-repository artifact a combined artifact is made of.",
+      "type": "object",
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/identity"
+        },
+        "members": {
+          "$ref": "#/$defs/members"
+        },
+        "content_digest": {
+          "$ref": "#/$defs/digest"
+        }
+      },
+      "required": [
+        "identity",
+        "members",
+        "content_digest"
+      ],
+      "additionalProperties": false
+    },
+    "artifact": {
+      "description": "An artifact: identity, members, content digest and, for a combined artifact, the per-repository artifacts it is made of (sorted by identity).",
+      "type": "object",
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/identity"
+        },
+        "members": {
+          "$ref": "#/$defs/members"
+        },
+        "content_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "parents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/artifact_part"
+          }
+        }
+      },
+      "required": [
+        "identity",
+        "members",
+        "content_digest",
+        "parents"
+      ],
+      "additionalProperties": false
+    },
+    "difference": {
+      "description": "One input on which two artifacts differ.",
+      "type": "object",
+      "properties": {
+        "input": {
+          "type": "string",
+          "minLength": 1
+        },
+        "repository": {
+          "$ref": "#/$defs/repository_id"
+        },
+        "left": {},
+        "right": {}
+      },
+      "required": [
+        "input",
+        "left",
+        "right"
+      ],
+      "additionalProperties": false
+    },
+    "identities": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/identity"
+      },
+      "minItems": 1
+    },
+    "error": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "enum": [
+            "unsupported-protocol-version",
+            "unknown-operation",
+            "invalid-request",
+            "unknown-artifact",
+            "unknown-repository",
+            "not-composable",
+            "incompatible",
+            "bundle-invalid",
+            "delivery-unsupported",
+            "identity-conflict",
+            "build-failed",
+            "internal"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "supported_versions": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "explanation": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/difference"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "additionalProperties": false
+    },
+    "describe_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "describe"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "describe_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "describe"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "protocol_versions": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "minItems": 1
+            },
+            "schema_version": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "mode": {
+              "$ref": "#/$defs/mode"
+            }
+          },
+          "required": [
+            "name",
+            "version",
+            "protocol_versions",
+            "schema_version",
+            "mode"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "produce_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "produce"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "tenant": {
+              "type": "string",
+              "minLength": 1
+            },
+            "members": {
+              "$ref": "#/$defs/members"
+            },
+            "configuration": {
+              "description": "Opaque to Agent Harbor.",
+              "type": "object"
+            },
+            "toolchain": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "workspace_root": {
+              "$ref": "#/$defs/absolute_path"
+            }
+          },
+          "required": [
+            "tenant",
+            "members",
+            "configuration",
+            "toolchain",
+            "workspace_root"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "produce_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "produce"
+        },
+        "result": {
+          "$ref": "#/$defs/artifact"
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "combine_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "combine"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "artifacts": {
+              "$ref": "#/$defs/identities"
+            }
+          },
+          "required": [
+            "artifacts"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "combine_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "combine"
+        },
+        "result": {
+          "$ref": "#/$defs/artifact"
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "compatible_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "compatible"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "left": {
+              "$ref": "#/$defs/identity"
+            },
+            "right": {
+              "$ref": "#/$defs/identity"
+            }
+          },
+          "required": [
+            "left",
+            "right"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "compatible_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "compatible"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "compatible": {
+              "type": "boolean"
+            },
+            "explanation": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/difference"
+              }
+            }
+          },
+          "required": [
+            "compatible",
+            "explanation"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "contract_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "contract"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "artifact": {
+              "$ref": "#/$defs/identity"
+            },
+            "excluded": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/repository_id"
+              }
+            },
+            "paths": {
+              "description": "Schema revision 2: keep, of one remaining repository, only what derives from these directories (a monorepo path subset) and, by Git's cone rule, the files directly in its root and in each directory leading to one. Sent only to a backend whose describe reports schema_version 2 or later.",
+              "type": "object",
+              "properties": {
+                "repository": {
+                  "$ref": "#/$defs/repository_id"
+                },
+                "keep": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^/\\\\\\u0000]+(/[^/\\\\\\u0000]+)*$",
+                    "not": {
+                      "pattern": "(^|/)(\\.|\\.\\.)(/|$)"
+                    }
+                  }
+                }
+              },
+              "required": [
+                "repository",
+                "keep"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "artifact",
+            "excluded"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "contract_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "contract"
+        },
+        "result": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "outcome": {
+                  "const": "contracted"
+                },
+                "artifact": {
+                  "$ref": "#/$defs/artifact"
+                }
+              },
+              "required": [
+                "outcome",
+                "artifact"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "outcome": {
+                  "const": "rebuild"
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "outcome",
+                "reason"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "export_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "export"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "artifacts": {
+              "$ref": "#/$defs/identities"
+            },
+            "destination": {
+              "$ref": "#/$defs/absolute_path"
+            },
+            "delivery": {
+              "description": "Schema revision 3: a delivery bundle for a target that offers no reusable images. It holds the artifacts in the form a build on the target uses them, the checkouts of the artifacts' repositories as the layout at workspace_root holds them, the software their build needs and a restore entry, and nothing of any other repository of the layout. A backend that cannot write one answers delivery-unsupported.",
+              "type": "object",
+              "properties": {
+                "workspace_root": {
+                  "$ref": "#/$defs/absolute_path"
+                }
+              },
+              "required": [
+                "workspace_root"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "artifacts",
+            "destination"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "export_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "export"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "bundle": {
+              "$ref": "#/$defs/absolute_path"
+            },
+            "digest": {
+              "$ref": "#/$defs/digest"
+            },
+            "artifacts": {
+              "$ref": "#/$defs/identities"
+            }
+          },
+          "required": [
+            "bundle",
+            "digest",
+            "artifacts"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "import_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "import"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "bundle": {
+              "$ref": "#/$defs/absolute_path"
+            },
+            "digest": {
+              "$ref": "#/$defs/digest"
+            }
+          },
+          "required": [
+            "bundle",
+            "digest"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "import_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "import"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "artifacts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/artifact"
+              },
+              "minItems": 1
+            }
+          },
+          "required": [
+            "artifacts"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "inspect_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "inspect"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "bundle": {
+              "$ref": "#/$defs/absolute_path"
+            },
+            "digest": {
+              "$ref": "#/$defs/digest"
+            }
+          },
+          "required": [
+            "bundle",
+            "digest"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "params"
+      ],
+      "additionalProperties": false,
+      "description": "Schema revision 3: verify a bundle against its digest and the backend's own validity check and read its manifest, writing nothing a backend or a target keeps."
+    },
+    "inspect_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "const": "inspect"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "backend": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "version": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                }
+              },
+              "required": [
+                "name",
+                "version",
+                "mode"
+              ],
+              "additionalProperties": false
+            },
+            "tenant": {
+              "type": "string",
+              "minLength": 1
+            },
+            "artifacts": {
+              "$ref": "#/$defs/identities"
+            },
+            "repositories": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/repository_id"
+              }
+            },
+            "software": {
+              "type": "boolean"
+            },
+            "roots": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "enum": [
+                      "workspace",
+                      "store",
+                      "action-cache",
+                      "software",
+                      "home"
+                    ]
+                  },
+                  "path": {
+                    "$ref": "#/$defs/absolute_path"
+                  }
+                },
+                "required": [
+                  "role",
+                  "path"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "restore": {
+              "description": "How a target with no backend restores the bundle: entry, relative to the unpacked bundle's root, is run with no arguments as the target's administrator; it verifies what it restores before it writes into any root. requires lists the commands the target must already have.",
+              "type": "object",
+              "properties": {
+                "entry": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "requires": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "required": [
+                "entry",
+                "requires"
+              ],
+              "additionalProperties": false
+            },
+            "activate": {
+              "description": "After a restore: the absolute path, on the target, of a shell script that sourced sets the environment a build in the delivered workspace runs in.",
+              "$ref": "#/$defs/absolute_path"
+            }
+          },
+          "required": [
+            "backend",
+            "tenant",
+            "artifacts",
+            "repositories",
+            "software",
+            "roots"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "protocol_version",
+        "operation",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "error_response": {
+      "description": "Any operation's refusal or failure. operation echoes the request's operation name, even one the version does not define; it is absent when the request named none.",
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        }
+      },
+      "required": [
+        "protocol_version",
+        "error"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,51 @@
+#+TITLE: A migrated session's resume command now puts -- before the re-arm prompt, which the R7 test and the CLI spec do not show
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/tests/session_migration_cli.rs (test_r7_resume_command_carries_the_quoted_rearm_prompt), crates/ah-cli/src/session_migrate_cmd.rs and the Claude resume recipe it uses, specs/CLI/session.md (ah session migrate)
+  :END:
+
+* Observed
+
+  =ah-cli::session_migration_cli test_r7_resume_command_carries_the_quoted_rearm_prompt=
+  fails at =session_migration_cli.rs:3936=, on the tree at =748910747c6= with
+  nothing uncommitted and with the uncommitted Spend-Circuit-Breakers M5
+  round D change alike. The printed =resume_command=, split as shell words,
+  is
+
+  #+begin_example
+  ["cd", ".../it's a $HOME dir", "&&", "claude", "--resume", "<id>", "--", "This session was migrated from AntiGravity (agy) ..."]
+  #+end_example
+
+  while the test expects the same list without ="--"=. Where the separator
+  was introduced was not traced (it is not in =session_migrate_cmd.rs=
+  itself).
+
+* Expected
+
+  =specs/CLI/session.md= (=ah session migrate=) gives the resume command as
+  =cd '<cwd>' && claude --resume <session-id>=, "followed by the re-arm
+  prompt when there is one". Whether a =--= before the prompt is part of
+  that is not specified. A =--= is a reasonable guard for a prompt that
+  starts with =-=, if the pinned Claude Code accepts it after =--resume=;
+  then the spec and the test should say so. If it is accidental, the
+  command should drop it.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18; assertion output
+  quoted above (prompt text shortened).
+
+* Suggested direction
+
+  Find the commit that added the separator, confirm the pinned =claude=
+  accepts =claude --resume <id> -- <prompt>=, and update the spec and test,
+  or revert the separator.
+
+* Related
+
+  None.

@@ -13,14 +13,32 @@
  * window does not save, nor does moving to the card's own buttons: Approve and
  * Reject are one click each, and while editing they drop the unsaved edit.
  * Selecting a range of the title or text offers a comment sent to the Manager
- * in the conversation the AREQ came from (only with `onComment`).
+ * in the conversation the AREQ came from (only with `onComment`). The footer's
+ * Comment button (the operator's, in place of the "conversation" link) does
+ * the same for whatever text is selected, `Regarding "<quote>": <comment>`,
+ * and with nothing selected comments on the whole AREQ.
  */
 
 import { For, Show, createSignal, type JSX } from 'solid-js';
 
 import type { Areq, ChangesApi } from './changes-api';
-import { ageInStage, reflowParagraphs, reflowText, stageLabel } from './changes-vm';
-import { SelectionComment, type SelectedRange } from './SelectionComment';
+import {
+  ageInStage,
+  areqCommentText,
+  reflowParagraphs,
+  reflowText,
+  stageLabel,
+} from './changes-vm';
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
+import { CommentComposer, SelectionComment, type SelectedRange } from './SelectionComment';
+
+/**
+ * The one card of the changes sidebar (AREQs, spec changes, implementation
+ * details, tests, scope rows): the left sidebar's card surface, a raised fill
+ * inside a >= 3:1 boundary in both themes, so a card reads as a card on the
+ * section, never as a hole cut into it.
+ */
+export const SIDEBAR_CARD = `rounded-lg border ${SESSION_CARD_SURFACE}`;
 
 export type AreqField = 'title' | 'text';
 
@@ -32,7 +50,13 @@ export interface AreqCardProps {
   onChanged?: () => Promise<void>;
   /** Sends a range comment to the Manager; without it no comment is offered. */
   onComment?: (areq: Areq, selection: SelectedRange<AreqField>, comment: string) => Promise<void>;
-  onOpenConversation?: ((conversationId: string) => void) | undefined;
+  /**
+   * Sends the Comment button's text to the Manager, in the conversation the
+   * AREQ came from; without it the card has no Comment button.
+   */
+  onSendComment?: (areq: Areq, text: string) => Promise<void>;
+  /** The Comment button's initial state (Storybook, tests). */
+  initialCommentDraft?: { quote: string | null; comment?: string };
   onOpenSession?: ((sessionId: string) => void) | undefined;
   /** Story and test states. */
   initialExpanded?: boolean;
@@ -40,15 +64,39 @@ export interface AreqCardProps {
   initialComment?: SelectedRange<AreqField> & { comment?: string };
 }
 
-const BTN =
-  'rounded border border-bdr px-2 py-0.5 text-xs text-secondary transition-colors hover:border-red-500/50 hover:text-red-400 disabled:opacity-50';
-const BTN_PRIMARY =
-  'rounded border border-cyan-500/60 bg-cyan-500/10 px-2 py-0.5 text-xs font-medium text-brand transition-colors hover:bg-cyan-500/20 disabled:opacity-50';
+// The shared buttons (RSB-70/73), 28 px tall: Approve the one primary action,
+// Reject a bordered secondary that turns to the error tone on hover, Comment
+// the same bordered secondary on every card; more/less a quiet ghost (24 px)
+// under the text.
+const BTN = 'btn btn-secondary btn-sm h-7 hover:text-status-error-text';
+const BTN_PRIMARY = 'btn btn-primary btn-sm h-7';
+const BTN_GHOST = 'btn btn-ghost btn-sm';
+const BTN_SECONDARY = 'btn btn-secondary btn-sm h-7';
 
+/**
+ * An editor's height follows its text: `field-sizing: content` where the
+ * browser has it (it re-sizes as web fonts load, so no last line is ever
+ * clipped), else measured now and again once the fonts are in (the 2 px are
+ * its borders).
+ */
+const SIZES_ITSELF = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content');
+function growToFit(el: HTMLTextAreaElement): void {
+  if (SIZES_ITSELF) return;
+  el.style.height = 'auto';
+  el.style.height = `${el.scrollHeight + 2}px`;
+}
+function fitEditor(el: HTMLTextAreaElement): void {
+  el.focus();
+  growToFit(el);
+  if (!SIZES_ITSELF && typeof document !== 'undefined')
+    void document.fonts?.ready.then(() => growToFit(el));
+}
+
+/** The stage's tone of the shared `.chip` (RSB-18/68). */
 const STAGE_CHIP: Partial<Record<Areq['stage'], string>> = {
-  proposed: 'bg-cyan-500/15 text-cyan-300',
-  approved: 'bg-green-500/15 text-green-300',
-  rejected: 'bg-red-500/15 text-red-300',
+  proposed: 'chip-brand',
+  approved: 'chip-success',
+  rejected: 'chip-error',
 };
 
 /** A click that ended a drag-selection is a selection, not a click. */
@@ -67,6 +115,38 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
   );
   const [busy, setBusy] = createSignal(false);
   const [failure, setFailure] = createSignal<string | undefined>();
+  // The Comment button's composer: the quote it took (null: the whole AREQ).
+  const [draft, setDraft] = createSignal<{ quote: string | null } | undefined>(
+    props.initialCommentDraft ? { quote: props.initialCommentDraft.quote } : undefined,
+  );
+  const [draftText, setDraftText] = createSignal(props.initialCommentDraft?.comment ?? '');
+  const [draftState, setDraftState] = createSignal<'idle' | 'sending' | 'sent'>('idle');
+  const [draftError, setDraftError] = createSignal<string | undefined>();
+  const openComment = () => {
+    const selection = typeof window !== 'undefined' ? window.getSelection() : null;
+    const quote = selection && !selection.isCollapsed ? selection.toString().trim() : '';
+    setDraft({ quote: quote || null });
+    setDraftText('');
+    setDraftState('idle');
+    setDraftError(undefined);
+  };
+  const sendComment = async () => {
+    const send = props.onSendComment;
+    const d = draft();
+    if (!send || !d || draftText().trim() === '') return;
+    setDraftState('sending');
+    setDraftError(undefined);
+    try {
+      await send(a(), areqCommentText({ areq: a(), quote: d.quote, comment: draftText() }));
+      setDraftState('sent');
+      setTimeout(() => setDraft(undefined), 1200);
+    } catch (e) {
+      setDraftState('idle');
+      setDraftError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  const destination = () =>
+    a().conversationId ? 'in the conversation it came from' : 'in a new conversation';
   const paragraphs = () => reflowParagraphs(a().text);
   const excerpt = () => paragraphs().join(' ');
   /** Whether three lines may clamp it (a heuristic: the card's width is not known here). */
@@ -145,7 +225,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
     if (e.key === 'Escape') {
       e.preventDefault();
       cancel();
-    } else if (e.key === 'Enter' && !e.shiftKey) {
+    } else if (e.key === 'Enter' && (!e.shiftKey || field === 'title')) {
+      // A title is one line: Shift+Enter saves it too.
       e.preventDefault();
       void save(field, target.value);
     }
@@ -172,7 +253,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           when={editing() === 'title' && proposed()}
           fallback={
             <h4
-              class={`min-w-0 flex-1 text-[13px] font-medium leading-snug text-heading outline-offset-1 ${editable()}`}
+              class={`min-w-0 flex-1 text-[15px] font-semibold leading-snug text-heading outline-offset-1 ${editable()}`}
               data-areq-field="title"
               data-testid={`areq-title-${key()}`}
               title={proposed() ? 'Click to edit' : undefined}
@@ -182,30 +263,34 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             </h4>
           }
         >
-          <input
-            ref={el => setTimeout(() => el.focus(), 0)}
-            class="min-w-0 flex-1 rounded border border-cyan-500/60 bg-surface-card px-1 py-0.5 text-[13px] font-medium text-heading focus:outline-none"
-            value={a().title}
-            disabled={busy()}
-            data-testid={`areq-title-editor-${key()}`}
-            aria-label="AREQ title"
-            onKeyDown={editKeys('title')}
-            onBlur={blurSave('title')}
-          />
+          {/* An auto-growing one-line editor in the title's own type: a long
+              title wraps instead of scrolling its start out of view (RSB-16).
+              Both editors' negative margins (their padding and border) keep
+              the text where the static text was: the frame grows outward. */}
+          <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+            <textarea
+              ref={el => setTimeout(() => fitEditor(el), 0)}
+              rows={1}
+              class="-mx-[5px] -mt-[3px] w-[calc(100%+10px)] resize-none rounded border border-brand bg-surface-input px-1 py-0.5 text-[15px] font-semibold leading-snug [field-sizing:content] text-heading focus:outline-none"
+              value={a().title}
+              disabled={busy()}
+              data-testid={`areq-title-editor-${key()}`}
+              aria-label="AREQ title"
+              onInput={e => growToFit(e.currentTarget)}
+              onKeyDown={editKeys('title')}
+              onBlur={blurSave('title')}
+            />
+            <p class="text-[11px] text-muted">Enter saves · Esc cancels</p>
+          </div>
         </Show>
         <span
-          class={`flex-none rounded px-1 text-[10px] uppercase tracking-wide ${
-            STAGE_CHIP[a().stage] ?? 'bg-surface-hover text-secondary'
-          }`}
+          class={`chip ${STAGE_CHIP[a().stage] ?? 'chip-neutral'}`}
           data-testid={`areq-stage-${key()}`}
         >
           {stageLabel(a().stage)}
         </span>
         <Show when={a().stuck}>
-          <span
-            class="flex-none rounded bg-red-500/15 px-1 text-[10px] uppercase text-red-400"
-            data-testid={`areq-stuck-${key()}`}
-          >
+          <span class="chip chip-error" data-testid={`areq-stuck-${key()}`}>
             stuck
           </span>
         </Show>
@@ -218,7 +303,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             when={expanded()}
             fallback={
               <p
-                class="line-clamp-3 cursor-pointer text-xs leading-relaxed text-secondary"
+                class="line-clamp-3 cursor-pointer text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary"
                 data-areq-field="text"
                 data-testid={`areq-excerpt-${key()}`}
                 title="Click to expand"
@@ -231,7 +316,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             }
           >
             <div
-              class={`space-y-1.5 text-xs leading-relaxed text-secondary outline-offset-2 ${editable()}`}
+              class={`space-y-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary outline-offset-2 ${editable()}`}
               data-areq-field="text"
               data-testid={`areq-text-${key()}`}
               title={proposed() ? 'Click to edit' : undefined}
@@ -245,37 +330,58 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         }
       >
         <textarea
-          ref={el =>
-            setTimeout(() => {
-              el.focus();
-              el.style.height = `${el.scrollHeight + 2}px`;
-            }, 0)
-          }
-          class="w-full resize-none rounded border border-cyan-500/60 bg-surface-card p-1.5 text-xs leading-relaxed text-heading focus:outline-none"
+          ref={el => setTimeout(() => fitEditor(el), 0)}
+          class="-mx-[7px] -mt-[7px] min-h-24 w-[calc(100%+14px)] resize-none rounded border border-brand bg-surface-input p-1.5 [field-sizing:content] text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
           rows={4}
           value={reflowText(a().text)}
           disabled={busy()}
           data-testid={`areq-editor-${key()}`}
           aria-label="AREQ text"
-          onInput={e => {
-            e.currentTarget.style.height = 'auto';
-            e.currentTarget.style.height = `${e.currentTarget.scrollHeight + 2}px`;
-          }}
+          onInput={e => growToFit(e.currentTarget)}
           onKeyDown={editKeys('text')}
           onBlur={blurSave('text')}
         />
-        <p class="text-[10px] text-muted">Enter saves · Shift+Enter new line · Esc cancels</p>
+        <p class="text-[11px] text-muted">Enter saves · Shift+Enter new line · Esc cancels</p>
+      </Show>
+
+      {/* The one expand control at every width (RSB-14): a labelled ghost
+          button under the text, its label in the text's column, so it never
+          crowds or wraps the footer's actions. */}
+      <Show when={(expanded() || long()) && editing() !== 'text'}>
+        <button
+          type="button"
+          class={`${BTN_GHOST} -ml-2 self-start gap-1`}
+          data-testid={`areq-expand-${key()}`}
+          aria-expanded={expanded()}
+          title={expanded() ? 'Show less' : 'Show the whole text'}
+          onClick={() => setExpanded(v => !v)}
+        >
+          {expanded() ? 'less' : 'more'}
+          <svg
+            class={`h-3.5 w-3.5 transition-transform ${expanded() ? 'rotate-180' : ''}`}
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M19 9l-7 7-7-7"
+            />
+          </svg>
+        </button>
       </Show>
     </>
   );
 
   return (
     <article
-      class="flex min-w-0 flex-col gap-1 rounded-lg border bg-surface-page p-2.5"
-      classList={{
-        'border-cyan-500/40': a().stage === 'proposed',
-        'border-bdr-subtle': a().stage !== 'proposed',
-      }}
+      // A proposed card's border is brand-tinted, so a pending card is spotted
+      // in a column of cards (RSB-14); the others have the neutral one.
+      class={`${SIDEBAR_CARD} flex min-w-0 flex-col gap-1 p-2.5`}
+      classList={{ 'border-brand/60!': a().stage === 'proposed' }}
       data-testid={`areq-card-${key()}`}
       data-stage={a().stage}
     >
@@ -286,9 +392,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         {onComment => (
           <SelectionComment<AreqField>
             describe={describe}
-            destination={
-              a().conversationId ? 'in the conversation it came from' : 'in a new conversation'
-            }
+            destination={destination()}
             onSend={(selection, comment) => onComment()(a(), selection, comment)}
             {...(props.initialComment ? { initial: props.initialComment } : {})}
             class="flex min-w-0 flex-col gap-1"
@@ -313,7 +417,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       </Show>
 
       <Show when={a().stage !== 'proposed'}>
-        <div class="flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-muted">
+        {/* The tag row: 12 px muted (>= 4.5:1), its items apart by "·" as the meta line's. */}
+        <div class="flex flex-wrap gap-x-1.5 gap-y-0.5 text-xs text-muted [&>*+*]:before:mr-1.5 [&>*+*]:before:content-['·']">
           <Show when={ageInStage(a().stageSince, Date.now())}>
             {age => <span>{age()} in stage</span>}
           </Show>
@@ -351,7 +456,9 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         </div>
       </Show>
 
-      <Show when={failure()}>{message => <p class="text-[11px] text-red-400">{message()}</p>}</Show>
+      <Show when={failure()}>
+        {message => <p class="text-[11px] text-status-error-text">{message()}</p>}
+      </Show>
 
       <footer
         ref={el => (actions = el)}
@@ -359,7 +466,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         onMouseDown={e => {
           if (editing()) e.preventDefault();
         }}
-        class="mt-0.5 flex flex-wrap items-center gap-1.5"
+        // mt-auto: the footers of the cards in a grid row line up (RSB-14).
+        class="mt-auto flex flex-wrap items-center gap-1.5 pt-1"
       >
         <Show when={proposed()}>
           <button
@@ -381,30 +489,45 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             Reject
           </button>
         </Show>
-        <Show when={a().conversationId}>
-          {conversation => (
-            <button
-              type="button"
-              class="text-[11px] text-brand hover:underline"
-              data-testid={`areq-conversation-${key()}`}
-              onClick={() => props.onOpenConversation?.(conversation())}
-            >
-              conversation
-            </button>
-          )}
-        </Show>
-        <Show when={expanded() || long()}>
+        <Show when={props.onSendComment}>
+          {/* One style on every card: the bordered secondary (RSB-70). */}
           <button
             type="button"
-            class="ml-auto text-[11px] text-muted hover:text-heading"
-            data-testid={`areq-expand-${key()}`}
-            aria-expanded={expanded()}
-            onClick={() => setExpanded(v => !v)}
+            class={BTN_SECONDARY}
+            data-testid={`areq-comment-${key()}`}
+            title={`Comment to the Manager ${destination()}: on the selected text, or on the whole AREQ`}
+            // Keep the selection: a mouse-down on a button would clear it first.
+            onMouseDown={e => e.preventDefault()}
+            onClick={openComment}
           >
-            {expanded() ? 'less ▴' : 'more ▾'}
+            Comment
           </button>
         </Show>
       </footer>
+
+      <Show when={draft()}>
+        {d => (
+          <div
+            // The popover's surface and paddings, docked in the card (RSB-23).
+            class="mt-1 rounded-lg border border-bdr-popup bg-surface-popup p-2.5 text-xs"
+            data-testid={`areq-comment-composer-${key()}`}
+          >
+            <CommentComposer
+              quote={d().quote}
+              whole="the whole AREQ"
+              destination={destination()}
+              value={draftText()}
+              onInput={setDraftText}
+              sending={draftState() === 'sending'}
+              sent={draftState() === 'sent'}
+              error={draftError()}
+              onCancel={() => setDraft(undefined)}
+              onSend={() => void sendComment()}
+              testId={part => `areq-comment-${part}-${key()}`}
+            />
+          </div>
+        )}
+      </Show>
     </article>
   );
 }

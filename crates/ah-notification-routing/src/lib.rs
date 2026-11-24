@@ -45,6 +45,8 @@ pub mod fan_out_parent;
 pub mod handlers;
 pub mod model;
 pub mod person_answer;
+pub(crate) mod postgres_inbox;
+pub mod postgres_routes;
 pub mod publish_await;
 pub mod queue_forward;
 pub mod reaper;

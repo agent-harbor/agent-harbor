@@ -267,6 +267,28 @@ pub struct CaptureSessionRequest {
     /// scheduler's (`MAS-AREQ4`).
     #[serde(default)]
     pub deferral_age_ms: Option<u64>,
+    /// The strategy that orders the scored selection of an unnamed choice
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1): `balanced`
+    /// (the default, which an absent field and `auto` mean), `highest-limit`
+    /// or `round-robin`. A name this host does not serve is refused
+    /// ([`CaptureSessionError::UnknownStrategy`]). Steps 1 to 3 (a named
+    /// account, the affinity record, the device's hint) come before any
+    /// strategy and ignore it.
+    #[serde(default)]
+    pub selection_strategy: Option<String>,
+}
+
+impl CaptureSessionRequest {
+    /// The strategy this request names, `balanced` when it names none.
+    /// Validated by [`CaptureSessions::parse_request`], so a request that got
+    /// past it never fails here; an unknown name reads as the default for a
+    /// request built without it.
+    pub fn strategy(&self) -> ah_domain_types::AccountStrategy {
+        self.selection_strategy
+            .as_deref()
+            .and_then(|name| ah_domain_types::AccountStrategy::parse(name).ok())
+            .unwrap_or(ah_domain_types::AccountStrategy::Balanced)
+    }
 }
 
 /// An agent conversation id in its canonical spelling (a lowercase,
@@ -368,6 +390,14 @@ pub enum CaptureSessionError {
     /// The caller's own session expired or was evicted; open a new one.
     #[error("capture session expired or was evicted; open a new capture session")]
     Expired,
+    /// The request names a selection strategy this host does not serve
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1); the
+    /// message lists the names it serves.
+    #[error(
+        "unknown selection strategy {0:?}; this proxy host serves: balanced, highest-limit, \
+         round-robin (auto is the alias of balanced)"
+    )]
+    UnknownStrategy(String),
     /// The session log cannot be written or read.
     #[error("capture-session log is unavailable")]
     Storage(#[source] std::io::Error),
@@ -378,6 +408,7 @@ impl CaptureSessionError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidRequest(_) => "remote_proxy_invalid_capture_session_request",
+            Self::UnknownStrategy(_) => "remote_proxy_unknown_strategy",
             Self::Rejected => "remote_proxy_capture_session_rejected",
             Self::Expired => "remote_proxy_capture_session_expired",
             Self::Storage(_) => "remote_proxy_capture_log_unavailable",
@@ -1106,6 +1137,58 @@ impl CaptureSessions {
         bindings
     }
 
+    /// Every live session at `now` as ((its agent, its bound account), the
+    /// reason it was bound for): what the limit-event cause reads at the
+    /// instant an account enters a limit (OBS-AREQ17). `None` for a session
+    /// whose record carries no reason.
+    pub fn live_reasons(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Vec<(
+        (AgentSoftware, String),
+        Option<super::selection::SelectionReason>,
+    )> {
+        self.lock()
+            .values()
+            .filter_map(|session| {
+                let account =
+                    session.live_account_at(now, super::selection::LIVE_SESSION_WINDOW)?;
+                Some(((session.agent, account), session.binding().reason))
+            })
+            .collect()
+    }
+
+    /// When each account was last used by a session of this proxy host: the
+    /// latest `last_used` of the open sessions bound to it (the
+    /// `round-robin` strategy's "least recently used first",
+    /// `specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1). An account
+    /// no open session is bound to is absent.
+    pub fn last_used_by_account(&self) -> HashMap<String, DateTime<Utc>> {
+        let mut used: HashMap<String, DateTime<Utc>> = HashMap::new();
+        for session in self.lock().values().filter(|session| !session.is_closed()) {
+            let Some(account) = session.binding().account else {
+                continue;
+            };
+            let at = session.last_used();
+            used.entry(account)
+                .and_modify(|latest| *latest = (*latest).max(at))
+                .or_insert(at);
+        }
+        used
+    }
+
+    /// The open capture session `id`, by the id alone: for the operator's
+    /// account switch, which the hub forwards (the device is not the caller,
+    /// so [`Self::bind`]'s device check does not apply; the hub authorized the
+    /// caller). Only a session this process holds in memory is found: one
+    /// issued before a restart is reloaded when its device's next request
+    /// binds it. `None` for an unknown, closed or expired session.
+    pub fn open_session(&self, id: &str) -> Option<Arc<CaptureSession>> {
+        let id = uuid::Uuid::parse_str(id).ok()?.hyphenated().to_string();
+        let session = self.lock().get(&id).cloned()?;
+        (!session.is_closed() && !session.is_expired_at(Utc::now())).then_some(session)
+    }
+
     /// The live load of `agent`'s accounts at `now`: the open sessions of
     /// every device bound to each account and used within
     /// [`super::selection::LIVE_SESSION_WINDOW`]. A session reloaded after a
@@ -1130,6 +1213,28 @@ impl CaptureSessions {
             bound.iter().map(|(account, used)| (account.as_str(), *used)),
             now,
         )
+    }
+
+    /// Whether `agent`'s AH session `ah_session_id` has a capture session
+    /// live on `account` at `now` (open, bound to it and used within
+    /// [`super::selection::LIVE_SESSION_WINDOW`]): a reopening of that AH
+    /// session continues a session already counted in the account's live
+    /// load, so it is no new binding. Only sessions this process holds in
+    /// memory are seen, as for [`Self::live_counts`].
+    pub fn is_live_on(
+        &self,
+        agent: AgentSoftware,
+        ah_session_id: &str,
+        account: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.lock().values().any(|session| {
+            session.agent == agent
+                && session.ah_session_id() == ah_session_id
+                && session
+                    .live_account_at(now, super::selection::LIVE_SESSION_WINDOW)
+                    .is_some_and(|live| live == account)
+        })
     }
 
     /// The account the proxy last bound `agent`'s AH session `ah_session_id`
@@ -1278,6 +1383,16 @@ impl CaptureSessions {
         check_ah_session_id(&request.ah_session_id)?;
         if request.agent.parse::<AgentSoftware>().is_err() {
             return Err(CaptureSessionError::InvalidRequest("unknown agent"));
+        }
+        // ASTR-AREQ1: a strategy is named from the set this host serves
+        // (`auto` is the default's alias); anything else is refused with the
+        // served names, before any account is chosen.
+        if let Some(name) = &request.selection_strategy {
+            ah_domain_types::AccountStrategy::parse(name).map_err(|unknown| {
+                // The name is the caller's bytes: bounded before it is
+                // echoed in the refusal.
+                CaptureSessionError::UnknownStrategy(unknown.name.chars().take(64).collect())
+            })?;
         }
         // Each refusal names its field and the form it takes: the message
         // reaches the operator whose launch was refused (the client repeats
@@ -2974,5 +3089,46 @@ mod tests {
             "ah_session_id": "s", "agent": "claude", "associated_account": "../x"
         });
         assert!(CaptureSessions::parse_request(hint.to_string().as_bytes()).is_err());
+    }
+
+    /// EWS9 (`#mas-admission` § Every binding path): the continuing affinity
+    /// that `rank_candidates` honours above the fail-safe cap is decided by
+    /// [`CaptureSessions::is_live_on`], so it holds only for a capture session
+    /// of the same agent and AH session id that is open, bound to that
+    /// account and used within the live window. Anything wider would let an
+    /// opening start a new session above the cap as a "continuation".
+    #[test]
+    fn only_a_session_live_on_its_account_is_a_continuation() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let owner = device("device-a", "aa");
+        let now = Utc::now();
+        // No capture session of the AH session yet: no continuation.
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", now));
+        let session = sessions
+            .issue_at(
+                &owner,
+                &request(None),
+                "alpha",
+                SelectionReason::Policy,
+                now,
+            )
+            .expect("issue");
+        assert!(sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", now));
+        // Another account, another AH session id, another agent: none.
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "beta", now));
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-other", "alpha", now));
+        assert!(!sessions.is_live_on(AgentSoftware::Codex, "01J-test", "alpha", now));
+        // Idle past the live window, as for the live load: no longer live.
+        let later = now + chrono::Duration::minutes(31);
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", later));
+        // Switched away: live on its new account only.
+        session.rebind("beta", SelectionReason::Switched);
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", now));
+        assert!(sessions.is_live_on(AgentSoftware::Claude, "01J-test", "beta", now));
+        // Closed: its slot is free, so a reopening is a new binding.
+        session.close("test", now);
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "beta", now));
     }
 }

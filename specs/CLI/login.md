@@ -226,9 +226,17 @@ hub form takes `--server`, `--device-name` and `--json`; it refuses
 `--server` must be the hub's raw `https://` URL (there is no catalog entry
 yet). Plain `http://` is accepted only to a loopback host (an SSH tunnel), so
 the token that mints the owner's key never crosses a network in clear text. A
-token that carries a `_fp_<sha256>` TLS pin is refused with a message until
-`ah` can verify the pin (One-Click-Cloud-Launchers.md M2); ignoring the pin
-would silently accept any certificate.
+token that carries a `_fp_<sha256>` TLS pin (a hub using its internal CA,
+One-Click-Cloud-Launchers.md § "Mode 2") is redeemed over a connection that is
+verified against that pin and nothing else, so no certificate vouched for only
+by the system's roots receives the token. The chain the server presents must
+contain a certificate whose SHA-256 SPKI fingerprint is the pinned value, and
+the server's certificate must validate against it for the host or IP address
+given in `--server` (name or `iPAddress` SAN, validity, signature). Otherwise
+the handshake fails before any HTTP request, the command exits non-zero with a
+message naming the pin, the token stays unconsumed and nothing is written on
+the workstation. A malformed pin is refused the same way. Over the loopback
+`http://` form there is no handshake and so nothing to pin.
 
 The command, in order:
 
@@ -239,7 +247,11 @@ The command, in order:
    `0700`), first, because from then on the key exists nowhere else;
 3. writes `[servers.<name>]` (`auth_mode = "api_key"`, `api_key_file` naming that
    file) to the user configuration. `<name>` is the hub's host, with `-<port>`
-   appended for a non-default port;
+   appended for a non-default port. For a pinned token the verified root CA
+   certificate is stored first in `<config dir>/certs/<name>.crt` (`0600`,
+   directory `0700`) and the entry also carries `ca_cert_file` naming it, which
+   every later `ah` and daemon REST connection to that server trusts in
+   addition to the system roots;
 4. stores the session in the session store, like an API-key login, and never
    stores the API key there;
 5. signals the per-user daemon to reconcile the fleet, which self-enrolls this
@@ -365,6 +377,25 @@ enrollment whose self-enrollment failed, for one). The text form prints the
 same fields as `connection=`, `dialed=`, `connecting-since=` with `attempt=`,
 `identity-not-after=` with `identity-expired=`, and `(daemon offline)` or
 `(no live status; its daemon is not running it)`.
+
+A host whose configuration declares a vault join (`[servers.<name>]
+join_vault = true`, [Self-Hosted-Fleet.md §3.2.2](../Self-Hosted-Fleet.md#322-declared-vault-device-enrollment-through-the-per-user-daemon))
+also gets the join's state from its status record (`vault/join-status.json`,
+written by the per-user daemon, read without it). The text form adds a line
+`vault join (<name>, <url>): …`: `waiting for approval`, `joined the vault
+<FP> as device <id>` or `error: <reason>`, and while a request waits its
+fingerprint (`XXXX:XXXX:XXXX:XXXX`) and word phrase, when it was posted and
+when the server drops it, and the command to run on a trusted device,
+`ah credentials device approve <FP>`. With `--json`, the object of the row
+whose `remote_server` is that server carries it as `vault_join` (`state`,
+`server`, `catalog_name`, `updated_at_ms`, `request` with `device_id`,
+`device_name`, `fingerprint`, `fingerprint_phrase`, `posted_at_ms` and
+`expires_at_ms`, `pinned_vault_fingerprint`, `device_id`,
+`vault_fingerprint`, `moved_aside`, `pulled`, `last_error`, and
+`approve_command` while a request waits). When no row is for that server (no
+session yet, or remote tasks off), the array gets an element of its own,
+`{"kind": "vault_join", "remote_server": <url>, "vault_join": {…}}`, unless a
+`<NAME>` filter is given. Nothing in it is secret.
 
 The operator forms (the unattended form, `pause`, `resume`, `set-default`,
 `reload`, `service`, `ah logout --enrollment`) are gated by the

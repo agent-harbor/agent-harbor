@@ -110,7 +110,6 @@ agent-harbor/
 ├─ python-libs/
 │  └─ agent-harbor-sdk/          # Python SDK published to PyPI
 ├─ packaging/                    # Build/packaging assets (see dedicated section below)
-│  ├─ appimage/                  # AppImage definitions
 │  ├─ devcontainers/             # Reusable devcontainer base images (SC28)
 │  │  ├─ nixos-base/             # NixOS-based devcontainer base
 │  │  ├─ ubuntu-base/            # Ubuntu-based devcontainer base
@@ -134,7 +133,7 @@ agent-harbor/
 │  ├─ packer/                    # Packer templates (alpine-zfs, ubuntu-zfs)
 │  ├─ slack/                     # Slack-app manifest
 │  └─ vm/cloud-config/           # cloud-init templates
-├─ install/                      # Install scripts (install.sh, install-native.sh, install-nix.sh, lib/)
+├─ install/                      # Install scripts: posix-entry.sh, install.sh, install-native.sh and lib/ (Linux and macOS, served at /); install.ps1 (Windows, served at /windows)
 ├─ nix/                          # Nix packaging definitions
 │  ├─ ah-linux-nixos-base.nix    # Base NixOS module
 │  ├─ darwin-module.nix
@@ -465,16 +464,17 @@ Privilege and egress brokers (cross-platform):
 
 Production artifacts produced from this workspace:
 
-- **Native CLI/daemon installs** — `packaging/nfpm/*.yaml` produces `.deb` / `.rpm` packages (`agent-harbor`, `agent-harbor-cli`, `agent-harbor-fs`, `agent-harbor-ai-tools`). `packaging/homebrew/agent-harbor.rb{,.cask}` provides the Homebrew formula. `packaging/portable/ah-launcher` is the portable launcher. `install/install*.sh` covers script-based installs. `packaging/macos/com.agent-harbor.*.plist` are the launchd units for the production daemon. `packaging/systemd/` ships the Linux units. `packaging/linux/postinstall.sh` is the .deb/.rpm post-install hook.
-- **Electron GUI** — `electron-app/` builds via `electron-builder.yml` to `.dmg`/`.pkg` (macOS), NSIS/MSI (Windows), and `.deb`/`.rpm`/AppImage (Linux). Each bundle embeds the CLI tools (`cli/`) and the `ah-lib/` standard library as extra resources; the WebUI is served by the daemon that the bundled CLI starts.
+- **Native CLI/daemon installs** — `packaging/nfpm/*.yaml` produces the `.deb`, `.rpm`, `.apk` and Arch packages: `agent-harbor` (the CLI and the Electron app) and its components `agent-harbor-fs` and `agent-harbor-ai-tools`. `packaging/homebrew/agent-harbor.rb.cask` is the Homebrew cask; the CLI-only formula is retired. `packaging/portable/ah-launcher` is the portable launcher. `install/` holds the script-based installers: the POSIX bundle's sources for Linux and macOS (`posix-entry.sh`, `install.sh`, `install-native.sh`, `lib/common.sh`), and `install.ps1` for Windows. <!-- IS-M11 RL1, approved by Zahary Karadjov on 2026-11-23 (bpp-answers-2026-11-23.md Part 6). --> `packaging/macos/com.agent-harbor.*.plist` are the launchd units for the production daemon. `packaging/systemd/` ships the Linux units. `packaging/linux/postinstall.sh` is the .deb/.rpm post-install hook.
+- **Electron GUI** — `electron-app/` builds via `electron-builder.yml` to `.dmg`/`.pkg` (macOS), NSIS/MSI (Windows), and the AppImage (Linux; the Linux `.deb`/`.rpm`/`.apk`/Arch packages are nFPM's `agent-harbor`). Each bundle embeds the CLI tools (`cli/`) and the `ah-lib/` standard library as extra resources; the WebUI is served by the daemon that the bundled CLI starts.
 - **macOS host app** — `apps/macos/AgentHarbor/` (Xcode project generated from `project.yml` by XcodeGen) builds a SwiftUI host app under `packaging/dmg/` (.dmg layout). The host app embeds `PlugIns/AgentHarborFSKitExtension.appex/` built from `adapters/macos/xcode/AgentHarborFSKitExtension/` and statically links `agentharborfs-fskit-unified`.
 - **AgentHarborFS daemon + helpers** — `agentharborfs-daemon`, `agentharborfs-fuse`, `agentharborfs-fskit-host`, `agentharborfs-winfsp-host`, `ah-fs-snapshots-daemon` are packaged alongside the CLI install.
 - **SC27 cloud-VM base images** — `packaging/sc27-base-images/{nixos,ubuntu}/` produce Tart vmpackages and OCI image families. The Ubuntu build (`Dockerfile`, `Makefile`, systemd units `agentharborfs-daemon.service`, `ah-bootstrap-from-carrier.service`, `ah-server-enrollment-agent.service`) is the source of the base images consumed by `ah-cloud-bootstrap` (BI1) and validated by `ah-image-credential-guard` (BI4). The NixOS variant is driven from `nix/sc27-base-images.nix`.
 - **SC28 devcontainer base images** — `packaging/devcontainers/{nixos-base,ubuntu-base,nix-on-ubuntu-base,agents-base}/` produce reusable devcontainer images. Each ships its own `vm-recipe.toml`. The `agents-base` image adds AH-specific hooks under `hooks/` (`ah-emit-session-moment.sh`, `claude/`, `codex/`). Flake outputs in `nix/sc28-devcontainer-images.nix`.
-- **AppImage** — `packaging/appimage/` for portable Linux distribution.
+- **AppImage** — the Linux AppImage is the Electron app's (see the Electron GUI bullet above); nothing in `packaging/` builds an AppImage. The CLI AppImage activation channel and its tests were retired on 2026-11-18.
 - **NixOS modules** — `nix/nixos-modules/` exposes reusable modules (vm-recipes, test isolation, …) via the flake.
 - **Emacs package** — `packaging/melpa/` for MELPA submission; `ide-plugins/emacs/` contains the package source, published to the `agent-harbor/agent-harbor.el` mirror that the recipe points at (see `ide-plugins/mirrors/`).
-- **Docker** — `packaging/docker/` and `deploy/docker/` for production container images; `deploy/{helm,kubernetes}` for orchestrated deployments; `deploy/postgres/` for the production DB.
+- **Deployment** — `deploy/docker/` (the PostgreSQL compose file) and `deploy/kubernetes/` for the production DB; `deploy/postgres/` for its configuration. `deploy/helm/agent-harbor` is unpublished and does not run ([Packaging.md § Discontinued: the Docker image](Packaging.md#discontinued-the-docker-image)).
+  <!-- Amended for the end-user Docker image discontinuation (D1–D3), approved by Zahary Karadjov, 2026-11-21. -->
 
 ### Test harnesses and fixtures
 
@@ -503,7 +503,7 @@ Production artifacts produced from this workspace:
 - **Sandbox / enforcement**: `tests/cgroup-enforcement`, `tests/container-enforcement`, `tests/debugging-enforcement`, `tests/network-enforcement`, `tests/overlay-enforcement`, `tests/vm-enforcement`, `tests/sandbox-integration`.
 - **Anti-halting**: `tests/anti-halting-v1-acceptance/` (M37 v1 acceptance), `tests/agent-matrix/{sandbox-modes,stuck-commands}` (M34), `tests/stuck-binaries/`.
 - **Shim / hooks E2E**: `tests/e2e-shim-{a,b}`, `tests/e2e-call-real-shim`, `tests/e2e-auto-propagation-shim`, `tests/e2e-stackable-hooks{,-b}`.
-- **Packaging / install**: `tests/appimage-linux-upgrade`, `tests/native-linux-package-upgrade`, `tests/nix-{darwin-switch,home-manager-switch,install-test,nixos-system-switch}`, `tests/portable-linux-upgrade`, `tests/package-activation-gate`, `tests/package-release-gate`, `tests/package-test-log-hygiene`.
+- **Packaging / install**: `tests/native-linux-package-upgrade`, `tests/nix-{darwin-switch,home-manager-switch,install-test,nixos-system-switch}`, `tests/portable-linux-upgrade`, `tests/package-activation-gate`, `tests/package-release-gate`, `tests/package-test-log-hygiene`.
 - **Prepared-guest gating**: `tests/prepared-docker-guests`, `tests/prepared-incus-guests`, `tests/prepared-guest-capabilities`, `tests/prepared-guest-leases`.
 - **Capture / replay**: `tests/mitmproxy_local_capture/` (Python-based mitmproxy capture rig).
 - **Voice fixtures**: `tests/fixtures/voice/`.

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """The Manager-name pool checker (check_name_pool.py,
 manager_name_pool_meets_the_bar) on synthetic name-selection.md and
-Voice-Channel.md texts, and the mutations it must reject.
+Voice-Activation.md texts, and the mutations it must reject.
 
     python3 -m unittest discover -s PoC/voice-mode/wake-and-voice-id/tests
 
@@ -80,7 +80,7 @@ SPEC_TABLE = """\
 
 
 def spec(size_sentence="The admitted pool holds 2 names (2026-11-04).", table=SPEC_TABLE):
-    """A synthetic Voice-Channel.md: the pool-size sentence and the pool
+    """A synthetic Voice-Activation.md: the pool-size sentence and the pool
     table, as "The suggestion pool" states them."""
     return f"{size_sentence}\n\n{table}\n"
 
@@ -192,11 +192,11 @@ class CheckNamePool(unittest.TestCase):
 
     def test_a_pool_size_that_disagrees_with_the_spec_fails(self):
         failures = run(CANDIDATES + POOL, spec("The admitted pool holds 3 names (2026-11-04)."))
-        self.assertEqual(failures, ["specs/Voice-Channel.md says 3 names, the pool has 2"])
+        self.assertEqual(failures, ["specs/Voice-Activation.md says 3 names, the pool has 2"])
 
     def test_a_spec_that_states_no_pool_size_fails(self):
         failures = run(CANDIDATES + POOL, spec("The admitted pool holds many names."))
-        self.assertEqual(failures, ["specs/Voice-Channel.md does not state the pool size"])
+        self.assertEqual(failures, ["specs/Voice-Activation.md does not state the pool size"])
 
     def test_a_missing_pool_table_fails(self):
         failures = run(CANDIDATES, spec("The admitted pool holds 0 names."))
@@ -226,7 +226,7 @@ class CheckNamePool(unittest.TestCase):
 
     def test_a_spec_without_a_pool_table_fails(self):
         failures = run(CANDIDATES + POOL, spec(table=""))
-        self.assertEqual(failures, ["specs/Voice-Channel.md has no pool table "
+        self.assertEqual(failures, ["specs/Voice-Activation.md has no pool table "
                                     "(Category, Name, Detected, Heard, Real speech)"])
 
     def test_a_name_missing_from_the_spec_table_fails(self):

@@ -1,42 +1,33 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# nfpm configuration for agent-harbor (unified package)
+# nfpm configuration for agent-harbor, the one Agent Harbor package (BPP-M2p)
 #
-# M2: CLI and GUI are merged into a single package. Browser-use and computer-use
-# depend on Electron and Playwright, making the CLI-only package insufficient for
-# full functionality. This unified package includes all CLI binaries, the Electron
-# app, ah-lib standard library, and declares Electron as a dependency.
-#
-# This produces lightweight deb/rpm/archlinux/apk packages from portable binaries.
-# Core binaries (ah, agentharborfs-fuse, agentharborfs-daemon, ah-fs-snapshots-daemon)
-# are packaged as portable Linux payloads for maximum portability across Linux
-# distributions.
-#
-# M20: This package now depends on agent-harbor-ai-tools for AI coding assistants.
-# AI tools (codex, codex-acp, claude-code-acp) are no longer bundled directly.
+# Agent Harbor is one package on every platform: the CLI core and the Electron
+# app together (specs/Packaging.md § Package Hierarchy, PKG-AREQ10). Browser
+# automation runs in the Electron app's automation host, so a CLI-only
+# package could not run the CLI's core workflows; the CLI-only
+# agent-harbor-cli is retired. This package depends on its two components at
+# its own version instead of carrying their files, so no path has two owners:
+#   agent-harbor-fs        - AgentHarborFS (agentharborfs-fuse, -daemon, the interpose shim)
+#   agent-harbor-ai-tools  - codex, codex-acp, claude-code-acp
 #
 # Contents:
 #   /usr/bin/ah                        - Stable launcher for activated payload
 #   /usr/bin/ah-fs-snapshots-daemon    - Stable launcher for activated payload
 #   /usr/bin/llm-api-proxy             - Stable launcher for activated payload
 #   /usr/bin/oq                        - Stable launcher for activated payload
-#   /usr/bin/agentharborfs-fuse              - Stable launcher for activated payload
-#   /usr/bin/agentharborfs-daemon            - Stable launcher for activated payload
 #   /usr/lib/agent-harbor/pkg/${VERSION}/bin/
 #                                        Versioned package-source binaries
-#   /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentharborfs_interpose_shim.so
-#                                        AgentHarborFS interpose LD_PRELOAD shim
 #   /usr/lib/agent-harbor/pkg/${VERSION}/lib/appium/
 #                                        Bundled Appium Node.js payload
 #   /usr/lib/agent-harbor/pkg/${VERSION}/share/agent-harbor/ah-lib/
 #                                        Standard library (review agents, skills, prompts)
 #   /usr/lib/agent-harbor/pkg/${VERSION}/opt/agent-harbor/electron/
-#                                        Electron app (when ELECTRON_DIR is set)
-#
-# Dependencies (installed automatically):
-#   agent-harbor-ai-tools              - AI coding assistants (codex, codex-acp, claude-code-acp)
-#   electron                           - Browser automation host and desktop GUI
+#                                        The Electron app (electron-builder's linux-unpacked)
+#   /usr/bin/agent-harbor-gui           - Stable launcher of the activated app
+#   /usr/share/applications/agent-harbor.desktop, /usr/share/icons/hicolor/*/apps/agent-harbor.png
+#                                        The desktop entry and its icons
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor.yaml -p deb -t dist/
@@ -53,93 +44,233 @@ release: 1
 epoch: 0
 maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
 description: |
-  Agent Harbor - Unified AI Agent Runtime Suite
+  Agent Harbor - AI agent runtime and desktop app
 
-  Includes the ah CLI, AgentHarborFS filesystem components, snapshot daemon,
-  Electron desktop app, and ah-lib standard library. Browser-use and
-  computer-use features depend on Electron and Playwright.
-  Depends on agent-harbor-ai-tools for AI coding assistants
-  (codex, codex-acp, claude-code-acp).
+  The ah CLI, the snapshot daemon, the Electron desktop app (which also hosts
+  browser automation) and the ah-lib standard library. Depends on
+  agent-harbor-fs for AgentHarborFS and agent-harbor-ai-tools for the AI
+  coding assistants (codex, codex-acp, claude-code-acp).
 vendor: 'Schelling Point Labs Inc'
 homepage: 'https://github.com/agent-harbor/agent-harbor-public'
 license: 'AGPL-3.0-only'
 section: 'devel'
 priority: 'optional'
 
-# Runtime dependencies
-# M2: Electron is now a hard dependency (browser-use and computer-use require it)
-# M3: Computer-use hard dependencies added (sway, at-spi2, ffmpeg, grim, tesseract, nodejs)
-# M3.b: Appium is bundled as versioned Node.js package data; grim is a system dep.
-# M20: agent-harbor-ai-tools provides AI coding assistants
-# M21: tmux is required for session management
-# Browser-use: Chromium is a hard dependency. Automation itself runs in the
-# bundled Electron host (below), but interactive LOGIN surfaces must run in a
-# real system browser — OAuth/bank providers block embedded frameworks
-# (Electron/CEF/WebView; e.g. Google rejects Electron at accounts.google.com),
-# per Session-Acquisition / Interactive-Login-Requests. A system `chromium`
-# package is the portable, distro-native way to guarantee that browser exists in
-# headless guests/executors. Debian/Alpine/RPM/Arch all ship a `chromium` package.
+# Runtime dependencies, in the three tiers of specs/Packaging.md § System
+# Dependencies (BPP-M2p, PKG-AREQ10; approved by Zahary Karadjov, 2026-11-21):
+#
+# - Hard: tmux, the component packages agent-harbor-fs (which brings fuse3)
+#   and agent-harbor-ai-tools at this package's own version, and the
+#   libraries the bundled Electron executable links. Those are link-time
+#   dependencies (the NEEDED entries of opt/agent-harbor/electron/
+#   agent-harbor-gui), so the automation host cannot start without them even
+#   on a host with no display. Electron itself is bundled, not a dependency.
+# - Soft (`recommends:`): the desktop-automation stack (sway, wtype,
+#   at-spi2-core, dbus, grim, wf-recorder, ffmpeg, tesseract), nodejs and a
+#   system chromium, plus the GUI's desktop integration. APT and DNF install
+#   them by default; `--no-install-recommends` /
+#   `install_weak_deps=False` leaves them out on a headless host. A system
+#   chromium is soft: Electron is the default browser, and on Ubuntu 24.04 the
+#   name resolves to the snap transitional package, which pulls in snapd.
+# - Arch: nFPM writes no `optdepends`, so the desktop-automation stack, nodejs
+#   and chromium are hard there (archlinux override).
+# - apk: no Electron library and no desktop stack. The bundled Electron is a
+#   glibc build and cannot run on musl.
+#
+# The component relations carry the exact version (`= ${VERSION}-1`; nFPM
+# writes `release: 1` below, and the apk spells the release `-r1`), so
+# agent-harbor and its components always move together and no relation
+# between Agent Harbor's packages is unversioned.
+#
+# The default list is the Debian one; rpm, Arch and apk replace it whole.
+# Debian names carry the `t64` alternative, the 64-bit time_t renames of
+# Ubuntu 24.04 and Debian 13 (https://wiki.debian.org/ReleaseGoals/64bit-time).
 depends:
-  - fuse3
-  - agent-harbor-ai-tools
   - tmux
-  - nodejs
-  # M3: Computer-use hard dependencies
-  - sway
-  - dbus
-  - at-spi2-core
-  - ffmpeg
-  - grim
-  - tesseract-ocr
-  # Browser-use hard dependency
-  - chromium
-
-# Package names are not uniform across distributions. Keep the Debian/Alpine
-# names above as the default and replace the complete dependency set for RPM
-# and Arch packages where FFmpeg and Tesseract use different names.
-overrides:
-  rpm:
-    depends:
-      - fuse3
-      - agent-harbor-ai-tools
-      - tmux
-      - nodejs
-      - sway
-      - dbus-tools
-      - at-spi2-core
-      - ffmpeg-free
-      - grim
-      - tesseract
-      - chromium
-  archlinux:
-    depends:
-      - fuse3
-      - agent-harbor-ai-tools
-      - tmux
-      - nodejs
-      - sway
-      - dbus
-      - at-spi2-core
-      - ffmpeg
-      - grim
-      - tesseract
-      - chromium
-
-# Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
-# M3: GUI testing tools (xvfb, wf-recorder) and alternative tools are soft deps
-# zellij is an alternative terminal multiplexer to tmux
-# Electron GUI-related deps from the former agent-harbor-gui package
-recommends:
-  - zellij
-  - xvfb
-  - wf-recorder
-  - libgtk-3-0
-  - libnotify4
+  - agent-harbor-fs (= ${VERSION}-1)
+  - agent-harbor-ai-tools (= ${VERSION}-1)
+  - libglib2.0-0t64 | libglib2.0-0
   - libnss3
-  - libxtst6
+  - libnspr4
+  - libdbus-1-3
+  - libatk1.0-0t64 | libatk1.0-0
+  - libatk-bridge2.0-0t64 | libatk-bridge2.0-0
+  - libatspi2.0-0t64 | libatspi2.0-0
+  - libcups2t64 | libcups2
+  - libdrm2
+  - libgbm1
+  - libgtk-3-0t64 | libgtk-3-0
+  - libpango-1.0-0
+  - libcairo2
+  - libx11-6
+  - libxcb1
+  - libxcomposite1
+  - libxdamage1
+  - libxext6
+  - libxfixes3
+  - libxrandr2
+  - libxkbcommon0
+  - libexpat1
+  - libudev1
+  - libasound2t64 | libasound2
+
+recommends:
+  - sway
+  - wtype
+  - at-spi2-core
+  - dbus
+  - grim
+  - wf-recorder
+  - ffmpeg
+  - tesseract-ocr
+  - nodejs
+  - chromium
   - xdg-utils
   - libsecret-1-0
+  - libnotify4
   - libappindicator3-1
+  - zellij
+  - xvfb
+
+# Relations with other packages (specs/Packaging.md § Linux Package
+# Repositories):
+#
+# - oq: the apk and Arch packages conflict with the distributions' unrelated
+#   `oq` package (a jq wrapper for YAML/XML), which also owns /usr/bin/oq, so
+#   the package manager names the clash instead of failing on a file both own
+#   (operator decision 2026-11-19, specs/Packaging.md § Package Components;
+#   tests/nfpm_oq_conflict_test.py). nfpm's apk packager does not write
+#   `conflicts:`, so the apk states each conflict as the negated dependency
+#   `!name` (https://wiki.alpinelinux.org/wiki/Apk_spec). deb and rpm leave
+#   it to the file-ownership check: on 2026-11-17 no Debian or Ubuntu package
+#   shipped a file named `oq`, and Fedora had no package named `oq`.
+# - agent-harbor-cli, the retired CLI-only package (PKG-AREQ10), keeps
+#   IS-M9's plain conflict (and the .deb's Replaces), so that a development
+#   machine that still has it can switch. The switch removes it.
+# - agent-harbor-gui, electron-builder's package name before 2026-04-24,
+#   owned /usr/bin/agent-harbor-gui: Conflicts and Replaces in the .deb, an
+#   RPM Obsoletes (what nFPM writes for `replaces:`), Arch conflicts and
+#   replaces, and `!agent-harbor-gui` in the apk.
+# - agent-harbor-fs takes its five files back from a pre-BPP-M2p
+#   agent-harbor; that relation is declared on agent-harbor-fs.
+#
+# Never an RPM Obsoletes or an Arch `replaces` on agent-harbor-cli: either
+# would remove it on a plain `dnf upgrade` or `pacman -Syu`, running its
+# final-removal preremove.
+overrides:
+  deb:
+    conflicts:
+      - agent-harbor-cli
+      - agent-harbor-gui
+    replaces:
+      - agent-harbor-cli
+      - agent-harbor-gui
+  rpm:
+    conflicts:
+      - agent-harbor-cli
+    replaces:
+      - agent-harbor-gui
+    depends:
+      - tmux
+      - agent-harbor-fs = ${VERSION}-1
+      - agent-harbor-ai-tools = ${VERSION}-1
+      # Soname capabilities, which every RPM distribution resolves without
+      # name tables (https://rpm-software-management.github.io/rpm/manual/dependencies.html).
+      - libglib-2.0.so.0()(64bit)
+      - libgobject-2.0.so.0()(64bit)
+      - libgio-2.0.so.0()(64bit)
+      - libnss3.so()(64bit)
+      - libnssutil3.so()(64bit)
+      - libsmime3.so()(64bit)
+      - libnspr4.so()(64bit)
+      - libdbus-1.so.3()(64bit)
+      - libatk-1.0.so.0()(64bit)
+      - libatk-bridge-2.0.so.0()(64bit)
+      - libatspi.so.0()(64bit)
+      - libcups.so.2()(64bit)
+      - libdrm.so.2()(64bit)
+      - libgbm.so.1()(64bit)
+      - libgtk-3.so.0()(64bit)
+      - libpango-1.0.so.0()(64bit)
+      - libcairo.so.2()(64bit)
+      - libX11.so.6()(64bit)
+      - libxcb.so.1()(64bit)
+      - libXcomposite.so.1()(64bit)
+      - libXdamage.so.1()(64bit)
+      - libXext.so.6()(64bit)
+      - libXfixes.so.3()(64bit)
+      - libXrandr.so.2()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libexpat.so.1()(64bit)
+      - libudev.so.1()(64bit)
+      - libasound.so.2()(64bit)
+    recommends:
+      - sway
+      - wtype
+      - at-spi2-core
+      - dbus-tools
+      - grim
+      - wf-recorder
+      - ffmpeg-free
+      - tesseract
+      - nodejs
+      - chromium
+      - xdg-utils
+      - libsecret
+      - libnotify
+      - libappindicator-gtk3
+      - zellij
+      - xorg-x11-server-Xvfb
+  archlinux:
+    depends:
+      - tmux
+      - agent-harbor-fs=${VERSION}-1
+      - agent-harbor-ai-tools=${VERSION}-1
+      - glib2
+      - nss
+      - nspr
+      - dbus
+      - at-spi2-core
+      - libcups
+      - libdrm
+      - mesa
+      - gtk3
+      - pango
+      - cairo
+      - libx11
+      - libxcb
+      - libxcomposite
+      - libxdamage
+      - libxext
+      - libxfixes
+      - libxrandr
+      - libxkbcommon
+      - expat
+      - systemd-libs
+      - alsa-lib
+      # Soft elsewhere, hard here: nFPM writes no optdepends.
+      - sway
+      - wtype
+      - grim
+      - wf-recorder
+      - ffmpeg
+      - tesseract
+      - nodejs
+      - chromium
+    conflicts:
+      - oq
+      - agent-harbor-cli
+      - agent-harbor-gui
+    replaces:
+      - agent-harbor-gui
+  apk:
+    depends:
+      - tmux
+      - agent-harbor-fs=${VERSION}-r1
+      - agent-harbor-ai-tools=${VERSION}-r1
+      - '!oq'
+      - '!agent-harbor-cli'
+      - '!agent-harbor-gui'
 
 # Package contents
 contents:
@@ -163,20 +294,13 @@ contents:
 
   # oq on PATH, as in the Nix packages (operator decision 2026-11-17). A
   # distribution package that also installs /usr/bin/oq (Alpine's community
-  # `oq`, the unrelated jq wrapper for YAML/XML) conflicts with this file;
-  # specs/Packaging.md § Package Components states that risk.
+  # `oq` and the AUR's, the unrelated jq wrapper for YAML/XML) cannot be
+  # installed beside this file: the apk and Arch packages declare a
+  # conflict with `oq` (see `overrides:`), and deb/rpm leave it to the package
+  # manager's file-ownership check (operator decision 2026-11-19,
+  # specs/Packaging.md § Package Components).
   - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/oq
-    file_info:
-      mode: 0755
-
-  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
-    dst: /usr/bin/agentharborfs-fuse
-    file_info:
-      mode: 0755
-
-  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
-    dst: /usr/bin/agentharborfs-daemon
     file_info:
       mode: 0755
 
@@ -213,25 +337,10 @@ contents:
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/agentharborfs-fuse
-    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-fuse
-    file_info:
-      mode: 0755
-
-  - src: ${BINDIR}/agentharborfs-daemon
-    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-daemon
-    file_info:
-      mode: 0755
-
   - src: ${BINDIR}/appium
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/appium
     file_info:
       mode: 0755
-
-  - src: ${LIBDIR}/libagentharborfs_interpose_shim.so
-    dst: /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentharborfs_interpose_shim.so
-    file_info:
-      mode: 0644
 
   # Appium is JavaScript package data and uses the target system's nodejs
   # dependency through the relative wrapper above.
@@ -250,6 +359,16 @@ contents:
     dst: /usr/lib/systemd/system/ah-fs-snapshots-daemon.socket
     file_info:
       mode: 0644
+
+  # The OpenRC service for the same daemon (IS-M6), in the .apk only: Alpine
+  # runs OpenRC, and the other packagers' systems run the systemd pair above.
+  # nFPM leaves an entry with `packager:` out of every other format
+  # (https://nfpm.goreleaser.com/docs/configuration/, contents.packager).
+  - src: ${OPENRC_DIR}/ah-fs-snapshots-daemon
+    dst: /etc/init.d/ah-fs-snapshots-daemon
+    packager: apk
+    file_info:
+      mode: 0755
 
   # APR-AREQ6: the polkit action through which the daemon asks the person to
   # confirm it is them deciding an approval request (ah_user_presence::polkit).
@@ -272,24 +391,88 @@ contents:
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/opt/agent-harbor/electron/
     type: tree
 
-  # M2: Desktop entry for Electron app
+  # The desktop integration electron-builder's .deb and .rpm installed
+  # (BPP-M2p, specs/Packaging.md § Package Hierarchy); postinstall.sh does
+  # the rest (chrome-sandbox mode, the desktop and MIME databases, AppArmor).
+  #
+  # The desktop entry starts the app through /usr/bin/agent-harbor-gui, the
+  # stable launcher, which runs the activated payload's
+  # opt/agent-harbor/electron/agent-harbor-gui.
   - src: ${DESKTOP_DIR}/agent-harbor.desktop
     dst: /usr/share/applications/agent-harbor.desktop
     file_info:
       mode: 0644
 
-  # Note: The AgentHarborFS interpose shim is intentionally versioned package data:
-  # live sandboxed processes may keep it mapped across package upgrades.
-  # Note: AI tools are installed via agent-harbor-ai-tools dependency
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
+    dst: /usr/bin/agent-harbor-gui
+    file_info:
+      mode: 0755
+
+  # The app's icons (electron-app/assets/icons, through the desktop/icons
+  # link), under the name the desktop entry's Icon= gives, in the hicolor
+  # theme's sizes, the ones electron-builder installed
+  # (https://specifications.freedesktop.org/icon-theme-spec/latest/).
+  - src: ${DESKTOP_DIR}/icons/16x16.png
+    dst: /usr/share/icons/hicolor/16x16/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/24x24.png
+    dst: /usr/share/icons/hicolor/24x24/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/32x32.png
+    dst: /usr/share/icons/hicolor/32x32/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/48x48.png
+    dst: /usr/share/icons/hicolor/48x48/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/64x64.png
+    dst: /usr/share/icons/hicolor/64x64/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/128x128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/256x256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/512x512.png
+    dst: /usr/share/icons/hicolor/512x512/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/1024x1024.png
+    dst: /usr/share/icons/hicolor/1024x1024/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+
+  # The AppArmor profile postinstall.sh copies to /etc/apparmor.d where
+  # AppArmor accepts it (Ubuntu 24.04 and later).
+  - src: ${DESKTOP_DIR}/apparmor/agent-harbor
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/share/agent-harbor/apparmor/agent-harbor
+    file_info:
+      mode: 0644
+
+  # Note: AgentHarborFS (its binaries and the interpose shim) comes from the
+  # agent-harbor-fs dependency, the AI tools from agent-harbor-ai-tools.
 
 scripts:
   postinstall: ${SCRIPTS_DIR}/postinstall.sh
   preremove: ${SCRIPTS_DIR}/preremove.sh
 
 # RPM-specific settings
+# %posttrans restores /usr/bin/agent-harbor-gui after electron-builder's
+# agent-harbor's %postun removed it, and names the snapshot socket's enable
+# command when an earlier package's removal left it disabled (BPP-M2p;
+# packaging/nfpm/scripts/posttrans-rpm.sh).
 rpm:
   group: 'Development/Tools'
   compression: xz
+  scripts:
+    posttrans: ${SCRIPTS_DIR}/posttrans-rpm.sh
 
 # DEB-specific settings
 deb:
@@ -300,11 +483,21 @@ deb:
 # https://nfpm.goreleaser.com/configuration/#archlinux
 # Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
 # Note: nfpm doesn't support optdepends; Arch users should install zellij manually if desired
+# pacman runs post_upgrade(), not post_install(), on an upgrade, so the
+# activation is wired to it as well; without it
+# `pacman -Syu` left /usr/bin/ah on the previous version (IS-M9, G2;
+# tests/nfpm_upgrade_hooks_test.py).
 archlinux:
   # Arch uses 'pkgrel' instead of 'release', auto-mapped by nfpm
   packager: 'Schelling Point Labs <support@schellingpoint.ai>'
+  scripts:
+    postupgrade: ${SCRIPTS_DIR}/postinstall.sh
 
 # Alpine Linux APK-specific settings
 # https://nfpm.goreleaser.com/configuration/#apk
 # Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
-apk: {}
+# apk runs .post-upgrade, not .post-install, on an upgrade; the same
+# activation is wired to it (IS-M9, G2).
+apk:
+  scripts:
+    postupgrade: ${SCRIPTS_DIR}/postinstall.sh

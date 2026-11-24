@@ -44,6 +44,7 @@ pub mod browser_profiles;
 pub mod browser_real_sites;
 pub mod browser_real_sites_schedule;
 pub mod browser_session;
+pub(crate) mod browser_site_pack;
 pub mod bundle;
 pub mod bundled_oq;
 pub mod chat_history_bundle_cmd;
@@ -62,6 +63,7 @@ pub mod connect_retry;
 pub mod continuous_snapshots;
 pub mod credentials;
 pub mod daemon;
+pub mod dashboard_lease;
 pub mod data_access_cmd;
 pub mod design_cmd;
 pub mod detach;
@@ -100,6 +102,7 @@ pub mod login_acquisition;
 pub mod logout;
 pub mod manager;
 pub mod manager_session_agent;
+pub mod memory_guard;
 pub mod messages;
 pub mod milestone;
 pub(crate) mod mount_info;
@@ -120,6 +123,7 @@ pub mod queue_forwarder;
 pub mod record_snapshot_cmd;
 pub mod remote;
 pub mod repo;
+pub mod repository_fetcher_config;
 pub mod research_cmd;
 pub mod rest_branch_cmd;
 pub mod rest_cli;
@@ -1193,6 +1197,9 @@ pub fn runs_the_daemon(command: &Option<Commands>) -> bool {
 }
 
 pub use clap::Parser;
+
+#[cfg(test)]
+mod ca_trust_tests;
 
 #[cfg(test)]
 mod daemon_entry_point_tests {

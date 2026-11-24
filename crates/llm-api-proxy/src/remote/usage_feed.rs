@@ -17,27 +17,265 @@
 //! [`UsageForwarder`] is that sender: a bounded queue drained by one task
 //! that posts what is queued to `POST /api/v1/llm-proxy/usage` with the
 //! proxy's service token (which needs the `llm-usage:write` scope). It never
-//! blocks or fails a request: a full queue drops the record and counts it,
-//! and a refused or failed post is logged (the first refusal at warn level,
-//! naming the scope) and dropped. A record lost here is not lost to the
-//! session's figures for good: the device falls back to the agent's
-//! transcript, marked partial.
+//! blocks or fails a request: a full queue drops the record and counts it.
+//!
+//! **The backlog.** The task moves every queued item into a backlog, in the
+//! order the proxy produced them, and each post carries the oldest of them
+//! (at most [`LLM_PROXY_USAGE_BATCH_MAX`] items and [`POST_BYTES_MAX`] of
+//! JSON). A post that got no answer (a timeout, a refused or reset
+//! connection) or a transient one (`408`, `429`, `5xx`) leaves its items at
+//! the front of the backlog, and the front is posted again after a doubling
+//! wait capped at [`RetryPolicy::max_backoff`]; once the hub takes a post the
+//! next one goes at once. Nothing is given up for its number of posts or its
+//! age: the backlog's bound is its size ([`BacklogBounds`]), and an item that
+//! does not fit drops the oldest items first, which are counted and logged.
+//! The task keeps taking items from the queue while it waits and while a
+//! post is in flight, so the queue fills only when the task itself cannot
+//! keep up, never because the hub is down.
+//!
+//! **Re-posts are safe.** The hub takes a re-post idempotently: a record whose
+//! request id the session already holds is answered as taken and not
+//! forwarded again (`specs/REST-Service/API.md` `POST /api/v1/llm-proxy/usage`,
+//! "Re-posts"), so a re-post is safe whether or not the hub took the post that
+//! got no answer. A refusal (`401`/`403`, the first logged at warn level naming
+//! the scope) and any other answer are final and drop the post's items.
+//!
+//! **Kept across a restart.** With a state directory
+//! ([`UsageFeedConfig::state_dir`], `serve-remote --state-dir`) the backlog
+//! is kept in [`USAGE_BACKLOG_FILE`] while the hub does not take posts: from
+//! the first failed post until the backlog is empty again, rewritten at most
+//! every [`SPILL_INTERVAL`] when it changed (atomically, mode `0600`,
+//! [`super::state::write_atomic`]) and removed once the backlog is empty. A
+//! feed that starts with the file posts its items first. A file that cannot
+//! be used is logged and removed; it never stops the proxy ("Kept across a
+//! restart" in the same section).
+//!
+//! Every failed post is logged with its whole error chain (`{error:#}`), so
+//! the log says whether it timed out, was refused or was reset ("Diagnostics").
+//! A record lost here is not lost to the session's figures for good: the
+//! device falls back to the agent's transcript, marked partial.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use ah_rest_api_contract::{
     LLM_PROXY_USAGE_BATCH_MAX, LlmProxyUsageBatch, LlmProxyUsageItem, SessionLlmUsageEvent,
 };
 use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::capture::CaptureSessionRecord;
+use super::state::{OwnerOnlyReadError, read_owner_only_bounded, write_atomic};
 
-/// How many items wait for the server at most; more are dropped and
-/// counted. A record is a few hundred bytes.
+/// How many items wait for the forwarder's task at most; more are dropped
+/// and counted. A record is a few hundred bytes. The task empties the queue
+/// into its backlog whether or not the hub answers, so this bounds only a
+/// burst the task has not yet run for.
 pub const USAGE_QUEUE_CAPACITY: usize = 4096;
+
+/// The most JSON one post carries, its items counted at their JSON size; a
+/// single item larger than this is still posted, alone. The hub reads the
+/// body with axum's default limit of 2 MiB
+/// (<https://docs.rs/axum/latest/axum/extract/struct.DefaultBodyLimit.html>),
+/// so a full backlog drained in 500-item posts stays well under it.
+pub const POST_BYTES_MAX: usize = 1024 * 1024;
+
+/// The backlog file's name in the state directory.
+pub const USAGE_BACKLOG_FILE: &str = "usage-backlog.json";
+
+/// The backlog file's `format`.
+pub const USAGE_BACKLOG_FORMAT: &str = "ah-usage-backlog/v1";
+
+/// The backlog file's mode.
+const USAGE_BACKLOG_FILE_MODE: u32 = 0o600;
+
+/// The shortest time between two writes of the backlog file: what a crash
+/// during an outage can lose at most, against rewriting a file of up to
+/// [`BacklogBounds::max_bytes`] on every record.
+pub const SPILL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The most session ids a drop log line names.
+const DROPPED_SESSIONS_LOGGED: usize = 8;
+
+/// The most distinct sessions a drop tally counts; its `sessions` field is
+/// at least this many when it reads this.
+const DROPPED_SESSIONS_COUNTED: usize = 1024;
+
+/// How much the backlog holds at most (see the module documentation, "The
+/// backlog"). An item that does not fit drops the oldest items first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacklogBounds {
+    /// Items held at most, notices included.
+    pub max_items: usize,
+    /// Bytes held at most, each item counted at its JSON size.
+    pub max_bytes: usize,
+}
+
+impl Default for BacklogBounds {
+    /// 32,768 items and 32 MiB: eight times [`USAGE_QUEUE_CAPACITY`], and, at
+    /// one proxy's rate during the hub outage of 2026-11-22 (395 records in
+    /// under six minutes), about seven hours of records. The byte bound caps
+    /// the memory, and the backlog file, when records are near the hub's
+    /// 32 KiB bound for one record.
+    fn default() -> Self {
+        Self {
+            max_items: 8 * USAGE_QUEUE_CAPACITY,
+            max_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+impl BacklogBounds {
+    /// The largest backlog file read at start: twice the byte bound leaves
+    /// room for the JSON around the items and a post's items over the bound
+    /// while in flight, and a file larger than that is not one this proxy
+    /// wrote, so it is not read past it.
+    fn max_file_bytes(&self) -> u64 {
+        u64::try_from(self.max_bytes.saturating_mul(2)).unwrap_or(u64::MAX)
+    }
+}
+
+/// How a [`UsageForwarder`] waits between posts that got no answer or a
+/// transient one (see the module documentation, "The backlog").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// The wait after the first failed post; each later one waits twice the
+    /// one before, up to [`Self::max_backoff`].
+    pub first_backoff: Duration,
+    /// The longest wait between two posts: how long a hub that answers again
+    /// waits at most for the proxy's next post.
+    pub max_backoff: Duration,
+}
+
+impl Default for RetryPolicy {
+    /// 1 second, doubling to 30 seconds: a hub restart of a few seconds is
+    /// caught within a few seconds, and an outage of hours costs one refused
+    /// connection every 30 seconds.
+    fn default() -> Self {
+        Self {
+            first_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// The wait after failed post number `failures` in a row (1 for the
+    /// first).
+    fn backoff(&self, failures: u32) -> Duration {
+        let factor = 1u32.checked_shl(failures.saturating_sub(1)).unwrap_or(u32::MAX);
+        self.first_backoff.saturating_mul(factor).min(self.max_backoff)
+    }
+}
+
+/// The time a [`UsageForwarder`] waits on: tokio's clock in the proxy
+/// ([`TokioClock`]), or a test's, so a test can run an outage of minutes
+/// against a real server without pausing tokio's clock under real network
+/// I/O.
+pub trait FeedClock: Send + Sync + fmt::Debug {
+    /// The time since an origin of the clock's choosing; never decreases.
+    fn now(&self) -> Duration;
+    /// Complete once `wait` has passed on this clock.
+    fn sleep(&self, wait: Duration) -> BoxFuture<'static, ()>;
+}
+
+/// [`FeedClock`] on tokio's clock (`tokio::time`).
+#[derive(Debug, Clone, Copy)]
+pub struct TokioClock {
+    origin: tokio::time::Instant,
+}
+
+impl TokioClock {
+    /// A clock whose origin is now.
+    pub fn new() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl Default for TokioClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FeedClock for TokioClock {
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+
+    fn sleep(&self, wait: Duration) -> BoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep(wait))
+    }
+}
+
+/// How a [`UsageForwarder`] runs.
+#[derive(Debug, Clone)]
+pub struct UsageFeedConfig {
+    /// The queue's capacity ([`USAGE_QUEUE_CAPACITY`] in the proxy).
+    pub capacity: usize,
+    /// The waits between failed posts.
+    pub retry: RetryPolicy,
+    /// The backlog's bounds.
+    pub bounds: BacklogBounds,
+    /// Where the backlog is kept across a restart (`serve-remote
+    /// --state-dir`); `None` keeps it in memory only.
+    pub state_dir: Option<PathBuf>,
+    /// The clock the waits run on.
+    pub clock: Arc<dyn FeedClock>,
+}
+
+impl UsageFeedConfig {
+    /// A queue of `capacity` items, the default waits and bounds, no state
+    /// directory, and tokio's clock.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            retry: RetryPolicy::default(),
+            bounds: BacklogBounds::default(),
+            state_dir: None,
+            clock: Arc::new(TokioClock::new()),
+        }
+    }
+}
+
+/// What one post's outcome means for its items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostOutcome {
+    /// The server took it.
+    Taken,
+    /// The server refused this proxy's token or scope: final.
+    Refused(u16),
+    /// The server answered something a re-post cannot change: final.
+    Rejected(u16),
+    /// The server answered a transient status: post again.
+    Transient(u16),
+    /// No answer came back (timeout, connection refused or reset): post
+    /// again; the server may or may not have taken it.
+    NoAnswer,
+}
+
+impl PostOutcome {
+    fn of(result: &anyhow::Result<u16>) -> Self {
+        match result {
+            Ok(status) if (200..300).contains(status) => Self::Taken,
+            Ok(status @ (401 | 403)) => Self::Refused(*status),
+            Ok(status @ (408 | 429 | 500..=599)) => Self::Transient(*status),
+            Ok(status) => Self::Rejected(*status),
+            Err(_) => Self::NoAnswer,
+        }
+    }
+
+    fn retryable(self) -> bool {
+        matches!(self, Self::Transient(_) | Self::NoAnswer)
+    }
+}
 
 /// Where a [`UsageForwarder`] posts its batches: the server, with the
 /// proxy's service token (`super::ServerClient`), or a test's receiver.
@@ -69,73 +307,102 @@ pub fn usage_item(
     }
 }
 
+/// The counters a forwarder's task shares with its handle.
+#[derive(Debug, Default)]
+struct FeedCounters {
+    /// Items dropped because the queue was full.
+    queue_dropped: AtomicU64,
+    /// Items the backlog dropped for room.
+    backlog_dropped: AtomicU64,
+    /// Items the backlog holds, a post in flight included.
+    held: AtomicUsize,
+}
+
 /// The queue and its sender task (see the module documentation).
 pub struct UsageForwarder {
     queue: mpsc::Sender<LlmProxyUsageItem>,
-    dropped: Arc<AtomicU64>,
+    counters: Arc<FeedCounters>,
 }
 
 impl fmt::Debug for UsageForwarder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UsageForwarder")
-            .field("dropped", &self.dropped.load(Ordering::Relaxed))
+            .field("dropped", &self.dropped())
+            .field("backlog_dropped", &self.backlog_dropped())
+            .field("held", &self.held())
             .finish()
     }
 }
 
 impl UsageForwarder {
-    /// Start the sender task on the current runtime, posting to `poster`.
+    /// Start the sender task on the current runtime, posting to `poster`
+    /// with the default [`RetryPolicy`] and [`BacklogBounds`], keeping the
+    /// backlog in memory only.
     pub fn start(poster: Arc<dyn UsagePoster>, capacity: usize) -> Arc<Self> {
-        let (queue, mut receiver) = mpsc::channel::<LlmProxyUsageItem>(capacity.max(1));
-        let dropped = Arc::new(AtomicU64::new(0));
-        let refusal_logged = Arc::new(AtomicBool::new(false));
-        tokio::spawn(async move {
-            while let Some(first) = receiver.recv().await {
-                // Live: the first item goes at once, with whatever queued
-                // up behind it while the previous post was in flight.
-                let mut items = vec![first];
-                while items.len() < LLM_PROXY_USAGE_BATCH_MAX {
-                    match receiver.try_recv() {
-                        Ok(item) => items.push(item),
-                        Err(_) => break,
-                    }
-                }
-                let count = items.len();
-                let batch = LlmProxyUsageBatch { items };
-                match poster.post(&batch).await {
-                    Ok(status) if (200..300).contains(&status) => {}
-                    Ok(status @ (401 | 403)) => {
-                        if !refusal_logged.swap(true, Ordering::Relaxed) {
-                            tracing::warn!(
-                                status,
-                                "the Agent Harbor server refuses this proxy's usage records; \
-                                 mint its service token with --scope llm-usage:write so \
-                                 devices see their sessions' usage live"
-                            );
-                        }
-                    }
-                    Ok(status) => {
-                        tracing::warn!(status, count, "the server did not take usage records")
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, count, "posting usage records to the server failed")
-                    }
-                }
-            }
-        });
-        Arc::new(Self { queue, dropped })
+        Self::start_configured(poster, UsageFeedConfig::new(capacity))
+    }
+
+    /// [`Self::start`] with the waits of `retry`.
+    pub fn start_with(
+        poster: Arc<dyn UsagePoster>,
+        capacity: usize,
+        retry: RetryPolicy,
+    ) -> Arc<Self> {
+        Self::start_configured(
+            poster,
+            UsageFeedConfig {
+                retry,
+                ..UsageFeedConfig::new(capacity)
+            },
+        )
+    }
+
+    /// Start the sender task on the current runtime as `config` says. With a
+    /// state directory, the task first loads the backlog a previous feed kept
+    /// there, and posts it before any new item.
+    pub fn start_configured(poster: Arc<dyn UsagePoster>, config: UsageFeedConfig) -> Arc<Self> {
+        let (queue, receiver) = mpsc::channel::<LlmProxyUsageItem>(config.capacity.max(1));
+        let counters = Arc::new(FeedCounters::default());
+        let feed = Feed {
+            poster,
+            receiver,
+            closed: false,
+            backlog: Backlog::new(config.bounds),
+            retry: config.retry,
+            clock: config.clock,
+            spill: config
+                .state_dir
+                .map(|dir| Spill::new(dir.join(USAGE_BACKLOG_FILE), config.bounds)),
+            failures: 0,
+            retry_at: None,
+            refusal_logged: AtomicBool::new(false),
+            counters: counters.clone(),
+        };
+        tokio::spawn(feed.run());
+        Arc::new(Self { queue, counters })
     }
 
     /// How many items were dropped because the queue was full.
     pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.counters.queue_dropped.load(Ordering::Relaxed)
+    }
+
+    /// How many items the backlog dropped for room (its oldest).
+    pub fn backlog_dropped(&self) -> u64 {
+        self.counters.backlog_dropped.load(Ordering::Relaxed)
+    }
+
+    /// How many items the backlog holds, a post in flight included: the
+    /// items not yet delivered, apart from those still in the queue.
+    pub fn held(&self) -> usize {
+        self.counters.held.load(Ordering::Relaxed)
     }
 }
 
 impl UsageSink for UsageForwarder {
     fn emit(&self, item: LlmProxyUsageItem) {
         if self.queue.try_send(item).is_err() {
-            let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            let dropped = self.counters.queue_dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if dropped.is_power_of_two() {
                 tracing::warn!(dropped, "usage record queue full; records dropped");
             }
@@ -143,14 +410,714 @@ impl UsageSink for UsageForwarder {
     }
 }
 
+/// One item the backlog holds, with its JSON size.
+#[derive(Debug)]
+struct Held {
+    item: LlmProxyUsageItem,
+    bytes: usize,
+}
+
+/// The JSON size of `item` as a post or the backlog file carries it.
+fn json_size(item: &LlmProxyUsageItem) -> usize {
+    // Serializing a plain struct of strings, bytes and numbers to a Vec
+    // cannot fail; a failure would count it at zero rather than panic.
+    serde_json::to_vec(item).map(|bytes| bytes.len()).unwrap_or(0)
+}
+
+/// What was dropped, for one log line.
+#[derive(Debug, Default)]
+struct DropTally {
+    records: usize,
+    notices: usize,
+    /// Distinct sessions, at most [`DROPPED_SESSIONS_COUNTED`].
+    sessions: BTreeSet<String>,
+}
+
+impl DropTally {
+    fn add(&mut self, item: &LlmProxyUsageItem) {
+        if item.record.is_some() {
+            self.records += 1;
+        } else {
+            self.notices += 1;
+        }
+        if self.sessions.len() < DROPPED_SESSIONS_COUNTED {
+            self.sessions.insert(item.ah_session_id.clone());
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.records + self.notices == 0
+    }
+
+    fn items(&self) -> usize {
+        self.records + self.notices
+    }
+
+    /// Up to [`DROPPED_SESSIONS_LOGGED`] of the sessions, comma-separated.
+    fn session_ids(&self) -> String {
+        self.sessions
+            .iter()
+            .take(DROPPED_SESSIONS_LOGGED)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+/// The items not yet delivered, oldest first (see the module documentation,
+/// "The backlog"). The front [`Self::in_flight`] items are the ones the post
+/// in flight carries: room is never made by dropping them, since that post
+/// may deliver them; once it fails they are the oldest again, and the first
+/// to go.
+#[derive(Debug)]
+struct Backlog {
+    items: VecDeque<Held>,
+    bytes: usize,
+    in_flight: usize,
+    bounds: BacklogBounds,
+    /// What was dropped for room since the last log line.
+    dropped: DropTally,
+}
+
+impl Backlog {
+    fn new(bounds: BacklogBounds) -> Self {
+        Self {
+            items: VecDeque::new(),
+            bytes: 0,
+            in_flight: 0,
+            bounds,
+            dropped: DropTally::default(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Hold `item` behind the others; the number of older items dropped to
+    /// make room for it.
+    fn push(&mut self, item: LlmProxyUsageItem) -> usize {
+        let bytes = json_size(&item);
+        self.bytes += bytes;
+        self.items.push_back(Held { item, bytes });
+        self.make_room()
+    }
+
+    /// Drop the oldest items not in flight until the bounds hold (or only
+    /// the post in flight is left); how many were dropped.
+    fn make_room(&mut self) -> usize {
+        let mut dropped = 0;
+        while (self.items.len() > self.bounds.max_items || self.bytes > self.bounds.max_bytes)
+            && self.items.len() > self.in_flight
+        {
+            let Some(oldest) = self.items.remove(self.in_flight) else {
+                break;
+            };
+            self.bytes -= oldest.bytes;
+            self.dropped.add(&oldest.item);
+            dropped += 1;
+        }
+        dropped
+    }
+
+    /// The next post: the oldest items, at most [`LLM_PROXY_USAGE_BATCH_MAX`]
+    /// of them and [`POST_BYTES_MAX`] of JSON, at least one. They are in
+    /// flight until [`Self::delivered`], [`Self::discard_in_flight`] or
+    /// [`Self::release`].
+    fn take_batch(&mut self) -> LlmProxyUsageBatch {
+        let mut bytes = 0;
+        let mut items = Vec::new();
+        for held in &self.items {
+            if items.len() == LLM_PROXY_USAGE_BATCH_MAX
+                || (!items.is_empty() && bytes + held.bytes > POST_BYTES_MAX)
+            {
+                break;
+            }
+            bytes += held.bytes;
+            items.push(held.item.clone());
+        }
+        self.in_flight = items.len();
+        LlmProxyUsageBatch { items }
+    }
+
+    /// The post in flight was taken: its items are delivered.
+    fn delivered(&mut self) {
+        self.discard_in_flight();
+    }
+
+    /// Remove the post in flight's items, returning a tally of them.
+    fn discard_in_flight(&mut self) -> DropTally {
+        let mut tally = DropTally::default();
+        for held in self.items.drain(..self.in_flight) {
+            self.bytes -= held.bytes;
+            tally.add(&held.item);
+        }
+        self.in_flight = 0;
+        tally
+    }
+
+    /// The post in flight failed: its items are the oldest held again, and
+    /// what came in while it was in flight may now drop them for room; how
+    /// many were dropped.
+    fn release(&mut self) -> usize {
+        self.in_flight = 0;
+        self.make_room()
+    }
+
+    /// What was dropped for room since the last call.
+    fn take_dropped(&mut self) -> DropTally {
+        std::mem::take(&mut self.dropped)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &LlmProxyUsageItem> {
+        self.items.iter().map(|held| &held.item)
+    }
+}
+
+/// The backlog file as written.
+#[derive(Serialize)]
+struct SpillDocumentOut<'a> {
+    format: &'a str,
+    items: Vec<&'a LlmProxyUsageItem>,
+}
+
+/// The backlog file as read: each item parsed on its own, so one malformed
+/// item costs only itself.
+#[derive(Deserialize)]
+struct SpillDocumentIn {
+    format: String,
+    items: Vec<serde_json::Value>,
+}
+
+/// What reading the backlog file found.
+#[derive(Debug)]
+enum SpillRead {
+    /// No file.
+    Missing,
+    /// The file's items, oldest first, and how many of them were malformed.
+    Loaded {
+        items: Vec<LlmProxyUsageItem>,
+        malformed: usize,
+    },
+    /// A file that cannot be used, and why.
+    Unusable(String),
+}
+
+/// Read the backlog file at `path`, at most `max_bytes` of it, refusing
+/// what [`read_owner_only_bounded`] refuses (a symlink, a file that is not
+/// regular, another owner's, one with a group or other bit).
+fn read_spill(path: &Path, max_bytes: u64) -> SpillRead {
+    let text = match read_owner_only_bounded(path, max_bytes) {
+        Ok(text) => text,
+        Err(OwnerOnlyReadError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return SpillRead::Missing;
+        }
+        Err(OwnerOnlyReadError::Io { action, source }) => {
+            return SpillRead::Unusable(format!("{action}: {source}"));
+        }
+        Err(OwnerOnlyReadError::Permissions { mode }) => {
+            return SpillRead::Unusable(format!(
+                "owned by another user or accessible to others (mode {mode:03o})"
+            ));
+        }
+    };
+    let document = match serde_json::from_str::<SpillDocumentIn>(&text) {
+        Ok(document) if document.format == USAGE_BACKLOG_FORMAT => document,
+        Ok(document) => {
+            return SpillRead::Unusable(format!(
+                "unknown format {:?}",
+                document.format.chars().take(64).collect::<String>()
+            ));
+        }
+        Err(error) => return SpillRead::Unusable(format!("not valid: {error}")),
+    };
+    let mut malformed = 0;
+    let items = document
+        .items
+        .into_iter()
+        .filter_map(|value| {
+            serde_json::from_value::<LlmProxyUsageItem>(value)
+                .inspect_err(|_| malformed += 1)
+                .ok()
+        })
+        .collect();
+    SpillRead::Loaded { items, malformed }
+}
+
+/// The backlog file of one state directory and when it is written (see the
+/// module documentation, "Kept across a restart").
+#[derive(Debug)]
+struct Spill {
+    path: PathBuf,
+    max_file_bytes: u64,
+    /// The file mirrors the backlog: set from the first failed post (or a
+    /// file loaded at start) until the backlog is empty and the file removed.
+    armed: bool,
+    /// The backlog changed since the file was last written.
+    dirty: bool,
+    /// When the file was last written, or a write last failed.
+    written_at: Option<Duration>,
+    /// The last write failed (logged once until one succeeds).
+    failing: bool,
+}
+
+impl Spill {
+    fn new(path: PathBuf, bounds: BacklogBounds) -> Self {
+        Self {
+            path,
+            max_file_bytes: bounds.max_file_bytes(),
+            armed: false,
+            dirty: false,
+            written_at: None,
+            failing: false,
+        }
+    }
+
+    /// When the file is due to be written, if it is.
+    fn due_at(&self) -> Option<Duration> {
+        (self.armed && self.dirty)
+            .then(|| self.written_at.map_or(Duration::ZERO, |at| at + SPILL_INTERVAL))
+    }
+
+    /// Start mirroring the backlog, writing it as soon as it is due.
+    fn arm(&mut self) {
+        self.armed = true;
+        self.dirty = true;
+    }
+
+    /// The backlog changed.
+    fn touch(&mut self) {
+        if self.armed {
+            self.dirty = true;
+        }
+    }
+}
+
+/// The forwarder's task: the queue's receiver, the backlog and the waits.
+struct Feed {
+    poster: Arc<dyn UsagePoster>,
+    receiver: mpsc::Receiver<LlmProxyUsageItem>,
+    /// Every sender is gone: no item comes any more.
+    closed: bool,
+    backlog: Backlog,
+    retry: RetryPolicy,
+    clock: Arc<dyn FeedClock>,
+    spill: Option<Spill>,
+    /// Failed posts in a row.
+    failures: u32,
+    /// No post before this time (after a failed post).
+    retry_at: Option<Duration>,
+    refusal_logged: AtomicBool,
+    counters: Arc<FeedCounters>,
+}
+
+/// Complete after `wait` on `clock`; never without one.
+async fn sleep_for(clock: &dyn FeedClock, wait: Option<Duration>) {
+    match wait {
+        Some(wait) => clock.sleep(wait).await,
+        None => futures::future::pending().await,
+    }
+}
+
+impl Feed {
+    async fn run(mut self) {
+        self.load_spill().await;
+        loop {
+            if !self.wait_for_post().await {
+                break;
+            }
+            // Live: the first item goes at once, with whatever queued up
+            // behind it.
+            while let Ok(item) = self.receiver.try_recv() {
+                self.hold(item);
+            }
+            self.log_backlog_drops();
+            let batch = self.backlog.take_batch();
+            let result = self.post(&batch).await;
+            let stop = self.settle(&batch, result).await;
+            self.sync_spill().await;
+            if stop {
+                break;
+            }
+        }
+        self.log_backlog_drops();
+    }
+
+    /// Hold an item taken from the queue.
+    fn hold(&mut self, item: LlmProxyUsageItem) {
+        let dropped = self.backlog.push(item);
+        self.count_backlog_drops(dropped);
+        self.backlog_changed();
+    }
+
+    fn count_backlog_drops(&self, dropped: usize) {
+        if dropped > 0 {
+            self.counters.backlog_dropped.fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Take one receive's outcome: an item, or the queue's end.
+    fn accept(&mut self, received: Option<LlmProxyUsageItem>) {
+        match received {
+            Some(item) => self.hold(item),
+            None => self.closed = true,
+        }
+    }
+
+    fn backlog_changed(&mut self) {
+        self.counters.held.store(self.backlog.len(), Ordering::Relaxed);
+        if let Some(spill) = &mut self.spill {
+            spill.touch();
+        }
+    }
+
+    fn spill_wait(&self) -> Option<Duration> {
+        let due = self.spill.as_ref()?.due_at()?;
+        Some(due.saturating_sub(self.clock.now()))
+    }
+
+    /// Wait until the backlog holds an item and no failed post's wait is
+    /// pending, taking items from the queue and writing the backlog file as
+    /// they come due meanwhile. `false`: the queue is closed and nothing is
+    /// left to post.
+    async fn wait_for_post(&mut self) -> bool {
+        let clock = self.clock.clone();
+        loop {
+            if self.retry_at.is_some_and(|at| clock.now() >= at) {
+                self.retry_at = None;
+            }
+            if !self.backlog.is_empty() && self.retry_at.is_none() {
+                return true;
+            }
+            if self.closed && self.backlog.is_empty() {
+                return false;
+            }
+            let retry_wait = self
+                .retry_at
+                .filter(|_| !self.backlog.is_empty())
+                .map(|at| at.saturating_sub(clock.now()));
+            let spill_wait = self.spill_wait();
+            tokio::select! {
+                biased;
+                received = self.receiver.recv(), if !self.closed => self.accept(received),
+                () = sleep_for(clock.as_ref(), retry_wait) => self.retry_at = None,
+                () = sleep_for(clock.as_ref(), spill_wait) => self.write_spill().await,
+            }
+        }
+    }
+
+    /// Post `batch`, taking items from the queue and writing the backlog
+    /// file as it comes due while the post is in flight, so a post that
+    /// takes up to the client's limit never leaves the queue to fill.
+    async fn post(&mut self, batch: &LlmProxyUsageBatch) -> anyhow::Result<u16> {
+        let poster = self.poster.clone();
+        let clock = self.clock.clone();
+        let post = poster.post(batch);
+        tokio::pin!(post);
+        loop {
+            let spill_wait = self.spill_wait();
+            tokio::select! {
+                biased;
+                result = &mut post => return result,
+                received = self.receiver.recv(), if !self.closed => self.accept(received),
+                () = sleep_for(clock.as_ref(), spill_wait) => self.write_spill().await,
+            }
+        }
+    }
+
+    /// Act on the outcome of posting `batch`; `true` when the task should
+    /// stop (the queue is closed and the hub does not take posts).
+    async fn settle(&mut self, batch: &LlmProxyUsageBatch, result: anyhow::Result<u16>) -> bool {
+        let count = batch.items.len();
+        let outcome = PostOutcome::of(&result);
+        if !outcome.retryable() {
+            if self.failures > 0 {
+                tracing::info!(
+                    failed_posts = self.failures,
+                    held = self.backlog.len(),
+                    "the Agent Harbor server answers usage posts again"
+                );
+            }
+            self.failures = 0;
+            self.retry_at = None;
+        }
+        match outcome {
+            PostOutcome::Taken => self.backlog.delivered(),
+            PostOutcome::Refused(status) => {
+                if !self.refusal_logged.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        status,
+                        "the Agent Harbor server refuses this proxy's usage records; \
+                         mint its service token with --scope llm-usage:write so \
+                         devices see their sessions' usage live"
+                    );
+                }
+                self.backlog.discard_in_flight();
+            }
+            PostOutcome::Rejected(status) => {
+                tracing::warn!(status, count, "the server did not take usage records");
+                let tally = self.backlog.discard_in_flight();
+                log_rejected(&tally, &format!("HTTP {status}"));
+            }
+            PostOutcome::Transient(_) | PostOutcome::NoAnswer => {
+                self.failures = self.failures.saturating_add(1);
+                let attempt = self.failures;
+                match outcome {
+                    PostOutcome::Transient(status) => tracing::warn!(
+                        status,
+                        count,
+                        attempt,
+                        "the server did not take usage records"
+                    ),
+                    _ => {
+                        // `{error:#}` prints the whole chain: whether the
+                        // post timed out, was refused or was reset is in its
+                        // causes.
+                        let error =
+                            result.err().map(|error| format!("{error:#}")).unwrap_or_default();
+                        tracing::warn!(
+                            error,
+                            count,
+                            attempt,
+                            "posting usage records to the server failed"
+                        );
+                    }
+                }
+                let dropped = self.backlog.release();
+                self.count_backlog_drops(dropped);
+                self.retry_at = Some(self.clock.now() + self.retry.backoff(self.failures));
+                if let Some(spill) = &mut self.spill {
+                    spill.arm();
+                }
+                self.backlog_changed();
+                if self.closed {
+                    // No item comes any more and the hub does not answer:
+                    // keep what is held for the next start, and stop.
+                    self.write_spill().await;
+                    return true;
+                }
+                return false;
+            }
+        }
+        self.backlog_changed();
+        false
+    }
+
+    /// Log what the backlog dropped for room since the last line (at most
+    /// one line per post).
+    fn log_backlog_drops(&mut self) {
+        let tally = self.backlog.take_dropped();
+        if tally.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            records = tally.records,
+            notices = tally.notices,
+            sessions = tally.sessions.len(),
+            session_ids = %tally.session_ids(),
+            dropped_in_all = self.counters.backlog_dropped.load(Ordering::Relaxed),
+            held = self.backlog.len(),
+            "the usage record backlog is full; dropped its oldest items"
+        );
+    }
+
+    /// Load the backlog file a previous feed kept, if any, in front of
+    /// everything this feed takes.
+    async fn load_spill(&mut self) {
+        let Some(spill) = &self.spill else {
+            return;
+        };
+        let path = spill.path.clone();
+        let max_bytes = spill.max_file_bytes;
+        let read = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || read_spill(&path, max_bytes))
+                .await
+                .unwrap_or_else(|error| SpillRead::Unusable(format!("reader failed: {error}")))
+        };
+        match read {
+            SpillRead::Missing => {}
+            SpillRead::Unusable(reason) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    reason,
+                    "the usage record backlog file cannot be used; removed, starting with an \
+                     empty backlog"
+                );
+                remove_spill_file(&path).await;
+            }
+            SpillRead::Loaded { items, malformed } => {
+                let listed = items.len() + malformed;
+                for item in items {
+                    self.hold(item);
+                }
+                if malformed > 0 {
+                    tracing::warn!(
+                        path = %path.display(),
+                        malformed,
+                        listed,
+                        "dropped malformed items of the usage record backlog file"
+                    );
+                }
+                tracing::info!(
+                    path = %path.display(),
+                    loaded = self.backlog.len(),
+                    listed,
+                    "loaded the usage record backlog a previous start kept; posting it first"
+                );
+                if let Some(spill) = &mut self.spill {
+                    // The file lists what is held: it is rewritten only once
+                    // the backlog changes, and removed once it is empty.
+                    spill.armed = true;
+                    spill.dirty = malformed > 0 || self.backlog.dropped.items() > 0;
+                }
+                self.log_backlog_drops();
+                self.sync_spill().await;
+            }
+        }
+    }
+
+    /// Write the backlog file now (atomically, mode `0600`), if there is one
+    /// to keep.
+    async fn write_spill(&mut self) {
+        let now = self.clock.now();
+        let Some(spill) = &mut self.spill else {
+            return;
+        };
+        if !spill.armed {
+            return;
+        }
+        let document = SpillDocumentOut {
+            format: USAGE_BACKLOG_FORMAT,
+            items: self.backlog.iter().collect(),
+        };
+        let bytes = match serde_json::to_vec(&document) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                spill.written_at = Some(now);
+                if !std::mem::replace(&mut spill.failing, true) {
+                    tracing::warn!(%error, "cannot encode the usage record backlog file");
+                }
+                return;
+            }
+        };
+        let path = spill.path.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            write_atomic(&path, &bytes, USAGE_BACKLOG_FILE_MODE).map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("writer failed: {error}")));
+        spill.written_at = Some(now);
+        match written {
+            Ok(()) => {
+                spill.dirty = false;
+                if std::mem::replace(&mut spill.failing, false) {
+                    tracing::info!(
+                        path = %spill.path.display(),
+                        "the usage record backlog file is written again"
+                    );
+                }
+            }
+            Err(error) => {
+                if !std::mem::replace(&mut spill.failing, true) {
+                    tracing::warn!(
+                        path = %spill.path.display(),
+                        error,
+                        "cannot write the usage record backlog file; a restart now loses what \
+                         the backlog holds"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Remove the backlog file once the backlog is empty.
+    async fn sync_spill(&mut self) {
+        let empty = self.backlog.is_empty();
+        let Some(spill) = &mut self.spill else {
+            return;
+        };
+        if spill.armed && empty {
+            spill.armed = false;
+            spill.dirty = false;
+            spill.written_at = None;
+            remove_spill_file(&spill.path).await;
+        }
+    }
+}
+
+/// Remove the backlog file at `path`; a missing one is fine, another failure
+/// is logged.
+async fn remove_spill_file(path: &Path) {
+    let target = path.to_path_buf();
+    let removed = tokio::task::spawn_blocking(move || match std::fs::remove_file(&target) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+        _ => Ok(()),
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("remover failed: {error}")));
+    if let Err(error) = removed {
+        tracing::warn!(
+            path = %path.display(),
+            error,
+            "cannot remove the usage record backlog file"
+        );
+    }
+}
+
+/// Log the items of a post a final answer (`answer`) dropped: how many
+/// records and session notices it held, and which sessions they were for.
+fn log_rejected(tally: &DropTally, answer: &str) {
+    tracing::warn!(
+        records = tally.records,
+        notices = tally.notices,
+        sessions = tally.sessions.len(),
+        session_ids = %tally.session_ids(),
+        answer,
+        "the server did not take a batch of usage records; its records are dropped"
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    //! The forwarder against a recording poster (a stand-in for the server:
-    //! what is under test is the queue, batching and refusal handling, and
-    //! the real server route has its own tests in `ah-rest-server`).
+    //! The forwarder against a recording poster and scripted ones (stand-ins
+    //! for the server: what is under test is the queue, batching, the
+    //! backlog, its bounds and file, refusal handling, re-posts, their waits
+    //! and their logs, and an answer sequence such as "no answer, 503, 429,
+    //! 200" or "refused for two minutes of tokio's paused clock, then 200"
+    //! cannot be had from a real server on demand). The real server route
+    //! has its own tests in `ah-rest-server`, and
+    //! `tests/usage_feed_reposts.rs` drives the real forwarder and server
+    //! client against the real server, through a port that refuses
+    //! connections for two minutes and a relay that withholds an answer.
 
     use super::*;
     use std::sync::Mutex;
+
+    /// The most posts a test poster takes. No test here needs more than a
+    /// few dozen. A forwarder that re-posts what was taken (or loops in some
+    /// other way) gets answers at once from these posters, so it never
+    /// yields, and the test's runtime never runs the test again or moves
+    /// its paused clock: the test would hang until nextest's limit. Past
+    /// this many posts the poster panics instead, which ends the forwarder's
+    /// task, and the test fails on its own deadline.
+    const POSTS_MAX: usize = 10_000;
+
+    /// Record one post in `posts`, panicking past [`POSTS_MAX`].
+    fn record_post<T>(posts: &Mutex<Vec<T>>, post: T) {
+        let mut posts = posts.lock().expect("lock");
+        assert!(
+            posts.len() < POSTS_MAX,
+            "more than {POSTS_MAX} posts: the forwarder loops"
+        );
+        posts.push(post);
+    }
 
     #[derive(Debug, Default)]
     struct Recording {
@@ -158,13 +1125,36 @@ mod tests {
         status: u16,
     }
 
+    impl Recording {
+        fn new(status: u16) -> Arc<Self> {
+            Arc::new(Self {
+                status,
+                ..Default::default()
+            })
+        }
+
+        fn ids(&self) -> Vec<String> {
+            ids_of(&self.batches.lock().expect("lock"))
+        }
+    }
+
     impl UsagePoster for Recording {
         fn post<'a>(&'a self, batch: &'a LlmProxyUsageBatch) -> BoxFuture<'a, anyhow::Result<u16>> {
             Box::pin(async move {
-                self.batches.lock().expect("lock").push(batch.clone());
+                record_post(&self.batches, batch.clone());
                 Ok(self.status)
             })
         }
+    }
+
+    /// The request ids of `batches`' records, in post order.
+    fn ids_of(batches: &[LlmProxyUsageBatch]) -> Vec<String> {
+        batches
+            .iter()
+            .flat_map(|batch| batch.items.iter())
+            .filter_map(|item| item.record.as_ref())
+            .map(|record| record.request_id_str().into_owned())
+            .collect()
     }
 
     fn item(id: &str) -> LlmProxyUsageItem {
@@ -180,35 +1170,743 @@ mod tests {
         }
     }
 
+    fn numbered(count: usize) -> Vec<String> {
+        (0..count).map(|index| format!("r{index:03}")).collect()
+    }
+
+    /// An error as `ServerClient::post` returns it: the cause under the
+    /// context it adds.
+    fn post_error(cause: &str) -> anyhow::Error {
+        anyhow::Error::new(std::io::Error::other(cause.to_string()))
+            .context("post usage records to the Agent Harbor server")
+    }
+
+    /// Wait (on tokio's clock) until `done`, failing after `limit`.
+    async fn until(limit: Duration, what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + limit;
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test]
     async fn every_item_is_posted_once_in_order() {
-        let poster = Arc::new(Recording {
-            status: 200,
-            ..Default::default()
-        });
+        let poster = Recording::new(200);
         let forwarder = UsageForwarder::start(poster.clone(), 16);
         for id in ["a", "b", "c"] {
             forwarder.emit(item(id));
         }
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let posted: Vec<String> = poster
-                .batches
+        until(Duration::from_secs(10), "three records posted", || {
+            poster.ids().len() >= 3
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(poster.ids(), vec!["a", "b", "c"]);
+        assert_eq!(forwarder.dropped(), 0);
+        assert_eq!(forwarder.held(), 0);
+    }
+
+    /// The log lines written while `body` runs on this thread (and the tasks a
+    /// current-thread runtime runs on it), without ANSI colours.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            )
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("lock")).into_owned()
+        }
+
+        /// The lines containing `needle`.
+        fn lines_with(&self, needle: &str) -> Vec<String> {
+            self.text()
+                .lines()
+                .filter(|line| line.contains(needle))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    /// The `name=N` field of a log line.
+    fn field(line: &str, name: &str) -> usize {
+        let prefix = format!("{name}=");
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix(prefix.as_str()))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("no {name}= in {line}"))
+    }
+
+    /// A poster that answers each post with the next of `answers` (the last
+    /// one again once they run out), recording every batch it was given.
+    #[derive(Debug)]
+    struct Scripted {
+        answers: Mutex<VecDeque<Result<u16, &'static str>>>,
+        last: Result<u16, &'static str>,
+        batches: Mutex<Vec<LlmProxyUsageBatch>>,
+    }
+
+    impl Scripted {
+        fn new(answers: &[Result<u16, &'static str>]) -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(answers.iter().copied().collect()),
+                last: *answers.last().expect("an answer"),
+                batches: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn posts(&self) -> Vec<Vec<String>> {
+            self.batches
                 .lock()
                 .expect("lock")
                 .iter()
-                .flat_map(|batch| batch.items.iter())
-                .filter_map(|item| item.record.as_ref())
-                .map(|record| record.request_id_str().into_owned())
-                .collect();
-            if posted.len() == 3 {
-                assert_eq!(posted, vec!["a", "b", "c"]);
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "posted {posted:?}");
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                .map(|batch| ids_of(std::slice::from_ref(batch)))
+                .collect()
         }
+    }
+
+    impl UsagePoster for Scripted {
+        fn post<'a>(&'a self, batch: &'a LlmProxyUsageBatch) -> BoxFuture<'a, anyhow::Result<u16>> {
+            Box::pin(async move {
+                record_post(&self.batches, batch.clone());
+                let answer = self.answers.lock().expect("lock").pop_front().unwrap_or(self.last);
+                answer.map_err(post_error)
+            })
+        }
+    }
+
+    const FAST: RetryPolicy = RetryPolicy {
+        first_backoff: Duration::from_millis(5),
+        max_backoff: Duration::from_millis(20),
+    };
+
+    /// Wait until `poster` saw `posts` posts, then a little longer so a post
+    /// that should not come would.
+    async fn settle(poster: &Scripted, posts: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while poster.posts().len() < posts {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "posts: {:?}",
+                poster.posts()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    /// A post that got no answer is logged with its whole error chain, so the
+    /// cause (here a reset connection) is in the line, not only the context.
+    #[tokio::test]
+    async fn a_failed_post_logs_its_cause() {
+        let log = Captured::default();
+        let _guard = log.install();
+        let poster = Scripted::new(&[Err("connection reset by peer"), Ok(200)]);
+        let forwarder = UsageForwarder::start_with(poster.clone(), 16, FAST);
+        forwarder.emit(item("a"));
+        settle(&poster, 2).await;
+        let text = log.text();
+        let line = text
+            .lines()
+            .find(|line| line.contains("posting usage records to the server failed"))
+            .unwrap_or_else(|| panic!("no failure line: {text}"));
+        assert!(
+            line.contains(
+                "post usage records to the Agent Harbor server: connection reset by peer"
+            ),
+            "the line names the cause under its context: {line}"
+        );
+        assert!(line.contains("attempt=1"), "{line}");
+        let resumed = log.lines_with("answers usage posts again");
+        assert_eq!(resumed.len(), 1, "{text}");
+        assert_eq!(field(&resumed[0], "failed_posts"), 1, "{}", resumed[0]);
+    }
+
+    /// A post with no answer, or a transient answer, is posted again, the same
+    /// items, until the server takes it; nothing is dropped.
+    #[tokio::test]
+    async fn a_post_with_no_answer_is_posted_again_until_taken() {
+        let log = Captured::default();
+        let _guard = log.install();
+        let poster = Scripted::new(&[Err("operation timed out"), Ok(503), Ok(429), Ok(200)]);
+        let forwarder = UsageForwarder::start_with(poster.clone(), 16, FAST);
+        forwarder.emit(item("a"));
+        forwarder.emit(item("b"));
+        settle(&poster, 4).await;
+        let posts = poster.posts();
+        assert_eq!(posts.len(), 4, "{posts:?}");
+        assert!(
+            posts.iter().all(|post| post == &posts[0]),
+            "the same items: {posts:?}"
+        );
+        assert_eq!(posts[0], vec!["a", "b"], "{posts:?}");
+        assert!(!log.text().contains("dropped"), "{}", log.text());
+        assert_eq!(forwarder.held(), 0);
+    }
+
+    /// The hub of 2026-11-22: every connection refused for two minutes of
+    /// tokio's paused clock, while records keep coming, then answered. Every
+    /// record is posted to the server that takes it exactly once, in order,
+    /// and nothing is dropped. With the earlier five-post limit (about 15 s)
+    /// every record of the first 105 s was given up.
+    #[tokio::test(start_paused = true)]
+    async fn a_hub_down_for_two_minutes_loses_nothing() {
+        let log = Captured::default();
+        let _guard = log.install();
+        let poster = Outage::new(Duration::from_secs(120), Duration::ZERO);
+        let forwarder = UsageForwarder::start_configured(poster.clone(), UsageFeedConfig::new(64));
+        let ids = numbered(20);
+        // One record every 7 s: the first at the outage's start, the last
+        // (133 s) after it.
+        for id in &ids {
+            forwarder.emit(item(id));
+            tokio::time::sleep(Duration::from_secs(7)).await;
+        }
+        until(Duration::from_secs(600), "the backlog delivered", || {
+            forwarder.held() == 0 && poster.taken_ids().len() >= ids.len()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(poster.taken_ids(), ids, "every record once, in order");
+        // Vacuity: the outage outlasted the old re-post window, and the
+        // posts in it really failed.
+        let refused = poster.refused_at();
+        assert!(
+            refused.len() > 5,
+            "more refused posts than the old limit: {refused:?}"
+        );
+        let first = refused.first().copied().expect("a refused post");
+        let last = refused.last().copied().expect("a refused post");
+        assert!(
+            last - first >= Duration::from_secs(90),
+            "refused for far longer than the old 15 s window: {refused:?}"
+        );
         assert_eq!(forwarder.dropped(), 0);
+        assert_eq!(forwarder.backlog_dropped(), 0);
+        let text = log.text();
+        assert!(
+            !text.contains("dropped"),
+            "nothing logged as dropped: {text}"
+        );
+        assert!(
+            text.contains("Connection refused"),
+            "the failures were refusals: {text}"
+        );
+    }
+
+    /// A poster for an outage: every post until `outage` has passed on
+    /// tokio's clock (from the poster's creation) is refused, each after
+    /// `post_takes`; later posts are taken. It records when each post was
+    /// made, what each taken post carried and when the refused ones failed.
+    #[derive(Debug)]
+    struct Outage {
+        start: tokio::time::Instant,
+        outage: Duration,
+        post_takes: Duration,
+        posts: Mutex<Vec<(Duration, bool, LlmProxyUsageBatch)>>,
+    }
+
+    impl Outage {
+        fn new(outage: Duration, post_takes: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                start: tokio::time::Instant::now(),
+                outage,
+                post_takes,
+                posts: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// When each post started, and whether it was taken.
+        fn post_times(&self) -> Vec<(Duration, bool)> {
+            self.posts
+                .lock()
+                .expect("lock")
+                .iter()
+                .map(|(at, taken, _)| (*at, *taken))
+                .collect()
+        }
+
+        fn refused_at(&self) -> Vec<Duration> {
+            self.post_times()
+                .into_iter()
+                .filter(|(_, taken)| !taken)
+                .map(|(at, _)| at)
+                .collect()
+        }
+
+        fn taken_ids(&self) -> Vec<String> {
+            let taken: Vec<LlmProxyUsageBatch> = self
+                .posts
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|(_, taken, _)| *taken)
+                .map(|(_, _, batch)| batch.clone())
+                .collect();
+            ids_of(&taken)
+        }
+    }
+
+    impl UsagePoster for Outage {
+        fn post<'a>(&'a self, batch: &'a LlmProxyUsageBatch) -> BoxFuture<'a, anyhow::Result<u16>> {
+            Box::pin(async move {
+                let at = self.start.elapsed();
+                let taken = at >= self.outage;
+                record_post(&self.posts, (at, taken, batch.clone()));
+                if taken {
+                    return Ok(200);
+                }
+                tokio::time::sleep(self.post_takes).await;
+                Err(post_error(
+                    "tcp connect error: Connection refused (os error 111)",
+                ))
+            })
+        }
+    }
+
+    /// The waits between failed posts double from 1 s and stop at 30 s, and
+    /// once the hub answers the rest of the backlog goes at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_backoff_is_capped_and_posting_resumes_when_the_hub_answers() {
+        let poster = Outage::new(Duration::from_secs(300), Duration::ZERO);
+        let forwarder =
+            UsageForwarder::start_configured(poster.clone(), UsageFeedConfig::new(2048));
+        // More than two posts' worth, so the drain after the outage takes
+        // several posts.
+        let ids = numbered(1200);
+        for id in &ids {
+            forwarder.emit(item(id));
+        }
+        until(Duration::from_secs(900), "the backlog delivered", || {
+            forwarder.held() == 0 && poster.taken_ids().len() >= ids.len()
+        })
+        .await;
+        let times = poster.post_times();
+        let refused: Vec<Duration> =
+            times.iter().filter(|(_, taken)| !taken).map(|(at, _)| *at).collect();
+        let gaps: Vec<u64> = refused.windows(2).map(|pair| (pair[1] - pair[0]).as_secs()).collect();
+        assert_eq!(&gaps[..6], &[1, 2, 4, 8, 16, 30], "{gaps:?}");
+        assert!(
+            gaps.iter().all(|gap| *gap <= 30),
+            "capped at 30 s: {gaps:?}"
+        );
+        assert!(
+            refused.len() >= 12,
+            "refused through the outage: {refused:?}"
+        );
+        let taken: Vec<Duration> =
+            times.iter().filter(|(_, taken)| *taken).map(|(at, _)| *at).collect();
+        assert_eq!(
+            taken.len(),
+            3,
+            "1200 items in posts of at most 500: {times:?}"
+        );
+        let last_refused = *refused.last().expect("refused");
+        assert!(
+            taken[0] - last_refused <= Duration::from_secs(30),
+            "the first post after the outage within the cap: {times:?}"
+        );
+        assert!(
+            taken[0] >= Duration::from_secs(300),
+            "taken only once the hub answers: {times:?}"
+        );
+        assert_eq!(
+            taken[2], taken[0],
+            "the rest of the backlog goes at once: {times:?}"
+        );
+        assert_eq!(poster.taken_ids(), ids);
+    }
+
+    /// The queue never fills while the hub is down: the task takes items
+    /// from it while it waits between posts and while a post is in flight
+    /// (here each refused post takes 10 s, as a post to a hub that never
+    /// answers takes the client's limit).
+    #[tokio::test(start_paused = true)]
+    async fn the_queue_keeps_draining_while_the_hub_is_down() {
+        let poster = Outage::new(Duration::from_secs(90), Duration::from_secs(10));
+        let forwarder = UsageForwarder::start_configured(poster.clone(), UsageFeedConfig::new(4));
+        let ids = numbered(60);
+        for id in &ids {
+            forwarder.emit(item(id));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        until(Duration::from_secs(600), "the backlog delivered", || {
+            forwarder.held() == 0 && poster.taken_ids().len() >= ids.len()
+        })
+        .await;
+        assert_eq!(forwarder.dropped(), 0, "the queue of 4 never filled");
+        assert_eq!(poster.taken_ids(), ids);
+        // Vacuity: posts were in flight for 10 s and the waits grew past the
+        // queue's room, so a task that does not drain meanwhile drops.
+        let refused = poster.refused_at();
+        assert!(
+            refused.windows(2).any(|pair| pair[1] - pair[0] > Duration::from_secs(10)),
+            "{refused:?}"
+        );
+    }
+
+    /// A backlog over its bound drops its oldest items, counts them and logs
+    /// them; the newest are delivered once the hub answers.
+    #[tokio::test(start_paused = true)]
+    async fn an_overflowing_backlog_drops_the_oldest_and_logs_them() {
+        let log = Captured::default();
+        let _guard = log.install();
+        let poster = Outage::new(Duration::from_secs(60), Duration::ZERO);
+        let forwarder = UsageForwarder::start_configured(
+            poster.clone(),
+            UsageFeedConfig {
+                bounds: BacklogBounds {
+                    max_items: 5,
+                    max_bytes: usize::MAX,
+                },
+                ..UsageFeedConfig::new(64)
+            },
+        );
+        let ids = numbered(12);
+        for id in &ids {
+            forwarder.emit(item(id));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        until(Duration::from_secs(600), "the backlog delivered", || {
+            forwarder.held() == 0 && !poster.taken_ids().is_empty()
+        })
+        .await;
+        assert_eq!(poster.taken_ids(), ids[7..].to_vec(), "the newest five");
+        assert_eq!(forwarder.backlog_dropped(), 7);
+        let lines = log.lines_with("the usage record backlog is full");
+        assert!(!lines.is_empty(), "{}", log.text());
+        let logged: usize = lines.iter().map(|line| field(line, "records")).sum();
+        assert_eq!(logged, 7, "{lines:?}");
+        assert!(
+            lines.iter().all(|line| line.contains("session_ids=ses")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.len() <= poster.post_times().len(),
+            "at most one line per post: {lines:?}"
+        );
+    }
+
+    /// The byte bound drops the oldest items too.
+    #[tokio::test(start_paused = true)]
+    async fn the_byte_bound_drops_the_oldest_too() {
+        let poster = Outage::new(Duration::from_secs(30), Duration::ZERO);
+        let size = json_size(&item("r000"));
+        let forwarder = UsageForwarder::start_configured(
+            poster.clone(),
+            UsageFeedConfig {
+                bounds: BacklogBounds {
+                    max_items: usize::MAX,
+                    max_bytes: 3 * size,
+                },
+                ..UsageFeedConfig::new(64)
+            },
+        );
+        let ids = numbered(8);
+        for id in &ids {
+            forwarder.emit(item(id));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        until(Duration::from_secs(600), "the backlog delivered", || {
+            forwarder.held() == 0 && !poster.taken_ids().is_empty()
+        })
+        .await;
+        assert_eq!(poster.taken_ids(), ids[5..].to_vec(), "the newest three");
+        assert_eq!(forwarder.backlog_dropped(), 5);
+    }
+
+    /// A post holds at most 500 items and 1 MiB of JSON.
+    #[test]
+    fn a_post_is_bounded_by_items_and_bytes() {
+        let mut backlog = Backlog::new(BacklogBounds::default());
+        for id in numbered(600) {
+            backlog.push(item(&id));
+        }
+        assert_eq!(backlog.take_batch().items.len(), LLM_PROXY_USAGE_BATCH_MAX);
+        backlog.release();
+        let mut large = Backlog::new(BacklogBounds::default());
+        let mut big = item("big");
+        if let Some(record) = &mut big.record {
+            record.model = vec![b'm'; 300 * 1024];
+        }
+        for _ in 0..5 {
+            large.push(big.clone());
+        }
+        let batch = large.take_batch();
+        assert_eq!(batch.items.len(), 3, "three of about 300 KiB fit in 1 MiB");
+        let mut huge = Backlog::new(BacklogBounds::default());
+        let mut alone = item("alone");
+        if let Some(record) = &mut alone.record {
+            record.model = vec![b'm'; 2 * POST_BYTES_MAX];
+        }
+        huge.push(alone);
+        assert_eq!(huge.take_batch().items.len(), 1, "a larger item goes alone");
+    }
+
+    /// A paused current-thread runtime of its own, so a test can drop it in
+    /// the middle of an outage as a crash would end the proxy: its tasks
+    /// stop where they are, with nothing run on the way out.
+    fn paused_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("runtime")
+    }
+
+    fn with_state_dir(dir: &Path, capacity: usize) -> UsageFeedConfig {
+        UsageFeedConfig {
+            state_dir: Some(dir.to_path_buf()),
+            ..UsageFeedConfig::new(capacity)
+        }
+    }
+
+    /// The request ids the backlog file lists.
+    fn file_ids(path: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(path).expect("read the backlog file");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        assert_eq!(document["format"], USAGE_BACKLOG_FORMAT);
+        document["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["record"]["requestId"].as_str().expect("requestId").to_string())
+            .collect()
+    }
+
+    /// A proxy that crashes during an outage keeps its backlog in the state
+    /// directory: the next start posts it first, each record once, and
+    /// removes the file once it is delivered.
+    #[test]
+    fn a_restart_delivers_the_kept_backlog_exactly_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(USAGE_BACKLOG_FILE);
+        let before = Scripted::new(&[Ok(200), Err("tcp connect error: Connection refused")]);
+        {
+            let runtime = paused_runtime();
+            runtime.block_on(async {
+                let forwarder = UsageForwarder::start_configured(
+                    before.clone(),
+                    with_state_dir(dir.path(), 16),
+                );
+                forwarder.emit(item("delivered"));
+                settle(&before, 1).await;
+                for id in ["b", "c", "d"] {
+                    forwarder.emit(item(id));
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                tokio::time::sleep(SPILL_INTERVAL * 2).await;
+                assert_eq!(forwarder.held(), 3);
+            });
+            // Vacuity: the file lists the backlog, the delivered record not.
+            assert_eq!(file_ids(&path), vec!["b", "c", "d"]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+            // The crash: the runtime and its tasks end here.
+        }
+        assert_eq!(before.posts()[0], vec!["delivered"]);
+        let after = Recording::new(200);
+        let runtime = paused_runtime();
+        runtime.block_on(async {
+            let forwarder =
+                UsageForwarder::start_configured(after.clone(), with_state_dir(dir.path(), 16));
+            forwarder.emit(item("e"));
+            until(
+                Duration::from_secs(60),
+                "the kept backlog delivered",
+                || after.ids().len() >= 4,
+            )
+            .await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(forwarder.held(), 0);
+        });
+        assert_eq!(
+            after.ids(),
+            vec!["b", "c", "d", "e"],
+            "kept first, once each"
+        );
+        assert!(
+            !path.exists(),
+            "the file is removed once the backlog is delivered"
+        );
+    }
+
+    /// Without failed posts nothing is written: the file is for outages.
+    #[tokio::test(start_paused = true)]
+    async fn a_hub_that_answers_leaves_no_backlog_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let poster = Recording::new(200);
+        let forwarder =
+            UsageForwarder::start_configured(poster.clone(), with_state_dir(dir.path(), 16));
+        for id in ["a", "b"] {
+            forwarder.emit(item(id));
+            tokio::time::sleep(SPILL_INTERVAL * 2).await;
+        }
+        assert_eq!(poster.ids(), vec!["a", "b"]);
+        assert!(!dir.path().join(USAGE_BACKLOG_FILE).exists());
+    }
+
+    /// A backlog file that cannot be used is logged and removed, and the
+    /// feed starts with an empty backlog and works; a malformed item costs
+    /// only itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_corrupt_backlog_file_is_discarded_with_a_log() {
+        let good = serde_json::to_string(&item("kept")).expect("item");
+        let bounds = BacklogBounds {
+            max_items: 64,
+            max_bytes: 4096,
+        };
+        let cases: Vec<(&str, String, Option<u32>)> = vec![
+            ("not JSON", "{\"format\": \"ah-usage-b".to_string(), None),
+            (
+                "another format",
+                r#"{"format": "ah-usage-backlog/v0", "items": []}"#.to_string(),
+                None,
+            ),
+            (
+                "larger than twice the byte bound",
+                format!(
+                    r#"{{"format": "{USAGE_BACKLOG_FORMAT}", "items": [{good}], "pad": "{}"}}"#,
+                    "x".repeat(9000)
+                ),
+                None,
+            ),
+            (
+                "readable by others",
+                format!(r#"{{"format": "{USAGE_BACKLOG_FORMAT}", "items": [{good}]}}"#),
+                Some(0o644),
+            ),
+        ];
+        for (case, contents, mode) in cases {
+            let log = Captured::default();
+            let _guard = log.install();
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(USAGE_BACKLOG_FILE);
+            write_atomic(&path, contents.as_bytes(), 0o600).expect("write");
+            #[cfg(unix)]
+            if let Some(mode) = mode {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                    .expect("chmod");
+            }
+            #[cfg(not(unix))]
+            if mode.is_some() {
+                continue;
+            }
+            let poster = Recording::new(200);
+            let forwarder = UsageForwarder::start_configured(
+                poster.clone(),
+                UsageFeedConfig {
+                    bounds,
+                    ..with_state_dir(dir.path(), 16)
+                },
+            );
+            forwarder.emit(item("new"));
+            until(Duration::from_secs(10), case, || !poster.ids().is_empty()).await;
+            assert_eq!(poster.ids(), vec!["new"], "{case}: nothing loaded");
+            assert_eq!(
+                log.lines_with("backlog file cannot be used").len(),
+                1,
+                "{case}: {}",
+                log.text()
+            );
+            assert!(!path.exists(), "{case}: removed");
+        }
+
+        // One malformed item among good ones: dropped and counted.
+        let log = Captured::default();
+        let _guard = log.install();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(USAGE_BACKLOG_FILE);
+        let contents = format!(
+            r#"{{"format": "{USAGE_BACKLOG_FORMAT}", "items": [{good}, {{"capture_session_id": 7}}]}}"#
+        );
+        write_atomic(&path, contents.as_bytes(), 0o600).expect("write");
+        let poster = Recording::new(200);
+        let forwarder =
+            UsageForwarder::start_configured(poster.clone(), with_state_dir(dir.path(), 16));
+        forwarder.emit(item("new"));
+        until(Duration::from_secs(10), "posted", || {
+            poster.ids().len() >= 2
+        })
+        .await;
+        assert_eq!(poster.ids(), vec!["kept", "new"]);
+        let malformed = log.lines_with("dropped malformed items");
+        assert_eq!(malformed.len(), 1, "{}", log.text());
+        assert_eq!(field(&malformed[0], "malformed"), 1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!path.exists(), "removed once delivered");
+    }
+
+    /// A refusal or a rejection is final: posted once, and the next item is
+    /// posted afresh.
+    #[tokio::test]
+    async fn a_refused_or_rejected_post_is_not_posted_again() {
+        for status in [400u16, 401, 403, 404, 413] {
+            let poster = Scripted::new(&[Ok(status), Ok(200)]);
+            let forwarder = UsageForwarder::start_with(poster.clone(), 16, FAST);
+            forwarder.emit(item("a"));
+            settle(&poster, 1).await;
+            assert_eq!(poster.posts().len(), 1, "HTTP {status} is posted once");
+            forwarder.emit(item("next"));
+            settle(&poster, 2).await;
+            assert_eq!(poster.posts()[1], vec!["next"], "HTTP {status}");
+            assert_eq!(forwarder.held(), 0);
+        }
+    }
+
+    /// A rejected post's items are logged with what they held.
+    #[tokio::test]
+    async fn a_rejected_post_is_logged_with_its_records() {
+        let log = Captured::default();
+        let _guard = log.install();
+        let poster = Scripted::new(&[Ok(400)]);
+        let forwarder = UsageForwarder::start_with(poster.clone(), 16, FAST);
+        forwarder.emit(item("lost"));
+        settle(&poster, 1).await;
+        let lines = log.lines_with("did not take a batch of usage records");
+        assert_eq!(lines.len(), 1, "{}", log.text());
+        for field in [
+            "records=1",
+            "notices=0",
+            "sessions=1",
+            "session_ids=ses",
+            "HTTP 400",
+        ] {
+            assert!(lines[0].contains(field), "{field} in {}", lines[0]);
+        }
+    }
+
+    #[test]
+    fn the_backoff_doubles_up_to_its_bound() {
+        let retry = RetryPolicy::default();
+        let waits: Vec<u64> = (1..=8).map(|failures| retry.backoff(failures).as_secs()).collect();
+        assert_eq!(waits, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(retry.backoff(u32::MAX), Duration::from_secs(30));
     }
 
     #[tokio::test]
@@ -226,7 +1924,9 @@ mod tests {
         }
         let forwarder = UsageForwarder::start(Arc::new(Stuck), 2);
         forwarder.emit(item("in-flight"));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Emitted without yielding, so the task cannot take any of them
+        // before the queue of 2 is full.
         for id in ["q1", "q2", "over-1", "over-2"] {
             forwarder.emit(item(id));
         }

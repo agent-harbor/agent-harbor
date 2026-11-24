@@ -146,6 +146,13 @@ pub struct ProposalDecisionInfo {
     /// The approver's note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Which proof of the local owner decided: `approver_token` (the
+    /// `X-AH-Proposal-Approver` header), `gui_token` (`AhUiToken`) or
+    /// `webui_session` (the WebUI's `ah_ui_session` cookie, with
+    /// `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`). Absent
+    /// for a signed-in principal and for decisions recorded before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
 }
 
 /// An over-envelope approval attempt that was escalated.

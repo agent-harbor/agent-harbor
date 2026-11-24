@@ -159,13 +159,15 @@ describe('Footer keyboard shortcuts', () => {
     const createDraft = vi.fn();
     renderFooter(createDraft, { platform: 'Linux x86_64' });
 
-    const newTaskButton = screen.getByRole('button', { name: 'New draft task (Ctrl+N)' });
-    const shortcutPrefix = newTaskButton.querySelector('span');
+    // On a phone the contextual hints go first (below md), then New
+    // conversation (below sm); All shortcuts stays.
+    const newTaskButton = screen.getByRole('button', { name: 'New conversation (Ctrl+N)' });
     const shortcutToolbar = screen.getByRole('toolbar', { name: 'Keyboard shortcuts' });
+    const allShortcuts = screen.getByRole('button', { name: 'All shortcuts (Ctrl+?)' });
 
-    expect(shortcutPrefix?.className).toContain('hidden');
-    expect(shortcutPrefix?.className).toContain('sm:inline');
+    expect(newTaskButton.className).toContain('hidden sm:inline-flex');
     expect(shortcutToolbar.className).toContain('hidden');
-    expect(shortcutToolbar.className).toContain('sm:flex');
+    expect(shortcutToolbar.className).toContain('md:flex');
+    expect(allShortcuts.className).not.toContain('hidden');
   });
 });

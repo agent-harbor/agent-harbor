@@ -57,6 +57,9 @@ pub mod loss_backtest;
 pub mod onboarding;
 pub mod opencode_login;
 pub mod outbound_guard;
+pub mod passkey;
+pub mod pool_admission;
+pub mod pool_claim;
 pub mod profile_safe;
 pub mod projection;
 pub mod provider_headers;
@@ -178,18 +181,23 @@ pub use reset::{HttpResetAdapter, ResetAction, ResetOutcome};
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{
     ADMISSION_DEFERRED_CAUSE, AdmissionInputs, AdmissionWait, AdmittedSelection, LaunchClass,
-    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, gate_input_from_limits,
-    reset_ordering_decided_admitted, select_assignments_admitted,
+    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, WEEKLY_ADMISSION_DEFERRED_CAUSE,
+    gate_input_from_limits, reset_ordering_decided_admitted, select_assignments_admitted,
     select_assignments_admitted_with_repo_policy,
 };
 pub use selection::{
     AccountAssignment, AccountCandidate, ConcentrateDecision, ConcentrateInputs, DemandForecast,
     LiveSessionCounts, LoadFallbackDecider, NoPermittedAccountError, PolicyFilteredCandidates,
     PolicyWeights, ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
-    overdue_boost, plan_concentrate_to_unlock, plan_reset_spend, rank_load_fallback,
-    reset_ordering_decided, reset_ordering_decided_with_tiers, reset_spend_priority, score_account,
-    select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
+    overdue_boost, passes_hard_exclusions, plan_concentrate_to_unlock, plan_reset_spend,
+    rank_load_fallback, remaining_fraction, reset_ordering_decided,
+    reset_ordering_decided_with_tiers, reset_spend_priority, score_account, select_assignments,
+    select_assignments_with_plan, select_assignments_with_repo_policy,
     select_assignments_with_tiers, select_permitted_fallback, weekly_expiry,
+};
+pub use selection::{
+    BoundExhausted, CONCURRENCY_CAP_DEFERRED_CAUSE, CONCURRENCY_CAP_RETRY_MS,
+    bound_exhausted_outcome, new_binding_bound, within_new_binding_bound,
 };
 pub use standing::{AccountStanding, StandingSource, StandingState};
 pub use two_factor::{

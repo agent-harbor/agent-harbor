@@ -8,7 +8,8 @@
  * chevrons) to indicate the priority. Clicking on it brings a menu to set the
  * priority. This can be just in front of the task name in the top bar."
  *
- * Three upward chevrons, the lit ones showing the level, drawn as the other
+ * Three chevrons in a row (horizontal since 2026-11-19), the lit ones showing
+ * the level, between the progress ring and the task's title, drawn as the other
  * crumb icons are (monochrome, 14 px, the same hover and focus ring), with a
  * small dot in the level's colour as its only accent. A menu button (the WAI-ARIA menu button pattern,
  * https://www.w3.org/WAI/ARIA/apg/patterns/menu-button/): the button has
@@ -22,6 +23,7 @@
  * goes (the inbox context in the app) is the caller's.
  */
 
+import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { Present } from '../../lib/Present';
 import { For, Show, createSignal, onCleanup, createUniqueId, type JSX } from 'solid-js';
 
@@ -39,7 +41,7 @@ export interface PriorityLightProps {
   onChange: (level: SessionPriority) => Promise<SessionPriority>;
   /** Disables the control, e.g. while a session is not known yet. */
   disabled?: boolean;
-  /** 24 px tall, as the breadcrumb's small icons (the copy-branch button); 28 px otherwise. */
+  /** 24 px tall, as the breadcrumb's small icons (share, open in IDE); 28 px otherwise. */
   compact?: boolean;
 }
 
@@ -49,37 +51,39 @@ export interface PriorityLightProps {
  * "The priority button still looks too different from the others").
  */
 const ACCENT_CLASS: Record<PriorityLightTone, string> = {
-  urgent: 'fill-red-400',
-  high: 'fill-amber-300',
-  normal: 'fill-cyan-400',
+  urgent: 'fill-status-error',
+  high: 'fill-status-waiting',
+  normal: 'fill-brand',
   low: 'fill-transparent',
 };
 
 /**
- * Three stacked upward chevrons in the crumb icons' 14 px, 2-stroke style;
- * the lit ones (from the bottom) in the icon's colour, the others faint.
+ * Three chevrons side by side, pointing right (the operator, 2026-11-19: "make
+ * it horizontal instead of vertical … the individual chevrons would be a bit
+ * bolder"), in the crumb icons' 14 px box with a 2.75 stroke; the lit ones
+ * (from the left) in the icon's colour, the others faint, so the level reads
+ * left to right as it rises.
  */
 function PriorityGlyph(props: {
   lit: number;
   total: number;
   tone: PriorityLightTone;
 }): JSX.Element {
-  // Top to bottom, so the lit chevrons are the lower ones and read as a rising level.
-  const rows = () => Array.from({ length: props.total }, (_, index) => index);
-  const y = (index: number) => 5 + index * 6;
+  const columns = () => Array.from({ length: props.total }, (_, index) => index);
+  const x = (index: number) => 3.5 + index * 6.5;
   return (
     <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <For each={rows()}>
+      <For each={columns()}>
         {index => (
           <path
-            d={`M6 ${y(index) + 4}l6-5 6 5`}
+            d={`M${x(index)} 8.5l4.5 5-4.5 5`}
             stroke="currentColor"
-            stroke-width="2"
+            stroke-width="2.75"
             stroke-linecap="round"
             stroke-linejoin="round"
-            stroke-opacity={props.total - index <= props.lit ? 1 : 0.3}
+            stroke-opacity={index < props.lit ? 1 : 0.3}
             data-chevron
-            data-lit={props.total - index <= props.lit ? 'true' : 'false'}
+            data-lit={index < props.lit ? 'true' : 'false'}
           />
         )}
       </For>
@@ -195,7 +199,8 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
       <button
         ref={button}
         type="button"
-        class={`inline-flex ${props.compact ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded text-muted transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50`}
+        // The bar's trigger look: its pressed fill while the menu is open (POP-13).
+        class={`${barIconButtonClass({ size: props.compact ? 'sm' : 'md', on: open() })} disabled:opacity-50`}
         aria-label={light().label}
         title={`${light().label} (click to change)`}
         aria-haspopup="menu"
@@ -222,7 +227,7 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
           id={menuId}
           role="menu"
           aria-label="Priority"
-          class="absolute left-0 top-full z-50 mt-1 w-40 rounded-lg border border-bdr-subtle bg-surface-page py-1 shadow-lg"
+          class="popup-surface popup-list absolute left-0 top-full z-50 mt-1 w-40"
           data-testid="priority-light-menu"
           onKeyDown={onMenuKeyDown}
         >
@@ -232,21 +237,23 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
                 role="menuitemradio"
                 aria-checked={entry.level === light().level}
                 tabindex="-1"
-                class="flex cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-xs text-secondary hover:bg-surface-hover/50 hover:text-heading focus:bg-surface-hover focus:text-heading focus:outline-none"
+                class="popup-item cursor-pointer justify-between focus:outline-none"
                 data-testid={`priority-light-option-${entry.level}`}
                 onClick={() => void choose(entry.level)}
               >
-                <span>
-                  <span aria-hidden="true">{entry.level === light().level ? '✓ ' : '  '}</span>
+                <span class="flex items-center gap-1.5">
+                  <span class="w-3 text-brand" aria-hidden="true">
+                    {entry.level === light().level ? '✓' : ''}
+                  </span>
                   {entry.name}
                 </span>
-                <kbd class="font-mono text-[10px] text-muted">{entry.key}</kbd>
+                <kbd class="kbd">{entry.key}</kbd>
               </div>
             )}
           </For>
           <Present when={error()}>
             {message => (
-              <p class="px-3 py-1 text-[11px] text-red-300" role="alert">
+              <p class="popup-item-meta px-2.5 py-1 text-status-error" role="alert">
                 Could not change the priority: {message()}
               </p>
             )}

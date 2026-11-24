@@ -19,7 +19,7 @@ import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { InboxProvider } from '../../../contexts/InboxContext';
-import { InboxNavigation, readStatusText } from '../InboxNavigation';
+import { StatusBarInbox, indexingText, readStatusText } from '../InboxNavigation';
 
 const reads = vi.hoisted(() => ({ next: [] as Array<() => Promise<unknown>>, count: 0 }));
 
@@ -61,7 +61,7 @@ function mount() {
         path="*"
         component={() => (
           <InboxProvider>
-            <InboxNavigation />
+            <StatusBarInbox />
           </InboxProvider>
         )}
       />
@@ -110,6 +110,38 @@ describe('a slow or failed inbox read is not an empty inbox', () => {
     expect(readStatusText(loading, true, 5_000)?.kind).toBe('loading');
     expect(readStatusText({ state: 'current' }, true, 5_000)).toBeNull();
     expect(readStatusText({ state: 'failed', message: 'refused' }, true, 0)?.kind).toBe('failed');
+  });
+
+  // M16: while the server builds the persisted wait state of the sessions it
+  // had before it kept one, the order may be missing some of them; the bell
+  // says how many, so a partial inbox never looks complete.
+  it('a_partial_wait_state_says_how_many_sessions_are_not_yet_indexed', async () => {
+    reads.next.push(() =>
+      Promise.resolve({
+        generatedAt: new Date().toISOString(),
+        items: [],
+        backfill: { done: 4380, total: 4612 },
+        unknown: 232,
+      }),
+    );
+    mount();
+    const line = await screen.findByTestId('inbox-indexing');
+    expect(line.textContent).toBe('232 sessions not yet indexed (4380/4612)');
+    fireEvent.click(screen.getByTestId('input-required-trigger'));
+    const list = await screen.findByTestId('inbox-list');
+    expect(list.querySelector('[data-testid="inbox-indexing-list"]')).not.toBeNull();
+    expect(list.textContent).not.toContain('Nothing waits for you.');
+  });
+
+  it('the_indexing_line_names_the_unknown_sessions_and_the_progress', () => {
+    expect(indexingText({ backfill: null, unknown: 0 })).toBeNull();
+    expect(indexingText({ backfill: null, unknown: 1 })).toBe('1 session not yet indexed');
+    expect(indexingText({ backfill: { done: 10, total: 12 }, unknown: 0 })).toBe(
+      'Indexing sessions… 10/12',
+    );
+    expect(indexingText({ backfill: { done: 1, total: 3 }, unknown: 2 })).toBe(
+      '2 sessions not yet indexed (1/3)',
+    );
   });
 });
 

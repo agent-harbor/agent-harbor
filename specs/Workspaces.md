@@ -1,7 +1,7 @@
 ---
 title: Workspaces
 status: Draft
-last_updated: 2026-10-11
+last_updated: 2026-11-23
 ---
 
 # Workspaces
@@ -24,7 +24,7 @@ A workspace is a directory containing one or more VCS repositories. It is the or
 
 - Replacing per-repository operations. Single-repo commands (e.g., `ah agent fs init-session`) still resolve to a specific repo within the workspace.
 - Supporting workspaces that span multiple unrelated directory trees. A workspace is always a single rooted directory.
-- Managing repository cloning or synchronization. Workspace detection works with whatever repositories are already on disk.
+- Managing repository cloning or synchronization. Workspace detection works with whatever repositories are already on disk, and Agent Harbor never clones, fetches into or updates the user's checkouts. To model the state of their remotes, the daemon fetches them into bare mirrors of its own, or into the user's Reprobuild clone caches when configured, and never writes a checkout ([Repository-State-Fetcher.md](Repository-State-Fetcher.md), ☐ planned).
 - Providing cross-workspace search or task aggregation. Each workspace is an independent unit.
 
 ## Definition
@@ -360,7 +360,9 @@ ah workspace show
 
 ### `ah workspace repos`
 
-Lists all repositories within the workspace, including their VCS type, current branch, and remote URLs (`--format json` for scripting).
+Lists all repositories within the workspace, including their VCS type, current branch, and remote URLs (`--format json` for scripting). A remote URL is the one Git fetches (`insteadOf` applied), shown with its user info removed, so a token or password embedded in it is never printed.
+
+✓ Implemented (RSF-M1 stage 4): each remote also shows its state from the [repository state fetcher](Repository-State-Fetcher.md#reading-and-subscribing): the fetch state with Git's reason for a failure (`ok`, `auth_required`, `not_found`, `unreachable`, `timed_out`, `offline`, …), the default branch and its tip, when that state was last confirmed, and when the next round is due. The model is read from the daemon's database, read-only; a remote is identified as the fetcher identifies it, so one the fetcher models through another checkout is shown too. When background fetching is off in the configuration, the state is marked as not being refreshed. `--format json` carries the same fields in each remote's `fetcher` object (`state`, `error`, `default_branch`, `default_tip`, `confirmed_at`, `last_attempt_at`, `next_due_at`, `tier`, `refreshing`), `null` for a remote the fetcher has no model of; the text form prints one line per modelled remote below its repository.
 
 ```bash
 ah workspace repos

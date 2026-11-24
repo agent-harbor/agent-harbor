@@ -32,6 +32,7 @@ interface Call {
 }
 
 interface BackgroundProcessModule {
+  appImageExtractBase(environment: NodeJS.ProcessEnv): string;
   getAhBinaryPath(): string;
   getBackgroundProcessBinaryPath(layout?: undefined, ahBinary?: string): string | null;
   ensureBackgroundProcessRunning(options: {

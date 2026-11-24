@@ -5,11 +5,18 @@
  * The left sidebar's ViewModel (specs/WebUI-PRD.md, WHOME-AREQ2/3): ONE
  * sidebar, which the home page and the task page both render (operator,
  * 2026-11-18: "There is only one sidebar, both pages should get the same").
- * It reads the workspace tree (conversations, initiatives with their
- * campaigns, other sessions, history) and polls it while its page is on
+ * It reads the workspace tree (conversations, the active branches with their
+ * plans and sessions, history) and polls it while its page is on
  * screen, keeps which rows show their nested sessions, the History group's
  * search, and the progress popup. The only per-page input is what is selected:
  * the open conversation on the home page, the current session on the task page.
+ *
+ * Widening (the operator, 2026-11-18): "gradual resizing of the sessions
+ * sidebar turns it into a card grid similar to the current dashboard". The
+ * View reports the sidebar's width; from {@link CARD_MIN_WIDTH} up its rows are
+ * the dashboard's session cards (and initiative, conversation and history
+ * cards in the same frame), in more columns as it grows. Maximizing it (the
+ * page's sidebar toggle, double-clicked) widens it in place: it never navigates.
  */
 
 import {
@@ -39,7 +46,13 @@ import {
 import { sortByLastActivity } from '../../lib/chat-history-time';
 import type { StepUpRequirement } from '../../lib/data-access';
 import { HOME_PATH, INITIATIVES_SHOWN, conversationPath } from '../../pages/home/config';
-import { buildHomeTree, type HomeTree, type SessionNode } from '../../pages/home/home-tree';
+import {
+  buildHomeTree,
+  calmBranchOrder,
+  type BranchOrderState,
+  type HomeTree,
+  type SessionNode,
+} from '../../pages/home/home-tree';
 import {
   HistoryReadRefused,
   type ChatHistorySessionItemDto,
@@ -47,13 +60,22 @@ import {
 import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm';
 import { staleMessage } from '../../viewmodel/session-list-state-vm';
 import type { ConversationSummary, Initiative, TreeSession } from '../../pages/home/types';
+import type { SessionCardServicesOverride } from '../../contexts/SessionCardServicesContext';
 import type { ProgressTarget, WorkspaceSidebarServices } from './workspace-sidebar-services';
 import {
   flattenSessions,
   initiativeSessions,
+  sessionCardRecord,
   sessionInfos,
   type ProgressPlan,
 } from './workspace-tree';
+
+/**
+ * From this width (px) up the sidebar shows cards instead of rows: two columns
+ * from here (about 640), three from 900, four from 1200 (the View's container
+ * queries, which match it).
+ */
+export const CARD_MIN_WIDTH = 600;
 
 /** What the page has open: the sidebar highlights it. */
 export type SidebarSelection =
@@ -69,10 +91,10 @@ export interface WorkspaceSidebarOptions {
    * layout. Absent (the sidebar alone), the ViewModel keeps it.
    */
   fullWidth?: Accessor<boolean>;
-  /** The header's full-width button. */
-  toggleFullWidth?: () => void;
   /** The sidebar's page is on screen: only then does it read (a warm task page does not). */
   active?: Accessor<boolean>;
+  /** Rows whose sub-tree starts collapsed (their sub-session count's key; a story's). */
+  initialCollapsed?: readonly string[];
 }
 
 /** One entry of the History group. */
@@ -100,20 +122,71 @@ const HISTORY_MAX_AGE_MS = 60_000;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+/**
+ * A failed tree read, as the sidebar says it (LSB-26): what could not be read
+ * (`title`), the reason in words (`summary`: "Server error 500") and the raw
+ * failure (`detail`: the request and its status, for a tooltip).
+ */
+export interface TreeReadError {
+  title: string;
+  summary: string;
+  detail: string;
+  /** The lists that could not be read. */
+  failed: ReadonlySet<'conversations' | 'initiatives' | 'sessions'>;
+}
+
+const TREE_READS = ['conversations', 'initiatives', 'sessions'] as const;
+const TREE_READ_NAMES = {
+  conversations: 'conversations',
+  initiatives: 'active branches',
+  sessions: 'sessions',
+} as const;
+
+function treeReadError(results: PromiseSettledResult<unknown>[]): TreeReadError | undefined {
+  const failed = TREE_READS.filter((_, i) => results[i]?.status === 'rejected');
+  if (failed.length === 0) return undefined;
+  const reasons = results.flatMap(r => (r.status === 'rejected' ? [message(r.reason)] : []));
+  const detail = reasons.join('\n');
+  const status = /\b([45]\d\d)\b/.exec(reasons[0] ?? '')?.[1];
+  return {
+    title:
+      failed.length === TREE_READS.length
+        ? "Couldn't load the sidebar"
+        : `Couldn't load ${failed.map(name => TREE_READ_NAMES[name]).join(' or ')}`,
+    summary: status ? `Server error ${status}` : 'The server did not answer.',
+    detail,
+    failed: new Set(failed),
+  };
+}
+
 export function createWorkspaceSidebarVM(
   services: WorkspaceSidebarServices,
   options: WorkspaceSidebarOptions,
 ) {
   const active = options.active ?? (() => true);
-  const [ownFullWidth, setOwnFullWidth] = createSignal(false);
+  const fullWidth = options.fullWidth ?? (() => false);
+  /** The sidebar's width as the View measured it (0 until measured). */
+  const [width, setWidth] = createSignal(0);
+  /** A session card's notice (a refused Stop, a copied share link). */
+  const [notice, setNotice] = createSignal<{ kind: 'success' | 'error'; message: string } | null>(
+    null,
+  );
+  const cardServices: SessionCardServicesOverride = {
+    subscribe: services.cards.events,
+    diffSession: services.cards.diffSession,
+    createShare: services.cards.createShare,
+  };
 
   const [conversations, setConversations] = createSignal<ConversationSummary[]>();
   const [initiatives, setInitiatives] = createSignal<Initiative[]>();
   const [sessions, setSessions] = createSignal<TreeSession[]>();
   const [loaded, setLoaded] = createSignal(false);
-  const [error, setError] = createSignal<string>();
+  const [error, setError] = createSignal<TreeReadError>();
 
-  const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
+  // The rows whose sub-tree is collapsed (every row starts expanded).
+  const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(
+    new Set(options.initialCollapsed ?? []),
+  );
   const [historyOpen, setHistoryOpen] = createSignal(false);
   const [allInitiatives, setAllInitiatives] = createSignal(false);
   const urlQuery = services.urlQuery;
@@ -143,10 +216,7 @@ export function createWorkspaceSidebarVM(
     if (c.status === 'fulfilled') setConversations(c.value);
     if (i.status === 'fulfilled') setInitiatives(i.value);
     if (s.status === 'fulfilled') setSessions(s.value);
-    const failed = [c, i, s].find(r => r.status === 'rejected') as
-      | PromiseRejectedResult
-      | undefined;
-    setError(failed ? message(failed.reason) : undefined);
+    setError(treeReadError([c, i, s]));
   };
 
   // Reads run in the browser only, and only while the page is on screen.
@@ -172,19 +242,20 @@ export function createWorkspaceSidebarVM(
   const [view, setView] = createStore<{ tree: HomeTree }>({
     tree: buildHomeTree({ conversations: [], initiatives: [], sessions: [] }),
   });
-  createEffect(() =>
-    setView(
-      'tree',
-      reconcile(
-        buildHomeTree({
-          conversations: conversations() ?? [],
-          initiatives: initiatives() ?? [],
-          sessions: sessions() ?? [],
-        }),
-        { key: 'id', merge: true },
-      ),
-    ),
-  );
+  // The Active branches keep their order between reads (calmBranchOrder): a
+  // re-sort waits for BRANCH_RESORT_MS, or for a row's inbox priority to change.
+  let branchOrder: BranchOrderState | null = null;
+  createEffect(() => {
+    const built = buildHomeTree({
+      conversations: conversations() ?? [],
+      initiatives: initiatives() ?? [],
+      sessions: sessions() ?? [],
+      ...(services.inboxPriority ? { inboxPriority: services.inboxPriority } : {}),
+    });
+    const calm = calmBranchOrder(built.initiatives, branchOrder, (services.now ?? Date.now)());
+    branchOrder = calm.state;
+    setView('tree', reconcile({ ...built, initiatives: calm.rows }, { key: 'id', merge: true }));
+  });
   const tree = () => view.tree;
 
   // The History group's search: the history list follows the query once typing pauses.
@@ -256,11 +327,7 @@ export function createWorkspaceSidebarVM(
   /** Every session the tree holds, so the history list does not repeat one. */
   const treeSessionIds = createMemo(() => {
     const t = tree();
-    const forests = [
-      ...t.initiatives.flatMap(initiativeSessions),
-      ...t.otherSessions,
-      ...t.history,
-    ];
+    const forests = [...t.initiatives.flatMap(initiativeSessions), ...t.history];
     return new Set(flattenSessions(forests).map(entry => entry.node.id));
   });
 
@@ -348,10 +415,10 @@ export function createWorkspaceSidebarVM(
     /** The new-conversation entry is what the page shows. */
     newSelected: () => selection()?.kind === 'new',
 
-    /** A row shows its nested sessions (its count pill was pressed). */
-    isExpanded: (key: string) => expanded().has(key),
+    /** A row shows its sub-tree (expanded unless its count was pressed to collapse it). */
+    isExpanded: (key: string) => !collapsed().has(key),
     toggleExpanded: (key: string) =>
-      setExpanded(prev => {
+      setCollapsed(prev => {
         const next = new Set(prev);
         if (next.has(key)) next.delete(key);
         else next.add(key);
@@ -365,6 +432,8 @@ export function createWorkspaceSidebarVM(
     /** The History group is open: toggled, or a query is typed. */
     historyOpen: () => historyOpen() || query() !== '',
     toggleHistory: () => setHistoryOpen(v => !v),
+    /** The clock the History rows' relative dates read (`services.now`, else the system's). */
+    now: () => new Date((services.now ?? Date.now)()),
     query,
     setQuery,
     facets,
@@ -380,8 +449,30 @@ export function createWorkspaceSidebarVM(
       setProgress(null);
     },
 
-    fullWidth: options.fullWidth ?? ownFullWidth,
-    toggleFullWidth: options.toggleFullWidth ?? (() => setOwnFullWidth(v => !v)),
+    /** The sidebar fills the page's width (widened in place; the URL stays). */
+    fullWidth,
+    /** The sidebar's measured width (px). */
+    width,
+    setWidth,
+    /** The rows are cards: the sidebar is wide enough, or at the full width. */
+    cards: () => fullWidth() || width() >= CARD_MIN_WIDTH,
+    /** What the dashboard's session cards reach (their `SessionCardServicesProvider`). */
+    cardServices,
+    /** The REST record a session's card draws. */
+    cardRecord: sessionCardRecord,
+    stopSession: (id: string) => {
+      services.cards
+        .stop(id)
+        .catch(error => setNotice({ kind: 'error', message: `Stop failed: ${message(error)}` }));
+    },
+    cancelSession: (id: string) => {
+      services.cards
+        .cancel(id)
+        .catch(error => setNotice({ kind: 'error', message: `Cancel failed: ${message(error)}` }));
+    },
+    notice,
+    notify: (kind: 'success' | 'error', text: string) => setNotice({ kind, message: text }),
+    dismissNotice: () => setNotice(null),
 
     newConversation: () => services.navigate(withQuery(HOME_PATH)),
     openConversation: (id: string) => services.navigate(withQuery(conversationPath(id))),

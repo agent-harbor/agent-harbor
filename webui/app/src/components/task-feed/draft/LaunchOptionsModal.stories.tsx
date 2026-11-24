@@ -56,18 +56,17 @@ export default {
 
   parameters: {
     layout: 'fullscreen',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
-  globals: {
-    backgrounds: {
-      value: 'dark',
-    },
-  },
+  // The page canvas of the selected theme under the backdrop, so a light
+  // dialog is seen over a light page (POP-20), as in the app.
+  decorators: [
+    (Story: () => any) => (
+      <div class="relative h-screen w-full bg-surface-page">
+        <Story />
+      </div>
+    ),
+  ],
 } satisfies Meta<typeof LaunchOptionsModal>;
 
 type Story = StoryObj<typeof LaunchOptionsModal>;

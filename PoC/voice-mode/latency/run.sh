@@ -12,6 +12,8 @@
 #   ./run.sh first-audio --label L  first-audio sweep of the deployed talker (first_audio.py)
 #   ./run.sh brain --repeat 3 ...   brain first-useful-event bench (brain_bench.py; starts its own brains)
 #   ./run.sh stt-prompt --export S  STT word error rate with and without the on-screen identifiers as prompt
+#   ./run.sh vuc-t1 --export S      VUC-T1: each surface context's prompt on the frozen corpus (vuc_t1_bench.py)
+#   ./run.sh vuc-r3 --export S      VUC-R3: the answer parser on answers read through voice-stt (../readback/r3_bench.py)
 #   ./run.sh context-limit --export S  the talker's context limit and its OOM cleanup (context_limit.py)
 #   ./run.sh turn-end --stamp S ...  end-of-turn decision latency and false cut-offs (turn_bench.py)
 #   ./run.sh browser --service S ... the utterances through a web voice mode in Chromium (browser_bench.py)
@@ -80,6 +82,14 @@ fi
 if [[ "${1:-}" == stt-prompt ]]; then
   shift
   exec "$CACHE/venv/bin/python" "$HERE/stt_prompt_bench.py" "$@"
+fi
+if [[ "${1:-}" == vuc-t1 ]]; then
+  shift
+  exec "$CACHE/venv/bin/python" "$HERE/vuc_t1_bench.py" "$@"
+fi
+if [[ "${1:-}" == vuc-r3 ]]; then
+  shift
+  exec "$CACHE/venv/bin/python" "$HERE/../readback/r3_bench.py" "$@"
 fi
 if [[ "${1:-}" == context-limit ]]; then
   shift

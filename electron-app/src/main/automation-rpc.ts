@@ -29,13 +29,15 @@ import { createDecipheriv, createHmac, randomUUID } from 'crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 // `node:sqlite` is loaded lazily at call time (see loadDatabaseSyncCtor). It is a
-// Node.js 22.5+ / 24 stable builtin and does NOT exist in the Node.js runtime
-// bundled with Electron 33.x (Node 20). A top-level static import here would
-// force ESM resolution at module init and crash EVERY Electron launch with
+// Node.js 22.5+ / 24 stable builtin and did NOT exist in the Node.js runtime
+// bundled with Electron 33.x (Node 20), which the app pinned until it moved to
+// Electron 41 (Node 24) for PKG-AREQ5. Any Node.js without it (an older
+// runtime running the tests, say) still must not fail here: a top-level static
+// import would force ESM resolution at module init and crash EVERY launch with
 // `ERR_UNKNOWN_BUILTIN_MODULE: node:sqlite` — even though only the Linux
 // Chromium-cookie priming path (best-effort, wrapped in try/catch) uses it.
 // Keeping the reference behind a runtime lookup means the main GUI, the tests,
-// and non-Linux automation flows load fine on Node 20, and the Linux cookie
+// and non-Linux automation flows load on such a runtime, and the Linux cookie
 // path degrades to "no cookies imported" when sqlite is unavailable.
 type DatabaseSyncCtor = new (
   path: string,
@@ -138,7 +140,11 @@ import {
   SITE_MODES_KEY,
   explicitSiteRuleFor,
   loadProfileSiteModes,
+  agentSitePolicy,
+  parseSitePackOption,
+  sitePackPolicy,
   type SiteModeRefusal,
+  type SitePackScope,
   type SitePolicy,
 } from './browser-automation/site-modes';
 import {
@@ -161,6 +167,11 @@ import {
   type EgressRefusal,
   type SessionNetwork,
 } from './browser-automation/egress-proxy';
+import {
+  AGENT_WEBRTC_IP_HANDLING_POLICY,
+  TunnelTickets,
+  sessionTunnelRefusal,
+} from './browser-automation/side-channels';
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -607,6 +618,16 @@ export interface SessionEvalScriptRequest {
      * instance host refuses an eval that carries it.
      */
     personSignIn?: { site: string };
+    /**
+     * A site pack's run (`ah browser run-script --pack`, specs/Extensions.md
+     * § "Site packs", SITE-AREQ3): every request, navigation and
+     * `goto`/`fetch` of the run is confined to the pack's declared domains,
+     * on top of the profile's modes ({@link sitePackPolicy}); `cookies()`
+     * and `network()` answer only for those domains; and a page left on
+     * another site by an earlier command is sent to `about:blank` before
+     * the script runs.
+     */
+    sitePack?: SitePackScope;
   };
 }
 
@@ -750,6 +771,10 @@ interface BrowserRunEvent {
   level?: string;
   text?: string;
   url?: string;
+  /** `site_mode_refused` of a site pack's run: `outside-pack-domains`. */
+  reason?: string;
+  /** `site_mode_refused` of a site pack's run: the pack. */
+  pack?: string;
 }
 
 interface BrowserNetworkEntry {
@@ -780,6 +805,7 @@ type BrowserErrorCode =
   | 'SELECTOR_NOT_FOUND'
   | 'EVAL_ERROR'
   | 'PROFILE_NOT_READY'
+  | 'PROFILE_BUSY'
   | 'SITE_MODE_REFUSED'
   | 'HANDOFF_DECLINED'
   | 'HANDOFF_TIMEOUT'
@@ -1013,6 +1039,21 @@ interface BrowserAutomationInstance {
    */
   personSignInPolicy?: SitePolicy;
   /**
+   * Set only while a site pack's script runs (`options.sitePack` of
+   * `sessionEvalScript`): the profile's modes confined to the pack's
+   * declared domains ({@link sitePackPolicy}). It decides every request of
+   * the instance and every check of its calls in that time, and is cleared
+   * when the run ends, however it ends.
+   */
+  sitePackPolicy?: SitePolicy;
+  /**
+   * Set from the start of a `sessionEvalScript` run on this instance to its
+   * end, however it ends. One run at a time: a run's per-instance state
+   * (its site pack's confinement, its sign-in widening, its event sink and
+   * refusals) is cleared when it ends, which would end another run's too.
+   */
+  scriptRunActive?: boolean;
+  /**
    * Refused top-level navigations (link clicks, form submissions, redirects,
    * script-driven location changes) not yet reported to the script. The next
    * `browser.*` call rejects with the first of them, or the run ends with it.
@@ -1111,6 +1152,11 @@ export class AutomationRpcServer {
   private readonly sessionNetwork: SessionNetwork | null = daemonHostedSessionNetwork(process.env);
   /** Each profile session's egress proxy, installed once (`ensureEgressProxy`). */
   private readonly egressProxies = new Map<Session, Promise<EgressProxy>>();
+  /**
+   * Each profile session's tunnel tickets (`browser-automation/side-channels.ts`):
+   * issued by the session's request gate, read by its egress proxy.
+   */
+  private readonly tunnelTickets = new Map<Session, TunnelTickets>();
   /** This host's DevTools port, once read (`devToolsPort`). */
   private knownDevToolsPort: number | null = null;
   /** The ports of the egress proxies, which no proxy admits. */
@@ -1174,14 +1220,17 @@ export class AutomationRpcServer {
       ['setupBrowserClose', params => this.runSetupCall(() => this.setupBrowsers.close(params))],
     ]);
 
-    if (this.sessionNetwork !== null && typeof app.on === 'function') {
-      // A browser the daemon hosts for an agent session sends no WebRTC UDP
-      // of its own: only what goes through the session's proxy, which is the
-      // egress proxy (`ensureEgressProxy`), so ICE candidates cannot reach
-      // local addresses around it.
+    if (typeof app.on === 'function') {
+      // No page of this host sends WebRTC UDP: no STUN, no TURN over UDP, no
+      // UDP to a peer, in any frame or realm, whatever the profile's modes or
+      // a site pack's domains (`browser-automation/side-channels.ts`). Its
+      // TCP goes through the session's proxy when the session has one
+      // (`ensureEgressProxy`), which opens no tunnel a web request did not.
+      // Every webContents: the automation host is its own process, which
+      // hosts no person's Agent Harbor window.
       // https://www.electronjs.org/docs/latest/api/web-contents#contentssetwebrtciphandlingpolicypolicy
       app.on('web-contents-created', (_event, contents) => {
-        contents.setWebRTCIPHandlingPolicy?.('disable_non_proxied_udp');
+        contents.setWebRTCIPHandlingPolicy?.(AGENT_WEBRTC_IP_HANDLING_POLICY);
       });
     }
   }
@@ -1217,7 +1266,9 @@ export class AutomationRpcServer {
       siteModes = undefined;
     }
     return {
-      network: this.sessionNetwork ?? 'none',
+      // A person's own `ah browser` keeps the machine's network; its proxy
+      // is there for the tunnel check only (`ensureEgressProxy`).
+      network: this.sessionNetwork ?? 'host',
       allowsLocal: host => {
         if (siteModes === undefined) return false;
         const authority = host.includes(':') ? `[${host}]` : host;
@@ -1239,25 +1290,98 @@ export class AutomationRpcServer {
   }
 
   /**
-   * Route every request of `profileSession` through its own egress proxy when
-   * the daemon hosts this browser for an agent session; nothing otherwise.
-   * Awaited before the session's first window exists, so no request of an
-   * agent-driven instance leaves around it.
+   * The instance whose site pack's script runs on `profileSession`, if any.
+   * A destroyed window still counts until its run ends: the run's policy
+   * outlives the page that started it (`handleSessionEvalScript`). The hold
+   * ends with the run (its `finally`), or when the instance is closed and
+   * leaves `browserInstances`, which takes the run's pages with it.
+   */
+  private sitePackRunHolding(profileSession: Session): BrowserAutomationInstance | undefined {
+    for (const candidate of this.browserInstances.values()) {
+      if (candidate.electronSession === profileSession && candidate.sitePackPolicy !== undefined) {
+        return candidate;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Refuse to open another instance on `profileSession` while a site pack's
+   * script runs on it (`PROFILE_BUSY`). The session's tunnel tickets and
+   * its egress proxy are the session's, not an instance's: another
+   * instance's admitted requests would issue tickets the pack's pages could
+   * use, and the pack's confinement of the proxy's tunnels would break that
+   * instance's HTTPS (`browser-automation/side-channels.ts`). Called again
+   * after the last await of `openBrowserAutomationInstance`, so no instance
+   * registers on the session once a run has claimed it.
+   */
+  private refuseWhileSitePackRuns(profileSession: Session): void {
+    const holder = this.sitePackRunHolding(profileSession);
+    if (holder === undefined) return;
+    throw new RpcError(
+      JsonRpcErrorCode.SessionError,
+      `PROFILE_BUSY: site pack ${holder.sitePackPolicy?.pack?.name ?? ''} is running a script ` +
+        `in this profile's browser (instance ${holder.id}); a pack's run has the profile's ` +
+        `browser session to itself. Open the instance once the run ends`,
+      { code: 'PROFILE_BUSY' },
+    );
+  }
+
+  /** The tunnel tickets of `profileSession` (`browser-automation/side-channels.ts`). */
+  private ticketsFor(profileSession: Session): TunnelTickets {
+    let tickets = this.tunnelTickets.get(profileSession);
+    if (tickets === undefined) {
+      tickets = new TunnelTickets();
+      this.tunnelTickets.set(profileSession, tickets);
+    }
+    return tickets;
+  }
+
+  /**
+   * Route `profileSession` through its own egress proxy, once. Awaited
+   * before the session's first window exists (or, for a site pack's run,
+   * before the pack's script starts), so nothing of an agent-driven
+   * instance leaves around it.
+   *
+   * - When the daemon hosts this browser for an agent session: always, for
+   *   every request (the session's network, `egress-proxy.ts`).
+   * - Otherwise (a person's `ah browser`): only when `sideChannelGate`, i.e.
+   *   the instance has site modes to escape or runs a site pack, and only
+   *   for HTTPS, which is how Chromium proxies a WebRTC peer connection's TCP
+   *   (`browser-automation/side-channels.ts`). Plain HTTP keeps connecting
+   *   directly (a WebSocket may tunnel through the proxy; its request gate
+   *   issued it a ticket); the proxy admits every destination the machine
+   *   reaches, but no tunnel a web request did not open.
    *
    * `proxyRules` without a scheme prefix names the proxy for every URL
-   * scheme (WebSockets included); `<-loopback>` removes Chromium's implicit
-   * bypass of `localhost` and loopback literals, which would otherwise
-   * connect to this machine directly.
+   * scheme (WebSockets included), `https=` for HTTPS only; `<-loopback>`
+   * removes Chromium's implicit bypass of `localhost` and loopback literals,
+   * which would otherwise connect to this machine directly.
    * https://www.electronjs.org/docs/latest/api/session#sessetproxyconfig
    * https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md#Implicit-bypass-rules
+   * https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md#Proxy-rules
    */
-  private async ensureEgressProxy(profileSession: Session, profileRoot: string): Promise<void> {
-    if (this.sessionNetwork === null) return;
+  private async ensureEgressProxy(
+    profileSession: Session,
+    profileRoot: string,
+    sideChannelGate = false,
+  ): Promise<void> {
+    if (this.sessionNetwork === null && !sideChannelGate) return;
     let pending = this.egressProxies.get(profileSession);
     if (pending === undefined) {
+      const tickets = this.ticketsFor(profileSession);
       pending = (async () => {
         const proxy = new EgressProxy({
           policy: this.egressPolicy(profileRoot),
+          // Outside a running site pack's domains no tunnel opens, ticket
+          // or not (`browser-automation/side-channels.ts`).
+          admitsTunnel: (host, port) =>
+            sessionTunnelRefusal(
+              tickets,
+              this.sitePackRunHolding(profileSession)?.sitePackPolicy,
+              host,
+              port,
+            ),
           resolve: systemResolver,
           onRefused: refusal => this.recordEgressRefusal(profileSession, refusal),
         });
@@ -1266,7 +1390,10 @@ export class AutomationRpcServer {
         try {
           await profileSession.setProxy({
             mode: 'fixed_servers',
-            proxyRules: `http://127.0.0.1:${port}`,
+            proxyRules:
+              this.sessionNetwork !== null
+                ? `http://127.0.0.1:${port}`
+                : `https=http://127.0.0.1:${port}`,
             proxyBypassRules: '<-loopback>',
           });
         } catch (error) {
@@ -1979,7 +2106,7 @@ export class AutomationRpcServer {
       loginChromiumPath,
     );
 
-    await primeLinuxChromiumCookiesIntoSession(automationSession, loginCookieDbPath);
+    await primeLinuxChromiumCookiesIntoSession(automationSession, [loginCookieDbPath]);
   }
 
   private async handleVerifyLoginStatus(params: unknown): Promise<{
@@ -2663,27 +2790,38 @@ export class AutomationRpcServer {
     const profileSession = usesManagedDefaultSession
       ? electronSession.defaultSession
       : electronSession.fromPath(electronSessionProfilePath);
+    // Nothing is primed into, or routed for, a session a site pack's run
+    // has to itself.
+    this.refuseWhileSitePackRuns(profileSession);
     // A daemon-hosted browser's network is the agent session's
-    // (`browser-automation/egress-proxy.ts`): in place before any window.
-    await this.ensureEgressProxy(profileSession, profileRoot);
+    // (`browser-automation/egress-proxy.ts`), and a profile with site modes
+    // gets the side-channel gate (`browser-automation/side-channels.ts`):
+    // in place before any window.
+    await this.ensureEgressProxy(
+      profileSession,
+      profileRoot,
+      sitePolicy !== undefined && !isUnrestrictedSitePolicy(sitePolicy),
+    );
     const defaultProfilePath = resolveManagedExistingDirectoryChild(
       chromiumProfilePath,
       chromiumProfilePath,
       'Default',
     );
+    // The `Default` profile's store (when it is not the session's own) first,
+    // then the session's own store, so the session's cookies win; one flush.
+    const primeCookieDbPaths: string[] = [];
     if (
       defaultProfilePath !== null &&
       resolve(defaultProfilePath) !== resolve(electronSessionProfilePath)
     ) {
-      await primeLinuxChromiumCookiesIntoSession(
-        profileSession,
+      primeCookieDbPaths.push(
         resolveManagedChromiumCookieDbPath(defaultProfilePath, chromiumProfilePath),
       );
     }
-    await primeLinuxChromiumCookiesIntoSession(
-      profileSession,
+    primeCookieDbPaths.push(
       resolveManagedChromiumCookieDbPath(electronSessionProfilePath, chromiumProfilePath),
     );
+    await primeLinuxChromiumCookiesIntoSession(profileSession, primeCookieDbPaths);
     const headless = options?.headless !== false;
     const width = normalizeBrowserViewportDimension(options?.width, DEFAULT_BROWSER_VIEWPORT_WIDTH);
     const height = normalizeBrowserViewportDimension(
@@ -2707,6 +2845,10 @@ export class AutomationRpcServer {
         },
       );
     }
+    // Checked again after the last await: a pack's run may have claimed the
+    // session meanwhile. From here to `browserInstances.set` nothing awaits,
+    // so the run's own check (`handleSessionEvalScript`) sees this instance.
+    this.refuseWhileSitePackRuns(profileSession);
 
     const window = new BrowserWindow({
       show: !headless,
@@ -2780,12 +2922,20 @@ export class AutomationRpcServer {
         // by the browser process, OpenURLFromTab) nothing has loaded yet and
         // the window loads `details.url`, which the check above allowed.
         // https://www.electronjs.org/docs/latest/api/structures/window-open-handler-response
-        // https://github.com/electron/electron/blob/v33.4.11/lib/browser/guest-window-manager.ts
+        // `options` already holds `popupOptions` (Electron merges
+        // `overrideBrowserWindowOptions` over the page's window features)
+        // plus what Electron adds itself: since Electron 41.10.4 a popup opened
+        // by a sandboxed frame carries the opener's sandbox flags as
+        // `webPreferences.openerSandboxFlags`. `popupOptions` is spread again
+        // so the page's features cannot override it, and the two
+        // `webPreferences` are merged so Electron's additions survive.
+        // https://github.com/electron/electron/blob/v41.10.7/lib/browser/guest-window-manager.ts
         createWindow: (options: BrowserWindowConstructorOptions) => {
           const guest = (options as { webContents?: WebContents }).webContents;
           const childWindow = new BrowserWindow({
             ...options,
             ...popupOptions,
+            webPreferences: { ...options.webPreferences, ...popupOptions.webPreferences },
             webContents: guest,
           } as BrowserWindowConstructorOptions);
           installSiteModeNavigationGate(instance, childWindow.webContents);
@@ -2915,6 +3065,22 @@ export class AutomationRpcServer {
       };
     }
 
+    // One run at a time on an instance (`scriptRunActive`). Checked here and
+    // claimed below with no await in between.
+    if (instance.scriptRunActive === true) {
+      return {
+        result: null,
+        artifacts: [],
+        events: [],
+        error: {
+          code: 'PROFILE_BUSY',
+          message:
+            `another script is running in browser instance ${instanceId}; ` +
+            'one script runs on an instance at a time. Run it once that one ends',
+        },
+      };
+    }
+
     // A sign-in run's widening is checked against this instance's own
     // policy before anything runs: only a read-only site the profile names
     // can be widened, and only for this run's handoffs.
@@ -2941,6 +3107,9 @@ export class AutomationRpcServer {
     const memoryBaselineBytes = process.memoryUsage().rss;
     let scriptWatchdog: ReturnType<typeof setTimeout> | undefined;
     let sandbox: ScriptSandboxHandle | undefined;
+    // Set when the run ends (its `finally`): a setup step the watchdog
+    // outran must not go on to start anything once it resolves.
+    let runEnded = false;
     const runHandoffs: RunHandoffs = { views: new Set(), requestIds: new Set() };
     const pushEvent = (event: Omit<BrowserRunEvent, 'ts_ms'>): void => {
       events.push({ ...event, ts_ms: Date.now() - startedAt });
@@ -2965,53 +3134,103 @@ export class AutomationRpcServer {
       return { path };
     };
 
+    instance.scriptRunActive = true;
     try {
-      enforceMemoryGrowthCap(memoryBaselineBytes, request.options?.memoryCapBytes);
-      await this.installBrowserPageEventBridge(instance);
-      instance.runEventSink = pushEvent;
+      // The watchdog starts with the run, before any of its setup awaits, so
+      // a renderer that hangs in the setup (leaving sites outside a pack,
+      // installing the page event bridge) ends the run with TIMEOUT, and the
+      // run's hold on the instance and its profile's session is released.
+      const watchdog = new Promise<never>((_, reject) => {
+        scriptWatchdog = setTimeout(
+          () => reject(browserError('TIMEOUT', 'browser script timed out')),
+          timeoutMs + SCRIPT_COMPLETION_GRACE_MS,
+        );
+      });
       const scriptDeadlineMs = Date.now() + timeoutMs;
-      const browser = this.createBrowserGlobal(
-        instance,
-        request.profile,
-        recordArtifact,
-        request.options?.includeBody === true,
-        scriptDeadlineMs,
-        request.options?.fileInputs === 'refused',
-      );
-      const ah = this.createAhGlobal(
-        instance,
-        request.options.hostRequests ?? [],
-        pushEvent,
-        runHandoffs,
-        signInPolicy,
-      );
-      // The script runs in a fresh sandboxed renderer process, never in this
-      // one (`browser-automation/script-sandbox.ts`): only JSON data crosses,
-      // and each call reaches one of the allowlisted methods below.
-      sandbox = startSandboxedScript(
-        {
-          script: request.script,
-          profile: browser.profile as { name: string; root: string },
-          memoryCapBytes: request.options?.memoryCapBytes,
-        },
-        {
-          call: (namespace, method, args) =>
-            namespace === 'browser'
-              ? callSandboxedBrowserMethod(browser, method, args)
-              : callSandboxedAhMethod(ah, method, args),
-          console: (level, text) => pushEvent({ type: 'console', level, text }),
-          hasHandoff: () => ah.hasHandoff(),
-        },
-      );
-      const result = await Promise.race([
-        sandbox.result,
-        new Promise<never>((_, reject) => {
-          scriptWatchdog = setTimeout(
-            () => reject(browserError('TIMEOUT', 'browser script timed out')),
-            timeoutMs + SCRIPT_COMPLETION_GRACE_MS,
+      // After each setup await: stop if the watchdog already ended the run.
+      const stillRunning = (): void => {
+        if (runEnded) throw browserError('TIMEOUT', 'browser script timed out');
+      };
+      const run = async (): Promise<unknown> => {
+        if (request.options.sitePack !== undefined) {
+          // The run has the profile's session to itself: another instance on
+          // it (agent- or person-driven) would issue tunnel tickets the pack's
+          // pages could use, and the pack's tunnel confinement would break
+          // that instance's HTTPS (`browser-automation/side-channels.ts`).
+          // Checked and claimed in one synchronous step, so no instance opens
+          // in between (`refuseWhileSitePackRuns`).
+          const sharing = [...this.browserInstances.values()].filter(
+            candidate =>
+              candidate !== instance &&
+              candidate.electronSession === instance.electronSession &&
+              !candidate.window.isDestroyed(),
           );
-        }),
-      ]);
+          if (sharing.length > 0) {
+            throw browserError(
+              'PROFILE_BUSY',
+              `site pack ${request.options.sitePack.name} cannot run while another browser ` +
+                `instance shares this profile's browser session ` +
+                `(${sharing.map(candidate => candidate.id).join(', ')}); close it first`,
+            );
+          }
+          // Confined before anything of the run happens, and the page is
+          // taken off a site outside the pack's domains (an earlier command on
+          // a durable instance may have left it there), so the pack's script
+          // cannot read it.
+          instance.sitePackPolicy = sitePackPolicy(instance.sitePolicy, request.options.sitePack);
+          // No tunnel outlives the confinement's start: a host the profile
+          // allowed before the run is not one for the pack's pages, and a peer
+          // connection of the pack's pages opens none
+          // (`browser-automation/side-channels.ts`).
+          this.ticketsFor(instance.electronSession).clear();
+          await this.ensureEgressProxy(instance.electronSession, instance.profile, true);
+          stillRunning();
+          await this.leaveSitesOutsidePack(instance);
+          stillRunning();
+        }
+        enforceMemoryGrowthCap(memoryBaselineBytes, request.options?.memoryCapBytes);
+        await this.installBrowserPageEventBridge(instance);
+        stillRunning();
+        instance.runEventSink = pushEvent;
+        const browser = this.createBrowserGlobal(
+          instance,
+          request.profile,
+          recordArtifact,
+          request.options?.includeBody === true,
+          scriptDeadlineMs,
+          request.options?.fileInputs === 'refused',
+        );
+        const ah = this.createAhGlobal(
+          instance,
+          request.options.hostRequests ?? [],
+          pushEvent,
+          runHandoffs,
+          signInPolicy,
+        );
+        // The script runs in a fresh sandboxed renderer process, never in this
+        // one (`browser-automation/script-sandbox.ts`): only JSON data crosses,
+        // and each call reaches one of the allowlisted methods below.
+        sandbox = startSandboxedScript(
+          {
+            script: request.script,
+            profile: browser.profile as { name: string; root: string },
+            memoryCapBytes: request.options?.memoryCapBytes,
+          },
+          {
+            call: (namespace, method, args) =>
+              namespace === 'browser'
+                ? callSandboxedBrowserMethod(browser, method, args)
+                : callSandboxedAhMethod(ah, method, args),
+            console: (level, text) => pushEvent({ type: 'console', level, text }),
+            hasHandoff: () => ah.hasHandoff(),
+          },
+        );
+        return await sandbox.result;
+      };
+      const running = run();
+      // A setup step the watchdog outran may still reject later.
+      running.catch(() => undefined);
+      const result = await Promise.race([running, watchdog]);
       enforceMemoryGrowthCap(memoryBaselineBytes, request.options?.memoryCapBytes);
       // A refused navigation the script never observed (it returned before
       // its next browser call) still ends the run with the refusal.
@@ -3026,6 +3245,8 @@ export class AutomationRpcServer {
         error: mapped,
       };
     } finally {
+      runEnded = true;
+      instance.scriptRunActive = false;
       // The sandbox renderer goes with the run, whether it finished, threw
       // or is still running (watchdog): nothing of the script outlives it.
       sandbox?.dispose();
@@ -3039,8 +3260,10 @@ export class AutomationRpcServer {
       );
       // Refusals belong to the run that caused them.
       instance.unreportedSiteModeRefusals = [];
-      // A sign-in's widening never outlives its run, however the run ended.
+      // A sign-in's widening never outlives its run, however the run ended,
+      // nor does a site pack's confinement.
       instance.personSignInPolicy = undefined;
+      instance.sitePackPolicy = undefined;
       if (scriptWatchdog !== undefined) {
         clearTimeout(scriptWatchdog);
       }
@@ -3130,6 +3353,16 @@ export class AutomationRpcServer {
       maxScriptTimeoutMs(personSignIn !== undefined),
     );
 
+    let sitePack: SitePackScope | undefined;
+    try {
+      sitePack = parseSitePackOption(options.sitePack, personSignIn !== undefined);
+    } catch (error) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `options.${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
     return {
       instance_id: instanceId,
       instanceId,
@@ -3142,13 +3375,18 @@ export class AutomationRpcServer {
         hostRequests: (options.hostRequests as string[] | undefined) ?? [],
         fileInputs: options.fileInputs === 'refused' ? 'refused' : 'allowed',
         ...(personSignIn !== undefined ? { personSignIn } : {}),
+        ...(sitePack !== undefined ? { sitePack } : {}),
       },
     };
   }
 
   private attachBrowserInstanceObservers(instance: BrowserAutomationInstance): void {
-    instance.window.webContents.on('console-message', (_event, level, message) => {
-      const normalized = typeof level === 'string' ? level : String(level);
+    // Since Electron 35 the details are on the event object and `level` is a
+    // string ('debug' | 'info' | 'warning' | 'error'); the positional
+    // arguments are deprecated (removed in 47).
+    // https://www.electronjs.org/docs/latest/breaking-changes#deprecated-level-message-line-and-sourceid-arguments-in-console-message-event-on-webcontents
+    instance.window.webContents.on('console-message', event => {
+      const { level: normalized, message } = event;
       if (message.startsWith('__AH_BROWSER_PAGEERROR__:')) {
         instance.networkStartedAt = instance.networkStartedAt || Date.now();
         instance.runEventSink?.({
@@ -3204,6 +3442,9 @@ export class AutomationRpcServer {
         callback({ cancel: true });
         return;
       }
+      // Admitted: its connection may be a tunnel through the session's
+      // proxy (`browser-automation/side-channels.ts`).
+      this.ticketsFor(instance.electronSession).issue(details.url);
       if (details.url.startsWith('ws:') || details.url.startsWith('wss:')) {
         // WebSockets are only policed; the network log keeps to HTTP(S).
         callback({});
@@ -3304,7 +3545,14 @@ export class AutomationRpcServer {
       details.webContentsId === undefined
         ? undefined
         : live.find(candidate => instanceOwnsWebContents(candidate, details.webContentsId!));
-    const decider = owner ?? live.filter(candidate => candidate.sitePolicy !== undefined).at(-1);
+    // A request no window owns is decided by a running site pack's policy
+    // first, whichever instance it runs on: a worker the pack's page
+    // registered must not escape the pack's domains because another
+    // agent-driven instance on the profile was opened after it.
+    const decider =
+      owner ??
+      live.filter(candidate => candidate.sitePackPolicy !== undefined).at(-1) ??
+      live.filter(candidate => candidate.sitePolicy !== undefined).at(-1);
     if (decider === undefined) return null;
     const refusal = siteModeRefusal(
       requestSitePolicy(decider, owner !== undefined),
@@ -3314,6 +3562,26 @@ export class AutomationRpcServer {
     return refusal === null
       ? null
       : { owner: decider, refusal, ownsWebContents: owner !== undefined };
+  }
+
+  /**
+   * Send the instance's window, and close its popups, when they show a
+   * network page outside a site pack's domains, before the pack's script
+   * runs (`options.sitePack`).
+   */
+  private async leaveSitesOutsidePack(instance: BrowserAutomationInstance): Promise<void> {
+    for (const child of instance.childWindows) {
+      if (!child.isDestroyed() && !withinSitePack(instance, child.webContents.getURL())) {
+        child.close();
+      }
+    }
+    instance.childWindows = instance.childWindows.filter(w => !w.isDestroyed());
+    if (instance.window.isDestroyed()) return;
+    const current = instance.window.webContents.getURL();
+    if (!withinSitePack(instance, current)) {
+      instance.window.webContents.stop();
+      await instance.window.webContents.loadURL('about:blank').catch(() => undefined);
+    }
   }
 
   private async installBrowserPageEventBridge(instance: BrowserAutomationInstance): Promise<void> {
@@ -3649,7 +3917,7 @@ export class AutomationRpcServer {
         try {
           const approvedUrl = validateAutomationNavigationUrl(url);
           // Checked before loadURL so a refused site receives no request at all.
-          assertSiteModePermits(instance.sitePolicy, approvedUrl, 'GET');
+          assertAgentSiteModePermits(instance, approvedUrl, 'GET');
           const networkRefusal = await this.egressRefusal(instance.electronSession, approvedUrl);
           if (networkRefusal !== null) throw browserError('NETWORK_REFUSED', networkRefusal);
           await this.loadBrowserWindowUrl(
@@ -3801,13 +4069,16 @@ export class AutomationRpcServer {
           );
         }
         for (const method of request.methods) {
-          assertSiteModePermits(instance.sitePolicy, approvedUrl, method);
+          assertAgentSiteModePermits(instance, approvedUrl, method);
         }
         const networkRefusal = await this.egressRefusal(instance.electronSession, approvedUrl);
         if (networkRefusal !== null) throw browserError('NETWORK_REFUSED', networkRefusal);
         return runInPage<unknown>(pageFetchScript(approvedUrl, request, includeBody));
       },
-      network: async () => instance.network.map(entry => ({ ...entry })),
+      network: async () =>
+        instance.network
+          .filter(entry => withinSitePack(instance, entry.url))
+          .map(entry => ({ ...entry })),
       clearNetwork: () => {
         instance.network = [];
         instance.pendingRequests.clear();
@@ -3905,7 +4176,11 @@ export class AutomationRpcServer {
         throw browserError('SELECTOR_NOT_FOUND', `text not found before timeout: ${needle}`);
       },
       cookies: async (domain?: string) => {
-        return instance.electronSession.cookies.get(domain ? { domain } : {});
+        const cookies = await instance.electronSession.cookies.get(domain ? { domain } : {});
+        // A site pack's run sees the login of its own domains only.
+        return cookies.filter(cookie =>
+          withinSitePack(instance, `https://${(cookie.domain ?? '').replace(/^\./, '')}/`),
+        );
       },
       artifact: async (name: string, body: string | Uint8Array, mimeType?: string) => {
         return recordArtifact(name, Buffer.isBuffer(body) ? body : Buffer.from(body), mimeType);
@@ -5374,7 +5649,9 @@ function usableOffscreenPaintFrame(
   if (size.width <= 0 || size.height <= 0) {
     return { ok: false, reason: `invalid native image size ${size.width}x${size.height}` };
   }
-  const bitmap = image.getBitmap();
+  // `toBitmap()`: Electron 36 deprecated its alias `getBitmap()`; both return a copy.
+  // https://www.electronjs.org/docs/latest/breaking-changes#deprecated-nativeimagegetbitmap
+  const bitmap = image.toBitmap();
   if (bitmap.length === 0) {
     return { ok: false, reason: 'empty native image bitmap' };
   }
@@ -5418,6 +5695,20 @@ function browserError(code: BrowserErrorCode, message: string): Error & { code: 
   const error = new Error(message) as Error & { code: BrowserErrorCode };
   error.code = code;
   return error;
+}
+
+/**
+ * Whether `url` is inside the domains of the site pack whose script runs on
+ * the instance: always when no pack runs, never for a network URL outside
+ * the pack's declared domains. A URL without a network host (`about:blank`,
+ * `data:`) is inside.
+ */
+function withinSitePack(instance: BrowserAutomationInstance, url: string): boolean {
+  const policy = instance.sitePackPolicy;
+  if (policy?.pack === undefined) return true;
+  // A declared domain the profile makes operator-only is refused too, but it
+  // is inside the pack; only a host no declared domain covers is outside.
+  return siteModeRefusal(policy, url, 'GET')?.reason !== 'outside-pack-domains';
 }
 
 /** The `SITE_MODE_REFUSED` error the script sees for a refused request. */
@@ -5489,7 +5780,12 @@ function recordSiteModeRefusal(
 ): void {
   const text = describeSiteModeRefusal(refusal);
   writeProtocolSafeDiagnostic(`[ah browser site-mode] ${text}`);
-  instance.runEventSink?.({ type: 'site_mode_refused', url: refusal.url, text });
+  instance.runEventSink?.({
+    type: 'site_mode_refused',
+    url: refusal.url,
+    text,
+    ...(refusal.reason !== undefined ? { reason: refusal.reason, pack: refusal.pack } : {}),
+  });
   if (topLevel) {
     instance.unreportedSiteModeRefusals.push(refusal);
   }
@@ -5506,7 +5802,7 @@ function refuseSiteModeNavigation(
   url: string,
   topLevel: boolean,
 ): boolean {
-  const refusal = siteModeRefusal(instance.sitePolicy, url, 'GET');
+  const refusal = siteModeRefusal(agentSitePolicy(instance), url, 'GET');
   if (refusal === null) return false;
   recordSiteModeRefusal(instance, refusal, topLevel);
   return true;
@@ -5541,7 +5837,9 @@ function installSiteModeNavigationGate(
   instance: BrowserAutomationInstance,
   contents: WebContents,
 ): void {
-  if (instance.sitePolicy === undefined) return;
+  // Installed whatever the profile's modes: a site pack's run (which
+  // confines even a profile that restricts nothing) may start on this
+  // window later, and with no policy in force every check below allows.
   contents.on('will-frame-navigate', details => {
     if (refuseSiteModeNavigation(instance, details.url, details.isMainFrame)) {
       details.preventDefault();
@@ -5659,12 +5957,35 @@ function siteModeRpcError(refusal: SiteModeRefusal): RpcError {
   );
 }
 
-/** Throw `SITE_MODE_REFUSED` when the site modes forbid `method` on `url`. */
-function assertSiteModePermits(policy: SitePolicy | undefined, url: string, method: string): void {
-  const refusal = siteModeRefusal(policy, url, method);
-  if (refusal !== null) {
-    throw siteModeRefusedError(refusal);
+/**
+ * Throw `SITE_MODE_REFUSED` when the policy an agent-driven instance follows
+ * ({@link agentSitePolicy}) forbids `method` on `url`, before any request is
+ * made (`browser.goto`, `browser.fetch`). A site pack's run also records a
+ * refusal of a host outside the pack's domains as a `site_mode_refused`
+ * event, so it is audited like the refusals the network layer and the
+ * navigation gate make (SITE-AREQ3). Other pre-checked refusals add no event:
+ * no request was made, and the profile's site modes report in `events[]`
+ * only what those layers refused.
+ */
+function assertAgentSiteModePermits(
+  instance: BrowserAutomationInstance,
+  url: string,
+  method: string,
+): void {
+  const refusal = siteModeRefusal(agentSitePolicy(instance), url, method);
+  if (refusal === null) return;
+  if (refusal.reason === 'outside-pack-domains') {
+    const text = describeSiteModeRefusal(refusal);
+    writeProtocolSafeDiagnostic(`[ah browser site-pack] ${text}`);
+    instance.runEventSink?.({
+      type: 'site_mode_refused',
+      url: refusal.url,
+      text,
+      reason: refusal.reason,
+      pack: refusal.pack,
+    });
   }
+  throw siteModeRefusedError(refusal);
 }
 
 /**
@@ -5745,6 +6066,7 @@ function mapBrowserError(error: unknown): {
       code === 'SELECTOR_NOT_FOUND' ||
       code === 'EVAL_ERROR' ||
       code === 'PROFILE_NOT_READY' ||
+      code === 'PROFILE_BUSY' ||
       code === 'HANDOFF_DECLINED' ||
       code === 'HANDOFF_TIMEOUT' ||
       code === 'HANDOFF_CANCELLED' ||
@@ -5990,26 +6312,12 @@ function isTextInputEvent(event: InputEventData): event is TextInputEventData {
 }
 
 /**
- * Electron input event modifier type.
+ * Electron input event modifier type, taken from Electron's own typings: since
+ * Electron 36 they spell the modifiers in lower case (`iskeypad`, `capslock`),
+ * so a hand-written copy in the old camelCase no longer type-checks.
  * @see https://www.electronjs.org/docs/latest/api/structures/input-event
  */
-type InputModifier =
-  | 'shift'
-  | 'control'
-  | 'ctrl'
-  | 'alt'
-  | 'meta'
-  | 'command'
-  | 'cmd'
-  | 'isKeypad'
-  | 'isAutoRepeat'
-  | 'leftButtonDown'
-  | 'middleButtonDown'
-  | 'rightButtonDown'
-  | 'capsLock'
-  | 'numLock'
-  | 'left'
-  | 'right';
+type InputModifier = NonNullable<Electron.InputEvent['modifiers']>[number];
 
 function getModifiers(event: KeyboardEventData): InputModifier[] {
   const modifiers: InputModifier[] = [];
@@ -6577,14 +6885,39 @@ function readLinuxChromiumCookieRows(cookieDbPath: string): ChromiumCookieRow[] 
   return [];
 }
 
+/**
+ * Prime the Electron session jar from one or more Linux Chromium cookie
+ * stores, in order, and flush the session's persistent store once at the end.
+ *
+ * `startSession` primes from two stores when the `Default` profile is not the
+ * Electron session's own store; flushing after each would write the session
+ * store twice for one prime, so the flush belongs to the whole prime rather
+ * than to each source store.
+ */
 async function primeLinuxChromiumCookiesIntoSession(
   profileSession: Session,
-  cookieDbPath: string,
+  cookieDbPaths: readonly string[],
 ): Promise<void> {
   if (typeof profileSession.cookies?.set !== 'function') {
     return;
   }
 
+  for (const cookieDbPath of cookieDbPaths) {
+    await setLinuxChromiumCookiesFromStore(profileSession, cookieDbPath);
+  }
+
+  try {
+    await profileSession.cookies.flushStore();
+  } catch {
+    // Best effort only; the in-memory session jar is enough for verifyLogin.
+  }
+}
+
+/** Set the usable cookies of one Linux Chromium cookie store into the session jar, without flushing. */
+async function setLinuxChromiumCookiesFromStore(
+  profileSession: Session,
+  cookieDbPath: string,
+): Promise<void> {
   const rows = readLinuxChromiumCookieRows(cookieDbPath);
   for (const row of rows) {
     if (row.hasExpires && isExpiredChromiumCookie(row.expiresUtc)) {
@@ -6652,12 +6985,6 @@ async function primeLinuxChromiumCookiesIntoSession(
           `[AutomationRpcServer] Failed to prime Electron cookie jar: ${formatUnknownError(error)}`,
         );
       });
-  }
-
-  try {
-    await profileSession.cookies.flushStore();
-  } catch {
-    // Best effort only; the in-memory session jar is enough for verifyLogin.
   }
 }
 

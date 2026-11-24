@@ -497,6 +497,13 @@ policy schema and the proxy and dispatch gates belong to
 ceilings land they populate this policy rather than introduce a second ceiling
 type.
 
+_Amended 2026-11-23 by Spend Circuit-Breakers M6, pending the operator's
+review:_ the two stay apart. The template's ceilings remain this policy, and
+that plan's `[spend]` caps remain its own, so work must fit both. That plan
+measures this policy over its ledger's organization windows at the dispatch
+gate and records the breaker's state per window
+([Spend Circuit-Breakers § Workspace-Template Circuit Breaker](Spend-Circuit-Breakers.md#workspace-template-circuit-breaker)).
+
 The breaker reports one of three states: `unlimited` (no ceiling configured),
 `armed` (a ceiling is configured and no window has reached it) and `tripped`.
 A window trips when its spend **reaches** its ceiling (`spent >= ceiling`; a
@@ -554,8 +561,9 @@ ah workspace templates show <NAME> [--json]
      [Department SaaS Connectors](Department-SaaS-Connectors.md)), records
      `extensions.<connector>.enabled = true` in the workspace configuration, and
      reports any missing vault service credentials (`ah credentials add
---service <svc> --credential <cred> --kind <kind>`) as actionable next-step
-     setup hints without failing workspace initialization.
+--service <svc> --credential <cred> --kind <kind>`, where `<svc>` is the
+     credential's declared `service`) as actionable next-step setup hints
+     without failing workspace initialization.
   3. **Dry-Run Preview (`--dry-run`):** Computes the exact `WorkspaceTemplatePlan`
      (target `.ah-workspace` identity, `.agents/workspace.toml` configuration
      diff, directories and starter `README.md` files to create vs. skip as
@@ -652,9 +660,16 @@ commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
   malformed-pair diagnostics.
 - **`--with <connector>`.** An Extension that resolves (and is not a workspace
   template) is enabled, and each `[[credentials]]` entry it declares is looked up
-  in the local vault by name without unlocking it: a missing or unverifiable
-  credential becomes a setup hint with the exact `ah credentials add --service
-<connector> --credential <name> --kind <kind>` command. A name that does not
+  in the local vault without unlocking it, as the entry `(name, service)` when
+  it declares `service` (every connector credential does, operator decision H)
+  and by name under any service otherwise: a missing or unverifiable
+  credential becomes a setup hint with the `ah credentials add --service
+<service> --credential <name> --kind <kind>` command that seals it, naming
+  the declared service (never the connector's Extension name, which no vault
+  entry is keyed by; a credential that declares no service is hinted with the
+  literal `<service>`), plus `--client-id <ID>` for an `oauth_subscription`
+  credential, which the sign-in of an OAuth connector service of `ah
+credentials add` requires. A name that does not
   resolve is accepted only if the template lists it in `recommended_connectors`
   (those Extensions are not all shipped yet): it is recorded and hinted, not
   enabled. Any other name is a typo and fails closed.

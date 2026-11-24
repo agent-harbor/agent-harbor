@@ -27,6 +27,36 @@
 
   Run alone on the same tree right after, the Qwen cell passed.
 
+  2026-11-19, macOS (m3), =session-migration= with the remote session
+  hold: in a full =remote_agent_matrix= run (46 of 47 passed)
+  =remote_agent_matrix_codex_native_exec_routing_is_decisive= failed at
+  146.6 s with
+
+  #+begin_example
+  M12 codex decisiveness cell failed: probe remote marker /tmp/ah-m12-codex-…/m12_marker.txt
+  with one SSH-side polling command (600 checks, 150ms apart): Command timed out after 119.999999958s
+  #+end_example
+
+  The cell runs its command with the shim disabled, so the command never
+  reaches the remote daemon; no marker was written at all. Run alone right
+  after on the same tree it passed (140.6 s), and the same tree passed all
+  47 cells on =nixos-ci-bare-001= at load average about 100.
+
+  2026-11-21, both hosts, the =session-migration= tree of =0bd3050c547= with
+  the ACP daemon-route fix applied (landed as =a41ff8539b2=), in the
+  =remote_agent_matrix= ACP cells: 5 of 6 passed on each host (goose, grok,
+  qwen and the two =_acp_= cells; claude and gemini are =#[ignore]= by
+  design), and =e2e_cursor_consent_round_trip= failed on both, differently:
+  - =nixos-ci-bare-001= (Linux): the cell's watchdog timed out under load,
+    exit status about 128;
+  - m3 (macOS): the cell reported no genuine =request_permission= from
+    cursor, so the consent round trip never started.
+
+  The cell was not run on the tree without the fix, so whether the fix
+  matters is not known; the fix changes only which daemon an ACP client
+  reports to. The two failure texts are as the run's report gave them; no
+  log of either run was kept.
+
 * Expected
 
   A matrix cell's outcome does not depend on what else the suite runs at

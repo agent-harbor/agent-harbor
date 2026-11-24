@@ -1567,6 +1567,7 @@ mod tests {
         project_id: Option<&str>,
     ) -> ah_rest_api_contract::Session {
         ah_rest_api_contract::Session {
+            cost: None,
             id: session_id.to_string(),
             org_id: Some(org_id.to_string()),
             project_id: project_id.map(String::from),
