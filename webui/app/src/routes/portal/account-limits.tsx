@@ -111,6 +111,7 @@ import {
   type AccountLimitsSortMode,
   type AccountLimitsState,
 } from '~/viewmodel/account-limits-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 type LoadStatus = 'loading' | 'ready' | 'sign-in' | 'error';
 
@@ -528,7 +529,7 @@ export default function PortalAccountLimitsPage() {
           <div
             role="status"
             data-testid="account-limits-sign-in-required"
-            class="rounded-lg border border-bdr bg-surface-card px-4 py-3 text-sm text-secondary"
+            class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-3 text-sm text-secondary`}
           >
             <p class="font-medium text-primary">Sign in to see your account limits</p>
             <p class="mt-1">

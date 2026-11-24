@@ -40,6 +40,7 @@ import { DashboardContent } from '../components/layout/DashboardContent';
 import type { FilterOption } from '../components/layout/FilterBar';
 import { TaskCard } from '../components/task-feed/session/TaskCard';
 import { mockTaskList, mockAvailableModels } from './fixtures/task-details';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================
 // Mock data factories
@@ -466,7 +467,7 @@ export const NewTaskPage: Story = {
           </div>
 
           {/* CENTER: Fresh InstructionsCard for new task */}
-          <div class="flex-1 min-w-0 flex flex-col bg-surface-overlay px-6 pt-[10vh]">
+          <div class="flex-1 min-w-0 flex flex-col bg-surface-page px-6 pt-[10vh]">
             <div class="w-full max-w-[720px] mx-auto">
               <div class="mb-3 font-mono">
                 <h2 class="text-sm font-semibold text-heading">New Task</h2>
@@ -485,16 +486,15 @@ export const NewTaskPage: Story = {
               {/* Contextual tips */}
               <div class="mt-4 space-y-2 text-xs text-secondary">
                 <p>
-                  💡 The manager agent will automatically select repositories and branches based on
+                  The manager agent will automatically select repositories and branches based on
                   your description.
                 </p>
                 <p>
-                  ⚙ Use the <span class="text-secondary">≡</span> button for advanced options
-                  (sandbox, delivery, execution settings).
+                  Use the advanced options button for the sandbox, delivery and execution settings.
                 </p>
                 <p>
-                  ⚔ Select an <span class="text-status-waiting-text">Arena</span> mode from the
-                  agent picker to compare models head-to-head.
+                  Select an <span class="text-status-waiting-text">Arena</span> mode from the agent
+                  picker to compare models head-to-head.
                 </p>
               </div>
             </div>
@@ -529,10 +529,10 @@ export const AdminDashboardPage: Story = {
           <h1 class="text-xl font-semibold text-heading">Dashboard</h1>
           <p class="mt-1 text-sm text-secondary">Overview of your Agent Harbor deployment.</p>
         </div>
-        <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-8 text-center">
-          <p class="text-secondary">Dashboard stats will load from the API.</p>
+        <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-8 text-center`}>
+          <p class="text-secondary">No deployment data yet.</p>
           <p class="text-xs text-muted mt-2">
-            In production, this shows tenant counts, session metrics, and quick actions.
+            Tenant counts, session metrics and quick actions appear here.
           </p>
         </div>
       </div>

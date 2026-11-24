@@ -18,6 +18,7 @@ import { expect, userEvent, within } from 'storybook/test';
 
 import { HomePageView } from '../../pages/home/HomePageView';
 import type { Initiative } from '../../pages/home/types';
+import { createMockChangesApi } from '../../components/changes-sidebar/changes-mock';
 import { page } from './home-page';
 
 const meta = {
@@ -109,6 +110,8 @@ export const Empty: Story = {
         listInitiatives: async () => [],
         listSessions: async () => [],
       },
+      history: [],
+      changes: createMockChangesApi({ fixture: { areqs: [], branches: [], needsYou: [] } }),
     }),
 };
 
@@ -130,7 +133,7 @@ export const DeploymentNote: Story = {
   render: () =>
     page({
       notice:
-        "Demo ledger: ux-ledger's demo daemon. Approve, Reword and Reject write only that daemon's local records; nothing is pushed.",
+        'Demo ledger: Approve, Reword and Reject write only local records; nothing is pushed.',
     }),
 };
 

@@ -19,6 +19,7 @@ import {
   getChannelStatusLabel,
   formatLastUsed,
 } from '../../viewmodel/channels-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================
 // Props
@@ -162,7 +163,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
       <Show
         when={props.channels.length > 0}
         fallback={
-          <div class="rounded-lg border border-bdr-subtle bg-surface-card px-4 py-12 text-center">
+          <div class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-12 text-center`}>
             <svg
               class="mx-auto mb-3 h-10 w-10 text-muted opacity-30"
               fill="none"

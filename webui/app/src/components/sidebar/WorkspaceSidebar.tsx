@@ -57,16 +57,15 @@ const fraction = (completed: number, total: number) => (total > 0 ? completed / 
 const INDENT_PX = 14;
 
 /**
- * A group's blocks: a list of rows, then (from a 600 px sidebar) cards in
- * masonry columns of at least 20 rem, as many as fit (CSS `columns`: a short
- * card sits under the card above it, so no row of the grid leaves a void
- * beside a tall card, and a wide sidebar gets a further column instead of an
- * empty band at its right). Gutters of 8 px, the changes sidebar's. Rows sit
- * flush, so every row kind has the same 32 px pitch (LSB-38). The sidebar is
- * the CSS container.
+ * A group's blocks: a list of rows, then (from a 600 px sidebar) cards on the
+ * dashboard's card grid (`CARD_GRID_COLUMNS`: as many 20 rem columns as fit,
+ * so a wide sidebar gets a further column instead of an empty band at its
+ * right; the cards top-aligned). Gutters of 8 px, the changes sidebar's. Rows
+ * sit flush, so every row kind has the same 32 px pitch (LSB-38). The sidebar
+ * is the CSS container.
  */
 const GRID =
-  'px-2 @min-[600px]:columns-[20rem] @min-[600px]:gap-2 @min-[600px]:*:mb-2 @min-[600px]:*:break-inside-avoid';
+  'px-2 @min-[600px]:grid @min-[600px]:grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] @min-[600px]:items-start @min-[600px]:gap-2';
 
 /**
  * A card that is not a session's (a conversation, an initiative, a history
@@ -112,12 +111,11 @@ const ROW_BAR =
   'before:absolute before:top-1.5 before:bottom-1.5 before:left-0 before:w-[3px] before:rounded-full';
 
 /**
- * The selected row. In the card grid (the sidebar's `data-cards`) a selected
- * row looks as a selected card does (`sessionCardSurface`): a 2 px brand edge
- * round a faint brand tint, without the bar, so the grid has one selection
- * style for its cards and the rows inside them.
+ * The selected row: the bar and the brand tint in the list and in the card
+ * grid alike, the cue a selected card has too (`SESSION_CARD_SELECTED`), so
+ * the sidebar has one selection style; a ring is only keyboard focus.
  */
-const ROW_SELECTED = `${ROW_BAR} bg-brand/12 before:bg-brand in-data-cards:bg-brand/[0.06] in-data-cards:ring-2 in-data-cards:ring-brand in-data-cards:ring-inset in-data-cards:before:hidden`;
+const ROW_SELECTED = `${ROW_BAR} bg-brand/12 before:bg-brand`;
 
 /**
  * One row of the sidebar, whatever it shows. Its title is a button stretched
@@ -282,7 +280,7 @@ function LoadingRows() {
         {width => (
           <div class="flex h-8 items-center gap-2 px-3 motion-safe:animate-pulse">
             <span class="h-2.5 w-2.5 flex-none rounded-full border-[1.5px] border-bdr-interactive" />
-            <span class={`h-3 rounded bg-surface-hover ${width}`} />
+            <span class={`h-3 rounded bg-surface-skeleton ${width}`} />
           </div>
         )}
       </For>
@@ -999,7 +997,9 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
             </Show>
             <Show when={vm.loaded() && conversationCount() === 0}>
               <p class="px-4 text-xs text-muted">
-                {vm.error()?.failed.has('conversations') ? 'Unavailable.' : 'No conversations yet.'}
+                {vm.error()?.failed.has('conversations')
+                  ? 'Unavailable.'
+                  : 'No conversations yet. Start one with New Conversation above.'}
               </p>
             </Show>
             {/* Widened, the conversations are one card of rows (not a card per
@@ -1028,7 +1028,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                     <p class="px-4 text-xs text-muted">
                       {vm.error()?.failed.has('initiatives')
                         ? 'Unavailable.'
-                        : 'No active branches.'}
+                        : 'No active branches yet. They appear here once the Manager starts work.'}
                     </p>
                   }
                 >

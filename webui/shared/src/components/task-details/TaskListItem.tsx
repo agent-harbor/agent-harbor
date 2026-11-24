@@ -113,10 +113,7 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
           {props.prompt}
         </span>
         <Show when={props.agentName}>
-          <span
-            class="flex-shrink-0 rounded border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-muted"
-            data-testid={`task-list-item-agent-${props.sessionId}`}
-          >
+          <span class="chip chip-neutral" data-testid={`task-list-item-agent-${props.sessionId}`}>
             {props.agentName}
           </span>
         </Show>

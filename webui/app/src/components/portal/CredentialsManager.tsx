@@ -37,6 +37,7 @@ import {
   isSessionMigratable,
   type UrgencySeverity,
 } from '../../viewmodel/credentials-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================
 // Props
@@ -198,7 +199,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
         when={props.credentials.length > 0}
         fallback={
           <div
-            class="rounded-lg border border-bdr-subtle bg-surface-card px-4 py-12 text-center"
+            class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-12 text-center`}
             data-testid="credentials-empty"
           >
             <p class="text-sm text-muted">No credentials stored</p>
@@ -235,9 +236,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                       </svg>
                       <span class="font-medium text-heading">{model.agent}</span>
                       <span class="text-xs text-secondary">{model.account}</span>
-                      <span class="rounded border border-bdr-subtle px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted">
-                        {model.kindLabel}
-                      </span>
+                      <span class="chip chip-neutral">{model.kindLabel}</span>
                       <Show when={credById(model.id)?.limits_summary}>
                         {summary => (
                           <LimitsSummaryLink summary={summary()} credentialId={model.id} />
@@ -424,7 +423,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
         {/* ================= 2FA FACTORS ================= */}
         <Show when={tab() === 'factors'}>
           <div class="space-y-4" data-testid="credentials-factors">
-            <p class="rounded-lg border border-bdr-subtle bg-surface-card px-4 py-2 text-xs text-muted">
+            <p class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-2 text-xs text-muted`}>
               AH holds the factor material. A seed or one-time code is never displayed here.
             </p>
             <For each={props.credentials}>
@@ -497,7 +496,7 @@ const FactorsCard = (props: FactorsCardProps) => {
             <For each={props.factors.map(toFactorRenderModel)}>
               {factor => (
                 <li
-                  class="flex items-center justify-between rounded border border-bdr-subtle bg-surface-card px-3 py-1.5 text-sm"
+                  class="flex items-center justify-between rounded bg-surface-hover px-3 py-1.5 text-sm"
                   data-testid={`factor-${props.credential.id}-${factor.id}`}
                 >
                   <span class="text-heading">

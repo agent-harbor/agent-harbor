@@ -254,68 +254,71 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
         <Show when={props.subtitle}>
           <div class="truncate font-mono text-[11px] text-muted">{props.subtitle}</div>
         </Show>
-        <div class="relative mt-1.5">
-          <button
-            type="button"
-            class="flex w-full items-center overflow-hidden rounded-md border border-bdr-interactive bg-surface-inset text-left transition-colors hover:border-brand/60"
-            onClick={() => setListOpen(v => !v)}
-            title="Show the changed files"
-            aria-expanded={listOpen() || pinned()}
-            data-testid="changed-files-summary"
-          >
-            <span class="min-w-0 flex-1 [&>div]:border-b-0 [&>div]:px-2 [&>div]:py-1">
-              <TaskDiffSummary data={stats()} />
-            </span>
-            <svg
-              class={`mx-2 h-3 w-3 flex-none text-secondary transition-transform duration-150 ${
-                listOpen() || pinned() ? 'rotate-180' : ''
-              }`}
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
+        {/* No files: no "No changes" selector over nothing; the notice says it. */}
+        <Show when={props.files.length > 0}>
+          <div class="relative mt-1.5">
+            <button
+              type="button"
+              class="flex w-full items-center overflow-hidden rounded-md border border-bdr-interactive bg-surface-inset text-left transition-colors hover:border-brand/60"
+              onClick={() => setListOpen(v => !v)}
+              title="Show the changed files"
+              aria-expanded={listOpen() || pinned()}
+              data-testid="changed-files-summary"
             >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </button>
-          <Show when={listOpen() && !pinned()}>
-            <div
-              class="popup-surface absolute left-0 right-0 z-30 mt-1"
-              data-testid="changed-files-popup"
-            >
-              <div class="flex items-center justify-between border-b border-bdr px-3 py-1.5">
-                <span class="text-[11px] font-semibold uppercase tracking-wide text-muted">
-                  Changed files
-                </span>
-                {pinButton()}
+              <span class="min-w-0 flex-1 [&>div]:border-b-0 [&>div]:px-2 [&>div]:py-1">
+                <TaskDiffSummary data={stats()} />
+              </span>
+              <svg
+                class={`mx-2 h-3 w-3 flex-none text-secondary transition-transform duration-150 ${
+                  listOpen() || pinned() ? 'rotate-180' : ''
+                }`}
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </button>
+            <Show when={listOpen() && !pinned()}>
+              <div
+                class="popup-surface absolute left-0 right-0 z-30 mt-1"
+                data-testid="changed-files-popup"
+              >
+                <div class="flex items-center justify-between border-b border-bdr px-3 py-1.5">
+                  <span class="text-[11px] font-semibold uppercase tracking-wide text-muted">
+                    Changed files
+                  </span>
+                  {pinButton()}
+                </div>
+                <div class="max-h-80 overflow-y-auto py-1">
+                  <For each={props.files}>
+                    {file => (
+                      <button
+                        type="button"
+                        class="flex min-h-7 w-full cursor-pointer items-center justify-between px-3 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-primary"
+                        onClick={() => {
+                          scrollTo(file.path);
+                          setListOpen(false);
+                        }}
+                      >
+                        <span class="flex min-w-0 items-center gap-2">
+                          <StatusLetter status={file.status} />
+                          <span class="truncate">{file.path}</span>
+                        </span>
+                        <LineCounts file={file} class="ml-2 flex-shrink-0" />
+                      </button>
+                    )}
+                  </For>
+                </div>
               </div>
-              <div class="max-h-80 overflow-y-auto py-1">
-                <For each={props.files}>
-                  {file => (
-                    <button
-                      type="button"
-                      class="flex min-h-7 w-full cursor-pointer items-center justify-between px-3 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-primary"
-                      onClick={() => {
-                        scrollTo(file.path);
-                        setListOpen(false);
-                      }}
-                    >
-                      <span class="flex min-w-0 items-center gap-2">
-                        <StatusLetter status={file.status} />
-                        <span class="truncate">{file.path}</span>
-                      </span>
-                      <LineCounts file={file} class="ml-2 flex-shrink-0" />
-                    </button>
-                  )}
-                </For>
-              </div>
-            </div>
-          </Show>
-        </div>
+            </Show>
+          </div>
+        </Show>
       </div>
 
       {props.notice}
