@@ -1994,6 +1994,11 @@ impl Server {
                 "/manager/conversations/:id/read",
                 post(handlers::manager_conversations::mark_read),
             )
+            // FB-8: the conversation's questions (its forks' feedback requests).
+            .route(
+                "/manager/conversations/:id/feedback",
+                get(handlers::manager_conversations::list_conversation_feedback),
+            )
             // Department SaaS Connectors M3: write-gated tool proposals — the
             // Connector Tool Gateway's hold endpoint, the proposal reads, and the
             // approve/reject decisions that run the held call once.
@@ -2221,6 +2226,12 @@ impl Server {
             .route(
                 "/sessions/:id/permissions/:req_id",
                 post(handlers::running_agent::post_respond_permission),
+            )
+            // AQA-AREQ1: a person's answer to a question the session is held
+            // on, a feedback request or a question its recorder parked.
+            .route(
+                "/sessions/:id/feedback/:request/respond",
+                post(handlers::session_question_answer::respond_to_session_question),
             )
             // Logs and events
             .route(

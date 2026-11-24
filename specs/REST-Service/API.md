@@ -4210,12 +4210,13 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
 
 ##### Answer a held question
 
-☐ Planned (implementation pending, 2026-11-24): `ah-rest-server` does not register the route
-yet, although the WebUI's `answerQuestion` already calls it, so today every answer from the
-question card is a `404`. The first implementation answers `accepted: true` once the
-recorder's session socket took the `DeliverQuestionAnswer` frame, with the reasons
-`question_not_held` and `no_recorder`; waiting for the recorder's `SessionResumed` and the
-remaining reasons follow (AQA-AREQ1).
+Registered (2026-11-24, branch `ux-gaps`;
+`crates/ah-rest-server/src/handlers/session_question_answer.rs`). ☐ Partial: `accepted: true`
+means the recorder took the `DeliverQuestionAnswer` frame; waiting for the
+recorder's `SessionResumed`, and the `answer_not_recognized` / `answer_not_confirmed` /
+`recorder_timeout` / `session_unreachable` reasons, are not built (AQA-AREQ1). Built reasons:
+`question_not_held` (no open `agent_question` with that request, or the feedback route's
+`409`) and `no_recorder`.
 Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Question-Automation.md#aqa-areq1).
 
 - `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`
@@ -5521,7 +5522,7 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "title": "AREQ ledger in the TUI",
   "origin": "operator" | "event" | "schedule" | "split",
   "originReason": null,                 // free text from the Manager for event/schedule
-  "originEvent": null,                  // ☐ planned: { kind, title, url?, at? } of an event origin (HOME-22)
+  "originEvent": null,                  // { kind, title, url?, at? } of an event origin (HOME-22)
   "splitFrom": null,                    // conversation id when origin = split
   "state": "active" | "settled" | "hidden",
   "createdAt": "...",
@@ -5574,7 +5575,7 @@ first message becomes a `manager` turn. `201` `Conversation` (=
 
 ###### `GET /api/v1/manager/conversations/{id}` → `200 Conversation` (all turns), `404`
 
-###### `originEvent` (☐ planned, 2026-11-24)
+###### `originEvent` (2026-11-24)
 
 Operator requirement (2026-11-24), verbatim: "You should build the gaps that were
 identified." The home page's event-started conversation opens with a row naming the event
@@ -5586,11 +5587,12 @@ naming it ("Release gate failed on macOS · 0.6.17"), the page of its source, an
 happened. The Manager sends it on `POST /api/v1/manager/conversations` with
 `origin: "event"`; it is `null` for other origins and absent from older servers, where the
 WebUI shows `originReason` instead (built: `webui/app/src/pages/home/HomePageView.tsx`
-`OriginEventRow`). ☐ Planned on the server (implementation pending): the contract type
-`ConversationOriginEvent`, kept by the conversation store, `400` for another origin or without
-`kind` or `title`; then `ah agent conversation start` sends it.
+`OriginEventRow`). Built on the server (`ux-gaps`): `ConversationOriginEvent` in
+`ah-rest-api-contract` `areq_ledger.rs`, kept by the conversation store; a `POST` with
+`originEvent` for another origin, or without `kind` or `title`, is `400`. ☐ `ah agent
+conversation start` does not send it yet.
 
-###### `GET /api/v1/manager/conversations/{id}/feedback?status=pending` (☐ planned, 2026-11-24)
+###### `GET /api/v1/manager/conversations/{id}/feedback?status=pending` (2026-11-24)
 
 Operator requirement (2026-11-24), verbatim: "You should build the gaps that were
 identified." The open questions of a conversation, for the question strip at the top of the
@@ -5605,9 +5607,11 @@ the WebUI shows as a failure (AQA-AREQ2/3). `waiting.feedbackRequests` counts th
 it; the WebUI then shows, where the strip would be, that the conversation's questions
 cannot be listed here and to answer from the inbox (built:
 `webui/app/src/pages/home/rest-api.ts` `listConversationQuestions`,
-`home-gaps.test.tsx`). ☐ Planned on the server (implementation pending): the forks are the
-ones the turns' `forkSessionId` name; `GET /manager/conversations/{id}` fills
-`waiting.feedbackRequests` the same way; an unknown `status` is `400`.
+`home-gaps.test.tsx`). Built on the server (`ux-gaps`):
+`handlers::manager_conversations::list_conversation_feedback` over the forks named by the
+turns' `forkSessionId` (`currentSessionId` is not filled yet); `GET
+/manager/conversations/{id}` fills `waiting.feedbackRequests` the same way (the list route
+still reports 0). An unknown `status` is `400`.
 
 ###### `GET /api/v1/manager/conversations/{id}/turns?last=<N>&since=<RFC3339>&afterSeq=<n>`
 
@@ -9065,7 +9069,7 @@ claims that an endpoint exists.
 | implemented | GET /api/v1/tasks/{id}/feedback                              | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                        | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond               | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
-| planned     | POST /api/v1/sessions/{id}/feedback/{rid}/respond            | - (WebUI question card; AQA-AREQ1)                                          | -                                                                                          |
+| partial     | POST /api/v1/sessions/{id}/feedback/{rid}/respond            | - (WebUI question card; AQA-AREQ1)                                          | -                                                                                          |
 | implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}                     | ah feedback withdraw <FEEDBACK_ID> --task <TASK_ID>                         | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content                | ah feedback content list <FEEDBACK_ID> --task <TASK_ID>                     | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content/{path}         | ah feedback content get <FEEDBACK_ID> <PATH> --task <TASK_ID>               | -                                                                                          |

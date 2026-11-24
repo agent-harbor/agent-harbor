@@ -691,6 +691,19 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no recorder is reachable for session {session_id}")
     }
 
+    /// Deliver a person's answer to the question `session_id`'s recorder has
+    /// parked (a native TUI's question, AQA-AREQ1): the recorder's question
+    /// pipe recognizes the question on screen, drives `answer` (an option's
+    /// label, or the text) into it, marks the session attended and resumes it
+    /// as `Human`. A successful return means the recorder received the frame,
+    /// not that the agent took the answer.
+    ///
+    /// The default errors: a controller with no recorder must not report a
+    /// delivery it did not make.
+    async fn deliver_question_answer(&self, session_id: &str, _answer: &str) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is available to take an answer for session {session_id}")
+    }
+
     /// Snapshot whether a dedicated structured-prompt consumer is registered.
     /// [`Self::send_prompt`] revalidates this at the write boundary.
     async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
@@ -968,6 +981,10 @@ impl TaskController for TaskExecutor {
         answer: &str,
     ) -> anyhow::Result<()> {
         TaskExecutor::deliver_manager_question_answer(self, session_id, answer).await
+    }
+
+    async fn deliver_question_answer(&self, session_id: &str, answer: &str) -> anyhow::Result<()> {
+        TaskExecutor::deliver_question_answer(self, session_id, answer).await
     }
 
     async fn structured_prompt_ready(&self, session_id: &str) -> bool {

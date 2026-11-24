@@ -5046,6 +5046,23 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// Hand a person's answer to the question `session_id`'s recorder parked
+    /// (AQA-AREQ1), as `DeliverQuestionAnswer`: the recorder's question pipe
+    /// drives it into the agent's question, marks the session attended and
+    /// resumes it as `Human`. The same two routes and fire-and-forget contract
+    /// as [`Self::deliver_manager_question_answer`].
+    pub async fn deliver_question_answer(
+        &self,
+        session_id: &str,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        self.deliver_terminal_control(
+            session_id,
+            TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec()),
+        )
+        .await
+    }
+
     /// Ask the runner of `session_id` to prepare an agent upgrade
     /// (`specs/Live-Upgrades.md` § Stop and resume, step 1) over its control
     /// connection. Only that connection: the request is not bytes for the

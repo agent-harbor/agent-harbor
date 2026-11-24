@@ -239,6 +239,7 @@ mod tests {
                 title: "Ledger\nin the TUI".into(),
                 origin: ConversationOrigin::Split,
                 origin_reason: None,
+                origin_event: None,
                 split_from: Some("conv_0".into()),
                 state: ConversationState::Active,
                 created_at: at,
