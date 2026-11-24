@@ -68,7 +68,9 @@ Top workflows the surfaces must make fast:
 - **SET-3 Content width.** Form content is left-aligned in a column of
   640–720 px (`max-w-2xl`); data pages (tables, dashboards) use the full
   content width minus 24 px gutters. At 1920 px no form row stretches wider
-  than 720 px, and no table cell's prose exceeds 75 ch.
+  than 720 px, and no table cell's prose exceeds 75 ch. The rule holds for
+  the whole secondary family (Arena, Portal, Admin, Org; PORT-5): content
+  starts at the 24 px gutter, never centred.
 - **SET-4 Section rhythm.** Sections 24 px apart, a section heading 14–16 px
   600 with 8–12 px to its content; rows inside a section 8–12 px apart. No
   section is a card inside a card inside a card: at most one bordered

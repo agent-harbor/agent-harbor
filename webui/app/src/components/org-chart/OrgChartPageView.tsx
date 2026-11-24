@@ -43,7 +43,7 @@ export const OrgChartPageView = (props: OrgChartPageViewProps) => {
     <div class="flex h-full flex-col overflow-hidden lg:flex-row" data-testid="org-chart-view">
       <div class="min-w-0 flex-1 space-y-6 overflow-y-auto p-6">
         <header class="space-y-2">
-          <h2 class="text-xl font-semibold text-heading">Org &amp; Heartbeat</h2>
+          <h2 class="text-xl font-semibold text-heading">Roles, agents and heartbeats</h2>
           <Show when={state().workspaces.length > 1}>
             <label class="flex items-center gap-2 text-sm text-secondary">
               Workspace

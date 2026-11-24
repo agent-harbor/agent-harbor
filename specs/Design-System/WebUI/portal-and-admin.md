@@ -80,20 +80,31 @@ Harbor" link and mobile menu button are gone).
 requireAdmin`); the portal keeps `HostedAuthGate`.
 - **PORT-2 Title.** The current section's name (the nav-registry entry: "API
   Keys", "Tenants") is the top bar's title and the page's one `h1`. A page's
-  own heading in the content is an `h2`.
+  own heading in the content is an `h2` that says what the page is for
+  ("Your API keys", "Tenant overview", "Security and admin events"), never
+  the top bar's title again word for word.
 - **PORT-3 Section tabs.** Below the top bar, the same header as Settings,
   Arena and Leaderboard (SET-1): the area's label ("Portal", "Admin") as the
   12 px uppercase `--text-secondary` `h2`, then a row of the app's underline
   tabs (`.tab`), one link per nav-registry item filtered by capability, the
   current one with `aria-current="page"` (brand underline, heading text). A
   titled section (Organization, Billing, Compute, Platform) follows a 1 px
-  `--border` divider and its title in 12 px `--text-muted`. One component,
+  × 16 px `--border-interactive` divider with 12 px on both sides and its
+  title as an eyebrow: 11 px semibold uppercase `--text-muted` with letter
+  spacing, not selectable, never underlined, so it cannot read as a tab. No
+  label repeats in the row: the invoices page is the Billing group's
+  "Invoices" tab, and the org roster is "Members" next to "Teams". One component,
   `SectionTabsPage` (`components/layout/SectionTabsPage.tsx`), renders both
   areas; no icon per item, no area-specific accent colour.
 - **PORT-4 Narrow.** The tab row scrolls horizontally when it does not fit;
   no drawer and no menu button (the app menu stays in the top bar).
 - **PORT-5 Content.** The page scrolls below the tabs with `p-6`
-  (`#portal-main` / `#admin-main`), its header per SET-2 with an `h2`.
+  (`#portal-main` / `#admin-main`), its header per SET-2 with an `h2`. The
+  width is SET-3's, for the whole secondary family (Settings, Arena, Portal,
+  Admin, Org): left-aligned at the 24 px gutter, never centred; forms and
+  notices (Support, Settings, a no-organization notice) in a `max-w-2xl`
+  column, reading surfaces (Arena) at most `max-w-6xl`, and tables and
+  dashboards at the full content width.
   Stories render the same pieces: `stories/portal-admin-layouts.tsx` is
   `AppPageFrame` around `SectionTabsPage` with the hosted nav-registry items
   (the route's `<A>` links; a story names its current section).
