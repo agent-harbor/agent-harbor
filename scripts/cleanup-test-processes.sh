@@ -662,6 +662,28 @@ collect_test_pids() {
       continue
     fi
 
+    # A command a test started through a shell, left behind when nextest
+    # SIGKILLs the cell: `ah-test-process-tree` tears its tree down in `Drop`
+    # and from its termination-signal handler, and SIGKILL runs neither. When
+    # the script's work is a shell builtin the shell itself is the long-lived
+    # process -- `ah-agents`' anti-halting fixture rewrites 64 KiB with
+    # `printf` in a loop -- so there is no inner program to recognise, only
+    # the private test-run namespace the script writes into, which is the
+    # same ownership proof the arms above rely on.
+    #
+    # Two of those loops ran 47 h and 24 h on one m3 runner, a core each,
+    # through every suite that followed them, because no arm here described a
+    # plain shell. The crate's environment marker cannot stand in for this
+    # match on macOS: the kernel redacts the environment in KERN_PROCARGS2
+    # for an Apple platform binary and `/bin/sh` is one, so a `ps -E -ww -p`
+    # of either orphan printed 116 characters of argv and no environment at
+    # all -- not even for root -- while a nix-store `sleep` in the same scan
+    # printed 2913 characters including its marker.
+    if [[ "$args" == "/bin/sh -c "* && "$args" == *"/.aht-${repo_hash}/run-"* ]]; then
+      emit_candidate_if_owned "$pid" "$proc_source_row" "$args"
+      continue
+    fi
+
     # Loop-mode provider shims and the private standalone REST-server image live
     # below a unique worktree-hashed test root. They can remain blocked or
     # reparented if nextest terminates their Rust owner; retain that exact temp

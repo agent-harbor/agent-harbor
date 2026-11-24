@@ -57,9 +57,20 @@
 //!   the runner's group signal no longer reaches them by itself.
 //!
 //! A test process killed with `SIGKILL` runs no teardown; whatever it started
-//! still carries its marker, which every marker starts with
-//! [`MARKER_PREFIX`], so `ps -E -ww -A | grep AH_TEST_PROCESS_TREE_` (macOS;
-//! `/proc/*/environ` on Linux) finds it.
+//! keeps running. On Linux the marker still names it -- every marker starts
+//! with [`MARKER_PREFIX`], so `grep -l AH_TEST_PROCESS_TREE_ /proc/*/environ`
+//! finds it -- and `scripts/cleanup-test-processes.sh`, which the test runner
+//! calls at startup and exit, reclaims what it can attribute.
+//!
+//! On macOS the marker is not a usable handle on such a leak. `ps -E` reads
+//! the environment from `KERN_PROCARGS2`, and the kernel redacts it there for
+//! an Apple platform binary; `/bin/sh` is one. Measured on an m3 runner on
+//! 2026-11-24, two orphaned `/bin/sh -c` loops printed 116 characters of argv
+//! and no environment at all under `ps -E -ww -p`, root included, while a
+//! nix-store `sleep` carrying the same marker printed 2913 characters with it.
+//! A leaked process is attributed by its arguments there -- the private
+//! test-run namespace (`.aht-<worktree hash>/run-<pid>`) it was given is in
+//! them -- which is what `scripts/cleanup-test-processes.sh` matches.
 //!
 //! # Usage
 //!

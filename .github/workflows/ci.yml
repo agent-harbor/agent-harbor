@@ -585,39 +585,6 @@ jobs:
               ;;
           esac
 
-      # The disk sweep below has a CPU counterpart, and until this step it was
-      # missing. `ah-test-process-tree` tears a test's process tree down on
-      # drop and on SIGTERM/SIGINT/SIGHUP/SIGQUIT -- which is how nextest ends
-      # a test that overruns its `slow-timeout` -- but its own documentation
-      # names the case it cannot cover: "A test process killed with SIGKILL
-      # runs no teardown; whatever it started still carries its marker".
-      #
-      # On an ephemeral runner that costs nothing. On these persistent
-      # self-hosted ones it costs a core until the host is rebooted. Sampled
-      # on m3 (16 CPUs) on 2026-11-24, while this very leg was failing:
-      #
-      #   19024  99.6%  1-21:09  /bin/sh -c while :; do printf '%065536d' 0 > '/Users/Shared/.aht-174b7f6e/run-17200/.tmpvWvF3e/busy.bin'; done
-      #   41459  99.7%    22:14  /bin/sh -c while :; do printf '%065536d' 0 > '/Users/Shared/.aht-5de313cf/run-95880/.tmp6snBE8/busy.bin'; done
-      #
-      # -- the busy-loop fixture of `ah-agents`'
-      # `command_trace_bridge::live_anti_halting` tests, orphaned by the
-      # aarch64-darwin shards of runs 44948279554 and 45064123773 and still
-      # spinning 45 h and 22 h later: 67 core-hours, two of the host's
-      # sixteen cores, and an unbounded stream of 64 KiB writes into a
-      # directory `fseventsd` watches (that process was at 179% CPU and
-      # 31.6 GB RSS after ten days). The host's load average was 86.90.
-      #
-      # That is the whole of the darwin regression this branch has been
-      # chasing: the identical 21194-test suite passed in 1139 s on
-      # 2026-11-20 (run 44775167107, 8 slow cells) and took 2724 s here (77
-      # slow, 42 lost to wall-clock budgets), with the same cell going from
-      # 33.6 s to 361.5 s. The leak is self-feeding -- a timed-out test
-      # leaves an orphan, the orphan slows the host, the slower host times
-      # out more tests -- so the sweep runs BEFORE this leg measures
-      # anything, and never fails the job.
-      - name: Sweep test processes a SIGKILLed test left on this runner
-        run: ./scripts/sweep-leaked-test-processes.sh
-
       # Keep the shared Cargo target root above the floor the per-suite
       # resource guard enforces (AH_TEST_MIN_FREE_DISK_GB=20). That guard is
       # what refused this leg on gpu-server-002 with "free=13GiB

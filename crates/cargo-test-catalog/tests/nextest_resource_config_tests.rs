@@ -4746,6 +4746,9 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
 1011 1 /nix/store/node/bin/node {root}/packages/loop-driver/dist/cli.js run --workspace /home/test/.aht-deadbeef/run-123/.tmpH/workspace
 1012 1 /nix/store/node/bin/node /home/test/other-worktree/packages/loop-driver/dist/cli.js run --workspace /home/test/.aht-{hash}/run-123/.tmpI/workspace
 1013 1 /nix/store/node/bin/node {root}/packages/loop-driver/dist/cli.js run --workspace /home/test/manual-workspace
+1020 1 /bin/sh -c while :; do printf '%065536d' 0 > '/home/test/.aht-{hash}/run-123/.tmpJ/busy.bin'; done
+1021 1 /bin/sh -c while :; do printf '%065536d' 0 > '/home/test/.aht-deadbeef/run-123/.tmpK/busy.bin'; done
+1022 1 /bin/sh -c while :; do printf '%065536d' 0 > '/home/test/manual-scratch/busy.bin'; done
 ",
         root = root.display()
     );
@@ -4779,7 +4782,7 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains(
-            "Cleaning stale Agent Harbor test processes during unit-test: 111 222 555 999 1010"
+            "Cleaning stale Agent Harbor test processes during unit-test: 111 222 555 999 1010 1020"
         ),
         "dry run should select only worktree-owned temp processes; {}",
         test_log_context(&log)
@@ -4793,7 +4796,9 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
             && !stderr.contains("990")
             && !stderr.contains("1011")
             && !stderr.contains("1012")
-            && !stderr.contains("1013"),
+            && !stderr.contains("1013")
+            && !stderr.contains("1021")
+            && !stderr.contains("1022"),
         "dry run must ignore other hashes, other worktrees, and persistent development processes; {}",
         test_log_context(&log)
     );
