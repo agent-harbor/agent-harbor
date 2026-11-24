@@ -84,7 +84,7 @@ test.describe('changes sidebar: AREQs', () => {
     await page.getByRole('tab', { name: /^Code/ }).click();
     await expect(page.getByTestId('scope-group-FM16')).toBeVisible();
     await page.getByTestId('changes-filter-advanced-toggle').click();
-    await page.getByTestId('changes-grouping').selectOption('commit');
+    await page.getByTestId('changes-grouping-commit').click();
     await expect(page.locator('[data-testid^="scope-group-"]')).toHaveCount(2);
   });
 });
