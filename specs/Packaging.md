@@ -33,7 +33,8 @@ Electron 44. PKG-AREQ8 records the operator's decision of 2026-11-21 that a
 fleet Mac's deploy installs and activates the full end-user app and checks it.
 PKG-AREQ9 records the operator's decisions of 2026-11-22 on where the
 fleet-pin signing CI lives, signing the standalone `ah` with the app, and the
-Electron 44 version; it amends PKG-AREQ5 and PKG-AREQ7. PKG-AREQ10 records the
+Electron 44 version, and the decision of 2026-11-24 that a `fleet-sign/<sha>`
+tag also starts the signing workflow; it amends PKG-AREQ5 and PKG-AREQ7. PKG-AREQ10 records the
 operator's decisions of 2026-11-20 and 2026-11-21 that Agent Harbor is one
 package, carrying the CLI core and the Electron app, on every platform.
 
@@ -195,7 +196,8 @@ signed ([§ Nix-Built macOS App](#nix-built-macos-app)).
 
 Amended by the operator's decisions of 2026-11-22
 ([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)):
-the CI job of item 1 is a dispatched workflow in this repository that also
+the CI job of item 1 is a workflow in this repository, dispatched or started
+by a `fleet-sign/<sha>` tag (PKG-AREQ9 item 2, 2026-11-24), that also
 signs and notarizes the standalone `ah`, and publishes both to the fleet
 store by revision; the pin records the revision and the hashes (item 3); and
 item 4's Electron version is the fork's current 44.x, not 44.10.2. The text
@@ -500,7 +502,7 @@ built the workflow, its step helpers
 ([`scripts/fleet_sign_macos.py`](../scripts/fleet_sign_macos.py),
 [`scripts/fleet-store.sh`](../scripts/fleet-store.sh)) and their contract
 ([`tests/macos_fleet_signing_contract_test.py`](../tests/macos_fleet_signing_contract_test.py));
-no run has been dispatched, and the fleet store's write key of item 3 does
+no run has been started, and the fleet store's write key of item 3 does
 not exist yet. Decided 2026-11-22
 by the operator (relayed by the campaign manager). Its fleet store (items 3,
 7 and 8) was approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr,
@@ -510,7 +512,15 @@ and T2 (PKG-AREQ8 item 10) as drafted." It amends
 [PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)
 (where its CI job lives, what it signs, which Electron 44) and
 [PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
-(the next Electron version).
+(the next Electron version). Item 2's tag trigger and its `fleet-sign/<sha>`
+namespace were decided 2026-11-24 by Zahary Karadjov (relayed by
+agent-upgrades, `bpp-m4-dispatch-blocker-question.md`), verbatim: "D1 (b),
+D2 (b)". D1 (b): a pushed tag `fleet-sign/<sha>` also starts the workflow,
+because GitHub dispatches only a workflow whose file is on the default branch
+(`stable`), which this one reaches only by two promotions, while a tag push
+runs the workflow file of the tagged commit. D2 (b): the workflow's
+`upload-actions-artifact` input stays, off by default, until the fleet
+store's keys are minted, and is then removed.
 
 The operator's decisions of 2026-11-22, as relayed:
 
@@ -539,16 +549,54 @@ It requires:
    infra repository, the dotfiles), to a GitHub environment, or to a host,
    as PKG-AREQ7 item 2 requires. It also reads the fleet store's write key
    (item 3), which is not a signing secret.
-2. **Trigger.** `workflow_dispatch` only, with one required input,
-   `revision`: the full 40-hex commit SHA of this repository to sign. A
-   branch name, tag or abbreviated SHA is refused, because the fleet store key
-   and the pin both name the exact commit. The workflow file and its steps come from
-   the ref the run is dispatched on, and everything that goes into the bundle
-   comes from `revision`: the Nix build, the entitlements files and the
-   provisioning-profile layout. Any revision of this repository may be signed,
-   so signing does not wait for a release. Runs for one revision are
-   serialized (a `concurrency` group keyed on `revision`). The runner is the
-   label set `build-macos` uses (`[self-hosted, nix-darwin, aarch64-darwin]`).
+2. **Trigger.** _Amended 2026-11-24 (D1 (b), Zahary Karadjov):_ a run is
+   started by a `workflow_dispatch` or by pushing a `fleet-sign/<sha>` tag,
+   and by nothing else (no branch push, no other tag). Both name the
+   revision to sign, its full 40-hex commit SHA, and both obey the same
+   revision rules:
+   - _Dispatch._ The one required input, `revision`, is the SHA. GitHub
+     accepts a dispatch only while the workflow file is on the default
+     branch (`stable`). The workflow file and its steps come from the ref
+     the run is dispatched on.
+   - _Tag._ Pushing the tag `refs/tags/fleet-sign/<sha>` starts a run.
+     The tag's commit is the revision signed, and `<sha>` must equal it,
+     spelled in full as 40 lowercase hex digits. A tag whose name is not its
+     own commit's SHA (a short SHA, another commit, a suffix) is refused.
+     GitHub reads a tag-triggered workflow from the tagged commit, so the
+     workflow file and its steps come from the revision itself, and nothing
+     has to be on `stable`.
+   - _Revision rules._ The first step refuses a branch name, tag or
+     abbreviated SHA, because the fleet store key and the pin both name the
+     exact commit; only a SHA that passed this check reaches the job's
+     environment. The job then refuses, before it reads the fleet store or
+     prepares any credential, a revision that is not on `agents`: it fetches
+     `agents` from this repository and requires the revision to be its tip
+     or an ancestor (`git merge-base --is-ancestor`). Both refusals fail the
+     run with an error naming the rule. Any commit of `agents` may be
+     signed, so signing does not wait for a release.
+   - _Who may start a run._ Pushing a tag and dispatching a workflow both
+     need write access to this repository, so the same people may do
+     either. GitHub enforces it with the repository's permissions, which
+     `agent-harbor/infra`'s GitHub governance (`terraform/github/agent-harbor-governance-prod`)
+     manages. No ruleset restricts the `fleet-sign/` namespace further: on
+     2026-11-24 the repository has no tag ruleset, and a ruleset could not
+     tell an agent from the operator because both push as the same user. A
+     malformed or moved tag signs nothing, because of the refusals above.
+     A tag stays after its run. To sign a revision again once the fleet
+     store has expired its set (item 7), the tag is deleted and pushed
+     again, or the run is dispatched.
+
+   Everything that goes into the bundle comes from the revision: the Nix
+   build, the entitlements files and the provisioning-profile layout. Runs
+   for one revision are serialized, also a dispatch with a tag (a
+   `concurrency` group keyed on `fleet-sign/<revision>` for both). The
+   runner is the label set `build-macos` uses
+   (`[self-hosted, nix-darwin, aarch64-darwin]`). The dispatch input
+   `upload-actions-artifact` (off by default) also keeps a run's zips and
+   `SHA256SUMS` as a seven-day Actions artifact. It exists only until the
+   fleet store's keys are minted and is then removed (D2 (b), 2026-11-24). A
+   tag run has no inputs and never keeps one.
+
 3. **Secrets, by name and use.** Each is imported into a file or temporary
    keychain under `$RUNNER_TEMP` and removed at the end of the job, also on
    failure, as `build-macos`'s "Clean Up Credentials" step does:
@@ -722,7 +770,7 @@ name exactly one signed build. Signing the standalone `ah` in the same step
 gives it the team identity that the daemon's unchanged rule and the
 Keychain's team partition require, so the fleet needs neither a per-Mac
 signing step nor an exception in the daemon.
-_Observed by:_ a dispatched run for a pinned revision that leaves the three
+_Observed by:_ a run (tagged or dispatched) for a pinned revision that leaves the three
 keys of item 7 in the fleet store and prints the hashes; a second run for that revision
 that signs nothing and prints the same hashes; on a fleet Mac after the pin
 deploy, the checks of PKG-AREQ7 and PKG-AREQ8 item 4, `codesign -dvvv` on
@@ -2558,8 +2606,8 @@ ad-hoc store output stays what `nix build` gives a developer. ☐ Implemented,
 not yet run: the workflow below exists, and no run has signed a fleet app
 yet. The job, where it publishes
 the signed bundle and what the pin records were specified on 2026-11-22
-([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)): a dispatched workflow in this repository,
-`.github/workflows/fleet-pin-sign-macos.yml`, signs the app and the
+([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)): a workflow in this repository, dispatched or started by a
+`fleet-sign/<sha>` tag, `.github/workflows/fleet-pin-sign-macos.yml`, signs the app and the
 standalone `ah` of a revision and publishes them as zips under
 `macos/<revision>/` in the fleet store's `agent-harbor-fleet` bucket, and
 the pin records the revision and the
