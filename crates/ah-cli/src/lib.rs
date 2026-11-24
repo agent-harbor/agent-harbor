@@ -30,6 +30,7 @@ pub mod attach_screen;
 pub mod auto_answer;
 pub mod auto_answer_timing;
 pub mod autocomplete;
+pub mod badges_config;
 pub mod branch;
 pub mod branch_context;
 pub mod breakage_reports_cmd;
@@ -86,6 +87,7 @@ pub mod grants;
 pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
+pub mod host_section_config;
 pub mod implement;
 pub mod inbox_cmd;
 pub mod layered_setting;
@@ -715,6 +717,9 @@ pub enum Commands {
     /// Launch ZCode (Z.ai) agent
     #[command(name = "zcode")]
     ZcodeAgent(agent_launchers::ZcodeArgs),
+    /// Launch MiniMax Code agent
+    #[command(name = "minimax-code", alias = "mcode")]
+    MinimaxCodeAgent(agent_launchers::MinimaxCodeArgs),
     /// Launch Sourcegraph Amp agent
     #[command(name = "amp")]
     AmpAgent(agent_launchers::AmpArgs),
@@ -1151,6 +1156,7 @@ impl Cli {
             Some(Commands::GrokAgent(_)) => {}
             Some(Commands::MuseAgent(_)) => {}
             Some(Commands::ZcodeAgent(_)) => {}
+            Some(Commands::MinimaxCodeAgent(_)) => {}
             Some(Commands::AmpAgent(_)) => {}
             Some(Commands::Cursor(_)) => {}
             Some(Commands::CursorAgent(_)) => {}

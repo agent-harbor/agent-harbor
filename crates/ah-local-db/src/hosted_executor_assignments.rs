@@ -91,7 +91,7 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
     pub async fn assign(&self, assignment: NewHostedExecutorAssignment<'_>) -> Result<()> {
         let mut tx = self.begin_operation().await?;
         self.assign_on(tx.as_mut(), assignment).await?;
-        tx.commit().await.map_err(Error::Database)?;
+        tx.commit().await.map_err(Error::from)?;
         Ok(())
     }
 
@@ -112,7 +112,7 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
                 "hosted executor assignment org does not match authenticated tenant",
             ));
         }
-        let now = db_now_conn(&mut *conn).await.map_err(Error::Database)?;
+        let now = db_now_conn(&mut *conn).await.map_err(Error::from)?;
         let org_id_expression = if crate::db_time::conn_is_postgres(&mut *conn) {
             "CAST(? AS UUID)"
         } else {
@@ -139,7 +139,7 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
             .bind(&now)
             .execute(&mut *conn)
             .await
-            .map_err(Error::Database)?;
+            .map_err(Error::from)?;
         Ok(())
     }
 
@@ -166,10 +166,10 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         let assignment = query
             .fetch_optional(tx.as_mut())
             .await
-            .map_err(Error::Database)?
+            .map_err(Error::from)?
             .map(|row| row_to_assignment(&row))
             .transpose()?;
-        tx.commit().await.map_err(Error::Database)?;
+        tx.commit().await.map_err(Error::from)?;
         Ok(assignment)
     }
 
@@ -196,11 +196,11 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         let assignments = sqlx::query(&sql)
             .fetch_all(tx.as_mut())
             .await
-            .map_err(Error::Database)?
+            .map_err(Error::from)?
             .iter()
             .map(row_to_assignment)
             .collect::<Result<Vec<_>>>()?;
-        tx.commit().await.map_err(Error::Database)?;
+        tx.commit().await.map_err(Error::from)?;
         Ok(assignments)
     }
 
@@ -242,11 +242,11 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         let assignments = sqlx::query(&sql)
             .fetch_all(tx.as_mut())
             .await
-            .map_err(Error::Database)?
+            .map_err(Error::from)?
             .iter()
             .map(row_to_assignment)
             .collect::<Result<Vec<_>>>()?;
-        tx.commit().await.map_err(Error::Database)?;
+        tx.commit().await.map_err(Error::from)?;
         Ok(assignments
             .into_iter()
             .filter(|assignment| {
@@ -267,7 +267,7 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
     /// passes (`specs/Executor-Enrollment.md` §3.1.1, D8; §6.3 `EndSession`).
     pub async fn set_status(&self, session_id: &str, status: &str) -> Result<bool> {
         let mut tx = self.begin_operation().await?;
-        let now = db_now_conn(tx.as_mut()).await.map_err(Error::Database)?;
+        let now = db_now_conn(tx.as_mut()).await.map_err(Error::from)?;
         let org_predicate = if self.org_id.is_some() {
             " AND CAST(org_id AS TEXT) = ?"
         } else {
@@ -285,8 +285,8 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         if let Some(org_id) = self.org_id.as_deref() {
             query = query.bind(org_id);
         }
-        let affected = query.execute(tx.as_mut()).await.map_err(Error::Database)?.rows_affected();
-        tx.commit().await.map_err(Error::Database)?;
+        let affected = query.execute(tx.as_mut()).await.map_err(Error::from)?.rows_affected();
+        tx.commit().await.map_err(Error::from)?;
         Ok(affected > 0)
     }
 
@@ -298,7 +298,7 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
     pub async fn end_session(&self, session_id: &str) -> Result<bool> {
         let mut tx = self.begin_operation().await?;
         let ended = end_session_in_tx(&mut tx, session_id, self.org_id.as_deref()).await?;
-        tx.commit().await.map_err(Error::Database)?;
+        tx.commit().await.map_err(Error::from)?;
         Ok(ended)
     }
 }
@@ -320,7 +320,7 @@ pub(crate) async fn end_session_in_tx(
     session_id: &str,
     org_id: Option<&str>,
 ) -> Result<bool> {
-    let now = db_now_conn(tx.as_mut()).await.map_err(Error::Database)?;
+    let now = db_now_conn(tx.as_mut()).await.map_err(Error::from)?;
     let Some(placement) = placement_on(tx.as_mut(), session_id, org_id).await? else {
         return Ok(false);
     };
@@ -351,14 +351,14 @@ async fn placement_on(
     if let Some(org_id) = org_id {
         query = query.bind(org_id);
     }
-    let Some(row) = query.fetch_optional(&mut *conn).await.map_err(Error::Database)? else {
+    let Some(row) = query.fetch_optional(&mut *conn).await.map_err(Error::from)? else {
         return Ok(None);
     };
     Ok(Some(EndingPlacement {
         session_id: session_id.to_string(),
-        org_id: row.try_get("org_text").map_err(Error::Database)?,
-        executor_id: row.try_get("executor_id").map_err(Error::Database)?,
-        executor_session_id: row.try_get("executor_session_id").map_err(Error::Database)?,
+        org_id: row.try_get("org_text").map_err(Error::from)?,
+        executor_id: row.try_get("executor_id").map_err(Error::from)?,
+        executor_session_id: row.try_get("executor_session_id").map_err(Error::from)?,
     }))
 }
 
@@ -444,16 +444,16 @@ async fn enqueue_end_session(
 
 fn row_to_assignment(row: &sqlx::any::AnyRow) -> Result<HostedExecutorAssignment> {
     Ok(HostedExecutorAssignment {
-        session_id: row.try_get("session_id").map_err(Error::Database)?,
-        org_id: row.try_get("org_id").map_err(Error::Database)?,
-        team_id: row.try_get("team_id").map_err(Error::Database)?,
-        executor_id: row.try_get("executor_id").map_err(Error::Database)?,
-        executor_session_id: row.try_get("executor_session_id").map_err(Error::Database)?,
-        command_id: row.try_get("command_id").map_err(Error::Database)?,
-        request_payload: row.try_get("request_payload").map_err(Error::Database)?,
-        status: row.try_get("status").map_err(Error::Database)?,
-        assigned_at: row.try_get("assigned_at").map_err(Error::Database)?,
-        updated_at: row.try_get("updated_at").map_err(Error::Database)?,
+        session_id: row.try_get("session_id").map_err(Error::from)?,
+        org_id: row.try_get("org_id").map_err(Error::from)?,
+        team_id: row.try_get("team_id").map_err(Error::from)?,
+        executor_id: row.try_get("executor_id").map_err(Error::from)?,
+        executor_session_id: row.try_get("executor_session_id").map_err(Error::from)?,
+        command_id: row.try_get("command_id").map_err(Error::from)?,
+        request_payload: row.try_get("request_payload").map_err(Error::from)?,
+        status: row.try_get("status").map_err(Error::from)?,
+        assigned_at: row.try_get("assigned_at").map_err(Error::from)?,
+        updated_at: row.try_get("updated_at").map_err(Error::from)?,
     })
 }
 
