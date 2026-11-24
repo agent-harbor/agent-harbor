@@ -15,7 +15,7 @@
  */
 
 import type { JSX } from 'solid-js';
-import { createSignal, createUniqueId, For, onCleanup, Show } from 'solid-js';
+import { createSignal, createUniqueId, For, Match, onCleanup, Show, Switch } from 'solid-js';
 
 /** How a message reads: its colour and its icon. Never colour alone. */
 export type SignInTone = 'error' | 'warning' | 'info' | 'success';
@@ -26,12 +26,14 @@ export interface SignInNotice {
   text: string;
   /** A second, quieter line under the text (a throttled attempt: the password is unchanged). */
   detail?: string;
+  /** The message refuses what was typed (a wrong password): the field shows the error edge. */
+  field?: boolean;
 }
 
 const TONE_CLASS: Record<SignInTone, string> = {
   error: 'border-status-error/40 bg-status-error/10',
   warning: 'border-status-warning/40 bg-status-warning/10',
-  info: 'border-bdr-interactive bg-surface-elevated',
+  info: 'border-brand/40 bg-brand/10',
   success: 'border-status-success/40 bg-status-success/10',
 };
 
@@ -42,7 +44,7 @@ const ICON_CLASS: Record<SignInTone, string> = {
   success: 'text-status-success',
 };
 
-/** The icon of a tone: a triangle for a problem, a circle otherwise. */
+/** The icon of a tone: a triangle for a problem, a check for a success, an "i" otherwise. */
 function ToneIcon(props: { tone: SignInTone }): JSX.Element {
   return (
     <svg
@@ -51,8 +53,7 @@ function ToneIcon(props: { tone: SignInTone }): JSX.Element {
       fill="currentColor"
       aria-hidden="true"
     >
-      <Show
-        when={props.tone === 'error' || props.tone === 'warning'}
+      <Switch
         fallback={
           <path
             fill-rule="evenodd"
@@ -61,12 +62,21 @@ function ToneIcon(props: { tone: SignInTone }): JSX.Element {
           />
         }
       >
-        <path
-          fill-rule="evenodd"
-          d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 6zm0 9a1 1 0 100-2 1 1 0 000 2z"
-          clip-rule="evenodd"
-        />
-      </Show>
+        <Match when={props.tone === 'error' || props.tone === 'warning'}>
+          <path
+            fill-rule="evenodd"
+            d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 6zm0 9a1 1 0 100-2 1 1 0 000 2z"
+            clip-rule="evenodd"
+          />
+        </Match>
+        <Match when={props.tone === 'success'}>
+          <path
+            fill-rule="evenodd"
+            d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.857-9.809a.75.75 0 00-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 10-1.06 1.061l2.5 2.5a.75.75 0 001.137-.089l4-5.5z"
+            clip-rule="evenodd"
+          />
+        </Match>
+      </Switch>
     </svg>
   );
 }
@@ -78,7 +88,14 @@ export interface SignInMessageProps {
    * announced at once; `status` for a notice.
    */
   role?: 'alert' | 'status';
-  children: JSX.Element;
+  /** The element id, for a field or a button that the message explains. */
+  id?: string;
+  /**
+   * The message's headline. With it, the children are the quieter line under
+   * it (what to do next): the one layout of every message that has a remedy.
+   */
+  title?: string | undefined;
+  children?: JSX.Element;
   testId?: string;
 }
 
@@ -86,13 +103,23 @@ export interface SignInMessageProps {
 export function SignInMessage(props: SignInMessageProps): JSX.Element {
   return (
     <div
+      id={props.id}
       role={props.role ?? 'alert'}
       data-testid={props.testId}
       data-tone={props.tone}
       class={`flex gap-2 rounded-lg border px-3 py-2 text-sm leading-5 text-text-primary ${TONE_CLASS[props.tone]}`}
     >
       <ToneIcon tone={props.tone} />
-      <div class="min-w-0 flex-1">{props.children}</div>
+      <Show when={props.title} fallback={<div class="min-w-0 flex-1">{props.children}</div>}>
+        {title => (
+          <div class="min-w-0 flex-1">
+            <p class="font-medium text-text-heading">{title()}</p>
+            <Show when={props.children}>
+              <div class="mt-0.5 text-text-secondary">{props.children}</div>
+            </Show>
+          </div>
+        )}
+      </Show>
     </div>
   );
 }
@@ -101,9 +128,8 @@ export function SignInMessage(props: SignInMessageProps): JSX.Element {
 export const SIGN_IN_LINK_CLASS =
   'font-medium text-brand underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60';
 
-/** The draft card's input style, at the sign-in card's 40 px height. */
-export const SIGN_IN_INPUT_CLASS =
-  'h-10 w-full rounded-lg border border-bdr bg-surface-hover px-3 text-sm text-text-primary placeholder-text-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none disabled:opacity-60';
+/** The shared text field (`.input`), at the sign-in card's 40 px height. */
+export const SIGN_IN_INPUT_CLASS = 'input h-10 w-full rounded-lg px-3 text-sm';
 
 export interface PasswordFieldProps {
   /** The field's `id`, which its label names. */
@@ -116,6 +142,10 @@ export interface PasswordFieldProps {
   onInput: (value: string) => void;
   /** Receives the input, so the page can put focus in it. */
   ref?: (element: HTMLInputElement) => void;
+  /** The last attempt refused this value (a wrong password): the field shows the error edge. */
+  invalid?: boolean;
+  /** The id of the message that explains `invalid`. */
+  describedBy?: string;
 }
 
 /**
@@ -140,6 +170,8 @@ export function PasswordField(props: PasswordFieldProps): JSX.Element {
           spellcheck={false}
           required
           disabled={props.disabled}
+          aria-invalid={props.invalid ? 'true' : undefined}
+          aria-describedby={props.invalid ? props.describedBy : undefined}
           value={props.value}
           onInput={event => props.onInput(event.currentTarget.value)}
           class={`${SIGN_IN_INPUT_CLASS} pr-11`}
@@ -236,11 +268,13 @@ export interface SignInButtonProps {
   disabled?: boolean;
   type?: 'submit' | 'button';
   onClick?: () => void;
+  /** The id of the text that says why the button is disabled. */
+  describedBy?: string;
 }
 
 /**
- * The card's one primary button: brand cyan, full width. While busy it says so
- * and cannot be pressed again.
+ * The card's one primary button: the shared `.btn-primary`, full width and
+ * 40 px. While busy it says so and cannot be pressed again.
  */
 export function SignInButton(props: SignInButtonProps): JSX.Element {
   return (
@@ -248,8 +282,9 @@ export function SignInButton(props: SignInButtonProps): JSX.Element {
       type={props.type ?? 'submit'}
       disabled={props.busy || props.disabled}
       aria-busy={props.busy ? 'true' : undefined}
+      aria-describedby={props.describedBy}
       onClick={() => props.onClick?.()}
-      class="h-10 w-full rounded-lg bg-brand px-4 text-sm font-semibold text-black transition-colors hover:bg-brand-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 focus-visible:ring-offset-surface-card disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-brand"
+      class="btn btn-primary h-10 w-full rounded-lg px-4 text-sm"
     >
       {props.busy ? (props.busyLabel ?? `${props.label}…`) : props.label}
     </button>
@@ -263,7 +298,7 @@ export function SignInButton(props: SignInButtonProps): JSX.Element {
  */
 const CODE_FACE = 'font-mono text-xs leading-5 text-text-primary';
 /** Inline code inside a sentence. */
-export const INLINE_CODE_CLASS = `${CODE_FACE} rounded border border-bdr bg-surface-inset px-1 py-px`;
+export const INLINE_CODE_CLASS = `${CODE_FACE} whitespace-nowrap rounded border border-bdr bg-surface-inset px-1 py-px`;
 /** A command on its own line. */
 const CODE_BLOCK_CLASS = 'rounded-md border border-bdr bg-surface-inset';
 
@@ -291,7 +326,7 @@ export function InlineCodeText(props: { text: string }): JSX.Element {
 /** How long the copy button says "Copied" before it reads "Copy command" again. */
 const COPIED_FOR_MS = 2000;
 
-/** A command on its own line, wrapped at spaces, with a copy button. */
+/** A command on its own line, never broken (it scrolls sideways), with a copy button. */
 function CommandBlock(props: { command: string }): JSX.Element {
   const [copied, setCopied] = createSignal(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -309,9 +344,7 @@ function CommandBlock(props: { command: string }): JSX.Element {
   };
   return (
     <div class={`mt-1.5 flex items-stretch overflow-hidden ${CODE_BLOCK_CLASS}`}>
-      <code
-        class={`min-w-0 flex-1 px-2.5 py-2 whitespace-pre-wrap [overflow-wrap:anywhere] ${CODE_FACE}`}
-      >
+      <code class={`min-w-0 flex-1 overflow-x-auto px-2.5 py-2 whitespace-pre ${CODE_FACE}`}>
         {props.command}
       </code>
       <button
@@ -363,9 +396,13 @@ export const SET_PASSWORD_OVER_SERVER = 'ah server set-password --server <name>'
  */
 export function SetPasswordCommand(props: SetPasswordCommandProps): JSX.Element {
   return (
-    <SignInMessage tone="info" role="status" testId="sign-in-not-set">
-      <p class="font-medium text-text-heading">No password is set on this hub yet.</p>
-      <p class="mt-1 text-text-secondary">
+    <SignInMessage
+      tone="info"
+      role="status"
+      testId="sign-in-not-set"
+      title="No password is set on this hub yet."
+    >
+      <p>
         On the hub's computer
         <Show when={props.user}>
           {user => (
@@ -378,7 +415,7 @@ export function SetPasswordCommand(props: SetPasswordCommandProps): JSX.Element 
         , run:
       </p>
       <CommandBlock command={props.command} />
-      <p class="mt-2 text-text-secondary">
+      <p class="mt-2">
         Or, from a computer whose <code class={INLINE_CODE_CLASS}>ah</code> reaches this hub:
       </p>
       <CommandBlock command={SET_PASSWORD_OVER_SERVER} />
