@@ -855,7 +855,12 @@ own page or layout components.
   `EventSource` or `WebSocket`. (3) A story whose title starts with `Pages/`
   imports a `*PageView` from `pages/` and declares no module-level function or
   arrow component that returns JSX, except a `render` that only wraps the page
-  View in providers. The three rules ship with an allowlist of the files that
+  View in providers. (4) A page ViewModel imports no service module and
+  calls no router hook. (5) No story of any title declares a layout component
+  (one that draws a landmark, or is named `*Layout`, `*Shell` or `*Page`) or
+  assembles the app's frame or bars (`AppFrame`, `AppShell`, `Navbar`,
+  `PageTopBar`, `PageStatusBar`) itself; it frames a page with the story
+  frame (`stories/app-page-frame.tsx`) or a page View. The rules ship with an allowlist of the files that
   violate them today (55 page routes and 8 page stories on 2026-11-05, the
   task details page and the dashboard among them; 50 routes and 6 page
   stories on 2026-11-24, no page View or ViewModel); a second test fails when the allowlist grows
