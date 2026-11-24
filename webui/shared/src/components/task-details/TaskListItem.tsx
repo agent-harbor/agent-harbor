@@ -15,7 +15,7 @@ import { Show, type JSX } from 'solid-js';
 
 import type { SessionHandleDisplay } from '../../lib/session-handle.js';
 import type { CompactCostChip } from '../../viewmodel/watch-stream-vm.js';
-import { ProgressDot, type ProgressDotTone } from './ProgressDot.js';
+import { ProgressDot, progressDotTone, type ProgressDotTone } from './ProgressDot.js';
 
 export interface TaskListItemProps {
   /** Unique session identifier */
@@ -57,21 +57,23 @@ interface StatusStyle {
   label: string;
 }
 
-const DEFAULT_STYLE: StatusStyle = { tone: 'idle', label: 'Queued' };
-
-const STATUS_STYLES: Record<string, StatusStyle> = {
-  running: { tone: 'running', pulse: true, label: 'Running' },
-  completed: { tone: 'done', label: 'Done' },
-  failed: { tone: 'failed', label: 'Failed' },
-  queued: DEFAULT_STYLE,
-  paused: { tone: 'waiting', label: 'Paused' },
-  stopping: { tone: 'waiting', label: 'Stopping' },
-  cancelled: { tone: 'idle', label: 'Cancelled' },
-  provisioning: { tone: 'starting', pulse: true, label: 'Starting' },
+/** The label and pulse of a status; its colour is the shared status tone's. */
+const STATUS_STYLES: Record<string, Omit<StatusStyle, 'tone'>> = {
+  running: { pulse: true, label: 'Running' },
+  completed: { label: 'Done' },
+  failed: { label: 'Failed' },
+  queued: { label: 'Queued' },
+  paused: { label: 'Paused' },
+  stopping: { label: 'Stopping' },
+  cancelled: { label: 'Cancelled' },
+  provisioning: { pulse: true, label: 'Starting' },
 };
 
 export function TaskListItem(props: TaskListItemProps): JSX.Element {
-  const statusStyle = () => STATUS_STYLES[props.status] ?? DEFAULT_STYLE;
+  const statusStyle = (): StatusStyle => ({
+    ...(STATUS_STYLES[props.status] ?? { label: 'Queued' }),
+    tone: progressDotTone(props.status),
+  });
 
   return (
     <button

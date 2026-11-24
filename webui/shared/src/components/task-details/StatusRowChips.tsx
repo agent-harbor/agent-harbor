@@ -158,8 +158,8 @@ const POPUP_LABEL: Record<PopupKind, string> = {
 /** The tone of the runway chip: the warning color under 30 minutes, the error color while limited. */
 const TONE_CLASS: Record<RunwaySegment['tone'], string> = {
   normal: '',
-  warning: 'text-status-warning',
-  error: 'text-status-error',
+  warning: 'text-status-warning-text',
+  error: 'text-status-error-text',
 };
 
 const CHIP_CLASS =
