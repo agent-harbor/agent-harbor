@@ -57,7 +57,7 @@ pub use fts_store::{
     Fts5HistoryStore, HISTORY_DATABASE_FILE_NAME, history_database_key,
     history_database_path_beside,
 };
-pub use open::{HistoryBackend, open_history_backend};
+pub use open::{HistoryBackend, migration_recorded_beside, open_history_backend};
 pub use pg_session_index::PgSessionIndex;
 pub use pg_store::{CodingSessionGate, NoCodingSessions, PgContentStore};
 pub use sessions::{ChatSessionStore, ChatSyncState, SearchIndexSummary, SessionIndexStore};

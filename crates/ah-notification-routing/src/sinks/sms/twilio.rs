@@ -88,7 +88,7 @@ impl TwilioProvider {
     /// sink at boot when credentials are present, or skip it otherwise.
     pub fn from_env() -> Option<Self> {
         let account_sid = std::env::var("TWILIO_ACCOUNT_SID").ok()?;
-        let auth_token = std::env::var("TWILIO_AUTH_TOKEN").ok()?;
+        let auth_token = ah_proc_contain::server_secrets::var("TWILIO_AUTH_TOKEN").ok()?;
         let from_number = std::env::var("TWILIO_FROM_NUMBER").ok()?;
         Some(Self::new(account_sid, auth_token, from_number))
     }

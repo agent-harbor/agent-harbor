@@ -39,7 +39,7 @@ export interface SpecSuggestionsPanelProps {
 export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
   return (
     <Show when={props.isPanelVisible}>
-      <div data-testid="spec-suggestions-panel" class="border-t border-gray-800 mt-2 pt-1.5">
+      <div data-testid="spec-suggestions-panel" class="border-t border-bdr mt-2 pt-1.5">
         {/* Header row — always visible when panel is visible */}
         <div data-testid="spec-suggestions-header" class="flex items-center gap-1.5">
           <button
@@ -55,7 +55,7 @@ export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
               when={props.isCollapsed}
               fallback={
                 <span
-                  class="text-[10px] text-gray-400 cursor-pointer"
+                  class="text-[10px] text-secondary cursor-pointer"
                   classList={{ 'animate-pulse': props.status === 'searching' }}
                 >
                   &#x25BE; Relevant Specs
@@ -63,7 +63,7 @@ export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
               }
             >
               <span
-                class="text-[10px] text-gray-500 cursor-pointer hover:text-gray-400"
+                class="text-[10px] text-muted cursor-pointer hover:text-secondary"
                 classList={{ 'animate-pulse': props.status === 'searching' }}
               >
                 &#x25B8; {props.totalCount} specs ({props.selectedCount} selected)
@@ -79,7 +79,7 @@ export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
                 props.onClearOverrides();
               }}
               data-testid="spec-suggestions-reset"
-              class="text-[9px] text-cyan-400 hover:text-cyan-300 cursor-pointer bg-transparent border-0 p-0 ml-2"
+              class="text-[9px] text-brand hover:text-brand-hover cursor-pointer bg-transparent border-0 p-0 ml-2"
             >
               (reset)
             </button>
@@ -88,7 +88,7 @@ export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
 
         {/* Error state */}
         <Show when={props.status === 'error' && props.error}>
-          <div class="text-red-400 text-[10px] py-1">{props.error}</div>
+          <div class="text-status-error-text text-[10px] py-1">{props.error}</div>
         </Show>
 
         {/* Items list — when expanded and has results */}
@@ -111,7 +111,7 @@ export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
                       props.onCycleFileState(item.spec.path);
                     }
                   }}
-                  class="flex items-center gap-1.5 py-0.5 px-1 text-[10px] rounded cursor-pointer hover:bg-gray-800/50 transition-colors"
+                  class="flex items-center gap-1.5 py-0.5 px-1 text-[10px] rounded cursor-pointer hover:bg-surface-hover transition-colors"
                   classList={{
                     'opacity-50': !item.isAboveThreshold && item.selectionState === 'auto',
                   }}
@@ -119,16 +119,16 @@ export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
                   {/* Selection indicator */}
                   <span class="w-3 flex-shrink-0 text-center">
                     <Show when={item.selectionState === 'auto' && item.isAboveThreshold}>
-                      <span class="text-cyan-400">{'\u25CF'}</span>
+                      <span class="text-brand">{'\u25CF'}</span>
                     </Show>
                     <Show when={item.selectionState === 'auto' && !item.isAboveThreshold}>
-                      <span class="text-gray-600">{'\u25CB'}</span>
+                      <span class="text-muted">{'\u25CB'}</span>
                     </Show>
                     <Show when={item.selectionState === 'force-selected'}>
-                      <span class="text-cyan-400">{'\u2295'}</span>
+                      <span class="text-brand">{'\u2295'}</span>
                     </Show>
                     <Show when={item.selectionState === 'force-excluded'}>
-                      <span class="text-red-400">{'\u2715'}</span>
+                      <span class="text-status-error">{'\u2715'}</span>
                     </Show>
                   </span>
 
@@ -136,22 +136,22 @@ export const SpecSuggestionsPanel = (props: SpecSuggestionsPanelProps) => {
                   <div class="flex-1 min-w-0">
                     <div
                       classList={{
-                        'text-gray-300': item.selectionState !== 'force-excluded',
-                        'text-gray-600 line-through': item.selectionState === 'force-excluded',
+                        'text-primary': item.selectionState !== 'force-excluded',
+                        'text-muted line-through': item.selectionState === 'force-excluded',
                       }}
                     >
                       {item.spec.title}
                     </div>
-                    <div class="text-gray-500 font-mono text-[9px] truncate">{item.spec.path}</div>
+                    <div class="text-muted font-mono text-[9px] truncate">{item.spec.path}</div>
                   </div>
 
                   {/* Score badge */}
                   <span
                     class="flex-shrink-0 font-mono text-[9px]"
                     classList={{
-                      'text-green-400': item.spec.score >= 0.7,
-                      'text-yellow-400': item.spec.score >= 0.4 && item.spec.score < 0.7,
-                      'text-gray-500': item.spec.score < 0.4,
+                      'text-status-success-text': item.spec.score >= 0.7,
+                      'text-status-waiting-text': item.spec.score >= 0.4 && item.spec.score < 0.7,
+                      'text-muted': item.spec.score < 0.4,
                     }}
                   >
                     .{item.spec.score.toFixed(2).slice(2)}

@@ -2690,6 +2690,10 @@ fn wrap_in_relay(
     if let Some(cwd) = std_prepared.get_current_dir() {
         relay_command.current_dir(cwd);
     }
+    // The relay exports, so it gets the telemetry vendors' credentials an agent
+    // launch withheld from its own environment, and removes them from the agent
+    // it starts (`llm_api_proxy::otel`).
+    relay_command.envs(crate::telemetry::withheld_vendor_credentials());
     for (key, value) in std_prepared.get_envs() {
         match value {
             Some(value) => relay_command.env(key, value),

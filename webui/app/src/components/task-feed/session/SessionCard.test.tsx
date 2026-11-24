@@ -598,7 +598,11 @@ describe('M7: Session Card Component Tests', () => {
     it('test_session_card_status_icon_active', () => {
       const dot = statusDot('running');
       expect(dot.getAttribute('data-tone')).toBe('running');
-      expect(dot.classList.contains('animate-pulse')).toBe(true);
+      // A running ring pulses its centre, never the ring itself (the ring keeps
+      // its full colour, >= 3:1).
+      expect(dot.classList.contains('animate-pulse')).toBe(false);
+      const pulse = dot.querySelector('[data-testid="progress-dot-pulse"]');
+      expect(pulse?.classList.contains('animate-pulse')).toBe(true);
     });
 
     it('test_session_card_status_icon_paused', () => {
@@ -614,7 +618,7 @@ describe('M7: Session Card Component Tests', () => {
     it('test_session_card_status_icon_merged', () => {
       // Verifies merged status shows 🔀 icon
       // NOTE: 'merged' status not yet in API - this test prepares for future support
-      // When implemented, getStatusIcon() should return { icon: '🔀', color: 'text-purple-600', bg: 'bg-purple-50' }
+      // When implemented, getStatusIcon() should return { icon: '🔀', color: 'text-status-queued-text', bg: 'bg-status-queued-bg' }
       // For now, we verify the test structure is in place
       const session = createSession({ status: 'completed' });
       setupMocks({ sessions: [session] });
@@ -748,7 +752,7 @@ describe('M7: Session Card Component Tests', () => {
 
   describe('Keyboard Selection Styling', () => {
     it('test_session_card_keyboard_selected_brand_border', () => {
-      // Verifies the selected frame: a brand border and ring, no glow (DASH-24)
+      // Verifies the selected frame: a brand border and left bar, no ring or glow (DASH-24)
       const session = createSession();
       setupMocks({
         sessions: [session],
@@ -761,10 +765,12 @@ describe('M7: Session Card Component Tests', () => {
       const card = screen.getByTestId('task-card');
       expect(card.getAttribute('aria-selected')).toBe('true');
       expect(card.classList.contains('border-brand')).toBe(true);
-      expect(card.classList.contains('ring-1')).toBe(true);
-      expect(card.classList.contains('ring-brand')).toBe(true);
+      // The selected sidebar row's cue: a brand bar on the left edge, no ring
+      // (a ring is keyboard focus).
+      expect(card.classList.contains('shadow-[inset_3px_0_0_var(--brand-primary)]')).toBe(true);
+      expect(card.classList.contains('ring-1')).toBe(false);
       // Not the resting frame.
-      expect(card.classList.contains('border-bdr-interactive')).toBe(false);
+      expect(card.classList.contains('border-bdr')).toBe(false);
     });
 
     it('test_session_card_keyboard_selected_brand_background', () => {

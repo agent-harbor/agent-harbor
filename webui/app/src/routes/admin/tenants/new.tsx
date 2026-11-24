@@ -14,6 +14,7 @@ import { useNavigate, A } from '@solidjs/router';
 import { createSignal, Show } from 'solid-js';
 import { adminApiClient, AdminApiError } from '~/services/admin/api';
 import type { CreateTenantRequest } from '~/services/admin/types';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export default function CreateTenantPage() {
   const navigate = useNavigate();
@@ -179,7 +180,7 @@ export default function CreateTenantPage() {
 
         {/* Page Header */}
         <div>
-          <h1 class="text-xl font-semibold text-heading">Create New Tenant</h1>
+          <h2 class="text-xl font-semibold text-heading">Create New Tenant</h2>
           <p class="mt-1 text-sm text-secondary">
             Add a new tenant organization to your Agent Harbor deployment.
           </p>
@@ -196,7 +197,7 @@ export default function CreateTenantPage() {
         </Show>
 
         {/* Create Form */}
-        <div class="rounded-lg border border-bdr bg-surface-overlay p-6 shadow-sm">
+        <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
           <form onSubmit={handleSubmit} class="space-y-6">
             {/* Name Field */}
             <div>
@@ -249,7 +250,7 @@ export default function CreateTenantPage() {
               </A>
               <button type="submit" disabled={submitting()} class="btn btn-primary">
                 <Show when={submitting()}>
-                  <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                  <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
                 </Show>
                 {submitting() ? 'Creating...' : 'Create Tenant'}
               </button>

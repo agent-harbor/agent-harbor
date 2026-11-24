@@ -5,9 +5,14 @@
 
 import type { CreateTaskRequest, DraftTask, DraftUpdate, ExtrasRequest } from '../../../api.js';
 import { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL } from '../../../api.js';
-import type { AgentSelection } from './ModelMultiSelect.js';
 import { accountChoiceSettings } from '../../../viewmodel/account-picker-vm.js';
 import type { LaunchAccountChoice } from './LaunchOptionsModal.js';
+
+/** An agent chosen for a draft and how many of it to launch. */
+export type AgentSelection = {
+  model: string;
+  instances: number;
+};
 
 export type DraftRepository = {
   id: string;

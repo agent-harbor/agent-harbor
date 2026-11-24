@@ -88,7 +88,7 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
       // With the strip under the row there is no top edge: the macOS inset keeps
       // its 10 px above the row, so the row stays on the lights' axis (y = 32,
       // TOP-57) as with the strip on top.
-      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${
+      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-chrome ${
         edgeAt() === 'bottom' ? 'window-inset:pt-2.5' : ''
       } ${props.class ?? ''}`}
       data-testid={testId()}
@@ -105,7 +105,9 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
           {crumbs()}
         </div>
         <Show when={actions()}>
-          <div class="flex flex-none items-center gap-0.5" data-testid={`${testId()}-controls`}>
+          {/* 8 px between the bar's controls (a bordered button and the bordered
+              search box never sit 2 px apart: the border rule, TOP-67). */}
+          <div class="flex flex-none items-center gap-2" data-testid={`${testId()}-controls`}>
             {actions()}
           </div>
         </Show>
@@ -171,7 +173,7 @@ export interface TopBarSearchProps {
   title?: string;
   /** How long typing pauses before a query is sent, in ms (default 150). */
   debounceMs?: number;
-  /** A query typed in when it mounts, its list open (a story's). */
+  /** A query typed in when it mounts, its list open and the box focused (a story's). */
   initialQuery?: string;
   testId?: string;
 }
@@ -271,6 +273,8 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
   onMount(() => {
     if (props.initialQuery) {
       setQuery(props.initialQuery);
+      // Typed in means focused: the box shows its focus ring with the list.
+      input?.focus({ preventScroll: true });
       setOpen(true);
       run(props.initialQuery);
     }

@@ -22,6 +22,7 @@ import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it } from 'vitest';
 import type {
   AccountCredentialFacts,
+  AccountLatestBinding,
   AccountLimitWindow,
   AccountLimits,
 } from '@agent-harbor/rest-client';
@@ -1390,5 +1391,82 @@ describe('AccountLimitsDashboard expiry lines (MAS-AREQ7)', () => {
     expect(screen.getByTestId('account-limits-expiry-weekly-claude-unreported').textContent).toBe(
       'Weekly reset unknown, unspent share unknown',
     );
+  });
+});
+
+describe('AccountLimitsDashboard latest binding (EWS10)', () => {
+  const weeklyWindow = window({
+    window_kind: 'weekly',
+    used_percent: 30,
+    reset_at_ms: NOW + 3 * DAY + 12 * HOUR,
+    window_seconds: 604_800,
+  });
+  // Contract-typed fixtures: what a hub that carries `latest_binding` serves.
+  const decided: AccountLatestBinding = {
+    reason: 'policy',
+    reset_ordering_decided: true,
+    at_ms: NOW - 5 * MINUTE,
+  };
+  const notDecided: AccountLatestBinding = {
+    reason: 'load_fallback',
+    reset_ordering_decided: false,
+    at_ms: NOW - 2 * MINUTE,
+  };
+
+  it('test_webui_shows_the_ordering_decision_beside_the_weekly_reset', () => {
+    const fixtures = [
+      account('claude:account-a', { latest_binding: decided }, [weeklyWindow]),
+      account('claude:account-b', { latest_binding: notDecided }, [weeklyWindow]),
+      // Absent: a hub that predates EWS10, or an account never bound through a proxy.
+      account('claude:account-c', {}, [weeklyWindow]),
+    ];
+    // Vacuity guard: one fixture per case (true, false, absent) in this run.
+    expect(fixtures.map(fixture => fixture.latest_binding?.reset_ordering_decided)).toEqual([
+      true,
+      false,
+      undefined,
+    ]);
+    renderDashboard(
+      toDashboardModel(fixtures, 'underutilization', DEFAULT_FILTERS, NOW, UTC),
+      'underutilization',
+    );
+    for (const id of ['account-a', 'account-b', 'account-c']) {
+      screen.getByTestId(`account-limits-toggle-claude-${id}`).click();
+      expect(screen.getByTestId(`account-limits-expiry-weekly-claude-${id}`).textContent).toMatch(
+        /^Weekly reset .+ \(in 3d 12h\), 70% unspent$/,
+      );
+    }
+
+    // true: "ordering decided this binding" and the reason, in the expiry cell beside the weekly line.
+    const expiryA = screen.getByTestId('account-limits-expiry-claude-account-a');
+    const bindingA = screen.getByTestId('account-limits-binding-claude-account-a');
+    expect(expiryA.contains(bindingA)).toBe(true);
+    expect(bindingA.previousElementSibling).toBe(
+      screen.getByTestId('account-limits-expiry-weekly-claude-account-a'),
+    );
+    expect(bindingA.getAttribute('data-ordering-decided')).toBe('true');
+    expect(screen.getByTestId('account-limits-binding-ordering-claude-account-a').textContent).toBe(
+      'ordering decided this binding',
+    );
+    expect(screen.getByTestId('account-limits-binding-reason-claude-account-a').textContent).toBe(
+      'reason: policy',
+    );
+    expect(bindingA.textContent).toBe('ordering decided this binding, reason: policy');
+
+    // false: the reason alone, never the ordering words.
+    const bindingB = screen.getByTestId('account-limits-binding-claude-account-b');
+    expect(screen.getByTestId('account-limits-expiry-claude-account-b').contains(bindingB)).toBe(
+      true,
+    );
+    expect(bindingB.getAttribute('data-ordering-decided')).toBe('false');
+    expect(screen.queryByTestId('account-limits-binding-ordering-claude-account-b')).toBeNull();
+    expect(bindingB.textContent).toBe('reason: load fallback');
+    expect(bindingB.textContent).not.toMatch(/ordering decided/);
+
+    // absent: nothing at all, the weekly line unchanged.
+    expect(screen.queryByTestId('account-limits-binding-claude-account-c')).toBeNull();
+    const expiryC = screen.getByTestId('account-limits-expiry-claude-account-c');
+    expect(expiryC.textContent).not.toMatch(/ordering decided|reason/);
+    expect(expiryC.children.length).toBe(1);
   });
 });

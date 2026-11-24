@@ -7,7 +7,8 @@
  * Comprehensive test suite for milestone ViewModel functions:
  * - getMilestoneStatusIcon: icon mapping for milestone statuses
  * - getMilestoneStatusColor: color mapping for milestone statuses
- * - calculateProgress: overall progress calculation
+ * - calculateProgress, planProgress, sumPlanProgress, progressFraction, progressText:
+ *   overall progress (deliverables, else milestones) and its two ratios
  * - getDeliverableProgress: deliverable completion display
  * - getBlockedReason: blocked reason resolution
  * - sortByDependency: topological sorting by dependencies
@@ -20,6 +21,10 @@ import {
   getMilestoneStatusIcon,
   getMilestoneStatusColor,
   calculateProgress,
+  planProgress,
+  progressFraction,
+  progressText,
+  sumPlanProgress,
   getDeliverableProgress,
   getBlockedReason,
   sortByDependency,
@@ -165,11 +170,13 @@ describe('getMilestoneStatusColor', () => {
 // =============================================================================
 
 describe('calculateProgress', () => {
+  // The share of deliverables checked (the operator, 2026-11-24: "We can
+  // count the deliverables for the circles"); milestones only without any.
   it('returns 0 for empty array', () => {
     expect(calculateProgress([])).toBe(0);
   });
 
-  it('returns 0 when no milestones completed', () => {
+  it('returns 0 when no deliverable is checked', () => {
     const milestones = [
       createMilestone({ status: 'planned' }),
       createMilestone({ status: 'in_progress' }),
@@ -177,25 +184,141 @@ describe('calculateProgress', () => {
     expect(calculateProgress(milestones)).toBe(0);
   });
 
-  it('returns 100 when all milestones completed', () => {
+  it('returns 100 when every deliverable is checked', () => {
+    const done = [
+      { text: 'A', done: true },
+      { text: 'B', done: true },
+    ];
     const milestones = [
-      createMilestone({ status: 'completed' }),
-      createMilestone({ status: 'completed' }),
+      createMilestone({ status: 'completed', deliverables: done }),
+      createMilestone({ status: 'in_progress', deliverables: done }),
     ];
     expect(calculateProgress(milestones)).toBe(100);
   });
 
-  it('calculates partial progress', () => {
-    expect(calculateProgress(platformMilestones)).toBe(60); // 3 out of 5
+  it('counts deliverables, not milestones', () => {
+    // 3 of 5 milestones completed, 10 of 15 deliverables checked.
+    expect(calculateProgress(platformMilestones)).toBe(67);
   });
 
-  it('rounds to nearest integer', () => {
+  it('is not 0 % while deliverables are checked and no milestone is completed', () => {
     const milestones = [
-      createMilestone({ status: 'completed' }),
-      createMilestone({ status: 'planned' }),
+      createMilestone({
+        status: 'in_progress',
+        deliverables: [
+          { text: 'A', done: true },
+          { text: 'B', done: true },
+          { text: 'C', done: false },
+        ],
+      }),
       createMilestone({ status: 'planned' }),
     ];
+    expect(calculateProgress(milestones)).toBe(40); // 2 of 5
+  });
+
+  it('falls back to completed milestones when no milestone lists a deliverable', () => {
+    const milestones = [
+      createMilestone({ status: 'completed', deliverables: [] }),
+      createMilestone({ status: 'planned', deliverables: [] }),
+      createMilestone({ status: 'planned', deliverables: [] }),
+    ];
     expect(calculateProgress(milestones)).toBe(33); // 1/3 = 33.33...
+  });
+
+  it('never reads 100 before everything is done, nor 0 once something is', () => {
+    const many = (done: number, total: number) => [
+      createMilestone({
+        deliverables: Array.from({ length: total }, (_, i) => ({ text: `${i}`, done: i < done })),
+      }),
+    ];
+    expect(calculateProgress(many(199, 200))).toBe(99);
+    expect(calculateProgress(many(1, 300))).toBe(1);
+  });
+});
+
+// =============================================================================
+// planProgress, sumPlanProgress, progressFraction, progressText
+// =============================================================================
+
+describe('planProgress', () => {
+  it('counts completed milestones and checked deliverables', () => {
+    expect(planProgress(platformMilestones)).toEqual({
+      milestones: { done: 3, total: 5 },
+      deliverables: { done: 10, total: 15 },
+    });
+  });
+
+  it('has no deliverables when no milestone lists one', () => {
+    expect(planProgress([createMilestone({ status: 'completed', deliverables: [] })])).toEqual({
+      milestones: { done: 1, total: 1 },
+    });
+  });
+});
+
+describe('sumPlanProgress', () => {
+  it('is null for no plans', () => {
+    expect(sumPlanProgress([])).toBeNull();
+  });
+
+  it('sums milestones and deliverables', () => {
+    expect(
+      sumPlanProgress([
+        { milestones: { done: 9, total: 19 }, deliverables: { done: 71, total: 132 } },
+        { milestones: { done: 12, total: 16 }, deliverables: { done: 58, total: 70 } },
+      ]),
+    ).toEqual({
+      milestones: { done: 21, total: 35 },
+      deliverables: { done: 129, total: 202 },
+    });
+  });
+
+  it('drops the deliverables when one plan does not know them', () => {
+    expect(
+      sumPlanProgress([
+        { milestones: { done: 9, total: 19 }, deliverables: { done: 71, total: 132 } },
+        { milestones: { done: 2, total: 7 } },
+      ]),
+    ).toEqual({ milestones: { done: 11, total: 26 } });
+  });
+});
+
+describe('progressFraction', () => {
+  it('reads the deliverables when known', () => {
+    expect(
+      progressFraction({ milestones: { done: 0, total: 3 }, deliverables: { done: 9, total: 19 } }),
+    ).toBeCloseTo(9 / 19);
+  });
+
+  it('reads the milestones when the deliverables are not known', () => {
+    expect(progressFraction({ milestones: { done: 2, total: 5 } })).toBeCloseTo(0.4);
+    expect(
+      progressFraction({ milestones: { done: 2, total: 5 }, deliverables: { done: 0, total: 0 } }),
+    ).toBeCloseTo(0.4);
+  });
+
+  it('is 0 (an empty arc) for a plan with neither', () => {
+    expect(progressFraction({ milestones: { done: 0, total: 0 } })).toBe(0);
+  });
+});
+
+describe('progressText', () => {
+  it('prints both ratios', () => {
+    expect(
+      progressText({ milestones: { done: 0, total: 3 }, deliverables: { done: 9, total: 19 } }),
+    ).toBe('9 of 19 deliverables · 0 of 3 milestones');
+    expect(
+      progressText({ milestones: { done: 1, total: 1 }, deliverables: { done: 1, total: 1 } }),
+    ).toBe('1 of 1 deliverable · 1 of 1 milestone');
+  });
+
+  it('prints the milestones alone when the deliverables are not known', () => {
+    expect(progressText({ milestones: { done: 2, total: 5 } })).toBe('2 of 5 milestones');
+  });
+
+  it('prints what calculateProgress counts for a plan', () => {
+    expect(progressText(planProgress(platformMilestones))).toBe(
+      '10 of 15 deliverables · 3 of 5 milestones',
+    );
   });
 });
 
@@ -211,7 +334,7 @@ describe('getDeliverableProgress', () => {
         { text: 'B', done: false },
       ],
     });
-    expect(getDeliverableProgress(milestone)).toBe('0/2');
+    expect(getDeliverableProgress(milestone)).toBe('0 of 2 deliverables');
   });
 
   it('shows all done', () => {
@@ -221,17 +344,17 @@ describe('getDeliverableProgress', () => {
         { text: 'B', done: true },
       ],
     });
-    expect(getDeliverableProgress(milestone)).toBe('2/2');
+    expect(getDeliverableProgress(milestone)).toBe('2 of 2 deliverables');
   });
 
   it('shows partial progress', () => {
     const milestone = platformMilestones[3]!; // Platform Shell: 2/4
-    expect(getDeliverableProgress(milestone)).toBe('2/4');
+    expect(getDeliverableProgress(milestone)).toBe('2 of 4 deliverables');
   });
 
   it('handles empty deliverables', () => {
     const milestone = createMilestone({ deliverables: [] });
-    expect(getDeliverableProgress(milestone)).toBe('0/0');
+    expect(getDeliverableProgress(milestone)).toBe('0 of 0 deliverables');
   });
 });
 

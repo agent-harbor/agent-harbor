@@ -188,16 +188,8 @@ vi.mock('../../../components/task-details/TaskDiffSummary', () => ({
   TaskDiffSummary: () => <div data-testid="task-diff-summary" />,
 }));
 
-vi.mock('../../../components/task-details/FeedbackBadge', () => ({
-  FeedbackBadge: () => <button data-testid="feedback-badge" />,
-}));
-
 vi.mock('../../../components/task-details/FeedbackResponse', () => ({
   FeedbackResponse: () => <div data-testid="feedback-response" />,
-}));
-
-vi.mock('../../../components/task-details/SemanticSearchPanel', () => ({
-  SemanticSearchPanel: () => <div data-testid="semantic-search-panel" />,
 }));
 
 vi.mock('../../../components/task-details/ContextFilesPanel', () => ({
@@ -416,22 +408,54 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
   // search / share / IDE icons before the files toggle, and the informational chips
   // in the page status bar at the bottom, never in the top bar.
   it('tdp_areq2_header_is_one_control_row_and_the_info_lives_in_the_status_bar', async () => {
+    // A plan, so the header shows its progress pie.
+    apiClientMock.getTaskMilestones.mockResolvedValue({
+      taskId: 'task-loop-1',
+      pendingFeedback: [],
+      files: [
+        {
+          path: 'specs/plan.milestones.org',
+          title: 'Plan',
+          status: 'in_progress',
+          milestones: [
+            {
+              id: 'm1',
+              title: 'First',
+              status: 'completed',
+              deliverables: { done: 1, total: 1 },
+              verifications: { passing: 0, failing: 0, pending: 0 },
+            },
+            {
+              id: 'm2',
+              title: 'Second',
+              status: 'in_progress',
+              deliverables: { done: 0, total: 1 },
+              verifications: { passing: 0, failing: 0, pending: 0 },
+            },
+          ],
+          summary: { totalMilestones: 2, completedMilestones: 1, progressPercent: 50 },
+        },
+      ],
+    });
     render(() => <TaskDetailsPage />);
     await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
 
     const header = screen.getByTestId('task-details-header');
     const main = within(header).getByTestId('task-details-header-main');
     const controls = within(header).getByTestId('task-details-header-controls');
+    await waitFor(() => expect(within(main).queryByTestId('breadcrumb-progress')).not.toBeNull());
 
-    // The row, in order: sidebar toggle, menu, the workspace switcher, the
-    // priority light in front of the one breadcrumb, the crumb icons ending in
-    // the IDE icon, the search, the files toggle.
+    // The row, in order: sidebar toggle, menu, the workspace switcher, then
+    // title › progress pie › priority (the operator, 2026-11-24: "We can also
+    // move the title before the progress bar circle and the priority setter."),
+    // the crumb icons ending in the IDE icon, the search, the files toggle.
     const order = [
       within(main).getByTestId('task-details-left-sidebar-toggle'),
       within(main).getByRole('button', { name: 'Menu' }),
       within(main).getByTestId('workspace-switcher'),
-      within(main).getByTestId('priority-light'),
       within(main).getByTestId('session-breadcrumbs'),
+      within(main).getByTestId('breadcrumb-progress'),
+      within(main).getByTestId('priority-light'),
       within(main).getByTestId('open-ide-desktop-actions'),
       within(controls).getByTestId('semantic-search-toggle'),
       within(main).getByTestId('task-details-right-sidebar-toggle'),

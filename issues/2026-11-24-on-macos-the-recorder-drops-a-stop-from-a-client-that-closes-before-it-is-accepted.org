@@ -1,0 +1,123 @@
+#+TITLE: On macOS the recorder drops a stop from a client that closes before it is accepted
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :owner: Native-Session-Migration (m3:session-migration), 2026-11-24
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =session-migration= on m3 (macOS, Darwin 25.5), while fixing =issues/2026-11-19-recorder-integration-expects-the-recorded-command-to-lead-the-pty-session-not-the-command-supervisor.org=
+  :area: =crates/ah-ipc/src/peer.rs= (=PeerProcess::of_unix_stream=); =crates/ah-core/src/recorder_control.rs= (=require_unsandboxed=); =crates/ah-tui/src/record.rs= (=setup_session_socket=); =tests/e2e-tests/acp-client-runs-scenario/src/recorder_handle.rs= (=RecorderHandle::signal_recorded_process_tree=)
+  :END:
+
+  A client that connects to a recorder's session socket, writes one control
+  frame (=TaskManagerMessage::Signal=, =InjectInput=, …) and closes
+  before the recorder has accepted the connection has its frame ignored on
+  macOS. Its stop never reaches the recorded tree.
+
+* Observed
+
+  =RecorderHandle::kill= (the e2e harness) sends =Signal(15)=, waits 4 s,
+  then sends =Signal(9)=, each over a fresh connection that it closes right
+  after the write. The recorded tree was a shell script and its child, both
+  ignoring =SIGTERM=. On m3 (load average 20-30) neither stop had any
+  effect in 8 of 10 instrumented runs, and in 2 of 3 runs before the
+  instrumentation:
+
+  - The tree, including the command supervisor, was still running 6.4 s
+    after the first stop (a =ps= timeline every 250 ms). The =Signal(9)= at
+    4 s, which the recorder turns into a =SIGKILL= of the supervisor's
+    process group, never happened, and neither did the supervisor's own
+    escalation after its 5 s grace. The supervisor was never asked to stop.
+  - The recorder's main loop kept running throughout, but neither frame
+    reached its signal channel.
+  - Temporary =eprintln!= probes in =setup_session_socket= (the last 2
+    runs, both failing) showed every harness connection accepted with
+    =authorize_steering= →
+    =Err(Refusal("the connecting process could not be attested to run
+    outside every sandbox: the connection carries no kernel peer
+    credentials"))=, followed by =sock-refused= for the =Signal= frame
+    and =UnexpectedEof=. The probes were removed afterwards.
+  - After 4 s + 3 s the harness killed the recorder and then the survivors
+    itself (=TeardownFallback::KilledUnresponsiveRecorder=,
+    =KilledSurvivorsAfterRecorderExit=). Before 2026-11-24 the harness
+    did that silently, so the e2e tests passed.
+
+  The runs that passed are consistent with the recorder winning the race,
+  accepting before the client closed. That was not captured directly.
+
+* Cause
+
+  1. *Darwin.* Once the client has closed, =getsockopt(SOL_LOCAL,
+     LOCAL_PEEREPID)= (and =LOCAL_PEERPID=) on the accepted socket fails
+     with =ENOTCONN=. =getpeereid= still succeeds, and the frame is still
+     readable. Measured on m3 with a standalone Unix-socket probe, the
+     client closing 0, 50 and 500 ms before =accept=, with and without
+     =shutdown=: =getpeereid= ok, =LOCAL_PEEREPID= "Socket is not
+     connected", data =b'frame'= in every case. With the client still open
+     at =accept=, =LOCAL_PEEREPID= returns its pid.
+  2. *tokio's =peer_cred= is all or nothing.* On macOS,
+     =UnixStream::peer_cred()= (=tokio/src/net/unix/ucred.rs=,
+     =impl_macos=, the same in tokio 1.52.3 and in the pinned
+     =blocksense-network/tokio= revision =15756c88=) reads
+     =LOCAL_PEEREPID= first and returns =Err= when that fails, without
+     the uid it could still read.
+  3. =PeerProcess::of_unix_stream= (=crates/ah-ipc/src/peer.rs=) maps that
+     =Err= to =PeerProcess::unknown()= ("the connection carries no kernel
+     peer credentials").
+  4. =require_unsandboxed= (=crates/ah-core/src/recorder_control.rs=), which
+     =authorize_steering= calls, refuses an =Unknown= attestation on every
+     platform but Windows.
+  5. =setup_session_socket= (=crates/ah-tui/src/record.rs=) then drops the
+     frame with only a =warn!= ("Ignoring a session-socket control frame
+     from a sandboxed follower"). The client cannot tell that its frame was
+     dropped.
+
+  The same function's comment describes the pattern as supported: "A
+  command-only client writes one frame and closes immediately". On Linux
+  =SO_PEERCRED= is recorded at =connect(2)= and survives the client's
+  close, so Linux is probably not affected (not tested).
+
+* Expected
+
+  =specs/CLI/server.md= § "Signals and exit status", "The recorder's
+  supervisor gives the tree 5 s": "A stop the recorder makes (a =SIGTERM=
+  or =SIGHUP= it received, or =ah session stop=) is sent to every process
+  of the recorded tree, and whatever still runs 5 s later is killed." A stop
+  that an unsandboxed client of the session socket sends is such a stop,
+  whether or not the client closed before the recorder accepted. Only a
+  peer that is actually attested as sandboxed is refused
+  (=authorize_steering=: "only a process the kernel attests runs outside
+  every sandbox").
+
+* Scope
+
+  - Every short-lived client of a recorder's session socket on macOS: the
+    e2e harness for certain. Which production senders (=ah session stop=,
+    the dashboard, followers) write one frame and close has not been
+    checked.
+  - =tests/e2e-tests/acp-client-runs-scenario/tests/recorder_integration.rs=
+    (=test_recorder_kill_terminates_and_reaps_recorded_process_tree=) now
+    stops the recorder with =SIGTERM=, not through the socket, so it does
+    not cover this defect. A fix needs its own regression test: a client
+    that writes =Signal(15)= and closes before the recorder accepts, with
+    the stop observed taking effect and
+    =RecorderHandle::teardown_fallbacks()= empty.
+
+* Fix direction
+
+  Ruled by the manager, 2026-11-24 (the fix has not started):
+
+  - *(i), chosen:* a command-only client of the session socket keeps its
+    connection open until the recorder has acknowledged the frame. The
+    client is still connected when the recorder accepts and attests it, so
+    its pid is readable (=LOCAL_PEEREPID=), and =require_unsandboxed=
+    stays fail-closed: a peer that cannot be attested is still refused.
+  - *(ii), rejected:* accepting a peer without its pid (the uid from
+    =getpeereid= alone) would weaken the sandbox attestation, which needs
+    the pid for its Seatbelt check.
+
+  The fix comes with its own regression test: a client that writes
+  =Signal(15)= on macOS, with the stop observed taking effect and
+  =RecorderHandle::teardown_fallbacks()= empty. If a macOS expected-failure
+  marker for this defect exists in the e2e tests when the fix lands, the
+  fix must remove it in the same change.

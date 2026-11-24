@@ -31,6 +31,7 @@ import {
   type HeartbeatHealth,
   type RunNowOutcome,
 } from '~/viewmodel/org-chart-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 const HEALTH_CLASS: Record<HeartbeatHealth, string> = {
   healthy: 'chip-success',
@@ -104,7 +105,7 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
             const pending = () => props.runNowPending.has(heartbeat.id);
             return (
               <li
-                class="rounded-lg border border-bdr-subtle p-3"
+                class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
                 data-testid={`heartbeat-${heartbeat.id}`}
                 data-health={health()}
               >
@@ -116,9 +117,7 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
                     {HEARTBEAT_HEALTH_LABEL[health()]}
                   </span>
                   <span class="font-medium text-heading">{heartbeat.title ?? heartbeat.id}</span>
-                  <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[10px] uppercase text-secondary">
-                    {heartbeat.kind}
-                  </span>
+                  <span class="chip chip-neutral">{heartbeat.kind}</span>
                   <Show when={heartbeat.cron}>
                     <code class="font-mono text-xs text-secondary">({heartbeat.cron})</code>
                   </Show>
@@ -161,7 +160,7 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
                 <div class="mt-2 flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    class="rounded border border-bdr-subtle px-3 py-1 text-xs font-medium text-heading hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+                    class="btn btn-secondary btn-sm"
                     disabled={blocked() !== undefined || pending()}
                     title={blocked()}
                     aria-describedby={blocked() ? `run-now-reason-${heartbeat.id}` : undefined}
@@ -179,7 +178,7 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
                     {sessionId => (
                       <A
                         href={`/tasks/${encodeURIComponent(sessionId())}`}
-                        class="text-xs text-cyan-400 underline hover:text-cyan-300"
+                        class="text-xs text-brand underline hover:text-brand-hover"
                         data-testid={`session-link-${heartbeat.id}`}
                       >
                         Session transcript

@@ -13,7 +13,7 @@
  * **PRD Reference**: Agent-Activity-TUI-PRD.md - Output Inspection Modal section.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Background: gray-900 (modal body)
  * - stderr rows: the error status tint (8 % row, 15 % gutter) with the
  *   status text colour and a `!` glyph in the gutter; a stderr warning line
@@ -250,7 +250,7 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
               <For each={row}>
                 {(byte, byteIndex) => (
                   <>
-                    <span class={byte.isStderr ? 'text-status-error-text' : 'text-cyan-400'}>
+                    <span class={byte.isStderr ? 'text-status-error-text' : 'text-brand'}>
                       {byte.hex}
                     </span>
                     {/* Add extra space after 8 bytes */}

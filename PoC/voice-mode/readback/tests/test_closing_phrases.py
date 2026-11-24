@@ -8,6 +8,13 @@ No doubles: the detector is pure. Each test builds a dictation the way an
 ideal STT and VAD would report it (`utter`): timed words, 0.3 s per word,
 and the speech spans between the scripted pauses, so the expected outcome
 follows from the spec's rules alone.
+
+The rule tests run at pause 400 ms and hold 800 ms (RULE_TIMING), the
+values they were written for before VUC-R6 moved the defaults to 200 /
+1200: the rules do not depend on the values, and these keep every case
+(a 900 ms gap past the hold, a 550 ms one that is a hold but not a pause)
+meaningful. The defaults themselves, and their pause and hold edges, are
+tested on Config() directly.
 """
 
 import pytest
@@ -15,6 +22,7 @@ import pytest
 import closing_phrases as C
 
 WORD = 0.3  # seconds per word in the synthetic dictations
+RULE_TIMING = {"end_command_pause_ms": 400, "end_command_hold_ms": 800}
 
 
 def utter(*parts):
@@ -34,8 +42,15 @@ def utter(*parts):
 
 
 def decide(*parts, **cfg):
+    """The decision on a scripted dictation, at RULE_TIMING unless `cfg` says otherwise."""
     words, spans = utter(*parts)
-    return C.decide_spans(words, spans, C.Config(**cfg))
+    return C.decide_spans(words, spans, C.Config(**{**RULE_TIMING, **cfg}))
+
+
+def decide_default(*parts):
+    """The decision with the default configuration (no timing given)."""
+    words, spans = utter(*parts)
+    return C.decide_spans(words, spans, C.Config())
 
 
 # -- normalization and the configuration check on load --
@@ -49,7 +64,7 @@ def test_normalize(testlog):
 
 def test_defaults_are_the_spec_configuration(testlog):
     cfg = C.Config()
-    assert cfg.end_command_pause_ms == 400 and cfg.end_command_hold_ms == 800 and cfg.override_phrases
+    assert cfg.end_command_pause_ms == 200 and cfg.end_command_hold_ms == 1200 and cfg.override_phrases
     assert cfg.end_commands == ("go", "go ahead", "done", "that's it")
     assert len(cfg.immediate_phrases) == 5 and len(cfg.review_phrases) == 5
     assert len(cfg.table) == 14
@@ -81,7 +96,7 @@ def test_bad_configuration_is_refused(bad, testlog):
 
 def test_load_ignores_other_readback_keys(testlog):
     cfg = C.Config.load({"spoken": "auto", "end_silence_ms": 1500, "end_command_pause_ms": 300})
-    assert cfg.end_command_pause_ms == 300 and cfg.end_command_hold_ms == 800
+    assert cfg.end_command_pause_ms == 300 and cfg.end_command_hold_ms == 1200
     testlog(cfg.end_command_pause_ms)
 
 
@@ -145,6 +160,13 @@ def test_the_pause_before_the_phrase(gap, kind, testlog):
     assert d.kind == kind
 
 
+@pytest.mark.parametrize("gap,kind", [(150, C.NONE), (199, C.NONE), (200, "end"), (650, "end")])
+def test_the_default_pause_is_200_ms(gap, kind, testlog):
+    d = decide_default("rename the helper", gap, "go ahead")
+    testlog(gap, d)
+    assert d.kind == kind
+
+
 def test_the_pause_value_is_configurable(testlog):
     assert decide("rename the helper", 250, "done", end_command_pause_ms=200).kind == "end"
     assert decide("rename the helper", 250, "done", end_command_pause_ms=300).kind == C.NONE
@@ -166,6 +188,15 @@ def test_the_hold_after_the_phrase(gap, kind, testlog):
     assert d.kind == kind
     if kind == "end":
         assert d.text == "rename the helper"  # the speech after the end is not part of the dictation
+
+
+@pytest.mark.parametrize("gap,kind", [(800, C.NONE), (1199, C.NONE), (1200, "end"), (1500, "end")])
+def test_the_default_hold_is_1200_ms(gap, kind, testlog):
+    d = decide_default("rename the helper", 600, "done", gap, "and also log the error")
+    testlog(gap, d)
+    assert d.kind == kind
+    if kind == "end":
+        assert d.decision_time == pytest.approx(d.phrase_end + 1.2)
 
 
 def test_a_passed_hold_makes_earlier_words_text(testlog):
@@ -268,7 +299,7 @@ def test_phrase_words_inside_dictated_text(parts, testlog):
 
 def test_decide_stream_uses_each_holds_words(testlog):
     words, spans = utter("rename the helper", 900, "done")
-    cfg = C.Config()
+    cfg = C.Config(**RULE_TIMING)
     pauses = C.spans_to_silences(spans, cfg.pause_secs)
     holds = C.spans_to_silences(spans, cfg.hold_secs)
     seen = []

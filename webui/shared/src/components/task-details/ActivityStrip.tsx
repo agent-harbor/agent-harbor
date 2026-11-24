@@ -4,13 +4,14 @@
  *
  * TDP-AREQ7 (specs/WebUI-Task-Details-Page.md): the session timeline as a
  * discreet activity strip, the top edge of the task header (flush with the
- * top of the viewport). One hairline
- * track over the session's span: active time in a faint brand tint, idle time
- * a fainter hatch. Events are small, faded dots on the track, tinted by kind.
- * At rest the strip stays in the background ("the timeline can be more
- * subtle, both the line itself and the events", operator, 2026-11-18); the
- * line thickens and the dots take their full colour only while the pointer is
- * over the strip or it has the keyboard focus.
+ * top of the viewport). One thin (2 px)
+ * track over the session's span: active time in a brand tint, idle time a
+ * muted hatch, both on an interactive-border base so the track keeps a 3:1
+ * edge at rest in both themes. Events are small dots on the track, tinted by
+ * kind. At rest the strip stays in the background ("the timeline can be more
+ * subtle, both the line itself and the events", operator, 2026-11-18) but is
+ * never a hairline; the line thickens and the dots take their full colour
+ * while the pointer is over the strip or it has the keyboard focus.
  *
  * The interactions come from the earlier session timeline scrubber: a dot
  * grows under the pointer or the keyboard and a tooltip anchored at it gives
@@ -30,6 +31,7 @@
  */
 
 import { Present } from '../common/Present';
+import { anchoredPopupPosition } from '../../lib/popup-position';
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from 'solid-js';
 
 import {
@@ -86,7 +88,7 @@ export interface ActivityStripProps {
 const DOT_CLASS: Record<ActivityEvent['kind'], string> = {
   session_started: 'bg-text-muted',
   session_ended: 'bg-text-muted',
-  compaction: 'bg-violet-400/90',
+  compaction: 'bg-[var(--lane-7)]/90',
   commit: 'bg-status-success',
   question: 'bg-status-warning',
   sub_agent_started: 'bg-brand-hover',
@@ -106,7 +108,12 @@ function relativeTime(thenMs: number, nowMs: number): string {
 const clockTime = (ms: number): string =>
   new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
 
+/** The hover popup's width and the fork menu's (`w-64`, `w-32`). */
+const POPUP_WIDTH_PX = 256;
+const MENU_WIDTH_PX = 128;
+
 export function ActivityStrip(props: ActivityStripProps): JSX.Element {
+  let root: HTMLDivElement | undefined;
   let bar: HTMLDivElement | undefined;
   let popup: HTMLDivElement | undefined;
   let menu: HTMLDivElement | undefined;
@@ -282,13 +289,42 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
     props.onCreateBranch?.(target);
   };
 
-  /** Keeps a tooltip or menu at least half its width from the strip's ends. */
-  const anchored = (leftPct: number, halfRem: number) =>
-    `clamp(${halfRem}rem, ${leftPct}%, calc(100% - ${halfRem}rem))`;
+  /**
+   * Where a `width`-wide popup or menu opens (POP-11, the shared helper):
+   * centred on the moment at `leftPct`, past the whole top bar the strip
+   * edges rather than over its row (the crumb, the title), and kept inside
+   * the viewport. Its box reaches back to the strip, a transparent bridge,
+   * so the pointer moves into it without leaving the strip.
+   */
+  const placed = (leftPct: number, width: number): JSX.CSSProperties | undefined => {
+    if (!root || !bar) return undefined;
+    const strip = root.getBoundingClientRect();
+    const track = bar.getBoundingClientRect();
+    const position = anchoredPopupPosition(root, width, {
+      side: below() ? 'below' : 'above',
+      bar: root.closest<HTMLElement>('header') ?? undefined,
+      centerX: track.left + (track.width * leftPct) / 100,
+    });
+    const style: Record<string, string> = {
+      left: `${position.left}px`,
+      width: `${position.width}px`,
+    };
+    if (position.top !== undefined) {
+      style['top'] = `${strip.bottom}px`;
+      style['padding-top'] = `${Math.max(0, position.top - strip.bottom)}px`;
+    }
+    if (position.bottom !== undefined) {
+      const fromBottom = window.innerHeight - strip.top;
+      style['bottom'] = `${fromBottom}px`;
+      style['padding-bottom'] = `${Math.max(0, position.bottom - fromBottom)}px`;
+    }
+    return style;
+  };
 
   return (
     <Show when={visible()}>
       <div
+        ref={root}
         class="group/strip relative h-2.5 w-full"
         data-testid="activity-strip"
         // The popup is a child, so the pointer moving into it is still inside the strip.
@@ -305,7 +341,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
       >
         <div
           ref={bar}
-          class="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 cursor-pointer overflow-hidden rounded-full bg-surface-hover/40 transition-[height] duration-200 group-hover/strip:h-1 group-focus-within/strip:h-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
+          class="absolute inset-x-0 top-1/2 h-0.5 -translate-y-1/2 cursor-pointer overflow-hidden rounded-full bg-bdr-interactive/45 transition-[height] duration-200 group-hover/strip:h-1 group-focus-within/strip:h-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
           role="group"
           tabIndex={0}
           aria-label="Session activity: when the task was active and idle. Left and right arrows step between events."
@@ -320,8 +356,8 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
               <div
                 class={`absolute inset-y-0 transition-colors duration-200 ${
                   segment.kind === 'active'
-                    ? 'bg-brand/20 group-hover/strip:bg-brand/45 group-focus-within/strip:bg-brand/45'
-                    : 'text-text-muted/25 bg-[repeating-linear-gradient(135deg,currentColor_0_1.5px,transparent_1.5px_4px)] group-hover/strip:text-text-muted/50 group-focus-within/strip:text-text-muted/50'
+                    ? 'bg-brand/75 group-hover/strip:bg-brand group-focus-within/strip:bg-brand'
+                    : 'text-text-muted/70 bg-[repeating-linear-gradient(135deg,currentColor_0_1.5px,transparent_1.5px_4px)] group-hover/strip:text-text-muted group-focus-within/strip:text-text-muted'
                 }`}
                 style={{ left: `${segment.startPct}%`, width: `${segment.widthPct}%` }}
                 data-testid={`activity-strip-${segment.kind}`}
@@ -373,7 +409,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                   } ${branchPoint ? 'h-[5px] w-[5px] outline outline-1 outline-offset-1 outline-brand/20 group-hover/strip:outline-brand/40' : 'h-1 w-1'} ${
                     current()
                       ? 'scale-[2] opacity-100 ring-1 ring-surface-page'
-                      : 'scale-100 opacity-45 group-hover/strip:scale-125 group-hover/strip:opacity-100 group-focus-within/strip:opacity-100'
+                      : 'scale-100 opacity-80 group-hover/strip:scale-125 group-hover/strip:opacity-100 group-focus-within/strip:opacity-100'
                   }`}
                   data-testid={`activity-strip-tick-${marker.id}`}
                   data-kind={marker.kind}
@@ -409,8 +445,8 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
         <Show when={open() && !menuEvent()}>
           <div
             ref={popup}
-            class={`absolute z-40 w-64 -translate-x-1/2 ${below() ? 'top-full pt-1.5' : 'bottom-full pb-1.5'}`}
-            style={{ left: anchored(popupLeftPct(), 8) }}
+            class="fixed z-40"
+            style={placed(popupLeftPct(), POPUP_WIDTH_PX)}
             role="dialog"
             aria-label="Session activity details"
             data-testid="activity-strip-popup"
@@ -491,7 +527,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
               </Present>
               <Show when={props.onScrub && props.onScrubModeChange}>
                 <div
-                  class="mt-1.5 flex items-center gap-1 border-t border-bdr pt-1.5 text-[11px] text-muted"
+                  class="mt-1.5 flex items-center gap-1 border-t border-bdr pt-1.5 text-xs text-muted"
                   data-testid="activity-strip-scrub-mode"
                 >
                   <span>Seek on</span>
@@ -499,7 +535,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                     {mode => (
                       <button
                         type="button"
-                        class="rounded px-1.5 py-0.5"
+                        class="inline-flex h-6 items-center rounded px-2"
                         classList={{
                           'bg-brand/15 text-brand': scrubMode() === mode,
                           'hover:text-primary': scrubMode() !== mode,
@@ -523,8 +559,8 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
           {target => (
             <div
               ref={menu}
-              class={`absolute z-50 -translate-x-1/2 ${below() ? 'top-full mt-1.5' : 'bottom-full mb-1.5'}`}
-              style={{ left: anchored(pct(target().tMs), 4) }}
+              class="fixed z-50"
+              style={placed(pct(target().tMs), MENU_WIDTH_PX)}
               role="menu"
               aria-label={`Moment ${target().label}`}
               data-testid="activity-strip-context-menu"
@@ -533,7 +569,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                 <button
                   type="button"
                   role="menuitem"
-                  class="whitespace-nowrap rounded px-2.5 py-1 text-xs font-medium text-brand transition-colors hover:bg-brand/10 focus-visible:bg-brand/10 focus-visible:outline-none"
+                  class="w-full whitespace-nowrap rounded px-2.5 py-1 text-left text-xs font-medium text-brand transition-colors hover:bg-brand/10 focus-visible:bg-brand/10 focus-visible:outline-none"
                   data-testid="activity-strip-context-create-branch"
                   ref={element => queueMicrotask(() => element.focus())}
                   onClick={() => createBranch(target())}

@@ -102,23 +102,23 @@ describe('Executor Summary ViewModel Tests', () => {
 
   describe('getOsBadgeColor', () => {
     it('test_color_all_available: returns cyan for all available', () => {
-      expect(getOsBadgeColor(3, 3)).toBe('text-cyan-400');
+      expect(getOsBadgeColor(3, 3)).toBe('text-brand');
     });
 
     it('test_color_partial: returns yellow for partial availability', () => {
-      expect(getOsBadgeColor(1, 3)).toBe('text-yellow-400');
+      expect(getOsBadgeColor(1, 3)).toBe('text-status-waiting-text');
     });
 
     it('test_color_none_available: returns red for none available', () => {
-      expect(getOsBadgeColor(0, 3)).toBe('text-red-400');
+      expect(getOsBadgeColor(0, 3)).toBe('text-status-error-text');
     });
 
     it('test_color_empty: returns gray for empty', () => {
-      expect(getOsBadgeColor(0, 0)).toBe('text-gray-500');
+      expect(getOsBadgeColor(0, 0)).toBe('text-muted');
     });
 
     it('test_color_single_available: returns cyan for single available', () => {
-      expect(getOsBadgeColor(1, 1)).toBe('text-cyan-400');
+      expect(getOsBadgeColor(1, 1)).toBe('text-brand');
     });
   });
 
@@ -247,22 +247,22 @@ describe('Executor Summary ViewModel Tests', () => {
     describe('Status Color', () => {
       it('test_color_all_available: cyan for all available', () => {
         const vm = new ExecutorSummaryVM(createSingleOsSummary());
-        expect(vm.statusColor).toBe('text-cyan-400');
+        expect(vm.statusColor).toBe('text-brand');
       });
 
       it('test_color_partial: yellow for partial', () => {
         const vm = new ExecutorSummaryVM(createSummary());
-        expect(vm.statusColor).toBe('text-yellow-400');
+        expect(vm.statusColor).toBe('text-status-waiting-text');
       });
 
       it('test_color_none: red for none available', () => {
         const vm = new ExecutorSummaryVM(createAllUnavailableSummary());
-        expect(vm.statusColor).toBe('text-red-400');
+        expect(vm.statusColor).toBe('text-status-error-text');
       });
 
       it('test_color_empty: gray for empty', () => {
         const vm = new ExecutorSummaryVM(createEmptySummary());
-        expect(vm.statusColor).toBe('text-gray-500');
+        expect(vm.statusColor).toBe('text-muted');
       });
     });
 
@@ -296,9 +296,9 @@ describe('Executor Summary ViewModel Tests', () => {
       it('test_badges_colors: returns correct colors', () => {
         const vm = new ExecutorSummaryVM(createSummary());
         const badges = vm.osBadges;
-        expect(badges[0]!.color).toBe('text-cyan-400'); // linux: 2/2
-        expect(badges[1]!.color).toBe('text-cyan-400'); // macos: 1/1
-        expect(badges[2]!.color).toBe('text-red-400'); // windows: 0/1
+        expect(badges[0]!.color).toBe('text-brand'); // linux: 2/2
+        expect(badges[1]!.color).toBe('text-brand'); // macos: 1/1
+        expect(badges[2]!.color).toBe('text-status-error-text'); // windows: 0/1
       });
 
       it('test_badges_empty: returns empty array for no data', () => {
@@ -363,12 +363,12 @@ describe('ExecutorSummaryVM server rows', () => {
     );
     expect(vm.countText).toBe('7/9 executors');
     expect(vm.serverRows).toEqual([
-      { server: 'hub', countText: '7/9', error: null, color: 'text-yellow-400' },
+      { server: 'hub', countText: '7/9', error: null, color: 'text-status-waiting-text' },
       {
         server: 'old-hub',
         countText: 'unreachable',
         error: 'no answer within 3 s',
-        color: 'text-red-400',
+        color: 'text-status-error-text',
       },
     ]);
   });

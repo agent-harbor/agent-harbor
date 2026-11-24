@@ -38,6 +38,8 @@ const apiClientMock = vi.hoisted(() => ({
   exportConversationDocument: vi.fn(),
   subscribeToSessionEvents: vi.fn(),
   getSessionTerminalWsUrl: vi.fn(),
+  // The workspace switcher's counters: none here (WSIX-AREQ2 shows no counts).
+  getWorkspaceIndex: vi.fn(() => Promise.reject(new Error('no workspace index'))),
 }));
 
 // xterm.js is a browser/canvas library; mock it so the panel mounts under jsdom.
@@ -182,16 +184,8 @@ vi.mock('../../../components/task-details/TaskDiffSummary', () => ({
   TaskDiffSummary: () => <div data-testid="task-diff-summary" />,
 }));
 
-vi.mock('../../../components/task-details/FeedbackBadge', () => ({
-  FeedbackBadge: () => <button data-testid="feedback-badge" />,
-}));
-
 vi.mock('../../../components/task-details/FeedbackResponse', () => ({
   FeedbackResponse: () => <div data-testid="feedback-response" />,
-}));
-
-vi.mock('../../../components/task-details/SemanticSearchPanel', () => ({
-  SemanticSearchPanel: () => <div data-testid="semantic-search-panel" />,
 }));
 
 vi.mock('../../../components/task-details/ContextFilesPanel', () => ({

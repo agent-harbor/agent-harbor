@@ -13,7 +13,9 @@
 
 import { createSignal, Show, onMount } from 'solid-js';
 import type { Quotas, QuotasRequest } from '~/services/admin/types';
-import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { AdminApiError } from '~/services/admin/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { useAdminApi } from '~/services/admin/context';
 
 export interface QuotaEditorProps {
   /** Tenant ID */
@@ -70,6 +72,7 @@ function parseStorageValue(value: string): number | null {
 }
 
 export function QuotaEditor(props: QuotaEditorProps) {
+  const api = useAdminApi();
   const [quotas, setQuotas] = createSignal<Quotas | null>(props.initialData ?? null);
   const [loading, setLoading] = createSignal(!props.initialData);
   const [saving, setSaving] = createSignal(false);
@@ -96,7 +99,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
     setError(null);
 
     try {
-      const data = await adminApiClient.getQuotas(props.tenantId);
+      const data = await api.getQuotas(props.tenantId);
       setQuotas(data);
       initializeForm(data);
     } catch (err) {
@@ -223,7 +226,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
         request.max_executors = parseInt(maxExecutors(), 10);
       }
 
-      const updated = await adminApiClient.updateQuotas(props.tenantId, request);
+      const updated = await api.updateQuotas(props.tenantId, request);
       setQuotas(updated);
       setSuccess(true);
       props.onUpdate?.(updated);
@@ -267,7 +270,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}
@@ -277,7 +280,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
       {/* Success Message */}
       <Show when={success()}>
         <div
-          class="rounded-lg border border-green-500/30 bg-green-900/20 p-4 text-sm text-green-400"
+          class="rounded-lg border border-status-success/30 bg-status-success-bg p-4 text-sm text-status-success-text"
           role="status"
         >
           Quotas updated successfully!
@@ -295,7 +298,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
       {/* Quota Form */}
       <Show when={!loading()}>
         <form onSubmit={handleSubmit} class="space-y-6">
-          <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
+          <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
             <div class="space-y-6">
               {/* Max Requests Per Day */}
               <div class="space-y-2">
@@ -421,7 +424,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
             </button>
             <button type="submit" disabled={saving()} class="btn btn-primary">
               <Show when={saving()}>
-                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
               </Show>
               {saving() ? 'Saving...' : 'Save Quotas'}
             </button>

@@ -117,7 +117,7 @@ export default {
     layout: 'centered',
     backgrounds: {
       options: {
-        dark: { name: 'dark', value: '#0d1117' },
+        dark: { name: 'dark', value: 'var(--surface-page)' },
       },
     },
   },

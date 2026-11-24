@@ -14,7 +14,7 @@ type TaskFeedDraftsSectionProps = {
   availableModels: string[];
   /**
    * Repository / branch catalog supplied by the dashboard route (see
-   * `routes/(app)/index.tsx`), exactly as `availableModels` is.
+   * `routes/(app)/dashboard.tsx`), exactly as `availableModels` is.
    *
    * Optional so this section stays a pure list boundary: without a catalog the
    * repository selector offers only the repository-free entry and the branch

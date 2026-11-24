@@ -166,7 +166,10 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
 `policies/agents-landing-queue.md`.
 
 - **Registered branch (the landing queue).** Your launcher or manager ran
-  `python3 scripts/land_queue.py register --branch <b> --session <host>:<window>`.
+  `python3 scripts/land_queue.py register --branch <b> --session <handle> [--manager <handle>]`.
+  It refuses a handle the fleet hub does not know, since no notice could
+  reach it: `ah session show --server <hub> <handle>` answers 404 for one.
+  A manager handle gets a copy of any notice the session certainly missed.
   You `git push origin <b>`, which runs only the changed-file checks, never the
   whole-workspace lint. Each push of a registered branch asks the queue to land
   that tip, so push work in progress to an unregistered `<b>-wip` instead (it

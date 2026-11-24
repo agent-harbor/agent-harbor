@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll underutilization readbacks -->
+<!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -2840,16 +2840,25 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   SQLite and PostgreSQL alike), never the workspace file, which the requesting
   agent can edit. A proposal the server cannot record is not held (`500`), and
   its artifact is removed.
-- ☐ **Capabilities (proposed, approval pending, 2026-11-16).** A held call
-  needs one capability, which the server selects from the rule in its own
-  Extension store and the trusted option values (a `capability` in the request
-  is ignored). The `Proposal` gains `capability`, `capability_selection` and
+- ☐ **Capabilities (proposed, approval pending, 2026-11-16; revised
+  2026-11-24 to APR-AREQ7 to APR-AREQ11 of Interactive-Login-Requests.md).** A
+  held call needs one capability, which the server selects from the rule in its
+  own Extension store and the trusted option values (a `capability` in the
+  request is ignored). The server resolves the call's effect for its capability
+  and tier: `denied` is `403` `capability-denied` and holds nothing;
+  `unattended` within the entry's limits settles the proposal by the policy
+  (`decision.kind = policy`); `approval` holds it for a person or a covering
+  session grant. The route also accepts a read-tier tool whose effect is
+  `approval` (today `422`). The `Proposal` gains `capability`,
+  `capability_selection`, `tier`, `context`, `origin`, `operation`,
+  `decision.kind`, `decision.policy`, `runs_at`, `cancelled` and
   `routing.chain_key`, and keeps `approval_category` as the capability's
-  bundle. A person who holds the capability decides it. A session's capability
-  grant of a `draft` capability settles it, and the answer is then
-  `proposal_granted` with `grant_id` and `runs_at`, carrying the tool's result
-  when the cancel window is `0`. `GET /api/v1/proposals` gains `?capability=`,
-  and a new read-only `GET /api/v1/capabilities` serves the registry. See
+  bundle; `session_id` is absent on a trigger-origin proposal. A client that
+  lists the server capability `proposals.policy-settlement` gets
+  `proposal_executed` (with the tool's result, for a window of `0`),
+  `proposal_executing` or `proposal_scheduled` beside `proposal_queued`.
+  `GET /api/v1/proposals` gains `?capability=`, `?context=` and
+  `?settled_by=`. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
 #### Send Prompt to Existing Session
@@ -3043,6 +3052,32 @@ Additional event types for agent activity:
   "tool_execution_id": "tool_exec_01H...",
   "status": "completed",
   "ts": "2025-01-01T12:00:08Z"
+}
+```
+
+A shell tool call's `tool_result` may also carry `exit_code`, `output_metrics` and
+`pipeline_stages`. `pipeline_stages` is one element per stage of the pipeline the command ran
+(`{ "command", "exit_code"?, "output_bytes", "skipped", "input_bytes"?, "signal"? }`, byte counts
+in bytes), filled by the command tracer and present only when every stage was measured; it is
+absent, never zeros, otherwise. It is served the same on the SSE stream and in both history
+endpoints. Producer, shape and absence rules:
+[Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](../Command-Execution-Tracing.md#pipeline-byte-counts)
+(☐ proposed, 2026-11-24: no production code fills the field yet).
+
+```json
+{
+  "type": "tool_result",
+  "tool_name": "Bash",
+  "tool_output": "3\n",
+  "tool_execution_id": "toolu_01H...",
+  "status": "completed",
+  "exit_code": 0,
+  "pipeline_stages": [
+    { "command": "head", "exit_code": 0, "output_bytes": 10, "skipped": false },
+    { "command": "tr", "exit_code": 0, "output_bytes": 10, "skipped": false, "input_bytes": 10 },
+    { "command": "wc", "exit_code": 0, "output_bytes": 3, "skipped": false, "input_bytes": 10 }
+  ],
+  "ts": "2025-01-01T12:00:09Z"
 }
 ```
 
@@ -4168,6 +4203,71 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
     ]
   }
   ```
+
+<a id="answer-a-held-question"></a>
+
+##### Answer a held question
+
+☐ Planned (implementation pending, 2026-11-24): `ah-rest-server` does not register the route
+yet, although the WebUI's `answerQuestion` already calls it, so today every answer from the
+question card is a `404`. The first implementation answers `accepted: true` once the
+recorder's session socket took the `DeliverQuestionAnswer` frame, with the reasons
+`question_not_held` and `no_recorder`; waiting for the recorder's `SessionResumed` and the
+remaining reasons follow (AQA-AREQ1).
+Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Question-Automation.md#aqa-areq1).
+
+- `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`
+
+  Answer the question the session is held on, as the person calling. `{requestId}` is the
+  `request` of the session's `agent_question` event: a feedback id for an SDK/ACP question, the
+  recorder's `<session>:native-question:<n>` for a native TUI question. Request body:
+
+  ```json
+  { "response": { "optionIds": ["opt-2"] } }
+  ```
+
+  `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` or
+  `{ "confirm": true | false }`, by the question's `kind`.
+  - A feedback id is answered as `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
+    answers it, on the session's task.
+  - Any other id is delivered to the session's recorder as `DeliverQuestionAnswer`; the
+    recorder drives it into the agent's question and resumes the session as `Human`, marking it
+    attended. The route answers when the recorder reports the resume or a refusal, within 15 s.
+
+  Response `200 OK`, accepted:
+
+  ```json
+  {
+    "accepted": true,
+    "request": "01HVZ6…:native-question:1",
+    "deliverer": "human",
+    "status": "answered"
+  }
+  ```
+
+  (`status` `pending` on the feedback path when the answer was durably queued, with the
+  task-scoped route's `delivery_operation_id` and `delivery_operation_state`.)
+
+  Response `200 OK`, refused — nothing was delivered:
+
+  ```json
+  {
+    "accepted": false,
+    "reason": "answer_not_recognized",
+    "message": "The option you chose is no longer shown in the agent's terminal.",
+    "request": "01HVZ6…:native-question:1"
+  }
+  ```
+
+  `reason` is one of `question_not_held`, `session_closed`, `no_recorder`,
+  `answer_not_recognized`, `answer_not_confirmed`, `recorder_timeout`,
+  `session_unreachable` (meanings: AQA-AREQ2). The task-scoped route's `409` maps to
+  `question_not_held`, its `400` for a rejected answer to `answer_not_recognized`, its transport
+  failures to `session_unreachable`. A client must treat `accepted: false` as a failure and show
+  `message`. An exact replay of an accepted answer is `accepted: true` and delivers nothing again.
+
+  Non-2xx only for requests that never reach a question: `400` for a malformed body, `401`/`403`,
+  `404` for an unknown session.
 
 #### Milestone Progress
 
@@ -5419,6 +5519,7 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "title": "AREQ ledger in the TUI",
   "origin": "operator" | "event" | "schedule" | "split",
   "originReason": null,                 // free text from the Manager for event/schedule
+  "originEvent": null,                  // ☐ planned: { kind, title, url?, at? } of an event origin (HOME-22)
   "splitFrom": null,                    // conversation id when origin = split
   "state": "active" | "settled" | "hidden",
   "createdAt": "...",
@@ -5470,6 +5571,41 @@ first message becomes a `manager` turn. `201` `Conversation` (=
 `splitFrom`, or `splitFrom` unknown.
 
 ###### `GET /api/v1/manager/conversations/{id}` → `200 Conversation` (all turns), `404`
+
+###### `originEvent` (☐ planned, 2026-11-24)
+
+Operator requirement (2026-11-24), verbatim: "You should build the gaps that were
+identified." The home page's event-started conversation opens with a row naming the event
+and linking to its source ([home.md](../Design-System/WebUI/home.md) HOME-22), which
+`originReason` (free text) cannot carry. `originEvent` is
+`{ "kind": string, "title": string, "url"?: string|null, "at"?: RFC3339|null }`: the
+event's kind as the Manager names it (`release-gate`, `ci`, `issue`, `schedule`), one line
+naming it ("Release gate failed on macOS · 0.6.17"), the page of its source, and when it
+happened. The Manager sends it on `POST /api/v1/manager/conversations` with
+`origin: "event"`; it is `null` for other origins and absent from older servers, where the
+WebUI shows `originReason` instead (built: `webui/app/src/pages/home/HomePageView.tsx`
+`OriginEventRow`). ☐ Planned on the server (implementation pending): the contract type
+`ConversationOriginEvent`, kept by the conversation store, `400` for another origin or without
+`kind` or `title`; then `ah agent conversation start` sends it.
+
+###### `GET /api/v1/manager/conversations/{id}/feedback?status=pending` (☐ planned, 2026-11-24)
+
+Operator requirement (2026-11-24), verbatim: "You should build the gaps that were
+identified." The open questions of a conversation, for the question strip at the top of the
+Manager conversation's centre column ([feedback.md](../Design-System/WebUI/feedback.md)
+FB-8, HOME-21). `200 FeedbackListResponse` (the task-scoped list's shape): the feedback
+requests whose `sessionId` is one of the conversation's forks (every turn's
+`forkSessionId` and `currentSessionId`), oldest first, filtered by `status` like the
+task-scoped list. Each item keeps its own `taskId`, and an answer goes to the task-scoped
+`POST /api/v1/tasks/{taskId}/feedback/{fid}/respond`, whose `200 { accepted: false, … }`
+the WebUI shows as a failure (AQA-AREQ2/3). `waiting.feedbackRequests` counts the same set.
+`404` for an unknown conversation. A server without the route answers `404`/`405`/`501` on
+it; the WebUI then shows, where the strip would be, that the conversation's questions
+cannot be listed here and to answer from the inbox (built:
+`webui/app/src/pages/home/rest-api.ts` `listConversationQuestions`,
+`home-gaps.test.tsx`). ☐ Planned on the server (implementation pending): the forks are the
+ones the turns' `forkSessionId` name; `GET /manager/conversations/{id}` fills
+`waiting.feedbackRequests` the same way; an unknown `status` is `400`.
 
 ###### `GET /api/v1/manager/conversations/{id}/turns?last=<N>&since=<RFC3339>&afterSeq=<n>`
 
@@ -5543,6 +5679,8 @@ planned campaign or a live session. `200`:
           "state": "running",
           "milestonesCompleted": 7,
           "milestonesTotal": 19,
+          "deliverablesCompleted": 61,          // proposed (2026-11-24), not sent yet: checked
+          "deliverablesTotal": 118,             //   and all deliverable checkboxes of the plan
           "currentMilestone": "FM1",            // :current_milestone:, else the first not completed
           "manager": "@fm-mgr",                 // the plan's :manager:, or null
           "sessionIds": []                      // sessions working on its milestones
@@ -5552,6 +5690,13 @@ planned campaign or a live session. `200`:
   ]
 }
 ```
+
+`deliverablesCompleted` and `deliverablesTotal` are ☐ proposed (operator,
+2026-11-24: "We can count the deliverables for the circles"): the sidebar's
+pies count deliverables
+([WebUI-PRD.md → WHOME-AREQ8](../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)).
+The server does not send them yet; while a campaign lacks them the WebUI counts
+its milestones.
 
 Sessions under a campaign beyond `sessionIds` come from `GET /api/v1/sessions` as
 ux-home planned; every live session goes under its branch (no "Other sessions" group).
@@ -5832,16 +5977,16 @@ Agent Harbor does **not** expose a dedicated chat API. "Online chat" sessions �
 
 The following table maps "chat operations" onto the existing session endpoints:
 
-| Chat operation                      | Use the session endpoint                                                                                        |
-| ----------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Start a new chat                    | `POST /api/v1/tasks` (or `POST /api/v1/sessions`) with the desired agent and prompt (hosted: see below)         |
-| Send a follow-up message            | [`POST /api/v1/sessions/{id}/prompt`](#send-prompt-to-existing-session)                                         |
-| Stream live messages                | [`GET /api/v1/sessions/{id}/events`](#logs-and-events) (SSE; user/agent/tool events appear in order)            |
-| Browse history                      | [`GET /api/v1/sessions/{id}/events/history`](#paginated-event-history)                                          |
-| Branch the conversation             | `POST /api/v1/sessions/{id}/branch` or `POST /api/v1/sessions/{id}/session-branch` for timeline branches        |
-| Attach files / images to a message  | Use workspace/upload APIs and reference those files from the text prompt; REST prompt bodies are text-only      |
-| Available models / agents catalogue | [`GET /api/v1/agents`](#capability-discovery) and [`GET /api/v1/runtimes`](#capability-discovery)               |
-| Autocomplete (files, commands, …)   | [`GET /api/v1/repositories/{id}/autocomplete`](#repository-autocomplete) with optional `session_id` query param |
+| Chat operation                      | Use the session endpoint                                                                                   |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Start a new chat                    | `POST /api/v1/tasks` (or `POST /api/v1/sessions`) with the desired agent and prompt (hosted: see below)    |
+| Send a follow-up message            | [`POST /api/v1/sessions/{id}/prompt`](#send-prompt-to-existing-session)                                    |
+| Stream live messages                | [`GET /api/v1/sessions/{id}/events`](#logs-and-events) (SSE; user/agent/tool events appear in order)       |
+| Browse history                      | [`GET /api/v1/sessions/{id}/events/history`](#paginated-event-history)                                     |
+| Branch the conversation             | `POST /api/v1/sessions/{id}/branch` or `POST /api/v1/sessions/{id}/session-branch` for timeline branches   |
+| Attach files / images to a message  | Use workspace/upload APIs and reference those files from the text prompt; REST prompt bodies are text-only |
+| Available models / agents catalogue | [`GET /api/v1/agents`](#capability-discovery) and [`GET /api/v1/runtimes`](#capability-discovery)          |
+| Autocomplete (files, commands, …)   | [`GET /api/v1/autocomplete`](#composer-autocomplete) with `session_id` (proposed; WebUI-PRD WAC-AREQ6)     |
 
 **`POST /api/v1/sessions` in a hosted deployment.** The session is placed on a live executor of the caller's organization, serving the active team. A session bound to a task (`taskId`) prefers the executor the task already runs on. Nothing connected is `503`. `workspacePath` is a path on that executor and is not checked against the server's prefixes. The session is task-less unless `taskId` names a task; a task-less session's executor result ends the session, and it is recovered after a server restart like any placed session ([Hosted-Tenant-Isolation.md §Hosted session placement](../Hosted-Tenant-Isolation.md#hosted-session-placement)).
 
@@ -6175,7 +6320,7 @@ workspace-preparation endpoints below instead.
 
 #### Tool Execution Pipelines
 
-> **Status: Planned (unimplemented as of 2026-05).** The three endpoints below (`pipelines`, `steps`, `steps/.../stream`) are not yet handled by `ah-rest-server`. Per-step pipeline metadata is captured today by `ah agent record` and persisted to `events.ahr`, but is not yet exposed over REST. Clients that need pipeline inspection should consume the raw `events.ahr` file or the SSE `tool_execution` events until this surface is implemented.
+> **Status: Planned (unimplemented as of 2026-05).** The three endpoints below (`pipelines`, `steps`, `steps/.../stream`) are not yet handled by `ah-rest-server`. Per-step pipeline metadata is not captured today either: the `REC_PIPELINE_*` records `ah-agent-record.md` describes do not exist in the code (checked 2026-11-24). The per-stage counts the activity feed draws come from the `tool_result` event's `pipeline_stages` ([Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](../Command-Execution-Tracing.md#pipeline-byte-counts), proposed). Clients that need pipeline inspection should consume the raw `events.ahr` file or the SSE `tool_execution` events until this surface is implemented.
 
 `ah agent record` captures shell pipelines (`cmd1 | cmd2 | …`) with per-step metadata. These REST endpoints expose that metadata so clients can inspect individual steps, stream their output, or present richer UI (e.g., per-step menus).
 
@@ -6590,6 +6735,19 @@ Accepted event types (minimum set):
   4. Substring matches in full path
   5. Fuzzy character sequence matches (lowest score)
 
+  Status (audited 2026-11-24 against `crates/ah-rest-server/src/services.rs`
+  `RepositoryService::autocomplete`): `files` lists the VCS-tracked files
+  ranked by fixed tiers (exact, prefix, basename prefix, basename substring,
+  path substring, in-order fuzzy), not Nucleo and with no basename bonus, and
+  ignores `include_hidden`; `workflows` reads only `*.yaml`/`*.yml` under
+  `.agents/workflows/` (the workflow runtime's script and `.txt` workflows are
+  missed); `workspace-terms` returns no `context` and no ghost parts; `paths`
+  answers `404` for a directory outside the repository root and for `~`;
+  `commands` has no shell builtins and no descriptions. `types` is matched by
+  substring. This route stays for repository browsing; composers use
+  [Composer Autocomplete](#composer-autocomplete), which supersedes it for
+  prompt completion and whose ranking each type here must share.
+
   Results within each category are sorted by `relevanceScore` in descending order. This endpoint is optimized for low latency (target: sub-50ms response time) to support real-time autocomplete.
 
   Performance characteristics:
@@ -6597,6 +6755,156 @@ Accepted event types (minimum set):
   - `workspace-terms`: Instant (in-memory index lookup)
   - `paths`: Immediate children only (no recursive scan), results from OS filesystem API
   - `commands`: PATH executable scan plus built-in subcommand table; clients may cache and debounce requests locally
+
+#### Composer Autocomplete
+
+☐ Proposed (operator, 2026-11-24: "It's quite possible that the auto-complete
+is more developed in the TUI dashboard. Most of its logic shuold exists in the
+server. The REST API related to it must be feature complete"). The completion
+of every prompt composer (the WebUI's, the TUI's in remote mode, the editor
+integrations' `ah autocomplete`): the server tokenizes, sources, ranks and
+builds each replacement and the ghost text, so a client only shows and
+edits. Its behaviour by mode is [WebUI-PRD.md → WAC-AREQ2](../WebUI-PRD.md#wac-areq2-the-mode-decides-what-is-offered-and-what-it-completes-against).
+
+- `GET /api/v1/autocomplete` → `ComposerAutocompleteResponse`.
+
+  Query parameters:
+  - The token, in one of two forms (both, or neither, is `400`):
+    - `trigger` (`at`, `slash`, `backtick`, `term`) and `needle` (the text
+      after the trigger up to the caret, the trigger excluded);
+    - `line` and `cursor` (UTF-16 code units into `line`, default its end):
+      the server finds the token with the rules of
+      [`ah autocomplete`](../CLI/completion.md#ah-autocomplete) (a trigger
+      only at a token start: the line's start, or after whitespace, `"` or
+      `'`; an odd number of backticks before the cursor is a `backtick`
+      token; `//` is no token) and answers `trigger: null` with no items when
+      the cursor is on none, so a client may call it on every keystroke.
+  - What it completes against, exactly one of (none, or two, is `400`):
+    - `repository_id` (an id of `GET /api/v1/repos`), with optional `branch`
+      (default: the repository's default branch): a new task's checkout;
+    - `session_id`: a running (or ended) session's own workspace, its
+      AgentHarborFS branch when it has one, else its checkout, so the files
+      the agent added or changed are completed;
+    - `workspace_id`: a new conversation that names no repository: the
+      workspace's primary repository, else the most recently used
+      repository of the caller's scope.
+  - `mode`: `new-task` or `session` (default: `session` with `session_id`,
+    else `new-task`). `session` requires `session_id`.
+  - `limit`: rows (default 25, max 50).
+
+  What each trigger offers, by mode:
+
+  | `trigger`  | `new-task`                                                                                                                                                                            | `session`                                                                                                                                   |
+  | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `at`       | the checkout's VCS-tracked files and their directories; needle ≥ 1 character                                                                                                          | the session workspace's files (tracked and those the agent created), `detail: "added in this session"` on the agent's additions             |
+  | `slash`    | the repository's workflows: every workflow the workflow runtime recognises in `.agents/workflows/` (scripts, `.txt` and `.yaml`), `detail` its description                            | the agent's commands first (the session's harness's slash commands from its agent catalog entry, `kind: agent-command`), then the workflows |
+  | `backtick` | `$PATH` executables of the executor the task will run on, shell builtins, and the subcommand table (git, cargo, npm, yarn, pnpm, docker); `detail` the description or the subcommands | `422` `trigger-not-offered`: a session is not a shell                                                                                       |
+  | `term`     | workspace terms (the `WorkspaceTermsEnumerator` of the checkout), needle ≥ 2 characters                                                                                               | the same, of the session's workspace                                                                                                        |
+
+  Matching and ranking (the TUI dashboard's, so every client ranks alike):
+  - `at`: Nucleo fuzzy (`CaseMatching::Ignore`, `Normalization::Smart`,
+    `AtomKind::Fuzzy`) over the full path, max'd with the basename's score
+    plus 32; ties by the shorter path. Needles of 1–2 characters use path
+    prefix candidates, longer ones a trigram prefilter.
+  - `slash`: fuzzy over the command's or workflow's name.
+  - `backtick`: case-sensitive prefix over command names; shell-sourced
+    entries first, then the longer prefix match, then the shorter name.
+  - `term`: case-insensitive prefix; the exact-case prefix first, then the
+    shorter term, then alphabetical.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "trigger": "at",
+    "needle": "autoc",
+    "tokenStart": 12,
+    "tokenEnd": 18,
+    "mode": "session",
+    "items": [
+      {
+        "label": "webui/shared/src/viewmodel/autocomplete-vm.ts",
+        "replacement": "@webui/shared/src/viewmodel/autocomplete-vm.ts",
+        "kind": "workspace-file",
+        "detail": null,
+        "score": 276,
+        "keepOpen": false
+      },
+      {
+        "label": "crates/ah-tui/src/view_model/autocomplete/",
+        "replacement": "@crates/ah-tui/src/view_model/autocomplete/",
+        "kind": "directory",
+        "detail": null,
+        "score": 240,
+        "keepOpen": true
+      }
+    ],
+    "ghost": { "shared": "", "shortest": "webui/shared/src/viewmodel/autocomplete-vm.ts" },
+    "indexing": false
+  }
+  ```
+
+  - `items[].replacement` includes the trigger: a client replaces the whole
+    token with it (the `ah autocomplete` contract). A directory ends with `/`
+    and has `keepOpen: true`; so has a command with subcommands (its
+    replacement drops the closing backtick and ends with a space).
+  - `items[].kind`: `workspace-file`, `file`, `directory`, `workflow`,
+    `agent-command`, `command`, `term`.
+  - `tokenStart`/`tokenEnd`: the span a replacement takes in `line`; `null`
+    in the `trigger`/`needle` form.
+  - `ghost`: the continuation every item shares after the typed token, then
+    the rest of the shortest item; `null` when none.
+  - `indexing`: the file or term index of the context is still being built;
+    the list may grow, and a client asks again after a short delay.
+
+  Errors (problem details): `400` for a malformed token or context; `404`
+  `repository-not-found` or `session-not-found` (outside the caller's scope
+  too); `422` `trigger-not-offered` (`backtick` in `session` mode); `409`
+  `session-workspace-unavailable` when the session's workspace is gone (the
+  client falls back to its repository).
+
+  Performance: sub-50 ms at the p95 for `at` on a warm index; a client
+  debounces ~30 ms and aborts the previous request.
+
+- Contract types (`crates/ah-rest-api-contract`, camelCase serde, to add):
+  `ComposerAutocompleteQuery { trigger?, needle?, line?, cursor?, mode?,
+repositoryId? (repository_id), branch?, sessionId? (session_id),
+workspaceId? (workspace_id), limit? }`;
+  `ComposerAutocompleteTrigger = at | slash | backtick | term`;
+  `ComposerMode = new-task | session`;
+  `ComposerAutocompleteItem { label, replacement, kind:
+ComposerAutocompleteItemKind, detail?, score: f64, keepOpen: bool }`;
+  `ComposerAutocompleteItemKind = workspace-file | file | directory |
+workflow | agent-command | command | term`;
+  `ComposerGhostText { shared, shortest }`;
+  `ComposerAutocompleteResponse { trigger: Option<ComposerAutocompleteTrigger>,
+needle, tokenStart: Option<u32>, tokenEnd: Option<u32>, mode, items,
+ghost: Option<ComposerGhostText>, indexing: bool }`. The TypeScript mirror
+  is `js-libs/rest-client/src/types.ts` (`ComposerAutocomplete*`).
+
+- Status: not served yet. Until it is, the WebUI asks
+  [Repository Autocomplete](#repository-autocomplete) for the context's
+  repository (WAC-AREQ6), which cannot offer a session's workspace, the
+  agent's commands or the ghost parts.
+
+#### Prompt History
+
+☐ Proposed (operator, 2026-11-24, as above). The operator's earlier prompts
+where a composer sends, for ↑ in an empty composer (Task-Entry-TUI-PRD §3.1
+`keys:history-prev`; WebUI-PRD WAC-AREQ4).
+
+- `GET /api/v1/prompt-history?mode=&repository_id=&session_id=&workspace_id=&limit=`
+  → `PromptHistoryResponse { items: [{ text, at, sessionId? }] }`, newest
+  first, consecutive duplicates collapsed, `limit` default 50 (max 200). In
+  `session` mode (`session_id` required) the caller's messages to that
+  session; in `new-task` mode the caller's task prompts and new-conversation
+  messages, of the repository or workspace when one is named, else all of the
+  caller's. Only the caller's own prompts are returned, read from the session
+  records the server already keeps (no new capture).
+- Contract types: `PromptHistoryQuery { mode?, repositoryId?, sessionId?,
+workspaceId?, limit? }`, `PromptHistoryItem { text, at, sessionId? }`,
+  `PromptHistoryResponse { items }`.
+- Status: not served yet; without it ↑ moves the caret only.
 
 #### Starting Points
 
@@ -6811,7 +7119,9 @@ fail closed with a server error; they are never projected as empty-agent drafts.
   - `GET /api/v1/repos?tenantId=<id>&projectId=<id>` → Returns repositories the service has indexed (from historical tasks or explicit imports). Each item includes `id`, `displayName`, `scmProvider`, `remoteUrl`, `defaultBranch`, and `lastUsedAt`, mirroring common REST patterns for repository catalogs.
   - `GET /api/v1/repositories/{id}/branches` → List branches for a specific repository. Returns branch information including names, default branch status, and last commit info.
   - `GET /api/v1/repositories/{id}/files` → List files tracked by VCS for a specific repository. Returns file paths and metadata.
-  - `GET /api/v1/repositories/{id}/autocomplete?q=<query>&types=<types>&limit=<n>` → Unified autocomplete for files, workflows, workspace terms, absolute paths, and shell commands. Supports all TUI/WebUI autocomplete contexts in a single endpoint.
+  - `GET /api/v1/repositories/{id}/autocomplete?q=<query>&types=<types>&limit=<n>` → Autocomplete for files, workflows, workspace terms, absolute paths, and shell commands of one repository.
+  - `GET /api/v1/autocomplete?trigger=&needle=&mode=&repository_id=|session_id=|workspace_id=` → The composers' completion by mode ([Composer Autocomplete](#composer-autocomplete), proposed).
+  - `GET /api/v1/prompt-history` → The caller's earlier prompts where a composer sends ([Prompt History](#prompt-history), proposed).
   - `GET /api/v1/workspaces` → The workspace catalog of the caller's team (see [Workspaces](#workspaces)).
   - `GET /api/v1/workspaces/{id}` → One catalog workspace with its enrollment.
 
@@ -8048,9 +8358,12 @@ Approved by the operator on 2026-11-21 (EWS10, two optional members, both additi
 `GET /api/v1/account-limits` and of `GET /api/v1/account-limits/{account_id}` may carry
 `latest_binding: {reason, reset_ordering_decided, at_ms}`, and the batch of
 `POST /api/v1/account-limits/observations:batch` may carry `bindings: [{account_id, reason,
-reset_ordering_decided, at_ms}]`, accepted only with a proxy service token (`account-limits:write`) and at
-most one element per account, the newest `at_ms` winning. Both are omitted when empty, so older hubs and
-clients ignore them. See [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § Push and § REST API.
+reset_ordering_decided, at_ms}]`, accepted only with a proxy service token (`account-limits:write`; from
+any other sender the batch is refused `403` and stores nothing), at most one element per account (a batch
+naming one account twice is refused `400` and stores nothing) and at most 500 elements per batch
+(`ACCOUNT_LIMIT_BINDINGS_MAX_BATCH`; a larger batch is refused `400`), the newest `at_ms` winning against
+the stored row (an equal `at_ms` changes nothing); the acknowledgement's `accepted` names `bindings` once they
+are stored. Both are omitted when empty, so older hubs and clients ignore them. See [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § Push and § REST API.
 
 Milestones AL39 (✓) and AL40 (✓), operator decision of 2026-10-30
 ([Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
@@ -8289,6 +8602,13 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   A `scope=fleet` request against a server with no fleet returns the same shape
   with `scope: "local"`, not an error: asking a single-host server about its
   fleet is a reasonable question with a truthful one-machine answer.
+
+- ☐ Proposed 2026-11-24: `GET /api/v1/metrics/tokens/history?from=&to=&step=&scope=`
+  returns the activity frames' three numbers sampled every 15 s for the last
+  24 h, so the WebUI fleet pulse strip and the tray popup draw the hour before
+  they opened. Shape and rules:
+  [Fleet-Balance/Fleet-Summary.md → Data sources and gaps](../Fleet-Balance/Fleet-Summary.md#data-sources-and-gaps)
+  (G1). Not implemented: a client treats `404` as "no history".
 
 - Tracing: provision → run → delivery spans with session id.
 
@@ -8743,6 +9063,7 @@ claims that an endpoint exists.
 | implemented | GET /api/v1/tasks/{id}/feedback                              | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                        | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond               | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
+| planned     | POST /api/v1/sessions/{id}/feedback/{rid}/respond            | - (WebUI question card; AQA-AREQ1)                                          | -                                                                                          |
 | implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}                     | ah feedback withdraw <FEEDBACK_ID> --task <TASK_ID>                         | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content                | ah feedback content list <FEEDBACK_ID> --task <TASK_ID>                     | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content/{path}         | ah feedback content get <FEEDBACK_ID> <PATH> --task <TASK_ID>               | -                                                                                          |

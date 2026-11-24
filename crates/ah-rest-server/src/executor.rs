@@ -2965,7 +2965,9 @@ impl TaskExecutor {
             &scope.org_id,
             scope.team_id.as_deref(),
         );
-        self.campaign_telemetry.emit(&table, span, &|name| std::env::var(name).ok());
+        self.campaign_telemetry.emit(&table, span, &|name| {
+            ah_proc_contain::server_secrets::var(name).ok()
+        });
     }
 
     /// The session capability environment for `session_id`, appended after
@@ -4962,8 +4964,28 @@ impl TaskExecutor {
             .await
     }
 
-    /// Hand one terminal control frame (`InjectInput` or `PtyResize`) to the
-    /// recorder that owns `session_id`'s PTY.
+    /// Hand the Manager's answer to the question `session_id`'s recorder
+    /// parked, as `DeliverManagerQuestionAnswer`: the recorder's question pipe
+    /// drives it into the agent's question as it does a human's answer
+    /// (`specs/Agent-Question-Automation.md` § Delivering to a held
+    /// question). The same two routes as terminal input, and the same
+    /// fire-and-forget contract: the recorder reports
+    /// `SessionResumed { Manager }` once the answer lands.
+    pub async fn deliver_manager_question_answer(
+        &self,
+        session_id: &str,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        self.deliver_terminal_control(
+            session_id,
+            TaskManagerMessage::DeliverManagerQuestionAnswer(answer.as_bytes().to_vec()),
+        )
+        .await
+    }
+
+    /// Hand one terminal control frame (`InjectInput`, `PtyResize` or an
+    /// answer for a parked question) to the recorder that owns `session_id`'s
+    /// PTY.
     ///
     /// The recorder's control connection is tried first — registered by this
     /// executor's own task-manager socket, or by the per-user daemon's
@@ -10456,6 +10478,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
         TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
+        TaskManagerMessage::DeliverManagerQuestionAnswer(_) => "DeliverManagerQuestionAnswer",
         TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
         TaskManagerMessage::RegisterPromptSubscriber(_) => "RegisterPromptSubscriber",
         TaskManagerMessage::SendPromptOperation(_) => "SendPromptOperation",
@@ -11403,7 +11426,8 @@ async fn handle_recorder_connection(
                 }
             }
             Ok(TaskManagerMessage::SendPrompt(_))
-            | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
+            | Ok(TaskManagerMessage::DeliverQuestionAnswer(_))
+            | Ok(TaskManagerMessage::DeliverManagerQuestionAnswer(_)) => {
                 // SendPrompt / DeliverQuestionAnswer are task-manager → recorder
                 // controls. The REST executor's read half receives recorder→server
                 // frames, so we should never see these here. Drop them.

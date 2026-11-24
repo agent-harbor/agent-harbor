@@ -331,11 +331,13 @@ describe('M13: Accessibility Tests', () => {
 
       const card = screen.getByTestId('task-card');
 
-      // Verify keyboard-selected card has visible focus indicator: the
-      // brand border and ring of the selected frame, in both themes (DASH-24)
+      // Verify keyboard-selected card has a visible indicator: the brand
+      // border and left bar of the selected frame, in both themes (DASH-24),
+      // and the 2 px brand ring on keyboard focus.
       const classes = card.className.split(/\s+/);
       expect(classes).toContain('border-brand');
-      expect(classes).toContain('ring-brand');
+      expect(classes).toContain('shadow-[inset_3px_0_0_var(--brand-primary)]');
+      expect(classes).toContain('focus-visible:ring-brand');
 
       // Verify focus ring exists for keyboard navigation
       // CSS should include focus-visible:ring for keyboard focus
@@ -558,10 +560,9 @@ describe('M13: Accessibility Tests', () => {
         expect(classes).toMatch(/(bg|text)-status-[a-z]+/);
       }
 
-      // Verify cyan selection highlight has sufficient contrast (dark theme)
-      // Cyan-400 on dark background (#0d1117) provides good contrast
-      if (card.className.includes('border-cyan-400/50')) {
-        expect(card.className).toContain('ring-cyan-400/50');
+      // Verify the brand selection highlight pairs its border with its ring
+      if (card.className.includes('border-brand/50')) {
+        expect(card.className).toContain('ring-brand/50');
       }
     });
 

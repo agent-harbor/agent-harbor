@@ -41,6 +41,7 @@ import {
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
@@ -97,16 +98,29 @@ const isTyping = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
 
+/**
+ * The spec's raw `[status:…]` heading tags, which the stage chip already
+ * shows: dropped from headings (and a line holding only a tag), so the stage
+ * reads once. A tag quoted in prose or a table stays.
+ */
+const STATUS_TAG = String.raw`\x60?\[status:[^\]\n]+\]\x60?`;
+const HEADING_TAG = new RegExp(String.raw`^(#{1,6}\s.*?)[ \t]*${STATUS_TAG}[ \t]*$`, 'gm');
+const LONE_TAG = new RegExp(String.raw`^[ \t]*${STATUS_TAG}[ \t]*$\n?`, 'gm');
+const TRAILING_TAG = new RegExp(String.raw`\s*${STATUS_TAG}\s*$`);
+const withoutStatusTags = (markdown: string) =>
+  markdown.replace(HEADING_TAG, '$1').replace(LONE_TAG, '');
+
 const cardId = (key: string) => `wsix-card-${key.replace(/[^A-Za-z0-9_-]/g, '_')}`;
 
 const SORT_CLASS =
   'h-7 rounded-md border border-bdr-interactive bg-surface-input px-1.5 text-xs text-primary disabled:opacity-50';
 
+/** An item card: the one card surface (the session cards'), in both themes. */
 const CARD_CLASS = (selected: boolean) =>
-  `flex min-w-0 cursor-pointer flex-col gap-1 rounded-md border px-3 py-2 text-left transition-colors ${
+  `flex min-w-0 cursor-pointer flex-col gap-1 rounded-md border p-inset-card text-left transition-colors ${
     selected
       ? 'border-brand-primary bg-surface-hover'
-      : 'border-bdr-subtle bg-surface-card hover:border-bdr hover:bg-surface-hover/50'
+      : `${SESSION_CARD_SURFACE} hover:bg-surface-hover`
   }`;
 
 // -----------------------------------------------------------------------------
@@ -174,10 +188,7 @@ function AreqCard(props: { areq: WorkspaceAreq; selected: boolean; onSelect: () 
         </span>
         <For each={props.areq.milestones}>
           {m => (
-            <span
-              class="rounded border border-bdr-subtle px-1 font-mono text-[10px] text-muted"
-              title={`${m.title} (${m.file})`}
-            >
+            <span class="chip chip-neutral" title={`${m.title} (${m.file})`}>
               {m.id} · {m.status}
             </span>
           )}
@@ -193,9 +204,13 @@ function AreqCard(props: { areq: WorkspaceAreq; selected: boolean; onSelect: () 
 
 function Field(props: { label: string; children: JSX.Element }): JSX.Element {
   return (
-    <div class="flex min-w-0 gap-2 text-xs">
+    // Label beside the value, or over it in a narrow sidebar (under 10 rem
+    // for the value); a path breaks anywhere, not one segment per line (WSI-31).
+    <div class="flex min-w-0 flex-wrap gap-x-2 gap-y-0.5 text-xs">
       <dt class="w-24 flex-none text-muted">{props.label}</dt>
-      <dd class="min-w-0 break-words font-mono text-secondary">{props.children}</dd>
+      <dd class="min-w-0 flex-1 basis-40 font-mono text-secondary [overflow-wrap:anywhere]">
+        {props.children}
+      </dd>
     </div>
   );
 }
@@ -240,9 +255,6 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
         <div class="flex flex-wrap items-center gap-2">
           <StatusPill status={props.areq.status} />
           <span class="font-mono text-xs font-semibold text-secondary">{props.areq.id}</span>
-          <Show when={props.areq.statusTag}>
-            <span class="font-mono text-[11px] text-muted">[status:{props.areq.statusTag}]</span>
-          </Show>
         </div>
         <h2 class="text-base font-semibold leading-snug text-heading">{props.areq.title}</h2>
         <dl class="flex flex-col gap-1">
@@ -253,7 +265,7 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
       </header>
 
       <Markdown
-        source={prepareProse(props.areq.text) || '_No text under the heading._'}
+        source={prepareProse(withoutStatusTags(props.areq.text)) || '_No text under the heading._'}
         class="text-sm"
       />
 
@@ -276,13 +288,18 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
         </section>
       </Show>
 
-      <details class="rounded border border-bdr-subtle" open>
-        <summary class="cursor-pointer select-none px-3 py-2 text-xs text-secondary">
-          Spec section: {props.areq.section.heading}{' '}
+      {/* No frame inside the sidebar (the border rule: no nested frames): one
+          rule above, as the issue's text, and the body under its summary. */}
+      <details class="border-t border-bdr-subtle pt-3" open>
+        <summary class="cursor-pointer select-none text-xs text-secondary">
+          Spec section: {props.areq.section.heading.replace(TRAILING_TAG, '')}{' '}
           <span class="font-mono text-muted">(line {props.areq.section.startLine})</span>
         </summary>
-        <div class="border-t border-bdr-subtle px-3 py-2">
-          <Markdown source={prepareProse(props.areq.section.text)} class="text-sm" />
+        <div class="pt-2">
+          <Markdown
+            source={prepareProse(withoutStatusTags(props.areq.section.text))}
+            class="text-sm"
+          />
           <Show when={props.areq.section.truncated}>
             <p class="mt-2 text-xs text-muted">The section continues in the spec file.</p>
           </Show>
@@ -321,9 +338,9 @@ function Contents(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
       </Match>
       <Match when={vm.selected() && vm.detailLoading()}>
         <div class="flex flex-col gap-2 py-2" aria-busy="true">
-          <span class="h-4 w-1/3 animate-pulse rounded bg-surface-hover" />
-          <span class="h-4 w-2/3 animate-pulse rounded bg-surface-hover" />
-          <span class="h-24 w-full animate-pulse rounded bg-surface-hover" />
+          <span class="h-4 w-1/3 animate-pulse rounded bg-surface-skeleton" />
+          <span class="h-4 w-2/3 animate-pulse rounded bg-surface-skeleton" />
+          <span class="h-24 w-full animate-pulse rounded bg-surface-skeleton" />
         </div>
       </Match>
     </Switch>
@@ -340,18 +357,42 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
   let grid: HTMLUListElement | undefined;
   /** How many cards a row of the grid holds (measured; 1 in a narrow column). */
   const [columns, setColumns] = createSignal(1);
+  /** How a selection still to be brought into view lands; null once the reader scrolls. */
+  let reveal: ScrollLogicalPosition | null = null;
+  /** Whether a selection was revealed yet: the first one (a link's) is centred. */
+  let revealed = false;
+  const revealSelected = () => {
+    const key = vm.selected();
+    if (!reveal || !key || !grid) return;
+    grid.querySelector(`#${cardId(key)}`)?.scrollIntoView?.({ block: reveal });
+  };
 
   onMount(() => {
     const measure = () => {
       if (!grid) return;
       const tracks = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length;
       setColumns(Math.max(1, tracks));
+      // Cards reflow as the columns, fonts and sidebars settle: keep a pending
+      // reveal on its card until the reader scrolls (WSI-28).
+      revealSelected();
     };
     measure();
     if (typeof ResizeObserver !== 'undefined' && grid) {
       const observer = new ResizeObserver(measure);
       observer.observe(grid);
       onCleanup(() => observer.disconnect());
+    }
+    const scroller = grid?.parentElement;
+    if (scroller) {
+      const settle = () => (reveal = null);
+      for (const type of ['wheel', 'touchstart', 'pointerdown'] as const) {
+        scroller.addEventListener(type, settle, { passive: true });
+      }
+      onCleanup(() => {
+        for (const type of ['wheel', 'touchstart', 'pointerdown'] as const) {
+          scroller.removeEventListener(type, settle);
+        }
+      });
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -371,12 +412,24 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
     onCleanup(() => document.removeEventListener('keydown', onKeyDown));
   });
 
-  // Keep the selected card in view as the keyboard moves it.
+  // Keep the selected card in view as the keyboard moves it, and bring a
+  // linked item (`?item=`) into the middle of the view once the listing has
+  // loaded (WSI-28): after the loading skeletons have left and the cards are
+  // laid out (the next frame), and again while the grid reflows (see
+  // `measure`), so the scroll lands on the whole card, not mid-list.
   createEffect(() => {
+    if (!grid || vm.loading() || vm.keys().length === 0) return;
     const key = vm.selected();
-    // Also once the listing has loaded, so a linked item is brought into view.
-    if (!key || !grid || vm.keys().length === 0) return;
-    grid.querySelector(`#${cardId(key)}`)?.scrollIntoView?.({ block: 'nearest' });
+    // Only a selection the list loaded with (a link's) is centred; a click
+    // or a key press later keeps the card where it is if it is in view.
+    if (!key) {
+      revealed = true;
+      return;
+    }
+    reveal = revealed ? 'nearest' : 'center';
+    revealed = true;
+    const frame = requestAnimationFrame(revealSelected);
+    onCleanup(() => cancelAnimationFrame(frame));
   });
 
   const issueByName = createMemo(() => new Map(vm.issues().map(i => [i.name, i])));
@@ -397,26 +450,22 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       {/*
         The toolbar in two rows, the left sidebar's header block (WSI-7): row
         one (New Conversation's height) the tabs, the count and the sort; row
-        two the filter box; one bottom rule on the left header's y.
+        two the filter box; one bottom rule on the left header's y. The
+        toolbar and the card grid share one inset (`inset-panel`, the
+        sidebars'), so the filter box's edges and the grid's outer card edges
+        coincide (the border rule: close edges align exactly).
       */}
-      <div class="flex flex-col gap-2 border-b border-bdr-subtle p-2">
+      <div class="flex flex-col gap-2 border-b border-bdr-subtle p-inset-panel">
         <div class="flex min-w-0 items-center gap-3">
-          <div
-            role="tablist"
-            aria-label="Index"
-            class="flex flex-none rounded-md border border-bdr-interactive p-0.5"
-          >
+          {/* The page-level switch: the app's one underline tab (`.tab`). */}
+          <div role="tablist" aria-label="Index" class="flex flex-none gap-1">
             <For each={['issues', 'areqs'] as const}>
               {tab => (
                 <button
                   type="button"
                   role="tab"
                   aria-selected={vm.tab() === tab}
-                  class={`h-7 rounded px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
-                    vm.tab() === tab
-                      ? 'bg-brand-primary/15 text-heading shadow-[inset_0_-2px_0_var(--brand-primary)]'
-                      : 'text-secondary hover:bg-surface-hover hover:text-heading'
-                  }`}
+                  class="tab"
                   onClick={() => vm.setTab(tab)}
                   data-testid={`workspace-index-tab-${tab}`}
                 >
@@ -425,14 +474,16 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
               )}
             </For>
           </div>
-          {/* No count while the listing loads or failed (WSI-12): never `0 of 0`. */}
+          {/* No count while the listing loads or failed (WSI-12): never `0 of 0`.
+              Never truncated: below 1024 px the noun yields, the tab names it. */}
           <span
-            class="ml-auto truncate font-mono text-[11px] tabular-nums text-secondary"
+            class="ml-auto flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
             aria-live="polite"
             data-testid="workspace-index-count"
           >
             <Show when={!vm.loading() && !vm.error()}>
-              {shown()} of {total()} {total() === 1 ? noun() : `${noun()}s`}
+              {shown()} of {total()}
+              <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
             </Show>
           </span>
           <label class="flex flex-none items-center gap-1.5 text-xs text-secondary">
@@ -480,7 +531,8 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
         </fieldset>
       </div>
 
-      <div class="min-h-0 flex-1 overflow-y-auto p-3">
+      {/* The toolbar's inset; the scroll padding keeps it on a card brought into view. */}
+      <div class="min-h-0 flex-1 scroll-py-inset-panel overflow-y-auto p-inset-panel">
         <Switch>
           <Match when={vm.unavailable()}>
             {kind => (
@@ -529,21 +581,25 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           <Match when={vm.loading() && total() === 0}>
             {/* Card-shaped skeletons in the grid's columns (WSI-42). */}
             <div
-              class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-2"
+              class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-gutter-grid"
               aria-busy="true"
               aria-label="Loading"
               data-testid="workspace-index-loading"
             >
               <For each={[0, 1, 2, 3, 4, 5]}>
                 {i => (
-                  <div class="flex flex-col gap-2 rounded-md border border-bdr-subtle bg-surface-card px-3 py-2.5 motion-safe:animate-pulse">
+                  <div
+                    class={`flex flex-col gap-2 rounded-md border p-inset-card motion-safe:animate-pulse ${SESSION_CARD_SURFACE}`}
+                  >
                     <div class="flex items-center justify-between">
-                      <span class="h-[1.125rem] w-14 rounded bg-surface-hover" />
-                      <span class="h-3 w-16 rounded bg-surface-hover" />
+                      <span class="h-[1.125rem] w-14 rounded bg-surface-skeleton" />
+                      <span class="h-3 w-16 rounded bg-surface-skeleton" />
                     </div>
-                    <span class="h-3.5 w-11/12 rounded bg-surface-hover" />
-                    <span class={`h-3.5 rounded bg-surface-hover ${i % 2 ? 'w-1/2' : 'w-2/3'}`} />
-                    <span class="h-3 w-3/4 rounded bg-surface-hover" />
+                    <span class="h-3.5 w-11/12 rounded bg-surface-skeleton" />
+                    <span
+                      class={`h-3.5 rounded bg-surface-skeleton ${i % 2 ? 'w-1/2' : 'w-2/3'}`}
+                    />
+                    <span class="h-3 w-3/4 rounded bg-surface-skeleton" />
                   </div>
                 )}
               </For>
@@ -559,7 +615,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           aria-label={TAB_TITLES[vm.tab()]}
           aria-activedescendant={vm.selected() ? cardId(vm.selected()!) : undefined}
           tabindex="0"
-          class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-2 focus:outline-none"
+          class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-gutter-grid focus:outline-none"
           data-testid="workspace-index-list"
           hidden={!!vm.error() || shown() === 0}
         >

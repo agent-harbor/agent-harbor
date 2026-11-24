@@ -89,8 +89,10 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
   };
 
   return (
+    // 16 px under the launcher (a section gap): its bottom edge and the filter
+    // selects' top edges were 4 px apart (Design-System.md, "Borders").
     <div
-      class="mt-1 mb-2 flex flex-wrap items-center gap-2"
+      class="mt-4 mb-2 flex flex-wrap items-center gap-2"
       role="group"
       aria-label="Task filters"
       data-testid="task-feed-filters"

@@ -51,11 +51,11 @@ const ROLE_RULE: Record<string, string> = {
   developer: 'border-l-status-warning',
   user: 'border-l-brand',
   assistant: 'border-l-status-success',
-  tool: 'border-l-purple-400',
+  tool: 'border-l-cmd-op',
   response: 'border-l-status-success',
 };
 const ruleOf = (role: string, block: LlmTrafficBlock) =>
-  block.kind === 'tool_result' ? 'border-l-purple-400' : (ROLE_RULE[role] ?? 'border-l-bdr');
+  block.kind === 'tool_result' ? 'border-l-cmd-op' : (ROLE_RULE[role] ?? 'border-l-bdr');
 
 /** About four characters a token. */
 export const estimateTokens = (chars: number) => Math.round(chars / 4);

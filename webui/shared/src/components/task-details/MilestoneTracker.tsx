@@ -13,7 +13,7 @@
  * rendering and user interaction.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Dark surface backgrounds
  * - Status colors: gray (planned), blue (in_progress), green (completed), red (blocked)
  */
@@ -22,12 +22,15 @@ import { For, Show, type JSX } from 'solid-js';
 import {
   getMilestoneStatusIcon,
   getMilestoneStatusColor,
-  calculateProgress,
   getDeliverableProgress,
+  planProgress,
+  progressPercent,
+  progressText,
   getBlockedReason,
   sortByDependency,
   type Milestone,
   type MilestoneStatus,
+  type PlanProgress,
 } from '../../viewmodel/milestone-vm.js';
 
 // =============================================================================
@@ -44,7 +47,34 @@ export interface MilestoneTrackerProps {
   currentMilestone?: string;
   /** Whether data is loading */
   loading?: boolean;
+  /**
+   * The plan's progress when `milestones` cannot tell it (a plan known by its
+   * counts: a campaign's record, a branch's campaigns); default: from
+   * `milestones` (their statuses and deliverables).
+   */
+  progress?: PlanProgress | undefined;
+  /**
+   * Per milestone id, a change marker (the Specs tab's milestones renderer:
+   * what the session changed): a chip in its tone and an optional detail line.
+   */
+  annotations?: Readonly<Record<string, MilestoneAnnotation>>;
+  /** Show each milestone's id before its title (a plan file's view, where ids are cited). */
+  showIds?: boolean;
+  /** The status as written, per id, when it is not one of the four (`partially_completed`). */
+  statusText?: Readonly<Record<string, string>>;
 }
+
+export interface MilestoneAnnotation {
+  chip: string;
+  tone: 'success' | 'brand' | 'error';
+  detail?: string;
+}
+
+const ANNOTATION_CHIP: Record<MilestoneAnnotation['tone'], string> = {
+  success: 'chip-success',
+  brand: 'chip-brand',
+  error: 'chip-error',
+};
 
 // =============================================================================
 // Color mapping helpers (View layer responsibility)
@@ -158,18 +188,29 @@ function StatusIcon(props: { status: MilestoneStatus }): JSX.Element {
   );
 }
 
-function ProgressBar(props: { progress: number }): JSX.Element {
+/**
+ * The overall progress: the percentage done (deliverables, else milestones)
+ * on the bar, and both ratios under it (the operator, 2026-11-24: "print both
+ * milestones and deliverable rations in tooltips and detailed progress popups").
+ */
+function ProgressBar(props: { progress: PlanProgress }): JSX.Element {
+  const percent = () => progressPercent(props.progress);
   return (
     <div class="mb-4" data-testid="progress-bar">
       <div class="flex items-center justify-between mb-1.5">
         <span class="text-xs font-medium text-secondary">Overall Progress</span>
-        <span class="text-xs tabular-nums text-brand">{props.progress}%</span>
+        <span class="text-xs tabular-nums text-brand" data-testid="progress-percent">
+          {percent()}%
+        </span>
       </div>
       <div class="w-full h-2 bg-surface-hover rounded-full overflow-hidden border border-bdr/50">
         <div
           class="h-full rounded-full bg-brand-primary transition-all duration-500"
-          style={{ width: `${props.progress}%` }}
+          style={{ width: `${percent()}%` }}
         />
+      </div>
+      <div class="mt-1 text-[11px] tabular-nums text-muted" data-testid="progress-ratios">
+        {progressText(props.progress)}
       </div>
     </div>
   );
@@ -192,7 +233,7 @@ function ProgressBar(props: { progress: number }): JSX.Element {
  */
 export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
   const sortedMilestones = () => sortByDependency(props.milestones);
-  const progress = () => calculateProgress(props.milestones);
+  const progress = () => props.progress ?? planProgress(props.milestones);
 
   return (
     <div class="w-full" data-testid="milestone-tracker">
@@ -237,18 +278,36 @@ export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
                   }`}
                 >
                   {/* Title row */}
-                  <div class="flex items-center gap-2 mb-1">
+                  <div class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-1">
                     <StatusIcon status={milestone.status} />
-                    <span class="text-sm font-medium text-primary truncate">{milestone.title}</span>
-                    {/* Status badge */}
-                    <span class={`chip ${statusChipClass(color())}`}>
-                      {milestone.status.replace('_', ' ')}
+                    <Show when={props.showIds}>
+                      <span class="font-mono text-xs text-muted">{milestone.id}</span>
+                    </Show>
+                    <span class="min-w-0 text-sm font-medium text-primary">{milestone.title}</span>
+                    {/* The status badge and the current indicator, kept together
+                        when a long title wraps them onto a second line. */}
+                    <span class="inline-flex shrink-0 items-center gap-2">
+                      <span class={`chip ${statusChipClass(color())}`}>
+                        {(props.statusText?.[milestone.id] ?? milestone.status).replace(/_/g, ' ')}
+                      </span>
+                      <Show when={isCurrent()}>
+                        <span class="chip chip-brand">Current</span>
+                      </Show>
                     </span>
-                    {/* Current indicator */}
-                    <Show when={isCurrent()}>
-                      <span class="chip chip-brand">Current</span>
+                    <Show when={props.annotations?.[milestone.id]}>
+                      {a => (
+                        <span
+                          class={`chip ${ANNOTATION_CHIP[a().tone]} ml-auto`}
+                          data-testid={`milestone-change-${milestone.id}`}
+                        >
+                          {a().chip}
+                        </span>
+                      )}
                     </Show>
                   </div>
+                  <Show when={props.annotations?.[milestone.id]?.detail}>
+                    {detail => <div class="mt-0.5 text-[11px] text-brand">{detail()}</div>}
+                  </Show>
 
                   {/* Blocked reason */}
                   <Show when={blockedReason()}>
@@ -268,11 +327,25 @@ export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
                     </div>
                   </Show>
 
+                  {/* A plan of its own (a branch's campaign): its counts, in the
+                      summary's words. */}
+                  <Show when={milestone.progress}>
+                    {p => (
+                      <div
+                        class="mt-1 text-[11px] tabular-nums text-muted"
+                        data-testid="milestone-progress"
+                      >
+                        {progressText(p())}
+                        {milestone.current ? ` · now ${milestone.current}` : ''}
+                      </div>
+                    )}
+                  </Show>
+
                   {/* Deliverables */}
                   <Show when={milestone.deliverables.length > 0}>
                     <div class="mt-2">
-                      <div class="text-[11px] text-muted mb-1">
-                        Deliverables ({deliverableText()})
+                      <div class="text-[11px] tabular-nums text-muted mb-1">
+                        {deliverableText()}
                       </div>
                       <div class="space-y-0.5">
                         <For each={milestone.deliverables}>

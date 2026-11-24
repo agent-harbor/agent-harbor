@@ -1037,8 +1037,18 @@ fn version_probe(program: &str) -> ProbeSpec {
 /// An ACP adapter entry: the session resumes by `session/load`, only when the
 /// adapter negotiates `loadSession` (§6: "never infer support from a display
 /// name").
+///
+/// An ACP session has no self-completion path (SS-16, operator decision
+/// 2026-11-23): the protocol has no session-terminal event (a `stopReason`
+/// ends one prompt turn, which is a wait for the operator, SS-11), so the
+/// entry accepts no completion proof. It ends only by an authorized terminal
+/// action of the operator, or of the main manager examining a turn-ended
+/// session.
 fn acp_entry(software: AgentSoftware, launch: &str) -> RecoveryCapability {
     let mut entry = base(software, Backend::AcpAdapter, IdentityKind::ProtocolSession);
+    // r2 (2026-11-23, M3 P4): `protocol_terminal` is no longer an accepted
+    // completion proof (SS-16).
+    entry.revision = 2;
     entry.identity.discovery = DiscoveryMethod::ProtocolNegotiation;
     entry.materialization = Materialization::ProtocolLoad;
     entry.operations.resume = Operation::Protocol {
@@ -1046,10 +1056,7 @@ fn acp_entry(software: AgentSoftware, launch: &str) -> RecoveryCapability {
         reference: s(ACP_SESSION_LOAD),
     };
     entry.prompt_transport = PromptTransport::ProtocolMessage;
-    entry.completion.accepted_proofs = vec![
-        CompletionProofKind::ProtocolTerminal,
-        CompletionProofKind::AuthorizedTerminalDecision,
-    ];
+    entry.completion.accepted_proofs = vec![CompletionProofKind::AuthorizedTerminalDecision];
     entry.active_execution = ActiveExecutionProof::ProtocolSession;
     entry.probe = ProbeSpec::ProtocolNegotiation {
         required_capabilities: vec![s("loadSession")],

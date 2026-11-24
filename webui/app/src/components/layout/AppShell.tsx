@@ -1,0 +1,222 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The running app's shell around a page: the inbox, the {@link AppFrame}
+ * (window-controls safe area, status bar) and the shell's one top bar
+ * ({@link Navbar}) with the live workspace crumb and search. The `(app)`
+ * layout and the Portal and Admin layouts all render their pages in it, so
+ * every page of the app sits in one frame (the operator, 2026-11-24:
+ * specs/Design-System/WebUI/portal-and-admin.md). Its one layout rule
+ * (WUI-SH-10, WUI-SH-11, TOP-66): the left sidebar (the workspace tree) is
+ * open by default on every page, a page's side panel ({@link ShellSidePanel})
+ * goes in the right sidebar, and both sidebar toggles are always drawn at the
+ * same places in the bar, the right one disabled on a page with no side panel.
+ * The story counterpart is
+ * `stories/app-page-frame.tsx`, which draws {@link AppShellView} over the
+ * stand-ins.
+ */
+
+import { useNavigate } from '@solidjs/router';
+import { createEffect, createSignal, on, Show, untrack, type JSX } from 'solid-js';
+
+import {
+  NO_SIDE_PANEL_REASON,
+  TaskDetailsShell,
+  TaskDetailsSidebarToggleButton,
+} from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
+import { readSidebarSetting, saveSidebarSetting } from '@agent-harbor/webui-shared/lib/ui-settings';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
+
+import { AppFrame } from './AppFrame';
+import { Navbar, type NavbarProps } from './Navbar';
+import { ShellSidePanelContext, type ShellSidePanelRegistration } from './ShellSidePanel';
+import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
+import { createWorkspaceSidebarVM } from '../sidebar/workspace-sidebar-vm';
+import type { WorkspaceSidebarServices } from '../sidebar/workspace-sidebar-services';
+import { InboxProvider } from '../../contexts/InboxContext';
+import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
+import { createLiveWorkspaceSidebarServices, sharedHomeApi } from '../sidebar/live-services';
+import { treeSearchCompletions } from '../sidebar/tree-search';
+
+export interface AppShellViewProps {
+  /** False for a page that carries its own top bar (default: the shell's bar). */
+  navbar?: boolean;
+  /** The page's title in the bar (its `h1`); absent: the app menu's entry for the route. */
+  title?: string | undefined;
+  /** The bar's workspace crumb. */
+  workspaceSwitcher: NonNullable<NavbarProps['workspaceSwitcher']>;
+  /** The bar's search completion. */
+  search: NonNullable<NavbarProps['search']>;
+  /**
+   * The left sidebar's services: the workspace tree, open by default on every
+   * page of the shell (WUI-SH-10). Absent: no left sidebar (its toggle stays,
+   * disabled).
+   */
+  sidebar?: WorkspaceSidebarServices | undefined;
+  children: JSX.Element;
+}
+
+/** A phone-sized window starts with the sidebars hidden: the page alone (as the workspace index). */
+const isNarrow = () =>
+  typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 767px)').matches;
+
+/** The left sidebar's tree; built while the shell shows it, so it reads only then. */
+function ShellTree(props: {
+  services: WorkspaceSidebarServices;
+  fullWidth: () => boolean;
+}): JSX.Element {
+  const vm = createWorkspaceSidebarVM(props.services, {
+    selection: () => null,
+    fullWidth: props.fullWidth,
+  });
+  return <WorkspaceSidebar vm={vm} />;
+}
+
+/**
+ * The shell's View: the {@link AppFrame} and its one top bar over the services
+ * it is given. {@link AppShell} gives it the live ones inside the live inbox;
+ * a story gives it stand-ins inside the stand-in inbox, so both draw this one
+ * frame.
+ */
+export function AppShellView(props: AppShellViewProps): JSX.Element {
+  const shellBar = () => props.navbar ?? true;
+  // The tree's services, built once for the shell (a live wrapper's prop
+  // expression would build new ones on every read).
+  const sidebar = untrack(() => props.sidebar);
+  // The user's choice per sidebar, the same on every page (TOP-66): read again
+  // whenever a page of the shell's bar opens, since a page with its own bar
+  // (task, home, conversation) may have changed it meanwhile.
+  const [leftOpen, setLeftOpen] = createSignal(false);
+  const [rightOpen, setRightOpen] = createSignal(false);
+  createEffect(
+    on(shellBar, shown => {
+      if (!shown) return;
+      const narrow = isNarrow();
+      setLeftOpen(!narrow && readSidebarSetting('left'));
+      setRightOpen(!narrow && readSidebarSetting('right'));
+    }),
+  );
+  const [expanded, setExpanded] = createSignal<'left' | 'right' | null>(null);
+  // The page's side panel (WUI-SH-11), registered by its <ShellSidePanel>.
+  const [panel, setPanel] = createSignal<ShellSidePanelRegistration | null>(null);
+  const host = {
+    register: (registration: ShellSidePanelRegistration) => {
+      setPanel(() => registration);
+      return () => {
+        if (panel() === registration) setPanel(null);
+        if (expanded() === 'right') setExpanded(null);
+      };
+    },
+    reveal: () => setRightOpen(true),
+  };
+  const hasLeft = () => sidebar !== undefined;
+  const leftShown = () => hasLeft() && leftOpen();
+  const rightShown = () => panel() !== null && rightOpen();
+  const layout = () =>
+    new TaskDetailsLayoutVM({
+      initialTaskListVisible: leftShown(),
+      initialFilesVisible: rightShown(),
+    });
+  const toggle = (side: 'left' | 'right') => {
+    if (expanded() === side) setExpanded(null);
+    const next = !(side === 'left' ? leftOpen() : rightOpen());
+    (side === 'left' ? setLeftOpen : setRightOpen)(next);
+    saveSidebarSetting(side, next);
+  };
+  const toggleButton = (side: 'left' | 'right') => {
+    const available = () => (side === 'left' ? hasLeft() : panel() !== null);
+    return (
+      <TaskDetailsSidebarToggleButton
+        side={side}
+        label={
+          side === 'left'
+            ? 'Toggle the conversations and branches sidebar'
+            : `Toggle the ${panel()?.label ?? 'side panel'}`
+        }
+        active={side === 'left' ? leftShown() : rightShown()}
+        onClick={() => toggle(side)}
+        maximized={expanded() === side}
+        otherMaximized={expanded() !== null && expanded() !== side}
+        onMaximizedChange={maximized => setExpanded(maximized ? side : null)}
+        {...(available()
+          ? {}
+          : {
+              disabledReason: side === 'left' ? 'This page has no sidebar' : NO_SIDE_PANEL_REASON,
+            })}
+      />
+    );
+  };
+  return (
+    <ShellSidePanelContext.Provider value={host}>
+      <AppFrame
+        navbar={
+          <Show when={shellBar()}>
+            <Navbar
+              workspaceSwitcher={props.workspaceSwitcher}
+              search={props.search}
+              title={props.title}
+              leftToggle={toggleButton('left')}
+              rightToggle={toggleButton('right')}
+            />
+          </Show>
+        }
+      >
+        <Show when={shellBar()} fallback={props.children}>
+          <TaskDetailsShell
+            class="h-full"
+            testId="app-shell-layout"
+            layout={layout()}
+            taskListAlwaysVisible
+            filesAlwaysVisible
+            resizable
+            expanded={expanded()}
+            onExpandedChange={setExpanded}
+            taskList={
+              <Show when={sidebar}>
+                {services => (
+                  <ShellTree services={services()} fullWidth={() => expanded() === 'left'} />
+                )}
+              </Show>
+            }
+            center={
+              <div
+                class="min-h-0 flex-1 overflow-hidden bg-surface-page"
+                data-testid="app-shell-page"
+              >
+                {props.children}
+              </div>
+            }
+            files={panel()?.content()}
+          />
+        </Show>
+      </AppFrame>
+    </ShellSidePanelContext.Provider>
+  );
+}
+
+export type AppShellProps = Omit<AppShellViewProps, 'workspaceSwitcher' | 'search' | 'sidebar'>;
+
+/** The running app's shell: {@link AppShellView} over the live services, in the live inbox. */
+export function AppShell(props: AppShellProps): JSX.Element {
+  const navigate = useNavigate();
+  const workspaceSwitcher = createLiveWorkspaceSwitcherServices();
+  // The shell bar's search, as on the home page: conversations and sessions.
+  const search = {
+    complete: (query: string) => treeSearchCompletions(sharedHomeApi(), query),
+    onSelect: (completion: { id: string }) => navigate(completion.id),
+  };
+  return (
+    <InboxProvider>
+      <AppShellView
+        {...(props.navbar === undefined ? {} : { navbar: props.navbar })}
+        title={props.title}
+        workspaceSwitcher={workspaceSwitcher}
+        search={search}
+        sidebar={createLiveWorkspaceSidebarServices(path => navigate(path))}
+      >
+        {props.children}
+      </AppShellView>
+    </InboxProvider>
+  );
+}

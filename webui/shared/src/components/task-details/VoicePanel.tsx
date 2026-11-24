@@ -34,6 +34,7 @@ import {
   type VoiceSpeaker,
   type VoiceTtsEngine,
 } from '../../viewmodel/voice-vm.js';
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView.js';
 
 // =============================================================================
 // Types
@@ -132,15 +133,15 @@ export interface VoicePanelProps {
 function statusColorClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'success':
-      return 'text-emerald-400';
+      return 'text-status-success';
     case 'warning':
-      return 'text-amber-400';
+      return 'text-status-waiting-text';
     case 'info':
-      return 'text-blue-400';
+      return 'text-status-active-text';
     case 'muted':
       return 'text-muted';
     case 'error':
-      return 'text-rose-400';
+      return 'text-status-error';
     default:
       return 'text-secondary';
   }
@@ -149,15 +150,15 @@ function statusColorClass(semanticColor: string): string {
 function statusBgClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'success':
-      return 'bg-emerald-400/10';
+      return 'bg-status-success/10';
     case 'warning':
-      return 'bg-amber-400/10';
+      return 'bg-status-waiting/10';
     case 'info':
-      return 'bg-blue-400/10';
+      return 'bg-status-active/10';
     case 'muted':
       return 'bg-surface-hover';
     case 'error':
-      return 'bg-rose-400/10';
+      return 'bg-status-error/10';
     default:
       return 'bg-surface-hover';
   }
@@ -166,9 +167,9 @@ function statusBgClass(semanticColor: string): string {
 function speakerBgClass(speaker: VoiceSpeaker): string {
   switch (speaker) {
     case 'user':
-      return 'bg-cyan-400/5 border-cyan-400/20';
+      return 'bg-[var(--lane-1)]/5 border-[var(--lane-1)]/20';
     case 'agent':
-      return 'bg-purple-400/5 border-purple-400/20';
+      return 'bg-[var(--lane-7)]/5 border-[var(--lane-7)]/20';
     default:
       return 'bg-surface-hover border-bdr';
   }
@@ -177,9 +178,9 @@ function speakerBgClass(speaker: VoiceSpeaker): string {
 function speakerTextClass(speaker: VoiceSpeaker): string {
   switch (speaker) {
     case 'user':
-      return 'text-cyan-400';
+      return 'text-[var(--lane-1)]';
     case 'agent':
-      return 'text-purple-400';
+      return 'text-[var(--lane-7)]';
     default:
       return 'text-secondary';
   }
@@ -188,13 +189,13 @@ function speakerTextClass(speaker: VoiceSpeaker): string {
 function callToneClass(tone: ReturnType<typeof buildVoiceCallStateVM>['tone']): string {
   switch (tone) {
     case 'success':
-      return 'border-emerald-500/30 bg-emerald-950/30 text-emerald-300';
+      return 'border-status-success/30 bg-status-success/10 text-status-success-text';
     case 'warning':
-      return 'border-amber-500/30 bg-amber-950/30 text-amber-300';
+      return 'border-status-waiting/30 bg-status-waiting/10 text-status-waiting-text';
     case 'info':
-      return 'border-sky-500/30 bg-sky-950/30 text-sky-300';
+      return 'border-status-active/30 bg-status-active/10 text-status-active-text';
     case 'error':
-      return 'border-rose-500/30 bg-rose-950/30 text-rose-300';
+      return 'border-status-error/30 bg-status-error/10 text-status-error-text';
     case 'muted':
     default:
       return 'border-bdr bg-surface-hover text-secondary';
@@ -204,11 +205,11 @@ function callToneClass(tone: ReturnType<typeof buildVoiceCallStateVM>['tone']): 
 function findingToneClass(status: AssistantFinding['status']): string {
   switch (status) {
     case 'reported':
-      return 'border-emerald-500/20 bg-emerald-950/20 text-emerald-300';
+      return 'border-status-success/20 bg-status-success/5 text-status-success-text';
     case 'running':
-      return 'border-sky-500/20 bg-sky-950/20 text-sky-300';
+      return 'border-status-active/20 bg-status-active/5 text-status-active-text';
     case 'blocked':
-      return 'border-rose-500/20 bg-rose-950/20 text-rose-300';
+      return 'border-status-error/20 bg-status-error/5 text-status-error-text';
     case 'queued':
     default:
       return 'border-bdr bg-surface-hover text-secondary';
@@ -286,7 +287,7 @@ function MicrophoneIcon(props: { status: VoiceCallConnectionState }): JSX.Elemen
         </Show>
       </div>
       <Show when={isListening()}>
-        <div class="absolute inset-0 animate-ping rounded-full border-2 border-emerald-400/30" />
+        <div class="absolute inset-0 animate-ping rounded-full border-2 border-status-success/30" />
       </Show>
     </div>
   );
@@ -348,7 +349,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
 
   return (
     <section class="w-full space-y-3" data-testid="voice-panel" aria-label="Manager voice controls">
-      <div class="flex items-center gap-3 rounded-lg border border-bdr bg-surface-hover p-3">
+      <div class={`flex items-center gap-3 rounded-lg border ${SESSION_CARD_SURFACE} p-3`}>
         <MicrophoneIcon status={connectionStatus()} />
 
         <div class="min-w-0 flex-1">
@@ -381,7 +382,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
 
       <div class="grid gap-3 md:grid-cols-[1.2fr_1fr]">
         <div
-          class="rounded-lg border border-bdr bg-surface-card p-3"
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
           data-testid="audio-mode-controls"
         >
           <div class="mb-2 text-xs font-medium text-secondary">Audio mode</div>
@@ -470,7 +471,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
           </div>
         </div>
 
-        <div class="rounded-lg border border-bdr bg-surface-card p-3" data-testid="tts-selection">
+        <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`} data-testid="tts-selection">
           <div class="mb-2 text-xs font-medium text-secondary">TTS output</div>
           {/* The warning on its own row, wrapping: its whole text is the remedy. */}
           <Show when={ttsSelection().degraded}>
@@ -562,7 +563,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
 
       <div class="grid gap-3 md:grid-cols-2">
         <div
-          class="rounded-lg border border-bdr bg-surface-card p-3"
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
           data-testid="permission-prompts"
         >
           <div class="mb-2 text-xs font-medium text-secondary">Permissions</div>
@@ -602,7 +603,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
         </div>
 
         <div
-          class="rounded-lg border border-bdr bg-surface-card p-3"
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
           data-testid="screen-context-controls"
         >
           <div class="mb-2 flex items-center justify-between gap-2">
@@ -639,7 +640,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
         </div>
       </div>
 
-      <div class="rounded-lg border border-bdr bg-surface-card p-3">
+      <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}>
         <div class="segmented mb-3" role="tablist" aria-label="Voice conversation panes">
           <button
             type="button"

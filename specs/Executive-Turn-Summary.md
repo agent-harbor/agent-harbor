@@ -2,7 +2,15 @@
 
 <!-- cspell:words definiton diffstat -->
 
-> **Status:** ☐ Proposed (operator, 2026-11-23). Amends the verbosity knob of
+> **Status:** ◐ Partly implemented (requested by the operator, 2026-11-23).
+> Built in the WebUI: the four GUI styles (ETS-AREQ1), the `[GUI [E]]` control
+> (`GuiStyleControl`, ETS-AREQ2), Save as default (ETS-AREQ3) and the
+> Executive display in the feed (ETS-AREQ9) — with a placeholder: the turn's
+> own closing prose stands for the summary (FST-B-19). ☐ Not built yet: the
+> Manager invocation and its HTML contract, storage and fallbacks (ETS-AREQ4..8,
+> 10..12), the TUI Executive style (ETS-AREQ13), style rules and their
+> personal settings (ETS-AREQ14..16; no Settings section exists for them) and
+> the TUI style picker (ETS-AREQ17, 18). Amends the verbosity knob of
 > [Activity-Feed-Presentation.md → AFP-AREQ4](Activity-Feed-Presentation.md#afp-areq4-gui-styles-executive-compact-detailed-full)
 > (its levels become the four **GUI styles**) and the view switch of
 > [WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons).
@@ -818,6 +826,13 @@ when the agent harbor TUI is used, not when the native third-party TUI is
 used, so actually, it should probably not be the leftmost item. I don't
 want to have the status bar items be reshuffled too much when changing
 modes".
+
+☐ Planned, not built: no `gui-style` widget, picker, `keys:pick-gui-style`
+or `keys:cycle-gui-style` exists in the code yet, and the status row's
+default templates do not name the widget
+([Session-Viewer-Status-Bar.md → Layout](Session-Viewer-Status-Bar.md#layout)).
+Today `Alt+V` is `keys:cycle-verbosity`, a key of the Agent Activity view
+that cycles the verbosity levels of AFP-AREQ4.
 
 - **Only in the Agent Harbor TUI.** A new status-row widget, `gui-style`,
   is shown only in the Agent Activity view, the one view a GUI style

@@ -11,7 +11,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { orgInlineText, orgToMarkdown, plainProse, prepareProse } from '../org-to-markdown';
-import { AGENT_HARBOR_INDEX } from '../../stories/fixtures/workspace-index';
+import { AGENT_HARBOR_INDEX } from '../../stand-ins/workspace-index';
 
 const ISSUE = `#+TITLE: A reviewer exits =nonzero= and the run waits
 
@@ -41,8 +41,9 @@ describe('orgToMarkdown', () => {
     const md = orgToMarkdown(ISSUE);
     expect(md).toMatch(/^# A reviewer exits `nonzero` and the run waits/);
     expect(md).toContain('## Issue');
-    expect(md).toContain('| status | open |');
-    expect(md).toContain('| recorded | 2026-09-26 |');
+    expect(md).toContain('- **status:** open');
+    expect(md).toContain('- **recorded:** 2026-09-26');
+    expect(md).not.toContain('| Property | Value |');
     expect(md).toContain('## Observed');
     expect(md).toContain('[the run](https://example.com/run)');
     expect(md).toContain('`ah review`');
