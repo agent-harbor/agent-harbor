@@ -10,7 +10,7 @@
  * - Legacy sibling session dropdown
  * - Session navigator (DAG graph dropdown)
  * - Navigation callbacks
- * - Visual indicators (depth)
+ * - Visual indicators (depth, session count badge)
  * - Accessibility attributes
  */
 
@@ -335,6 +335,133 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
 
       const depthIndicator = screen.queryByTestId('depth-indicator');
       expect(depthIndicator).toBeFalsy();
+    });
+
+    it('shows session count badge when sessionGraph has multiple sessions', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="My Workspace"
+          sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
+          sessionGraph={{
+            groups: [
+              {
+                role: 'implementation',
+                label: 'Implementation',
+                sessions: [
+                  {
+                    originSession: {
+                      id: 'session-1',
+                      name: 'Session 1',
+                      parentIds: [],
+                      depth: 0,
+                      role: 'implementation',
+                    },
+                    segmentIds: ['session-1'],
+                    effectiveId: 'session-1',
+                    name: 'Session 1',
+                    role: 'implementation',
+                    isMerge: false,
+                    children: [],
+                  },
+                  {
+                    originSession: {
+                      id: 'session-2',
+                      name: 'Session 2',
+                      parentIds: [],
+                      depth: 0,
+                      role: 'implementation',
+                    },
+                    segmentIds: ['session-2'],
+                    effectiveId: 'session-2',
+                    name: 'Session 2',
+                    role: 'implementation',
+                    isMerge: false,
+                    children: [],
+                  },
+                  {
+                    originSession: {
+                      id: 'session-3',
+                      name: 'Session 3',
+                      parentIds: [],
+                      depth: 0,
+                      role: 'implementation',
+                    },
+                    segmentIds: ['session-3'],
+                    effectiveId: 'session-3',
+                    name: 'Session 3',
+                    role: 'implementation',
+                    isMerge: false,
+                    children: [],
+                  },
+                ],
+              },
+            ],
+            totalCount: 3,
+            rootIds: ['session-1', 'session-2', 'session-3'],
+          }}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+
+      const badge = screen.getByTestId('session-count-badge');
+      expect(badge).toBeTruthy();
+      expect(badge.textContent).toContain('3');
+    });
+
+    it('does not show session count badge when only one session', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="My Workspace"
+          sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
+          sessionGraph={{
+            groups: [
+              {
+                role: 'implementation',
+                label: 'Implementation',
+                sessions: [
+                  {
+                    originSession: {
+                      id: 'session-1',
+                      name: 'Session 1',
+                      parentIds: [],
+                      depth: 0,
+                      role: 'implementation',
+                    },
+                    segmentIds: ['session-1'],
+                    effectiveId: 'session-1',
+                    name: 'Session 1',
+                    role: 'implementation',
+                    isMerge: false,
+                    children: [],
+                  },
+                ],
+              },
+            ],
+            totalCount: 1,
+            rootIds: ['session-1'],
+          }}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+
+      const badge = screen.queryByTestId('session-count-badge');
+      expect(badge).toBeFalsy();
+    });
+
+    it('does not show session count badge when no sessionGraph', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="My Workspace"
+          sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+
+      const badge = screen.queryByTestId('session-count-badge');
+      expect(badge).toBeFalsy();
     });
   });
 
