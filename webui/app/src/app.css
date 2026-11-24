@@ -1101,6 +1101,22 @@ select option {
     background-color: var(--brand-hover);
     border-color: var(--brand-hover);
   }
+  /* The one disabled primary (Go with no text, a dialog's Apply or Switch
+     model before a choice): a neutral fill with the muted label, no brand
+     tint, so it never reads as half-enabled. A primary that is busy (its
+     action in flight, `aria-busy`) keeps the brand fill, faded. */
+  .btn-primary:is(:disabled, [aria-disabled='true']) {
+    background-color: var(--surface-hover);
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
+    opacity: 1;
+  }
+  .btn-primary[aria-busy='true'] {
+    background-color: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: var(--text-inverse);
+    opacity: 0.7;
+  }
   .btn-secondary {
     background-color: transparent;
     border-color: var(--border-interactive);
