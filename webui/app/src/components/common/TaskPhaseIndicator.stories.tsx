@@ -34,7 +34,21 @@ export const Planning: Story = { args: { currentPhase: 'planning' } };
 export const Implementation: Story = { args: { currentPhase: 'implementation' } };
 export const Review: Story = { args: { currentPhase: 'review' } };
 export const Complete: Story = { args: { currentPhase: 'complete' } };
-export const Simple: Story = { args: { currentPhase: 'implementation', isSimple: true } };
+/** A simple (one-off) task shows no phase strip; beside a long-horizon task for contrast. */
+export const Simple: Story = {
+  render: () => (
+    <div class="space-y-3 text-[12px] text-secondary">
+      <div class="flex items-center gap-4">
+        <span class="w-44">Long-horizon task</span>
+        <TaskPhaseIndicator currentPhase="implementation" />
+      </div>
+      <div class="flex items-center gap-4">
+        <span class="w-44">Simple task (no phase strip)</span>
+        <TaskPhaseIndicator currentPhase="implementation" isSimple />
+      </div>
+    </div>
+  ),
+};
 
 /** All phases side by side for comparison. */
 export const AllPhases: Story = {
@@ -42,7 +56,7 @@ export const AllPhases: Story = {
     <div class="space-y-4">
       {(['research', 'planning', 'implementation', 'review', 'complete'] as const).map(phase => (
         <div class="flex items-center gap-4">
-          <span class="text-[10px] text-muted font-mono w-24">{phase}</span>
+          <span class="w-28 text-[12px] text-secondary">{phase}</span>
           <TaskPhaseIndicator currentPhase={phase} />
         </div>
       ))}

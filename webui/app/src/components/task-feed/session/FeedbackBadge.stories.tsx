@@ -36,12 +36,6 @@ export default {
   parameters: {
     layout: 'centered',
   },
-
-  globals: {
-    backgrounds: {
-      value: 'dark',
-    },
-  },
 } satisfies Meta<typeof FeedbackBadge>;
 
 type Story = StoryObj<typeof FeedbackBadge>;
@@ -52,7 +46,7 @@ type Story = StoryObj<typeof FeedbackBadge>;
 
 /**
  * Single pending feedback request.
- * Shows "Needs Follow-up" with pulse animation.
+ * Shows "Needs Follow-up".
  */
 export const Pending: Story = {
   args: {
@@ -62,7 +56,7 @@ export const Pending: Story = {
 
 /**
  * Multiple pending feedback requests.
- * Shows "3 pending" badge with pulse animation.
+ * Shows "3 pending" badge.
  */
 export const MultiplePending: Story = {
   args: {

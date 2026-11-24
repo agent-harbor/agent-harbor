@@ -18,6 +18,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { fireEvent, waitFor } from 'storybook/test';
+import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { Tooltip } from './Tooltip';
 
 // =============================================================================
@@ -59,7 +60,7 @@ type Story = StoryObj<typeof Tooltip>;
 export const Default: Story = {
   render: () => (
     <Tooltip content="This is a tooltip" delay={0}>
-      <button class="px-4 py-2 bg-gray-800 text-white rounded hover:bg-gray-700">Hover me</button>
+      <button class="btn btn-secondary">Hover me</button>
     </Tooltip>
   ),
 };
@@ -70,9 +71,7 @@ export const Default: Story = {
 export const PositionTop: Story = {
   render: () => (
     <Tooltip content="Tooltip above the element" position="top" delay={0}>
-      <button class="px-4 py-2 bg-cyan-500/20 text-cyan-400 border border-cyan-500/50 rounded hover:bg-cyan-500/30">
-        Position: Top
-      </button>
+      <button class="btn btn-secondary">Position: Top</button>
     </Tooltip>
   ),
 };
@@ -83,9 +82,7 @@ export const PositionTop: Story = {
 export const PositionBottom: Story = {
   render: () => (
     <Tooltip content="Tooltip below the element" position="bottom" delay={0}>
-      <button class="px-4 py-2 bg-cyan-500/20 text-cyan-400 border border-cyan-500/50 rounded hover:bg-cyan-500/30">
-        Position: Bottom
-      </button>
+      <button class="btn btn-secondary">Position: Bottom</button>
     </Tooltip>
   ),
 };
@@ -96,9 +93,7 @@ export const PositionBottom: Story = {
 export const PositionLeft: Story = {
   render: () => (
     <Tooltip content="Tooltip on the left" position="left" delay={0}>
-      <button class="px-4 py-2 bg-cyan-500/20 text-cyan-400 border border-cyan-500/50 rounded hover:bg-cyan-500/30">
-        Position: Left
-      </button>
+      <button class="btn btn-secondary">Position: Left</button>
     </Tooltip>
   ),
 };
@@ -109,9 +104,7 @@ export const PositionLeft: Story = {
 export const PositionRight: Story = {
   render: () => (
     <Tooltip content="Tooltip on the right" position="right" delay={0}>
-      <button class="px-4 py-2 bg-cyan-500/20 text-cyan-400 border border-cyan-500/50 rounded hover:bg-cyan-500/30">
-        Position: Right
-      </button>
+      <button class="btn btn-secondary">Position: Right</button>
     </Tooltip>
   ),
 };
@@ -122,9 +115,7 @@ export const PositionRight: Story = {
 export const PositionAuto: Story = {
   render: () => (
     <Tooltip content="Auto-positioned based on available space" position="auto" delay={0}>
-      <button class="px-4 py-2 bg-gray-800 text-white rounded hover:bg-gray-700">
-        Position: Auto
-      </button>
+      <button class="btn btn-secondary">Position: Auto</button>
     </Tooltip>
   ),
 };
@@ -137,7 +128,7 @@ export const CustomContent: Story = {
     <Tooltip
       content={
         <div class="space-y-1">
-          <div class="font-medium text-cyan-400">Output Details</div>
+          <div class="font-medium text-heading">Output Details</div>
           <div class="flex justify-between gap-4 text-xs">
             <span class="text-secondary">Bytes:</span>
             <span class="text-primary">1,234</span>
@@ -165,9 +156,7 @@ export const CustomContent: Story = {
 export const Disabled: Story = {
   render: () => (
     <Tooltip content="This tooltip is disabled" disabled delay={0}>
-      <button class="px-4 py-2 bg-gray-800 text-muted rounded cursor-not-allowed">
-        Disabled tooltip
-      </button>
+      <button class="btn btn-secondary">Disabled tooltip</button>
     </Tooltip>
   ),
 };
@@ -182,9 +171,7 @@ export const LongContent: Story = {
       maxWidth="200px"
       delay={0}
     >
-      <button class="px-4 py-2 bg-gray-800 text-white rounded hover:bg-gray-700">
-        Long content
-      </button>
+      <button class="btn btn-secondary">Long content</button>
     </Tooltip>
   ),
 };
@@ -199,7 +186,7 @@ export const NarrowWidth: Story = {
       maxWidth="120px"
       delay={0}
     >
-      <button class="px-4 py-2 bg-gray-800 text-white rounded hover:bg-gray-700">Narrow</button>
+      <button class="btn btn-secondary">Narrow</button>
     </Tooltip>
   ),
 };
@@ -210,9 +197,7 @@ export const NarrowWidth: Story = {
 export const WithDelay: Story = {
   render: () => (
     <Tooltip content="This appears after 200ms delay" delay={200}>
-      <button class="px-4 py-2 bg-gray-800 text-white rounded hover:bg-gray-700">
-        Standard delay (200ms)
-      </button>
+      <button class="btn btn-secondary">Standard delay (200ms)</button>
     </Tooltip>
   ),
 };
@@ -230,8 +215,8 @@ export const OnIconButton: Story = {
   },
   render: () => (
     <Tooltip content="Copy to clipboard" delay={0}>
-      <button class="p-2 text-secondary rounded hover:text-heading hover:bg-surface-hover">
-        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+      <button class={barIconButtonClass()} aria-label="Copy to clipboard">
+        <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path
             stroke-linecap="round"
             stroke-linejoin="round"
@@ -251,8 +236,8 @@ export const MultipleTooltips: Story = {
   render: () => (
     <div class="flex gap-4">
       <Tooltip content="First action" delay={0}>
-        <button class="p-2 bg-gray-800 text-secondary rounded hover:text-white">
-          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+        <button class={barIconButtonClass()} aria-label="First action">
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -263,8 +248,8 @@ export const MultipleTooltips: Story = {
         </button>
       </Tooltip>
       <Tooltip content="Second action" delay={0}>
-        <button class="p-2 bg-gray-800 text-secondary rounded hover:text-white">
-          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+        <button class={barIconButtonClass()} aria-label="Second action">
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -275,8 +260,8 @@ export const MultipleTooltips: Story = {
         </button>
       </Tooltip>
       <Tooltip content="Third action" delay={0}>
-        <button class="p-2 bg-gray-800 text-secondary rounded hover:text-white">
-          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+        <button class={barIconButtonClass()} aria-label="Third action">
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
               stroke-linejoin="round"

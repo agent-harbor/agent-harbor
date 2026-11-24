@@ -290,8 +290,53 @@ def test_run2_needs_the_preregistered_run1_export():
 
 def test_unknown_run_is_refused():
     e = make_export()
-    e["meta"]["run"] = 3
-    assert problems(e) == ["run 3 is not a pre-registered run"]
+    e["meta"]["run"] = 4
+    assert problems(e) == ["run 4 is not a pre-registered run"]
+
+
+# --------------------------------------------------------------------------
+# run 3 (preregistration/run3.md, VUC-C9): briefs with Expected questions
+# --------------------------------------------------------------------------
+
+def brief_md_expected(kind):
+    why = tpl.WhyNow("production_impact", "It fails now.", "100 failures per 10 minutes.") if kind == "urgent" else None
+    return tpl.render(tpl.Brief(
+        title="t", kind=kind, situation="Something happened.",
+        questions=[tpl.Question("Do it?", [tpl.Option("A", "yes"), tpl.Option("B", "no")], "A", "Because.")],
+        facts={"figures": ["1 figure"]}, not_known=["x"], why_now=why,
+        expected_questions=[tpl.ExpectedQuestion("How many figures are there?", "1 figure.")]))
+
+
+def make_run3(bad=()):
+    e = make_export(bad=bad)
+    e["meta"].update(run=3, prereg_sha256=cc.prereg_hashes(3))
+    for s in e["situations"]:
+        s["brief_markdown"] = brief_md_expected(s["kind"])
+    return resummarize(e)
+
+
+def test_run3_honest_export_passes_and_is_labelled():
+    e = make_run3(bad=["S01-Q1"])
+    assert problems(e) == []
+    assert ", run 3" in cc.markdown(e).splitlines()[0] and "Expected questions" in cc.markdown(e)
+
+
+def test_run3_is_bound_to_run3_md_the_run2_grader_and_the_writer_prompts():
+    assert cc.run_files(3)["grader_prompt"].name == "grader_run2.txt"
+    e = make_run3()
+    for name in ("run3", "grader_prompt", "writer_brief"):
+        bad = copy.deepcopy(e)
+        bad["meta"]["prereg_sha256"][name] = "0" * 64
+        assert any(f"file {name}" in p for p in problems(bad)), name
+
+
+def test_run3_briefs_must_have_expected_questions_and_earlier_ones_must_not():
+    e = make_run3()
+    e["situations"][0]["brief_markdown"] = brief_md(e["situations"][0]["kind"])
+    assert any("brief: sections" in p for p in problems(resummarize(e)))
+    e = make_export()
+    e["situations"][0]["brief_markdown"] = brief_md_expected(e["situations"][0]["kind"])
+    assert any("brief: sections" in p for p in problems(resummarize(e)))
 
 
 def test_committed_run1_export_still_checks_as_fail():

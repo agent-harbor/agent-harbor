@@ -4,14 +4,11 @@
  */
 
 import { Present } from '../common/Present';
-import {
-  LINES_ADDED_CLASS,
-  LINES_REMOVED_CLASS,
-  getStatusBadge,
-  type ModifiedFile,
-} from './file-types.js';
+import { getStatusBadge, type ModifiedFile } from './file-types.js';
+import { LineCounts } from './ModifiedFiles.js';
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView.js';
 import { DiffViewer } from './DiffViewer.js';
-import { For, Show, onCleanup, onMount } from 'solid-js';
+import { Show, onCleanup, onMount } from 'solid-js';
 
 export type FilePreviewState = {
   loading: boolean;
@@ -44,6 +41,13 @@ type FileDiffProps = {
   preview?: FilePreviewState;
 };
 
+/** 416 B, 12.4 KB, 3.1 MB. */
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export const FileDiff = (props: FileDiffProps) => {
   let root: HTMLDivElement | undefined;
   let requestedDiffPath: string | undefined;
@@ -53,6 +57,14 @@ export const FileDiff = (props: FileDiffProps) => {
     return currentFile.path.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
   };
   const badge = () => getStatusBadge(file().status);
+  /** The path's directory and file name: the directory truncates first. */
+  const pathParts = () => {
+    const path = file().path;
+    const slash = path.lastIndexOf('/');
+    return slash < 0
+      ? { dir: '', name: path }
+      : { dir: path.slice(0, slash), name: path.slice(slash + 1) };
+  };
   const handleLoadFullFile = () => props.onLoadFullFile?.(file());
   const requestDiff = (force = false) => {
     const currentFile = file();
@@ -89,58 +101,65 @@ export const FileDiff = (props: FileDiffProps) => {
         last:border-b-0
       `}
     >
-      {/* RSB-31/37: the status chip, the path (breaking at "/") and the line
-          counts on one line (the path wraps, never the counts); the actions
-          (Previous / Next as 24 px icon buttons) wrap under the path when the
-          panel is narrow, never over it. */}
-      <div class="sticky top-0 z-10 border-b border-bdr-subtle bg-surface-card px-3 py-2">
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5" data-testid="file-diff-header">
-          <div class="flex min-w-0 flex-[1_1_14rem] items-start gap-x-2">
-            <span class={`chip flex-none ${badge().chip}`} data-testid="file-diff-status">
-              {badge().label}
-            </span>
-            <h3
-              class="min-w-0 flex-1 break-words font-mono text-[13px] font-semibold leading-snug text-heading"
-              data-testid="file-diff-path"
-              title={file().path}
-            >
-              <For each={file().path.split('/')}>
-                {(segment, index) => (
-                  <>
-                    <Show when={index() > 0}>
-                      /<wbr />
-                    </Show>
-                    {segment}
-                  </>
-                )}
-              </For>
-            </h3>
-            <span class="flex-none whitespace-nowrap font-mono text-[11px] leading-[1.375rem] text-secondary">
-              {file().binary ? (
-                <span>binary</span>
-              ) : (
-                <>
-                  <span class={LINES_ADDED_CLASS}>+{file().linesAdded}</span>{' '}
-                  <span class={LINES_REMOVED_CLASS}>−{file().linesRemoved}</span>
-                </>
-              )}
-            </span>
-          </div>
-          <div class="ml-auto flex flex-none items-center gap-1" data-testid="file-diff-actions">
+      {/* RSB-31/57: one row at every width (<= 48 px): the status chip, the
+          path, the line counts and the actions. The path never wraps: its
+          directory truncates first (end ellipsis, dimmed), then the file
+          name; the full path is the tooltip. Below 26rem "Load Full File" is
+          an icon button. The actions are bordered small buttons (RSB-31). */}
+      <div class="@container sticky top-0 z-10 border-b border-bdr-subtle bg-surface-section px-3 py-1.5">
+        <div
+          class="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-2"
+          data-testid="file-diff-header"
+        >
+          <span class={`chip ${badge().chip}`} data-testid="file-diff-status">
+            {badge().label}
+          </span>
+          <h3
+            class="flex min-w-0 whitespace-nowrap font-mono text-[13px] font-semibold leading-6 text-heading"
+            data-testid="file-diff-path"
+            title={file().path}
+          >
+            <Show when={pathParts().dir}>
+              <span class="min-w-0 shrink-[1000] truncate font-normal text-secondary">
+                {pathParts().dir}/
+              </span>
+            </Show>
+            <span class="min-w-0 truncate">{pathParts().name}</span>
+          </h3>
+          <LineCounts file={file()} />
+          <div class="flex items-center gap-1" data-testid="file-diff-actions">
             <Show when={props.onLoadFullFile}>
               <button
                 type="button"
-                class="btn btn-ghost btn-sm whitespace-nowrap"
+                class="btn btn-secondary btn-sm whitespace-nowrap @max-[26rem]:w-6 @max-[26rem]:px-0"
                 disabled={preview()?.loading}
                 onClick={handleLoadFullFile}
+                aria-label={preview()?.loading ? 'Loading the full file' : 'Load Full File'}
+                title="Load the full file"
                 data-testid={`load-full-file-${anchorId()}`}
               >
-                {preview()?.loading ? 'Loading…' : 'Load Full File'}
+                <span class="@max-[26rem]:hidden">
+                  {preview()?.loading ? 'Loading…' : 'Load Full File'}
+                </span>
+                <svg
+                  class="hidden h-3.5 w-3.5 @max-[26rem]:block"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M8 4H4v4M16 4h4v4M8 20H4v-4M16 20h4v-4"
+                  />
+                </svg>
               </button>
             </Show>
             <button
               type="button"
-              class="btn btn-ghost btn-sm w-6 px-0"
+              class="btn btn-secondary btn-sm w-6 px-0"
               aria-label="Previous file"
               disabled={props.index === 0}
               onClick={() => props.onNavigate('prev', props.index)}
@@ -163,7 +182,7 @@ export const FileDiff = (props: FileDiffProps) => {
             </button>
             <button
               type="button"
-              class="btn btn-ghost btn-sm w-6 px-0"
+              class="btn btn-secondary btn-sm w-6 px-0"
               aria-label="Next file"
               disabled={props.index === props.totalFiles - 1}
               onClick={() => props.onNavigate('next', props.index)}
@@ -189,7 +208,7 @@ export const FileDiff = (props: FileDiffProps) => {
       </div>
 
       <div class="p-2">
-        <div class="overflow-x-auto rounded-md border border-bdr-subtle bg-surface-overlay">
+        <div class={`overflow-hidden rounded-md border ${SESSION_CARD_SURFACE}`}>
           <Show
             when={props.diffContent || !props.onLoadDiff}
             fallback={
@@ -240,21 +259,33 @@ export const FileDiff = (props: FileDiffProps) => {
               <Present when={!state().error && state().metadata}>
                 {metadata => (
                   <>
-                    <div class="mb-2 flex flex-wrap gap-x-4 gap-y-1 font-mono">
-                      <span data-testid="file-preview-content-type">
+                    {/* "Full file · text/typescript · 416 B · text": labelled, one muted line. */}
+                    <div class="mb-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted">
+                      <span class="font-semibold uppercase tracking-wide text-secondary">
+                        Full file
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span class="font-mono" data-testid="file-preview-content-type">
                         {metadata().contentType ?? 'application/octet-stream'}
                       </span>
-                      <span data-testid="file-preview-size">{metadata().sizeBytes ?? 0} bytes</span>
+                      <span aria-hidden="true">·</span>
+                      <span data-testid="file-preview-size">
+                        {formatBytes(metadata().sizeBytes ?? 0)}
+                      </span>
+                      <span aria-hidden="true">·</span>
                       <span data-testid="file-preview-kind">
                         {metadata().binary ? 'binary' : 'text'}
                       </span>
                       <Show when={state().contentRange}>
-                        <span data-testid="file-preview-range">{state().contentRange}</span>
+                        <span aria-hidden="true">·</span>
+                        <span class="font-mono" data-testid="file-preview-range">
+                          {state().contentRange}
+                        </span>
                       </Show>
                     </div>
                     <Show when={state().text !== undefined}>
                       <pre
-                        class="max-h-64 overflow-auto whitespace-pre-wrap rounded bg-surface-page p-2 font-mono text-xs text-heading"
+                        class="max-h-64 overflow-auto whitespace-pre-wrap rounded border border-bdr-subtle bg-surface-elevated p-2 font-mono text-xs text-heading"
                         data-testid="file-preview-text"
                       >
                         {state().text}
