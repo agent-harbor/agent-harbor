@@ -1620,6 +1620,30 @@
       Discard it (=git checkout -- repro.lock=) before pushing.
     - =~/ah/lu-m7= is a dead fork for a person to remove.
 
+    Step-3 note (added later on 2026-11-24 by lu-m7). Written, not landed,
+    awaiting agent-upgrades:
+    - =plan_agents_step= and =AgentPlan= in =crates/ah-cli/src/upgrade_cmd.rs=,
+      with the test =apply_plans_the_agent_step_from_the_policy_in_force=.
+      Under the policy in force (=--policy= for the run, else =[upgrades]=),
+      each pending session is =Ask=, =Kept= or =PolicyUnreadable=.
+    - The proposed route =POST /api/v1/upgrades/agents= in
+      =specs/REST-Service/API.md=, and the matching Live-Upgrades § CLI bullet.
+      Outcomes: =asked=, =current=, =unknown_agent=, =not_delivered=,
+      =already_upgrading= (from =UpgradeFrames::state=, lu-m6's item 8), with
+      =now_unavailable: runner_behind= and =agent_upgrade_state= after the
+      request. Authorization as for =sessions/{id}/stop= with
+      =require_tenant_session=. A 404 prints =not available on this daemon=.
+    - Both are on the local branch =lu-m7-step3= in =~/ah/lu-m7b/agent-harbor=,
+      which is never pushed before approval: anything pushed to =lu-m7= is
+      landed by the queue.
+    - The test has not run yet. =scratchpad test-both.sh= is queued for the
+      heavy-build lock. In one slot it runs the test against a stub (=Kept=
+      for every session, so it must fail), then against the fix.
+    - Still to write: =EagerUpgrades::request_now= (an mpsc + oneshot that
+      =run_eager_upgrades= selects on), the REST handler (an
+      =Option<Arc<dyn AgentUpgradeRequester>>= in =AppState=, =None= on the
+      hub), =apply= step (3) wiring, and the agent forms.
+
 ** LU-W1: Windows: the agent's ConPTY under a headless runner, the console as a follower
    :PROPERTIES:
    :status: planned
