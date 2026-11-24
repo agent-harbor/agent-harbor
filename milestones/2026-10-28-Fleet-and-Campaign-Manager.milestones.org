@@ -1828,6 +1828,15 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
 
+*** Manager Acts (fm-mgr task 2026-11-24)
+    Gaps found when the Manager (WebUI =/home=, =/c/:id=) is asked to act rather than answer. Tick an item only when its prompt text, code and test are all in.
+    - [ ] 1. HELD pending coordination with agent-upgrades (options A-D). Starting worker sessions: the prompts (=ah-lib/agents/Manager-Agent.md=, =manager/Conversation-Kickoff.md=) name the exact command, and it works with only the spawn env. BLOCKED: no spec names the command, and the session listener refuses =POST /api/v1/tasks=; see =issues/2026-11-24-a-manager-session-cannot-start-a-worker-and-no-spec-says-how.org=.
+    - [ ] 2. Label workers started from a conversation with =ah.conversation=<id>=.
+    - [ ] 3. (reserved)
+    - [X] 4. Dead commands out of the prompts: =ah session transcript= -> =ah session logs=, =ah session rewind= -> =ah session stop= / =ah session prompt=, =ah manager assign= and =ah agent monitor --scope= dropped; =crates/ah-cli/tests/manager_prompt_commands.rs= checks every =ah ...= in the Manager prompts against the clap tree. The specced-but-unbuilt commands are in =issues/2026-11-24-session-rewind-session-transcript-and-manager-assign-are-specced-but-unbuilt.org=.
+    - [X] 5. =ah agent status=, =ah session list= and =ah agent monitor= documented in =Manager-Agent.md= with real flags only (same test).
+    - [ ] 6. HELD (posture part) pending coordination with agent-upgrades (options A-D).
+
 ** FM18: WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router
    :PROPERTIES:
    :status: planned
