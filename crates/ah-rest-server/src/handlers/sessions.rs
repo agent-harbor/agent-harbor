@@ -7896,6 +7896,36 @@ pub(crate) async fn require_tenant_session_row(
     }
 }
 
+/// `session_id`'s row as the tenant's store holds it, with the activity its
+/// persisted wait state projects (`awaiting_input` among it), and none of its
+/// history: `None` when the tenant has no row for it (a legacy recording,
+/// another tenant's session). Its status is the row's, not reconciled with the
+/// recording or a live recorder as [`require_tenant_session`]'s is.
+///
+/// For a reader that polls a session's status (the `/watch` card facts,
+/// HHP-M2 F8), where a history rebuild per read cost one full decode of the
+/// recording every 2 s per open card.
+pub(crate) async fn tenant_session_row_view(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<Option<Session>> {
+    let Some(internal) = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mut session = internal.session;
+    crate::wait_state::copy_rows_into(state, std::iter::once(&mut session)).await;
+    Ok(Some(session))
+}
+
 /// `GET /api/v1/sessions/{id}/recording?format=ahr`: the session's
 /// `events.ahr`, byte for byte, for a client that converts it itself (an AHR
 /// import, Fleet-Session-Archive.md §5). `404` names the session when it is
