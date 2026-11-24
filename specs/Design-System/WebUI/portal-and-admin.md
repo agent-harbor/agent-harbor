@@ -12,16 +12,16 @@ Prefix `PORT`. Review groups: `secondary-pages`, `states-portal`,
 
 Surfaces (code checked 2026-11-21):
 
-| Surface                       | Code                                            | Routed at                                   | Storybook title                                                                  |
-| ----------------------------- | ----------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------- |
-| Portal shell                  | `routes/portal.tsx`, `lib/nav-registry.ts`      | `/portal/*`                                 | `Pages/Portal` (`pages-portal--*`)                                               |
-| API keys                      | `PortalApiKeysPageView` (`PortalApiKeyManager`) | `/portal/api-keys`                          | `Pages/Portal` (`api-keys`)                                                      |
-| Credentials & sessions        | `CredentialsManager`                            | `/portal/credentials`                       | `Components/Portal/CredentialsManager`                                           |
-| Fleet dashboard               | `components/admin/FleetDashboard`               | not routed                                  | `Admin/FleetDashboard`                                                           |
-| Admin shell                   | `routes/admin.tsx` (hosted only)                | `/admin/*`                                  | `Pages/Admin` (`pages-admin--*`)                                                 |
-| Marketplace (OSS framework)   | `MarketplaceFramework`                          | `/marketplace` (tab), `/portal/marketplace` | `Components/Marketplace/MarketplaceFramework`                                    |
-| Department connectors         | `DepartmentConnectors`, `ConnectorProposalCard` | `/marketplace` (tab)                        | `Components/Marketplace/DepartmentConnectors`                                    |
-| Hosted portal and admin pages | `platform/src/*`                                | hosted                                      | `Platform/Portal/*`, `Platform/Admin/*`, `Platform/Settings/*` (consistency set) |
+| Surface                       | Code                                                                    | Routed at                                   | Storybook title                                                                                                                  |
+| ----------------------------- | ----------------------------------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Portal shell                  | `routes/portal.tsx`, `lib/nav-registry.ts`                              | `/portal/*`                                 | `Pages/Portal` (`pages-portal--*`)                                                                                               |
+| API keys                      | `PortalApiKeysPageView` (`PortalApiKeyManager`)                         | `/portal/api-keys`                          | `Pages/Portal` (`api-keys`)                                                                                                      |
+| Credentials & sessions        | `CredentialsPageView` (`pages/credentials/`, `CredentialsManager`)      | `/portal/credentials`                       | `Pages/Credentials` (`pages-credentials--*`); `Components/Portal/CredentialsManager`                                             |
+| Fleet dashboard               | `components/admin/FleetDashboard`                                       | not routed                                  | `Admin/FleetDashboard`                                                                                                           |
+| Admin shell                   | `routes/admin.tsx` (hosted only)                                        | `/admin/*`                                  | `Pages/Admin` (`pages-admin--*`)                                                                                                 |
+| Marketplace (OSS framework)   | `MarketplaceFramework`                                                  | `/marketplace` (tab), `/portal/marketplace` | `Components/Marketplace/MarketplaceFramework`                                                                                    |
+| Department connectors         | `DepartmentConnectors`, `ConnectorProposalCard`                         | `/marketplace` (tab)                        | `Components/Marketplace/DepartmentConnectors`                                                                                    |
+| Hosted portal and admin pages | `pages/portal/*PageView`, `pages/admin/*PageView` over `platform/src/*` | hosted                                      | `Pages/Portal`, `Pages/Admin` (over stand-ins); `Platform/Portal/*`, `Platform/Admin/*`, `Platform/Settings/*` (consistency set) |
 
 **Electron/Tray Icon** (`Electron/Tray Icon`, 16 stories) is the desktop
 tray/menu-bar glyph, not a WebUI page: out of scope for this brief and the
@@ -162,7 +162,13 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   error banner with dismiss (SET-8). The spec's per-key plan, rate limit and
   7-day usage columns are not built (audit only).
 
-### 2.3 Credentials & sessions (`Components/Portal/CredentialsManager`)
+### 2.3 Credentials & sessions (`Pages/Credentials`, `Components/Portal/CredentialsManager`)
+
+The page is `CredentialsPageView` over `createCredentialsPageVM`
+(`pages/credentials/`); its stories (`Default`, `Empty`, `SignInRequired`,
+`AddAccount`) run in the portal frame over the stand-in daemon
+(`stand-ins/credentials.ts`), whose credentials the component stories show
+too.
 
 - **PORT-20 Header.** Title "Credentials & sessions" (sans, per SET-2 level
   of a section) and description; the view tabs Credentials / 2FA Factors /

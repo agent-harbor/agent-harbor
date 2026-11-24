@@ -20,6 +20,7 @@ import * as admin from '../pages/Admin.stories';
 import * as login from '../auth/LoginPage.stories';
 import * as resetPassword from '../auth/ResetPasswordPage.stories';
 import * as signup from '../auth/SignupPage.stories';
+import * as credentials from '../pages/Credentials.stories';
 import * as dataSourceAudit from '../pages/DataSourceAudit.stories';
 import * as marketplace from '../pages/Marketplace.stories';
 import * as onboarding from '../pages/Onboarding.stories';
@@ -43,6 +44,7 @@ interface StoryLike {
 /** Each story file and a test id its page always draws. */
 const files: [string, Record<string, unknown>, string][] = [
   ['account limits', accountLimits, '[data-testid="account-limits-page"]'],
+  ['credentials', credentials, '[data-testid="add-account-button"]'],
   // The admin layout's section tabs frame every admin page.
   ['admin', admin, '[data-testid="app-shell-page"] h1, [data-testid="app-shell-page"] h2'],
   [

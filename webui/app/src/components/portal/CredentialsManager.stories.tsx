@@ -13,78 +13,19 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import type {
-  CredentialHealthView,
-  CredentialFactorView,
-  CredentialBrowserSessionView,
-} from '@agent-harbor/rest-client';
+import {
+  STAND_IN_BROWSER_SESSIONS,
+  STAND_IN_CLAUDE_SHARED,
+  STAND_IN_CODEX_ROTATING,
+  STAND_IN_FACTORS,
+} from '~/stand-ins/credentials';
 import { CredentialsManager } from './CredentialsManager';
 
-// =============================================================================
-// Fixtures
-// =============================================================================
-
-const soon = new Date(Date.now() + 20 * 60 * 1000).toISOString();
-const later = new Date(Date.now() + 200 * 24 * 3600 * 1000).toISOString();
-
-const claudeShared: CredentialHealthView = {
-  id: 'cred-claude-shared',
-  account: 'work@anthropic.com',
-  agent: 'claude',
-  kind: 'long-lived-issued-token',
-  shared: true,
-  executors: [
-    {
-      executor: null,
-      urgency: 'none',
-      health: 'healthy',
-      expires_at: later,
-      last_refresh: new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString(),
-      mint_count: 4,
-      reactive_unauthorized: false,
-    },
-  ],
-};
-
-const codexRotating: CredentialHealthView = {
-  id: 'cred-codex-rotating',
-  account: 'personal',
-  agent: 'codex',
-  kind: 'rotating-token',
-  shared: false,
-  executors: [
-    {
-      executor: 'laptop-01',
-      urgency: 'expiry-re-login',
-      health: 'healthy',
-      expires_at: soon,
-      mint_count: 3,
-      reactive_unauthorized: false,
-    },
-    {
-      executor: 'ci-runner',
-      urgency: 'reactive-invalidation',
-      health: 'needs-attention',
-      expires_at: later,
-      mint_count: 2,
-      reactive_unauthorized: true,
-    },
-  ],
-};
-
-const factorsByCredential: Record<string, CredentialFactorView[]> = {
-  'cred-claude-shared': [
-    { id: 'factor-1', kind: 'totp', autonomy: 'stored-factors', created_at: later },
-  ],
-};
-
-const browserSessionsByCredential: Record<string, CredentialBrowserSessionView | null> = {
-  'cred-codex-rotating': {
-    origins: ['https://chatgpt.com'],
-    migratability: 'migratable',
-    cookie_count: 7,
-  },
-};
+// The fixtures are the Credentials page stand-in's (`stand-ins/credentials.ts`).
+const claudeShared = STAND_IN_CLAUDE_SHARED;
+const codexRotating = STAND_IN_CODEX_ROTATING;
+const factorsByCredential = STAND_IN_FACTORS;
+const browserSessionsByCredential = STAND_IN_BROWSER_SESSIONS;
 
 // =============================================================================
 // Meta

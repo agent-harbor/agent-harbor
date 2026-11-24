@@ -527,7 +527,7 @@ What exists today, verified on `agents` @ `c7326da697`:
     (`DefaultServerDependencies::build` in `dependencies.rs`). AL7 replaced
     it with the registry-backed provider, closing
     `issues/2026-10-21-the-production-credentials-rest-api-serves-an-always-empty-in-memory-provider.org`.
-  - The WebUI Credentials page (`webui/app/src/routes/portal/credentials.tsx`,
+  - The WebUI Credentials page (`webui/app/src/pages/credentials/`,
     `CredentialsManager.tsx`, `webui/shared/src/viewmodel/credentials-vm.ts`)
     shows urgency, expiry and last refresh. Its "reset" is the M11
     _use-a-reset_ action, not a window reset time.

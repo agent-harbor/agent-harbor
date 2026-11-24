@@ -603,7 +603,8 @@ yet" 400 that `cli_login` and `browser_session` still answer.
 
 ## WebUI
 
-`webui/app/src/routes/portal/credentials.tsx` and `CredentialsManager.tsx`:
+`webui/app/src/pages/credentials/` (the page View and ViewModel behind
+`routes/portal/credentials.tsx`) and `CredentialsManager.tsx`:
 
 - The provider picker is driven by a providers listing, not the hard-coded
   chatgpt/claude/gemini/cursor/grok list, so Kimi, Z.ai and MiniMax appear.

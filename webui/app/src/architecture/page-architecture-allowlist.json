@@ -1,7 +1,5 @@
 {
-  "route": [
-    "routes/portal/credentials.tsx"
-  ],
+  "route": [],
   "view": [],
   "vm": [],
   "story": [],

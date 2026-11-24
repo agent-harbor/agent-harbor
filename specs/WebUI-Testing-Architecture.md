@@ -901,10 +901,11 @@ own page or layout components.
   frame (`stories/app-page-frame.tsx`) or a page View. The rules ship with an allowlist of the files that
   violate them today (55 page routes and 8 page stories on 2026-11-05, the
   task details page and the dashboard among them; 50 routes and 6 page
-  stories on 2026-11-24, no page View or ViewModel); a second test fails when the allowlist grows
-  or names a file that no longer violates, so it only shrinks. Each page's
-  extraction removes its own entry; pages outside the task details page and the
-  dashboard migrate under their owners. A deliberately violating fixture proves
+  stories on 2026-11-24, no page View or ViewModel; empty since 2026-11-24:
+  every route renders a page View and every page story a production page
+  View); a second test fails when the allowlist grows or names a file that
+  no longer violates, so it only shrinks, and with it empty any new
+  violation fails. A new page starts as a page View over a page ViewModel. A deliberately violating fixture proves
   each rule can fail.
 - _Observed:_ the test itself, including one failing fixture per rule.
 
