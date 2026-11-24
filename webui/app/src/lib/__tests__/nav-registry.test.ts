@@ -169,7 +169,8 @@ describe('getAdminNavSections', () => {
     expect(itemNames).toContain('Dashboard');
     expect(itemNames).toContain('Tenants');
     expect(itemNames).toContain('Audit Logs');
-    expect(itemNames).toContain('Settings');
+    // No admin Settings page: its form saved nothing (portal-and-admin PORT-5b).
+    expect(itemNames).not.toContain('Settings');
   });
 
   it('includes Platform section when billing is true', () => {

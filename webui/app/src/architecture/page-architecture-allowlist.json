@@ -1,21 +1,5 @@
 {
-  "route": [
-    "routes/admin/settings.tsx",
-    "routes/auth/callback.tsx",
-    "routes/auth/passkey.tsx",
-    "routes/auth/password.tsx",
-    "routes/portal/account-limits.tsx",
-    "routes/portal/billing.tsx",
-    "routes/portal/credentials.tsx",
-    "routes/portal/executors.tsx",
-    "routes/portal/marketplace.tsx",
-    "routes/portal/org-config.tsx",
-    "routes/portal/settings.tsx",
-    "routes/portal/subscription.tsx",
-    "routes/portal/team-management.tsx",
-    "routes/portal/team.tsx",
-    "routes/portal/usage.tsx"
-  ],
+  "route": [],
   "view": [],
   "vm": [],
   "story": [],

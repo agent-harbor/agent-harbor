@@ -10,16 +10,16 @@ Prefix `AUTH`. Review groups: `secondary-pages`, `states-auth`, `themes`,
 
 Surfaces (code checked 2026-11-21):
 
-| Surface                                | Route / component                                                               | Storybook title                                |
-| -------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------- |
-| Password sign-in                       | `/auth/password`, `PasswordSignInView` (`webui/shared/src/components/sign-in/`) | `Sign In/Password`                             |
-| Passkey sign-in                        | `/auth/passkey`, `PasskeySignInView`                                            | `Sign In/Password` (`passkey-page*` stories)   |
-| Device verification                    | `/auth/device`, `DeviceVerificationPageView` (`pages/auth/`)                    | `Pages/Auth/DeviceVerification`                |
-| Invitation accept                      | `/auth/invite/:token`, `InviteAcceptPageView` (`pages/auth/`)                   | `Pages/Auth/InviteAccept`                      |
-| Email verification                     | `/auth/verify-email`, `VerifyEmailPageView` (`pages/auth/`)                     | `Pages/Auth/VerifyEmail`                       |
-| Platform gate                          | `PlatformOnly` → `UpgradeCTA`                                                   | `Platform/PlatformOnly`, `Platform/UpgradeCTA` |
-| Not available / forbidden              | `HostedOnlyRoute` → `HostedRouteUnavailable` ("Not available on this server")   | none                                           |
-| Hosted platform auth (consistency set) | `platform/src/auth/*`                                                           | `Platform/Auth/*`                              |
+| Surface                                | Route / component                                                                                                                | Storybook title                                                                        |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Password sign-in                       | `/auth/password`, `PasswordSignInPageView` (`pages/sign-in/`) over `PasswordSignInView` (`webui/shared/src/components/sign-in/`) | `Pages/Sign In` (`password*`); the view's states: `Sign In/Password`                   |
+| Passkey sign-in                        | `/auth/passkey`, `PasskeySignInPageView` (`pages/sign-in/`) over `PasskeySignInView`                                             | `Pages/Sign In` (`passkey*`); the view's states: `Sign In/Password` (`passkey-page*`)  |
+| Device verification                    | `/auth/device`, `DeviceVerificationPageView` (`pages/auth/`)                                                                     | `Pages/Auth/DeviceVerification`                                                        |
+| Invitation accept                      | `/auth/invite/:token`, `InviteAcceptPageView` (`pages/auth/`)                                                                    | `Pages/Auth/InviteAccept`                                                              |
+| Email verification                     | `/auth/verify-email`, `VerifyEmailPageView` (`pages/auth/`)                                                                      | `Pages/Auth/VerifyEmail`                                                               |
+| Platform gate                          | `PlatformOnly` → `UpgradeCTA`                                                                                                    | `Platform/PlatformOnly`, `Platform/UpgradeCTA`                                         |
+| Not available / forbidden              | `HostedOnlyRoute` → `HostedRouteUnavailable` ("Not available on this server")                                                    | none                                                                                   |
+| Hosted platform auth (consistency set) | `/auth/login`, `/auth/signup`, `/auth/reset-password`: `AuthFormPageView` (`pages/auth/`) over `platform/src/auth/*`             | `Pages/Auth/Login`, `Pages/Auth/Signup`, `Pages/Auth/ResetPassword`; `Platform/Auth/*` |
 
 There is **no Forbidden page**: a `403` on `/admin/*` or `/portal/*` in a
 non-hosted deployment renders `HostedRouteUnavailable`; a hosted `403` has no

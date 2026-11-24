@@ -1,4 +1,4 @@
-<!-- cspell:words topbar hte cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps -->
+<!-- cspell:words topbar hte cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps harmburger -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Top bar — design brief (prefix `TOP`)
@@ -93,11 +93,14 @@ conversation and the new-conversation page show only the "every page" slots
   from the hamburger menu." The gaps are measured between what is
   **visible**: from the left toggle's pressed fill (its state whenever the
   left sidebar is shown; its glyph when it is not) to the menu's glyph, and
-  from the menu's glyph to the workspace crumb's ▾ (TOP-65). Both are
-  **14 px** at every width (± 1 px). The menu is the bar's 28 px icon button
+  from the menu's glyph to the workspace crumb's ▾ (TOP-65). Then, the
+  operator, 2026-11-24 (verbatim): "slightly increase the distances between
+  the sidebar button, the harmburger menu and the workspace picker
+  chevron." Both are **18 px** at every width (equal within 1 px, each
+  17–20 px). The menu is the bar's 28 px icon button
   (TOP-7), its glyph 6 px inside its box like the toggles'; the spacing
-  tokens `topbar-toggle` (6 px, between the toggle's and the menu's boxes)
-  and `topbar-leading` (2 px, between the menu's box and the crumb) and the
+  tokens `topbar-toggle` (10 px, between the toggle's and the menu's boxes)
+  and `topbar-leading` (6 px, between the menu's box and the crumb) and the
   crumb's 2 px of padding before its ▾ make the two visible gaps equal once
   the glyphs' own insets (about 2 px in a 16 px icon, 2.25 px in the 12 px ▾)
   are counted. With the left sidebar hidden the first gap is measured from
@@ -105,8 +108,11 @@ conversation and the new-conversation page show only the "every page" slots
   applies the tokens to its `left` and `crumbs` slots, so every page with
   its own top bar (task, home, conversation, workspace index) and every page
   in the shell's `Navbar` gets them; the window-controls inset (TOP-57)
-  only moves where the toggle starts. The `TopBarSpacing` story measures the
-  glyphs' and the fill's drawn boxes, not the buttons'.
+  only moves where the toggle starts. The `TopBarSpacing` story renders the
+  shell's own bar (`AppShellView` in the story frame) at two widths and
+  under each OS's window controls, and measures the glyphs' and the fill's
+  drawn boxes, not the buttons', and fails when the two differ by more
+  than 1 px or either leaves 17–20 px.
 - **TOP-4** Every control's vertical centre is on the row's axis (± 0.5 px);
   icon glyphs are 16 px in 28 px buttons and 14 px in 24 px crumb buttons;
   stroke width 2 px everywhere in the bar (the priority chevrons may be

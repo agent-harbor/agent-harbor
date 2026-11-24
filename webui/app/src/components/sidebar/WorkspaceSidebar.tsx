@@ -27,7 +27,11 @@ import { For, Match, Show, Switch, createSignal, onCleanup, onMount, type JSX } 
 
 import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
 import { FleetDialog } from '../fleet-pulse/FleetDialog';
-import { FleetPulseStrip, NewConversationButton } from '../fleet-pulse/FleetPulseStrip';
+import {
+  FleetPulseStrip,
+  NewConversationButton,
+  TOP_ROW_HEIGHT,
+} from '../fleet-pulse/FleetPulseStrip';
 import { StepUpPrompt } from '../data-access/StepUpPrompt';
 import { LiveSessionCard } from '../task-feed/session/LiveSessionCard';
 import {
@@ -920,7 +924,10 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               presentation): the fleet pulse strip, then + New at the right.
               The row is the strip's container, so its cells follow the
               sidebar's width. */}
-          <div class="@container/pulse flex items-stretch gap-pulse" data-testid="sidebar-top-row">
+          <div
+            class={`@container/pulse flex ${TOP_ROW_HEIGHT} items-stretch gap-pulse`}
+            data-testid="sidebar-top-row"
+          >
             <Show when={vm.fleet}>
               {fleet => (
                 <>
