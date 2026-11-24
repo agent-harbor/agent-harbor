@@ -44,9 +44,9 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
     props.open
       ? barIconToneClass(true)
       : hasBlocked()
-        ? `${BAR_ICON_TONE_CLASS} text-amber-400 hover:bg-amber-500/10`
+        ? `${BAR_ICON_TONE_CLASS} text-status-waiting hover:bg-status-waiting-bg`
         : totalCount() > 0
-          ? `${BAR_ICON_TONE_CLASS} text-cyan-400 hover:bg-cyan-500/10`
+          ? `${BAR_ICON_TONE_CLASS} text-brand hover:bg-brand-subtle`
           : barIconToneClass();
   const title = () =>
     totalCount() > 0
@@ -69,7 +69,7 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
     </svg>
   );
   const countClass = () =>
-    `rounded-full font-bold text-surface-page ${hasBlocked() ? 'bg-amber-400/85' : 'bg-cyan-500/85'}`;
+    `rounded-full font-bold text-surface-page ${hasBlocked() ? 'bg-status-waiting-text' : 'bg-brand'}`;
 
   return (
     <div class="flex items-center gap-1" data-testid="input-required-indicator">

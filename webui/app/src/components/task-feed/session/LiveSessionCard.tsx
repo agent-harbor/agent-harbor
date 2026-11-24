@@ -366,7 +366,7 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
 
               <Show when={dialog().error}>
                 {message => (
-                  <p class="rounded-md border border-status-error/40 bg-status-error/10 px-2 py-1.5 text-xs text-status-error">
+                  <p class="rounded-md border border-status-error/40 bg-status-error-bg px-2 py-1.5 text-xs text-status-error-text">
                     {message()}
                   </p>
                 )}
