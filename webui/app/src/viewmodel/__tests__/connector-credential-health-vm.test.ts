@@ -23,6 +23,8 @@ import {
   DOCUSIGN_NEEDS_SETUP,
   HUBSPOT_EXPIRED,
   STRIPE_CONNECTED,
+  STRIPE_FROM_AN_OLDER_SERVER,
+  STRIPE_WRITE_KEY_MISSING,
 } from '~/test/fixtures/department-connectors';
 
 function badgeOf(status: ExtensionCredentialStatusResponse): string | undefined {
@@ -40,6 +42,7 @@ describe('credentialHealth', () => {
           ...HUBSPOT_EXPIRED.credentials[0]!,
           oauth: { expiresAt: 4102444800, expired: false, refreshTokenStored: false },
         },
+        HUBSPOT_EXPIRED.credentials[1]!,
       ],
     };
     expect(badgeOf(unexpired)).toBe('Connected');
@@ -90,6 +93,66 @@ describe('credentialHealth', () => {
     ).toBe('Needs Setup');
   });
 
+  it('is Needs Setup for a missing executor credential, the session one sealed', () => {
+    expect(badgeOf(STRIPE_WRITE_KEY_MISSING)).toBe('Needs Setup');
+    const health = credentialHealth(STRIPE_WRITE_KEY_MISSING);
+    expect(
+      health.kind === 'badge' && health.credentials.map(row => [row.name, row.role, row.problem]),
+    ).toEqual([
+      ['stripe-restricted-key', 'session', undefined],
+      ['stripe-write-key', 'executor', 'not sealed in the vault'],
+    ]);
+    // An expired executor token is Token Expired, as a session one is.
+    const expiredWrite: ExtensionCredentialStatusResponse = {
+      ...HUBSPOT_EXPIRED,
+      credentials: [
+        {
+          ...HUBSPOT_EXPIRED.credentials[0]!,
+          oauth: { expiresAt: 4102444800, expired: false, refreshTokenStored: true },
+        },
+        {
+          ...HUBSPOT_EXPIRED.credentials[1]!,
+          oauth: { expiresAt: 1, expired: true, refreshTokenStored: true },
+        },
+      ],
+    };
+    expect(badgeOf(expiredWrite)).toBe('Token Expired');
+  });
+
+  it('gives QuickBooks, whose only credential is the executor’s, a badge: Needs Setup unsealed', () => {
+    const quickbooks = credentialHealth(CREDENTIAL_STATUSES['quickbooks-accounting']!);
+    expect(quickbooks.kind).toBe('badge');
+    expect(quickbooks.kind === 'badge' && quickbooks.badge).toBe('Needs Setup');
+    expect(quickbooks.kind === 'badge' && quickbooks.credentials[0]).toMatchObject({
+      name: 'qbo-write-oauth',
+      role: 'executor',
+      state: 'missing',
+    });
+    const sealed = credentialHealth({
+      name: 'quickbooks-accounting',
+      vault: 'readable',
+      credentials: [
+        {
+          name: 'qbo-write-oauth',
+          role: 'executor',
+          kind: 'oauth_subscription',
+          state: 'sealed',
+          service: 'quickbooks',
+          oauth: { expiresAt: 4102444800, expired: false, refreshTokenStored: true },
+          intersectedHosts: ['quickbooks.api.intuit.com'],
+        },
+      ],
+    });
+    expect(sealed.kind === 'badge' && sealed.badge).toBe('Connected');
+  });
+
+  it('reads an entry without a role (a server from before it) as a session credential', () => {
+    const health = credentialHealth(STRIPE_FROM_AN_OLDER_SERVER);
+    expect(health.kind === 'badge' && health.badge).toBe('Connected');
+    expect(health.kind === 'badge' && health.credentials[0]!.role).toBe('session');
+    expect(credentialRow({ name: 'x', kind: 'api_key', state: 'missing' }).role).toBe('session');
+  });
+
   it('shows no badge with no declared credential or an unreadable vault', () => {
     expect(credentialHealth(CREDENTIAL_STATUSES['mercury-brex-treasury']!)).toEqual({
       kind: 'none-declared',
@@ -111,6 +174,7 @@ describe('credentialRow', () => {
   it('lists the service, the expiry as an instant, the hosts and what is wrong', () => {
     expect(credentialRow(HUBSPOT_EXPIRED.credentials[0]!)).toEqual({
       name: 'hubspot-oauth',
+      role: 'session',
       kind: 'oauth_subscription',
       state: 'sealed',
       service: 'hubspot',

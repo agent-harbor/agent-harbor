@@ -158,7 +158,7 @@ function sumInbox(nodes: SessionNode[]): number {
 }
 
 /** The latest `lastActivityAt` of a forest ('' when none is known). */
-function latestActivity(nodes: SessionNode[]): string {
+export function latestActivity(nodes: SessionNode[]): string {
   return nodes.reduce((latest, s) => {
     const own = s.lastActivityAt ?? '';
     const below = latestActivity(s.children);

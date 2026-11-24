@@ -7,6 +7,8 @@
  * REST API.
  */
 
+import type { Workspace } from '@agent-harbor/rest-client';
+
 import { apiClient } from './api';
 import { createWorkspaceAndApplyTemplate } from '../viewmodel/workspace-template-submit';
 import type {
@@ -28,8 +30,17 @@ export const loadWorkspaceTemplates: LoadTemplates = () => apiClient.listWorkspa
 export const submitWorkspaceTemplate: SubmitWorkspaceTemplate = request =>
   createWorkspaceAndApplyTemplate(apiClient, request);
 
+/**
+ * A row's counts: `GET /api/v1/workspaces/{id}/index` (specs/Workspace-Index.md).
+ * A server that does not host the checkout answers `409`, and one without the
+ * route `404`; either rejects, and the row shows no counters (WSIX-AREQ2).
+ */
+export const loadWorkspaceIndexSummary = (workspace: Workspace) =>
+  apiClient.getWorkspaceIndex(workspace.id);
+
 export function createLiveWorkspaceSwitcherServices(): WorkspaceSwitcherServices {
   return {
     templatePicker: { loadTemplates: loadWorkspaceTemplates, onSubmit: submitWorkspaceTemplate },
+    loadIndexSummary: loadWorkspaceIndexSummary,
   };
 }

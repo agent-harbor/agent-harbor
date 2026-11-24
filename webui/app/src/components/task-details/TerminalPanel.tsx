@@ -41,6 +41,16 @@
  * prediction before it is written, so the agent's bytes stay the record of the
  * screen. It is on by default and toggled per viewer; the choice is kept in
  * this browser only. Recordings, read-only and observer views never predict.
+ *
+ * The view opens on the latest state, never as an animation (TDP-AREQ7,
+ * operator amendment 2026-11-21): the backlog — the `/pty` replay, or what the
+ * socket sends first — is written into the terminal while it is hidden, and
+ * the latest keyframe with the output after it (`loadLatest`) is painted over
+ * it, read-only, at once. Once the terminal has caught up to that painting
+ * (by PTY byte offset) or the stream ended, the painting goes and the real,
+ * interactive terminal shows: the same size, the same screen. Without
+ * keyframes the terminal shows once the backlog has drained. The history is
+ * reached through the timeline's scrub, never replayed in front of the viewer.
  */
 
 import { Present } from '../../lib/Present';
@@ -58,6 +68,10 @@ import {
 import { isServer } from 'solid-js/web';
 
 import type { LinkSpan, LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
+import {
+  momentEndOffset,
+  type TerminalAtMoment,
+} from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import { createViewerReporter } from '@agent-harbor/webui-shared/lib/terminal-viewer';
 import type {
   BufferLike,
@@ -73,13 +87,16 @@ import {
   type LocalEchoCursor,
 } from '@agent-harbor/webui-shared/lib/terminal-local-echo';
 
+import { createCatchUpGate, type CatchUpGate } from '../../lib/terminal-catch-up';
 import { TERMINAL_FONT_PX, viewerGridForPane } from '../../lib/terminal-layout';
+import { followTerminalTheme, terminalThemeColors } from '../../lib/terminal-theme';
 import {
   describeTerminalLink,
   type ResolvedTerminalLink,
   type TerminalLinkResolver,
 } from '../../lib/terminal-smart-links';
 import { TerminalLinksMenu, type TerminalLinksMenuItem } from './TerminalLinksMenu';
+import { TerminalSeekPreview } from './TerminalSeekPreview';
 
 // NOTE: `@xterm/xterm` is a CommonJS package and must never be evaluated
 // during SSR (a top-level named import breaks the SSR module runner). It is
@@ -139,6 +156,8 @@ interface TerminalInstance {
   rows?: number;
   /** Visible columns; present on real xterm. */
   cols?: number;
+  /** Live options (the theme follows the page's); present on real xterm. */
+  options?: { theme?: Record<string, string>; cursorInactiveStyle?: string };
 }
 
 /** Minimal `EventSource` surface for the recorded-terminal playback. */
@@ -229,7 +248,30 @@ export interface TerminalPanelProps {
   onWarmSession?: (sessionId: string) => void;
   /** Open a URL; a new tab without opener or referrer by default. */
   onOpenUrl?: (url: string) => void;
+  /**
+   * The terminal's latest state (the keyframe client at the latest moment):
+   * painted at once while the backlog is written hidden underneath. Undefined
+   * when the recording has no output; a rejection (no keyframes, an old
+   * server) shows the terminal once the backlog has drained.
+   */
+  loadLatest?: () => Promise<TerminalAtMoment | undefined>;
 }
+
+/**
+ * The line a recording's playback ends with. The cursor is hidden after it:
+ * nobody types into a recording (VIEW-6).
+ */
+const END_OF_RECORDING = '\r\n\x1b[2m[end of recording]\x1b[0m\r\n\x1b[?25l';
+
+/** The strip's tones: neutral (ended), warning (watch only), error (disconnected). */
+const STRIP_TONE = {
+  neutral: 'border border-bdr bg-surface-inset text-secondary',
+  warning: 'border border-status-warning/40 bg-status-warning-bg text-status-warning-text',
+  error: 'border border-status-error/40 bg-status-error-bg text-status-error-text',
+} as const;
+
+/** How long the "Session is N × M" note stays after the grid or the pane changes. */
+const SIZE_NOTE_MS = 3000;
 
 /** The chord that opens the link list (TLINK-AREQ5): Ctrl+Shift+L. */
 export function isLinkListChord(event: KeyboardEvent): boolean {
@@ -343,6 +385,7 @@ function playRecording(
   onGrid: ((grid: TerminalGridSize) => void) | undefined,
   createEventSource?: (url: string) => RecordingEventSource,
   onEmpty?: () => void,
+  gate?: CatchUpGate,
 ): () => void {
   let source: RecordingEventSource | null = null;
   if (createEventSource) {
@@ -352,6 +395,27 @@ function playRecording(
   }
   let ended = false;
   let painted = false;
+  // The backlog arrives in many frames; it is written in large batches, one
+  // per task, rather than frame by frame.
+  let batch: Uint8Array[] = [];
+  let batchBytes = 0;
+  let batchQueued = false;
+  const flush = () => {
+    batchQueued = false;
+    if (batch.length === 0 || ended) return;
+    const bytes = batch.length === 1 ? batch[0]! : new Uint8Array(batchBytes);
+    if (batch.length > 1) {
+      let at = 0;
+      for (const chunk of batch) {
+        bytes.set(chunk, at);
+        at += chunk.length;
+      }
+    }
+    batch = [];
+    batchBytes = 0;
+    anchorTracker.feed(bytes, (segment, done) => term.write(segment, done));
+    gate?.wrote(bytes.length);
+  };
   source?.addEventListener('pty', event => {
     let frame: Record<string, unknown>;
     try {
@@ -361,10 +425,15 @@ function playRecording(
     }
     if (frame['type'] === 'terminal' && typeof frame['data'] === 'string') {
       if (frame['data'].length > 0) painted = true;
-      anchorTracker.feed(base64ToBytes(frame['data']), (segment, done) =>
-        term.write(segment, done),
-      );
+      const bytes = base64ToBytes(frame['data']);
+      batch.push(bytes);
+      batchBytes += bytes.length;
+      if (!batchQueued) {
+        batchQueued = true;
+        queueMicrotask(flush);
+      }
     } else if (frame['type'] === 'terminal_resize') {
+      flush();
       const nextCols = Number(frame['cols']);
       const nextRows = Number(frame['rows']);
       if (Number.isFinite(nextCols) && Number.isFinite(nextRows) && nextCols > 0 && nextRows > 0) {
@@ -375,9 +444,11 @@ function playRecording(
   });
   source?.addEventListener('error', () => {
     if (ended) return;
+    flush();
     ended = true;
     source?.close();
-    term.write('\r\n\x1b[2m[end of recording]\x1b[0m\r\n');
+    term.write(END_OF_RECORDING);
+    gate?.end();
     if (!painted) onEmpty?.();
   });
   return () => {
@@ -408,6 +479,23 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   const readOnly = () => props.readOnly === true || grantedReadOnly() !== null;
   const readOnlyReason = () =>
     props.readOnly === true ? props.readOnlyReason : grantedReadOnly()?.reason;
+  // The session's state as the strip at the top of the pane says it (VIEW-8,
+  // VIEW-12): ended (a recording, or the agent exited) or disconnected.
+  const [exited, setExited] = createSignal(false);
+  const [disconnected, setDisconnected] = createSignal(false);
+  const strip = (): { tone: 'neutral' | 'warning' | 'error'; text: string } | null => {
+    if (props.recordingUrl)
+      return { tone: 'neutral', text: 'Session ended: replaying the recording' };
+    if (exited()) return { tone: 'neutral', text: 'Session ended: the agent exited' };
+    if (disconnected())
+      return { tone: 'error', text: 'Disconnected: reconnecting to the terminal…' };
+    const reason = readOnly() ? readOnlyReason() : undefined;
+    return reason ? { tone: 'warning', text: reason } : null;
+  };
+  // When the session's grid is larger than the pane, the pane scrolls and a
+  // note says so (VIEW-3): shown on hover, and for a while after a change.
+  const [sizeNote, setSizeNote] = createSignal<string | null>(null);
+  const [sizeNoteFresh, setSizeNoteFresh] = createSignal(false);
   // This viewer's size as `COLSxROWS`, on the pane for anything that watches it.
   const [viewerSizeAttr, setViewerSizeAttr] = createSignal<string | undefined>(undefined);
   // Predictive local echo: on by default, toggled per viewer and kept in this
@@ -428,6 +516,11 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
     emptyText?: string;
   } | null>(null);
   const [openLinkList, setOpenLinkList] = createSignal<(() => Promise<void>) | null>(null);
+
+  // The latest state painted while the terminal catches up hidden, and whether
+  // the terminal shows yet (TDP-AREQ7, operator amendment 2026-11-21).
+  const [latest, setLatest] = createSignal<TerminalAtMoment>();
+  const [revealed, setRevealed] = createSignal(false);
 
   /** A pointer position relative to the panel, for the tooltip and menu. */
   const panelPoint = (event: MouseEvent | undefined): { x: number; y: number } | undefined => {
@@ -508,6 +601,37 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
     let disposed = false;
     let cleanup = () => {};
+    let stopTheme = () => {};
+    let sizeNoteTimer: ReturnType<typeof setTimeout> | undefined;
+
+    // Until it has caught up, the terminal writes hidden. `drain` waits for
+    // xterm to parse what was written; `onRevealed` runs at the swap.
+    let drainTerminal: (done: () => void) => void = done => done();
+    // Set once the terminal exists: the session's grid changed.
+    let gridChanged = () => {};
+    let onRevealed = () => {};
+    const gate = createCatchUpGate({
+      reveal: () => {
+        setRevealed(true);
+        onRevealed();
+      },
+      drain: done => drainTerminal(done),
+      untilEnd: props.recordingUrl !== undefined && props.recordingUrl !== '',
+    });
+    onCleanup(() => gate.dispose());
+    // Asked at once, in parallel with loading the terminal.
+    const loadLatest = props.loadLatest;
+    if (loadLatest) {
+      loadLatest().then(
+        moment => {
+          if (disposed) return;
+          if (!moment) return gate.target(0);
+          if (!gate.revealed()) setLatest(moment);
+          gate.target(momentEndOffset(moment));
+        },
+        () => gate.target(null),
+      );
+    } else gate.target(null);
 
     void (async () => {
       // Dynamic (client-only) imports keep this SSR-safe (xterm is CJS). The
@@ -533,12 +657,23 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         // 25 ms to every echo (specs/WebUI-Terminal-Size.md, TSIZE-AREQ8).
         cursorBlink: false,
         disableStdin: props.readOnly === true,
+        // Nobody types into a read-only terminal or a recording: no cursor
+        // while it is not focused (VIEW-6).
+        cursorInactiveStyle: readOnly() || props.recordingUrl ? 'none' : 'outline',
         fontFamily:
           'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
         fontSize: TERMINAL_FONT_PX,
-        theme: { background: '#0b0f14' },
+        theme: terminalThemeColors(),
       });
       term.open(host);
+      stopTheme = followTerminalTheme(term);
+      // Granted read-only by the server: the cursor goes too.
+      runWithOwner(owner, () =>
+        createEffect(() => {
+          if (readOnly() && term.options) term.options.cursorInactiveStyle = 'none';
+        }),
+      );
+      drainTerminal = done => term.write('', done);
 
       // TDP-AREQ10: the pane takes the place of the activity column, so a sidebar
       // opening or closing changes its width. The font stays fixed (the browser does
@@ -566,7 +701,35 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // Set once the live socket's viewer report exists (a recording has none).
       let paneResized = () => {};
       let lastViewerSize = '';
+      // VIEW-3: a grid larger than the pane scrolls, and the note says how much.
+      let lastSizeNote: string | null = null;
+      const updateSizeNote = () => {
+        const size = measurePane();
+        const gridCols = term.cols;
+        const gridRows = term.rows;
+        const note =
+          size && gridCols && gridRows && (gridCols > size.cols || gridRows > size.rows)
+            ? `Session is ${gridCols} × ${gridRows}; this view shows ${Math.min(size.cols, gridCols)} × ${Math.min(size.rows, gridRows)}`
+            : null;
+        if (note === lastSizeNote) return;
+        lastSizeNote = note;
+        setSizeNote(note);
+        clearTimeout(sizeNoteTimer);
+        setSizeNoteFresh(note !== null);
+        if (note !== null) sizeNoteTimer = setTimeout(() => setSizeNoteFresh(false), SIZE_NOTE_MS);
+      };
+      let noteFrame = 0;
+      gridChanged = () => {
+        cancelAnimationFrame(noteFrame);
+        noteFrame = requestAnimationFrame(updateSizeNote);
+      };
+      const stopNoteFrame = stopTheme;
+      stopTheme = () => {
+        cancelAnimationFrame(noteFrame);
+        stopNoteFrame();
+      };
       const reportViewerSize = () => {
+        updateSizeNote();
         const size = measurePane();
         if (!size) return;
         const key = `${size.cols}x${size.rows}`;
@@ -588,8 +751,13 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         });
         fitObserver.observe(host);
       }
-      // An interactive terminal is ready to type into as soon as it shows.
-      if (props.readOnly !== true && props.inputEnabled !== false) term.focus?.();
+      // An interactive terminal is ready to type into as soon as it shows
+      // (a hidden one cannot take focus: again at the swap).
+      const focusIfInteractive = () => {
+        if (props.readOnly !== true && props.inputEnabled !== false) term.focus?.();
+      };
+      focusIfInteractive();
+      onRevealed = focusIfInteractive;
 
       // FM4: track the correspondence between PTY byte offsets (`anchor_byte`)
       // and xterm absolute buffer lines from the same byte stream xterm renders,
@@ -740,9 +908,13 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           recordingUrl,
           anchorTracker,
           () => linkDisposable,
-          grid => props.onGrid?.(grid),
+          grid => {
+            props.onGrid?.(grid);
+            gridChanged();
+          },
           props.createEventSource,
           () => props.onRecordingWithoutTerminal?.(),
+          gate,
         );
         if (disposed) cleanup();
         return;
@@ -868,11 +1040,13 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           // A successful connection resets the backoff, so a link that flaps
           // repeatedly recovers quickly each time rather than compounding.
           reconnectAttempts = 0;
+          setDisconnected(false);
           // Every connection is a new viewer: report from scratch.
           reporter.connected();
         });
         next?.addEventListener('close', () => {
           reporter.disconnected();
+          if (!closedForGood) setDisconnected(true);
           scheduleReconnect();
         });
         next?.addEventListener('message', onMessage);
@@ -910,6 +1084,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
               anchorTracker.paintSnapshot(snapshot, offset, (segment, done) =>
                 writeLive(segment, done),
               );
+              gate.snapshotAt(offset);
             } else if (typeof data === 'string') {
               const bytes = base64ToBytes(data);
               // Predictions are reconciled with these bytes: a drawn prediction is
@@ -925,6 +1100,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
               // line boundaries) so `anchor_byte` → buffer-line stays accurate.
               anchorTracker.feed(bytes, (segment, done) => writeLive(segment, done));
               if (suffix) writeLive(suffix);
+              gate.wrote(bytes.length);
             }
             break;
           }
@@ -942,6 +1118,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
               if (rollback) writeLive(rollback);
               term.resize(nextCols, nextRows);
               props.onGrid?.({ cols: nextCols, rows: nextRows });
+              gridChanged();
             }
             break;
           }
@@ -951,7 +1128,11 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             // agent is gone, and the page may not have switched to read-only yet.
             const rollback = localEcho.setEnabled(false);
             if (rollback) writeLive(rollback);
-            writeLive('\r\n\x1b[2m[process exited]\x1b[0m\r\n');
+            // The cursor goes with the agent (VIEW-6).
+            writeLive('\r\n\x1b[2m[process exited]\x1b[0m\r\n\x1b[?25l');
+            if (term.options) term.options.cursorInactiveStyle = 'none';
+            setExited(true);
+            gate.end();
             // The agent is gone: the next attach would be refused with 409
             // (the session has ended), so the drop that follows is final.
             closedForGood = true;
@@ -999,45 +1180,105 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
     onCleanup(() => {
       disposed = true;
+      stopTheme();
+      clearTimeout(sizeNoteTimer);
       cleanup();
     });
   });
 
   return (
-    <div ref={frame} class={`relative flex h-full min-h-0 w-full flex-col ${props.class ?? ''}`}>
-      <Show when={readOnly() && readOnlyReason()}>
-        <div
-          class="shrink-0 border-b border-amber-700/40 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200"
-          data-testid="terminal-readonly-reason"
-          role="status"
-        >
-          {readOnlyReason()}
+    <div
+      ref={frame}
+      class={`relative flex h-full min-h-0 w-full flex-col gap-1.5 p-2 ${props.class ?? ''}`}
+    >
+      {/* One quiet strip above the terminal says why nothing typed is sent, or
+          that the session ended or dropped (VIEW-8, VIEW-12); it pushes the
+          grid down rather than covering it. The local-echo toggle shares the
+          row where a viewer can type (LECHO-AREQ2; the choice is this
+          browser's alone). */}
+      <Show when={strip() || (!readOnly() && props.recordingUrl === undefined)}>
+        <div class="flex min-h-7 shrink-0 items-center gap-2">
+          <Present when={strip()}>
+            {current => (
+              <div
+                class={`
+                  flex min-h-7 min-w-0 flex-1 items-center rounded-md px-2.5 py-1 text-xs
+                  ${STRIP_TONE[current().tone]}
+                `}
+                data-testid="terminal-readonly-reason"
+                data-tone={current().tone}
+                role="status"
+              >
+                <span class="truncate" title={current().text}>
+                  {current().text}
+                </span>
+              </div>
+            )}
+          </Present>
+          <Show when={!readOnly() && props.recordingUrl === undefined}>
+            <button
+              type="button"
+              data-testid="terminal-local-echo-toggle"
+              aria-pressed={localEchoOn()}
+              title="Draw typed characters before the agent echoes them, on a slow link. Stored in this browser."
+              onClick={() => setLocalEchoEnabled(!localEchoOn())}
+              class="btn btn-ghost btn-sm ml-auto"
+            >
+              Local echo: {localEchoOn() ? 'on' : 'off'}
+            </button>
+          </Show>
         </div>
       </Show>
-      {/* Per-viewer predictive local echo (LECHO-AREQ2): shown only where a
-          viewer can type. The choice is this browser's alone. */}
-      <Show when={!readOnly() && props.recordingUrl === undefined}>
-        <div class="flex shrink-0 justify-end bg-[#0b0f14] px-2 pt-1.5">
-          <button
-            type="button"
-            data-testid="terminal-local-echo-toggle"
-            aria-pressed={localEchoOn()}
-            title="Draw typed characters before the agent echoes them, on a slow link. Stored in this browser."
-            onClick={() => setLocalEchoEnabled(!localEchoOn())}
-            class="rounded border border-bdr bg-surface-card px-2 py-0.5 text-xs text-secondary"
-          >
-            Local echo: {localEchoOn() ? 'on' : 'off'}
-          </button>
-        </div>
-      </Show>
+      {/* The terminal: a framed panel in the theme's terminal colours (VIEW-4),
+          its edge in the brand colour while keys go to the agent (VIEW-7). */}
       <div
-        ref={container}
-        class="min-h-0 w-full flex-1 overflow-auto bg-[#0b0f14] p-2"
-        data-testid="terminal-panel"
-        data-session-id={props.sessionId}
-        data-viewer-size={viewerSizeAttr()}
-        data-readonly={readOnly() ? 'true' : 'false'}
-      />
+        class={`
+          group/terminal relative flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-md
+          border border-terminal-frame bg-terminal focus-within:border-brand-primary
+        `}
+      >
+        {/* Hidden (laid out, not shown) until it has caught up: the backlog
+            is never replayed in view. A grid larger than the pane scrolls
+            both ways, its bars shown (VIEW-3). */}
+        <div
+          ref={container}
+          class="min-h-0 w-full flex-1 overflow-auto bg-terminal p-1.5"
+          style={{
+            ...(revealed() ? {} : { visibility: 'hidden' }),
+            ...(sizeNote() ? { 'scrollbar-color': 'var(--scrollbar-thumb) transparent' } : {}),
+          }}
+          data-testid="terminal-panel"
+          data-session-id={props.sessionId}
+          data-viewer-size={viewerSizeAttr()}
+          data-readonly={readOnly() ? 'true' : 'false'}
+          data-caught-up={revealed() ? 'true' : 'false'}
+        />
+        {/* Meanwhile, the latest state, read-only and laid out alike. */}
+        <Show when={!revealed() && latest()}>
+          {moment => (
+            <TerminalSeekPreview
+              bare
+              atMs={moment().atMs}
+              load={async () => moment()}
+              {...(props.recordingUrl ? { trailer: END_OF_RECORDING } : {})}
+            />
+          )}
+        </Show>
+        <Present when={sizeNote()}>
+          {note => (
+            <div
+              data-testid="terminal-size-note"
+              class={`
+                pointer-events-none absolute bottom-3 right-3 z-10 rounded border border-bdr-popup
+                bg-surface-popup px-2 py-0.5 text-xs text-secondary transition-opacity duration-150
+                group-hover/terminal:opacity-100 ${sizeNoteFresh() ? 'opacity-100' : 'opacity-0'}
+              `}
+            >
+              {note()} · scroll for the rest
+            </div>
+          )}
+        </Present>
+      </div>
       {/* Terminal links. Absolutely placed, so none of them changes the
           terminal's size; the tooltip never takes the pointer, so a click
           always reaches the link under it. The Links… control is reached with

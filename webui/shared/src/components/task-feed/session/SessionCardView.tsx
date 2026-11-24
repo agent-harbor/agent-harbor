@@ -14,47 +14,35 @@
  * has no data for it: a milestone or a summary that is not there is not shown.
  */
 
-import { For, Show } from 'solid-js';
+import { For, Show, type JSX } from 'solid-js';
 
 import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm.js';
 import type { CompactCostChip } from '../../../viewmodel/watch-stream-vm.js';
 import { sessionAccountBadges } from '../../../viewmodel/session-account-affinity-vm.js';
-import { getStatusDisplay } from './SessionStatusDisplay.js';
+import { STATUS_PILL_CLASS, statusTone } from '../../common/status-tone.js';
 import { FeedbackBadge } from './FeedbackBadge.js';
 import { PriorityChip, WarmthChip } from '../../inbox/InboxChips.js';
-import { Icon } from '../../common/Icon/index.js';
 import { MilestoneProgressBar } from '../../task-details/MilestoneProgress.js';
+import { ProgressDot, progressDotTone } from '../../task-details/ProgressDot.js';
 import { SessionUpgradeBadges } from '../../common/SessionUpgradeBadges.js';
 
-/** The status pill's colours: the TaskCard's, by the family a status belongs to. */
-function statusPillClass(status: string): string {
-  switch (status) {
-    case 'running':
-    case 'provisioning':
-    case 'resuming':
-    case 'completed':
-      return 'border-emerald-500/20 bg-emerald-500/10 text-emerald-300';
-    case 'paused':
-    case 'pausing':
-    case 'stopping':
-      return 'border-amber-500/20 bg-amber-500/10 text-amber-300';
-    case 'failed':
-    case 'cancelled':
-      return 'border-red-500/25 bg-red-500/10 text-red-300';
-    default:
-      return 'border-gray-500/20 bg-gray-500/10 text-gray-300';
-  }
+/**
+ * The status pill's colours, the shared status tone's (common/status-tone);
+ * shared with the `TaskCard`.
+ */
+export function statusPillClass(status: string): string {
+  return STATUS_PILL_CLASS[statusTone(status)];
 }
 
 /** "running" becomes "Running". */
 const statusLabel = (status: string): string => status.charAt(0).toUpperCase() + status.slice(1);
 
-/** Small action buttons, in the TaskCard's Stop button style. */
-const ACTION_BUTTON = `
-  cursor-pointer rounded border border-white/[0.12] bg-white/[0.05] px-2.5 py-0.5 text-[10px]
-  text-gray-300 transition-colors
-  focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
-`;
+/**
+ * A card's action button (Share, Stop, Cancel; DASH-19): the shared small
+ * secondary button (app.css). Stop adds `SESSION_CARD_STOP`, its red hover.
+ */
+export const SESSION_CARD_ACTION = 'btn btn-secondary btn-sm';
+export const SESSION_CARD_STOP = 'hover:border-status-error hover:text-status-error-text';
 
 /**
  * The dashboard card's frame (its shape, padding and type size), shared with
@@ -62,10 +50,31 @@ const ACTION_BUTTON = `
  * conversation and history cards when it is widened (WHOME-AREQ3).
  */
 export const SESSION_CARD_FRAME =
-  'relative rounded-lg border px-4 py-3 text-[11px] leading-relaxed transition-colors hover:border-white/[0.14]';
+  'relative rounded-lg border px-4 py-3 text-[11px] leading-relaxed transition-colors';
 
-/** The frame's surface for a card in no particular state. */
-export const SESSION_CARD_SURFACE = 'border-white/[0.08] bg-white/[0.05]';
+/**
+ * The frame's surface for a card in no particular state: the raised surface
+ * inside a boundary of at least 3:1 in both themes (DASH-54/56/66).
+ */
+export const SESSION_CARD_SURFACE = 'border-bdr-interactive bg-surface-elevated';
+
+/**
+ * The frame's surface by what the person has to do about the card, shared
+ * with the `TaskCard`: selected (a brand border and ring, no glow; DASH-24),
+ * waiting on the person (the waiting tone), failed (a red left accent) or
+ * done (no fill), else `SESSION_CARD_SURFACE`.
+ */
+export function sessionCardSurface(state: {
+  selected?: boolean;
+  waiting?: boolean;
+  status?: string;
+}): string {
+  if (state.selected) return 'border-brand ring-1 ring-brand bg-brand/[0.06]';
+  if (state.waiting) return 'border-status-waiting bg-status-waiting/[0.06]';
+  if (state.status === 'failed') return `${SESSION_CARD_SURFACE} border-l-2 border-l-status-error`;
+  if (state.status === 'completed') return 'border-bdr-interactive bg-transparent';
+  return SESSION_CARD_SURFACE;
+}
 
 /**
  * Pure presentational view for a session card.
@@ -78,10 +87,11 @@ export const SESSION_CARD_SURFACE = 'border-white/[0.08] bg-white/[0.05]';
 export interface SessionCardWatchViewProps {
   costChip?: CompactCostChip | null;
   rootRef?: (element: HTMLElement) => void;
+  /** Rows inside the card's frame, under its actions (the left sidebar's sub-sessions). */
+  footer?: JSX.Element;
 }
 
 export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchViewProps) => {
-  const statusDisplay = () => getStatusDisplay(props.sessionStatus);
   const accountBadges = () => sessionAccountBadges(props.accountAffinity, Date.now());
   const permittedTitle = () => {
     const permitted = accountBadges().permitted;
@@ -105,17 +115,12 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
     props.sessionStatus === 'interrupted';
 
   // The card's surface follows what the person has to do about it.
-  const surfaceClass = () => {
-    if (props.isSelected) {
-      return 'border-cyan-400/50 bg-cyan-500/5 ring-2 ring-cyan-400/50 shadow-[0_0_20px_rgba(0,255,247,0.15)]';
-    }
-    if (props.awaitingInput || isPaused()) return 'border-amber-500/25 bg-amber-500/[0.06]';
-    if (props.sessionStatus === 'failed') {
-      return 'border-white/[0.08] bg-white/[0.05] border-l-2 border-l-red-500/40';
-    }
-    if (props.sessionStatus === 'completed') return 'border-white/[0.06] bg-white/[0.03]';
-    return SESSION_CARD_SURFACE;
-  };
+  const surfaceClass = () =>
+    sessionCardSurface({
+      selected: Boolean(props.isSelected),
+      waiting: Boolean(props.awaitingInput) || isPaused(),
+      status: props.sessionStatus,
+    });
 
   return (
     <article
@@ -138,22 +143,17 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
     >
       {/* Title row: the status glyph and the prompt */}
       <div class="mb-1.5 flex items-start gap-2">
-        <Show
-          when={isRunning()}
-          fallback={
-            <span
-              class={`mt-0.5 w-3.5 flex-shrink-0 text-center text-xs ${statusDisplay().color}`}
-              aria-label={`Status: ${props.sessionStatus}`}
-            >
-              {statusDisplay().icon}
-            </span>
-          }
-        >
-          <span
-            class="mt-1.5 h-2 w-2 flex-shrink-0 animate-pulse rounded-full bg-emerald-400"
-            aria-label={`Status: ${props.sessionStatus}`}
+        {/* The shared status ring (ProgressDot), 12 px in a 16 px slot so every
+            title starts at the same x, pulsing while the session runs. */}
+        <span class="flex h-[18px] w-4 flex-shrink-0 items-center justify-center">
+          <ProgressDot
+            tone={progressDotTone(props.sessionStatus)}
+            size={12}
+            pulse={isRunning()}
+            title={`Status: ${props.sessionStatus}`}
+            testId="session-status-dot"
           />
-        </Show>
+        </span>
         <h3
           id={`session-heading-${props.sessionId}`}
           class="line-clamp-2 flex-1 text-[13px] font-semibold leading-snug text-primary/90"
@@ -163,7 +163,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
             data-testid="task-title-link"
             class={`
               cursor-pointer hover:text-brand hover:underline
-              focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
+              focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand
             `}
             title={props.prompt}
             onClick={e => e.stopPropagation()}
@@ -175,7 +175,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
 
       {/* The status pill, the agent and what the person should notice */}
       <div
-        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 pl-5 text-[10px]"
+        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 pl-6 text-[11px]"
         data-testid="session-card-status-line"
       >
         <span
@@ -183,10 +183,10 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         >
           {statusLabel(props.sessionStatus)}
         </span>
-        <span class="min-w-0 truncate text-white/40">{props.agentType} (x1)</span>
+        <span class="min-w-0 truncate text-secondary">{props.agentType} (x1)</span>
 
         <Show when={props.awaitingInput}>
-          <span class="text-amber-300" title={props.awaitingInputSource}>
+          <span class="text-status-waiting-text" title={props.awaitingInputSource}>
             {props.awaitingInputSource?.startsWith('settle-heuristic:')
               ? 'Awaiting input (estimated)'
               : 'Awaiting input'}
@@ -206,7 +206,11 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         </Show>
         <Show when={props.reportedOutcome}>
           <span
-            class={props.reportedOutcome === 'done' ? 'text-green-600' : 'text-amber-600'}
+            class={
+              props.reportedOutcome === 'done'
+                ? 'text-status-success-text'
+                : 'text-status-waiting-text'
+            }
             title="The agent's own outcome line; `ah session report` has Agent Harbor's checks"
             data-testid="session-reported-outcome"
           >
@@ -214,7 +218,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
           </span>
         </Show>
         <Show when={props.failureReason}>
-          <span class="truncate text-red-500" title={props.failureReason}>
+          <span class="truncate text-status-error-text" title={props.failureReason}>
             {props.failureReason}
           </span>
         </Show>
@@ -255,7 +259,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
       {/* Where and when: the repository, the branch and the time, then what
           came of it */}
       <div
-        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1 pl-5 text-[10px] text-muted"
+        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1 pl-6 text-[11px] text-muted"
         data-testid="session-card-meta"
       >
         <Show when={props.handle}>
@@ -290,7 +294,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         {/* Delivery indicator for completed sessions */}
         <Show when={props.sessionStatus === 'completed'}>
           <span class="mx-0.5">·</span>
-          <span class="text-status-success">✓ merged</span>
+          <span class="text-status-success-text">✓ merged</span>
         </Show>
 
         {/* Change summary for completed/terminal sessions */}
@@ -315,7 +319,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         </Show>
         <Show when={accountBadges().waiting}>
           <span class="mx-0.5">·</span>
-          <span class="font-bold text-brand">{accountBadges().waiting}</span>
+          <span class="text-status-waiting-text">{accountBadges().waiting}</span>
         </Show>
 
         {/* Feedback badge for pending feedback requests */}
@@ -328,7 +332,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         <Show when={props.costChip}>
           <span
             data-testid="session-cost-chip"
-            class="ml-auto whitespace-nowrap text-[10px] text-zinc-400"
+            class="ml-auto whitespace-nowrap text-muted"
             aria-label={props.costChip!.ariaLabel}
           >
             {props.costChip!.text}
@@ -340,12 +344,12 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
       <Show when={isPaused()}>
         <div
           class={`
-            mb-1.5 ml-5 flex items-center gap-1.5 rounded border border-amber-500/15
-            bg-amber-500/[0.08] px-2 py-1
+            mb-1.5 ml-6 flex items-center gap-1.5 rounded border border-status-waiting/25
+            bg-status-waiting-bg px-2 py-1
           `}
         >
-          <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
-          <span class="text-[10px] font-medium text-amber-400">Needs input</span>
+          <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-status-waiting" />
+          <span class="text-[11px] font-medium text-status-waiting-text">Needs input</span>
         </div>
       </Show>
 
@@ -356,7 +360,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
           (props.sessionStatus === 'running' || props.sessionStatus === 'completed')
         }
       >
-        <div class="mb-1.5 pl-5">
+        <div class="mb-1.5 pl-6">
           <MilestoneProgressBar data={props.milestoneProgress ?? null} />
         </div>
       </Show>
@@ -373,33 +377,36 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         'dancing' as content updates". Skipping empty rows would let the card grow and
         shrink as the first events arrive over SSE — exactly the "dancing" the PRD
         forbids. `min-h-4` (16px) reserves the row box for a blank line; it is a floor
-        rather than a fixed `h-4` so that a row can never clip its own 10px text.
+        rather than a fixed `h-4` so that a row can never clip its own 11px text.
 
         `leading-4` pins the row's line-height to exactly 16px so a POPULATED row is the
         same height as a blank one. Without it the row inherits the card root's
-        `leading-relaxed` (unitless 1.625) and a 10px row resolves to 10 × 1.625 =
-        16.25px against the blank row's 16px floor — a sub-pixel mismatch, but one that
+        `leading-relaxed` (unitless 1.625) and an 11px row resolves to 11 × 1.625 =
+        17.875px against the blank row's 16px floor — a mismatch that
         makes the PRD's "fixed height rows" only approximately true. 16px still contains
-        both children: the icon is `size="xs"` (`w-3 h-3`, 12px) and the text is 10px,
-        and the row is a flex container, so its content height is max(12px, 16px line
+        both children: the bullet is a 4px dot and the text is 11px,
+        and the row is a flex container, so its content height is max(4px, 16px line
         box) = 16px, exactly the `min-h-4` floor. Nothing clips.
       */}
       <Show when={props.showActivity}>
-        <div class="mt-1.5 space-y-0.5 pl-5" data-testid="session-activity-rows">
+        <div class="mt-1.5 space-y-0.5 pl-6" data-testid="session-activity-rows">
           <For each={props.activityLines}>
             {(activity, index) => (
               <div
-                class="flex min-h-4 items-center gap-1.5 text-[10px] leading-4"
+                class="flex min-h-4 items-center gap-1.5 text-[11px] leading-4"
                 classList={{
-                  'text-gray-300': index() === 0,
-                  'text-gray-400': index() !== 0,
+                  'text-primary': index() === 0,
+                  'text-secondary': index() !== 0,
                 }}
                 title={activity || ''}
                 data-testid="session-activity-row"
               >
                 {/* Blank padding rows reserve height but show no icon or text. */}
                 <Show when={activity}>
-                  <Icon variant="cloud" size="xs" class="flex-shrink-0 text-muted" />
+                  <span
+                    class="h-1 w-1 flex-shrink-0 rounded-full bg-text-muted"
+                    aria-hidden="true"
+                  />
                   <span class="flex-1 truncate">{activity}</span>
                 </Show>
               </div>
@@ -417,7 +424,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
                 e.stopPropagation();
                 props.onShare?.();
               }}
-              class={`${ACTION_BUTTON} hover:bg-white/[0.1] hover:text-primary`}
+              class={SESSION_CARD_ACTION}
               aria-label="Share task"
               data-testid="task-share-button"
             >
@@ -430,7 +437,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
                 e.stopPropagation();
                 props.onStop();
               }}
-              class={`${ACTION_BUTTON} hover:border-red-500/25 hover:bg-red-500/15 hover:text-red-400`}
+              class={`${SESSION_CARD_ACTION} ${SESSION_CARD_STOP}`}
               aria-label="Stop session"
             >
               Stop
@@ -442,12 +449,21 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
                 e.stopPropagation();
                 props.onCancel();
               }}
-              class={`${ACTION_BUTTON} hover:bg-white/[0.1] hover:text-primary`}
+              class={SESSION_CARD_ACTION}
               aria-label="Cancel session"
             >
               Cancel
             </button>
           </Show>
+        </div>
+      </Show>
+      <Show when={props.footer}>
+        {/* Its rows open what they show, not the card. */}
+        <div
+          class="-mx-3 mt-2 border-t border-bdr-subtle pt-1"
+          onClick={event => event.stopPropagation()}
+        >
+          {props.footer}
         </div>
       </Show>
     </article>

@@ -7,8 +7,11 @@
 //! `specs/Department-SaaS-Connectors.md` §"WebUI Surface", milestone M6).
 //!
 //! The manifest is resolved in the same layered store as the catalog and
-//! `--with`. Its `[[credentials]]` are matched to the vault's service
-//! credentials as a launch matches them: by the sealed `name` and the
+//! `--with`. Its `[[credentials]]` (role `session`) and then its
+//! `[[executor_credentials]]` (role `executor`, the operator's ruling of
+//! 2026-11-23 on M4's QuickBooks credential-card question) are matched to
+//! the vault's service credentials as a launch, or the approved-call
+//! executor, matches them: by the sealed `name` and the
 //! declared `service` when the manifest declares one (operator decision H;
 //! every connector credential does), by the sealed `name` alone otherwise.
 //! Each is reported as sealed, missing, ambiguous or unknown, with the
@@ -22,8 +25,8 @@ use ah_domain_types::egress_host::{SealedCredentialShape, credential_release_hos
 use ah_extensions::builtin::InstalledWithBuiltins;
 use ah_extensions::schema::ExtraManifest;
 use ah_rest_api_contract::connector_catalog::{
-    CredentialOAuthStatus, CredentialVaultState, DeclaredCredentialState, DeclaredCredentialStatus,
-    ExtensionCredentialStatusResponse,
+    CredentialOAuthStatus, CredentialVaultState, DeclaredCredentialRole, DeclaredCredentialState,
+    DeclaredCredentialStatus, ExtensionCredentialStatusResponse,
 };
 use axum::Json;
 use axum::extract::{Path, State};
@@ -52,6 +55,7 @@ fn is_extension_name(name: &str) -> bool {
 /// for a connector, the hosts the broker would release it to.
 fn sealed_status(
     declared: &ah_extensions::schema::Credential,
+    role: DeclaredCredentialRole,
     entry: &SealedServiceCredential,
     manifest_hosts: Option<&[String]>,
     now_unix: u64,
@@ -65,6 +69,7 @@ fn sealed_status(
     };
     DeclaredCredentialStatus {
         name: declared.name.clone(),
+        role,
         kind: declared.kind.as_str().to_string(),
         state: DeclaredCredentialState::Sealed,
         service: Some(entry.service.clone()),
@@ -74,15 +79,37 @@ fn sealed_status(
             refresh_token_stored: oauth.refresh_token_stored,
         }),
         // Reported for a connector only: the broker binds a connector's
-        // credentials, against its manifest list.
+        // credentials, against its manifest list; the executor's broker
+        // binds an executor credential by the same rule.
         intersected_hosts: manifest_hosts
             .map(|manifest| credential_release_hosts(shape, sealed_hosts, Some(manifest))),
     }
 }
 
+/// Every credential `manifest` declares with its role: the session's
+/// `[[credentials]]` and then the executor's `[[executor_credentials]]`, each
+/// in manifest order (`specs/REST-Service/API.md` §"Extensions", `role`).
+fn declared_credentials(
+    manifest: &ExtraManifest,
+) -> impl Iterator<Item = (&ah_extensions::schema::Credential, DeclaredCredentialRole)> {
+    let session = manifest.credentials.iter().map(|c| (c, DeclaredCredentialRole::Session));
+    let executor = manifest
+        .executor_credentials
+        .iter()
+        .map(|c| (c, DeclaredCredentialRole::Executor));
+    session.chain(executor)
+}
+
+/// Whether answering for `manifest` needs the vault: it declares a
+/// credential of either role.
+fn needs_vault_read(manifest: &ExtraManifest) -> bool {
+    declared_credentials(manifest).next().is_some()
+}
+
 /// The credential status of `manifest` (named `name`) given what the vault
 /// read produced. `facts` is `None` when the vault was not read because the
-/// manifest declares no credential. `now_unix` decides `expired`.
+/// manifest declares no credential of either role. `now_unix` decides
+/// `expired`.
 pub fn credential_status(
     name: &str,
     manifest: &ExtraManifest,
@@ -115,12 +142,11 @@ pub fn credential_status(
         vault,
         CredentialVaultState::Readable | CredentialVaultState::Absent
     );
-    let credentials = manifest
-        .credentials
-        .iter()
-        .map(|declared| {
+    let credentials = declared_credentials(manifest)
+        .map(|(declared, role)| {
             let unmatched = |state| DeclaredCredentialStatus {
                 name: declared.name.clone(),
+                role,
                 kind: declared.kind.as_str().to_string(),
                 state,
                 service: None,
@@ -141,7 +167,7 @@ pub fn credential_status(
                 .collect();
             match matches.as_slice() {
                 [] => unmatched(DeclaredCredentialState::Missing),
-                [entry] => sealed_status(declared, entry, manifest_hosts, now_unix),
+                [entry] => sealed_status(declared, role, entry, manifest_hosts, now_unix),
                 _ => unmatched(DeclaredCredentialState::Ambiguous),
             }
         })
@@ -161,7 +187,7 @@ pub fn credential_status(
     path = "/api/v1/extensions/{name}/credential-status",
     params(("name" = String, Path, description = "The Extension name (`--with <name>`)")),
     responses(
-        (status = 200, description = "Each declared credential's state: sealed, missing, ambiguous or unknown, the OAuth expiry and the intersected egress hosts; never a secret or token", body = ExtensionCredentialStatusResponse),
+        (status = 200, description = "Each declared credential's role (session or executor) and state: sealed, missing, ambiguous or unknown, the OAuth expiry and the intersected egress hosts; never a secret or token", body = ExtensionCredentialStatusResponse),
         (status = 400, description = "Not an Extension name"),
         (status = 404, description = "No such Extension, a multi-tenant server, or a server with no device vault"),
         (status = 422, description = "An installed Extension whose manifest cannot be read")
@@ -210,7 +236,7 @@ pub async fn extension_credential_status(
                 return Err(ServerError::UnprocessableEntity(format!("{error:#}")));
             }
         };
-        let facts = (!manifest.credentials.is_empty()).then(|| reader.read());
+        let facts = needs_vault_read(&manifest).then(|| reader.read());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
@@ -374,6 +400,72 @@ mod tests {
         let none = credential_status("legal-suite", &preset, None, 0);
         assert!(none.credentials.is_empty());
         assert_eq!(none.vault, CredentialVaultState::Readable);
+    }
+
+    /// The executor credentials follow the session ones, each with its role,
+    /// matched and stated by the same rules (the operator's ruling of
+    /// 2026-11-23 on M4's QuickBooks credential-card question); an
+    /// executor-only connector reads the vault and lists its credential.
+    #[test]
+    fn executor_credentials_are_reported_after_the_session_ones_with_their_role() {
+        let stripe = builtin("stripe-finance");
+        let both = VaultFacts::Read(vec![
+            entry("stripe-restricted-key", "stripe"),
+            entry("stripe-write-key", "stripe"),
+        ]);
+        let status = credential_status("stripe-finance", &stripe, Some(&both), 0);
+        let listed: Vec<_> =
+            status.credentials.iter().map(|c| (c.name.as_str(), c.role, c.state)).collect();
+        assert_eq!(
+            listed,
+            vec![
+                (
+                    "stripe-restricted-key",
+                    DeclaredCredentialRole::Session,
+                    DeclaredCredentialState::Sealed
+                ),
+                (
+                    "stripe-write-key",
+                    DeclaredCredentialRole::Executor,
+                    DeclaredCredentialState::Sealed
+                ),
+            ]
+        );
+        assert_eq!(
+            status.credentials[1].intersected_hosts.as_ref(),
+            Some(&stripe.connector_policy.as_ref().expect("policy").allowed_egress_hosts),
+            "the executor's broker binds by the same release rule"
+        );
+        let session_only = VaultFacts::Read(vec![entry("stripe-restricted-key", "stripe")]);
+        let status = credential_status("stripe-finance", &stripe, Some(&session_only), 0);
+        assert_eq!(
+            status.credentials[1].state,
+            DeclaredCredentialState::Missing
+        );
+
+        let quickbooks = builtin("quickbooks-accounting");
+        assert!(
+            quickbooks.credentials.is_empty(),
+            "option 4: no session credential"
+        );
+        let status = credential_status(
+            "quickbooks-accounting",
+            &quickbooks,
+            Some(&VaultFacts::Read(vec![])),
+            0,
+        );
+        assert_eq!(status.credentials.len(), 1);
+        assert_eq!(status.credentials[0].name, "qbo-write-oauth");
+        assert_eq!(status.credentials[0].role, DeclaredCredentialRole::Executor);
+        assert_eq!(
+            status.credentials[0].state,
+            DeclaredCredentialState::Missing
+        );
+        assert!(
+            needs_vault_read(&quickbooks),
+            "an executor-only connector reads the vault"
+        );
+        assert!(!needs_vault_read(&builtin("legal-suite")));
     }
 
     #[test]

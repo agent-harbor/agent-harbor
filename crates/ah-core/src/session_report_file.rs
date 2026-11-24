@@ -38,13 +38,41 @@ pub const SESSION_ARTIFACTS_DIR_NAME: &str = "artifacts";
 pub const SESSION_REPORT_FILE_NAME: &str = "report.md";
 
 /// The root every session's recording directory sits under: `AH_RECORDINGS_DIR`,
-/// else `AH_HOME/recordings`, else `<data_dir>/agent-harbor/recordings` — the
-/// order the direct launcher's recorder uses for `<session_id>/recording.ahr`
-/// (`ah-cli` `agent_launchers::compute_ahr_path`) and the daemon's
-/// recording store (`ah_server::recorder::default_recordings_dir`). An empty
-/// variable is unset, as there.
+/// else `AH_HOME/recordings`, else `recordings/` beside the daemon database
+/// `AH_DAEMON_DB_PATH` names, else `<data_dir>/agent-harbor[/<worktree
+/// suffix>]/recordings` — the order the direct launcher's recorder uses for
+/// `<session_id>/recording.ahr` (`ah-cli` `agent_launchers::compute_ahr_path`)
+/// and the daemon's recording store
+/// (`ah_server::recorder::default_recordings_dir`). An empty variable is
+/// unset, as there.
+///
+/// # Why the pinned database decides
+///
+/// In the default layout the daemon database (`Database::default_daemon_path`)
+/// and the recordings root share one directory, `<data_dir>/agent-harbor[/<worktree
+/// suffix>]`, so this step changes nothing there. It matters when the database
+/// was pinned for a process whose working directory differs from the one it
+/// was resolved in: a task manager pins it for every task window
+/// (`local_task_manager::build_pane_env_vars`), because the dev-mode worktree
+/// suffix follows the working directory. Deriving the recordings root again
+/// from the window's directory gave a daemon whose database was a worktree
+/// namespace's the user's primary `recordings/`, which it then indexed and
+/// summarized into the namespace's database
+/// (`issues/2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org`).
+/// A namespaced daemon's recordings are its namespace's
+/// (`specs/Local-State-Channels.md` § "Build channels").
 #[must_use]
 pub fn session_recordings_root() -> PathBuf {
+    let non_empty =
+        |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    if non_empty("AH_RECORDINGS_DIR").is_none() && non_empty("AH_HOME").is_none() {
+        if let Some(database_dir) = non_empty("AH_DAEMON_DB_PATH")
+            .and_then(|database| database.parent().map(Path::to_path_buf))
+            .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            return database_dir.join("recordings");
+        }
+    }
     data_subdirectory("AH_RECORDINGS_DIR", "recordings")
 }
 
@@ -143,5 +171,94 @@ mod tests {
         for hostile in ["", ".", "..", "a/b", "a\\b", "../x", "/abs", "a\0b"] {
             assert_eq!(session_report_file_in(root, hostile), None, "{hostile:?}");
         }
+    }
+
+    /// Restores the variables it changed when dropped.
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvGuard {
+        fn set(changes: &[(&'static str, Option<&std::ffi::OsStr>)]) -> Self {
+            let saved = changes.iter().map(|(key, _)| (*key, std::env::var_os(key))).collect();
+            for (key, value) in changes {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// A process whose daemon database was pinned for it (`AH_DAEMON_DB_PATH`,
+    /// as a task manager pins it for every task window, and with no
+    /// `AH_HOME` or `AH_RECORDINGS_DIR`) keeps its recordings beside that
+    /// database, wherever its own working directory is.
+    ///
+    /// The defect
+    /// (`issues/2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org`):
+    /// the recordings root was derived again from the process's working
+    /// directory (the dev-mode worktree suffix), so a daemon whose database
+    /// was a worktree namespace's but whose working directory was in no
+    /// worktree resolved the user's primary `recordings/`, and indexed and
+    /// summarized the user's own recordings into the namespace's database.
+    ///
+    /// No mock: a scratch `HOME`, the real resolver, a working directory
+    /// outside any git worktree.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_recordings_root_follows_a_pinned_daemon_database() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let namespace = home.join("ns").join("agent-harbor").join("repo-0123abcd");
+        let outside = temp.path().join("not-a-worktree");
+        std::fs::create_dir_all(&outside).expect("create the working directory");
+        let database = namespace.join("daemon.sqlite");
+        let _env = EnvGuard::set(&[
+            ("HOME", Some(home.as_os_str())),
+            ("XDG_DATA_HOME", None),
+            ("AH_HOME", None),
+            ("AH_RECORDINGS_DIR", None),
+            ("AH_DEV_MODE", Some(std::ffi::OsStr::new("1"))),
+            ("GIT_CEILING_DIRECTORIES", Some(temp.path().as_os_str())),
+            ("AH_DAEMON_DB_PATH", Some(database.as_os_str())),
+        ]);
+        let original = std::env::current_dir().expect("a working directory");
+        std::env::set_current_dir(&outside).expect("leave every worktree");
+        let root = session_recordings_root();
+        std::env::set_current_dir(&original).expect("restore the working directory");
+        assert_eq!(
+            root,
+            namespace.join("recordings"),
+            "the recordings must sit beside the daemon database the process was given"
+        );
+    }
+
+    /// The explicit overrides still win over the pinned database.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_explicit_recordings_overrides_win_over_a_pinned_daemon_database() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let database = temp.path().join("db").join("daemon.sqlite");
+        let ah_home = temp.path().join("ah-home");
+        let recordings = temp.path().join("rec");
+        let _env = EnvGuard::set(&[
+            ("AH_DAEMON_DB_PATH", Some(database.as_os_str())),
+            ("AH_HOME", Some(ah_home.as_os_str())),
+            ("AH_RECORDINGS_DIR", None),
+        ]);
+        assert_eq!(session_recordings_root(), ah_home.join("recordings"));
+        let _env = EnvGuard::set(&[("AH_RECORDINGS_DIR", Some(recordings.as_os_str()))]);
+        assert_eq!(session_recordings_root(), recordings);
     }
 }

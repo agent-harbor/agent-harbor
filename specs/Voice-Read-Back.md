@@ -1,7 +1,7 @@
 ---
 title: Voice Read-Back and Confirmation
 status: Draft
-last_updated: 2026-11-23
+last_updated: 2026-11-24
 ---
 
 # Voice Read-Back and Confirmation
@@ -23,7 +23,8 @@ _Approved 2026-11-21 by Zahary Karadjov._
 ## Goals
 
 - Nothing from voice input is committed without the user's OK on its read-back, unless
-  `auto_submit` is set for that surface.
+  `auto_submit` is set for that surface, or the user closed the dictation with a go-ahead-now
+  phrase ([Closing phrases](#closing-phrases)).
 - A keyboard path to edit and confirm the read-back, always: voice is never the only way.
 - Read-back latency measured, from the end of speech to the read-back shown and to it audible.
 
@@ -47,19 +48,91 @@ spelled or pronounced from the vocabulary, code is never read aloud.
 
 ## When the Read-Back Comes
 
-After the end of the user's input, not after every pause: the surface's explicit end (key release,
-a button, a spoken "done"), or the silence below. In the prototypes the call's 0.6 s turn end cut 13 of 44 mid-sentence pauses, and in
-dictation each cut would be an early read-back.
+After the end of the user's input, not after every pause. How the input ends depends on
+what is being said:
 
-The end of input is the activation mode's end
-([Voice Activation → Activation Modes](Voice-Activation.md#activation-modes)) or a silence of
-`end_silence_ms`, whichever comes first.
+- **Calls and other short inputs** (a call's decisions, an answer to a read-back, a spoken
+  command): the surface's explicit end, or a silence of `end_silence_ms`, whichever comes
+  first. `end_silence_ms` is 1500 ms: in VUC-R2 (m1-mini, 2026-11-22) it was the smallest
+  value at which none of the 44 mid-sentence pauses of the call corpus ended the input (11
+  of 44 did at 1000 and 1250 ms), for a wait of 1.53 s after a true end (median).
+- **Dictation** (review feedback for a waiting session; a task, project or spec): no
+  silence ends it. Thinking pauses of 1-3 s ended the input early at every value from 1000
+  to 3000 ms in VUC-R2 (64 of 80 at 1500 ms, 16 of 80 at 3000 ms). It ends on the activation
+  mode's explicit end (key release, a second press, a button), or on a spoken **closing
+  phrase** (below).
+
+### Closing phrases
+
+A dictation ends when the user says one of three kinds of closing phrase:
+
+| The user says (defaults)                                                                                                                                                          | Kind          | What happens                                                                          |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | ------------------------------------------------------------------------------------- |
+| "go", "go ahead", "done", "that's it" (`end_commands`)                                                                                                                            | end           | the dictation ends; `auto_submit` decides what follows                                |
+| "go ahead right away", "go ahead without confirmation", "go ahead without confirming", "do it right away", "no need to confirm" (`immediate_phrases`)                             | go ahead now  | the dictation ends and goes ahead without waiting for OK, whatever `auto_submit` says |
+| "ask for confirmation before sending", "ask for confirmation before executing", "ask for confirmation first", "ask me before sending", "confirm with me first" (`review_phrases`) | confirm first | the dictation ends and its read-back waits for OK, whatever `auto_submit` says        |
+
+A closing phrase counts only when all of these hold; otherwise its words are dictated
+text:
+
+1. It stands alone at the end of the utterance.
+2. It follows a pause of at least `end_command_pause_ms` (400 ms).
+3. No speech follows it for `end_command_hold_ms` (800 ms).
+
+A phrase may also be said with "it" or "this" at its end: "ask me before sending it"
+counts as "ask me before sending". Only a trailing "it" or "this" is allowed; any other
+extra word makes the words dictated text.
+
+So "let's go ahead with option B" does not end the dictation.
+
+**Precedence.** Several phrases start with the same words: "go ahead" is an end command
+and the start of "go ahead right away". Nothing is decided until the hold has passed, so
+"go ahead" followed within 800 ms by "right away" is never taken as the plain end command.
+The longest phrase that matches the closing words wins: "go ahead right away" and "go
+ahead without confirmation" (go ahead now) over "go ahead" (end) over "go" (end). The
+confirm-first phrases begin with "ask" or "confirm", which no other phrase begins with, so
+they need no precedence. The phrase lists are checked on load: no
+phrase may appear in two lists. A phrase that starts another one is allowed, because the
+longest match settles it.
+
+The pause and the hold are guesses, to be measured. The measurement counts false ends on
+dictations whose text contains these words ("go", "go ahead", "right away", "without confirmation", "ask for confirmation", "before sending"),
+and missed ends.
+
+The read-back shows the text without its closing phrase. If a phrase was taken as text,
+or text as a phrase, the user corrects it in the read-back, or by keyboard.
+
+**To be measured (VUC-R1), not in effect:** speech that resumes after an early read-back
+withdraws that read-back and keeps appending to the input. If a withdrawn read-back proves
+cheap enough, a dictation may also end on a silence.
+
+_Approved 2026-11-24 by Zahary Karadjov._
+
+## Going Ahead or Waiting for OK
+
+After correction, a dictation either **waits for the user's OK** on its read-back
+(§ Answering a Read-Back) or **goes ahead at once**, by `auto_submit`: `false`, the
+default, waits for OK; `true` goes ahead.
+
+With `true`, the read-back is still shown or spoken afterwards, as the record of what went
+ahead. It can be undone where the destination allows: a queued session input before the
+agent reads it; a task draft.
+
+`auto_submit` is set globally and may be set per surface (for example `[voice.memo]`). A
+project or spec draft is never approved by going ahead; it only reaches its draft.
+
+The **go ahead now** and **confirm first** closing phrases override `auto_submit` for one
+dictation (§ Closing phrases). Whether they may is set by `override_phrases` (default
+`true`). When it is `false`, they act as plain end commands: the dictation ends, and only
+`auto_submit` decides what follows.
+
+_Approved 2026-11-24 by Zahary Karadjov._
 
 ## Answering a Read-Back
 
 While a read-back is pending, an utterance is parsed as an answer, not as new content:
 
-- OK, or a configured synonym ("yes", "correct", "send it"): commit.
+- OK, or a configured synonym ("yes", "correct", "go ahead"): commit.
 - A replacement: "not X, Y"; "change X to Y"; "it's Y" for the last marked word.
 - A spelling: "spell it: B M two five".
 - An item operation (feedback): "drop the second one", "the last one is about line 140".
@@ -84,7 +157,8 @@ On OK, exactly the read-back text goes to the destination that
 (launched or saved as a draft, per the surface), a project or spec draft (never approved by the
 OK), or a call's decision ([Voice Channel](Voice-Channel.md)). The transcript, the corrections and
 any anchors are recorded with it under the artifact-retention policy. With `auto_submit` false,
-nothing is committed without OK.
+nothing is committed without OK, unless the user closed the dictation with a go-ahead-now phrase
+([Closing phrases](#closing-phrases)).
 
 ## The ReadBack Record
 
@@ -113,6 +187,8 @@ What is measured so far, in the voice prototypes:
 
 - Turn end: 0.62 s.
 - STT: 0.26 s.
+- End of input (VUC-R2): 1500 ms for short inputs; a dictation ends on an explicit end or a
+  closing phrase (its pause and hold to be measured).
 
 Correction, the read-back shown and the read-back spoken are unmeasured. The metrics, all run on
 the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
@@ -127,15 +203,23 @@ the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
 ```toml
 [voice.readback]
 spoken = "auto"                # "auto" (spoken when no screen) | "always" | "never"
-confirm_words = ["ok", "yes", "correct", "send it"]
+confirm_words = ["ok", "yes", "correct", "go ahead"]   # answers to a pending read-back
 low_confidence_asks = true
-end_silence_ms = 2000          # an initial guess; to be measured
+end_silence_ms = 1500          # calls and short inputs only (VUC-R2); no silence ends a dictation
+end_commands = ["go", "go ahead", "done", "that's it"]
+immediate_phrases = ["go ahead right away", "go ahead without confirmation", "go ahead without confirming", "do it right away", "no need to confirm"]
+review_phrases = ["ask for confirmation before sending", "ask for confirmation before executing", "ask for confirmation first", "ask me before sending", "confirm with me first"]
+end_command_pause_ms = 400     # a guess; to be measured
+end_command_hold_ms = 800      # a guess; to be measured
+auto_submit = false            # dictation: false waits for OK on the read-back, true goes ahead at once
+override_phrases = true        # whether "go ahead right away" / "ask for confirmation before sending" may override auto_submit
 ```
 
 ## Acceptance Gates
 
 - No voice input is committed to a session, task or draft without the user's OK on its read-back,
-  unless `auto_submit` is set for that surface.
+  unless `auto_submit` is set for that surface, or the user closed the dictation with a
+  go-ahead-now phrase ([Closing phrases](#closing-phrases)).
 
 ## Cross-References
 

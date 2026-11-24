@@ -37,33 +37,22 @@ sudo "/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daem
 sudo "/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon" uninstall
 ```
 
-The `install` subcommand performs these steps automatically:
+The `install` subcommand performs these steps automatically, and never writes
+inside the app bundle (the bundle is signed, and changing a file in it makes
+`codesign --verify --deep --strict` reject it):
 
-1. Verifies it's running from the app bundle
-2. Detects architecture and creates symlink
-3. Copies plist to /Library/LaunchDaemons/
-4. Creates log directory
-5. Bootstraps the LaunchDaemon via launchctl
-6. Waits for daemon socket to confirm successful start
-
-### Legacy Manual Installation
-
-If needed, you can also install manually:
-
-```bash
-# Copy plist to LaunchDaemons directory
-sudo cp "/Applications/Agent Harbor.app/Contents/Resources/daemons/com.agentharbor.daemon.plist" \
-        /Library/LaunchDaemons/
-
-# Set correct ownership
-sudo chown root:wheel /Library/LaunchDaemons/com.agentharbor.daemon.plist
-
-# Create log directory
-sudo mkdir -p /Library/Logs/AgentHarbor
-
-# Load and start the daemon
-sudo launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist
-```
+1. Verifies it's running from `/Applications/Agent Harbor.app/Contents/Resources/cli/`
+2. Copies the bundle's `cli/ah-fs-snapshots-daemon` (and `cli/lib`, when the
+   bundle has one) into the root-owned
+   `/Library/Application Support/Agent Harbor/privileged/versions/<version>/bin/`
+3. Points `/Library/Application Support/Agent Harbor/privileged/current` at that version
+4. Copies the plist to /Library/LaunchDaemons/ (it runs
+   `privileged/current/bin/ah-fs-snapshots-daemon`)
+5. Creates the log directory
+6. Boots out a daemon that is already loaded, so a reinstall restarts it on
+   the new version, then bootstraps the LaunchDaemon via launchctl
+7. Waits until the daemon runs and serves its socket, and fails otherwise
+8. Removes earlier versions from `privileged/versions/`
 
 ### Logs
 
@@ -80,7 +69,7 @@ Daemon logs are written to:
 sudo "/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon" uninstall
 ```
 
-This automatically stops the daemon and removes all LaunchDaemon configuration.
+This stops the daemon and removes its LaunchDaemon plist.
 
 ### Via Settings UI
 
@@ -98,13 +87,15 @@ sudo launchctl bootout system /Library/LaunchDaemons/com.agentharbor.daemon.plis
 sudo rm /Library/LaunchDaemons/com.agentharbor.daemon.plist
 ```
 
-## Architecture Detection
+## What the LaunchDaemon runs
 
-The plist references a symlink at:
+The plist runs:
 
 ```
-/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon
+/Library/Application Support/Agent Harbor/privileged/current/bin/ah-fs-snapshots-daemon
 ```
 
-Each DMG is single-arch, so the binary is named `ah-fs-snapshots-daemon` without
-an arch suffix.
+which `install` stages from the bundle, so replacing or removing the app
+bundle does not change the running daemon's files. Each bundle is single-arch,
+so the binary is named `ah-fs-snapshots-daemon` without an arch suffix.
+`uninstall` leaves `privileged/` in place.

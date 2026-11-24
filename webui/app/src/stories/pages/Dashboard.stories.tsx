@@ -11,10 +11,13 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
+import { InboxNavigation } from '../../components/common/InboxNavigation';
 import { AppFrame } from '../../components/layout/AppFrame';
+import { Navbar } from '../../components/layout/Navbar';
 import { createDashboardPageVM } from '../../pages/dashboard/dashboard-page-vm';
 import { DashboardPageView } from '../../pages/dashboard/DashboardPageView';
 import { StorybookProviders } from '../MockProviders';
+import { FakeInboxProvider } from '../fixtures/inbox';
 import {
   createMockDashboardServices,
   defaultDashboardFixture,
@@ -34,14 +37,25 @@ type Story = StoryObj<typeof meta>;
 function page(fixture: DashboardFixture) {
   return (
     <StorybookProviders sessions={fixture.sessions} drafts={fixture.drafts}>
-      <AppFrame>
-        <DashboardPageView vm={createDashboardPageVM(createMockDashboardServices(fixture))} />
-      </AppFrame>
+      <FakeInboxProvider>
+        {/* The dashboard routes render the app's Navbar above the page, as
+            `routes/(app).tsx` does (DASH-1; it carries the window-controls
+            safe area, WUI-SH-9). */}
+        <AppFrame navbar={<Navbar inputRequired={<InboxNavigation />} />}>
+          <DashboardPageView vm={createDashboardPageVM(createMockDashboardServices(fixture))} />
+        </AppFrame>
+      </FakeInboxProvider>
     </StorybookProviders>
   );
 }
 
-/** The dashboard as the operator reviews it: a draft, and sessions in several states. */
+/**
+ * The dashboard as the operator reviews it: a draft, and sessions in several
+ * states. Its bottom row is the home and task pages' one-line status bar
+ * (TDP-AREQ21; operator, 2026-11-21): the inbox's bell and Next, New
+ * conversation and All shortcuts at the left, the focused element's hints at
+ * the right.
+ */
 export const Default: Story = { render: () => page(defaultDashboardFixture()) };
 
 /** Nothing yet: no draft and no session. */

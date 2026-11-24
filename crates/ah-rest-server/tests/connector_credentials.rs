@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_rest_api_contract::{
-    CredentialVaultState, DeclaredCredentialState, ExtensionCredentialStatusResponse,
+    CredentialVaultState, DeclaredCredentialRole, DeclaredCredentialState,
+    ExtensionCredentialStatusResponse,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::service_credential_status::{
@@ -32,11 +33,12 @@ use reqwest::{Client, StatusCode};
 const PASS: &str = "correct horse battery staple";
 
 /// Every secret value sealed below. None may appear in any response.
-const SECRETS: [&str; 4] = [
+const SECRETS: [&str; 5] = [
     "ya29.ACCESS-TOKEN-7f3c",
     "1//REFRESH-TOKEN-91ab",
     "GOCSPX-CLIENT-SECRET-55d2",
     "rk_live_STATIC-KEY-0e4d",
+    "rk_live_WRITE-KEY-c81a",
 ];
 
 async fn spawn_server(
@@ -253,6 +255,187 @@ async fn test_credential_status_refusals_and_a_locked_vault() {
         raw_status(&base, "stripe-finance").await.0,
         StatusCode::NOT_FOUND,
         "a server with no device vault reports no credential status"
+    );
+    handle.abort();
+}
+
+/// Decision R's rule 3 (`specs/Department-SaaS-Connectors.md` §"WebUI
+/// Surface"), which the WebUI applies to the answer: a declared credential of
+/// either role that is missing or ambiguous makes the card *Needs Setup*.
+fn needs_setup(status: &ExtensionCredentialStatusResponse) -> bool {
+    status.credentials.iter().any(|credential| {
+        matches!(
+            credential.state,
+            DeclaredCredentialState::Missing | DeclaredCredentialState::Ambiguous
+        )
+    })
+}
+
+/// The executor credentials are reported too, after the session ones, each
+/// with its role (the operator's ruling of 2026-11-23 on M4's QuickBooks
+/// credential-card question): Stripe's sealed session key and its unsealed
+/// write key, and QuickBooks, whose only credential is the executor's.
+#[tokio::test]
+async fn test_credential_status_reports_executor_credentials_with_their_role() {
+    let vault = sealed_vault();
+    let (base, handle) = spawn_server(Some(reader(vault.path(), PASS))).await;
+    for name in ["stripe-finance", "quickbooks-accounting"] {
+        let (status, body) = raw_status(&base, name).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        let wire: serde_json::Value = serde_json::from_str(&body).expect("json");
+        for credential in wire["credentials"].as_array().expect("credentials") {
+            assert!(
+                credential["role"] == "session" || credential["role"] == "executor",
+                "{name}: every entry carries its role on the wire: {credential}"
+            );
+        }
+    }
+
+    let client = RestClient::from_url(&base, AuthConfig::default()).expect("client");
+    let stripe = client.extension_credential_status("stripe-finance").await.expect("status");
+    assert_eq!(stripe.vault, CredentialVaultState::Readable);
+    let listed: Vec<(&str, DeclaredCredentialRole, DeclaredCredentialState)> =
+        stripe.credentials.iter().map(|c| (c.name.as_str(), c.role, c.state)).collect();
+    assert_eq!(
+        listed,
+        vec![
+            (
+                "stripe-restricted-key",
+                DeclaredCredentialRole::Session,
+                DeclaredCredentialState::Sealed
+            ),
+            (
+                "stripe-write-key",
+                DeclaredCredentialRole::Executor,
+                DeclaredCredentialState::Missing
+            ),
+        ],
+        "the session credential, then the executor's: {stripe:?}"
+    );
+    let write = &stripe.credentials[1];
+    assert!(write.service.is_none() && write.oauth.is_none() && write.intersected_hosts.is_none());
+    assert!(
+        needs_setup(&stripe),
+        "a missing executor credential makes the card Needs Setup"
+    );
+
+    let quickbooks = client
+        .extension_credential_status("quickbooks-accounting")
+        .await
+        .expect("status");
+    assert_eq!(quickbooks.vault, CredentialVaultState::Readable);
+    assert_eq!(quickbooks.credentials.len(), 1, "{quickbooks:?}");
+    let qbo = &quickbooks.credentials[0];
+    assert_eq!(qbo.name, "qbo-write-oauth");
+    assert_eq!(qbo.role, DeclaredCredentialRole::Executor);
+    assert_eq!(qbo.kind, "oauth_subscription");
+    assert_eq!(qbo.state, DeclaredCredentialState::Missing);
+    assert!(
+        needs_setup(&quickbooks),
+        "QuickBooks is not 'nothing to set up'"
+    );
+
+    // Every session credential still reads as a session one.
+    let google = client
+        .extension_credential_status("google-workspace-docs")
+        .await
+        .expect("status");
+    assert!(
+        google.credentials.iter().all(|c| c.role == DeclaredCredentialRole::Session),
+        "{google:?}"
+    );
+    handle.abort();
+}
+
+/// An executor credential sealed under its declared service, in the payload
+/// shape `ah credentials add --service stripe --credential stripe-write-key`
+/// writes, is reported `sealed` with the hosts the approved-call executor's
+/// broker would release it to (`bind_one` in `ah-cli`'s
+/// `service_credentials.rs` binds the vault entry `(name, service)` and
+/// intersects by the same `credential_release_hosts`), and its secret never
+/// appears in the body.
+#[tokio::test]
+async fn test_credential_status_reports_a_sealed_executor_credential() {
+    let vault = sealed_vault();
+    {
+        let mut open = ah_vault::Vault::open(vault.path());
+        open.unlock(PASS).expect("unlock the vault");
+        let payload = serde_json::json!({
+            "name": "stripe-write-key",
+            "service": "stripe",
+            "kind": "api_key",
+            "secret": SECRETS[4],
+            "allowed_egress_hosts": ["api.stripe.com"]
+        });
+        open.seal_service_credential(
+            "stripe-write-key",
+            "stripe",
+            &serde_json::to_vec(&payload).expect("json"),
+        )
+        .expect("seal");
+        open.lock();
+    }
+    let (base, handle) = spawn_server(Some(reader(vault.path(), PASS))).await;
+    let (status, _) = raw_status(&base, "stripe-finance").await;
+    assert_eq!(status, StatusCode::OK);
+    let client = RestClient::from_url(&base, AuthConfig::default()).expect("client");
+    let stripe = client.extension_credential_status("stripe-finance").await.expect("status");
+    let write = &stripe.credentials[1];
+    assert_eq!(write.name, "stripe-write-key");
+    assert_eq!(write.role, DeclaredCredentialRole::Executor);
+    assert_eq!(write.state, DeclaredCredentialState::Sealed);
+    assert_eq!(write.service.as_deref(), Some("stripe"));
+    assert_eq!(
+        write.intersected_hosts.as_deref(),
+        Some(&["api.stripe.com".to_string()][..])
+    );
+    assert!(
+        !needs_setup(&stripe),
+        "both roles sealed: not Needs Setup: {stripe:?}"
+    );
+    handle.abort();
+}
+
+/// A vault the daemon cannot unlock leaves every credential of both roles
+/// `unknown`, each still with its role.
+#[tokio::test]
+async fn test_credential_status_locked_vault_leaves_both_roles_unknown() {
+    let vault = sealed_vault();
+    let (base, handle) = spawn_server(Some(reader(vault.path(), "not the passphrase"))).await;
+    let client = RestClient::from_url(&base, AuthConfig::default()).expect("client");
+    let stripe = client.extension_credential_status("stripe-finance").await.expect("status");
+    assert_eq!(stripe.vault, CredentialVaultState::Locked);
+    assert!(stripe.vault_problem.is_some(), "{stripe:?}");
+    let listed: Vec<(&str, DeclaredCredentialRole, DeclaredCredentialState)> =
+        stripe.credentials.iter().map(|c| (c.name.as_str(), c.role, c.state)).collect();
+    assert_eq!(
+        listed,
+        vec![
+            (
+                "stripe-restricted-key",
+                DeclaredCredentialRole::Session,
+                DeclaredCredentialState::Unknown
+            ),
+            (
+                "stripe-write-key",
+                DeclaredCredentialRole::Executor,
+                DeclaredCredentialState::Unknown
+            ),
+        ]
+    );
+    let quickbooks = client
+        .extension_credential_status("quickbooks-accounting")
+        .await
+        .expect("status");
+    assert_eq!(quickbooks.vault, CredentialVaultState::Locked);
+    assert_eq!(quickbooks.credentials.len(), 1, "{quickbooks:?}");
+    assert_eq!(
+        quickbooks.credentials[0].role,
+        DeclaredCredentialRole::Executor
+    );
+    assert_eq!(
+        quickbooks.credentials[0].state,
+        DeclaredCredentialState::Unknown
     );
     handle.abort();
 }

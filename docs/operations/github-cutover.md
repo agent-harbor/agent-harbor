@@ -127,7 +127,7 @@ The AH server's `secrets-loader` decrypts the PEM at boot to
 `/run/agent-harbor/github-app.pem` with `0600` permissions and
 points `github_app_pem_path` at it. The other three secrets are
 loaded into the matching `ServerConfig` fields by the same loader.
-Verify by inspecting the server's `/api/v1/health` response once it's
+Verify by inspecting the server's `/api/v1/healthz` response once it's
 redeployed with the new secret bundle (the health endpoint includes
 a `github_enabled: bool` field — `true` iff all five values are
 loaded).

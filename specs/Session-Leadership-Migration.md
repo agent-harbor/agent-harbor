@@ -287,6 +287,11 @@ Merkle test (`test_snapshot_merkle_deterministic`), and the fleet sync test
 surface + the handoff sequencing) and the **synchronous AHR flush-and-block-until-acked**
 trigger. Everything else is reuse.
 
+A fork into a new devcontainer syncs its workspace through the same fence capture
+and `WorkingTreeMaterializer`
+([Devcontainer-Forking.md](Devcontainer-Forking.md)). Any change to this path
+keeps both callers.
+
 ## Relationship to the Multi-OS Fleet
 
 [`Multi-OS-Testing.md`](Multi-OS-Testing.md) keeps a fixed **leader** plus mirrored
@@ -310,3 +315,5 @@ make relying on it _safe_.
   _not_).
 - [`CLI.md`](CLI.md) — the `ah agent command` namespace and `switch-os` command surface.
 - [`Multi-OS-Testing.md`](Multi-OS-Testing.md) — the complementary leader/followers fleet.
+- [`Devcontainer-Forking.md`](Devcontainer-Forking.md): a fork into a new
+  devcontainer, whose workspace is synced by steps 1 and 5 of this migration.

@@ -1,7 +1,7 @@
 ---
 title: Workspaces
 status: Draft
-last_updated: 2026-11-19
+last_updated: 2026-11-23
 ---
 
 # Workspaces
@@ -360,9 +360,9 @@ ah workspace show
 
 ### `ah workspace repos`
 
-Lists all repositories within the workspace, including their VCS type, current branch, and remote URLs (`--format json` for scripting).
+Lists all repositories within the workspace, including their VCS type, current branch, and remote URLs (`--format json` for scripting). A remote URL is the one Git fetches (`insteadOf` applied), shown with its user info removed, so a token or password embedded in it is never printed.
 
-☐ Planned (RSF-M1): each repository also shows its remote's state from the [repository state fetcher](Repository-State-Fetcher.md#reading-and-subscribing): the default branch and its tip, when that state was last confirmed, and the fetch state with its error (`auth_required`, `unreachable`, …); `--format json` carries the same fields.
+✓ Implemented (RSF-M1 stage 4): each remote also shows its state from the [repository state fetcher](Repository-State-Fetcher.md#reading-and-subscribing): the fetch state with Git's reason for a failure (`ok`, `auth_required`, `not_found`, `unreachable`, `timed_out`, `offline`, …), the default branch and its tip, when that state was last confirmed, and when the next round is due. The model is read from the daemon's database, read-only; a remote is identified as the fetcher identifies it, so one the fetcher models through another checkout is shown too. When background fetching is off in the configuration, the state is marked as not being refreshed. `--format json` carries the same fields in each remote's `fetcher` object (`state`, `error`, `default_branch`, `default_tip`, `confirmed_at`, `last_attempt_at`, `next_due_at`, `tier`, `refreshing`), `null` for a remote the fetcher has no model of; the text form prints one line per modelled remote below its repository.
 
 ```bash
 ah workspace repos

@@ -43,9 +43,15 @@ export interface BrowserProfileManagerProps {
 // =============================================================================
 
 const STATUS_COLOR_CLASSES: Record<string, { dot: string; badge: string }> = {
-  green: { dot: 'bg-green-400', badge: 'bg-green-500/10 text-green-400 border-green-500/20' },
-  amber: { dot: 'bg-amber-400', badge: 'bg-amber-500/10 text-amber-400 border-amber-500/20' },
-  red: { dot: 'bg-red-400', badge: 'bg-red-500/10 text-red-400 border-red-500/20' },
+  green: {
+    dot: 'bg-status-success',
+    badge: 'bg-status-success/10 text-primary border-status-success/40',
+  },
+  amber: {
+    dot: 'bg-status-warning',
+    badge: 'bg-status-warning/10 text-primary border-status-warning/40',
+  },
+  red: { dot: 'bg-status-error', badge: 'bg-status-error/10 text-primary border-status-error/40' },
   gray: { dot: 'bg-muted', badge: 'bg-surface-hover/50 text-secondary border-bdr' },
 };
 
@@ -99,14 +105,14 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h3 class="font-mono text-sm font-semibold text-heading">Browser Profiles</h3>
+          <h3 class="text-base font-semibold text-heading">Browser Profiles</h3>
           <p class="mt-0.5 text-xs text-muted">
             Manage browser profiles for AI agent web automation.
           </p>
         </div>
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
+          class="btn btn-primary gap-1.5"
           onClick={() => setShowAddForm(!showAddForm())}
         >
           <svg
@@ -188,10 +194,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
             >
               Cancel
             </button>
-            <button
-              type="submit"
-              class="rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
-            >
+            <button type="submit" class="btn btn-primary">
               Create Profile
             </button>
           </div>
@@ -333,8 +336,8 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
                                     type="button"
                                     class={`rounded px-2 py-1 text-xs transition-colors ${
                                       confirmDeleteId() === profile.id
-                                        ? 'bg-red-500/20 text-red-300 font-medium'
-                                        : 'text-red-400 hover:bg-red-500/10'
+                                        ? 'bg-status-error/10 text-primary font-medium'
+                                        : 'text-status-error-text hover:bg-status-error/10'
                                     }`}
                                     onClick={() => handleDelete(profile)}
                                   >

@@ -142,11 +142,13 @@ def keep_only_own_depends(text: str) -> str:
 class Container:
     """A throwaway container from a local image, without network, removed by its ID."""
 
-    def __init__(self, image: str, mounts: dict[Path, str]):
+    def __init__(self, image: str, mounts: dict[Path, str], options: tuple[str, ...] = ()):
+        """`options` are extra `docker create` options (a test that needs a
+        different seccomp profile, for example)."""
         if not shutil.which("docker"):
             raise AssertionError("docker is not on PATH")
         volumes = [argument for source, target in mounts.items() for argument in ("-v", f"{source}:{target}:ro")]
-        created = subprocess.run(["docker", "create", "--network", "none", *volumes, image, "sleep", "3600"],
+        created = subprocess.run(["docker", "create", "--network", "none", *options, *volumes, image, "sleep", "3600"],
                                  capture_output=True, text=True)
         if created.returncode:
             raise AssertionError(f"docker create {image} failed: {created.stderr}")

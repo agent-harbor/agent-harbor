@@ -14,23 +14,13 @@
 import { createSignal, Show, onMount } from 'solid-js';
 import type { PortalUsageStats, PortalQuotas } from '~/services/portal/types';
 import { portalApiClient, PortalApiError } from '~/services/portal/api';
+import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 
 export interface PortalUsageChartProps {
   /** Initial usage data (for SSR) */
   initialUsageData?: PortalUsageStats;
   /** Initial quotas data (for SSR) */
   initialQuotasData?: PortalQuotas;
-}
-
-/**
- * Format bytes to human-readable string.
- */
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }
 
 /**
@@ -123,7 +113,7 @@ function StatCard(props: {
   };
 
   return (
-    <div class="rounded-xl border border-bdr-subtle bg-surface-overlay p-6 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200">
+    <div class="rounded-xl border border-bdr-subtle bg-surface-overlay p-6 transition-all duration-200">
       <div class="flex items-center">
         <div
           class={`flex h-12 w-12 items-center justify-center rounded-lg ${iconColors[props.icon]}`}

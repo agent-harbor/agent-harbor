@@ -85,16 +85,17 @@ export function ContextWindowIndicator(props: ContextWindowIndicatorProps) {
     viewModel().setExpanded(false);
   };
 
-  // Map usageLevel (from ViewModel) to CSS color classes (View-layer responsibility)
+  // Map usageLevel (from ViewModel) to the arc's status colour (View-layer
+  // responsibility); the colour is on the arc only, the label stays text.
   const colorClass = createMemo(() => {
     const level = viewModel().usageLevel;
     switch (level) {
       case 'low':
-        return 'text-green-500 border-green-500';
+        return 'text-status-success';
       case 'medium':
-        return 'text-yellow-500 border-yellow-500';
+        return 'text-status-waiting';
       case 'high':
-        return 'text-red-500 border-red-500';
+        return 'text-status-error';
     }
   });
 
@@ -107,32 +108,35 @@ export function ContextWindowIndicator(props: ContextWindowIndicatorProps) {
     >
       {/* Circular progress indicator */}
       <div class="relative w-12 h-12">
-        {/* Background circle */}
+        {/* The track: the ring track every pie uses (ProgressDot's), >= 3:1 */}
         <svg class="w-12 h-12 transform -rotate-90" viewBox="0 0 36 36">
           <circle
             cx="18"
             cy="18"
             r="16"
             fill="none"
-            class="stroke-current text-primary dark:text-muted"
+            stroke="var(--border-interactive)"
             stroke-width="2"
           />
-          {/* Progress circle */}
-          <circle
-            cx="18"
-            cy="18"
-            r="16"
-            fill="none"
-            class={`stroke-current ${colorClass()}`}
-            stroke-width="2"
-            stroke-dasharray={`${viewModel().percentage} 100`}
-            stroke-linecap="round"
-          />
+          {/* Progress circle (none at 0 %, so no round-cap dot at twelve) */}
+          <Show when={viewModel().percentage > 0}>
+            <circle
+              cx="18"
+              cy="18"
+              r="16"
+              fill="none"
+              class={`stroke-current ${colorClass()}`}
+              stroke-width="2"
+              pathLength="100"
+              stroke-dasharray={`${viewModel().percentage} 100`}
+              stroke-linecap={viewModel().percentage >= 100 ? 'butt' : 'round'}
+            />
+          </Show>
         </svg>
         {/* Percentage text */}
         <div class="absolute inset-0 flex items-center justify-center">
           <span
-            class={`text-xs font-semibold ${colorClass()}`}
+            class="text-xs font-semibold tabular-nums text-secondary"
             data-testid="context-window-percentage"
           >
             {viewModel().displayText}
@@ -143,14 +147,11 @@ export function ContextWindowIndicator(props: ContextWindowIndicatorProps) {
       {/* Tooltip (expanded state) */}
       <Show when={isExpanded()}>
         <div
-          class="absolute z-10 px-3 py-2 text-sm text-heading popup-surface -top-2 right-14 w-80"
+          class="popup-surface absolute right-full top-0 z-50 mr-1 w-80 max-w-[calc(100vw-1rem)] px-2 py-1.5 text-xs text-primary"
+          role="tooltip"
           data-testid="context-window-tooltip"
         >
-          {/* Arrow pointing to indicator */}
-          <div class="absolute w-2 h-2 bg-surface-overlay transform rotate-45 -right-1 top-4" />
-
-          {/* Tooltip content */}
-          <div class="space-y-1 font-mono text-xs whitespace-pre-line">
+          <div class="space-y-1 whitespace-pre-line tabular-nums leading-[1.4]">
             {viewModel().tooltipContent}
           </div>
         </div>

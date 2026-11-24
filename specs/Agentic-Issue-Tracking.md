@@ -86,19 +86,19 @@ Measured at `3ebbf93ae8` against the repository's own build
 (`$CARGO_TARGET_DIR/debug/ah`, not the `ah` on `PATH`, which is a stale
 system-wide Nix build and answers differently):
 
-| Surface                                          | Status                                                                                                                                                  |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah agent issue confirmed`                       | **implemented** — `crates/ah-cli/src/agent/issue.rs`                                                                                                    |
-| `ah agent issue withdrawn`                       | **implemented**                                                                                                                                         |
-| `ah agent issue show`                            | **implemented**                                                                                                                                         |
-| `ah agent issue new`                             | **NOT IMPLEMENTED** — `ah agent issue --help` lists `confirmed`, `withdrawn`, `show` and no others                                                      |
-| `ah issue` (top level)                           | **NOT IMPLEMENTED** — `ah issue --help` answers `error: unrecognized subcommand 'issue'`                                                                |
-| `[issues]` configuration section                 | **NOT IMPLEMENTED** — `specs/Configuration.md` has no such section                                                                                      |
-| `TodoWrite` interception                         | **NOT IMPLEMENTED** — no interception path names the tool                                                                                               |
-| Issue-file conformance linting                   | **implemented** — `ah lint issues/` runs the rule set of [`Issue-Files.md`](../ah-lib/specs/Issue-Files.md) § "Linting"; 42 files, 0 errors, 3 warnings |
-| Daemon in-memory issue index                     | **NOT IMPLEMENTED** — `issues/` is in no index; every read is a scan                                                                                    |
-| Issues as `.org` files                           | **migrated** at `3b69f3f651` — `issues/` holds 42 `.org` and zero `.md`; `platform/issues/` still holds one `.md`                                       |
-| Everything in § "Coverage against the beads CLI" | **NOT IMPLEMENTED** except the rows marked implemented above                                                                                            |
+| Surface                                          | Status                                                                                                                                                                                                          |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah agent issue confirmed`                       | **implemented** — `crates/ah-cli/src/agent/issue.rs`                                                                                                                                                            |
+| `ah agent issue withdrawn`                       | **implemented**                                                                                                                                                                                                 |
+| `ah agent issue show`                            | **implemented**                                                                                                                                                                                                 |
+| `ah agent issue new`                             | **NOT IMPLEMENTED** — `ah agent issue --help` lists `confirmed`, `withdrawn`, `show` and no others                                                                                                              |
+| `ah issue` (top level)                           | **NOT IMPLEMENTED** — `ah issue --help` answers `error: unrecognized subcommand 'issue'`                                                                                                                        |
+| `[issues]` configuration section                 | **NOT IMPLEMENTED** — `specs/Configuration.md` has no such section                                                                                                                                              |
+| `TodoWrite` interception                         | **NOT IMPLEMENTED** — no interception path names the tool                                                                                                                                                       |
+| Issue-file conformance linting                   | **implemented** — `ah lint issues/` runs the rule set of [`Issue-Files.md`](../ah-lib/specs/Issue-Files.md) § "Linting"; 42 files, 0 errors, 3 warnings                                                         |
+| Daemon in-memory issue index                     | **specified; drafted, not yet committed, compiled or tested** for a hosted checkout's issues and AREQ cards, read over REST — `crates/ah-rest-server/src/workspace_index.rs` (§ "The Daemon's In-Memory Index") |
+| Issues as `.org` files                           | **migrated** at `3b69f3f651` — `issues/` holds 42 `.org` and zero `.md`; `platform/issues/` still holds one `.md`                                                                                               |
+| Everything in § "Coverage against the beads CLI" | **NOT IMPLEMENTED** except the rows marked implemented above                                                                                                                                                    |
 
 Everything in this document other than the rows marked implemented or migrated
 above is proposed.
@@ -347,7 +347,10 @@ obligations:
 
 ## The Daemon's In-Memory Index
 
-**NOT IMPLEMENTED.**
+**Specified (2026-11-23) for the REST read surface; the implementation is
+drafted, not yet committed, compiled or tested**, extended to AREQ
+cards (§ "Serving it, and what it indexes" below); the `ah issue search`
+query surface over it is still **NOT IMPLEMENTED**.
 
 When a project uses Agent Harbor's issue tracking, the **local Agent Harbor
 daemon maintains in-memory indices** for the queries that would otherwise
@@ -393,6 +396,51 @@ this date" — and is in memory because it is cheap to rebuild from the files an
 must never be stale. `extra_paths` is the obvious seam for adding `issues/` to
 the semantic index as well; that is a separate, smaller change and this document
 does not require it.
+
+### Serving it, and what it indexes
+
+The operator, 2026-11-23: "There is also an existing spec describing how the
+daemon builds and maintains an index in memory for issues (and now potentially
+areqs)." The index is held by the REST server the daemon embeds
+(`crates/ah-rest-server/src/workspace_index.rs`), one per checkout root for the
+life of the process, and it serves the workspace index endpoints of
+[REST-Service/API.md → Workspaces](REST-Service/API.md#workspaces), which the
+WebUI's workspace selector counters and browse page read
+([Workspace-Index.md](Workspace-Index.md)).
+
+**What it indexes**, from the checkout of a workspace the server hosts (the
+single-user server's `workspace_root` whose `.ah-workspace` identity is the
+workspace's; a multi-tenant server hosts none and answers `409`):
+
+- **issues**: every `issues/*.org` file, as its `#+TITLE:` and the four required
+  drawer properties of [Issue-Files.md](../ah-lib/specs/Issue-Files.md)
+  (`:status:`, `:recorded:`, `:observed_in:`, `:area:`), its status read by
+  the vocabulary rule of [Workspace-Index.md → WSIX-AREQ5](Workspace-Index.md#wsix-areq5-the-issue-status-rule-statusproposed);
+  `issues/*.md` files are counted as legacy and not listed;
+- **AREQ cards**: every `### <NS>-AREQ<n>` card of `specs/**/*.md`, parsed by the
+  AREQ ledger's own card parser (`ah_areq_ledger::card`), with its heading's
+  line and raw `[status:…]` tag, and the AREQ headings at other levels counted;
+- **milestones**: every `milestones/**/*.milestones.org`, parsed by the ledger's
+  milestone parser (`ah_areq_ledger::milestones`), for the milestones that cite
+  each card, which with the tag decide its status
+  ([Workspace-Index.md → WSIX-AREQ6](Workspace-Index.md#wsix-areq6-the-areq-status-rule-statusproposed)).
+
+**How it stays never stale without re-reading the corpus.** Every read first
+re-stats the three directories (symlinks are not followed) and re-parses only
+the files whose modification time or length changed; a file that disappeared
+leaves the index, which is how a closure (a deletion) is seen at once. A read of
+an unchanged checkout parses nothing. The revision every response carries is a
+digest of the indexed paths and their stamps. Reads of one checkout are
+serialized behind its lock, so concurrent readers wait for one refresh. Bounds:
+at most 5,000 files of each kind, each read up to 1 MiB; an issue's text is
+served up to 256 KiB and an AREQ's spec section up to 400 lines, marked
+`truncated` beyond.
+
+What it does not do yet: watch the directories (a read pays the stat walk;
+watching is the daemon's workspace watcher's job when it indexes for `ah issue
+search`), and index more than the checkout's root repository's `issues/` and
+`specs/` (the other trackers of `[[issues.tracker]]` are configuration this
+document has not implemented).
 
 ### The succession plan
 

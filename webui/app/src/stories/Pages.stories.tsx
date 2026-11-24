@@ -21,6 +21,7 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { For, Show, createSignal } from 'solid-js';
 
 import { StorybookProviders } from './MockProviders';
+import { AdminPageLayout, PortalPageLayout } from './portal-admin-layouts';
 import type { SessionCardViewProps } from '../viewmodel/session-card-vm';
 import type { DraftCardViewProps } from '../viewmodel/draft-card-vm';
 import { InstructionsCard } from '../components/task-details/InstructionsCard';
@@ -200,7 +201,8 @@ const AppPageLayout = (props: {
   return (
     <StorybookProviders>
       <div class="flex h-screen flex-col bg-surface-page">
-        <header class="relative border-b border-white/[0.04] bg-surface-page px-4 py-2 z-30">
+        {/* A stand-in for the Navbar, with its window-controls safe area. */}
+        <header class="window-titlebar relative border-b border-white/[0.04] bg-surface-page px-4 py-2 z-30 window-inset:pl-[var(--window-controls-inset-start)]">
           <div class="flex items-center gap-3">
             {/* Leftmost: sidebar toggle */}
             {props.headerLeft}
@@ -284,100 +286,6 @@ const AppPageLayout = (props: {
           </span>
           <span class="text-muted">Agent Harbor v0.7.0</span>
         </footer>
-      </div>
-    </StorybookProviders>
-  );
-};
-
-/**
- * Admin layout using real sidebar structure.
- * Mirrors the structure of routes/admin.tsx.
- */
-const AdminPageLayout = (props: { children: any; activeNav?: string }) => {
-  const navItems = [
-    { name: 'Dashboard', href: '/admin' },
-    { name: 'Tenants', href: '/admin/tenants' },
-    { name: 'Audit Logs', href: '/admin/audit' },
-    { name: 'Settings', href: '/admin/settings' },
-  ];
-
-  return (
-    <StorybookProviders>
-      <div class="flex h-screen bg-surface-page">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-bdr-subtle bg-surface-overlay md:block">
-          <div class="flex h-16 items-center border-b border-bdr-subtle px-6">
-            <span class="text-lg font-semibold text-heading">Admin</span>
-          </div>
-          <nav class="mt-6 px-3">
-            <ul class="space-y-1">
-              {navItems.map(item => (
-                <li>
-                  <a
-                    href={item.href}
-                    class={`group flex items-center rounded-lg px-3 py-2 text-sm font-medium ${
-                      item.name === (props.activeNav ?? 'Dashboard')
-                        ? 'bg-brand/10 text-brand'
-                        : 'text-secondary hover:bg-surface-hover hover:text-heading'
-                    }`}
-                  >
-                    {item.name}
-                  </a>
-                </li>
-              ))}
-            </ul>
-          </nav>
-        </aside>
-        <div class="flex flex-1 flex-col overflow-hidden">
-          <main class="flex-1 overflow-y-auto p-6">{props.children}</main>
-        </div>
-      </div>
-    </StorybookProviders>
-  );
-};
-
-/**
- * Portal layout using real sidebar structure.
- * Mirrors the structure of routes/portal.tsx.
- */
-const PortalPageLayout = (props: { children: any; activeNav?: string }) => {
-  const navItems = [
-    { name: 'Dashboard', href: '/portal' },
-    { name: 'API Keys', href: '/portal/api-keys' },
-    { name: 'Usage', href: '/portal/usage' },
-    { name: 'Documentation', href: '/portal/docs' },
-    { name: 'Support', href: '/portal/support' },
-    { name: 'Billing', href: '/portal/billing' },
-  ];
-
-  return (
-    <StorybookProviders>
-      <div class="flex h-screen bg-surface-page">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-bdr-subtle bg-surface-overlay md:block">
-          <div class="flex h-16 items-center border-b border-bdr-subtle px-6">
-            <span class="text-lg font-semibold text-heading">Portal</span>
-          </div>
-          <nav class="mt-6 px-3">
-            <ul class="space-y-1">
-              {navItems.map(item => (
-                <li>
-                  <a
-                    href={item.href}
-                    class={`group flex items-center rounded-lg px-3 py-2 text-sm font-medium ${
-                      item.name === (props.activeNav ?? 'Dashboard')
-                        ? 'bg-brand/10 text-brand'
-                        : 'text-secondary hover:bg-surface-hover hover:text-heading'
-                    }`}
-                  >
-                    {item.name}
-                  </a>
-                </li>
-              ))}
-            </ul>
-          </nav>
-        </aside>
-        <div class="flex flex-1 flex-col overflow-hidden">
-          <main class="flex-1 overflow-y-auto p-6">{props.children}</main>
-        </div>
       </div>
     </StorybookProviders>
   );
