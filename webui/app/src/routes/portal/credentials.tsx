@@ -52,7 +52,7 @@ import {
   ENROLLMENT_POLL_INTERVAL_MS,
   shouldPollEnrollment,
   toEnrollmentRenderModel,
-} from '~/viewmodel/enrollment-vm';
+} from '@agent-harbor/webui-shared/viewmodel/enrollment-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export default function PortalCredentialsPage() {

@@ -4,8 +4,9 @@
  *
  * The page stories of the pages moved onto page ViewModels after the first
  * unification pass render over their stand-ins (WTA-AREQ5, WTA-AREQ10): each
- * mounts with every network request failing the test, shows its page, and
- * runs its play function.
+ * mounts with every network request (fetch, EventSource, WebSocket) refused
+ * and recorded, shows its page, runs its play function, and fails if it made
+ * any request.
  */
 
 import { cleanup, render } from '@solidjs/testing-library';
@@ -56,10 +57,31 @@ describe('page stories run over their stand-ins', () => {
     for (const [name, story] of Object.entries(stories as Record<string, StoryLike>)) {
       if (name === 'default' || typeof story.render !== 'function') continue;
       it(`${file} ${name}`, async () => {
+        // Any request a story makes is a stand-in the page is missing: the
+        // test records each and fails on the first (the page itself may
+        // swallow the rejection).
+        const requests: string[] = [];
+        const refuse = (what: string) => {
+          requests.push(what);
+          return new Error(`a story reached the network: ${what}`);
+        };
         vi.stubGlobal(
           'fetch',
           vi.fn(async (input: RequestInfo | URL) => {
-            throw new Error(`a story reached the network: ${String(input)}`);
+            throw refuse(`fetch ${String(input instanceof Request ? input.url : input)}`);
+          }),
+        );
+        // Constructors that refuse: `new EventSource(url)` throws.
+        vi.stubGlobal(
+          'EventSource',
+          vi.fn(function (url: string | URL) {
+            throw refuse(`EventSource ${String(url)}`);
+          }),
+        );
+        vi.stubGlobal(
+          'WebSocket',
+          vi.fn(function (url: string | URL) {
+            throw refuse(`WebSocket ${String(url)}`);
           }),
         );
         const history = createMemoryHistory();
@@ -73,6 +95,9 @@ describe('page stories run over their stand-ins', () => {
         ));
         await vi.waitFor(() => expect(container.querySelector(landmark)).not.toBeNull());
         if (story.play) await story.play({ canvasElement: container as HTMLElement });
+        // Let the effects the page started settle before judging.
+        await new Promise(resolve => setTimeout(resolve, 50));
+        expect(requests).toEqual([]);
       });
     }
   }

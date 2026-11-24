@@ -1888,6 +1888,43 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: REST mock server of the TUI test harness
 
+** FM24: Sessions Consent to the Manager from the CLI (Bridge Manager BRM6)
+   :PROPERTIES:
+   :status: in_progress
+   :executor: mgr-consent@agent-upgrades (high-mem-server)
+   :depends_on: inbox7's POST /api/v1/sessions manager block (9e9d7b0ff1)
+   :complexity: small
+   :END:
+
+   Operator decision 2026-11-24: an interactive session takes the same =manager= block as a task (=autoAnswer=, =autoAnswerTiming=), stored and enforced the same way (=specs/Manager-Agent.md= FM-AREQ8). The server side is inbox7's (=POST /api/v1/sessions=). This milestone is the CLI side, for dotfiles' bridge Manager plan (=milestones/2026-11-24-Bridge-Manager.milestones.org= BRM6 in dotfiles; =bin/ai --ah-auto-answer= is its half there).
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= FM-AREQ8: a direct launch gives the block with =--auto-answer= / =--auto-answer-timing=; its daemon carries it to every server it registers the session with.
+    - =specs/CLI/direct-launchers.md=: =--auto-answer= as the session's consent, and =--auto-answer-timing=.
+    - =specs/REST-Service/API.md= =PUT /api/v1/sessions/{id}/direct=: the optional =manager= field.
+
+*** Deliverables
+    - [X] =ah <agent>= and =ah agent start= resolve =--auto-answer= > =AH_AUTO_ANSWER= > =[manager] auto-answer= and =--auto-answer-timing= > =AH_AUTO_ANSWER_TIMING= > =[manager] auto-answer-timing= into the block (=auto_answer::resolve_launch_manager_request=); a set granting nothing gives no block.
+    - [X] The block is recorded on the launch's session row (=manager_request=, the key a task's is read back from), detached and foreground, and sent on the =CreateTaskRequest= of a =--server= launch.
+    - [X] The daemon's direct registration carries it (=DirectSessionRegistration.manager=); the server stores it with the direct session; the store prefers the row's block over a cached session's.
+
+*** Verification
+    - test_name: direct_launch_carries_its_manager_consent_to_the_hub
+      file: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs
+      description: A real =ah claude --detach= with =--auto-answer questions --auto-answer-timing earliest= stores the block on its row on the host and on the hub; a launch without consent stores none in either place.
+      status: pending
+      allowed_mocks: the fake agent behind AH_CLAUDE_BINARY (the suite's own)
+    - test_name: a_launch_records_a_manager_block_only_when_it_consents
+      file: crates/ah-cli/src/auto_answer.rs
+      description: The block's JSON equals a task's; the launcher default, =none= and the empty set give no block; the default timing is left out.
+      status: pending
+    - test_name: database_store_get_session_reads_the_rows_manager_consent_over_the_cache
+      file: crates/ah-rest-server/src/models.rs
+      description: A block written to a cached session's row is the one the store answers.
+      status: pending
+    - The Manager answering a consenting session's native-TUI question and refusing a non-consenting one's, end to end, rides on inbox7's =manager_full_loop_e2e.rs= cases 2-3, which are ignored until a headless passthrough recording runs the question pipe (=issues/2026-11-24-a-headless-passthrough-recording-runs-no-native-tui-question-pipe.org=); the scheduler-level cases are =evaluation_scheduler_rest.rs=.
+||||||| 3239f5a8ea
+
 ** FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
    :PROPERTIES:
    :status: in_progress

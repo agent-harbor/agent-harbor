@@ -38,3 +38,15 @@
 * Related
 
   =specs/Input-Commands.md= (proposed), FES-AREQ4 (extension commands).
+
+* Status (2026-11-24)
+
+  Waiting for Input Commands. The operator decided on 2026-11-23 that the
+  =command= action stays specified and unimplemented until
+  =specs/Input-Commands.md= is implemented; the operator considers input
+  commands approved and orthogonal to intents. Its sibling is the proposed
+  =specs/Intents.md=: a status row widget's =intent= action
+  (=agent-harbor://= intent URLs, gated by origin and by the Extension's
+  intent-form capabilities), one form of which prepares an input command
+  in the launcher or the command palette. That spec is drafted for the
+  operator's review (milestone M9b, part 3) and nothing of it is built.

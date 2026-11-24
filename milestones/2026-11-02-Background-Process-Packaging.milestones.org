@@ -3106,7 +3106,7 @@
    :depends_on: BPP-M1
    :complexity: medium
    :requires: macos
-   :next_steps: Implemented and verified on Linux; the next release dry run's "Build macOS app" job must pass its "Check bundled claude-code-acp (app)" step, the first run of the launcher with the real Electron executable under the hardened runtime. Then delete the issue file and complete this milestone. The fleet signing job runs the same check on its first dispatch (BPP-M4 (a)).
+   :next_steps: Blocked on an operator decision (2026-11-24). The release dry runs 45320467851 and 45414257822 failed "Check bundled claude-code-acp (app)". The cause is that afterPack disables the RunAsNode Electron fuse, as specs/Sensitive-Store-Key-Custody.md Client hardening requires, so the launcher's ELECTRON_RUN_AS_NODE=1 is ignored (issues/2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org). The operator must choose: re-enable RunAsNode on macOS, or revise K1 (a). The check now names the fuse at once. After the decision is implemented, a release dry run must pass the step; then delete the issue files and complete this milestone. The fleet signing job runs the same check on its first dispatch (BPP-M4 (a)).
    :END:
 
    Approved: on 2026-11-23 the operator, Zahary Karadjov, decided K1 (a) (=bpp-answers-2026-11-23.md= Part 2, on =bpp-macos-claude-code-acp-question.md=): "bundle claude-code-acp's JS and run it with Electron's own Node (ELECTRON_RUN_AS_NODE=1) through a relative launcher". The bundled AI agents on macOS belong to this campaign: the DMG's =Contents/Resources/cli/= is BPP-M1's release path and the fleet bundle's agents are BPP-M4's (PKG-AREQ8 item 9, A5); no other campaign's milestone or spec names the issue.

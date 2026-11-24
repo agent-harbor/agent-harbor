@@ -58,7 +58,7 @@ let mockAutoSaveState: {
   scheduleAutoSave: vi.fn(),
 };
 
-vi.mock('./useDraftPromptAutoSave', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-feed/draft/useDraftPromptAutoSave', () => ({
   useDraftPromptAutoSave: () => mockAutoSaveState,
 }));
 

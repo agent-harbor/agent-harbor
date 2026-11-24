@@ -27,7 +27,7 @@ import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/hi
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import { treeSearchCompletions } from '../../components/sidebar/tree-search';
-import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import {
   DEFAULT_AREQ_FILTER,
   DEFAULT_ISSUE_FILTER,

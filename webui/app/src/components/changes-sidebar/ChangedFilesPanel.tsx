@@ -23,11 +23,17 @@ import {
   statusTone,
 } from '@agent-harbor/webui-shared/components/common/status-tone';
 
-import { FileDiff } from '../task-details/FileDiff';
-import { LineCounts, ModifiedFiles } from '../task-details/ModifiedFiles';
+import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
+import {
+  LineCounts,
+  ModifiedFiles,
+} from '@agent-harbor/webui-shared/components/task-details/ModifiedFiles';
 import { TaskDiffSummary } from '../task-details/TaskDiffSummary';
-import type { FilePreviewState } from '../task-details/FileDiff';
-import { getStatusBadge, type ModifiedFile } from '../task-details/file-types';
+import type { FilePreviewState } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
+import {
+  getStatusBadge,
+  type ModifiedFile,
+} from '@agent-harbor/webui-shared/components/task-details/file-types';
 import { SelectionComment, diffLineOf, type SelectedRange } from './SelectionComment';
 
 export interface DiffRange {

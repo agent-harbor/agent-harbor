@@ -12,8 +12,12 @@
 
 import type { MilestoneProgressResponse, Session } from '@agent-harbor/rest-client';
 
-import { sumPlanProgress, type Milestone, type PlanProgress } from '../../viewmodel/milestone-vm';
-import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm';
+import {
+  sumPlanProgress,
+  type Milestone,
+  type PlanProgress,
+} from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
+import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import {
   isFinished,
   type CampaignNode,

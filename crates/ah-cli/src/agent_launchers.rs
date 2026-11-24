@@ -545,6 +545,13 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
         // backend) is built by its adapter inside the recorded child; only the
         // key and the binary override come from the caller's environment.
         AgentSoftware::Muse => &["META_API_KEY", "AH_MUSE_BINARY"],
+        // ZCode's synthetic HOME (HOME, USERPROFILE, ZCODE_DATA_BASE_DIR and
+        // its provider file) is built by its adapter inside the recorded
+        // child. The binary override comes from the caller, and so does
+        // ZCode's own transport pair: the CLI ignores the generic proxy
+        // variables and reads only ZCODE_HTTP_PROXY / ZCODE_AGENT_CA_CERT
+        // (specs/3rd-Party-Agents/Zai-ZCode.md § Credential switching).
+        AgentSoftware::Zcode => &["AH_ZCODE_BINARY", "ZCODE_HTTP_PROXY", "ZCODE_AGENT_CA_CERT"],
         _ => &[],
     };
 
@@ -3582,17 +3589,30 @@ impl AgentLaunch {
         // foreground) records the level, and writing it back into the flag
         // hands every later consumer (the Direct API request, the re-exec'd
         // child) the same answer.
+        let launch_config = crate::config::load_config(
+            self.common.cwd.as_ref().and_then(|cwd| cwd.to_str()),
+            None,
+            None,
+        )?;
         let resolved_priority =
             crate::session_priority::resolve_session_priority_with_source_from_config(
                 self.common.priority,
-                &crate::config::load_config(
-                    self.common.cwd.as_ref().and_then(|cwd| cwd.to_str()),
-                    None,
-                    None,
-                )?,
+                &launch_config,
             )?;
         let priority = resolved_priority.level;
         self.common.priority = Some(priority);
+        // The session's consent to the Manager (`specs/Manager-Agent.md`
+        // FM-AREQ8): `--auto-answer` > `AH_AUTO_ANSWER` > `[manager]
+        // auto-answer`, with `--auto-answer-timing` alike. Resolved here with
+        // the priority, so an invalid timing refuses the launch before any
+        // work, and recorded on the session row the launch registers. A launch
+        // that grants nothing records no block.
+        let manager = crate::auto_answer::resolve_launch_manager_request(
+            self.common.auto_answer.clone(),
+            self.common.auto_answer_timing,
+            self.common.task_executor,
+            &launch_config,
+        )?;
 
         // Self-Hosted-Fleet M14: a launch with a server target (`--server`,
         // `--api-base-url`) creates its session on that server, exactly as
@@ -3634,7 +3654,7 @@ impl AgentLaunch {
         // agent run. The child re-execs this same argv with
         // `AH_DETACHED_CHILD` set, which is what stops it detaching
         // again.
-        let work = self.detachable_work(empty_start, json, priority);
+        let work = self.detachable_work(empty_start, json, priority, manager);
         // The same session facts the detached registration writes, for the
         // row a recorded foreground launch registers itself.
         let launch_session = work.launch_session();
@@ -3666,6 +3686,7 @@ impl AgentLaunch {
         empty_start: bool,
         json: bool,
         priority: ah_domain_types::SessionPriority,
+        manager: Option<ah_rest_api_contract::ManagerRequest>,
     ) -> crate::detach::DetachableWork {
         let agent = self.agent;
         crate::detach::DetachableWork {
@@ -3702,6 +3723,7 @@ impl AgentLaunch {
             priority: Some(priority),
             description: self.common.description.clone(),
             name: self.common.requested_name(),
+            manager,
         }
     }
 
@@ -4612,6 +4634,8 @@ define_agent_launcher!(GrokArgs, AgentSoftware::Grok, "Launch Grok Build agent")
 
 define_agent_launcher!(MuseArgs, AgentSoftware::Muse, "Launch Muse Code agent");
 
+define_agent_launcher!(ZcodeArgs, AgentSoftware::Zcode, "Launch ZCode (Z.ai) agent");
+
 define_agent_launcher!(
     AntigravityGuiArgs,
     AgentSoftware::Antigravity,
@@ -5265,6 +5289,7 @@ mod tests {
             "qwen" => QwenArgs, AgentSoftware::Qwen;
             "grok" => GrokArgs, AgentSoftware::Grok;
             "muse" => MuseArgs, AgentSoftware::Muse;
+            "zcode" => ZcodeArgs, AgentSoftware::Zcode;
             "antigravity" => AntigravityGuiArgs, AgentSoftware::Antigravity;
             "agy" => AntiGravityArgs, AgentSoftware::AntiGravity;
         };
@@ -5348,6 +5373,7 @@ mod tests {
                         false,
                         false,
                         ah_domain_types::SessionPriority::default(),
+                        None,
                     );
                     assert_eq!(
                         work.launch_session().name.as_ref(),
@@ -5384,6 +5410,7 @@ mod tests {
             "qwen" => QwenArgs, AgentSoftware::Qwen;
             "grok" => GrokArgs, AgentSoftware::Grok;
             "muse" => MuseArgs, AgentSoftware::Muse;
+            "zcode" => ZcodeArgs, AgentSoftware::Zcode;
             "antigravity" => AntigravityGuiArgs, AgentSoftware::Antigravity;
             "agy" => AntiGravityArgs, AgentSoftware::AntiGravity;
             "session new" => crate::session_cmd::SessionNewArgs, AgentSoftware::Claude;
@@ -6236,6 +6263,7 @@ mod tests {
             .filter(AgentSoftware::has_direct_launcher)
             .collect();
         assert!(launched.contains(&AgentSoftware::Muse));
+        assert!(launched.contains(&AgentSoftware::Zcode));
         for agent in launched {
             assert!(
                 subcommands.iter().any(|name| name == agent.cli_arg()),
@@ -6266,6 +6294,33 @@ mod tests {
                 .iter()
                 .any(|value| value.starts_with("OPENAI_") || value.starts_with("XAI_")),
             "Muse's recorded child must not be handed another provider's key: {env_vars:?}"
+        );
+    }
+
+    /// ZCode campaign M6: the recorded `ah zcode` child gets the binary
+    /// override and ZCode's own transport pair, and none of the variables
+    /// its adapter strips (the credential secret) or another provider's key.
+    #[test]
+    #[serial_test::serial(env)]
+    fn zcode_recording_forwards_binary_override_and_transport_only() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _binary = EnvGuard::set("AH_ZCODE_BINARY", "/opt/invented/zcode");
+        let _proxy = EnvGuard::set("ZCODE_HTTP_PROXY", "http://127.0.0.1:9");
+        let _ca = EnvGuard::set("ZCODE_AGENT_CA_CERT", "/opt/invented/ca.pem");
+        let _secret = EnvGuard::set("ZCODE_CREDENTIAL_SECRET", "invented-zcode-secret");
+        let _zhipu = EnvGuard::set("ZHIPU_API_KEY", "invented-zhipu-key");
+        let _openai = EnvGuard::set("OPENAI_API_KEY", "invented-openai-key");
+
+        let env_vars = recording_env_vars_for_agent(AgentSoftware::Zcode);
+
+        assert!(env_vars.contains(&"AH_ZCODE_BINARY=/opt/invented/zcode".to_string()));
+        assert!(env_vars.contains(&"ZCODE_HTTP_PROXY=http://127.0.0.1:9".to_string()));
+        assert!(env_vars.contains(&"ZCODE_AGENT_CA_CERT=/opt/invented/ca.pem".to_string()));
+        assert!(
+            !env_vars.iter().any(|value| value.starts_with("ZCODE_CREDENTIAL_SECRET")
+                || value.starts_with("ZHIPU_")
+                || value.starts_with("OPENAI_")),
+            "ZCode's recorded child must not be handed a secret or a provider key: {env_vars:?}"
         );
     }
 

@@ -20,6 +20,7 @@
  * - `loading`: nothing has answered yet.
  */
 
+import type { ExecutorSummaryService } from '../services/executor-summary';
 import type { AccountsSummary } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
 import {
   RANGE_MS,
@@ -67,6 +68,12 @@ export interface StandInFleetOptions {
   noResponseTimes?: boolean;
   /** The balance square's shape (balanced, operator-bound, …), overriding the scenario's. */
   balance?: StandInBalanceShape;
+  /**
+   * The shell's executor-summary service (`stand-ins/executors.ts`): when
+   * given, the executor count reads it, as the live fleet pulse reads the
+   * shell's. Default: the count of the CPU scenario's machines.
+   */
+  executors?: ExecutorSummaryService;
 }
 
 export type StandInCpu =
@@ -794,6 +801,13 @@ export function createStandInFleetPulseServices(
     executorCount: () => {
       if (scenario === 'loading') return pending();
       if (scenario === 'unavailable') return gap('executor-cpu');
+      if (options.executors) {
+        return options.executors(undefined).then(summary => ({
+          state: 'ready' as const,
+          value: { available: summary.available, total: summary.total },
+          asOf: now(),
+        }));
+      }
       const kind = cpuKind();
       // The summary is served today even where CPU is not: 4 of 5 then.
       if (kind === 'unavailable') return ready({ available: 4, total: 5 });

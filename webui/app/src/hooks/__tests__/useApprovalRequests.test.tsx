@@ -20,7 +20,7 @@ import type {
   ApprovalDecisionRequest,
   ApprovalRequest,
 } from '@agent-harbor/rest-client';
-import { ApprovalRequestCard } from '../../components/task-details/cards/ApprovalRequestCard';
+import { ApprovalRequestCard } from '@agent-harbor/webui-shared/components/task-details/cards/ApprovalRequestCard';
 import { useApprovalRequests } from '../useApprovalRequests';
 import type { apiClient } from '~/lib/api';
 
