@@ -102,16 +102,19 @@ Top workflows:
 - **LSB-1a** **The fleet pulse strip** is one button that opens the fleet
   dialog; its cells and their states are
   [Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row):
-  **sessions** (working and waiting-for-input counts and lines, the response
-  time), **tok/s** (the burn rate against a thin target line) and, from a row
-  width of 250 px, **cpu** ("N/M executors" over the fleet CPU profile).
-  Nothing in it truncates at any sidebar width from the 220 px minimum up
-  (its width rules:
+  **sessions** (the working count and the operator response latency over
+  the working and waiting lines; the waiting count is the inbox bell's, not
+  repeated here), **tok/s** (the burn rate against a thin target line) and,
+  from a row width of 250 px, **cpu** ("N/M" over the horizontal fleet CPU
+  profile). The shown cells are **equal in width** (the operator,
+  2026-11-24: "the sessions/tokens/cpu indicators should be equal in
+  width"), and nothing in them truncates at any sidebar width from the
+  220 px minimum up (its width rules:
   [Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row),
-  "Widths: nothing truncates"). It sits on `--surface-inset` with no border, so it reads as information
-  beside the bordered + New; its cells are separated by 1 px
-  `--border-subtle` rules; text in text tokens, the waiting count in the
-  waiting text colour, overload in the error text colour.
+  "Widths: equal thirds, nothing truncates"). It sits on `--surface-inset`
+  with no border, so it reads as information beside the bordered + New; its
+  cells are separated by 1 px `--border-subtle` rules; text in text tokens,
+  overload in the error text colour.
 - **LSB-2** **+ New** starts a New Conversation: the `+` glyph in the brand
   colour and the word **New** (12 px / 500), 34 px tall, 10 px horizontal
   padding, 8 px radius, at the
@@ -210,14 +213,13 @@ Top workflows:
   themes) without moving anything; a hovered or focused row never
   re-orders (WHOME-AREQ2 stability).
 - **LSB-20** **Selected** (`aria-current="page"`, the route's session,
-  TDP-AREQ13): identifiable at a glance by a cue of ≥ 3:1 against the
-  sidebar, e.g. a 2–3 px brand bar on the row's left edge or a clearly
-  stepped fill, plus primary-coloured title. Today's `brand/30` border
-  (2.4:1 dark, 1.4:1 light) on `--surface-hover` (1.15:1) is too weak.
-  Fails.
+  TDP-AREQ13): identifiable at a glance by a brand-tinted fill edged all
+  round by a 1 px brand outline (≥ 3:1 against the sidebar) plus
+  heading-coloured title, never a bar on the row's left edge
+  (Design-System.md, "Borders", rule 7).
 - **LSB-21** **Holds the selection** (a collapsed row whose hidden sub-tree
-  holds the selected session): a lighter version of the selected cue
-  (outline or hollow bar), visibly different from both selected and rest
+  holds the selected session): a lighter version of the selected cue (a
+  fainter brand tint, no outline, no bar), visibly different from both selected and rest
   (`components-workspacesidebar--collapsed-sub-tree`).
 - **LSB-22** **History rows:** pie (done tone) or a chat marker (filled
   brand dot for chats), the title (mono), and the relative date at the end

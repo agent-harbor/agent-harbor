@@ -16,7 +16,7 @@ import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-compl
 
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 
-import { HistorySearch } from '../task-details/HistorySearch';
+import { HistorySearch } from '@agent-harbor/webui-shared/components/task-details/HistorySearch';
 import {
   hasTerm,
   TRAFFIC_COLUMNS,

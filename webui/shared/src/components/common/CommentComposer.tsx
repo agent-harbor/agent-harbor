@@ -40,7 +40,7 @@ export function CommentComposer(props: CommentComposerProps): JSX.Element {
   return (
     <>
       <blockquote
-        class="mb-2 line-clamp-3 border-l-2 border-brand/60 pl-2 text-secondary"
+        class="mb-2 line-clamp-3 border-l-2 border-bdr pl-2 text-secondary"
         classList={{ 'font-mono whitespace-pre-wrap': !!props.quote && !!props.code }}
       >
         {props.quote ?? (

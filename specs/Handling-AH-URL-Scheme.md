@@ -202,6 +202,13 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
 
 All URLs should be purely declarative; don’t embed secrets. Reject unknown hosts/components.
 
+☐ _Proposed (2026-11-24):_ [Intents.md](Intents.md) drafts the layer above
+these forms: every `agent-harbor://` intent carries its origin (an Agent
+Harbor surface, an Extension, or this URL handler), and from this handler
+only today's open-a-page forms run unconfirmed; any other form asks in Agent
+Harbor's own UI first. It is not authoritative until the operator approves
+it.
+
 > **Session-share tokens.** The `st` capability token in a shared-session link is
 > an opaque, revocable handle the server resolves; it is not a secret credential
 > and never authorizes more than the grant's scope (view/suggest/drive) — drive is

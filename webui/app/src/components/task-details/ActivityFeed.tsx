@@ -68,10 +68,13 @@ import {
   planActivityLinkSpansHydration,
   sessionEventTimestampOrderKey,
   type SSEConnectionState,
-} from '../../hooks/useActivityTimeline';
+} from '@agent-harbor/webui-shared/hooks/useActivityTimeline';
 import { AgentQuestionLifecycle } from '@agent-harbor/webui-shared/components/task-details/cards/agent-question-lifecycle';
-import { ActivityTimelineVM, type ActivityCard } from '../../viewmodel/activity-timeline-vm';
-import { HeroCardVM } from '../../viewmodel/hero-card-vm';
+import {
+  ActivityTimelineVM,
+  type ActivityCard,
+} from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
+import { HeroCardVM } from '@agent-harbor/webui-shared/viewmodel/hero-card-vm';
 import { subscribeToSession } from '../../lib/sse-manager.js';
 import type { SessionEventSubscriber } from '@agent-harbor/webui-shared/lib/sse-manager';
 // Import the runtime guard from the package directly (not the app's `lib/api`

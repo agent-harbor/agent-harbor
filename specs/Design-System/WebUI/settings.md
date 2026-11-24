@@ -296,7 +296,7 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
   \"I want to use the executive summary UI if the screen size is smaller than
   X\"", and each style's collapsing behaviour, with its spacing, FST-B-52)
   get a section here when they are built; today the default style is saved
-  from the feed's `[GUI [E]]` control (ETS-AREQ3) and nothing else is
+  from the feed's `[[E] GUI]` control (ETS-AREQ3) and nothing else is
   configurable.
 - **SET-52 Voice.** The `VoicePanel` (audio mode, microphone and screen
   context permissions, TTS engine/voice with preview, leader and wake
@@ -386,7 +386,11 @@ Spec: [Communication-Channels.md](../../Communication-Channels.md#webui-channel)
 ### 2.7 Executor summary (`Components/Layout/ExecutorSummary`)
 
 In the global `Navbar`. Spec: [Self-Hosted-Fleet.md](../../Self-Hosted-Fleet.md)
-(the fleet as executors).
+(the fleet as executors). It reads the shell's executor-summary service
+(`services/executor-summary.ts`), the one the sidebar's fleet pulse counts
+executors from, so the two never disagree; its stories render the
+production badge over the stand-in service (`stand-ins/executors.ts`), and
+`--multi-os-open` and `--all-unavailable-open` open its popup.
 
 - **SET-75** Trigger: 32 px tall button, mono count text ("3/4"), a status dot
   or glyph whose colour is paired with the count; `aria-expanded`; hover per
@@ -621,6 +625,8 @@ plus the representative stories named in the other three briefs.
 | `components-layout-executorsummary--multi-os`                    | 1280      |
 | `components-layout-executorsummary--partial-availability`        | 1280      |
 | `components-layout-executorsummary--all-unavailable`             | 1280      |
+| `components-layout-executorsummary--multi-os-open`               | 1280      |
+| `components-layout-executorsummary--all-unavailable-open`        | 1280      |
 
 Missing stories (the capture-tooling agent adds them; stand-in data, no
 production hard-coding):
@@ -640,9 +646,9 @@ production hard-coding):
   instead of the inline stand-in (SET-1);
 - `components-portal-channelsettings--add-menu-open` ("needs a popup-open
   story": play clicks "Add channel") and `--test-failed`;
-- `components-layout-executorsummary--multi-os-open` and
-  `--all-unavailable-open` ("needs a popup-open story": play clicks the
-  trigger); add these to the `popups` group too;
+- the `popups` group entries for `components-layout-executorsummary--multi-os-open`
+  and `--all-unavailable-open` (the stories exist: their play clicks the
+  trigger);
 - `components-forms--gallery`: one story showing input, select, number,
   switch, checkbox, segmented control and the four button kinds in rest,
   hover (forced), focus-visible (forced), error, disabled and busy, for the

@@ -116,6 +116,12 @@ product").
   the themed chevron right after the label (DASH-81).
 - **Activity feed**: every colour derives from the theme tokens; the jump to
   latest is the small round corner button again (FEED-51).
+- **No left-edge accent bars** (Design-System.md "Borders" rule 7): no card,
+  row, callout or selection carries a coloured left bar; state is the chip,
+  a tint or an icon, selection a brand tint with a brand edge all round.
+  Guarded by `no-left-accent-bars.test.ts`.
+- **`[[E] GUI]`** (FST-B-25, CARD-5, ETS-AREQ2): the GUI style box sits in
+  front of the GUI label.
 
 ## Spec accuracy
 

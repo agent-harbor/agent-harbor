@@ -12,16 +12,19 @@ import { createMemo, createResource, type Accessor } from 'solid-js';
 import type { OrgRole } from '@agent-harbor/rest-client';
 
 import type { PluginPanelTransport } from '../../components/plugins/LivePluginPanels';
-import { buildAnalyticsView, type AnalyticsView } from '../../viewmodel/analytics-view-vm';
+import {
+  buildAnalyticsView,
+  type AnalyticsView,
+} from '@agent-harbor/webui-shared/viewmodel/analytics-view-vm';
 import {
   buildCommercialAnalyticsView,
   type CommercialAnalyticsView,
-} from '../../viewmodel/commercial-analytics-view-vm';
+} from '@agent-harbor/webui-shared/viewmodel/commercial-analytics-view-vm';
 import {
   buildPromptFeedView,
   canReviewPromptFeed,
   type PromptFeedView,
-} from '../../viewmodel/prompt-feed-view-vm';
+} from '@agent-harbor/webui-shared/viewmodel/prompt-feed-view-vm';
 import type { AnalyticsServices } from './services';
 
 export interface AnalyticsPageVM {

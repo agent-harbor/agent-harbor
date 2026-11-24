@@ -25,7 +25,7 @@ import {
   type DiffFile,
   computeIntralineDiff,
   formatHunkHeader,
-} from '../diff-viewer-vm';
+} from '@agent-harbor/webui-shared/viewmodel/diff-viewer-vm';
 
 // =============================================================================
 // Test Fixtures

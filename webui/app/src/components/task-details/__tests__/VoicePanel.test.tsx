@@ -6,8 +6,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 
-import { VoicePanel } from '../VoicePanel';
-import type { AssistantFinding, TranscriptSegment } from '../VoicePanel';
+import { VoicePanel } from '@agent-harbor/webui-shared/components/task-details/VoicePanel';
+import type {
+  AssistantFinding,
+  TranscriptSegment,
+} from '@agent-harbor/webui-shared/components/task-details/VoicePanel';
 
 const transcript: TranscriptSegment[] = [
   {

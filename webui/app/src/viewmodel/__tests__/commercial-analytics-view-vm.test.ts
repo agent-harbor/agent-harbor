@@ -21,7 +21,7 @@ import {
   providerOf,
   userTokenTotal,
   UNATTRIBUTED_ACCOUNT,
-} from '../commercial-analytics-view-vm';
+} from '@agent-harbor/webui-shared/viewmodel/commercial-analytics-view-vm';
 
 // A representative commercial payload: two users, two subscriptions, a priced
 // and an unpriced model, activity + concurrency per user.

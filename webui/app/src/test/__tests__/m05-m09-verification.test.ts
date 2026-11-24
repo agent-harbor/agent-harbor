@@ -31,10 +31,14 @@
 import { describe, it, expect, vi } from 'vitest';
 
 // ViewModel imports for M5
-import { TokenUsageVM } from '../../viewmodel/token-usage-vm';
+import { TokenUsageVM } from '@agent-harbor/webui-shared/viewmodel/token-usage-vm';
 
 // ViewModel imports for M7
-import { HeroCardVM, formatElapsedTime, type HeroCardConfig } from '../../viewmodel/hero-card-vm';
+import {
+  HeroCardVM,
+  formatElapsedTime,
+  type HeroCardConfig,
+} from '@agent-harbor/webui-shared/viewmodel/hero-card-vm';
 
 // ViewModel imports for M8
 import {
@@ -42,14 +46,14 @@ import {
   type ActivityTimelineConfig,
   type ActivityCard,
   calculateDimmedCardIds,
-} from '../../viewmodel/activity-timeline-vm';
+} from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 
 // ViewModel imports for M9
 import {
   ActivityCardVM,
   type UserContent,
   type ActivityCardConfig,
-} from '../../viewmodel/activity-card-vm';
+} from '@agent-harbor/webui-shared/viewmodel/activity-card-vm';
 
 // =============================================================================
 // Test Fixtures

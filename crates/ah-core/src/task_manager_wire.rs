@@ -303,6 +303,65 @@ pub enum TaskManagerMessage {
     /// question stays parked for a person. Appended last to keep every prior
     /// SSZ union selector stable.
     DeliverManagerQuestionAnswer(Vec<u8>),
+    /// Follower → recorder, on the session socket: acknowledge every frame
+    /// this connection sent before this one, with
+    /// [`Self::SessionControlAck`] carrying the same id. A command-only client
+    /// (one that sends `InjectInput`, `Signal`, `PtyResize` or
+    /// `DeliverQuestionAnswer` and goes) sends it after its frames and keeps
+    /// the connection until the answer comes, so it is still connected when
+    /// the recorder accepts and attests it: on macOS the kernel stops
+    /// reporting a peer's pid once it has closed, and a peer the recorder
+    /// cannot attest may not steer (`specs/Auto-Daemonization.md`, the session
+    /// socket's steering rule; [`crate::session_control`]). A recorder that
+    /// predates this frame fails to decode it; the PTY recorder then closes
+    /// the connection. Appended last to keep every prior SSZ union selector
+    /// stable.
+    SessionControlAckRequest(u64),
+    /// Recorder → the follower that sent a [`Self::SessionControlAckRequest`]:
+    /// what became of the frames it sent before it. Sent to that connection
+    /// only, never broadcast or kept in the backlog, and only when asked for,
+    /// so no follower that predates it ever receives it. Appended last to
+    /// keep every prior SSZ union selector stable.
+    SessionControlAck(SessionControlAckPayload),
+}
+
+/// [`SessionControlAckPayload::verdict`]: the connection may not steer the
+/// session (it is not attested to run outside every sandbox); its steering
+/// frames were dropped.
+pub const SESSION_CONTROL_REFUSED: u8 = 0;
+/// [`SessionControlAckPayload::verdict`]: the connection may steer, and every
+/// frame it sent since its previous request was handed to the session.
+pub const SESSION_CONTROL_APPLIED: u8 = 1;
+/// [`SessionControlAckPayload::verdict`]: the connection may steer, but at
+/// least one frame since its previous request was not applied (an invalid
+/// resize, a frame this recorder does not take over its session socket, or a
+/// session loop that has gone); [`SessionControlAckPayload::reason`] says
+/// which.
+pub const SESSION_CONTROL_NOT_APPLIED: u8 = 2;
+
+/// Payload of [`TaskManagerMessage::SessionControlAck`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SessionControlAckPayload {
+    /// The id of the [`TaskManagerMessage::SessionControlAckRequest`] answered.
+    pub id: u64,
+    /// [`SESSION_CONTROL_APPLIED`], [`SESSION_CONTROL_REFUSED`] or
+    /// [`SESSION_CONTROL_NOT_APPLIED`]. A reader takes any other value as
+    /// not applied.
+    pub verdict: u8,
+    /// UTF-8 text: why the frames were refused or not applied; empty when
+    /// applied.
+    pub reason: Vec<u8>,
+}
+
+impl SessionControlAckPayload {
+    /// The answer to request `id`.
+    pub fn new(id: u64, verdict: u8, reason: &str) -> Self {
+        Self {
+            id,
+            verdict,
+            reason: reason.as_bytes().to_vec(),
+        }
+    }
 }
 
 /// The version of [`PtyExitSignalPayload`] this build sends and understands.

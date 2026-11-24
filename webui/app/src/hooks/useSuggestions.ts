@@ -25,7 +25,7 @@ import {
   type BackedOffPoll,
 } from '../lib/backed-off-poll';
 import { apiClient } from '~/lib/api';
-import { SuggestionVM } from '~/viewmodel/suggestion-vm';
+import { SuggestionVM } from '@agent-harbor/webui-shared/viewmodel/suggestion-vm';
 import type {
   Suggestion,
   SubmitSuggestionRequest,

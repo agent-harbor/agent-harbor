@@ -57,7 +57,7 @@ import {
   HistoryReadRefused,
   type ChatHistorySessionItemDto,
 } from '../../pages/task-details/history-types';
-import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm';
+import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import { staleMessage } from '../../viewmodel/session-list-state-vm';
 import type { ConversationSummary, Initiative, TreeSession } from '../../pages/home/types';
 import type { SessionCardServicesOverride } from '../../contexts/SessionCardServicesContext';

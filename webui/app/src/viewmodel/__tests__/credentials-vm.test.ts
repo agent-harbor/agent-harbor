@@ -16,7 +16,7 @@ import {
   getAgentTypeIcon,
   formatCredentialAge,
   groupByAgentType,
-} from '../credentials-vm';
+} from '@agent-harbor/webui-shared/viewmodel/credentials-vm';
 
 // =============================================================================
 // Test Fixtures

@@ -336,6 +336,17 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
     if let Some(description) = registration.description.as_deref() {
         config.insert("description".to_string(), json!(description));
     }
+    // The Manager's consent its launch recorded, under the key every session's
+    // is persisted under, so the evaluation scheduler here enforces it as it
+    // does a task's (`specs/Manager-Agent.md` FM-AREQ8).
+    if let Some(manager) = registration.manager.as_ref() {
+        if let Ok(value) = serde_json::to_value(manager) {
+            config.insert(
+                crate::models::PERSISTED_MANAGER_REQUEST_KEY.to_string(),
+                value,
+            );
+        }
+    }
     // The daemon that registered it, `{}` for one that named none: shown as
     // the session's `origin` (Fleet-Observability.md D6). Replaced by every
     // registration, so it names the daemon now sending.

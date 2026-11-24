@@ -8,7 +8,7 @@ import type { Session, TaskSessionInfo } from '~/lib/api';
 import {
   buildStandaloneSessionDagFromSessionList,
   resolveSelectedLeafSessionId,
-} from '../task-details-session-resolution-vm';
+} from '@agent-harbor/webui-shared/viewmodel/task-details-session-resolution-vm';
 
 function session(overrides: Partial<TaskSessionInfo> & { id: string }): TaskSessionInfo {
   return {

@@ -49,11 +49,11 @@ import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
-import { HistorySearch } from '../../components/task-details/HistorySearch';
+import { HistorySearch } from '@agent-harbor/webui-shared/components/task-details/HistorySearch';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
-} from '../../components/task-details/TaskDetailsShell';
+} from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { orgInlineText, orgToMarkdown, plainProse, prepareProse } from '../../lib/org-to-markdown';
 import {
   AREQ_SORTS,

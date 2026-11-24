@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The fleet CPU profile (specs/Fleet-Balance/Fleet-Summary.md § Fleet CPU
- * profile): one bar per executor, sorted by CPU demand, its height the
- * demand over the ideal utilization, so a healthy fleet draws a full
- * rectangle, under-used machines leave it incomplete, and overloaded ones
- * rise above it.
+ * profile): one horizontal bar per executor, stacked with no gaps and sorted
+ * by CPU demand, the longest at the top; its length the demand over the ideal
+ * utilization, so a healthy fleet draws a full rectangle up to the dashed
+ * ideal, under-used machines leave it short at the bottom, and overloaded
+ * ones reach past it as a colour-coded tip.
  *
  * - `util` is the busy share of the executor's cores over the sample
  *   (per-mode CPU time: 1 − (idle + iowait + steal) / total).
@@ -15,7 +16,7 @@
  *   CPU), else, where PSI does not exist (macOS, Windows), the 1-minute load
  *   per core beyond 1, capped at 1. Steal time (a VM's cores taken by its
  *   host) counts as pressure too: the larger of the two.
- * - `demand = util + pressure`; the bar's height is `demand / target`.
+ * - `demand = util + pressure`; the bar's length is `demand / target`.
  * - An executor is **overloaded** when PSI `cpu some` is over 0.25 (the
  *   host-room `full` rule of Fleet-Capacity.md § Signal 1), or without PSI
  *   when its 1-minute load exceeds 1.5 × its cores, or when steal exceeds
@@ -50,8 +51,8 @@ export const OVERLOAD_LOAD_PER_CORE = 1.5;
 export const OVERLOAD_STEAL = 0.1;
 /** Under this share of the target an executor is under-used. */
 export const UNDERUSED_SHARE = 0.5;
-/** The tallest bar drawn, in ideal heights; taller ones are capped. */
-export const MAX_HEIGHT = 1.6;
+/** The longest bar drawn, in ideal lengths; longer ones are capped. */
+export const MAX_LENGTH = 1.6;
 
 export interface CpuDemand {
   util: number;
@@ -59,8 +60,8 @@ export interface CpuDemand {
   /** Where the pressure came from. */
   source: 'psi' | 'load' | 'steal' | 'none';
   demand: number;
-  /** Demand over the target: 1 is the ideal height. */
-  height: number;
+  /** Demand over the target: 1 is the ideal length. */
+  length: number;
   overloaded: boolean;
   underused: boolean;
 }
@@ -93,22 +94,28 @@ export function cpuDemand(e: ExecutorCpu, target = CPU_TARGET): CpuDemand {
     pressure,
     source,
     demand,
-    height: demand / target,
+    length: demand / target,
     overloaded,
     underused: util < UNDERUSED_SHARE * target,
   };
 }
 
-export interface ProfileBar {
-  /** Left edge and width in px. */
-  x: number;
-  w: number;
-  /** Mean height of its executors (1 = ideal). */
-  height: number;
+/**
+ * One row of the profile: a horizontal bar standing for one executor or, with
+ * more executors than pixel rows, for a group of them.
+ */
+export interface ProfileRow {
+  /** Top edge and height in px; rows touch, with no gaps. */
+  y: number;
+  h: number;
+  /** Mean demand over the target of its executors (1 = the ideal); 0 for offline rows. */
+  length: number;
   /** The executors it stands for, most loaded first. */
   executors: string[];
   /** Any of them overloaded. */
   overloaded: boolean;
+  /** Offline executors: drawn empty (the cell's own background, no track). */
+  offline: boolean;
 }
 
 export interface FleetCpuSummary {
@@ -145,120 +152,88 @@ export function fleetCpuSummary(
   };
 }
 
-/** The offline machines' share of the profile: empty slots at the right. */
-export interface OfflineSlot {
-  x: number;
-  w: number;
-  count: number;
-  /** The width of one machine's slot when each machine has its own (few machines), else `null`. */
-  slot: number | null;
-}
+type Member = { name: string; d: CpuDemand | null };
 
-export interface ProfileLayout {
-  bars: ProfileBar[];
-  offline: OfflineSlot | null;
-}
-
-type Row = { e: ExecutorCpu; d: CpuDemand };
-
-function sortedOnline(executors: readonly ExecutorCpu[], target: number): Row[] {
-  return executors
-    .filter(e => e.online)
-    .map(e => ({ e, d: cpuDemand(e, target) }))
-    .sort((a, b) => b.d.height - a.d.height || a.e.executor.localeCompare(b.e.executor));
-}
-
-/** The online rows' bars in `w` px (see {@link profileLayout}). */
-function onlineBars(rows: readonly Row[], w: number, slot?: number): ProfileBar[] {
-  const n = rows.length;
-  if (n === 0 || w <= 0) return [];
-  if (slot !== undefined || n <= w / 3) {
-    const s = slot ?? Math.floor(w / n);
-    const gap = s >= 3 ? 1 : 0;
-    return rows.map((r, i) => ({
-      x: i * s,
-      w: s - gap,
-      height: r.d.height,
-      executors: [r.e.executor],
-      overloaded: r.d.overloaded,
-    }));
+/** `n` members over the pixel rows `[top, top + rows)`: whole rows each, or groups a row. */
+function spread(
+  members: readonly Member[],
+  top: number,
+  rows: number,
+  offline: boolean,
+): ProfileRow[] {
+  const n = members.length;
+  if (n === 0 || rows <= 0) return [];
+  const out: ProfileRow[] = [];
+  if (n <= rows) {
+    // Few: each member its own band; bands differ by at most a pixel.
+    for (let i = 0; i < n; i++) {
+      const y0 = Math.floor((i * rows) / n);
+      const y1 = Math.floor(((i + 1) * rows) / n);
+      const m = members[i]!;
+      out.push({
+        y: top + y0,
+        h: y1 - y0,
+        length: m.d ? m.d.length : 0,
+        executors: [m.name],
+        overloaded: m.d?.overloaded ?? false,
+        offline,
+      });
+    }
+    return out;
   }
-  if (n <= w) {
-    const step = w / n;
-    return rows.map((r, i) => ({
-      x: Math.floor(i * step),
-      w: Math.max(1, Math.floor((i + 1) * step) - Math.floor(i * step)),
-      height: r.d.height,
-      executors: [r.e.executor],
-      overloaded: r.d.overloaded,
-    }));
-  }
-  const bars: ProfileBar[] = [];
-  for (let j = 0; j < w; j++) {
-    const group = rows.slice(Math.floor((j * n) / w), Math.floor(((j + 1) * n) / w));
+  // Many: pixel row j stands for members floor(j·n/rows) .. floor((j+1)·n/rows) − 1,
+  // its length their arithmetic mean (each machine weighs the same).
+  for (let j = 0; j < rows; j++) {
+    const group = members.slice(Math.floor((j * n) / rows), Math.floor(((j + 1) * n) / rows));
     if (group.length === 0) continue;
-    bars.push({
-      x: j,
-      w: 1,
-      height: group.reduce((sum, r) => sum + r.d.height, 0) / group.length,
-      executors: group.map(r => r.e.executor),
-      overloaded: group.some(r => r.d.overloaded),
+    out.push({
+      y: top + j,
+      h: 1,
+      length: group.reduce((s, m) => s + (m.d ? m.d.length : 0), 0) / group.length,
+      executors: group.map(m => m.name),
+      overloaded: group.some(m => m.d?.overloaded === true),
+      offline,
     });
   }
-  return bars;
+  return out;
 }
 
 /**
- * The profile in a box `width` px wide (Fleet-Summary.md § Fleet CPU
- * profile → Drawing). The online executors are sorted by demand, most loaded
- * first, ties by name. The offline ones take the right end, their share of
- * the width proportional to their number (the operator, 2026-11-24), drawn as
- * empty slots so offline reads differently from idle at 0 %.
+ * The profile's rows in a box `height` px tall (Fleet-Summary.md § Fleet CPU
+ * profile → Drawing): the online executors sorted by demand, most loaded at
+ * the top (ties by name), then the offline ones at the bottom.
  *
- * - With at most `width / 3` executors in all, every executor, online or
- *   offline, gets an equal whole-pixel slot (a 1 px gap inside it).
- * - Otherwise the offline share is `round(width × offline / all)` px, at
- *   least 1 px when any is offline and leaving at least 1 px when any is
- *   online. The online executors fill the rest: a 1 px column each when they
- *   fit, else each pixel column `j` of `w` stands for the executors
- *   `floor(j·n/w) .. floor((j+1)·n/w) − 1` and its height is their arithmetic
- *   mean (each machine weighs the same), overloaded when any of them is.
+ * - With at most one executor a pixel row, every executor, online or
+ *   offline, gets a whole-pixel band (`floor` boundaries, so bands differ by
+ *   at most a pixel), with no gaps.
+ * - Otherwise the offline share is `round(height × offline / all)` rows, at
+ *   least 1 when any is offline and leaving at least 1 when any is online;
+ *   the online executors fill the rows above, a pixel row standing for a
+ *   group whose length is their mean, overloaded when any of them is, so
+ *   averaging never hides an overload.
  */
-export function profileLayout(
+export function profileRows(
   executors: readonly ExecutorCpu[],
-  width: number,
+  height: number,
   target = CPU_TARGET,
-): ProfileLayout {
-  const rows = sortedOnline(executors, target);
-  const total = executors.length;
-  const nOff = total - rows.length;
-  const w = Math.max(1, Math.floor(width));
-  if (total === 0) return { bars: [], offline: null };
-  if (total <= w / 3) {
-    const slot = Math.floor(w / total);
-    return {
-      bars: onlineBars(rows, rows.length * slot, slot),
-      offline: nOff > 0 ? { x: rows.length * slot, w: nOff * slot, count: nOff, slot } : null,
-    };
+): ProfileRow[] {
+  const rowsPx = Math.max(1, Math.floor(height));
+  const online: Member[] = executors
+    .filter(e => e.online)
+    .map(e => ({ name: e.executor, d: cpuDemand(e, target) }))
+    .sort((a, b) => b.d!.length - a.d!.length || a.name.localeCompare(b.name));
+  const offline: Member[] = executors
+    .filter(e => !e.online)
+    .map(e => ({ name: e.executor, d: null }));
+  const total = online.length + offline.length;
+  if (total === 0) return [];
+  if (total <= rowsPx) {
+    // One band each across the whole box: online first, then offline.
+    const all = spread([...online, ...offline], 0, rowsPx, false);
+    return all.map((r, i) => ({ ...r, offline: i >= online.length }));
   }
-  let wOff = nOff > 0 ? Math.max(1, Math.round((w * nOff) / total)) : 0;
-  if (rows.length > 0) wOff = Math.min(wOff, w - 1);
-  const wOn = w - wOff;
-  return {
-    bars: onlineBars(rows, wOn),
-    offline: nOff > 0 ? { x: wOn, w: wOff, count: nOff, slot: null } : null,
-  };
-}
-
-/** The online executors' bars alone, in the whole width (no offline share). */
-export function profileBars(
-  executors: readonly ExecutorCpu[],
-  width: number,
-  target = CPU_TARGET,
-): ProfileBar[] {
-  return profileLayout(
-    executors.filter(e => e.online),
-    width,
-    target,
-  ).bars;
+  let off = offline.length > 0 ? Math.max(1, Math.round((rowsPx * offline.length) / total)) : 0;
+  if (online.length > 0) off = Math.min(off, rowsPx - 1);
+  const on = rowsPx - off;
+  return [...spread(online, 0, on, false), ...spread(offline, on, off, true)];
 }
