@@ -400,7 +400,7 @@ function DiffLine(props: { line: DiffLineProps; digits?: number }): JSX.Element 
       >
         {MARKERS[lineType()]}
       </div>
-      <div class="flex-1 pr-3" role="cell">
+      <div class="flex-1 pr-3" role="cell" data-diff-code>
         {renderLineContent(
           props.line.content,
           props.line.highlightRanges,
@@ -418,10 +418,11 @@ function DiffLine(props: { line: DiffLineProps; digits?: number }): JSX.Element 
 
 /**
  * RSB-36: a hunk scrolls sideways on its own (the gutter stays, sticky), and
- * a clipped right edge fades out (32 px, alpha only) so a cut line reads as
- * "more this way" even where scrollbars are overlays hidden at rest — the
- * activity feed's code blocks' cue. The start edge does not fade: the
- * sticky gutter is there.
+ * a line actually cut at the right edge fades out there (32 px, alpha only),
+ * so it reads as "more this way" even where scrollbars are overlays hidden at
+ * rest — the activity feed's code blocks' cue. A line that ends before the
+ * edge keeps its full row (no fade over its tint). The start edge does not
+ * fade: the sticky gutter is there.
  */
 function HunkScroller(props: { children: JSX.Element }): JSX.Element {
   let scroller: HTMLDivElement | undefined;
@@ -429,7 +430,21 @@ function HunkScroller(props: { children: JSX.Element }): JSX.Element {
   const measure = () => {
     if (!scroller) return;
     const { scrollLeft, scrollWidth, clientWidth } = scroller;
-    setClipped(scrollLeft + clientWidth < scrollWidth - 1);
+    const hunkClipped = scrollLeft + clientWidth < scrollWidth - 1;
+    setClipped(hunkClipped);
+    // The rows whose code runs past the visible edge (read all, then write).
+    const rows = Array.from(scroller.querySelectorAll<HTMLElement>('[role="row"]'));
+    const edge = scroller.getBoundingClientRect().right;
+    const cut = rows.map(row => {
+      const code = row.querySelector<HTMLElement>('[data-diff-code] > span');
+      return hunkClipped && !!code && code.getBoundingClientRect().right > edge + 0.5;
+    });
+    const end = scrollLeft + clientWidth;
+    const fade = `linear-gradient(to right, black ${end - 32}px, transparent ${end}px)`;
+    rows.forEach((row, i) => {
+      row.style.maskImage = cut[i] ? fade : '';
+      row.style.setProperty('-webkit-mask-image', cut[i] ? fade : '');
+    });
   };
   onMount(() => {
     // Absent where nothing lays out (the server, jsdom): measured once.
@@ -441,7 +456,6 @@ function HunkScroller(props: { children: JSX.Element }): JSX.Element {
     }
     onCleanup(() => observer.disconnect());
   });
-  const fade = 'linear-gradient(to right, black calc(100% - 32px), transparent)';
   return (
     <div
       ref={scroller}
@@ -449,7 +463,6 @@ function HunkScroller(props: { children: JSX.Element }): JSX.Element {
       role="rowgroup"
       data-testid="diff-hunk"
       data-clipped={clipped() ? '' : undefined}
-      style={clipped() ? { 'mask-image': fade, '-webkit-mask-image': fade } : undefined}
       onScroll={measure}
     >
       <div class="w-max min-w-full">{props.children}</div>
