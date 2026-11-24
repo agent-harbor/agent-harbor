@@ -219,8 +219,9 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   sliver of feed text visible between them (current 4 px gap shows a cut
   line of the feed, e.g. "running 4 tests", in
   `twelve-questions-seventh-open` — fails).
-- **FB-28** The overlay is as tall as its content up to the column's bottom
-  edge minus 8 px, then scrolls inside; its actions (Submit / Approve /
+- **FB-28** The overlay is as tall as its content up to the top of the
+  column's bottom dock (the composer and the request cards, which it never
+  covers) minus 8 px, then scrolls inside; its actions (Submit / Approve /
   Acknowledge) stay visible: a sticky action row at the overlay's bottom when
   the content scrolls (current `feedback-mockups`: Submit is below the fold
   of a 1000 px viewport — fails).

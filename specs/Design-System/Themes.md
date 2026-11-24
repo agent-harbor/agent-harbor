@@ -47,15 +47,24 @@ own. The two original themes keep their own files,
   (`#f6f8fa`), white boxes on Primer's `#d1d9e0` borders (the column
   dividers too), Primer's accent blue for links, focus and selection, and
   GitHub's green for the one main action of a surface (`--action-primary`,
-  `.btn-primary`: Go, Approve, Send); its foreground and functional colours
-  (accent, success, attention, severe, danger, done). It must not read as
-  Figma Clean.
+  `.btn-primary`: Go, Approve, Send, and a custom feedback form's submit);
+  its foreground and functional colours (accent, success, attention,
+  severe, danger, done), and GitHub's syntax colours (red keywords, purple
+  functions, navy strings, blue constants). It must not read as Figma Clean.
 - **THM-3a Statuses and the brand.** In every theme each status colour is
   apart from every other and from the brand (THM-6): running is never the
   brand's colour (Onyx running is One Dark's cyan, Daylight's the darker
-  Primer blue, Fjord's a clear sky blue apart from the Frost brand and from
-  paused's neutral grey), and queued is never the brand (Nocturne queued is
-  Dracula's pink, its manager accent the lighter lavender).
+  Primer blue, Solar Light's the lighter Solarized blue, Fjord's a clear sky
+  blue apart from the Frost brand and from paused's neutral grey), and
+  queued is never the brand (Nocturne queued is Dracula's pink, its manager
+  accent the lighter lavender). The muted text is a grey, never a hue a
+  link could have (Nocturne's is Dracula's comment grey, not periwinkle).
+- **THM-3b Code.** Each theme's code colours are its editor's where the
+  rules allow (Solar Dark / Solar Light: Solarized's green keywords and cyan
+  strings; Nocturne: Dracula's pink keywords, yellow strings, purple
+  constants, orange parameters), but a string is never the green of a
+  succeeded command's name beside it (THM-6): One Dark's and Nord's strings
+  are their cyan / teal, Neon Cyan's and Figma Clean's teal.
 
 ## THM-4 Mechanism
 
@@ -87,7 +96,8 @@ own. The two original themes keep their own files,
   read it.
 - A theme may set a few roles apart from the section and the brand:
   `--surface-chrome` (the top bar and the status bar; the section's colour
-  unless set), `--action-primary`, `-hover` and `-text` (the `.btn-primary`
+  unless set: Daylight's subtle canvas, Solar Light's base2-ish cream so the
+  bars read as chrome on the base3 page), `--action-primary`, `-hover` and `-text` (the `.btn-primary`
   fill and label; the brand unless set) and `--modal-backdrop` (a tint of the
   theme's own darkest colour, so Solar Light's dimmed page stays in the
   Solarized family rather than turning khaki).
@@ -103,8 +113,10 @@ own. The two original themes keep their own files,
   custom feedback form (a sandboxed iframe) gets, in `ah.feedback.init`, the
   base (`theme`), the id (`themeId`) and the feedback kit's `--ah-*` tokens
   resolved in the theme (`tokens`, mapped from the WebUI's tokens by
-  `FEEDBACK_KIT_TOKENS` in `webui/shared/src/lib/feedback-postmessage.ts`);
-  the kit sets them on its root ([Agent-Feedback.md](../Agent-Feedback.md)).
+  `FEEDBACK_KIT_TOKENS` in `webui/shared/src/lib/feedback-postmessage.ts`;
+  the form's main button is `--ah-action*`, the theme's `--action-primary*`,
+  so Daylight's submit is GitHub green like its Go and Approve); the kit sets
+  them on its root ([Agent-Feedback.md](../Agent-Feedback.md)).
   The lightbox draws dark in every theme from the theme's `--overlay-*`
   tokens (its accent the theme's). Not themed, on purpose: the Agent
   Harbor mark (the sign-in card's logo tile) is the brand asset, cyan on
@@ -149,12 +161,19 @@ Checked for every theme by `webui/app/src/__tests__/theme-contrast.test.ts`
   (`--status-<state>`) >= 3:1 on page, section, card, popup and hover;
 - status colours distinct (OKLab distance, L in 0–1): every pair of the six
   coloured states (active, queued, waiting, warning, error, success) and the
-  two greys (paused, skipped), and the brand against each of them, at least
-  **0.08** apart — about where a 6 px dot or a chip's word still reads as a
-  different colour beside the other; success and waiting, which sit on the
-  yellow-green axis that colour-vision deficiencies shorten, at least
+  two greys (paused, skipped) at least **0.08** apart — about where a 6 px
+  dot or a chip's word still reads as a different colour beside the other;
+  the brand against each of them, and success and waiting (which sit on the
+  yellow-green axis that colour-vision deficiencies shorten), at least
   **0.10**. The two greys are not held apart from each other (their words
   and glyphs tell them apart);
+- the muted text a grey: OKLab chroma at most **0.06**, so metadata never
+  reads as a link;
+- the command line's roles distinct: its argument colours (`--cmd-flag`,
+  `-string`, `-path`, `-op`, `-var`, the redirection; the code's parameter, string,
+  function, keyword and constant) at least **0.06** apart pairwise, and the
+  string at least **0.08** from the command name's status colours
+  (`--cmd-ok`, `-fail`, `-running`);
 - UI boundaries (`--border-interactive`, `--border-popup`, the focus/brand
   ring `--brand-primary`) >= 3:1 on page, section, chrome, card, popup and
   input, and the control edge (`--border-interactive`) also on the hover
@@ -163,8 +182,8 @@ Checked for every theme by `webui/app/src/__tests__/theme-contrast.test.ts`
   hovered row keeps its rules;
 - the diff rows (`--diff-add-bg`, `--diff-del-bg` over the section): every
   syntax colour and the primary and secondary text >= 4.5:1 on them, and
-  each tint moves the section's colour at least 0.015 in the OKLab a/b
-  plane, so an added row reads green, not grey;
+  each tint moves the section's colour at least **0.025** in the OKLab a/b
+  plane, so an added row reads green, not grey or a neutral highlight;
 - the question text >= 4.5:1 and its edge >= 3:1; the manager accent, the
   command line's and the code's syntax colours and the terminal's text
   > = 4.5:1 where they are drawn; the twelve lanes >= 3:1 on the section.
@@ -184,7 +203,7 @@ The key tokens of every theme (the full set: the theme's block in app.css).
 | `--surface-input`        | `#0e1628`     | `#ffffff`             | `#21222c`     | `#2a2f3a`     | `#21252b`     | `#002630`     | `#fffbf0`             | `#ffffff`             |
 | `--text-primary`         | `#f7f5fd`     | `#111827`             | `#f8f8f2`     | `#eceff4`     | `#d7dae0`     | `#eee8d5`     | `#073642`             | `#1f2328`             |
 | `--text-secondary`       | `#abaab1`     | `#4b5563`             | `#c8cad8`     | `#d8dee9`     | `#b4bac6`     | `#a9b7b7`     | `#3f5a62`             | `#424a53`             |
-| `--text-muted`           | `#8190b5`     | `#626b79`             | `#9aa3cf`     | `#a7b1c6`     | `#9ba2af`     | `#8fa1a3`     | `#53686f`             | `#59636e`             |
+| `--text-muted`           | `#8190b5`     | `#626b79`             | `#a4a8c0`     | `#a7b1c6`     | `#9ba2af`     | `#8fa1a3`     | `#53686f`             | `#59636e`             |
 | `--text-heading`         | `#f7f5fd`     | `#000000`             | `#ffffff`     | `#eceff4`     | `#e6e8ec`     | `#fdf6e3`     | `#002b36`             | `#1f2328`             |
 | `--text-inverse`         | `#05070d`     | `#ffffff`             | `#1b1c24`     | `#242933`     | `#1b1e23`     | `#002b36`     | `#fdf6e3`             | `#ffffff`             |
 | `--border-default`       | `#243049`     | `#e2e8f0`             | `#44475a`     | `#434c5e`     | `#3a3f4b`     | `#0d4351`     | `#e4ddc8`             | `#d1d9e0`             |
@@ -192,15 +211,15 @@ The key tokens of every theme (the full set: the theme's block in app.css).
 | `--border-popup`         | `#5a6e9a`     | `#7f8a9c`             | `#7f8ac0`     | `#8590a8`     | `#7a8396`     | `#6b8a91`     | `#74868a`             | `#818b98`             |
 | `--brand-primary`        | `#8ff5ff`     | `#1a66d9`             | `#bd93f9`     | `#88c0d0`     | `#61afef`     | `#6cb4ea`     | `#1b6aa6`             | `#0969da`             |
 | `--brand-hover`          | `#00deec`     | `#0044ff`             | `#ff79c6`     | `#8fbcbb`     | `#82c0f3`     | `#2aa198`     | `#155a8d`             | `#0550ae`             |
-| `--status-active`        | `#38bdf8`     | `#0284c7`             | `#8be9fd`     | `#5ea9e0`     | `#4cc2c6`     | `#268bd2`     | `#2a86c8`             | `#0550ae`             |
-| `--status-queued`        | `#a78bfa`     | `#7c3aed`             | `#ff79c6`     | `#c895bf`     | `#c678dd`     | `#8a8fdb`     | `#7a52b3`             | `#8250df`             |
+| `--status-active`        | `#38bdf8`     | `#0891b2`             | `#8be9fd`     | `#58a3e6`     | `#47c6bf`     | `#268bd2`     | `#2888dd`             | `#054a9c`             |
+| `--status-queued`        | `#a78bfa`     | `#7c3aed`             | `#ff79c6`     | `#c895bf`     | `#c678dd`     | `#8d8adc`     | `#7a52b3`             | `#8250df`             |
 | `--status-waiting`       | `#fbbf24`     | `#b98000`             | `#f1fa8c`     | `#ebcb8b`     | `#e5c07b`     | `#b58900`     | `#977a00`             | `#9a6700`             |
-| `--status-warning`       | `#fb923c`     | `#ea580c`             | `#ffb86c`     | `#e09868`     | `#d19a66`     | `#e7782f`     | `#b25a00`             | `#bc4c00`             |
+| `--status-warning`       | `#fb923c`     | `#ea580c`             | `#ffb86c`     | `#e09868`     | `#d19a66`     | `#e7782f`     | `#b25a00`             | `#c55a00`             |
 | `--status-error`         | `#ff716c`     | `#dc2626`             | `#ff5555`     | `#de6873`     | `#e06c75`     | `#e8504c`     | `#c8283a`             | `#d0213a`             |
-| `--status-success`       | `#4ade80`     | `#15803d`             | `#50fa7b`     | `#a3be8c`     | `#98c379`     | `#5fa83c`     | `#3d7f2a`             | `#1a7f37`             |
+| `--status-success`       | `#4ade80`     | `#15803d`             | `#50fa7b`     | `#a5bf84`     | `#98c379`     | `#5fa83c`     | `#3d7f2a`             | `#1a7f37`             |
 | `--status-paused`        | `#94a3b8`     | `#64748b`             | `#a2aacb`     | `#8a8f99`     | `#8b93a3`     | `#839496`     | `#6b7f86`             | `#6e7781`             |
-| `--status-skipped`       | `#6b7280`     | `#7b8494`             | `#7c82a0`     | `#8792a8`     | `#7d8491`     | `#6c8188`     | `#6f8186`             | `#818b98`             |
-| `--status-active-text`   | `#7dd3fc`     | `#075985`             | `#8be9fd`     | `#9ccbef`     | `#7fd3d6`     | `#6db5ec`     | `#175d91`             | `#033d8b`             |
+| `--status-skipped`       | `#6b7280`     | `#7b8494`             | `#7c82a0`     | `#8792a8`     | `#7d8491`     | `#6c8188`     | `#7c878b`             | `#818b98`             |
+| `--status-active-text`   | `#7dd3fc`     | `#075985`             | `#8be9fd`     | `#9ccbef`     | `#7fd3d6`     | `#6db5ec`     | `#175d91`             | `#054a9c`             |
 | `--status-queued-text`   | `#c4b5fd`     | `#6d28d9`             | `#ff9fd5`     | `#dcb5d5`     | `#d7a0e8`     | `#a9adea`     | `#643f9c`             | `#6639ba`             |
 | `--status-waiting-text`  | `#fcd34d`     | `#855800`             | `#f1fa8c`     | `#ebcb8b`     | `#e5c07b`     | `#d9a92a`     | `#735d00`             | `#7d4e00`             |
 | `--status-warning-text`  | `#fdba74`     | `#a63c0c`             | `#ffc98f`     | `#e0a593`     | `#deb38b`     | `#f08d62`     | `#8f4700`             | `#953800`             |
@@ -210,7 +229,10 @@ The key tokens of every theme (the full set: the theme's block in app.css).
 | `--status-skipped-text`  | `#9ca3af`     | `#575f6c`             | `#a6abc4`     | `#a9b2c4`     | `#a4aab6`     | `#93a1a1`     | `#57696f`             | `#59636e`             |
 | `--question-fg`          | `#fcd34d`     | `#92400e`             | `#ffc98f`     | `#ebcb8b`     | `#e5c07b`     | `#d9a92a`     | `#6e5200`             | `#7d4e00`             |
 | `--manager-accent`       | `#c084fc`     | `#7e22ce`             | `#d6acff`     | `#c9a5c2`     | `#d293e5`     | `#ec7fa8`     | `#5c61b8`             | `#8250df`             |
-| `--surface-chrome`       | = section     | = section             | = section     | = section     | = section     | = section     | = section             | `#f6f8fa`             |
+| `--cmd-op`               | `#c084fc`     | `#7e22ce`             | `#ff79c6`     | `#deb9d7`     | `#db8cf3`     | `#94a717`     | `#576800`             | `#c9182b`             |
+| `--cmd-string`           | `#5eead4`     | `#116f75`             | `#f1fa8c`     | `#7cd3bd`     | `#56b6c2`     | `#35ada2`     | `#006e68`             | `#0a3069`             |
+| `--cmd-path`             | `#60a5fa`     | `#1d4ed8`             | `#8be9fd`     | `#95cddd`     | `#61afef`     | `#4aa3e3`     | `#1666a2`             | `#8041d6`             |
+| `--surface-chrome`       | = section     | = section             | = section     | = section     | = section     | = section     | `#f6efdb`             | `#f6f8fa`             |
 | `--action-primary`       | = brand       | = brand               | = brand       | = brand       | = brand       | = brand       | = brand               | `#1f883d`             |
 | `--action-primary-hover` | = brand hover | = brand hover         | = brand hover | = brand hover | = brand hover | = brand hover | = brand hover         | `#1a7f37`             |
 | `--modal-backdrop`       | black 60 %    | `rgb(15 23 42 / 0.3)` | black 60 %    | black 60 %    | black 60 %    | black 60 %    | `rgb(0 43 54 / 0.28)` | `rgb(31 35 40 / 0.3)` |
