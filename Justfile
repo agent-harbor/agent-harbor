@@ -5128,6 +5128,11 @@ check-tarball-ah-channel channel +tarballs:
 test-check-nfpm-packages:
     @python3 "{{root-dir}}/tests/check_nfpm_packages_test.py"
 
+# The packages scripts/verify-electron-linux.sh mounts into its containers are
+# readable by a container user that is not the file owner (dry run 45320467851).
+test-verify-electron-linux-staging:
+    @python3 -I "{{root-dir}}/tests/verify_electron_linux_staging_test.py"
+
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
 # package is refused.

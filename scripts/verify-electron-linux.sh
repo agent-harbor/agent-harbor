@@ -250,6 +250,14 @@ stage_nfpm_packages() {
   local -a found
   [[ -f "$source" ]] && source="$(dirname "$source")"
   dir="$(mktemp -d)"
+  # The packages are public build outputs, and the container that mounts this
+  # directory is not always the runner's own user: with a user-namespaced or
+  # rootless Docker its root maps to another uid. mktemp creates the directory
+  # 0700 and cp keeps a 0600 source mode (a runner with umask 077 produces
+  # those), so that container sees nothing, the `/pkg/*.deb` glob stays
+  # literal and apt answers "Unsupported file /pkg/*.deb given on commandline"
+  # (release dry run 45320467851). Make the directory and files readable.
+  chmod 755 "$dir"
   for name in agent-harbor agent-harbor-fs agent-harbor-ai-tools; do
     found=()
     if [[ "$format" == deb ]]; then
@@ -263,6 +271,7 @@ stage_nfpm_packages() {
       return 1
     fi
     cp -- "${found[0]}" "${dir}/"
+    chmod 644 "${dir}/$(basename -- "${found[0]}")"
   done
   printf '%s\n' "$dir"
 }
