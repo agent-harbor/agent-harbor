@@ -667,7 +667,7 @@ An AREQ is in exactly one stage at a time:
 
 | Stage                | Means                                                                               | Computed from                                                                                     |
 | -------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card                                                                   |
+| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card (see below)                                                       |
 | `approved`           | Approved (as worded, or after rewording), by the operator or by the approval policy | `[status:approved]` (the operator) or `[status:approved by policy:<value>]` (FM-AREQ50)           |
 | `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                             |
 | `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                            |
@@ -685,6 +685,12 @@ shipped into a release, etc."); `landed on mainline`, `rejected`, `superseded`
 and `withdrawn` are the "etc." (all kept, operator, 2026-11-19). A repository
 with no `unstable` branch skips `merged into agents`; one with no releases ends
 at `landed on mainline`.
+
+The stage tags are read from the card's heading only, with or without code-span
+backticks around them. A `☐ Proposed` marker is the documentation conventions'
+implementation-status mark for design text (planned, not built), not an AREQ
+stage: it does not make a card `proposed`, and a card that carries it is staged
+by its heading tags like any other.
 
 An approved AREQ is **stuck** when its stage has not changed for
 `areq-ledger.stuck-after` (default 3 days), or when a plan or spec change citing
@@ -776,18 +782,24 @@ programming language, product scope, …) and reads the user's expertise in it
 from the user's profile
 ([Agent-Memory.md → Expertise](Agent-Memory.md#expertise-expertisemd)):
 
-- **Where the user is expert**, or the profile has no evidence for the domain,
-  only an AREQ whose text is close to verbatim to the user's words and
-  unambiguous is approved; one the agent had to reword, combine or interpret is
-  written `[status:proposed]` and the user is asked.
+- **Where the profile has no evidence for the domain**, the Manager asks the
+  user first how well they know it (operator decision, 2026-11-24), records the
+  answer as the domain's line in the profile, and then applies the rule below
+  for that level. Until the user answers, the AREQ is written
+  `[status:proposed]`.
+- **Where the user is expert**, only an AREQ whose text is close to verbatim to
+  the user's words and unambiguous is approved; one the agent had to reword,
+  combine or interpret is written `[status:proposed]` and the user is asked.
 - **Where the user is less expert** (`familiar` or `novice`), the agent also
   approves a reworded AREQ whose interpretation it is confident in, and asks
   only when the readings it cannot choose between would lead to materially
   different products. The less expert the user, the fewer such questions.
 
-Treating a domain with no evidence as expert is this spec's choice: a profile
-that has learnt nothing yet asks rather than decides for the user, and it
-learns from the answers (Agent-Memory.md).
+A domain with no evidence is asked about, not assumed (operator decision,
+2026-11-24, replacing this spec's choice of 2026-11-19 to treat it as expert):
+the question about the user's expertise is asked once per domain, its answer is
+the profile's evidence for that domain, and later AREQs in the domain are judged
+without asking again (Agent-Memory.md).
 
 **Provenance and attribution.** Every AREQ card carries its provenance, using
 the vocabulary of
@@ -833,7 +845,12 @@ not, or when both hold it and the expertise profile
 them more expert in the AREQ's domain. The distilling agent writes the
 override as an edit of the card: the new text, `[approved-by:<person>/<role>]`
 of the overriding person, and an `Overridden:` line naming who overrode whom,
-when, and the message, so the card keeps its history. An override by someone
+when, and the message, so the card keeps its history. The line reads
+`Overridden: <person>/<role> over <person>/<role>, <YYYY-MM-DD>: <message>`
+(the overriding person first, then the approver overridden, both spelled as in
+`[approved-by:…]`); a card overridden more than once has one such line per
+override, oldest first. A reader that finds another form shows the text after
+`Overridden:` as the message alone. An override by someone
 who does not outrank the approver is not applied: it becomes a proposed change
 for the approver's side, through the ordinary `requirements.change` decision.
 
@@ -2144,6 +2161,12 @@ rewording, what is global); the REST surface is owned by
 [REST-Service/API.md → AREQ Ledger](REST-Service/API.md#areq-ledger), which
 follows them where the two differ.
 
+A proposed AREQ, including one proposed in a Manager conversation, is a card in
+its governing spec file marked with the existing `[status:proposed]` tag; there
+are no `.ah/areqs/` proposal records (FM-AREQ41; confirmed by the operator,
+2026-11-24, verbatim: "I think we already have a way to indicate that an AREQ
+is proposed in the spec file itself. It should go there").
+
 #### Approving, rewording and rejecting
 
 The operator acts on a proposed AREQ in the changes sidebar
@@ -2157,7 +2180,9 @@ The operator acts on a proposed AREQ in the changes sidebar
   `approved`, and it is in the undelivered inventory from then on) and writes
   the spec edit itself: the card, as edited, with `[status:approved]` and
   `[origin:developer]` in place of `[status:proposed]` (operator, 2026-11-19,
-  Q9). Approve on an agent-added card (FM-AREQ50) confirms it the same way.
+  Q9). The card is already in its governing spec file, so Approve changes its
+  marker in place and moves nothing (operator, 2026-11-24). Approve on an
+  agent-added card (FM-AREQ50) confirms it the same way.
 - **Reject** writes `[status:rejected]` with an optional reason the Manager
   reads.
 - **Comment** (operator, 2026-11-18) sends `Regarding "<selection>": <comment>`

@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23: T4 KEEP (completed); T2, T3 and T5 DROP, BLOCKED until the operator decides whether a DROP closes them as findings and T6 combines T4 only (vuc-second-wave-proposal-2026-11-23.md, Decisions 1-3, with three Voice-Transcription spec gaps). Waiting on the operator also: thresholds for R1, R4, I1, I2, I4 (same file); D1 and D2 approved 2026-11-24 and applied (VUC-S14); next the closing-phrase measurement (VUC-R6), the third C1 run (VUC-C9) and the prototype phrases (VUC-R7), thresholds to be proposed to the operator first. gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463 for reboots). E4 waits on the webcam library choice and per-run approval; R5's recordings are with the operator.
+  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23: T4 KEEP (completed); T2, T3 and T5 DROP, BLOCKED until the operator decides whether a DROP closes them as findings and T6 combines T4 only (vuc-second-wave-proposal-2026-11-23.md, Decisions 1-3, with three Voice-Transcription spec gaps). Waiting on the operator also: thresholds for R1, R4, I1, I2, I4 (same file); D1 and D2 approved 2026-11-24 and applied (VUC-S14); next the closing-phrase measurement (VUC-R6), the third C1 run (VUC-C9) thresholds approved 2026-11-24 and pre-registered, runs in progress; the prototype phrases done (VUC-R7). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463 for reboots). E4 waits on the webcam library choice and per-run approval; R5's recordings are with the operator.
   :last_updated: 2026-11-23
   :current_milestone: C1
   :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 13 of 13 spec milestones applied; first wave: C1, R2, E5, T1, R3 and T4 completed, E1 partial, T2/T3/T5 dropped (decision pending)
@@ -708,11 +708,12 @@
 
 *** Verification
     - test_name: vuc_c9_expected_questions_coverage
-      description: Questions answered from the brief alone, against run 2's 53 of 60, and the talker summary's size; the delegation contract's three cases (answered, tentative then corrected, acknowledged only) checked on what the responder states
+      description: Questions answered from the brief alone, against run 2's 53 of 60, and the talker summary's size; the delegation contract's three cases (answered, tentative then corrected, acknowledged only) checked on what the responder states. VUC-C1's 12 situations, 60 questions and keys, reader prompt and run 2's grader; briefs written again with Expected questions by a writer that never sees the 60 questions (the checker confirms none appears verbatim or near-verbatim in a brief); Qwen3.6-35B-A3B on gpu-server-001, temperature 0, seed 1234. Delegation: 18 spoken workspace questions, 6 per case, to the live-responder prompt with each brief, SPOKEN through gpu-server-002's voice-talker (MiniCPM-o, say -o input, no playback), judged on what the answers state, never on whether they mention the brief
+      threshold: at least 48 of 60 answered from the brief alone (VUC-C1's threshold); Expected questions kept if coverage is not below run 2's 53 of 60, the paired difference reported with a 95 % CI (below 53 the section stays optional and the finding goes to VUC-F1); the talker summary within 4000 tokens in 12 of 12; delegation: 0 stated facts in neither the brief, the prompt nor a finding, and at least 16 of 18 answered as the case requires. approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; vuc-r6-c9-thresholds-2026-11-24.md), as a starting point revisable by evidence in VUC-F1
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Propose the threshold to the operator and pre-register it before the run
+    - [x] Propose the threshold to the operator and pre-register it before the run (approved 2026-11-24 by Zahary Karadjov; talker option (b), spoken through gpu-server-002's voice-talker)
 
 ** VUC-W1: Wake routing (Voice-Activation.md, Q-B5)
    :PROPERTIES:
@@ -948,27 +949,28 @@
 
 *** Verification
     - test_name: vuc_r6_closing_phrases
-      description: False ends (a phrase taken inside dictated text) and missed ends, by kind, over a sweep of the pause and the hold around 400 and 800 ms, and the extra wait after a true closing phrase
+      description: False ends (a phrase taken inside dictated text) and missed ends, by kind, over a sweep of the pause (200, 300, 400, 600 ms) against the hold (500, 800, 1200 ms), and the extra wait after a true closing phrase. Corpus: 70 dictations written fresh and pre-registered before the run, spoken with say -o (no playback): 30 ending on a true closing phrase (10 per kind, 5 of the 30 with a trailing "it" or "this"), 30 with the phrases' words inside the text, 10 longest-match traps ("go ahead ... right away" with a pause shorter and longer than the hold); through T1's STT and the conductor's turn detector fed in real time, as VUC-R2. Host: m1-mini under its everyday load, STT on gpu-server-002's voice-stt
+      threshold: the chosen pause and hold are the smallest pair meeting all of: false ends at most 1 of the 40 non-closing cases; missed ends at most 2 of the 30 true closing phrases; 0 dictations ended as go-ahead-now when a confirm-first phrase or a plain end command was said; at most 1 of 30 with any other wrong kind; extra wait after a true closing phrase p90 at most 1.5 s. If no pair passes, that is a finding and the spec's 400 / 800 ms stay until the operator decides. approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; vuc-r6-c9-thresholds-2026-11-24.md), as a starting point revisable by evidence in VUC-F1
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Propose the threshold and the host to the operator and pre-register them before the run
+    - [x] Propose the threshold and the host to the operator and pre-register them before the run (approved 2026-11-24 by Zahary Karadjov)
 
 ** VUC-R7: The prototypes follow the approved phrases
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-S14
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] The R3 parser's default confirm_words: "send it" replaced by "go ahead" (=PoC/voice-mode/readback/answers.py=); R3's results stay on record as measured with the old words
-    - [ ] The R5 recording script's "send it" lines say "go ahead"
+    - [x] The R3 parser's default confirm_words: "send it" replaced by "go ahead" (=PoC/voice-mode/readback/answers.py=, 71ae91d022e); R3's results stay on record as measured with the old words: =r3_corpus.CONFIRM_WORDS= keeps them, the manifest check compares them and the bench re-scores with them
+    - [x] The R5 recording script's "send it" line says "go ahead" (line 12, vuc-r5-recording-script-2026-11-22.md, with a note to keep any recording made the old way)
 
 *** Verification
-    - test_name: vuc_r7_parser_confirm_words
-      description: The parser's tests pass with "go ahead" as a confirm word, and "send it" is no longer one
-      status: pending
+    - test_name: python3 -m pytest PoC/voice-mode/readback/tests
+      description: vuc_r7_parser_confirm_words. The parser's tests pass with "go ahead" as a confirm word, and "Send it.", "go" and "go ahead and add a test" never commit; check_r3_results.py still re-checks R3's export (92 of 101, PASS) and r3_corpus.py --check reports the corpus OK
+      status: passing 2026-11-24 on m4: 133 passed
 
 ** VUC-I1: Intent parsing (Voice-Dictation-Intents.md)
    :PROPERTIES:

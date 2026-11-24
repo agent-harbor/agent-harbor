@@ -28,8 +28,8 @@ def parse(t, rb=TASK, **cfg):
 
 # -- OK and its synonyms --
 
-@pytest.mark.parametrize("t", ["OK", "OK.", "okay", "Okay!", "O.K.", "yes", "Yes.", "correct", "Send it.",
-                               "Yes, send it.", "OK send it please", "Correct, thanks.", "Okay, thank you.",
+@pytest.mark.parametrize("t", ["OK", "OK.", "okay", "Okay!", "O.K.", "yes", "Yes.", "correct", "Go ahead.",
+                               "Yes, go ahead.", "OK go ahead please", "Correct, thanks.", "Okay, thank you.",
                                "yes yes", "  ok  "])
 def test_confirm(t, testlog):
     r = parse(t)
@@ -38,7 +38,8 @@ def test_confirm(t, testlog):
 
 
 @pytest.mark.parametrize("t", ["yeah", "sounds good", "please", "thanks", "OK, and add a test", "yes and no",
-                               "okay cool", "send", "send it to Bob"])
+                               "okay cool", "send", "send it to Bob", "Send it.", "go",
+                               "go ahead and add a test"])
 def test_confirm_near_misses_never_commit(t, testlog):
     r = parse(t)
     testlog(t, r)
