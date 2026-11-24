@@ -112,7 +112,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
         </div>
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
+          class="btn btn-primary gap-1.5"
           onClick={() => setShowAddForm(!showAddForm())}
         >
           <svg
@@ -194,10 +194,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
             >
               Cancel
             </button>
-            <button
-              type="submit"
-              class="rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
-            >
+            <button type="submit" class="btn btn-primary">
               Create Profile
             </button>
           </div>

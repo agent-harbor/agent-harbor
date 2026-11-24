@@ -553,7 +553,7 @@ const FactorsCard = (props: FactorsCardProps) => {
           </label>
           <button
             type="submit"
-            class="rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
+            class="btn btn-primary"
             data-testid={`enroll-submit-${props.credential.id}`}
           >
             Enroll factor

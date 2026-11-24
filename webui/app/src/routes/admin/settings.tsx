@@ -237,11 +237,7 @@ export default function AdminSettingsPage() {
 
           {/* Save Button */}
           <div class="flex justify-end">
-            <button
-              type="submit"
-              disabled={saving()}
-              class="inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2 disabled:opacity-50"
-            >
+            <button type="submit" disabled={saving()} class="btn btn-primary">
               <Show when={saving()}>
                 <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
               </Show>

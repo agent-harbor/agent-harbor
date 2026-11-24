@@ -328,11 +328,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
 
           {/* Submit Button */}
           <div class="flex justify-end">
-            <button
-              type="submit"
-              disabled={submitting()}
-              class="inline-flex items-center rounded-lg bg-brand px-6 py-3 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)] focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2 disabled:opacity-50"
-            >
+            <button type="submit" disabled={submitting()} class="btn btn-primary">
               <Show when={submitting()}>
                 <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
               </Show>

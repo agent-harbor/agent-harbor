@@ -9,6 +9,7 @@
  * editing config, and deleting channels.
  */
 
+import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { createSignal, For, Show } from 'solid-js';
 import type { NotificationChannel, ChannelType } from '@agent-harbor/rest-client';
 
@@ -88,7 +89,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
         <div class="relative">
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
+            class="btn btn-primary gap-1.5"
             onClick={() => setShowAddMenu(!showAddMenu())}
           >
             <svg
@@ -247,25 +248,11 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
 
                       {/* Enabled toggle */}
                       <td class="px-4 py-3">
-                        <button
-                          type="button"
-                          class={`relative inline-flex h-5 w-9 items-center rounded-full border transition-colors ${
-                            channel.enabled
-                              ? 'border-brand-primary bg-brand-primary'
-                              : 'border-bdr-interactive bg-surface-input'
-                          }`}
-                          onClick={() => props.onToggleChannel?.(channel, !channel.enabled)}
-                          role="switch"
-                          aria-checked={channel.enabled}
-                        >
-                          <span
-                            class={`inline-block h-3.5 w-3.5 transform rounded-full shadow transition-transform ${
-                              channel.enabled
-                                ? 'translate-x-4 bg-white'
-                                : 'translate-x-0.5 bg-text-secondary'
-                            }`}
-                          />
-                        </button>
+                        <Switch
+                          checked={channel.enabled}
+                          label={`${channel.name} enabled`}
+                          onChange={on => props.onToggleChannel?.(channel, on)}
+                        />
                       </td>
 
                       {/* Last used */}

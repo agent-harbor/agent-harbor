@@ -209,10 +209,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
             shown once.
           </p>
         </div>
-        <button
-          onClick={() => setShowCreateForm(true)}
-          class="inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover focus:outline-none focus:ring-1 focus:ring-brand/30 focus:border-brand/50 focus:ring-offset-2"
-        >
+        <button onClick={() => setShowCreateForm(true)} class="btn btn-primary">
           <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
@@ -232,10 +229,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
           role="alert"
         >
           {error()}
-          <button
-            onClick={() => setError(null)}
-            class="ml-2 text-status-error-text underline"
-          >
+          <button onClick={() => setError(null)} class="ml-2 text-status-error-text underline">
             Dismiss
           </button>
         </div>
@@ -487,23 +481,13 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                     <td class="whitespace-nowrap px-6 py-4">
                       <Show
                         when={key.is_active}
-                        fallback={
-                          <span class="chip chip-error">
-                            Revoked
-                          </span>
-                        }
+                        fallback={<span class="chip chip-error">Revoked</span>}
                       >
                         <Show
                           when={!isExpired(key.expires_at)}
-                          fallback={
-                            <span class="chip chip-warning">
-                              Expired
-                            </span>
-                          }
+                          fallback={<span class="chip chip-warning">Expired</span>}
                         >
-                          <span class="chip chip-success">
-                            Active
-                          </span>
+                          <span class="chip chip-success">Active</span>
                         </Show>
                       </Show>
                     </td>
@@ -552,10 +536,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
             Create an API key to enable programmatic access.
           </p>
           <div class="mt-6">
-            <button
-              onClick={() => setShowCreateForm(true)}
-              class="inline-flex items-center rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover"
-            >
+            <button onClick={() => setShowCreateForm(true)} class="btn btn-primary">
               <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
                   stroke-linecap="round"
