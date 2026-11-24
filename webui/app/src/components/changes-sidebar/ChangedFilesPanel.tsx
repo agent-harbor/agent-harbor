@@ -233,7 +233,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
       data-testid={props.testId ?? 'changed-files-panel'}
     >
       <div
-        class="border-b border-white/[0.04] bg-surface-page px-3 py-2"
+        class="border-b border-bdr-subtle bg-surface-section px-3 py-2"
         classList={{ 'sticky top-0 z-20': !!props.scroll }}
       >
         <Show when={props.title || props.status}>

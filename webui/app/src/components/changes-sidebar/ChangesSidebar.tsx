@@ -70,7 +70,7 @@ import {
   AdvancedPanelSection,
   AdvancedPanelSegmented,
 } from '@agent-harbor/webui-shared/components/task-details/HistoryAdvancedSearchPanel';
-import { AreqCard, type AreqCardProps, type AreqField } from './AreqCard';
+import { AreqCard, SIDEBAR_CARD, type AreqCardProps, type AreqField } from './AreqCard';
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
 import type { SelectedRange } from './SelectionComment';
 import { SIDEBAR_HEADING } from '../sidebar/sidebar-heading';
@@ -667,19 +667,24 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
           <For each={rows()}>
             {({ group, summary }) => (
               <li
-                class="min-w-0 rounded border border-bdr-subtle bg-surface-page px-2 py-1.5"
+                class={`${SIDEBAR_CARD} min-w-0 px-2.5 py-2`}
                 data-testid={`spec-summary-${group.key}-${summary.file.path}`}
               >
-                <div class="flex items-center gap-2">
-                  <span class="min-w-0 flex-1 truncate font-mono text-[11px] text-heading">
-                    {summary.file.path}
-                  </span>
+                {/* The path is the card's title, on its own line (RSB-24): the
+                    chip and the group label go under it, never squeezing it. */}
+                <p
+                  class="truncate font-mono text-xs font-medium text-heading"
+                  title={summary.file.path}
+                >
+                  {summary.file.path}
+                </p>
+                <div class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
                   <Show when={summary.wideBlastRadius}>
                     <span class="chip chip-warning">wide blast radius</span>
                   </Show>
-                  <span class="flex-none text-[11px] text-muted">{group.label}</span>
+                  <span class="min-w-0 truncate text-[11px] text-muted">{group.label}</span>
                 </div>
-                <p class="mt-0.5 text-xs text-secondary">{summary.summary}</p>
+                <p class="mt-1 text-xs text-secondary">{summary.summary}</p>
                 <Show when={summary.areqs.length > 0}>
                   <div class="mt-1 flex flex-wrap gap-1">
                     <For each={summary.areqs}>
@@ -723,10 +728,7 @@ function TestsByMilestone(props: {
         <div class={CARD_GRID}>
           <For each={withTests()}>
             {m => (
-              <div
-                class="min-w-0 rounded border border-bdr-subtle bg-surface-page p-2"
-                data-testid={`tests-milestone-${m.id}`}
-              >
+              <div class={`${SIDEBAR_CARD} min-w-0 p-2.5`} data-testid={`tests-milestone-${m.id}`}>
                 <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
                   <span class="font-mono text-muted">{m.id}</span>
                   <span class="min-w-0 flex-1 truncate">{m.title}</span>
@@ -744,7 +746,7 @@ function TestsByMilestone(props: {
                           <Show when={v.added}>
                             <span class="chip chip-brand">added</span>
                           </Show>
-                          <span class="flex-none text-[10px] text-muted">{v.status}</span>
+                          <span class="flex-none text-[11px] text-muted">{v.status}</span>
                         </div>
                         <Show when={v.description}>
                           <p class="ml-3.5 text-[11px] text-muted">{v.description}</p>
@@ -785,7 +787,7 @@ function ImplementationByMilestone(props: {
           <For each={described()}>
             {m => (
               <article
-                class="min-w-0 rounded border border-bdr-subtle bg-surface-page p-2"
+                class={`${SIDEBAR_CARD} min-w-0 p-2.5`}
                 data-testid={`implementation-milestone-${m.id}`}
               >
                 <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
@@ -970,7 +972,7 @@ function AreqsTab(props: {
             <For each={inScope()}>
               {({ group, scoped }) => (
                 <li
-                  class="min-w-0 rounded border border-bdr-subtle bg-surface-page px-2 py-1"
+                  class={`${SIDEBAR_CARD} min-w-0 px-2 py-1`}
                   data-testid={`areq-scope-${group.key}-${scoped.id}`}
                 >
                   <div class="flex items-center gap-2 text-xs">
@@ -983,9 +985,13 @@ function AreqsTab(props: {
                       {a => <span class="min-w-0 truncate text-secondary">{a().title}</span>}
                     </Show>
                   </div>
-                  <div class="flex gap-2 font-mono text-[11px] text-muted">
-                    <span class="min-w-0 flex-1 truncate">{scoped.path}</span>
-                    <span class="flex-none truncate">{group.label}</span>
+                  <div class="flex min-w-0 gap-2 font-mono text-[11px] text-muted">
+                    <span class="min-w-0 flex-1 truncate" title={scoped.path}>
+                      {scoped.path}
+                    </span>
+                    <span class="min-w-0 max-w-[45%] truncate" title={group.label}>
+                      {group.label}
+                    </span>
                   </div>
                 </li>
               )}
@@ -1010,7 +1016,7 @@ function AreqsTab(props: {
             <select
               data-testid="areqs-undelivered-grouping"
               aria-label="Group undelivered by"
-              class="rounded border border-bdr bg-surface-page px-1 py-0.5 text-xs text-secondary"
+              class="h-6 rounded border border-bdr-interactive bg-surface-input px-1 text-xs text-secondary"
               value={props.undeliveredBy}
               onChange={e => props.onUndeliveredBy(e.currentTarget.value as UndeliveredGrouping)}
             >
