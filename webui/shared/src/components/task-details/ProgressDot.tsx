@@ -94,6 +94,14 @@ export function progressDotTone(status: string | null | undefined): ProgressDotT
 const clamp = (value: number) => Math.min(1, Math.max(0, value));
 
 /**
+ * The colour of a pie's track: the interactive boundary a step towards the
+ * text colour, >= 3:1 on the sidebar, its cards and its row fills in both
+ * themes (LSB-44); also the hollow ring of a row with no progress to show.
+ */
+export const PROGRESS_DOT_TRACK =
+  'color-mix(in oklab, var(--border-interactive) 85%, var(--text-primary))';
+
+/**
  * The one pace of every ring's animation (the operator, 2026-11-19: "Let's try
  * slightly slower pie indicators everywhere"): a change of the part done or of
  * the colour eases over this many milliseconds, and a pulse's cycle lasts
@@ -139,14 +147,11 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
       : `${TONE_LABEL[props.tone]} · ${percent()}% done`);
   return (
     <span
-      class={`inline-flex flex-none ${STATUS_ICON_CLASS[STATUS_OF_TONE[props.tone]]} ${props.pulse ? 'animate-pulse' : ''} ${props.class ?? ''}`}
+      class={`inline-flex flex-none ${STATUS_ICON_CLASS[STATUS_OF_TONE[props.tone]]} ${props.class ?? ''}`}
       style={{
         width: `${size()}px`,
         height: `${size()}px`,
         transition: `color ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out`,
-        ...(props.pulse
-          ? { 'animation-duration': `${PROGRESS_DOT_ANIMATION_MS * PROGRESS_DOT_PULSE_CYCLES}ms` }
-          : {}),
       }}
       title={title()}
       role="img"
@@ -176,14 +181,15 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
             />
           }
         >
-          {/* The track: the whole ring, in the interactive boundary colour so
-              a pie with little or nothing done still reads (>= 3:1, LSB-44). */}
+          {/* The track: the whole ring, the interactive boundary colour a
+              step towards the text, so a pie with little or nothing done
+              still reads on any card or row fill (>= 3:1, LSB-44). */}
           <circle
             cx={c()}
             cy={c()}
             r={r()}
             fill="none"
-            stroke="var(--border-interactive)"
+            stroke={PROGRESS_DOT_TRACK}
             stroke-width={stroke()}
             data-testid="progress-dot-track"
           />
@@ -203,6 +209,21 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
               data-testid="progress-dot-wedge"
             />
           </Show>
+        </Show>
+        {/* A running ring pulses its centre, never the ring itself: the ring
+            keeps its full colour (>= 3:1, WUI-HF-5) at every moment. */}
+        <Show when={props.pulse}>
+          <circle
+            cx={c()}
+            cy={c()}
+            r={Math.max(1, r() - stroke() * 1.5)}
+            fill="currentColor"
+            class="animate-pulse"
+            style={{
+              'animation-duration': `${PROGRESS_DOT_ANIMATION_MS * PROGRESS_DOT_PULSE_CYCLES}ms`,
+            }}
+            data-testid="progress-dot-pulse"
+          />
         </Show>
       </svg>
     </span>

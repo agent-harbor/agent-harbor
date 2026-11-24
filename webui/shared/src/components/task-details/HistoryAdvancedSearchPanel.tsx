@@ -35,6 +35,8 @@ import {
   toggleHistoryFilterValue,
   type HistoryProviderState,
 } from '../../lib/history-query-edit.js';
+// The sidebars' one card surface (raised above the section, never sunken).
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView.js';
 
 export interface HistoryAdvancedSearchPanelProps {
   id?: string;
@@ -103,7 +105,11 @@ function localDateOf(instant: string, timeZone: string | undefined): string {
  * panel are one design (uppercase section labels, segmented controls for a
  * few choices, a full-width select for an open list, a full-width Clear).
  */
-export const ADVANCED_PANEL_FRAME = 'space-y-2.5 rounded-lg border border-bdr bg-surface-card p-2';
+export const ADVANCED_PANEL_FRAME = `space-y-2.5 rounded-lg border ${SESSION_CARD_SURFACE} p-2`;
+
+/** A list with no values yet, and a value's count: sans, 12 and 11 px (WUI-HF-2/3). */
+const PANEL_EMPTY = 'text-xs text-muted';
+const PANEL_COUNT = 'ml-auto flex-shrink-0 text-[11px] text-muted tabular-nums';
 
 export function AdvancedPanelSection(props: { title: string; children: JSX.Element }): JSX.Element {
   return (
@@ -166,33 +172,25 @@ function CheckList(props: {
   onToggle: (value: string, selected: boolean) => void;
 }): JSX.Element {
   return (
-    <Show
-      when={props.options.length > 0}
-      fallback={<div class="text-[10px] text-muted">No values yet</div>}
-    >
+    <Show when={props.options.length > 0} fallback={<div class={PANEL_EMPTY}>No values yet</div>}>
       <div class="max-h-28 space-y-0.5 overflow-y-auto">
         <For each={props.options}>
           {option => (
-            <label class="flex min-w-0 cursor-pointer items-center gap-1.5 text-[11px] text-secondary">
+            <label class="flex min-h-6 min-w-0 cursor-pointer items-center gap-1.5 text-xs text-secondary hover:text-primary">
               <input
                 type="checkbox"
                 checked={props.isSelected(option.value)}
                 data-testid={`history-panel-${props.name}-${option.value}`}
                 onChange={event => props.onToggle(option.value, event.currentTarget.checked)}
               />
-              <span
-                class={`truncate ${option.label ? '' : 'font-mono'}`}
-                title={option.label ? option.value : undefined}
-              >
+              <span class="truncate" title={option.label ? option.value : undefined}>
                 {option.label ?? option.value}
               </span>
               <Show when={option.detail}>
-                <span class="truncate text-[10px] text-muted">{option.detail}</span>
+                <span class="truncate text-[11px] text-muted">{option.detail}</span>
               </Show>
               <Show when={option.count !== undefined}>
-                <span class="ml-auto flex-shrink-0 font-mono text-[10px] text-muted">
-                  {option.count}
-                </span>
+                <span class={PANEL_COUNT}>{option.count}</span>
               </Show>
             </label>
           )}
@@ -243,12 +241,12 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
         title={state === 'include' ? 'Include' : 'Exclude'}
         data-testid={`history-panel-provider-${state}-${provider}`}
         onClick={() => edit(f => setHistoryProviderState(f, provider, active() ? 'none' : state))}
-        class={`h-5 w-5 rounded font-mono text-[11px] transition-colors ${
+        class={`flex h-6 w-6 flex-none items-center justify-center rounded-md border text-xs font-semibold transition-colors ${
           active()
             ? state === 'include'
-              ? 'bg-brand/20 text-brand'
-              : 'bg-status-error/20 text-status-error'
-            : 'text-muted hover:text-primary'
+              ? 'border-brand bg-brand/15 text-brand'
+              : 'border-status-error bg-status-error/15 text-status-error-text'
+            : 'border-transparent text-secondary hover:border-bdr-interactive hover:text-primary'
         }`}
       >
         {state === 'include' ? '+' : '−'}
@@ -257,7 +255,7 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
   };
 
   const dateField = (key: 'after' | 'before', label: string) => (
-    <label class="flex min-w-0 flex-1 flex-col gap-0.5 text-[10px] text-muted">
+    <label class="flex min-w-0 flex-1 flex-col gap-1 text-[11px] font-medium text-secondary">
       {label}
       <input
         type="date"
@@ -274,7 +272,7 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
             else delete f.before;
           });
         }}
-        class="rounded border border-bdr-subtle bg-surface-page px-1 py-0.5 font-mono text-[11px] text-primary"
+        class="h-7 min-w-0 rounded-md border border-bdr-interactive bg-surface-input px-2 text-xs font-normal text-primary focus:border-brand focus:outline-none"
       />
     </label>
   );
@@ -320,23 +318,20 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
         />
       </AdvancedPanelSection>
       <AdvancedPanelSection title="Provider">
-        <Show
-          when={providers().length > 0}
-          fallback={<div class="text-[10px] text-muted">No values yet</div>}
-        >
+        <Show when={providers().length > 0} fallback={<div class={PANEL_EMPTY}>No values yet</div>}>
           <div class="max-h-28 space-y-0.5 overflow-y-auto">
             <For each={providers()}>
               {provider => (
                 <div
-                  class="flex items-center gap-1 text-[11px] text-secondary"
+                  class="flex items-center gap-1 text-xs text-secondary"
                   data-testid={`history-panel-provider-${provider.value}`}
                   data-state={historyProviderState(filters(), provider.value)}
                 >
                   {providerButton(provider.value, 'include')}
                   {providerButton(provider.value, 'exclude')}
-                  <span class="truncate font-mono">{provider.value}</span>
+                  <span class="truncate">{provider.value}</span>
                   <Show when={provider.count !== undefined}>
-                    <span class="ml-auto font-mono text-[10px] text-muted">{provider.count}</span>
+                    <span class={PANEL_COUNT}>{provider.count}</span>
                   </Show>
                 </div>
               )}
@@ -377,7 +372,10 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
       <AdvancedPanelSection title="Has">
         <CheckList
           name="has"
-          options={[{ value: 'citations' }, { value: 'attachments' }]}
+          options={[
+            { value: 'citations', label: 'Citations' },
+            { value: 'attachments', label: 'Attachments' },
+          ]}
           isSelected={v => (filters().has as string[]).includes(v)}
           onToggle={(v, on) => edit(f => toggleHistoryFilterValue(f.has as string[], v, on))}
         />

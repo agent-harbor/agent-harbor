@@ -49,13 +49,36 @@ describe('FilterSelect', () => {
         ariaLabel="Filter by repository"
         value=""
         onChange={() => {}}
+        indicator={<span>R</span>}
       >
         <option value="">All</option>
       </FilterSelect>
     ));
     const select = screen.getByTestId('repo-filter');
-    // Everything in the pill that is not the select is hidden from assistive technology.
+    // Everything in the pill that is not the select is hidden from assistive
+    // technology; the chevron is the select's own (app.css), not an element.
     const hidden = select.parentElement!.querySelectorAll('[aria-hidden="true"]');
-    expect(hidden.length).toBe(2);
+    expect(hidden.length).toBe(1);
+    expect(select.parentElement!.querySelector('svg')).toBeNull();
+  });
+
+  it('dashboard_filter_pill_is_28px_sans_and_marks_an_active_filter', () => {
+    render(() => (
+      <FilterSelect
+        testId="status-filter"
+        ariaLabel="Filter by status"
+        value="running"
+        active
+        onChange={() => {}}
+      >
+        <option value="running">Running</option>
+      </FilterSelect>
+    ));
+    const select = screen.getByTestId('status-filter');
+    expect(select.classList).toContain('h-7');
+    expect(select.classList).toContain('text-xs');
+    expect(select.classList).not.toContain('font-mono');
+    expect(select.getAttribute('data-active')).toBe('true');
+    expect(select.style.borderColor).toBe('var(--brand-primary)');
   });
 });

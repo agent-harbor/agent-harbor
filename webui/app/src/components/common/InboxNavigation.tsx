@@ -58,7 +58,8 @@ const onMac = () =>
 /** The shortcut of an inbox step as the bar shows it: ⌥[ on macOS, Alt+[ elsewhere. */
 export const keyLabel = (bracket: '[' | ']'): string => `${onMac() ? '⌥' : 'Alt+'}${bracket}`;
 
-const buttonClass = `rounded-md px-2 py-1 font-mono text-xs disabled:opacity-40 ${barIconToneClass()}`;
+// The top bar's text buttons: its 28 px control height, sans like the bar's other labels.
+const buttonClass = `inline-flex h-7 items-center rounded-md px-2 text-xs font-medium disabled:opacity-40 ${barIconToneClass()}`;
 
 /** How long a re-read of an order already shown runs before the bell says so. */
 export const SLOW_READ_MS = 3_000;
