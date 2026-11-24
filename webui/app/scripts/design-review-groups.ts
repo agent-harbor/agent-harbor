@@ -57,6 +57,7 @@ const COMPONENT = ['1280'];
 const TOP_BAR_POPUPS: GroupEntry[] = [
   // The bar on its own (top-bar.md section 9).
   'shell-top-bar--hamburger-open',
+  { id: 'shell-top-bar--hamburger-open-narrow', sizes: ['mobile'] },
   'shell-top-bar--priority-menu-open',
   'shell-top-bar--workspace-switcher-open',
   'shell-top-bar--strip-popup-commit',

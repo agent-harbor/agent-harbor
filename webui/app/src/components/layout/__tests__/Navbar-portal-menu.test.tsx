@@ -220,7 +220,11 @@ describe('Hamburger menu portal pages (AL47, TDP-AREQ6)', () => {
 
     fireEvent.keyDown(button, { key: 'ArrowDown' });
     expect(button.getAttribute('aria-expanded')).toBe('true');
-    const links = within(panel()!).getAllByRole('link');
+    // The arrow-key order: the links, then the Theme row (top-bar.md TOP-64).
+    const links = [
+      ...within(panel()!).getAllByRole('link'),
+      within(panel()!).getByTestId('nav-menu-theme'),
+    ];
     const last = links.length - 1;
     expect(document.activeElement).toBe(links[0]);
 
@@ -241,7 +245,7 @@ describe('Hamburger menu portal pages (AL47, TDP-AREQ6)', () => {
     expect(document.activeElement).toBe(button);
 
     fireEvent.keyDown(button, { key: 'ArrowUp' });
-    expect(document.activeElement).toBe(within(panel()!).getAllByRole('link').at(-1));
+    expect(document.activeElement).toBe(within(panel()!).getByTestId('nav-menu-theme'));
     fireEvent.keyDown(button, { key: 'Escape' });
     expect(panel()).toBeNull();
   });

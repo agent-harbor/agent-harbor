@@ -125,8 +125,8 @@ conversation and the new-conversation page show only the "every page" slots
   ([TDP-AREQ8](../../WebUI-Task-Details-Page.md#tdp-areq8-the-brand-label-is-a-hamburger-menu-of-every-destination)).
 - **TOP-8** Its panel: the shared popup surface, anchored below the button,
   left edges aligned, 4 px gap; sections Dashboard; Portal (with Account
-  limits pinned); Analytics; Org & Heartbeat; Settings; the Theme row
-  (TOP-64); group labels 11 px
+  limits pinned); Analytics; Org & Heartbeat; Settings; the "Theme ▸" row
+  and its submenu (TOP-64); group labels 11 px
   600 uppercase; items in the **sans** UI font at the popup item size
   (13 px), 16 px icons, rows ≥ 28 px; the current page marked
   (`aria-current="page"`: brand text + a 2 px leading indicator or a check,
@@ -136,18 +136,37 @@ conversation and the new-conversation page show only the "every page" slots
   Home/End, Escape closes and returns focus, Tab out closes; a route change
   closes it. Max height 70 vh, scrolls inside with the quiet scrollbar.
 - **TOP-64 Theme picker.** Below the destinations, after a divider, a
-  "Theme" row (the shared `.popup-item`, a palette icon, the current choice
-  as its trailing meta text, a chevron, `aria-expanded`) expands in place the
-  list of themes: "System (dark/light)" first (the default, following
-  `prefers-color-scheme`), then every theme of
-  [Themes.md](../Themes.md) as "Name (Inspiration-inspired)", each a
-  `.popup-item` row with the chosen one checked (a trailing brand check in
-  its own 16 px column, `aria-pressed="true"`). A pick applies the theme at
-  once, saves the personal setting `ui.theme` and keeps the menu open, so the
-  next theme can be tried; closing the menu collapses the list. The row and
-  the themes take part in TOP-9's arrow-key order after the links. The
-  operator, 2026-11-24: "A theme switched can be added to the hamburger menu
-  in the top bar."
+  "Theme ▸" row (the shared `.popup-item`, a palette icon, the current choice
+  as its trailing meta text, a chevron; `aria-haspopup="menu"`,
+  `aria-expanded`) opens a traditional cascading submenu beside the panel
+  (a `role="menu"` named "Theme", the shared `.popup-surface`), on the
+  panel's right, else its left, its first row level with the row and kept
+  inside the viewport (`submenuPosition` in the shared popup-position
+  helper). Its items are `menuitemradio`s, the chosen one `aria-checked`
+  with a leading brand check in its own 16 px column: "System (dark/light)"
+  first (the default, following `prefers-color-scheme`), then every theme of
+  [Themes.md](../Themes.md), each its name, the editor scheme it is modelled
+  on as muted meta text, and a live preview of the UI in that theme
+  (`ThemePreview`, 176 px: the page and a card, a primary button, an input,
+  chips in four status tones, a code line in the syntax colours, an added
+  diff line; the theme scoped to the preview by `data-theme`, plus the
+  `light` class for a light-based theme, which app.css's theme blocks also
+  key on below the root; no screenshots), in two columns read top to bottom.
+  Keyboard, as a native menu: a click, Enter, Space or → on the row opens it
+  and focuses the checked item; ↑/↓ move (wrapping), Home/End; Enter or
+  Space picks; ← or Escape closes it back to the row; Tab closes the whole
+  menu. Hovering the row opens it (without moving focus); hovering another
+  entry closes it after 250 ms, so the pointer can cross entries on its way
+  in. A pick applies the theme at once, saves the personal setting
+  `ui.theme` and keeps the submenu open, so the next theme can be tried.
+  Where the submenu fits beside the panel on neither side (a phone), it
+  opens in place below the row, one column, with the same items and keys
+  (hover does not open it there). The page itself does not preview a
+  hovered theme: the previews show it. The operator, 2026-11-24: "A theme
+  switched can be added to the hamburger menu in the top bar." and "I think
+  the theme selector should be drawn as more traditional menu (except
+  perhaps on narrow screens) and it can show a grid of small representative
+  example of the UI elements under the theme".
 
 ### 2.4 Workspace switcher (first crumb)
 
@@ -562,8 +581,10 @@ the crumbs in isolation at 1280.
 `Shell/Top bar` frame must be ≥ 640 px tall so popups are not cut — it is
 22 rem today):
 
-- `shell-top-bar--hamburger-open` — the menu panel open, a destination
-  focused (TOP-8, TOP-9).
+- `shell-top-bar--hamburger-open` — the menu panel open with its Theme
+  submenu beside it (TOP-8, TOP-64); `-light`, the same in the light theme;
+  `-narrow` and `-narrow-light`, at phone width, the submenu in place.
+  `pages-taskdetails--hamburger-menu-open` shows the panel alone in the page.
 - `shell-top-bar--priority-menu-open` and `shell-top-bar--priority-change-fails`
   (TOP-17).
 - `shell-top-bar--share-open` (GUI: Markdown + HTML downloads) and
