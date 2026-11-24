@@ -6,12 +6,13 @@
  * top bar. Its own header carries the menu, the priority light, the
  * breadcrumb and the inbox, so the global navbar (logo, links, a second
  * breadcrumb trail) is not rendered above it. Every other route keeps the
- * navbar.
+ * navbar, and with it the shell's left sidebar, open by default on every
+ * page (WUI-SH-10).
  *
  * The real `AppLayout` renders. Mock justification: the router (the layout
  * only reads the path), the navbar and the footer (shell pieces with their own
  * tests, replaced by markers so the test sees only whether the navbar is
- * mounted), and the inbox provider (it polls the inbox API, which has nothing
+ * mounted), the left sidebar's tree (a marker, it reads the API), and the inbox provider (it polls the inbox API, which has nothing
  * to do with the layout decision).
  */
 
@@ -43,6 +44,12 @@ vi.mock('../../components/platform/HostedAuthGate', () => ({
 }));
 vi.mock('../../contexts/InboxContext', () => ({
   InboxProvider: (props: { children: JSX.Element }) => <>{props.children}</>,
+  useInbox: () => undefined,
+}));
+// The left sidebar's tree (it reads the API), as a marker: the test sees only
+// whether the shell draws it.
+vi.mock('../../components/sidebar/WorkspaceSidebar', () => ({
+  WorkspaceSidebar: () => <nav data-testid="app-left-sidebar">tree</nav>,
 }));
 
 afterEach(cleanup);
@@ -60,6 +67,8 @@ describe('app layout and the task details top bar', () => {
   it('tdp_areq2_no_global_navbar_on_the_task_details_route', () => {
     renderAt('/tasks/session-1');
     expect(screen.queryByTestId('app-navbar')).toBeNull();
+    // The task page draws its own sidebars: the shell adds none.
+    expect(screen.queryByTestId('app-left-sidebar')).toBeNull();
     expect(screen.getByTestId('page')).toBeTruthy();
     expect(screen.getByTestId('app-footer')).toBeTruthy();
   });
@@ -69,6 +78,7 @@ describe('app layout and the task details top bar', () => {
       cleanup();
       renderAt(path);
       expect(screen.getByTestId('app-navbar'), path).toBeTruthy();
+      expect(screen.getByTestId('app-left-sidebar'), path).toBeTruthy();
     }
   });
 

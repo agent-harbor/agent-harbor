@@ -101,6 +101,22 @@ conversation and the new-conversation page show only the "every page" slots
 - **TOP-6** The left toggle sits horizontally inside the left sidebar's
   column when that sidebar is shown, the right toggle inside the right
   sidebar's column (alignment across columns).
+- **TOP-66 Both toggles on every page, at the same places.** The operator,
+  2026-11-24: "The sidebar buttons should remain drawn in the top bar, so the
+  top bar contents don't move around when the user moves between screens.
+  When a particular page doesn't have a right sidebar, we can gray its button
+  out." Every page in the shell — the pages with their own `PageTopBar`
+  (task, home, conversation, workspace index) and every page in the shell's
+  `Navbar` (settings, arena, leaderboard, marketplace, dashboard, org chart,
+  portal, admin, …) — draws the left toggle at the row's start (before the
+  hamburger) and the right toggle at its end after the 1 px separator
+  (TOP-2, TOP-5). A page without a right sidebar (WUI-SH-11) draws the right
+  toggle disabled: the bar buttons' shared disabled style (muted glyph, no
+  hover fill, `cursor-not-allowed`), not pressed, with the tooltip "This page
+  has no side panel". Neither toggle is ever left out, so moving between
+  pages never shifts the hamburger, the crumbs or the search. The user's
+  open/closed choice is remembered per sidebar across pages (`ui.sidebar.left`,
+  `ui.sidebar.right`; LSB-58).
 
 ### 2.3 Hamburger menu
 
@@ -140,9 +156,16 @@ conversation and the new-conversation page show only the "every page" slots
   ([TDP-AREQ2](../../WebUI-Task-Details-Page.md#tdp-areq2-one-top-bar-one-breadcrumb),
   [Workspace Navigation](../../WebUI-PRD.md#workspace-navigation)). Trigger
   24–28 px tall, name at the breadcrumb size (13 px, 500), max 160 px then
-  truncated with a tooltip; a ▾ glyph that reads as a dropdown; a
-  single-workspace deployment shows the name without the ▾ and without
-  hover.
+  truncated with a tooltip; a ▾ glyph that reads as a dropdown, drawn on the
+  left of the label (TOP-65); a single-workspace deployment shows the name
+  without the ▾ and without hover.
+- **TOP-65 The ▾ leads the workspace label.** The operator, 2026-11-24:
+  "the chevron hinting for the drop down menu for the workspace should be on
+  the left side of the workspace label." The ▾ is the first thing inside the
+  switcher's trigger, before the initials avatar and the name: `[▾ AG name]`,
+  then the counters (TOP-60) after the name. It is part of the trigger (one
+  tab stop, one hover fill), not a second button; there is no ▾ after the
+  name or after the counters.
 - **TOP-11** Dropdown: shared popup, 320 px wide (with the issue and AREQ
   counters beside each name, 256 px left the name about 76 px; design
   campaign, 2026-11-24), anchored below; each entry
@@ -171,12 +194,12 @@ implementation) and taking the chip fill off the counters:
 > black background on the issues and areqs counters in the top bar.
 
 ```text
-[AG workspace ◎ 809 ▤ 430 ▾] › title (pie) (priority) … agents | share IDE
+[▾ AG workspace ◎ 809 ▤ 430] › title (pie) (priority) … agents | share IDE
 ```
 
 - **TOP-60 Counters in the crumb.** The selected workspace's live issues and
   outstanding AREQs ([Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed))
-  sit between the workspace name and its ▾ on every page whose switcher can
+  sit after the workspace name (its ▾ leads the label, TOP-65) on every page whose switcher can
   load the counts (the shell pages' crumb and the secondary pages' `Navbar`),
   drawn by the switcher's own `WorkspaceIndexCounters` (glyphs, tabular mono
   digits, `1.2k` compaction, accessible names and status-breakdown tooltips,
@@ -184,8 +207,7 @@ implementation) and taking the chip fill off the counters:
   bar's own background — no chip fill, no border — with a hover fill and the
   focus ring as their link affordance; the popup rows use the same look. Each is
   a link to `/workspaces/:id/issues` or `/areqs` and does not open the popup;
-  the name (the one tab stop) and the ▾ (a pointer target the keyboard skips)
-  open it. They belong to the workspace item, before the crumbs' chevron, so
+  the trigger (the ▾ and the name, one tab stop) opens it. They belong to the workspace item, before the crumbs' chevron, so
   they are not "counters back in the row" (§ 8).
 - **TOP-61 Width.** The workspace item never shrinks; its name yields first:
   at most 120 px (160 px from 1280 px), and below 1024 px only the initials
@@ -195,9 +217,9 @@ implementation) and taking the chip fill off the counters:
   (TOP-40).
 - **TOP-62 States.** Loading: two skeletons of the counters' size
   (`aria-busy`), no shift when they arrive; unknown (409, a failure): nothing,
-  only the name and its ▾; a known zero: `0`. From 1024 px the counters keep
+  only the ▾ and the name; a known zero: `0`. From 1024 px the counters keep
   the popup's 44 px minimum width; below it they hug their digits.
-- **TOP-63 Title first.** The title follows the workspace item's chevron, then
+- **TOP-63 Title first.** The title follows the workspace item (after the crumbs' chevron), then
   the pie and the priority chevrons, then the live agents, the separator and
   the icons (TOP-2). The title is still the only element that truncates; the
   pie and the priority keep their popups and sizes. Pages without a pie or
@@ -368,8 +390,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.12 The dashboard and secondary pages' `Navbar`
 
-- **TOP-34** Same height (44 px row; 54 px with the edge where the page has
-  one), padding, hamburger position, icon-button size and states, and
+- **TOP-34** The shell's `PageTopBar` itself (WUI-SH-3), with the two
+  sidebar toggles of TOP-66: same height (44 px row; 54 px with the edge), padding, hamburger position, icon-button size and states, and
   background as `PageTopBar`; no `backdrop-blur`, no `flex-wrap` to a second
   row, no 20 px bell with an 8 px-offset badge. The workspace switcher and
   breadcrumbs follow the same type sizes as the shell bar.
