@@ -468,7 +468,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                     <Show when={canCreateBranch(current())}>
                       <div class="mt-1.5 border-t border-bdr pt-1.5">
                         <div
-                          class="mb-1 text-[11px] text-brand/80"
+                          class="mb-1 text-[11px] text-brand"
                           data-testid="activity-strip-branch-point"
                         >
                           Fork point · right-click the dot
