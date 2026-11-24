@@ -7806,16 +7806,24 @@ fn free_loopback_port() -> u16 {
     listener.local_addr().expect("local address").port()
 }
 
+/// What one browser run is given: the WebUI's base URL, its one-time login code,
+/// the session the page opens, the governed session the refusal step opens, and
+/// the step the spec runs.
+struct BrowserRun<'a> {
+    base: &'a str,
+    login_code: &'a str,
+    session: &'a str,
+    refused_session: &'a str,
+    step: &'a str,
+}
+
 /// Run the browser child (`status-row-parity-account-switch.real-hub.spec.ts`)
 /// against the stack's URLs, and wait for it, killing it after
 /// [`BROWSER_DEADLINE`]. Its environment carries the one-time login code and the
 /// result file; the code is never logged.
 async fn run_browser_child(
     webui_dir: &Path,
-    base: &str,
-    login_code: &str,
-    session: &str,
-    step: &str,
+    run: &BrowserRun<'_>,
     result_file: &Path,
     log: &mut TestLog,
 ) {
@@ -7828,10 +7836,11 @@ async fn run_browser_child(
                 "tests/status-row-parity-account-switch.real-hub.spec.ts",
             ])
             .current_dir(webui_dir)
-            .env("BASE_URL", base)
-            .env("REAL_HUB_LOGIN_CODE", login_code)
-            .env("REAL_HUB_SESSION_ID", session)
-            .env("REAL_HUB_STEP", step)
+            .env("BASE_URL", run.base)
+            .env("REAL_HUB_LOGIN_CODE", run.login_code)
+            .env("REAL_HUB_SESSION_ID", run.session)
+            .env("REAL_HUB_REFUSED_SESSION_ID", run.refused_session)
+            .env("REAL_HUB_STEP", run.step)
             .env("REAL_HUB_RESULT_FILE", result_file)
             .stdout(std::fs::File::create(result_file.with_extension("stdout")).expect("stdout"))
             .stderr(std::fs::File::create(result_file.with_extension("stderr")).expect("stderr")),
@@ -7944,6 +7953,33 @@ async fn webui_account_switch_real_hub() {
     )
     .await;
 
+    // The governed session: its policy permits only the default account, so a
+    // balanced switch has no permitted alternate and the proxy refuses it.
+    let refused_session = server.harness.create_session().await;
+    let (status, governed) = open_session_with(
+        &proxy,
+        &token,
+        json!({
+            "ah_session_id": refused_session, "agent": "claude",
+            "llm_policy": {"repositories": [
+                {"id": "governed-repo", "account_sets": [[HOST_CLAUDE_ACCOUNT]]}
+            ]}
+        }),
+    )
+    .await;
+    log.check(
+        status == 201 && governed["account"] == HOST_CLAUDE_ACCOUNT,
+        format!("the governed session opens on the permitted account: {status} {governed}"),
+    );
+    let refused_capture = governed["capture_session_id"].as_str().expect("id").to_string();
+    // The page shows the session's account from its usage, so the session sends
+    // one request first (its turn is not one the checks below read).
+    log.check(
+        request_turn(&proxy, &refused_capture, &token, "sw-5").await == 200
+            && key_of_turn(&mut provider, "sw-5") == [HOST_CLAUDE_KEY],
+        "the governed session's first request carries its account's credential",
+    );
+
     // The WebUI, served by the real sidecar against this hub.
     let port = free_loopback_port();
     // `localhost`, not `127.0.0.1`: vinxi's dev server listens on the IPv6
@@ -7980,16 +8016,14 @@ async fn webui_account_switch_real_hub() {
             .mint(ah_rest_server::data_auth::UiCredentialKind::LoginCode)
             .expect("mint a WebUI login code");
         let result_file = work.path().join(format!("browser-{step}.json"));
-        run_browser_child(
-            &webui_dir,
-            &base_url,
-            &login_code,
-            &session,
+        let run = BrowserRun {
+            base: &base_url,
+            login_code: &login_code,
+            session: &session,
+            refused_session: &refused_session,
             step,
-            &result_file,
-            &mut log,
-        )
-        .await;
+        };
+        run_browser_child(&webui_dir, &run, &result_file, &mut log).await;
 
         // What the hub answered to the confirmed switch.
         let records: Vec<Value> = serde_json::from_str(
@@ -8015,6 +8049,39 @@ async fn webui_account_switch_real_hub() {
     log.check(
         bound_account(&proxy, &capture) == HOST_CLAUDE_ACCOUNT,
         "the proxy records the session on the scored account",
+    );
+
+    // The refused switch: the page confirms the balanced choice on the governed
+    // session, and the proxy answers no_alternate.
+    let login_code = server
+        .harness
+        .ui_auth
+        .mint(ah_rest_server::data_auth::UiCredentialKind::LoginCode)
+        .expect("mint a WebUI login code");
+    let refused_result = work.path().join("browser-refused.json");
+    let run = BrowserRun {
+        base: &base_url,
+        login_code: &login_code,
+        session: &session,
+        refused_session: &refused_session,
+        step: "refused",
+    };
+    run_browser_child(&webui_dir, &run, &refused_result, &mut log).await;
+    let refused: Vec<Value> = serde_json::from_str(
+        &std::fs::read_to_string(&refused_result).expect("the browser child's result file"),
+    )
+    .expect("the result file is JSON");
+    log.check(
+        refused.len() == 1
+            && refused[0]["status"] == 409
+            && refused[0]["answer"]["reason"] == "no_alternate",
+        format!("the proxy refuses the balanced switch with no_alternate: {refused:?}"),
+    );
+    log.check(
+        request_turn(&proxy, &refused_capture, &token, "sw-4").await == 200
+            && key_of_turn(&mut provider, "sw-4") == [HOST_CLAUDE_KEY]
+            && bound_account(&proxy, &refused_capture) == HOST_CLAUDE_ACCOUNT,
+        "after the refused switch the replay provider still sees the session's credential",
     );
     log.line("webui_account_switch_real_hub: passed");
 }

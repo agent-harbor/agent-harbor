@@ -38,7 +38,7 @@ test.skip(
 );
 
 interface SwitchRecord {
-  step: 'target' | 'balanced';
+  step: 'target' | 'balanced' | 'refused';
   request: Record<string, unknown>;
   status: number;
   answer: Record<string, unknown>;
@@ -50,7 +50,7 @@ const chip = (page: Page) => page.getByTestId('status-chip-runway');
 const option = (page: Page, id: string) =>
   page.locator(`[data-testid="account-picker-option"][data-option-id="${id}"]`);
 
-async function openPage(page: Page, baseURL: string | undefined) {
+async function openPage(page: Page, baseURL: string | undefined, id: string = sessionId) {
   // The login-code exchange sets the `ah_ui_session` cookie in this context.
   const signIn = await page.request.get(
     `${baseURL}/api/v1/auth/ui-login?code=${encodeURIComponent(loginCode)}`,
@@ -62,7 +62,7 @@ async function openPage(page: Page, baseURL: string | undefined) {
   ).toBe(303);
   // The instructions card shows its centre group (the chips) from 540px of its own width.
   await page.setViewportSize({ width: 1920, height: 1080 });
-  await page.goto(`/tasks/${sessionId}`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`/tasks/${id}`, { waitUntil: 'domcontentloaded' });
   await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
     timeout: 60_000,
   });
@@ -90,11 +90,11 @@ async function openPicker(page: Page) {
 }
 
 /** Confirm the picker's current choice and read the hub's answer to the switch. */
-async function confirmSwitch(page: Page, step: SwitchRecord['step']) {
+async function confirmSwitch(page: Page, step: SwitchRecord['step'], id: string = sessionId) {
   const switched = page.waitForResponse(
     response =>
       response.request().method() === 'POST' &&
-      response.url().includes(`/api/v1/sessions/${sessionId}/account-switch`),
+      response.url().includes(`/api/v1/sessions/${id}/account-switch`),
     { timeout: 90_000 },
   );
   await page.getByTestId('account-picker-confirm-accept').click();
@@ -103,9 +103,11 @@ async function confirmSwitch(page: Page, step: SwitchRecord['step']) {
     step,
     request: (response.request().postDataJSON() ?? {}) as Record<string, unknown>,
     status: response.status(),
-    answer: response.status() === 200 ? ((await response.json()) as Record<string, unknown>) : {},
+    answer: (await response.json()) as Record<string, unknown>,
   });
-  expect(response.status(), `the switch answer: ${await response.text()}`).toBe(200);
+  expect(response.status(), `the switch answer: ${JSON.stringify(records.at(-1)?.answer)}`).toBe(
+    200,
+  );
   await expect(page.getByTestId('account-picker')).toHaveCount(0);
 }
 
@@ -142,4 +144,32 @@ test('the picker switches the session to the balanced choice', async ({ page, ba
   await openPicker(page);
   await option(page, 'auto:balanced').click();
   await confirmSwitch(page, 'balanced');
+});
+
+// A switch the proxy refuses: the session's policy permits only its own account,
+// so the balanced choice has no permitted alternate (`409 no_alternate`). The
+// session stays on its account; the page shows the refusal in words.
+const refusedId = process.env.REAL_HUB_REFUSED_SESSION_ID ?? '';
+
+test('a switch the proxy refuses leaves the session on its account', async ({ page, baseURL }) => {
+  test.skip(step !== 'refused', 'the launcher runs this step with REAL_HUB_STEP=refused');
+  await openPage(page, baseURL, refusedId);
+  await openPicker(page);
+  const refused = page.waitForResponse(
+    response =>
+      response.request().method() === 'POST' &&
+      response.url().includes(`/api/v1/sessions/${refusedId}/account-switch`),
+    { timeout: 90_000 },
+  );
+  await option(page, 'auto:balanced').click();
+  await page.getByTestId('account-picker-confirm-accept').click();
+  const response = await refused;
+  records.push({
+    step: 'refused',
+    request: (response.request().postDataJSON() ?? {}) as Record<string, unknown>,
+    status: response.status(),
+    answer: (await response.json()) as Record<string, unknown>,
+  });
+  expect(response.status()).toBe(409);
+  await expect(page.getByTestId('account-switch-notes')).toContainText('Not switched');
 });
