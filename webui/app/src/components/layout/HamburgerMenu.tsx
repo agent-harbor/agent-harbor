@@ -70,14 +70,14 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
   let button: HTMLButtonElement | undefined;
   let panel: HTMLDivElement | undefined;
 
-  const { setting, setSetting } = useTheme();
+  const { selection, setSetting } = useTheme();
   const [themesOpen, setThemesOpen] = createSignal(false);
   const themeChoices: { value: ThemeSetting; label: string }[] = [
     { value: 'system', label: SYSTEM_THEME_LABEL },
     ...THEMES.map(theme => ({ value: theme.id, label: themeLabel(theme) })),
   ];
   const settingName = () => {
-    const current = setting();
+    const current = selection();
     return current === 'system' ? 'System' : themeInfo(current).name;
   };
 
@@ -313,13 +313,13 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
                       <button
                         type="button"
                         class="popup-item pl-8"
-                        aria-pressed={setting() === choice.value}
+                        aria-pressed={selection() === choice.value}
                         data-testid={`nav-menu-theme-${choice.value}`}
                         onClick={() => setSetting(choice.value)}
                       >
                         <span class="flex-1 truncate">{choice.label}</span>
                         <span class="flex h-4 w-4 flex-none items-center justify-center">
-                          <Show when={setting() === choice.value}>
+                          <Show when={selection() === choice.value}>
                             <svg
                               class="h-4 w-4 text-brand-primary"
                               fill="none"

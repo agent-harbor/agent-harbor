@@ -908,7 +908,7 @@ function SettingRow(props: { label: string; description: string; children: JSX.E
 }
 
 function GeneralSettings() {
-  const { setting, setSetting } = useTheme();
+  const { selection, setSetting } = useTheme();
   return (
     <div class="max-w-2xl space-y-6">
       <div>
@@ -918,16 +918,16 @@ function GeneralSettings() {
       <div class="space-y-4">
         <SettingRow label="Theme" description="Choose your preferred color theme">
           <select
-            value={setting()}
+            value={selection()}
             onChange={event => setSetting(parseThemeSetting(event.currentTarget.value))}
             data-testid="settings-theme-select"
           >
-            <option value="system" selected={setting() === 'system'}>
+            <option value="system" selected={selection() === 'system'}>
               {SYSTEM_THEME_LABEL}
             </option>
             <For each={THEMES}>
               {theme => (
-                <option value={theme.id} selected={setting() === theme.id}>
+                <option value={theme.id} selected={selection() === theme.id}>
                   {themeLabel(theme)}
                 </option>
               )}
