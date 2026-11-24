@@ -10,8 +10,14 @@
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { ActivityStrip, type ActivityStripProps } from './ActivityStrip';
-import type { ActivityEvent, IdleSpan } from '~/viewmodel/activity-strip-vm';
+import {
+  ActivityStrip,
+  type ActivityStripProps,
+} from '@agent-harbor/webui-shared/components/task-details/ActivityStrip';
+import type {
+  ActivityEvent,
+  IdleSpan,
+} from '@agent-harbor/webui-shared/viewmodel/activity-strip-vm';
 
 const MIN = 60_000;
 const START = Date.parse('2026-01-01T10:00:00Z');

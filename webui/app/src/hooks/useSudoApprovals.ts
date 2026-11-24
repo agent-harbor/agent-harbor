@@ -31,7 +31,7 @@ import {
   type BackedOffPoll,
 } from '../lib/backed-off-poll';
 import { apiClient } from '~/lib/api';
-import { SudoApprovalVM } from '~/viewmodel/sudo-approval-vm';
+import { SudoApprovalVM } from '@agent-harbor/webui-shared/viewmodel/sudo-approval-vm';
 import type { ResolveSudoApprovalRequest, SudoApproval } from '@agent-harbor/rest-client';
 
 export interface UseSudoApprovalsOptions {

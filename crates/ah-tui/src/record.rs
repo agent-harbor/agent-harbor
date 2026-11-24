@@ -13180,6 +13180,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ5).
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
+        // A contributed status row widget's plugin is told the recorded
+        // session (`specs/Plugin-Framework.md` § Per-viewer slot content).
+        switchable.set_viewed_session(args.session_id.clone());
         switchable.set_fs_snapshot_mode(facts.fs_snapshot_mode);
         // The version item and the version popup (SVSB-AREQ12): the `ah`
         // binary's version, this process's daemon, and the agent CLI's

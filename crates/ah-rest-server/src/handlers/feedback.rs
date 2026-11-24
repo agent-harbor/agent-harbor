@@ -142,7 +142,7 @@ fn build_feedback_links(
 }
 
 /// Convert a FeedbackRequestRecord to a FeedbackResponse.
-fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResponse {
+pub(crate) fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResponse {
     let id_str = record.id.0.to_string();
 
     // Convert db options (serde_json::Value) to contract options (Vec<FeedbackOption>)
@@ -952,6 +952,43 @@ pub async fn list_feedback_for_task(
         items,
         total,
     }))
+}
+
+/// The feedback requests raised by any of `sessions`, oldest first, with the
+/// `status` given (every status when `None`): a Manager conversation's
+/// questions are its forks' (`GET /manager/conversations/{id}/feedback`,
+/// FB-8). Each keeps its own task, which is where it is answered.
+pub(crate) async fn feedback_of_sessions(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    sessions: &[String],
+    status: Option<&str>,
+) -> ServerResult<Vec<FeedbackResponse>> {
+    let status = match status {
+        None => None,
+        Some(raw) => Some(
+            raw.parse::<ah_local_db::FeedbackStatus>()
+                .map_err(|_| ServerError::BadRequest(format!("unknown feedback status `{raw}`")))?,
+        ),
+    };
+    let store = FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx);
+    let mut records = Vec::new();
+    for session in sessions {
+        let filter = FeedbackRequestFilter {
+            task_id: None,
+            status,
+            feedback_type: None,
+            session_id: Some(session.clone()),
+            origin_channel: None,
+            limit: None,
+            offset: None,
+        };
+        records.extend(store.list(&filter).await?);
+    }
+    let mut seen = std::collections::HashSet::new();
+    records.retain(|record| seen.insert(record.id.0));
+    records.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    Ok(records.iter().map(record_to_response).collect())
 }
 
 /// Get a specific feedback request.

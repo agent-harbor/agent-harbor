@@ -30,7 +30,7 @@ import {
   type SessionInfo,
   generateSessionNameFromPrompt,
   MAX_SESSION_NAME_LENGTH,
-} from '../../viewmodel/session-breadcrumbs-vm';
+} from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 
 // M19 Activity Card imports for output indicator
 import {
@@ -39,7 +39,7 @@ import {
   type RanContent,
   calculateOutputSize,
   extractCopyableText,
-} from '../../viewmodel/activity-card-vm';
+} from '@agent-harbor/webui-shared/viewmodel/activity-card-vm';
 
 // M19 Activity Timeline imports for mode transitions and branching
 import {
@@ -47,7 +47,7 @@ import {
   type ActivityTimelineConfig,
   type ActivityCard,
   type ActivityCardType,
-} from '../../viewmodel/activity-timeline-vm';
+} from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 
 // =============================================================================
 // Test Fixtures

@@ -133,7 +133,7 @@ vi.mock('../../../hooks/useSudoApprovals', () => ({
   }),
 }));
 
-vi.mock('../../../components/task-details/TaskDetailsShell', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/TaskDetailsShell', () => ({
   TaskDetailsSidebarToggleButton: (props: { side: string }) => (
     <button data-testid={`sidebar-toggle-${props.side}`} />
   ),
@@ -156,7 +156,7 @@ function testIdForPath(path: string): string {
   return path.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
 }
 
-vi.mock('../../../components/task-details/ModifiedFiles', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/ModifiedFiles', () => ({
   ModifiedFiles: (props: {
     files: Array<{ path: string }>;
     onFileSelect: (file: { path: string }) => void;
@@ -175,11 +175,11 @@ vi.mock('../../../components/task-details/ModifiedFiles', () => ({
   ),
 }));
 
-vi.mock('../../../components/task-details/InstructionsCard', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/InstructionsCard', () => ({
   InstructionsCard: () => <div data-testid="instructions-card" />,
 }));
 
-vi.mock('../../../components/task-details/FileDiff', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/FileDiff', () => ({
   FileDiff: (props: {
     file: { path: string };
     diffContent: string;
@@ -208,11 +208,11 @@ vi.mock('../../../components/task-details/FeedbackResponse', () => ({
   FeedbackResponse: () => <div data-testid="feedback-response" />,
 }));
 
-vi.mock('../../../components/task-details/ContextFilesPanel', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/ContextFilesPanel', () => ({
   ContextFilesPanel: () => <div data-testid="context-files-panel" />,
 }));
 
-vi.mock('../../../components/task-details/SessionBreadcrumbs', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/SessionBreadcrumbs', () => ({
   SessionBreadcrumbs: (props: { currentSessionId: string }) => (
     <div data-testid="session-breadcrumbs">current:{props.currentSessionId}</div>
   ),
@@ -222,7 +222,7 @@ vi.mock('../../../components/task-details/ManagerPopupHeader', () => ({
   ManagerPopupHeader: () => <div data-testid="manager-popup-header" />,
 }));
 
-vi.mock('../../../components/task-details/SessionTimelineScrubber', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/SessionTimelineScrubber', () => ({
   SessionTimelineScrubber: () => <div data-testid="session-timeline-scrubber" />,
 }));
 
@@ -230,15 +230,15 @@ vi.mock('../../../components/task-details/OpenInIdeButton', () => ({
   OpenInIdeButton: () => <button data-testid="open-in-ide" />,
 }));
 
-vi.mock('../../../components/task-details/SnapshotBrowser', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/SnapshotBrowser', () => ({
   SnapshotBrowser: () => <div data-testid="snapshot-browser" />,
 }));
 
-vi.mock('../../../components/task-details/TaskHealthChips', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/TaskHealthChips', () => ({
   TaskHealthChips: () => <div data-testid="task-health-chips" />,
 }));
 
-vi.mock('../../../components/task-details/cards/SudoApprovalCard', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/cards/SudoApprovalCard', () => ({
   SudoApprovalCard: () => <div data-testid="sudo-approval-card" />,
 }));
 

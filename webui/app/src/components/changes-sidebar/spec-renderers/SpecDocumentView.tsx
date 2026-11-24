@@ -24,6 +24,7 @@ import {
 
 import type { FileChange } from '../changes-api';
 import { toModifiedFile } from '../changes-vm';
+import { SIDEBAR_CARD } from '../AreqCard';
 import { ChangedFilesPanel } from '../ChangedFilesPanel';
 import { rendererFor, hasSpecializedRenderer, type SpecRenderContext } from './registry';
 import { loadSpecDocument, type SpecFileRead } from './spec-document';
@@ -157,7 +158,7 @@ export function SpecDocumentView(props: SpecDocumentViewProps): JSX.Element {
         <Match when={mode() === 'diff'}>
           <ChangedFilesPanel
             testId="spec-document-diff"
-            class="overflow-hidden rounded-lg border border-bdr-interactive"
+            class={`overflow-hidden ${SIDEBAR_CARD}`}
             title={props.doc.key}
             files={diffFiles().map(toModifiedFile)}
             diffFor={path => patches().get(path) ?? ''}

@@ -20,7 +20,7 @@
 import { createSignal, createEffect, onCleanup, createMemo, type Accessor } from 'solid-js';
 import { subscribeToSession } from '~/lib/sse-manager';
 import { type SessionEvent, type ContextFilesEvent, isContextFilesEvent } from '~/lib/api';
-import { ContextFilesVM } from '~/viewmodel/context-files-vm';
+import { ContextFilesVM } from '@agent-harbor/webui-shared/viewmodel/context-files-vm';
 
 // =============================================================================
 // Types

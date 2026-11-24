@@ -90,7 +90,11 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
   });
   const allPoints = createMemo(() => props.series.flatMap(s => s.points));
   const domain = createMemo(() =>
-    valueDomain(allPoints(), Math.max(props.reference?.value ?? 0, props.domainFloor ?? 0)),
+    valueDomain(
+      allPoints(),
+      // A target sits at two thirds of the height, so above and below read at once.
+      Math.max(((props.reference?.value ?? 0) * 1.5) / 1.1, props.domainFloor ?? 0),
+    ),
   );
   const ticks = createMemo(() => niceTicks(domain().max * 0.95, 3));
   const yOf = (v: number) =>
@@ -187,9 +191,8 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                     x2="16"
                     y1="4"
                     y2="4"
-                    stroke="var(--text-muted)"
-                    stroke-width="1"
-                    stroke-dasharray="2 2"
+                    stroke="var(--text-secondary)"
+                    stroke-width="1.5"
                   />
                 </svg>
                 {ref().label}
@@ -277,9 +280,9 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                 x2={PAD.left + plot().width}
                 y1={yOf(ref().value)}
                 y2={yOf(ref().value)}
-                stroke="var(--text-muted)"
-                stroke-width="1"
-                stroke-dasharray="3 3"
+                stroke="var(--text-secondary)"
+                stroke-opacity="0.8"
+                stroke-width="1.5"
                 data-reference=""
               />
             )}

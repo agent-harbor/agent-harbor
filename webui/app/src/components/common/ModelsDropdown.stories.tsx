@@ -8,7 +8,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
-import { ModelsDropdown } from './ModelsDropdown';
+import { ModelsDropdown } from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
 import { mockAvailableModels } from '../../stories/fixtures/task-details';
 
 export default {

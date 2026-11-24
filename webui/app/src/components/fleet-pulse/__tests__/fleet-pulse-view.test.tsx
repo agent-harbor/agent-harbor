@@ -41,20 +41,48 @@ function mount(scenario: StandInScenario, navigate = vi.fn()) {
 }
 
 describe('the strip', () => {
-  it('shows the active sessions and the burn over their sparklines', async () => {
+  it('shows working and waiting sessions, the burn against its target, and the CPU profile', async () => {
     const { strip } = mount('above');
-    await waitFor(() => expect(strip().getAttribute('aria-label')).toContain('Limited by compute'));
-    expect(strip().querySelector('[data-cell="sessions"]')?.textContent).toMatch(/^\d+active/);
+    await waitFor(() => expect(strip().getAttribute('aria-label')).toContain('4 overloaded'));
+    const sessions = strip().querySelector('[data-cell="sessions"]')!;
+    // The working count and the answer time; the waiting count is the inbox bell's.
+    expect(sessions.textContent).toMatch(/^\d+4m/);
+    expect(screen.queryByTestId('fleet-pulse-waiting')).toBeNull();
+    expect(screen.getByTestId('fleet-pulse-waiting-line')).toBeTruthy();
+    expect(screen.getByTestId('fleet-pulse-response').dataset['kind']).toBe('median');
     expect(strip().querySelector('[data-cell="burn"]')?.getAttribute('data-position')).toBe(
       'above',
     );
     expect(screen.getByTestId('fleet-pulse-burn-glyph').textContent).toBe('▲');
-    expect(screen.getByTestId('fleet-pulse-burn-spark').getAttribute('role')).toBe('img');
-    expect(screen.getByTestId('fleet-pulse-burn-spark-reference')).toBeTruthy();
-    expect(strip().getAttribute('aria-label')).toMatch(
-      /^Fleet: \d+ active sessions; burning .* above target: \d+% of 3\.9k; Limited by compute: 9 of 19 sessions\. Open the fleet overview$/,
+    // The target is a solid line, not dashed.
+    const target = screen.getByTestId('fleet-pulse-burn-spark-reference');
+    expect(target.getAttribute('stroke-dasharray')).toBeNull();
+    // No balance cell any more; the CPU profile instead.
+    expect(strip().querySelector('[data-cell="balance"]')).toBeNull();
+    expect(screen.getByTestId('fleet-pulse-executors').textContent).toMatch(
+      /^6\/6 executors\d+%▲4$/,
     );
-    expect(strip().querySelector('[data-cell="balance"]')?.textContent).toContain('Compute');
+    expect(screen.getByTestId('fleet-pulse-cpu-profile').dataset['state']).toBe('ready');
+    const label = strip().getAttribute('aria-label')!;
+    expect(label).toMatch(
+      /^Fleet: \d+ working sessions; \d+ waiting for your input; you answer in 4m \(median of 37 in 24 h\); burning /,
+    );
+    expect(label).toContain('above target');
+    expect(label).toMatch(/fleet CPU \d+% on 6 machines, 4 overloaded\. Open the fleet overview$/);
+  });
+
+  it('shows the longest wait until the server records answers', async () => {
+    let vm!: FleetPulseVM;
+    render(() => {
+      vm = createFleetPulseVM(
+        createStandInFleetPulseServices({ scenario: 'onTarget', noResponseTimes: true }),
+      );
+      return <FleetPulseStrip vm={vm} />;
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-pulse-response').dataset['kind']).toBe('oldest'),
+    );
+    expect(screen.getByTestId('fleet-pulse-response').textContent).toBe('12m');
   });
 
   it('shows skeletons while loading and a designed state without a stream', async () => {
@@ -63,19 +91,63 @@ describe('the strip', () => {
     cleanup();
     mount('unavailable');
     await waitFor(() =>
+      // The full wording, and the short one a narrow row shows instead.
       expect(screen.getByTestId('fleet-pulse-unavailable').textContent).toBe(
-        'Fleet activity unavailable',
+        'Fleet activity unavailableUnavailable',
       ),
     );
   });
 
-  it('says the balance is not reported on a server of today', async () => {
+  it('says the CPU is not reported on a server of today', async () => {
     const { strip } = mount('today');
-    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
     await waitFor(() =>
-      expect(strip().getAttribute('aria-label')).toContain('balance not reported'),
+      expect(strip().getAttribute('aria-label')).toContain('fleet CPU not reported'),
     );
-    expect(strip().querySelector('[data-cell="balance"]')?.textContent).toBe('Balance –');
+    // The executor summary is served today: the label stays, the profile shows the offline share alone.
+    expect(screen.getByTestId('fleet-pulse-executors').textContent).toBe('4/5 executors');
+    expect(
+      screen
+        .getByTestId('fleet-pulse-cpu-profile')
+        .querySelector('[data-offline]')
+        ?.getAttribute('data-offline'),
+    ).toBe('1');
+    expect(screen.getByTestId('fleet-pulse-cpu-profile').dataset['state']).toBe('unavailable');
+  });
+});
+
+describe('offline executors', () => {
+  it('label the box N/M executors and mark the offline machines at the ends of the line', async () => {
+    render(() => (
+      <FleetPulseStrip
+        vm={createFleetPulseVM(
+          createStandInFleetPulseServices({ scenario: 'onTarget', cpu: 'healthy' }),
+        )}
+      />
+    ));
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-pulse-executors').textContent).toContain('5/6 executors'),
+    );
+    const profile = screen.getByTestId('fleet-pulse-cpu-profile');
+    expect(profile.querySelector('[data-offline]')?.getAttribute('data-offline')).toBe('1');
+    expect(profile.dataset['points']).toBe('5');
+    expect(profile.querySelector('[data-line]')).toBeTruthy();
+    expect(profile.querySelector('[data-ideal]')).toBeTruthy();
+  });
+
+  it('draw an all-offline fleet as offline ends only, with no line', async () => {
+    render(() => (
+      <FleetPulseStrip
+        vm={createFleetPulseVM(
+          createStandInFleetPulseServices({ scenario: 'onTarget', cpu: 'allOffline' }),
+        )}
+      />
+    ));
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-pulse-executors').textContent).toContain('0/6 executors'),
+    );
+    const profile = screen.getByTestId('fleet-pulse-cpu-profile');
+    expect(profile.querySelector('[data-line]')).toBeNull();
+    expect(profile.querySelectorAll('[data-offline]').length).toBeGreaterThan(0);
   });
 });
 
@@ -153,6 +225,65 @@ describe('the dialog', () => {
   });
 });
 
+describe('the balance square', () => {
+  it('replaces the bars: the square and four factor rows, the operator among them', async () => {
+    render(() => {
+      const vm = createFleetPulseVM(
+        createStandInFleetPulseServices({ scenario: 'onTarget', balance: 'operatorBound' }),
+      );
+      vm.open();
+      return (
+        <Show when={vm.isOpen()}>
+          <FleetDialog vm={vm} />
+        </Show>
+      );
+    });
+    const square = await screen.findByTestId('fleet-balance-square');
+    await waitFor(() => expect(square.dataset['state']).toBe('operator'));
+    expect(square.querySelectorAll('[data-corner]')).toHaveLength(4);
+    expect(square.querySelector('[data-corner="operator"]')?.hasAttribute('data-binding')).toBe(
+      true,
+    );
+    expect(screen.getByTestId('fleet-headline').textContent).toBe(
+      'Limited by operator: 4 of 12 sessions',
+    );
+    expect(screen.getByTestId('fleet-factor-operator').textContent).toContain('limiting');
+    // A corner is a control: it opens the operator's drill-down.
+    fireEvent.click(square.querySelector('[data-corner="operator"]')!);
+    await screen.findByTestId('fleet-plot-operator-latency');
+    expect(screen.getByTestId('fleet-chart-operator-latency')).toBeTruthy();
+    expect(screen.getByTestId('fleet-operator-answered').textContent).toContain('Fleet manager');
+    expect(screen.getAllByTestId('fleet-unavailable').map(e => e.dataset['gap'])).toContain(
+      'attention',
+    );
+  });
+
+  it('says nothing can run when T = 0, and draws the outline alone without a balance', async () => {
+    render(() => {
+      const vm = createFleetPulseVM(
+        createStandInFleetPulseServices({ scenario: 'onTarget', balance: 'zero' }),
+      );
+      vm.open();
+      return <FleetDialog vm={vm} />;
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-headline').textContent).toBe(
+        'Nothing can run: limited by backlog',
+      ),
+    );
+    cleanup();
+    render(() => {
+      const vm = createFleetPulseVM(createStandInFleetPulseServices({ scenario: 'today' }));
+      vm.open();
+      return <FleetDialog vm={vm} />;
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-balance-square').dataset['state']).toBe('unavailable'),
+    );
+    expect(screen.getByTestId('fleet-factor-operator')).toBeTruthy();
+  });
+});
+
 describe('the sidebar top row', () => {
   it('is the strip and + New, whose name is New Conversation', async () => {
     const navigate = vi.fn();
@@ -168,7 +299,7 @@ describe('the sidebar top row', () => {
     const button = within(row).getByRole('button', { name: 'New Conversation' });
     expect(button.textContent?.trim()).toBe('New');
     fireEvent.click(button);
-    expect(navigate).toHaveBeenCalledWith('/home');
+    expect(navigate).toHaveBeenCalledWith('/');
   });
 
   it('holds + New alone, full width, without fleet services', () => {

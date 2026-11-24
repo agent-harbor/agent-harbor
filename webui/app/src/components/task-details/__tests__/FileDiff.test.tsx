@@ -11,7 +11,7 @@ import { cleanup, render, screen } from '@solidjs/testing-library';
 import { Suspense } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { FileDiff } from '../FileDiff';
+import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
 
 vi.mock('@agent-harbor/webui-shared/lib/syntax-highlighter.js', () => ({
   languageFromPath: () => 'typescript',

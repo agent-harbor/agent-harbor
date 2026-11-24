@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.agent-harbor.com/fleet-balance-snapshot.v1.schema.json",
   "title": "Fleet Balance Snapshot, version 1",
-  "description": "The body of GET /api/v1/fleet/balance and the data of the balance SSE event (specs/Fleet-Balance/Balance-Model.md, Interfaces, Snapshot shape). Every supply is in sustainable sessions over the horizon. Proposed 2026-11-19 and awaiting the operator's approval with the rest of Balance-Model.md: sample_interval_seconds, total, the fleet block, pool labels, the initiatives and issues kinds of waiting_on_operator, the + spelling of two-resource states, the perishable fields, and the detail arrays (Balance-Model.md, Snapshot additions). The tray header's numbers and its degraded suffix are not part of this document: they stay on the tray feed (GET /api/v1/metrics/tokens). GET /api/v1/fleet/balance?detail=accounts,executors adds the optional accounts and executors arrays; without detail they are absent.",
+  "description": "The body of GET /api/v1/fleet/balance and the data of the balance SSE event (specs/Fleet-Balance/Balance-Model.md, Interfaces, Snapshot shape). Every supply is in sustainable sessions over the horizon. Proposed 2026-11-19 and awaiting the operator's approval with the rest of Balance-Model.md: sample_interval_seconds, total, the fleet block, pool labels, the initiatives and issues kinds of waiting_on_operator, the + spelling of two-resource states, the perishable fields, and the detail arrays (Balance-Model.md, Snapshot additions). The tray header's numbers and its degraded suffix are not part of this document: they stay on the tray feed (GET /api/v1/metrics/tokens). GET /api/v1/fleet/balance?detail=accounts,executors adds the optional accounts and executors arrays; without detail they are absent. Proposed 2026-11-24 with operator capacity (Balance-Model.md, Operator supply; Fleet-Balance/Operator-Capacity.md): the operator supply in each pool and the total, the operator block, unknown.operator, and the states naming operator. They are optional until approved.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -75,6 +75,10 @@
       "items": {
         "$ref": "#/$defs/executor_row"
       }
+    },
+    "operator": {
+      "description": "Proposed 2026-11-24 (Fleet-Balance/Operator-Capacity.md): the operator-capacity block.",
+      "$ref": "#/$defs/operator_block"
     }
   },
   "$defs": {
@@ -88,16 +92,24 @@
       "minimum": 0
     },
     "state": {
-      "description": "Balance-Model.md, Binding resource and state. A single resource names the binding resource. Two binding resources are joined by + in alphabetical order. The reported state is the one that has held for fleet.balance.window.",
+      "description": "Balance-Model.md, Binding resource and state. A single resource names the binding resource. Two or three binding resources are joined by + in alphabetical order. The reported state is the one that has held for fleet.balance.window. The states naming operator are proposed (2026-11-24).",
       "type": "string",
       "enum": [
         "balanced",
-        "inference",
-        "compute",
         "backlog",
+        "compute",
+        "inference",
+        "operator",
         "backlog+compute",
         "backlog+inference",
+        "backlog+operator",
         "compute+inference",
+        "compute+operator",
+        "inference+operator",
+        "backlog+compute+inference",
+        "backlog+compute+operator",
+        "backlog+inference+operator",
+        "compute+inference+operator",
         "unknown"
       ]
     },
@@ -136,8 +148,12 @@
         "backlog": {
           "$ref": "#/$defs/sessions"
         },
+        "operator": {
+          "description": "Proposed 2026-11-24: the operator supply O in sustainable sessions (Balance-Model.md, Operator supply), this pool's share of the fleet-wide O; in the total, O itself.",
+          "$ref": "#/$defs/sessions"
+        },
         "throughput": {
-          "description": "min(compute, inference, backlog).",
+          "description": "min(compute, inference, backlog, operator); min(compute, inference, backlog) while operator is absent.",
           "$ref": "#/$defs/sessions"
         },
         "waiting_on_operator": {
@@ -472,6 +488,10 @@
         "backlog": {
           "$ref": "#/$defs/sessions"
         },
+        "operator": {
+          "description": "Proposed 2026-11-24: the operator supply O in sustainable sessions (Balance-Model.md, Operator supply), this pool's share of the fleet-wide O; in the total, O itself.",
+          "$ref": "#/$defs/sessions"
+        },
         "throughput": {
           "$ref": "#/$defs/sessions"
         },
@@ -496,6 +516,10 @@
           "$ref": "#/$defs/count"
         },
         "accounts": {
+          "$ref": "#/$defs/count"
+        },
+        "operator": {
+          "description": "Proposed 2026-11-24: 1 when the operator verdict is unknown, else 0.",
           "$ref": "#/$defs/count"
         }
       }
@@ -562,6 +586,85 @@
             "managed",
             "cloud"
           ]
+        }
+      }
+    },
+    "operator_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "basis",
+        "attention_per_session_minutes",
+        "attention_available_minutes_per_hour",
+        "present_latency_p50_seconds",
+        "target_response_seconds",
+        "oldest_wait_seconds",
+        "capped"
+      ],
+      "properties": {
+        "verdict": {
+          "description": "Operator-Capacity.md, The verdict.",
+          "type": "string",
+          "enum": [
+            "room",
+            "ok",
+            "overwhelmed",
+            "away",
+            "unknown"
+          ]
+        },
+        "basis": {
+          "description": "What O was computed from: measured (attention signals), responses_only (response latency and waiting), priors.",
+          "type": "string",
+          "enum": [
+            "measured",
+            "responses_only",
+            "priors"
+          ]
+        },
+        "attention_per_session_minutes": {
+          "description": "a: operator attention one session needs per session-hour, in minutes.",
+          "type": "number",
+          "minimum": 0
+        },
+        "attention_available_minutes_per_hour": {
+          "description": "A_H: operator attention available per hour over the horizon, in minutes.",
+          "type": "number",
+          "minimum": 0
+        },
+        "present_latency_p50_seconds": {
+          "description": "Median present latency of the operator's responses over the last 2 hours; null with fewer than 3 responses.",
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_response_seconds": {
+          "description": "fleet.balance.operator.target-response in seconds.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "oldest_wait_seconds": {
+          "description": "Present age of the oldest item waiting on the operator; null when none waits.",
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capped": {
+          "description": "True when O was capped at fleet.balance.operator.max-sessions.",
+          "type": "boolean"
         }
       }
     }

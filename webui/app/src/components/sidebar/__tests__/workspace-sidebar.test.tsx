@@ -14,7 +14,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HistoryReadRefused } from '../../../pages/task-details/history-types';
 import { buildHomeTree } from '../../../pages/home/home-tree';
 import { createFixtureHomeApi } from '../../../stand-ins/home';
-import { CARD_GRID, SESSION_CARD_FRAME } from '../../task-feed/session/SessionCardView';
+import {
+  CARD_GRID,
+  SESSION_CARD_FRAME,
+} from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import {
   createStandInCardServices,
   createStandInWorkspaceSidebarServices,
@@ -336,7 +339,7 @@ describe('the left sidebar', () => {
     fireEvent.click(row('sess-typeahead')!.querySelector('[data-row-title]')!);
     expect(navigate).toHaveBeenLastCalledWith('/tasks/sess-typeahead');
     fireEvent.click(screen.getByTestId('sidebar-new-conversation'));
-    expect(navigate).toHaveBeenLastCalledWith('/home');
+    expect(navigate).toHaveBeenLastCalledWith('/');
   });
 
   it('opens the progress popup from a pie, with the plan of that row', async () => {

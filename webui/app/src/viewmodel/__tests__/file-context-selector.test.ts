@@ -21,7 +21,7 @@ import {
   type FileContextConfig,
   type FileEntry,
   type InclusionMode,
-} from '../file-context-selector-vm';
+} from '@agent-harbor/webui-shared/viewmodel/file-context-selector-vm';
 
 /**
  * Helper to create a test file entry fixture

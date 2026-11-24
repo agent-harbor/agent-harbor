@@ -2965,7 +2965,9 @@ impl TaskExecutor {
             &scope.org_id,
             scope.team_id.as_deref(),
         );
-        self.campaign_telemetry.emit(&table, span, &|name| std::env::var(name).ok());
+        self.campaign_telemetry.emit(&table, span, &|name| {
+            ah_proc_contain::server_secrets::var(name).ok()
+        });
     }
 
     /// The session capability environment for `session_id`, appended after
@@ -5042,6 +5044,23 @@ impl TaskExecutor {
             debug!(session = %session_id, %reason, "terminal input delivery unconfirmed");
         }
         Ok(())
+    }
+
+    /// Hand a person's answer to the question `session_id`'s recorder parked
+    /// (AQA-AREQ1), as `DeliverQuestionAnswer`: the recorder's question pipe
+    /// drives it into the agent's question, marks the session attended and
+    /// resumes it as `Human`. The same two routes and fire-and-forget contract
+    /// as [`Self::deliver_manager_question_answer`].
+    pub async fn deliver_question_answer(
+        &self,
+        session_id: &str,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        self.deliver_terminal_control(
+            session_id,
+            TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec()),
+        )
+        .await
     }
 
     /// Ask the runner of `session_id` to prepare an agent upgrade
