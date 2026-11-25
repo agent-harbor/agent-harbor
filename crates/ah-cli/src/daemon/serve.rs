@@ -361,6 +361,8 @@ pub(super) struct HostManagerSettings {
     pub claims: ah_rest_server::inbox_claims::InboxClaims,
     /// `manager.account`.
     pub account: Option<String>,
+    /// `manager.executor`.
+    pub executor: Option<String>,
     /// `manager.acp-command`.
     pub acp_command: Option<String>,
     /// `task.agent-ui-style`, which the Manager's sessions follow.
@@ -390,6 +392,8 @@ pub(super) fn configured_manager() -> HostManagerSettings {
 /// - The account every Manager launch names (`manager.account`), or none. A
 ///   blank value is logged naming its layer and no account is named; a
 ///   configuration that did not load names none either.
+/// - The executor an unpinned Manager session runs on (`manager.executor`),
+///   read the same way.
 /// - The ACP agent command (`manager.acp-command`), read the same way.
 /// - The agent UI style (`task.agent-ui-style`), which picks the Manager's
 ///   mode; a value that is not a style is logged and the native one used.
@@ -408,6 +412,7 @@ fn manager_from_host_config(
                 agent: Err(ManagerAgentUnresolved::Unreadable(error)),
                 claims: InboxClaims::default(),
                 account: None,
+                executor: None,
                 acp_command: None,
                 agent_ui_style: Default::default(),
             };
@@ -448,6 +453,11 @@ fn manager_from_host_config(
             warn!(error = %format!("{err:#}"), "manager.account: no account is named");
             None
         });
+    let executor = crate::manager_session_agent::layered_manager_executor(&config.provenance)
+        .unwrap_or_else(|err| {
+            warn!(error = %format!("{err:#}"), "manager.executor: no executor is named");
+            None
+        });
     let acp_command = crate::manager_session_agent::layered_manager_acp_command(&config.provenance)
         .unwrap_or_else(|err| {
             warn!(error = %format!("{err:#}"), "manager.acp-command: no command is named");
@@ -464,6 +474,7 @@ fn manager_from_host_config(
         agent,
         claims,
         account,
+        executor,
         acp_command,
         agent_ui_style,
     }
@@ -584,6 +595,7 @@ mod manager_config_tests {
             crate::manager_session_agent::MANAGER_MODEL_ENV_VAR,
             crate::manager_session_agent::MANAGER_CLAIM_LIFETIME_ENV_VAR,
             crate::manager_session_agent::MANAGER_ACCOUNT_ENV_VAR,
+            crate::manager_session_agent::MANAGER_EXECUTOR_ENV_VAR,
             crate::manager_session_agent::MANAGER_ACP_COMMAND_ENV_VAR,
         ] {
             unsafe { std::env::remove_var(var) };
@@ -605,11 +617,12 @@ mod manager_config_tests {
             agent,
             claims,
             account,
+            executor,
             acp_command,
             agent_ui_style,
         } = from_user_file(
             "[manager]\nagent = \"codex\"\nmodel = \"m\"\nclaim-lifetime = \"5m\"\n\
-             account = \"work\"\nacp-command = \"claude-code-acp\"\n\
+             account = \"work\"\nexecutor = \"box-1\"\nacp-command = \"claude-code-acp\"\n\
              [task]\nagent-ui-style = \"ah\"\n",
         );
         let agent = agent.expect("the agent resolves");
@@ -617,6 +630,7 @@ mod manager_config_tests {
         assert_eq!(agent.model.as_deref(), Some("m"));
         assert_eq!(claims.lifetime(), Duration::from_secs(5 * 60));
         assert_eq!(account.as_deref(), Some("work"));
+        assert_eq!(executor.as_deref(), Some("box-1"));
         assert_eq!(acp_command.as_deref(), Some("claude-code-acp"));
         assert_eq!(agent_ui_style, ah_domain_types::AgentUiStyle::Ah);
 
@@ -626,6 +640,7 @@ mod manager_config_tests {
             from_user_file("[manager]\nagent = \"codex\"\naccount = \"\"\nacp-command = \"\"\n");
         assert!(settings.agent.is_ok(), "{:?}", settings.agent);
         assert_eq!(settings.account, None);
+        assert_eq!(settings.executor, None);
         assert_eq!(settings.acp_command, None);
     }
 
