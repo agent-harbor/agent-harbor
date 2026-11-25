@@ -364,6 +364,12 @@ export interface BalanceSample {
   running: number;
   ready: number;
   waiting_on_operator: number;
+  /**
+   * Σ `spare_sessions` over the online executors, from their measured CPU
+   * and memory (Balance-Model.md § Compute supply): the compute no session
+   * uses (Fleet-Summary.md G3, amended 2026-11-26).
+   */
+  spare_compute: number;
 }
 
 /** Per-executor CPU samples (`?detail=executors`, Fleet-Summary.md § Compute). */

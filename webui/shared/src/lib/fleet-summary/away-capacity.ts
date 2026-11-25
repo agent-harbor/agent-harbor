@@ -7,11 +7,13 @@
  * and inference the fleet could have used but did not. The hub computes it;
  * the presentations and the stand-ins use this to render and simulate it.
  *
- * Per balance sample in an away hour: `U_C = max(0, C − R)` (compute no
- * session held: `R` counts working and waiting sessions), `U_I = max(0, I −
- * W)` (quota no working session burned: `W` counts working sessions only),
- * `U = min(U_C, U_I)`, each times the sample's step, summed in
- * session-hours. While the workspace's acquisition of inference is open
+ * Per balance sample in an away hour: `U_C = min(S, P − W)`, the sample's
+ * measured spare compute (`spare_compute`, Σ `spare_sessions` of
+ * Balance-Model.md § Compute supply: the executors' measured CPU, not
+ * session slots; the operator, 2026-11-26: "we measure CPU usage on
+ * executors, not session slots"), `U_I = max(0, I − W)` (quota no working
+ * session burned: `W` counts working sessions only), `U = min(U_C, U_I)`,
+ * each times the sample's step, summed in session-hours. While the workspace's acquisition of inference is open
  * (Inference-Remedies.md § Acquisition open or capped), nothing is reserved
  * and `I_away = I` (Away-Hours.md, amended 2026-11-25): a balance sample's
  * `I` is exact. While capped, the hub's `I_away` reserves the quota the
@@ -19,9 +21,10 @@
  *
  * **Capped at the observed peak** (the operator, 2026-11-25: "Cap + per
  * night"): `C` and `I_away` count at most the most sessions the fleet
- * actually ran at once over the span (`peak_sessions`, the highest `R` of
- * any sample), so a supply the fleet has never used is not reported as
- * unused. The remedy's line gives the figure **per night** (an away
+ * actually ran at once over the span (`peak_sessions`, the highest
+ * `running` of any sample), and the spare at most what that peak leaves
+ * beside the sessions working, so a supply the fleet has never used is not
+ * reported as unused. The remedy's line gives the figure **per night** (an away
  * window): "about 60 session-hours a night".
  *
  * Pure.
@@ -116,11 +119,10 @@ export function awayCapacityUnused(
       continue;
     }
     awayH += h;
-    const r = s.running;
     const w = Math.max(0, s.running - s.waiting_on_operator);
     const c = Math.min(s.compute, peak);
     const i = Math.min(s.inference, peak);
-    const uc = Math.max(0, c - r);
+    const uc = Math.min(Math.max(0, s.spare_compute), Math.max(0, peak - w));
     const ui = Math.max(0, i - w);
     capacity.compute += c * h;
     capacity.inference += i * h;

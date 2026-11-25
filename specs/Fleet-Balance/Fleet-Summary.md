@@ -28,7 +28,7 @@ last_updated: 2026-11-25
 
 ## Design status for implementers
 
-_As of 2026-11-25. Kept current: every operator decision about the fleet
+_As of 2026-11-26. Kept current: every operator decision about the fleet
 summary updates this table the same day, with a line in the log below it._
 Two presentations are built from this document: the WebUI fleet pulse
 (implemented) and the tray popup ([Fleet-Popup.md](Fleet-Popup.md), being
@@ -195,6 +195,19 @@ touches the part named here.
   policies exist; it asks the fleet manager to set up away-hours work (the
   operator: "as long as this works, the remedy won't be suggested again
   (because it measures only the evidence of underutilization)").
+- 2026-11-26: the away evidence counts compute unused from the executors'
+  measured CPU (the operator: "we measure CPU usage on executors, not
+  session slots. I thought this is already well explained in the economic
+  model"): `U_C` is the measured spare of
+  [Balance-Model.md → Compute supply](Balance-Model.md#compute-supply-c)
+  (the history sample's new `spare_compute`), capped by what the observed
+  peak leaves beside the sessions working, and no longer subtracts sessions
+  waiting on the operator as held slots
+  ([Away-Hours.md → Per sample](Away-Hours.md#per-sample)). This closes the
+  question of whether a session waiting on the operator uses its executor's
+  capacity: its CPU is measured, and its idle cores count as spare. The
+  stand-in's per-night figures rise accordingly (the `remedies-left`
+  fleet's "about 185 session-hours a night", 10 more).
 
 ## Summary
 
@@ -884,7 +897,11 @@ What the backend must add, by gap:
   `inference`, `backlog`, `throughput`, `state`, and the three fields this
   document adds: `running` (running work), `ready` (ready work) and
   `waiting_on_operator` (the sum of the snapshot's counts); _amended
-  2026-11-24_, also `operator` (the operator supply) and `operator_verdict`. Response:
+  2026-11-24_, also `operator` (the operator supply) and `operator_verdict`;
+  _amended 2026-11-26_, also `spare_compute`, the sample's Σ `spare_sessions`
+  from the executors' measured CPU and memory
+  ([Balance-Model.md → Compute supply](Balance-Model.md#compute-supply-c)),
+  which the away evidence counts as compute unused. Response:
   `{"from", "to", "step_seconds", "pool", "samples": […], "waste": [{"kind",
 "at", "session_hours" | "hours", "subject"}]}`.
 - **G4 — executor CPU.** The executor's heartbeat (every 10 s) carries the

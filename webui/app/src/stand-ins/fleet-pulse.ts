@@ -683,6 +683,7 @@ export function standInHistory(
       running: Math.round(T),
       ready: Math.max(0, Math.round(b - T)),
       waiting_on_operator: Math.max(0, Math.round(4 + 3 * drift(t, 9))),
+      spare_compute: round1(Math.max(0, c - T)),
     });
   }
   return {

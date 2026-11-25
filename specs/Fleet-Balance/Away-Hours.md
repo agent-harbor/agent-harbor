@@ -104,30 +104,38 @@ that falls in an away window, the hub computes, for the fleet total
 `total`):
 
 ```text
-R       = sessions on executors, working or waiting (Σ running_sessions of C)
+S       = spare compute: Σ spare_sessions over the online executors, from
+          their measured busy cores and memory (Balance-Model.md → Compute
+          supply); the history sample's `spare_compute`
 W       = running_work: sessions working, not waiting on the operator
-C       = compute supply, sustainable sessions
+C       = compute supply, sustainable sessions (running sessions + S)
 I_away  = inference supply that the operator's own hours do not need (below)
 
 P       = peak_sessions: the most sessions the fleet ran at once over the
-          span (the highest R of any sample, present or away)
+          span (the highest `running` of any sample, present or away:
+          sessions on executors, working or waiting)
 C'      = min(C, P)                     compute the fleet has shown it uses
 I'      = min(I_away, P)                inference likewise
 
-U_C     = max(0, C' − R)                compute unused
+U_C     = min(S, max(0, P − W))         compute unused
 U_I     = max(0, I' − W)                inference unused
 U       = min(U_C, U_I)                 sessions that could have run on both
 ```
 
-- **Capped at the observed peak** (_amended 2026-11-25_, the operator: "Cap
-  - per night"). A supply the fleet has never used at once is not
-    reported as unused: `C` and `I_away` count at most `P`, the fleet's
-    observed peak concurrency over the span. A fleet sized for 40 sessions
-    that has never run more than 20 reports what 20 would have added, not
-  40.
-
-- `U_C` is compute that no session held, so it counts against `R`. A session
-  waiting on the operator holds its executor slot.
+- **Capped at the observed peak** (_amended 2026-11-25_, the operator:
+  "Cap + per night"). A supply the fleet has never used at once is not reported
+  as unused: `C` and `I_away` count at most `P`, the fleet's observed peak
+  concurrency over the span, and the spare at most what `P` leaves beside
+  the sessions working. A fleet sized for 40 sessions that has
+  never run more than 20 reports what 20 would have added, not 40.
+- **Compute is measured CPU** (_amended 2026-11-26_, the operator: "we
+  measure CPU usage on executors, not session slots. I thought this is
+  already well explained in the economic model"). `U_C` is the spare the
+  executors' measured CPU (and memory) leaves, as the balance's compute
+  supply defines it; this document defines no compute measure of its own. A
+  session waiting on the operator uses almost no CPU, so its executor's idle
+  cores are already in `S`; it is not subtracted again. Compute and
+  inference both count against `W`.
 - `U_I` is quota no working session burned, so it counts against `W`. A
   waiting session burns nothing.
 - `U` is the work the fleet could have added without other changes. It is
@@ -599,9 +607,13 @@ turn it on for a user who turned it off, as with the other balance keys.
   nothing leaves it holding.
 - **Peak cap and per night** (`webui/shared/src/__tests__/away-capacity.test.ts`).
   A fleet whose peak is 6 sessions counts a 12-session compute and a
-  20-session inference as 6 each; seven nights of 9 away hours with 10
-  sessions unused an hour read "about 80 session-hours a night" over the
-  span's 8 away windows.
+  20-session inference as 6 each, and beside 3 working sessions counts at
+  most 3 of a spare of 9; seven nights of 9 away hours with 11 sessions
+  unused an hour read "about 85 session-hours a night" over the span's 8
+  away windows. Compute unused is the sample's measured `spare_compute`: at
+  02:00 a 12-session compute running 5 sessions, 2 of them waiting on the
+  operator, has 9 sessions of spare CPU and counts 9, not 7
+  (_amended 2026-11-26_).
 - **Inference reserve.** A weekly window with 60 % remaining and a measured
   daytime burn that needs 50 % before its reset yields `I_away` from the 10 %
   left; a 5-hour window resetting at 03:00 counts in full. Both hold only
