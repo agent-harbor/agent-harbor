@@ -1000,6 +1000,54 @@ mod schema {
         pub reprobuild_clones_root: Option<String>,
     }
 
+    /// Minimal badges section for schema generation (mirrors
+    /// `ah_config_types::badges::BadgesConfig`, field for field and with the
+    /// same descriptions). Both keys are security-critical
+    /// (`TrustedScopesOnly`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct Badges {
+        /// How often the periodic merge detector folds its candidates again,
+        /// runs a full pass and retries undelivered observations; at least 10s
+        /// (default 1m). A fetch that moves a watched remote is judged at once.
+        pub merge_detector_interval: Option<String>,
+        /// The oldest request the periodic merge detector watches, by when a
+        /// session first opened it; positive and at most 90d (default 90d).
+        pub merge_detector_lookback: Option<String>,
+    }
+
+    /// Whether a session popup link from `os` asks first (mirrors
+    /// `ah_config_types::intents::SessionPopupFromLinks`).
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum SessionPopupFromLinks {
+        /// The popup opens with no confirmation (the operator's default, D3).
+        #[default]
+        Open,
+        /// Agent Harbor asks before it opens the popup.
+        Ask,
+    }
+
+    /// `[intents.from-links]`: how links from the operating system's URL handler
+    /// and `ah open` are decided.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct IntentsFromLinks {
+        /// Whether a session popup link asks before it opens the popup
+        /// (default `open`; `ask` turns a confirmation on).
+        pub session_popup: Option<SessionPopupFromLinks>,
+    }
+
+    /// Minimal intents section for schema generation (mirrors
+    /// `ah_config_types::intents::IntentsConfig`, field for field and with the
+    /// same descriptions). Its one key is security-critical (`Ladder`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct Intents {
+        /// `[intents.from-links]`.
+        pub from_links: Option<IntentsFromLinks>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -1057,6 +1105,8 @@ mod schema {
         pub breakage_reports: Option<BreakageReports>,
         #[serde(rename = "repository-fetcher")]
         pub repository_fetcher: Option<RepositoryFetcher>,
+        pub badges: Option<Badges>,
+        pub intents: Option<Intents>,
         // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
         // `ah-plugin-host`'s `tests/layered_config.rs`
         // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the

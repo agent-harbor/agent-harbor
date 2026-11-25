@@ -1628,6 +1628,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `process::exit`, which runs no destructor, so the file gets their last
     // records.
     let logging_guard = init_logging(&cli);
+    // SDS3: this proxy runs outside an agent's sandbox and opens the daemon's
+    // `daemon.sqlite` (limit observations, the account ledger, the session
+    // queue). The `ah_local_db` openers load the daemon key themselves when
+    // the file is encrypted (an existing key only: this binary does not read
+    // `[history] key-storage`); the notification store's own pool is keyed
+    // the same way through its connect hook.
+    ah_notification_routing::store::install_sqlite_connect_hook(
+        ah_local_db::daemon_db_key::key_sqlite_connect_options_or_log,
+    );
 
     match cli.command {
         Commands::Proxy {
@@ -4274,6 +4283,7 @@ async fn run_raw_tls_mitm_launch(
         Redirector::Native {
             shim_path: resolve_command_trace_shim(shim)?,
             redirect_rule: redirect_rule.clone(),
+            redirect_hosts: route_host_redirect_rules(&origins, &routes, mitm_addr).join(","),
         }
     };
     let launcher_metadata = serde_json::json!({
@@ -4814,7 +4824,16 @@ async fn start_native_allowlist_service()
 enum Redirector {
     Native {
         shim_path: PathBuf,
+        /// Literal `IP:port=MITM` rules for the origins resolved at launch
+        /// (`AH_CMDTRACE_CONNECT_REDIRECTS`).
         redirect_rule: String,
+        /// `host:port=MITM` rules for every routed host
+        /// (`AH_CMDTRACE_CONNECT_REDIRECT_HOSTS`): the shim also redirects
+        /// the addresses the agent's own lookups return for those hosts,
+        /// which a provider's DNS may answer differently from the launch-time
+        /// resolution (`node_connect_redirect_rules` gives the Node shim the
+        /// same hosts).
+        redirect_hosts: String,
     },
     Node {
         shim_path: PathBuf,
@@ -4828,10 +4847,12 @@ impl Redirector {
             Redirector::Native {
                 shim_path,
                 redirect_rule,
+                redirect_hosts,
             } => serde_json::json!({
                 "mode": "native",
                 "shim": shim_path,
                 "redirect_rules": redirect_rule,
+                "redirect_hosts": redirect_hosts,
             }),
             Redirector::Node {
                 shim_path,
@@ -4849,8 +4870,9 @@ impl Redirector {
             Redirector::Native {
                 shim_path,
                 redirect_rule,
+                redirect_hosts,
             } => {
-                for (key, value) in native_connect_redirect_env(redirect_rule) {
+                for (key, value) in native_connect_redirect_env(redirect_rule, redirect_hosts) {
                     child.env(key, value);
                 }
                 child.env("AH_CMDTRACE_CONNECT_REDIRECT_SHIM", shim_path);
@@ -4890,7 +4912,10 @@ impl Redirector {
     }
 }
 
-fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String)> {
+fn native_connect_redirect_env(
+    redirect_rule: &str,
+    redirect_hosts: &str,
+) -> Vec<(&'static str, String)> {
     // The shim propagates into every subprocess the agent spawns, on every
     // platform, so AHR event fusion (specs/AHR-Event-Fusion.md) can correlate
     // file writes and tool executions with LLM requests and the live
@@ -4902,7 +4927,18 @@ fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String
     // it (`exec_image_compat`) and execute stackable-hooks' drop-in
     // replacement for a protected system binary (`AH_SANDBOX_TOOLS_DIR`,
     // specs/Command-Execution-Tracing.md § 7), so nothing is scoped.
-    vec![("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string())]
+    let mut env = vec![("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string())];
+    // The literal rules cover the addresses the launch resolved; the host
+    // rules cover whatever the agent's own lookups return later, IPv4 and
+    // IPv6, for a provider host whose DNS rotates its answers
+    // (`crates/ah-command-trace-shim/src/net_redirect.rs`).
+    if !redirect_hosts.is_empty() {
+        env.push((
+            "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS",
+            redirect_hosts.to_string(),
+        ));
+    }
+    env
 }
 
 /// SBI-M4b: decide whether to wrap the agent launch in the `ah agent
@@ -5055,18 +5091,51 @@ fn node_connect_redirect_rules(
 ) -> String {
     let mut rules =
         origins.iter().map(|origin| format!("{origin}={mitm_addr}")).collect::<Vec<_>>();
+    rules.extend(route_host_redirect_rules(origins, routes, mitm_addr));
+    rules.join(",")
+}
+
+/// One `host:port=MITM` rule for each routed host, sorted: on the origins'
+/// port (443 without origins), and on 443 as well when that port differs. A
+/// route key that names its own port keeps just that port. Both connect
+/// shims take this form: the Node shim matches it against the host a
+/// `net.Socket` dials, the native shim against the addresses the process's
+/// `getaddrinfo(3)` returned for the host. A key that is not a DNS name or
+/// an IPv4 literal (with an optional port) is left out: the native shim
+/// refuses its whole host-rule set over one malformed rule, and an IP
+/// literal is already covered by the literal origins.
+fn route_host_redirect_rules(
+    origins: &[SocketAddr],
+    routes: &HashMap<String, MitmRoute>,
+    mitm_addr: SocketAddr,
+) -> Vec<String> {
     let port = origins.first().map(SocketAddr::port).unwrap_or(443);
+    let mut endpoints = std::collections::BTreeSet::new();
     for host in routes.keys() {
+        let host = host.trim().trim_end_matches('.');
+        let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            continue;
+        }
         let endpoint = route_host_endpoint(host, port);
-        rules.push(format!("{endpoint}={mitm_addr}"));
+        if endpoint.len() == host.len() {
+            // The key carried its own port.
+            endpoints.insert(endpoint);
+            continue;
+        }
+        endpoints.insert(endpoint);
         if port != 443 {
-            rules.push(format!(
-                "{}:443={mitm_addr}",
-                host.trim().trim_end_matches('.')
-            ));
+            endpoints.insert(format!("{host}:443"));
         }
     }
-    rules.join(",")
+    endpoints
+        .into_iter()
+        .map(|endpoint| format!("{endpoint}={mitm_addr}"))
+        .collect()
 }
 
 fn route_host_endpoint(host: &str, port: u16) -> String {
@@ -12878,7 +12947,10 @@ timeline:
 
     #[test]
     fn native_redirector_marks_raw_mitm_injection_connect_only() {
-        let env = native_connect_redirect_env("93.184.216.34:443=127.0.0.1:5555");
+        let env = native_connect_redirect_env(
+            "93.184.216.34:443=127.0.0.1:5555",
+            "example.com:443=127.0.0.1:5555",
+        );
         let by_key: std::collections::HashMap<_, _> = env.into_iter().collect();
 
         assert!(!by_key.contains_key("AH_CMDTRACE_ENABLED"));
@@ -12886,9 +12958,55 @@ timeline:
             by_key["AH_CMDTRACE_CONNECT_REDIRECTS"],
             "93.184.216.34:443=127.0.0.1:5555"
         );
+        assert_eq!(
+            by_key["AH_CMDTRACE_CONNECT_REDIRECT_HOSTS"],
+            "example.com:443=127.0.0.1:5555"
+        );
+        assert!(
+            !native_connect_redirect_env("93.184.216.34:443=127.0.0.1:5555", "")
+                .iter()
+                .any(|(key, _)| *key == "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS"),
+            "no host rules, no variable"
+        );
         // Full propagation on every platform (see native_connect_redirect_env).
         assert!(!by_key.contains_key("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"));
         assert!(!by_key.contains_key("AH_CMDTRACE_HIDE_PRELOAD_ENV"));
+    }
+
+    #[test]
+    fn route_host_redirect_rules_name_every_routed_host() {
+        let routes = parse_mitm_routes(vec![
+            "Coding.DashScope.aliyuncs.com.=https://coding.dashscope.aliyuncs.com".to_string(),
+            "api.openai.com=https://api.openai.com".to_string(),
+            "proxy.example:8443=https://proxy.example:8443".to_string(),
+            "[2001:db8::1]=https://example.invalid".to_string(),
+            "*.example.com=https://example.invalid".to_string(),
+        ])
+        .expect("parse routes");
+        let mitm: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let origins: Vec<SocketAddr> = vec!["213.226.0.180:443".parse().unwrap()];
+
+        // Sorted, one per host; the port a key names is kept; keys that are
+        // not host names are left out (the native shim would refuse the set).
+        assert_eq!(
+            route_host_redirect_rules(&origins, &routes, mitm),
+            vec![
+                "Coding.DashScope.aliyuncs.com:443=127.0.0.1:4000".to_string(),
+                "api.openai.com:443=127.0.0.1:4000".to_string(),
+                "proxy.example:8443=127.0.0.1:4000".to_string(),
+            ]
+        );
+        // A non-443 origin port adds 443 for each host without its own port.
+        let origins: Vec<SocketAddr> = vec!["127.0.0.1:8443".parse().unwrap()];
+        let routes = parse_mitm_routes(vec!["api.openai.com=https://api.openai.com".to_string()])
+            .expect("parse routes");
+        assert_eq!(
+            route_host_redirect_rules(&origins, &routes, mitm),
+            vec![
+                "api.openai.com:443=127.0.0.1:4000".to_string(),
+                "api.openai.com:8443=127.0.0.1:4000".to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -12897,6 +13015,7 @@ timeline:
         let redirector = Redirector::Native {
             shim_path: shim_path.clone(),
             redirect_rule: "93.184.216.34:443=127.0.0.1:5555".to_string(),
+            redirect_hosts: "example.com:443=127.0.0.1:5555".to_string(),
         };
         let mut child = tokio::process::Command::new("true");
 

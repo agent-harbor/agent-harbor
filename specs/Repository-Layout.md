@@ -541,7 +541,7 @@ Layout (selected):
 ```text
 electron-app/
 ├─ src/main/
-│  ├─ index.ts, menu.ts, config.ts, build-info.ts
+│  ├─ index.ts, menu.ts, config.ts, app-version.ts
 │  ├─ ah-webui-subprocess.ts   # Reuse-or-spawn manager for `ah webui`
 │  ├─ tray.ts, tray-activity.ts, tray-feedback-feed.ts, tray-metrics-feed.ts
 │  ├─ notifications.ts, protocol-handler.ts, shortcuts.ts

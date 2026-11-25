@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: in-progress: fixed by EWS9 slices S2 (the proxy host's paths and the local launcher's =balanced= strategy) and S2b (the local launcher's other strategies and its account resolution); the local continuation's re-binding is open (see the end of the Fix section)
+  :status: in-progress: fixed by EWS9 slices S2 (the proxy host's paths and the local launcher's =balanced= strategy), S2b (the local launcher's other strategies and its account resolution) and S2c (a local continuation's re-binding); the =ah review codebase= fan-out and the Manager's manifest-only triage launch are open (see the end of the Fix section)
   :recorded: 2026-11-17
   :observed_in: the fleet's remote LLM proxy (Prometheus on high-mem-server, read-only, 2026-11-02 08:50 to 2026-11-17 09:30 UTC); code read on agent-harbor =agents= =57b093c886=
   :area: =crates/llm-api-proxy/src/remote/selection.rs= (=rank_candidates=), =crates/ah-credentials/src/selection.rs= (=rank_load_fallback=)
@@ -113,18 +113,41 @@
   =the_lone_active_account_goes_above_its_cap_only_by_the_logged_override=
   (=account_resolution.rs=).
 
-  Still open (found in the review of S2b, code read on =ews9-s2b= at =8625b36304=): a local
-  continuation's re-binding, =crates/ah-cli/src/agent/session_affinity.rs=
-  =LaunchAccountAffinity::rebind_continuation=. A =Dormant= session holds no slot
-  (=LIVE_ACCOUNT_SESSION_STATUSES=), so resuming it binds a new session to its account, which
-  =MAS-INV5= and rule 2 of § Accounts known to be at a limit make a preference bounded like any
-  other hint. The code does not bound it: the persisted account is kept whenever it is active and
-  not at a limit while another is free, and =start.rs= then resolves it as the launch's
-  =explicit_account= (outside the bound like =--account=); its permitted fallback
-  (=ah_credentials::select_permitted_fallback=) ranks with =PolicyWeights::default()= (the shipped
-  cap, not =new_binding_bound=) and runs no admission stage. A fix needs the same bound and refusal
-  there, without touching a session still live on its account (crash restore, =switch-os=), which
-  the spec keeps outside the bound; one test for the re-bound account and one for the fallback.
+  Fixed by EWS9 slice S2c, a local continuation's re-binding
+  (=crates/ah-cli/src/agent/session_affinity.rs= =LaunchAccountAffinity::rebind_continuation=): the
+  persisted account is kept without a bound only while the session's row is =running=
+  (=session_is_live=, =MAS-INV5=); a session that is not =Live= keeps it only below its bound when the
+  gate does not refuse it (=credential_selection::implicit_choice_refusal=), and otherwise chooses
+  through =select_credential_with_admission= over the accounts its persisted policy permits, the
+  persisted one included. Tests (SEL-T-136, =session_affinity.rs=):
+  =a_resumed_dormant_session_leaves_its_account_at_its_cap=,
+  =a_resumed_dormant_session_leaves_its_account_refused_by_the_gate=,
+  =a_resumed_dormant_session_keeps_its_account_with_room=,
+  =the_continuation_fallback_keeps_the_cap_and_the_gate=.
+
+  Still open (found in the review of S2c, code read on =ews9-s2c= at =c984e90aef= with S2c applied):
+  two local paths make an implicit choice and hand it to the child launch as =--account=, which that
+  launch treats as a named account, outside the bound (=MAS-INV5=), so neither the bound nor the
+  admission stage ever sees the choice:
+
+  - the =ah review codebase= fan-out (=balanced=, two or more permitted accounts):
+    =crates/ah-cli/src/review/invocation.rs= =fan_out_accounts_via_policy= assigns each reviewer an
+    account with =ah_credentials::select_assignments= (or =select_assignments_with_repo_policy=) over
+    candidates built with an empty =LiveSessionCounts=, =PolicyWeights::default()= (the shipped cap,
+    not =new_binding_bound=) and no admission stage; =review/dispatch.rs= puts the assignment in the
+    launch envelope's slot, and =SubSessionLaunchEnvelope::launcher_args= renders it as =--account=.
+    An account already at its bound, or one the gate refuses, takes reviewers;
+  - the Manager's manifest-only triage launch: =crates/ah-execution-profiles/src/session_policy.rs=
+    =bind_account= takes the first account =[manager_agent.llm-policy]= permits for the agent, and
+    =crates/ah-cli/src/manager.rs= =manager_agent_command= passes it as =--account=. When the policy
+    permits several accounts this is an implicit choice like a configured default (rule 2 of
+    § Accounts known to be at a limit), with no bound and no admission stage.
+
+  A fix needs the bound and the refusal at both: the fan-out through the admission-aware multi-slot
+  selection with the live counts (=select_assignments_admitted_with_repo_policy=, as
+  =credential_selection.rs= uses), the triage account as a preference that spills to the selection.
+  One test per path (SEL-T-136, MUT-120). =specs/Credentials-Management.md= § Five-hour admission,
+  "Every binding path", Status paragraph, names both as not yet bounded.
 
   Per =metacraft-dev-guidelines/policies/recording-issues.md= the issue is closed by deleting this
   file in the commit that lands the last of these fixes. Deploying a proxy that exports

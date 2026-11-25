@@ -1,7 +1,7 @@
 ---
 title: 1-Click Cloud Launchers & IaC Modules (Self-Hosted OSS Edition)
 status: Draft
-last_updated: 2026-11-23
+last_updated: 2026-11-24
 ---
 
 # 1-Click Cloud Launchers & IaC Modules (Self-Hosted OSS Edition)
@@ -476,6 +476,40 @@ endpoint, and the endpoint answers only when the hub runs, which (§4, §6) it d
 successful selection. `ah server status` also prints the recorded choice, its source (the launcher
 document, or a volume adopted without a record) and any drift (§5).
 
+_Amended 2026-11-24 (M6; stage 6 of the runtime selector; wording proposed by the implementer, the
+operator reviews it):_ the lines are, in this order, each one `label: value` (the `tls` lines repeat
+once per fact of the mode):
+
+```text
+tls: acme | custom | internal-ca
+tls domain: <domain>                                (acme)
+tls certificate subject: <subject>                  (custom)
+tls root fingerprint: <sha256 of the root's SPKI>   (internal-ca)
+tls root expires: <RFC 3339> (in N days)            (internal-ca)
+tls certificate expires: <RFC 3339> (in N days | EXPIRED N days ago)
+tls certificate: none issued yet (port 443 serves a placeholder)   (acme, before the first issuance)
+acme: last run ok|failed at <time>: <message> | no run has finished yet   (acme)
+database: sqlite | postgresql
+database connectivity: ok (<detail>) | FAILED (<reason>)
+selection: recorded <time>, from the launcher document | from a volume adopted without a record
+selection drift: none | changed <KEY>...; the recorded choice stays in force | the launcher file is invalid now (<reason>); ...
+```
+
+A refused selection (§6) replaces all of it with `selection: refused` and the message of the refusal
+on the next line. The drift is computed when `status` runs, from the launcher file as it is now
+against the record (so an edit made after the boot shows at once, not only after the next boot);
+without the privilege to read the record, `status` falls back to the tmpfs outputs of the selection
+unit and says that the record is not readable. The `acme:` line reports the last run of
+`ah-hub-acme.service` from the one-line file `/run/ah-hub/acme-status` that the unit writes
+(`<ok|failed> <RFC 3339 time> <message>`; it lives on tmpfs, so after a boot it reads "no run has
+finished yet" until the unit has run). The exit status is `1` when the hub is not running, when the
+selection was refused, or when the selected database does not answer; a failed ACME run alone does
+not change it (above). The SQLite check is `PRAGMA quick_check` on a read-only connection; an
+encrypted `daemon.sqlite` (no plain SQLite header) is reported as not checked here, because its key
+is the hub's. When `status` runs as root it makes the database probes as the account that owns the
+file (SQLite) or as the role named by the URL (PostgreSQL, whose `peer` authentication needs that
+account), never as root, so a probe cannot leave root-owned files in the hub's data.
+
 ### 4. Ordering
 
 Selection runs **once per boot of an instance** as one oneshot unit of the hub module (proposed
@@ -519,9 +553,16 @@ name `ah-hub-selection.service`), and the choice is made on the first boot that 
   would orphan the database or invalidate the clients that pinned the old root; (c) ignoring with a
   visible reason is safe because the recorded state is complete and valid by construction. Changing
   the choice on purpose is an explicit operator action that the logged message names: with the hub
-  stopped, remove the record (the exact command is the implementer's; it MUST refuse to run while the
-  hub runs), after which the next boot selects again under §2, including the rule that data of
+  stopped, run `ah server hub-select --reset`, which removes the record and nothing else and MUST
+  refuse to run while the hub runs (its PID file names a live process, or exists and cannot be
+  read). After it the next boot (or a restart of `ah-hub-selection.service`, then of the hub)
+  selects again under §2, including the rule that data of
   another database refuses the choice. The database is never migrated by this path.
+  _Amended 2026-11-24 (M6, `--reset`; approval pending):_ the command is `ah server hub-select
+--reset` (specs/CLI/server.md § `ah server hub-select`). Chosen where this section was silent: with
+  no record it succeeds and says there is nothing to remove; an unparsable record is removed (it is
+  the remedy of its refusal); a PID file that cannot be read counts as a running hub; the state
+  directory must be the mounted volume; the tmpfs outputs of the current boot are left in place.
 - **What is not frozen.** The contents of the custom certificate and key files (read at each nginx
   start), `AH_TLS_SANS` (the internal-CA certificate is re-issued when the machine's addresses
   change, as § Mode 2 says), and the ACME certificate (renewed by its timer).
@@ -569,8 +610,9 @@ the milestone, and the decision to keep it is not the implementer's: a reason th
 to the operator, and until then no document, manifest row or launcher refers to such an image.
 _Amended 2026-11-23 (M6; technical decision fm-mgr, awaits the operator's review):_ the retirement
 stands. The candidates were checked and no hard reason to keep a separate PostgreSQL image was
-found, so the `-postgresql` image is retired and the configurations and packages named above are to
-be deleted by the implementation.
+found, so the `-postgresql` image is retired. _Amended 2026-11-24 (stage 7):_ the configurations and
+packages named above are deleted from the flake, and the evaluation test and a Rust contract test
+(`test_no_postgresql_image_variant_exists`) pin their absence.
 
 ### 8. Test obligations
 
@@ -1062,9 +1104,8 @@ beside it. Those statements become false when decision A lands and are replaced 
 There is **one image per architecture** (the two outputs above and nothing else). The image carries
 every TLS mode and both database profiles, and its selection unit reads `/etc/ah/hub-launcher.env`
 at first boot and chooses among them (§ Runtime Selection of TLS Mode and Database (Appliance
-Image) §1 to §6). The PostgreSQL variant is retired (§7 of that section). Until the implementation
-lands the repository's image is still the one the earlier text described (milestone M6, Implementation
-Notes, RUNTIME TLS/DB SELECTOR).
+Image) §1 to §6). The PostgreSQL variant is retired (§7 of that section) and the repository's flake
+no longer defines it (milestone M6, Implementation Notes, RUNTIME SELECTOR STAGE 7).
 
 `README.md` and `docs/guides/self-hosted-cloud-launchers.md` carry a launch link per cloud
 (AWS Launch Stack, Google Cloud Shell, Deploy to Azure, Deploy to Oracle Cloud; Hetzner and
@@ -1098,7 +1139,9 @@ Every deployed appliance exposes:
   Not implemented: implementation is test-first after this wording is reviewed.
 - `ah server status` (run locally on the appliance): verifies that `/var/lib/ah` is a separate
   mountpoint, checks SVID CA certificate validity, confirms SQLite/PostgreSQL connectivity, and
-  reports connected fleet executors. It finds the hub's `server.pid` in `$AH_HUB_STATE_DIR` (else
+  reports connected fleet executors (the selection block, the certificate expiry and the connectivity
+  of the selected database are implemented, M6 stage 6; the mount check, the SVID CA validity and the
+  executor count are not yet printed). It finds the hub's `server.pid` in `$AH_HUB_STATE_DIR` (else
   `/var/lib/ah`) when the user's standard PID file does not exist
   ([`CLI/server.md` § `ah server status`](CLI/server.md#ah-server-status)), so `sudo ah server status`
   works on an appliance without any environment.

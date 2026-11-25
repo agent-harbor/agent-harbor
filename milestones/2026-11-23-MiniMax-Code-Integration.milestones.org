@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5-M7 land; next M4/M8 (session file format and watcher), M9 (output matcher), then M10-M12.
+  :next_steps: M5-M7 landed (ad39f17a01); M4/M8/M9 and the M10 writer land next; M10 forking waits on the foreign-SQLite decision; then M11 and M12.
   :last_updated: 2026-11-24
-  :current_milestone: M8
+  :current_milestone: M12
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard MiniMax's first-party agent MiniMax Code (`mcode`) as a native AgentSoftware::MinimaxCode adapter at tier-1 parity (ACP-first via `mcode acp`, plus Native TUI); close the OpenCode minimax mapping gaps alongside.
@@ -175,7 +175,7 @@
 
 ** M4: Session File Format Documentation
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M1
    :END:
 
@@ -183,9 +183,9 @@
    =ledger.jsonl=, =display.jsonl=) and the session index, per pinned version.
 
 *** Deliverables
-    - [ ] =docs/research/MiniMax-Code-Session-File-Format.md= with 3–5 real entries (message, tool call with id, error)
-    - [ ] Tool-call id field for AHR event-fusion correlation
-    - [ ] Whether a trimmed =messages.jsonl= is accepted, and what else must change
+    - [-] =docs/research/MiniMax-Code-Session-File-Format.md= with real 0.7.6 entries (user, tool call with id, tool result, final text); the error record is still to capture
+    - [X] Tool-call id field for AHR event-fusion correlation (=toolCall.id= / =toolResult.toolCallId= carry the provider =tool_use.id= unchanged)
+    - [-] Whether a trimmed =messages.jsonl= is accepted, and what else must change: the history is duplicated in =runtime-state.sqlite= (=local_runtime_message_rows=); the resume measurement is M10's
 
 *** Verification
     - Session format documented with captured examples for the pinned version
@@ -223,7 +223,7 @@
     - [X] Decide and record the =ah mcode= alias: =ah mcode= is a clap alias of =ah minimax-code= (the binary name operators type; not a separate command)
 
 *** Verification
-    - Launcher appears in =test_all_agent_launchers_exist=
+    - Launcher appears in =test_all_agent_launchers_exist=: =minimax-code= and the =mcode= alias are listed, and the test passes against this tree's =ah= (=AH_BIN=)
 
 ** M7: ACP Test Infrastructure
    :PROPERTIES:
@@ -243,7 +243,7 @@
 
 ** M8: Session File Watcher
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M4
    :END:
 
@@ -251,28 +251,29 @@
    directory through the index.
 
 *** Deliverables
-    - [ ] Watcher plus path inference; =ah session-file= support
+    - [X] Watcher plus path inference; =ah session-file= support (=MinimaxCodeSessionWatcher= over =messages.jsonl=; session id from =manifest.json= or the base64url directory name; =SessionFileAgent::MinimaxCode=, read-only until M10)
 
 *** Verification
-    - Watcher unit tests over captured fixtures
+    - Watcher unit tests over captured fixtures: =test_minimax_code_session_watcher_converts_captured_tool_turn= (0.7.6 tool turn), UTF-16 prompt range, path/id inference, live-follow (ah-agents 30/30; ah-cli session-file/import/audit 142/142)
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1
    :END:
 
    =output_matchers/minimax_code.rs= from captured ANSI output.
 
 *** Deliverables
-    - [ ] Matcher plus =message_detector= wiring
+    - [X] Matcher plus =message_detector= wiring (=MinimaxCodeOutputMatcher= from a 0.7.6 PTY capture, =tests/fixtures/minimax-code/0.7.6/tui_lines.txt=)
 
 *** Verification
-    - Matcher unit tests over captured TUI output
+    - Matcher unit tests over captured TUI output: =test_minimax_code_matcher_reads_the_captured_turn=, chrome rejection (ah-agents matcher/detector selection 128/128)
 
 ** M10: Session Writer, Forking and Time Travel
    :PROPERTIES:
-   :status: planned
+   :status: blocked
+   :external_prereqs: issues/2026-11-25-the-foreign-sqlite-hardening-refuses-minimax-codes-runtime-state-store.org
    :depends_on: M8
    :END:
 
@@ -281,7 +282,7 @@
    travel.
 
 *** Deliverables
-    - [ ] Writer and forker registration
+    - [-] Writer and forker registration: =MinimaxCodeSessionWriter= (generate, trim in place, inject) lands and backs =ah session-file=; registering a fork under a new id needs two =runtime-state.sqlite= rows the foreign-SQLite hardening refuses to write (blocker), so no =SessionForker= registration yet
     - [ ] Time-travel hook plugin projected into the synthetic data dir
 
 *** Verification
@@ -289,45 +290,46 @@
 
 ** M11: ACP Matrix Test Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M7
    :END:
 
    Add minimax-code to the ACP matrix vectors.
 
 *** Deliverables
-    - [ ] =matrix_simple=, =matrix_tools= and the other ACP vectors
+    - [X] =matrix_simple= and =matrix_tools= agent vectors list =AgentType::MinimaxCode=; =tests/minimax_code_matrix.rs= runs its cells (simple_text, tool_read_file, tool_write_file, tool_terminal) alone. The other ACP vectors follow in M20
 
 *** Verification
-    - Matrix cells pass where the binary is present; tracked skip otherwise
+    - Matrix cells pass where the binary is present; tracked skip otherwise: all four cells pass against 0.7.6 on nixos-ci-bare-001 (no skip recorded)
 
 ** M12: Native TUI Harness and Question-Automation Matrix
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M8, M9
    :END:
 
    Satisfy the capability-model obligations (spec § Agent-Question Automation).
 
 *** Deliverables
-    - [ ] =QuestionAgent::MinimaxCode= and its version-scoped descriptor (=ask_user=, max 4 questions)
-    - [ ] =recognize_minimax_code= + golden screens (screen-size-adaptive)
-    - [ ] Mode entries in =resolve_mode_entry=
-    - [ ] =matrix_native_tui.rs= row answered via the human and Manager paths
+    - [X] =QuestionAgent::MinimaxCode= and its version-scoped descriptor (=ask_user= 0.7.6: single/multi/free-form, max 4 steps, option descriptions, answer as tool result, native transport; =agent-requests/minimax-code/0.7.6/tools.json=)
+    - [X] =recognize_minimax_code= + golden screens (real 80x24 captures; the card layout was also captured at 120x40)
+    - [X] Mode entries in =resolve_mode_entry= (Plan Mode: =/plan on=, measured; default and Plan descriptors in =modes.rs=)
+    - [ ] =matrix_native_tui.rs= row answered via the human and Manager paths (needs native-TUI harness support for =mcode=: =supports_native_tui=, command builder, session discovery)
 
 *** Verification
     - =test_capability_registry_matches_captured_fixtures_full_supported_set= and =test_native_tui_recognizer_per_supported_agent= include minimax-code
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M6
    :END:
 
    Recording and sandbox-modes matrices.
 
 *** Deliverables
-    - [ ] =recording_env_vars_for_agent=, sandbox-modes cell
+    - [X] =recording_env_vars_for_agent= (=MCODE_PROVIDER_API_KEY=, =AH_MCODE_BINARY=; landed with M6, its test =minimax_code_recording_forwards_key_and_binary_override_only=), and the launcher recording rows ="minimax-code"= / ="mcode"= in =launcher_recording.rs=
+    - [X] Sandbox-modes cells =tests/agent-matrix/sandbox-modes/tests/minimax_code_sandbox_modes.rs=: default, =--no-sandbox=, =--allow-network true= over a fake =mcode= (=AH_MCODE_BINARY=), each asserting a headless =mcode exec= turn, an isolated =MINIMAX_DATA_DIR= and the =config.yaml= custom provider at the launch's =--llm-api= (=10.0.2.2= inside the sandbox), plus the fake's contract self-check
 
 *** Verification
     - Launcher recording and sandbox-mode cells pass
@@ -348,15 +350,15 @@
 
 ** M15: Nix Packaging, Health, Catalog, and UI Surfaces
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M6
    :END:
 
    Package the npm tarball with a matching Node; health probe; models; pickers.
 
 *** Deliverables
-    - [ ] Nix derivation (=better-sqlite3= rebuilt), devshell binary
-    - [ ] Health probe, =ah agent models=, TUI picker, REST/OpenAPI, WebUI
+    - [ ] Nix derivation (=better-sqlite3= rebuilt), devshell binary — open: the reprobuild-llm-agent-packages =minimax-code= interface records why no realization exists yet (the native addon needs install scripts)
+    - [X] Health probe (=check_minimax_code_health=, strict version provenance), =ah agent models= / TUI picker / REST catalog (=RemoteAgentCatalog= entry: MiniMax-M3 default, MiniMax-M3.1-Flash, =mcode acp= probe); OpenAPI enum regenerated on agents (=fc4eaeca00=)
 
 *** Verification
     - =mcode --version= from the devshell matches the pin; catalog lists minimax-code
@@ -396,14 +398,16 @@
 
 ** M19: REST, Task Executor, and Production Wiring
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M6, M10
    :END:
 
    REST launch, task executor and session-forker production path.
 
 *** Deliverables
-    - [ ] REST launch tests; production forker wiring
+    - [X] REST launch credential contract: the executor hands MiniMax Code its provider key as =MCODE_PROVIDER_API_KEY= (=llm_credentials::MINIMAX_CODE_API_KEY_ROLE=) in the environment, never in argv (=RestProviderCredentialTransport::EnvironmentComplete=); the endpoint is the launcher's =--llm-api=; a cloud VM launch is refused (its endpoint needs argv). The adapter writes the key by the shared precedence (configured, else the operator's exported key, else the placeholder) into =config.yaml=. Tests: =minimax_code_llm_provider_env_uses_its_key_and_keeps_it_out_of_argv=, =every_agent_software_has_an_explicit_credential_transport_category=, =cloud_guest_env_refuses_what_it_cannot_carry=, =minimax_code_endpoint_key_follows_the_credential_precedence=, =a_scrubbed_launch_keeps_only_the_agents_own_credentials=; recovery entry r2 declares the credential
+    - [ ] Production forker wiring — waits on the foreign-SQLite decision (=issues/2026-11-25-the-foreign-sqlite-hardening-refuses-minimax-codes-runtime-state-store.org=)
+    - [ ] Dormant-session resume: =resumed_agent_cli_name= returns the recipe's program =mcode= (an =ah= alias of =minimax-code=); joins =resumed_agent_cli_name_round_trips_the_resume_mapping= with the resume matrix (M14)
 
 *** Verification
     - REST launch test passes
@@ -438,7 +442,7 @@
 
 ** M22: OpenCode minimax Mapping Gaps
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M0
    :END:
 
@@ -448,14 +452,14 @@
 *** Deliverables
     - [ ] Decide =minimax= vs =minimax-coding-plan= for Token Plan keys
     - [ ] Region companion and =minimax-cn= / =minimax-cn-coding-plan= members
-    - [ ] =MINIMAX_API_KEY= in =provider_env_keys=; a pinned MiniMax model
+    - [X] =MINIMAX_API_KEY= in =provider_env_keys=; a pinned MiniMax model (=minimax/MiniMax-M3=, offered by all four models.dev MiniMax providers): =opencode_minimax_account_resolves=
 
 *** Verification
     - A launched OpenCode MiniMax account resolves its provider and model (regression test per gap)
 
 ** M16: Documentation and Campaign Sign-off
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M15, M17, M18, M19, M20, M21, M22
    :END:
 
@@ -463,7 +467,7 @@
    the surface map closed.
 
 *** Deliverables
-    - [ ] Docs updated everywhere tier-1 agents appear
+    - [-] Docs updated where tier-1 agents appear: AGENTS.md command index, specs/CLI/direct-launchers.md (launcher list, permission posture, one-shot table), docs/architecture/agent-integration-architecture.md (agent lists and tables); the remaining surface-map rows follow their milestones
     - [ ] Surface map fully checked
 
 *** Verification

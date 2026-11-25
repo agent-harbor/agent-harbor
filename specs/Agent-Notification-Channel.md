@@ -2323,13 +2323,19 @@ falls back cannot redeliver what the endpoint handed out. A batch is marked
 delivered when the endpoint answers; a hook that dies before printing it loses it
 rather than delivering it twice.
 
-**Which route the hook takes.** It prefers a bound endpoint. It falls back to the
-database **only** when the endpoint is unreachable, meaning the connect failed and
+**Which route the hook takes.** It prefers a bound endpoint. It falls back
+**only** when the endpoint is unreachable, meaning the connect failed and
 nothing was drained. A refusal, a failed exchange, or no answer within 10
 seconds delivers nothing in that run and is logged, so a tool call is never
 stalled on a wedged endpoint and an endpoint fault is never masked by a second
-route. Every outcome still answers the agent with its output format and exit
-status 0.
+route. Outside an agent's sandbox the fallback is the database. Inside one
+(`AH_AGENT_SANDBOX=1`) the hook never opens the database, which may be
+encrypted under a key a sandbox never holds: its fallback is the daemon's
+session-queue route, `POST /api/v1/session-queue/native-hook` on the daemon's
+session listener with the session's capability token, and with no route it
+delivers nothing (Encrypted-Chat-History-Database.md § "Who loads the daemon
+key", item 9). Every outcome still answers the agent with its output format and
+exit status 0.
 
 **In both postures.** `ah agent start`'s own sandbox uses the dynamic posture,
 where the agent could write the database. The endpoint is used there too: one
@@ -2436,8 +2442,12 @@ write transaction) and withdrawal on the trusted side:
 - `ah sandbox --session-id` hosts one beside the hook's and the note's, and the
   nested `ah agent start` sets it on the agent the same way;
 - the monitor uses it only when it is the session's own and the endpoint is
-  scoped to exactly that session, and falls back to the database only when the
-  endpoint is unreachable.
+  scoped to exactly that session, and falls back only when the endpoint is
+  unreachable: to the database outside an agent's sandbox, and inside one to
+  the daemon's session-queue route (`POST /api/v1/session-queue/monitor`, the
+  same requests and answers, scoped by the session's capability token), never
+  to the database (Encrypted-Chat-History-Database.md § "Who loads the daemon
+  key", item 9).
 
 A session whose monitor would have neither that endpoint nor the database write
 gets **no note**: `ah agent start` withholds the spec, with a `warn`, when no
@@ -2991,7 +3001,7 @@ organization was read from the request instead of the authenticated context.
   (§ "Who hosts it").
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
-`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
+`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 119 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

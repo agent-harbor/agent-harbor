@@ -24,7 +24,9 @@
 #   3. nix-ci: build-install-script passes no STORE_PATH_ and reads no build
 #      metadata; build-package collects no metadata (no ah-agents, no
 #      `nix-pkg-build.sh metadata`); no step runs install-nix.sh or
-#      docker-test.sh, and test-distro runs tests/install-script-distro-test.
+#      docker-test.sh. The distribution test (tests/install-script-distro-test)
+#      runs from install-script-distro-test.yml, nightly and on release dry
+#      runs (operator decision H2 (a), 2026-11-25), not from nix-ci.
 # No mocks: the workflow files are read as text and the bundler is run for real.
 
 set -uo pipefail
@@ -98,11 +100,13 @@ nix_ci_text="$(cat "$nix_ci")"
 for needle in install-nix.sh docker-test.sh nix-install-test STORE_PATH_ ci-docker-cache; do
   expect_lacks "nix-ci" "$nix_ci_text" "$needle"
 done
-td="$(job "$nix_ci" test-distro)"
+distro_ci="${root}/.github/workflows/install-script-distro-test.yml"
+td="$(job "$distro_ci" test-distro)"
 # shellcheck disable=SC2016 # the literal workflow text
-expect_contains "nix-ci test-distro" "$td" './tests/install-script-distro-test/distro-test.sh run "${{ matrix.distro }}"'
-gtm="$(job "$nix_ci" generate-test-matrix)"
-expect_contains "nix-ci generate-test-matrix" "$gtm" "./tests/install-script-distro-test/distro-test.sh matrix"
+expect_contains "distro test-distro" "$td" './tests/install-script-distro-test/distro-test.sh run "${{ matrix.distro }}"'
+gtm="$(job "$distro_ci" generate-test-matrix)"
+expect_contains "distro generate-test-matrix" "$gtm" "./tests/install-script-distro-test/distro-test.sh matrix"
+expect_lacks "nix-ci" "$nix_ci_text" "distro-test.sh"
 
 # The deleted harnesses and scripts of the Nix route stay deleted.
 for f in install/install-nix.sh install/lib/github-fallback.sh tests/nix-install-test \
@@ -113,4 +117,4 @@ for recipe in test-nix-install test-nix-install-list test-nix-install-update tes
   if grep -qE "^${recipe}( |:)" "${root}/Justfile"; then fail "[retired] Justfile recipe ${recipe} remains"; else pass; fi
 done
 
-ish_finish install-script-release-contract "the release and nix-ci publish the install script without store paths, and test-distro runs the distro harness"
+ish_finish install-script-release-contract "the release and nix-ci publish the install script without store paths, and the distro workflow runs the distro harness"

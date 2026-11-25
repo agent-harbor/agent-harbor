@@ -23,9 +23,22 @@ pub const CODE_NOT_AUTHORIZED: &str = "not-authorized";
 /// The daemon holds no grant the request needs. The refusal names it in
 /// `grant`, and the message gives the one-step fix.
 pub const CODE_GRANT_MISSING: &str = "grant-missing";
-/// The daemon cannot act for desktop requests (it is not the process the
-/// grant belongs to; see DMI-AREQ1 § "Which process holds the grant").
-pub const CODE_DAEMON_NOT_ELIGIBLE: &str = "daemon-not-eligible";
+/// The retry hint of the hand-over before a desktop request (DMI-AREQ1
+/// decision D6): this daemon was not started by launchd and has asked launchd
+/// for a successor. The client waits for the successor and sends the request
+/// again; the code never reaches the user.
+pub const CODE_HANDING_OVER: &str = "handing-over";
+/// The hand-over before a desktop request failed (launchd refused the start).
+/// The message names launchd's answer and what to check; nothing was done.
+pub const CODE_HANDOVER_FAILED: &str = "hand-over-failed";
+/// The daemon runs a build that is not the Agent Harbor app bundle's daemon
+/// binary (a Nix-store or activation-store build on a Mac where the app is
+/// not installed), so it cannot hold the macOS grants, which follow the code
+/// identity of the signed app bundle. The message names the operator's
+/// action: install the Agent Harbor app bundle (the operator's decision of
+/// 2026-11-21, `specs/Computer-Use/Computer-Use.md` beside decision D6).
+/// Nothing was performed and no prompt was raised.
+pub const CODE_APP_BUNDLE_REQUIRED: &str = "app-bundle-required";
 /// The per-session input budget is spent. A later request is admitted once
 /// time has refilled the budget.
 pub const CODE_RATE_LIMITED: &str = "rate-limited";
@@ -224,10 +237,13 @@ pub struct GrantSnapshot {
     pub screen_recording: GrantState,
     /// The identity the grants belong to, for the message to the user.
     pub holder: String,
-    /// Whether this daemon is one that may serve desktop requests.
-    pub eligible: bool,
     /// Whether a desktop session is automating now (a live consent).
     pub automating: bool,
+    /// Set when this daemon cannot hold the grants at all because it does not
+    /// run the app bundle's daemon binary ([`CODE_APP_BUNDLE_REQUIRED`]): the
+    /// message, which names the operator's action. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_bundle_required: Option<String>,
 }
 
 /// Which Appium-style session an accessibility read or action targets: the

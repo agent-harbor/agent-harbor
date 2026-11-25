@@ -26,6 +26,9 @@ use crate::qwen_session::QwenSessionWriter;
 #[cfg(feature = "grok-build")]
 use crate::grok_session::GrokSessionWriter;
 
+#[cfg(feature = "zcode")]
+use crate::zcode_session::{ZcodeSessionWriter, map_tool_name_to_zcode};
+
 /// What a session writer loses of the history it is given, as the target
 /// model will receive it (`specs/Agent-Session-Supervision.md` §7.3: a result
 /// that omits or changes the semantics of recorded context is lossy). Each
@@ -282,6 +285,12 @@ pub fn production_writer_fidelity(agent_type: &AgentType) -> Option<WriterFideli
             QwenSessionWriter::DANGLING_TOOL_CALLS,
             map_tool_name_to_gemini,
         ),
+        #[cfg(feature = "zcode")]
+        AgentType::Zcode => renamed(
+            ZcodeSessionWriter::HISTORY_LOSSES,
+            ZcodeSessionWriter::DANGLING_TOOL_CALLS,
+            map_tool_name_to_zcode,
+        ),
         _ => return None,
     })
 }
@@ -298,7 +307,7 @@ pub fn production_writer_losses(agent_type: &AgentType) -> Option<&'static [Writ
 fn production_session_writers() -> Vec<(AgentType, Arc<dyn AgentSessionWriter>)> {
     // A fork is stamped with the forked session's Claude Code version (Codex
     // `cli_version`), else the installed one; never a placeholder.
-    #[cfg_attr(not(feature = "grok-build"), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "grok-build", feature = "zcode")), allow(unused_mut))]
     let mut writers: Vec<(AgentType, Arc<dyn AgentSessionWriter>)> = vec![
         (
             AgentType::ClaudeCode,
@@ -319,6 +328,11 @@ fn production_session_writers() -> Vec<(AgentType, Arc<dyn AgentSessionWriter>)>
     ];
     #[cfg(feature = "grok-build")]
     writers.push((AgentType::Grok, Arc::new(GrokSessionWriter::new())));
+    // Without a schema template the ZCode writer's store is read by Agent
+    // Harbor but not opened by ZCode; a trimmed fork (`trim_session_file`)
+    // keeps the recorded store's own schema and resumes.
+    #[cfg(feature = "zcode")]
+    writers.push((AgentType::Zcode, Arc::new(ZcodeSessionWriter::new())));
     route_foreign_sqlite_through_helper(writers, crate::session_writer_helper::process_helper())
 }
 
@@ -568,6 +582,8 @@ mod tests {
         assert!(forker.has_writer(&AgentType::Gemini));
         assert!(forker.has_writer(&AgentType::Qwen));
         assert!(forker.has_writer(&AgentType::AntiGravity));
+        #[cfg(feature = "zcode")]
+        assert!(forker.has_writer(&AgentType::Zcode));
 
         #[cfg(feature = "grok-build")]
         {
@@ -1054,6 +1070,24 @@ mod tests {
                     .find(|part| part["state"]["input"].to_string().contains(DANGLING_MARKER))
                     .expect("the dangling call is written")
             }
+            #[cfg(feature = "zcode")]
+            AgentType::Zcode => {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let db = dir.path().join("db.sqlite");
+                std::fs::write(&db, bytes).expect("write the store");
+                let conn = rusqlite::Connection::open(&db).expect("open the store");
+                let mut statement = conn.prepare("SELECT data FROM part").expect("parts");
+                let parts: Vec<String> = statement
+                    .query_map([], |row| row.get(0))
+                    .expect("query parts")
+                    .collect::<Result<_, _>>()
+                    .expect("read parts");
+                parts
+                    .iter()
+                    .map(|data| serde_json::from_str::<serde_json::Value>(data).expect("part"))
+                    .find(|part| part["state"]["input"].to_string().contains(DANGLING_MARKER))
+                    .expect("the dangling call is written")
+            }
             other => panic!("{other:?} has no closed form in this test"),
         }
     }
@@ -1140,6 +1174,16 @@ mod tests {
                                 "{result}"
                             );
                             assert_eq!(result["state"]["metadata"]["interrupted"], true);
+                            assert!(result["state"].get("output").is_none(), "{result}");
+                        }
+                        #[cfg(feature = "zcode")]
+                        AgentType::Zcode => {
+                            assert_eq!(result["state"]["status"], "error", "{result}");
+                            assert_eq!(
+                                result["state"]["error"],
+                                crate::zcode_session::INTERRUPTED_TOOL_RESULT,
+                                "{result}"
+                            );
                             assert!(result["state"].get("output").is_none(), "{result}");
                         }
                         other => panic!("{other:?} closes a dangling call in no tested form"),

@@ -619,6 +619,12 @@ Configuration keys are therefore split into two classes:
     reported (see [`[repository-fetcher]`](#repository-fetcher-section)).
     The daemon goes further and reads the section only from the system,
     managed and user files.
+  - `[badges] merge-detector-interval` and `merge-detector-lookback`
+    (☐ badge M6, approval pending) — honoured only from trusted scopes
+    (`TrustedScopesOnly`), and read by the daemon only from the system,
+    managed and user files, as `[repository-fetcher]` is: a repository could
+    otherwise stop the periodic merge detector watching the user's requests
+    or make it pass at its floor (see [`[badges]`](#badges-section)).
   - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
     repository may turn reporting off (or into a dry run) and remove
     subsystems, never turn it on, and its `endpoint`, which would receive the
@@ -689,6 +695,12 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     environment or command-line scope may only lower `policy` or narrow the
     caps, classes, pools and providers, never enable renting or raise a cap
     (see [Compute-Remedies.md → Rental policy](Fleet-Balance/Compute-Remedies.md#rental-policy)).
+  - `intents.from-links.session-popup` — whether a session popup link from the
+    operating system's URL handler or `ah open` asks first. A link a web page
+    fires must not reach a popup unconfirmed against the user's choice, so the
+    key is a ladder from `open` (the default) to `ask`: any scope may turn the
+    confirmation on, and none can turn off a stricter value
+    ([Intents.md § Open a session popup](Intents.md#open-a-session-popup)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1010,7 +1022,8 @@ number of keys refused from it by scope.
   guard against keys outside the schema.
 - **First `host` set.** The keys whose spec sections already say they are
   read from host files only, or that the daemon reads for its own behaviour:
-  every `[repository-fetcher]` key; `user-config-location` (system only);
+  every `[repository-fetcher]` key; the `[badges]` detector keys (badge M6);
+  `user-config-location` (system only);
   `daemon.autostart`, `daemon.accept-remote-tasks`,
   `daemon.idle-timeout-secs`; `[servers.<name>] enroll`, `join_vault`,
   `vault_fingerprint` and `device_name`; the account limits scheduler's keys
@@ -1716,6 +1729,23 @@ New keys:
   it enables status-check, browser-survey, and best-effort import recovery, but
   interactive login still fails closed until M9.
 
+### `[cloud]` Section
+
+`ah cloud`, the Claude Code for web integration
+([3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md#registry-cld-areq1)):
+
+```toml
+[cloud]
+registry-server = ""   # the [servers.<name>] holding the hub's cloud-session registry; empty = local only
+```
+
+- `cloud.registry-server`: the `[servers.<name>]` catalog entry whose
+  `/api/v1/cloud-sessions` registry this device shares its session records
+  with, and that `ah cloud list --registry` reads. Empty (the default) keeps
+  the registry local only (the `cloud_sessions` table of the CLI's own
+  database). A catalog name, never a URL; read from the user configuration
+  only, like `credentials.account-limits.sync-server`.
+
 ### `[bundles.<name>]` Sections
 
 Named **context bundles**: reusable, config-declared sets of repository files
@@ -1957,6 +1987,16 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   host, as `ah session new` resolves it.
 - `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
   that same `default-agents` entry; when it names none, the agent's own default.
+- `manager.executor`: **Flag** `--manager-executor`, **ENV** `AH_MANAGER_EXECUTOR`. The executor
+  (a name or id, as `ah task create --executor` names one) an unpinned Manager session runs on
+  (operator decision, 2026-11-24: "The user can start by designating an executor and the system
+  can use its standard algorithm to pick an executor when it's not specified.";
+  [Manager-Agent.md → FM-AREQ51](Manager-Agent.md#fm-areq51-the-manager-session-is-placed-like-any-session-on-any-server)).
+  Default: none, and the standard executor selection picks one, as for a task without
+  `--executor`. A Manager session whose launch configuration pins its executor (a baseline and
+  its forks) runs on the executor that started its baseline and ignores this key. A named
+  executor the server does not have is refused, as a task's is, and the Manager is reported as
+  unavailable with that reason in `GET /api/v1/manager/status`.
 - ☐ Proposed: `manager.account`: **ENV** `AH_MANAGER_ACCOUNT`. The account every launch of
   the Manager's sessions names, as `--account` names one: the provider's prompt cache is per
   account, so a Manager whose sessions share a cached prefix (a proxy-fed baseline and its
@@ -2561,6 +2601,79 @@ mirror-location = "reprobuild-clones"
   loaded and again at boot.
 - On the server, `interval` replaces the workspace feed's
   `ServerConfig::workspace_feed_sweep_interval` (RSF-M2).
+
+### `[badges]` Section
+
+☐ Badge milestone M6 (operator decision 2026-11-24, D7: make the periodic merge
+detector's cadence and lookback configurable; relayed by fm-mgr. The section
+name, the key names, the bounds and the readers below: approval pending). The
+daemon-wide settings of the
+[periodic git merge detector](Public-Telemetry-Badges.md) (`DetectorSettings`
+in `ah-rest-server`; `BadgesConfig` in `ah-config-types`).
+
+The section is `[badges]` rather than a part of `[repository-fetcher]` because
+the detector is a consumer of the fetcher, not the fetcher: the fetcher's
+section is shared with the REST server's TOML file under
+`deny_unknown_fields` and describes fetching alone, and the badge's other
+settings are per user (`TelemetryBadgeConfig`, stored in the database), so
+they have no TOML section to extend. `[badges]` holds only keys of the
+machine's own badge work.
+
+Both keys are `host` scope in the
+[Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys) proposal: the
+detector is one per daemon and watches the requests of every workspace on
+the machine. Until that proposal is implemented they are read exactly as
+`[repository-fetcher]` is, by the same reader
+(`ah_config_types::host_section`, the daemon scopes `system`, `managed` and
+`user`): from the system file, the account's managed file and the user's own
+file only. A value in any other layer (a repository's `.agents/config.toml`,
+a workspace file even at its enrolled revision, a database layer, the
+environment, `--config` or the command line) is ignored and logged with its
+scope. Both keys are also
+[security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
+with the `TrustedScopesOnly` rule, so `ah config --explain-security` lists
+them and reports a repository's value as ignored. (It does not yet report an
+enrolled workspace file's or the environment's value as ignored, though the
+daemon ignores it: the defect recorded for `[repository-fetcher]` in
+`issues/2026-11-24-explain-security-reports-a-workspace-files-repository-fetcher-value-as-honoured-although-the-daemon-ignores-it.org`,
+which the `host` scope of CKS-M1 resolves for both sections.)
+
+| Key                              | Type     | Purpose                                                                                                                                                                           | Default |
+| -------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `badges.merge-detector-interval` | duration | How often the detector folds its candidates again, runs a full pass and retries undelivered observations. A fetch that moves a watched remote is judged at once, whatever this is | `1m`    |
+| `badges.merge-detector-lookback` | duration | The oldest request the detector watches, by when a session first opened it                                                                                                        | `90d`   |
+
+```toml
+[badges]
+merge-detector-interval = "5m"
+merge-detector-lookback = "30d"
+```
+
+- Durations use the duration-string form of
+  [`[repository-fetcher]`](#repository-fetcher-section) (`15m`, `1h`, `7d`; a
+  bare number is seconds) and are written as strings.
+- `merge-detector-interval` is at least `10s`: each pass reads the request
+  events of every badge owner on the machine and the fetcher's tables, and a
+  shorter cadence would keep the database busy for no gain, since a
+  fetcher round (the only thing that can show a merge) triggers a judgment
+  of its own.
+- `merge-detector-lookback` is positive and at most `90d`, the badge's longest
+  window: a request opened earlier counts in no window, so watching it longer
+  would change no badge while keeping its head and the fetcher's interest in
+  its remote.
+- **Readers.** The device daemon (`ah daemon serve`) and `ah server start`
+  each read the section from their own host configuration as above; both
+  default to `1m` and `90d` (there is no per-process default, unlike the
+  fetcher's interval). The standalone `ah-rest-server` reads a `[badges]`
+  table from its own TOML file (unknown keys refused). A multi-tenant
+  server runs no detector and ignores the section.
+- **Refusal.** A malformed or out-of-range value in the files the daemon reads
+  (or one of those files that does not load at all) turns the periodic
+  detector off, logged with the key or the file, and the rest of the daemon
+  (the fetcher included) runs: running on the defaults would watch requests
+  the user chose not to, or at a cadence they turned down. A session's
+  finalization still observes merges (M3). The standalone `ah-rest-server`
+  refuses to start, as for `[repository-fetcher]`.
 
 ### Repository LLM Provider/Account Policy and Credential Switching
 

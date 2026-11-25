@@ -265,7 +265,7 @@ async fn spawn_export_server(
         scheduled_tasks_clock: std::sync::Arc::new(ah_scheduled_tasks_runtime::SystemClock::new()),
         scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
         vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
-        sandbox_jobs: None,
+        sandbox_jobs: Default::default(),
         ask_service: ah_rest_server::ask_service::unconfigured_ask_service(),
         ask_accounting: std::sync::Arc::new(ah_rest_server::ask_service::AskAccounting::default()),
         graph_admission: std::sync::Arc::new(ah_rest_server::task_graph::AlwaysFunded),
@@ -279,6 +279,9 @@ async fn spawn_export_server(
         domain_approvals: ah_rest_server::domain_approvals::DomainApprovalBridge::new(),
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
+        ),
+        capability_registry: std::sync::Arc::new(
+            ah_rest_api_contract::CapabilityRegistry::default(),
         ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),

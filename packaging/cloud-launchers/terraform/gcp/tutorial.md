@@ -59,6 +59,12 @@ On your workstation:
 ah login --server https://EXTERNAL_IP --bootstrap-token TOKEN
 ```
 
+## Without Cloud Shell
+
+To run the module as an Infrastructure Manager deployment with
+`gcloud infra-manager deployments apply`, follow the quickstart in
+[the self-hosting guide](../../../../docs/guides/self-hosted-cloud-launchers.md#google-cloud-with-infrastructure-manager).
+
 ## Data safety
 
 The data disk has `prevent_destroy`, so `terraform destroy` refuses until you

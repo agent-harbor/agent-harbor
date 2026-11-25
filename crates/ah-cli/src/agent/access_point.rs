@@ -2517,6 +2517,10 @@ pub struct AccessPointArgs {
     #[arg(long = "target-tokens-per-sec", hide = true)]
     pub target_tokens_per_sec: Option<f64>,
 
+    /// How long the Manager's event forks live (`[manager]` Section).
+    #[command(flatten)]
+    pub manager_forks: crate::manager_session_agent::ManagerForkFlags,
+
     /// The signer of enrolled executors' recording-upload tokens, resolved
     /// once ([`Self::recording_upload_tokens`]) and shared by this process's
     /// fleet gateway (which issues them) and REST stack (which verifies them).
@@ -2740,10 +2744,18 @@ impl AccessPointArgs {
             // No shared in-process peer needs the CA in this mode —
             // pass `None` so the REST stack keeps its existing
             // fresh-CA-per-process default.
-            let config = self.unified_server_config_for_daemon_mode(None, None, None, None).await?;
+            let mut config =
+                self.unified_server_config_for_daemon_mode(None, None, None, None).await?;
+            // The per-user daemon: every listener it owns is one an in-place
+            // exec passes, so it takes in-place hand-overs
+            // (`crate::daemon::exec_in_place`).
+            config.exec_in_place = true;
             return crate::daemon::runtime::run_unified_server(config).await;
         }
 
+        // SDS3 item 11: key `daemon.sqlite` before the fleet service below
+        // opens it (`run_daemon_mode_with_fleet` says why).
+        crate::daemon::runtime::key_daemon_database_before_opening().await?;
         let uds = self.acp_uds.clone().unwrap_or_else(default_uds_path);
         ensure_uds_parent(&uds)?;
         #[cfg(unix)]
@@ -3116,6 +3128,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
+            manager_forks: self.manager_forks.clone(),
             idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
@@ -3132,6 +3145,8 @@ impl AccessPointArgs {
             fleet_server_leaf: Default::default(),
             // Set by the caller that runs a fleet listener beside it.
             pid_file_written: None,
+            // Set by the per-user daemon mode only (no fleet listener).
+            exec_in_place: false,
             metrics_listen: self.metrics_listen,
         })
     }
@@ -3241,6 +3256,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
+            manager_forks: self.manager_forks.clone(),
             idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
@@ -3258,6 +3274,8 @@ impl AccessPointArgs {
             fleet_server_leaf: Default::default(),
             // Set by the caller that runs a fleet listener beside it.
             pid_file_written: None,
+            // Set by the per-user daemon mode only (no fleet listener).
+            exec_in_place: false,
             metrics_listen: self.metrics_listen,
         })
     }
@@ -3271,6 +3289,11 @@ impl AccessPointArgs {
     /// executor-presence registry, and executor router between REST and
     /// fleet.
     async fn run_daemon_mode_with_fleet(&self, fleet_listen_addr: String) -> Result<()> {
+        // SDS3 item 11: key `daemon.sqlite` before anything here opens it —
+        // the fleet service's database below is `--db-path`'s file on a SQLite
+        // hub — so the unified server's start-time conversion does not find it
+        // held by this very process.
+        crate::daemon::runtime::key_daemon_database_before_opening().await?;
         info!(
             fleet_listen = %fleet_listen_addr,
             fleet_name = ?self.fleet_name,
@@ -9098,6 +9121,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            manager_forks: Default::default(),
             recording_upload_signer: RecordingUploadSignerCell::default(),
             server_llm_proxy: None,
         };
@@ -9158,6 +9182,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            manager_forks: Default::default(),
             recording_upload_signer: RecordingUploadSignerCell::default(),
             server_llm_proxy: None,
         };

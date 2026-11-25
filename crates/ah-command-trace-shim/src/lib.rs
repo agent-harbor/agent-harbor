@@ -292,7 +292,8 @@ pub mod core {
         /// `Ready`.
         pub trace_hooks: bool,
         /// Activate connect(2) redirection hooks. True whenever the shim has
-        /// trace hooks active OR `AH_CMDTRACE_CONNECT_REDIRECTS` is set, so
+        /// trace hooks active OR `AH_CMDTRACE_CONNECT_REDIRECTS` or
+        /// `AH_CMDTRACE_CONNECT_REDIRECT_HOSTS` is set, so
         /// the shim can participate in transparent MITM capture even without
         /// a recorder.
         pub connect_redirect_hooks: bool,
@@ -313,10 +314,14 @@ pub mod core {
             .unwrap_or(0)
     }
 
+    /// Literal or host redirect rules are set (`net_redirect`).
     fn connect_redirect_configured() -> bool {
-        std::env::var("AH_CMDTRACE_CONNECT_REDIRECTS")
-            .map(|value| !value.trim().is_empty())
-            .unwrap_or(false)
+        [
+            "AH_CMDTRACE_CONNECT_REDIRECTS",
+            "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS",
+        ]
+        .into_iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
     }
 
     /// Compute init decisions for the current process. The macOS-specific

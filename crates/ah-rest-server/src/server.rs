@@ -124,6 +124,10 @@ mod task_names {
 /// when the server is spawned as a subprocess with `--bind-addr 127.0.0.1:0`.
 pub const PORT_ANNOUNCEMENT_PREFIX: &str = "[ah-rest-server] Server listening on port ";
 
+/// The largest body of a session's snapshot-intent request: a plan or an
+/// identity, a few hundred bytes (`crate::session_snapshot_intents`).
+const SESSION_INTENT_BODY_LIMIT: usize = 4 * 1024;
+
 /// REST API server
 pub struct Server {
     config: ServerConfig,
@@ -1611,6 +1615,31 @@ impl Server {
             // Session capability token only (`crate::data_auth`); a session
             // cannot raise a handoff (`crate::browser_handoffs`).
             .route("/browser-handoffs", get(crate::browser_handoffs::list))
+            // A sandboxed session's own rows of the daemon database, which its
+            // sandbox never opens (SDS3 items 8 and 9): its notification queue
+            // (`crate::session_queue`) and its retained snapshots' resource
+            // intents (`crate::session_snapshot_intents`). Session capability
+            // token only (`crate::data_auth::is_session_ledger_route`).
+            .route(
+                "/session-queue/:reader",
+                post(crate::session_queue::answer).layer(DefaultBodyLimit::max(
+                    crate::session_queue::MAX_REQUEST_BYTES,
+                )),
+            )
+            .route(
+                "/session-snapshot-intents",
+                post(crate::session_snapshot_intents::commit)
+                    .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
+            )
+            .route(
+                "/session-snapshot-intents/:token",
+                get(crate::session_snapshot_intents::get),
+            )
+            .route(
+                "/session-snapshot-intents/:token/:transition",
+                post(crate::session_snapshot_intents::transition)
+                    .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
+            )
             .route(
                 "/browser-runs",
                 post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
@@ -1758,15 +1787,9 @@ impl Server {
                 "/approval-requests/:id/surface/verify",
                 post(handlers::approval_surfaces::verify_surface_completion),
             )
-            // Session capabilities (APR-AREQ4): policy, grants, revocation.
-            .route(
-                "/capability-policy",
-                get(handlers::session_capabilities::get_capability_policy),
-            )
-            .route(
-                "/capability-policy/:scope",
-                put(handlers::session_capabilities::put_capability_policy),
-            )
+            // Session capabilities (APR-AREQ4) and the capability policy
+            // (APR-AREQ7 to APR-AREQ11), built in their own function.
+            .merge(capability_policy_routes())
             .route(
                 "/capability-grants",
                 post(handlers::session_capabilities::create_capability_grants)
@@ -3362,6 +3385,9 @@ impl Server {
                 // Breakage Ingestion BI5b: the device daemon's outbox (local
                 // routes; `breakage_reports_routes`).
                 .merge(breakage_reports_routes())
+                // The cloud-session registry (CLD-AREQ1): open server only,
+                // like the account standings (`cloud_session_routes`).
+                .merge(cloud_session_routes())
         } else {
             api_routes
         };
@@ -4896,6 +4922,48 @@ fn terminal_handoff_host_routes() -> Router<AppState> {
         )
 }
 
+/// The capability policy routes, relative to `/api/v1`
+/// (`specs/Interactive-Login-Requests.md` APR-AREQ7 to APR-AREQ11): the
+/// policy, its presets, preview and pending settlements, the registry, and a
+/// session's effective policy. Built here, not in `build_app`'s route chain,
+/// whose frame in an unoptimized build is already close to a test thread's
+/// stack (see [`ServerFuture`]): chained inline, they pushed three server
+/// tests that start a server from their body past a 2 MiB debug stack.
+#[inline(never)]
+fn capability_policy_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/capability-policy",
+            get(handlers::capability_policy::get_capability_policy),
+        )
+        .route(
+            "/capability-policy/presets",
+            get(handlers::capability_policy::list_policy_presets),
+        )
+        .route(
+            "/capability-policy/:scope/pending-settlements",
+            get(handlers::capability_policy::list_pending_settlements)
+                .post(handlers::capability_policy::settle_pending_requests),
+        )
+        .route(
+            "/capability-policy/:scope/preview",
+            post(handlers::capability_policy::preview_capability_policy),
+        )
+        .route(
+            "/capability-policy/:scope",
+            put(handlers::capability_policy::put_capability_policy)
+                .patch(handlers::capability_policy::patch_capability_policy),
+        )
+        .route(
+            "/capabilities",
+            get(handlers::capability_policy::list_capabilities),
+        )
+        .route(
+            "/sessions/:id/capability-policy",
+            get(handlers::capability_policy::get_session_capability_policy),
+        )
+}
+
 /// The budget-approval routes, relative to `/api/v1`
 /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
 /// Built here, not in `build_app`'s route chain, whose frame in an
@@ -5045,6 +5113,27 @@ fn telemetry_badge_routes() -> Router<AppState> {
         .route(
             "/user/badge-observations",
             post(handlers::badges::post_badge_observations),
+        )
+}
+
+/// The cloud-session registry's routes, relative to `/api/v1`
+/// (`specs/3rd-Party-Agents/Claude-Code-Web.md` § "Registry (CLD-AREQ1)":
+/// the hub store). They take the server's normal authentication (the tenant
+/// middleware's [`ah_local_db::TenantContext`]), not a data-endpoint
+/// credential. Open server only: `cloud_sessions` is one of the real-hosted
+/// posture's unserved tenant tables
+/// (`dependencies::REAL_HOSTED_UNSERVED_TENANT_TABLES`).
+#[inline(never)]
+fn cloud_session_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/cloud-sessions",
+            get(handlers::cloud_sessions::list_cloud_sessions)
+                .post(handlers::cloud_sessions::exchange_cloud_sessions),
+        )
+        .route(
+            "/cloud-sessions/:id",
+            get(handlers::cloud_sessions::get_cloud_session),
         )
 }
 

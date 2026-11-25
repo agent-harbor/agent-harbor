@@ -168,6 +168,15 @@ if refuse.exists() and ({{"*", handle}} & set(refuse.read_text().split())):
 if unknown.exists() and ({{"*", handle}} & set(unknown.read_text().split())):
     print("Error: Session Not Found: Session with ID '" + handle + "' not found (HTTP 404)", file=sys.stderr)
     sys.exit(1)
+# The hub's own failures, as it words them (bare-004's journal, 2026-11-24).
+origin = CONTROL / "origin-no-answer"
+if origin.exists() and ({{"*", handle}} & set(origin.read_text().split())):
+    print('Error: Service Unavailable: {{"code":"origin_no_answer","message":"the machine running this session did not answer"}} (HTTP 503)', file=sys.stderr)
+    sys.exit(1)
+behind = CONTROL / "behind"
+if behind.exists() and ({{"*", handle}} & set(behind.read_text().split())):
+    print("Error: Conflict: session routing changed before message delivery: delivery operation " + opts.get("--operation-id", "") + " is waiting behind an earlier ordered input (HTTP 409)", file=sys.stderr)
+    sys.exit(1)
 conflict = CONTROL / "conflict"
 if conflict.exists() and ({{"*", handle}} & set(conflict.read_text().split())):
     print("Error: Conflict: stable operation id was reused with different input (HTTP 409)", file=sys.stderr)
@@ -444,6 +453,18 @@ class QueueTests(Harness, unittest.TestCase):
             "{window}",
             "{message}",
         ]
+        # fleet-campaign send for another host: recorded, and refused while
+        # control/fleet-down exists (an SSH hop the host's key cannot make).
+        remote = [
+            sys.executable,
+            "-c",
+            "import json, os, sys\n"
+            f"if os.path.exists({str(self.control / 'fleet-down')!r}): sys.exit('Permission denied (publickey).')\n"
+            f"open({str(self.control / 'fleet.jsonl')!r}, 'a').write(json.dumps(sys.argv[1:]) + chr(10))",
+            "{host}",
+            "{window}",
+            "{message}",
+        ]
         config = dict(
             checkout=checkout,
             store=store,
@@ -454,7 +475,10 @@ class QueueTests(Harness, unittest.TestCase):
             host="gate-host",
             daemon_socket=self.daemon_socket,
             notify=fallback,
-            notify_timeout=10,
+            remote_notify=remote,
+            # Generous: on a host at load ~40 a fake's Python start alone has
+            # taken over 10 s, which read as a hub timeout (2026-11-25).
+            notify_timeout=30,
             poll_seconds=0,
             git_timeout=60,
             instance=name,
@@ -483,6 +507,12 @@ class QueueTests(Harness, unittest.TestCase):
         """The local tmux fallback's invocations: [host, window, message]."""
 
         path = self.control / "tmux.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def fleet_calls(self) -> list[list[str]]:
+        """The hub-independent fallback's invocations for another host: [host, window, message]."""
+
+        path = self.control / "fleet.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def store_remote(self) -> Path:
@@ -630,20 +660,92 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNone(call["base"])
         self.assertTrue(call["message"].startswith(f"landing queue: feat @ {sha[:12]} landed"), call["message"])
         self.assertEqual(self.tmux_calls(), [], "no tmux or ssh for a session on another host")
+        self.assertEqual(self.fleet_calls(), [], "the hub delivered it: no fallback")
         self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
 
-    def test_a_refused_notice_to_another_host_is_counted_and_the_landing_stands(self) -> None:
+    def test_a_notice_neither_route_delivers_is_counted_and_the_landing_stands(self) -> None:
         (self.control / "refuse").write_text("host-feat:feat@mgr\n")
+        (self.control / "fleet-down").write_text("")
         sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
         q = self.make_queue()
         self.assertTrue(q.step())
         self.assertEqual(self.landed_snapshots(self.base), [sha])
         self.assertEqual(len(self.ah_calls()), 1)
-        self.assertEqual(self.tmux_calls(), [], "the tmux fallback is for a session on the queue's host only")
+        self.assertEqual(self.tmux_calls(), [], "the local tmux fallback is for a session on the queue's host only")
         self.assertEqual(q.metrics["landing_notify_failures_total"], 1)
+        self.assertEqual(q.metrics["landing_notify_remote_fallbacks_total"], 0)
+
+    def _hub_fails_then_fleet_campaign_delivers(self, control: str, reason: str) -> None:
+        """2026-11-24: high-mem-server:mgr-consent@agent-upgrades missed notice
+        after notice (503 origin_no_answer, then 409 "waiting behind an earlier
+        ordered input"), and a manager relayed them by hand."""
+
+        (self.control / control).write_text("host-feat:feat@mgr\n")
+        sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue()
+        logged: list[str] = []
+        q.log = logged.append
+        self.assertTrue(q.step())
+        [call] = self.ah_calls()
+        self.assertEqual(call["handle"], "host-feat:feat@mgr", "the hub is tried first")
+        [(host, window, text)] = self.fleet_calls()
+        self.assertEqual((host, window), ("host-feat", "feat@mgr"), "the handle's host and window")
+        self.assertTrue(text.startswith(call["message"]), "the whole notice")
+        self.assertIn(reason, text, "it says why the hub did not deliver it")
+        self.assertIn(call["operation_id"], text, "a later copy from the hub is known for the same notice")
+        self.assertEqual(self.tmux_calls(), [])
+        self.assertEqual(q.metrics["landing_notify_remote_fallbacks_total"], 1)
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 0, "the notice was delivered")
+        self.assertTrue(any("sent it to host-feat:feat@mgr instead" in line for line in logged), logged)
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_a_notice_the_hub_cannot_take_to_its_host_goes_by_fleet_campaign(self) -> None:
+        self._hub_fails_then_fleet_campaign_delivers("origin-no-answer", "origin_no_answer")
+
+    def test_a_notice_waiting_behind_an_earlier_input_goes_by_fleet_campaign(self) -> None:
+        self._hub_fails_then_fleet_campaign_delivers("behind", "waiting behind an earlier ordered input")
+
+    def test_a_handle_the_hub_does_not_know_is_still_tried_by_its_window(self) -> None:
+        self._hub_fails_then_fleet_campaign_delivers("unknown", "(HTTP 404)")
+
+    def test_with_no_hub_a_notice_to_another_host_goes_by_fleet_campaign(self) -> None:
+        self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue(hub=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.ah_calls(), [])
+        [(host, window, text)] = self.fleet_calls()
+        self.assertEqual((host, window), ("host-feat", "feat@mgr"))
+        self.assertIn("no --hub is configured", text)
+
+    def test_the_hub_independent_fallback_can_be_turned_off(self) -> None:
+        (self.control / "origin-no-answer").write_text("*\n")
+        self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue(remote_notify=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.fleet_calls(), [])
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 1)
+
+    def test_run_sends_no_notice_over_ssh_unless_given_a_remote_fallback_template(self) -> None:
+        checkout, store = self.gated_checkout("cli")
+        configs = []
+
+        class Recorder:
+            def __init__(self, config):
+                configs.append(config)
+
+            def run(self, once):
+                pass
+
+        base = ["run", "--checkout", str(checkout), "--store", str(store), "--once"]
+        with mock.patch.object(lq, "Queue", Recorder):
+            self.assertEqual(lq.main(base), 0)
+            self.assertEqual(lq.main([*base, "--remote-notify", "fleet-campaign send {host} {window} {message}"]), 0)
+        self.assertIsNone(configs[0].remote_notify, "off by default: the queue has no SSH key (decision 7)")
+        self.assertEqual(configs[1].remote_notify, ["fleet-campaign", "send", "{host}", "{window}", "{message}"])
 
     def test_a_notice_that_hangs_times_out_and_is_counted(self) -> None:
         (self.control / "ah-sleep").write_text("5")
+        (self.control / "fleet-down").write_text("")
         sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
         q = self.make_queue(notify_timeout=1)
         started = time.monotonic()
@@ -716,6 +818,7 @@ class QueueTests(Harness, unittest.TestCase):
         q = self.make_queue()
         q.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q.step()
+        q.step()  # b waited behind a (§3.2), and now conflicts with agents
         calls = self.ah_calls("host-b:b@mgr")
         self.assertEqual(len(calls), 1, calls)
         self.assertEqual(calls[0]["operation_id"], lq.notice_operation_id("bounced", bsha, calls[0]["message"]))
@@ -749,9 +852,10 @@ class QueueTests(Harness, unittest.TestCase):
         q1 = self.make_queue("q1")
         q1.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q1.step()
+        q1.step()  # b waited behind a (§3.2), and now conflicts with agents
         self.assertEqual(len(self.ah_calls("host-b:b@mgr")), 1)
         q2 = self.make_queue("q2", state_dir=self.tmp / "q2-state")
-        bounce = lq.Bounce(branch="b", snapshot=bsha, reason=lq.CONFLICT, detail="README.md", tried_against=self.base, session="host-b:b@mgr", at="later")
+        bounce = lq.Bounce(branch="b", snapshot=bsha, reason=lq.CONFLICT, detail="README.md", tried_against=self.agents(), session="host-b:b@mgr", at="later")
         q2.publish_bounces([bounce])
         self.assertEqual(q2.metrics.get(f'landing_bounces_total{{reason="{lq.CONFLICT}"}}', 0), 0)
         self.assertEqual(len(self.ah_calls("host-b:b@mgr")), 1)
@@ -1114,7 +1218,7 @@ class QueueTests(Harness, unittest.TestCase):
         metrics = self.tmp / "cli.prom"
         argv = [
             "run", "--checkout", str(checkout), "--store", str(store), "--once",
-            "--no-lease", "--no-lock-records", "--ah", "", "--notify", "",
+            "--no-lease", "--no-lock-records", "--ah", "", "--notify", "", "--remote-notify", "",
             "--state-dir", str(self.tmp / "cli-state"), "--metrics", str(metrics), *flags,
         ]
         with contextlib.redirect_stderr(io.StringIO()):
@@ -1327,21 +1431,64 @@ class QueueTests(Harness, unittest.TestCase):
 
     # -- bounces (§2, §3.2, §5) -----------------------------------------------
 
-    def test_a_conflict_bounces_naming_the_paths_and_messages_the_session(self) -> None:
+    def test_a_conflict_with_the_target_bounces_naming_the_paths_and_messages_the_session(self) -> None:
+        b = self.session("b")
+        a = self.session("a")
+        self.push(a, ("README.md", "from a\n"))
+        q = self.make_queue()
+        q.step()
+        landed = self.agents()
+        self.assertNotEqual(landed, self.base)
+        bsha = self.push(b, ("README.md", "from b\n"))  # still on the old base
+        q.step()
+        record = self.bounce("b", bsha)
+        self.assertEqual(record["reason"], lq.CONFLICT)
+        self.assertIn("README.md", record["detail"])
+        self.assertEqual(record["tried_against"], landed, "the tip it conflicts with")
+        self.assertIn("host-b:b@mgr landing queue: b @", self.messages.read_text())
+        self.assertEveryTipGated()
+
+    def test_a_conflict_only_with_a_batch_mate_waits_for_the_next_batch(self) -> None:
+        """2026-11-24: hub-perf-quick@1ee88d7ed386 was bounced for a conflict
+        "against" 07a39e882aae, onto which it merges cleanly: it conflicted
+        with a candidate merged before it in the same batch. Its driver could
+        not reproduce the conflict by merging agents."""
+
         a = self.session("a")
         b = self.session("b")
         self.push(a, ("README.md", "from a\n"))
         bsha = self.push(b, ("README.md", "from b\n"))
         q = self.make_queue()
+        logged: list[str] = []
+        q.log = logged.append
         q.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q.step()
+        self.assertIsNone(self.bounce("b", bsha), "b merges cleanly onto the target it was tried against")
+        self.assertEqual(len(self.landed_snapshots(self.base)), 1, "a landed alone")
+        self.assertEqual(q.metrics["landing_deferred_total"], 1)
+        self.assertTrue(any("waits for the next batch" in line for line in logged), logged)
+        self.assertEqual(self.sent("host-b:b@mgr"), [], "nothing to tell b yet")
+        landed = self.agents()
+        q.step()
         record = self.bounce("b", bsha)
-        self.assertEqual(record["reason"], lq.CONFLICT)
+        self.assertEqual(record["reason"], lq.CONFLICT, "now it conflicts with the target itself")
+        self.assertEqual(record["tried_against"], landed)
         self.assertIn("README.md", record["detail"])
-        self.assertEqual(record["tried_against"], self.base)
-        self.assertIn("host-b:b@mgr landing queue: b @", self.messages.read_text())
-        self.assertEqual(len(self.landed_snapshots(self.base)), 1)
         self.assertEveryTipGated()
+
+    def test_a_candidate_that_waited_lands_when_its_batch_mate_does_not(self) -> None:
+        a = self.session("a")
+        b = self.session("b")
+        asha = self.push(a, ("README.md", "LINT from a\n"))
+        bsha = self.push(b, ("README.md", "from b\n"))
+        q = self.make_queue()
+        q.state["seen"] = {"a": {"sha": asha, "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
+        q.step()
+        self.assertEqual(self.bounce("a", asha)["reason"], lq.RED)
+        self.assertIsNone(self.bounce("b", bsha))
+        q.step()
+        self.assertIn(bsha, self.landed_snapshots(self.base), "b lands once a is out of the way")
+        self.assertIsNone(self.bounce("b", bsha))
 
     def test_R1_a_rewritten_branch_bounces(self) -> None:
         s = self.session("feat")
@@ -1456,6 +1603,7 @@ class QueueTests(Harness, unittest.TestCase):
         repo = self.session("one", register=False)
         lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
         (self.control / "unknown").write_text("host-one:one@mgr")
+        (self.control / "fleet-down").write_text("")
         bad = self.push(repo, ("bad.rs", "LINT\n"))
         self.make_queue().step()
         self.assertEqual(self.bounce("one", bad)["reason"], lq.RED)
@@ -1464,10 +1612,20 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIn("host-one:one@mgr", copy.splitlines()[0], "the copy says whose notice it is")
         self.assertIn(f"one @ {bad[:12]} did not land", copy)
 
+    def test_a_notice_its_window_took_is_not_copied_to_the_manager(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "unknown").write_text("host-one:one@mgr")
+        self.push(repo, ("one.rs", "x\n"))
+        self.make_queue().step()
+        self.assertEqual(len(self.fleet_calls()), 1)
+        self.assertEqual(self.sent("host-boss:boss"), [], "fleet-campaign delivered it")
+
     def test_a_landing_notice_the_session_missed_is_copied_too(self) -> None:
         repo = self.session("one", register=False)
         lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
         (self.control / "unknown").write_text("host-one:one@mgr")
+        (self.control / "fleet-down").write_text("")
         self.push(repo, ("one.rs", "x\n"))
         self.make_queue().step()
         [copy] = self.sent("host-boss:boss")
@@ -1477,6 +1635,7 @@ class QueueTests(Harness, unittest.TestCase):
         repo = self.session("one", register=False)
         lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
         (self.control / "conflict").write_text("host-one:one@mgr")
+        (self.control / "fleet-down").write_text("")
         self.push(repo, ("one.rs", "x\n"))
         self.make_queue().step()
         self.assertEqual(self.sent("host-boss:boss"), [], "a 409 may hide a delivery")
@@ -1509,6 +1668,33 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIn("host-x:x@mgr", self.register_said)
         self.assertIn("--unverified", self.register_said, "the refusal names the way past it")
 
+    def fake_tmux(self, *windows: str) -> str:
+        tmux = self.tmp / "fake-tmux"
+        tmux.write_text("#!/bin/sh\n" + "".join(f"echo '{w}'\n" for w in windows))
+        tmux.chmod(0o755)
+        return str(tmux)
+
+    def test_register_takes_a_tmux_window_on_its_own_host_the_hub_does_not_know(self) -> None:
+        """2026-11-24: hub-perf-quick, mgr-seed-proxy and hub-perf-lead were
+        live tmux sessions with no hub session behind them: their handles were
+        right, and only a tmux route reaches them."""
+
+        (self.control / "unknown").write_text("*")
+        tmux = self.fake_tmux("zsh", "x@mgr")
+        self.assertEqual(self.register_cli("--session", "Host-X.lan:x@mgr", "--hub", "test-hub", "--host", "host-x",
+                                           "--tmux", tmux), 0)
+        self.assertEqual(self.manager_store.registration("reg").session, "Host-X.lan:x@mgr")
+        self.assertIn("--remote-notify", self.register_said, "it says which route reaches it")
+
+    def test_register_refuses_an_unknown_handle_with_no_such_window_here(self) -> None:
+        (self.control / "unknown").write_text("*")
+        tmux = self.fake_tmux("x@other-mgr", "x")
+        self.assertNotEqual(self.register_cli("--session", "host-x:x@mgr", "--hub", "test-hub", "--host", "host-x",
+                                              "--tmux", tmux), 0, "the window name must match exactly")
+        self.assertNotEqual(self.register_cli("--session", "host-y:x@mgr", "--hub", "test-hub", "--host", "host-x",
+                                              "--tmux", self.fake_tmux("x@mgr")), 0, "a window on another host is not checked")
+        self.assertIsNone(self.manager_store.registration("reg"))
+
     def test_register_refuses_a_manager_the_hub_does_not_know(self) -> None:
         (self.control / "unknown").write_text("host-boss:boss")
         code = self.register_cli("--session", "host-x:x@mgr", "--manager", "host-boss:boss", "--hub", "test-hub")
@@ -1536,11 +1722,17 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNotNone(self.manager_store.registration("reg"))
         self.assertIn("not verified", self.register_said)
 
-    def test_register_with_no_hub_registers_and_warns(self) -> None:
+    def test_register_with_no_hub_refuses_so_the_check_cannot_be_skipped_by_accident(self) -> None:
+        """2026-11-25: hook-installer registered with no --hub, so its handle was
+        never checked, and every notice to it 404'd."""
+
         with mock.patch.dict(os.environ, {"AH_LANDING_HUB": ""}):
-            self.assertEqual(self.register_cli("--session", "host-x:x@mgr"), 0)
+            self.assertNotEqual(self.register_cli("--session", "host-x:x@mgr"), 0)
+            self.assertIsNone(self.manager_store.registration("reg"))
+            self.assertIn("--hub", self.register_said)
+            self.assertIn("--unverified", self.register_said, "the refusal names the way past it")
+            self.assertEqual(self.register_cli("--session", "host-x:x@mgr", "--unverified"), 0)
         self.assertIsNotNone(self.manager_store.registration("reg"))
-        self.assertIn("not verified", self.register_said)
 
     def test_register_reads_the_hub_from_the_environment(self) -> None:
         with mock.patch.dict(os.environ, {"AH_LANDING_HUB": "env-hub"}):
@@ -1680,10 +1872,11 @@ class QueueTests(Harness, unittest.TestCase):
     def test_an_alert_that_was_not_delivered_is_sent_again(self) -> None:
         (self.control / "refuse-own").write_text(OWN_REFUSAL)
         (self.control / "refuse").write_text("ops-host:ops@mgr")
+        (self.control / "fleet-down").write_text("")
         self.push(self.session("one"), ("one.rs", "x\n"))
         q = self.make_queue(alert="ops-host:ops@mgr")
         q.step()
-        self.assertFalse(q.state["queue_error"]["alerted"])
+        self.assertFalse(q.state["queue_error"]["alerted"], "neither the hub nor fleet-campaign delivered it")
         (self.control / "refuse").unlink()
         q.suspect_until = 0.0
         q.step()

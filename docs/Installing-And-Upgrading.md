@@ -96,6 +96,12 @@ from before the change upgrades in place
 a display can leave out the recommended desktop stack
 (`apt install --no-install-recommends agent-harbor`).
 
+On Debian and Fedora the recommended packages include the distribution's
+Chromium, which `--browser chromium` drives. On Ubuntu they do not: Ubuntu's
+`chromium` package only installs the Chromium snap (and `snapd`), so the
+package leaves it out. Install a Chromium yourself on Ubuntu if you want
+`--browser chromium`; without it the bundled Electron app is the browser.
+
 Native Linux packages use the ordinary package-manager upgrade path, such as
 `apt upgrade`, `dnf upgrade`, `apk upgrade`, or `pacman -Syu`.
 

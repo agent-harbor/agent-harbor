@@ -1053,6 +1053,122 @@ templates of [Manager-Agent-Invocations.md](Manager-Agent-Invocations.md)
 A command without its instructions, or instructions without a command, does not
 meet this requirement.
 
+### The operator's decisions of 2026-11-24: the Manager is a session like any other
+
+> **Status:** Approved by the operator 2026-11-24 (relayed by fm-mgr); the text below is
+> settled except the blocks marked `☐ Proposed (2026-11-25)`, which wait for approval.
+
+**D1** (plan: Bridge Manager BRM1): "The manager session is not different from any other session.
+The user can start by designating an executor and the system can use its standard algorithm to
+pick an executor when it's not specified. I don't understand why the manager is refusing to
+install on a PostgreSQL instance. This should be possible."
+
+**D2** (plan: Bridge Manager BRM2): "The manager uses primarily the CLI. There are existing
+commands that it can use such as ah session new, ah <agent>, etc."
+
+They supersede, where marked, three earlier statements: the Manager installs only on a
+single-user server (§ The Manager's Three-Part Context, the Seed, and the Zero-Compaction Rolling Restart, the fresh spawn host), its environment is the SDK pair only (§ Channel
+Management) and it acts on other sessions only by its decisions (§ The evaluation scheduler,
+"Where it runs, and what it may touch"). They leave the read-mostly rule for the repository, the
+journal's append-only seed and the consent boundary as they were.
+
+### FM-AREQ51: The Manager session is placed like any session, on any server
+
+A Manager session is created like any task, by the same placement as any session (D1):
+
+- **Executor.** When the user designates one, the Manager runs there: the `[manager] executor`
+  key (`--manager-executor`, `AH_MANAGER_EXECUTOR`; [Configuration.md → `[manager]`
+  Section](Configuration.md#manager-section)), a name or id as `ah task create --executor`
+  takes one. When none is designated, the system's standard executor selection picks one, as
+  for a task without `--executor`, and the Manager has no placement code of its own.
+- **A pinned launch keeps its executor.** A Manager session that carries a launch configuration
+  (`ManagerFeedLaunch::launch` is `Some`, `pins_executor()`: a baseline and its forks, which resume
+  the baseline's transcript with `--resume <baseline>` and find it only on the executor that
+  started it) runs on the executor that started its baseline. Placement honours "pinned"; the
+  standard selection and `[manager] executor` apply only to an unpinned Manager, and only to its
+  first placement.
+- **Any server.** Installing the Manager does not depend on the server's deployment mode. A
+  multi-tenant server, including one backed by PostgreSQL, installs a Manager for each tenant; the
+  Manager's install, its journal, its conversations and the sessions it starts belong to its
+  owner's organization or tenant, and one tenant's request, listing or status never shows another
+  tenant's Manager, journal or conversation. The single-user server's Manager is the case with one
+  tenant. The Manager's session is an ordinary task of that tenant with no `runtime: local`
+  special case: it runs on whatever runtime its executor offers, and its working directory is the
+  one that executor gives the workspace.
+- Every other property of a session holds for it: it is visible, attachable and recorded
+  (§ Visible, attachable sessions), it counts against the same quotas, and it shows in the same
+  listings under its `role` label.
+
+_Serves: D1. Plan: FM22 in [Fleet-and-Campaign-Manager](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org)._
+
+### FM-AREQ52: The Manager uses the ordinary CLI, with credentials the ordinary CLI accepts
+
+The Manager's tool for acting on the fleet is the CLI (D2). To start a worker it runs a command
+that exists today:
+
+| To                                                                     | Command                                                                                                            | Notes                                                     |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| Start a worker session, agent chosen by configuration                  | `ah session new [PROMPT] [--agent TYPE] [--branch B] [--role R]` ([CLI/session.md](CLI/session.md#ah-session-new)) | `default-agents` decides when `--agent` is absent         |
+| Start a worker with a named agent                                      | `ah <agent> [PROMPT]` (`ah claude`, `ah codex`, …; [CLI/direct-launchers.md](CLI/direct-launchers.md))             |                                                           |
+| Submit a task to the server, for a repository, an executor, a delivery | `ah task create [--executor NAME] [--labels k=v] …` ([CLI/task.md](CLI/task.md#ah-task-create))                    | the only one of the three that takes labels today (below) |
+| Steer or end a worker                                                  | `ah session prompt`, `ah session stop`                                                                             |                                                           |
+
+(Each is checked against the clap tree by `crates/ah-cli/tests/manager_prompt_commands.rs`.)
+
+**Credentials.** The Manager session's environment carries what the ordinary CLI accepts to reach
+a server: the server (`AH_REMOTE_SERVER`, or `AH_REST_BASE_URL`, or `AH_API_BASE_URL`) and one of
+`AH_API_KEY`, `AH_JWT` or `AH_BEARER` (the precedence of `rest_cli.rs`), together with the
+session capability variables every session gets. They are put there by the route every session's
+capabilities take (`push_session_capability_env`, and the launch-configuration environment seam
+of a seeded Manager): there is no Manager-only route and no Manager-only token, so what the CLI
+does from inside a Manager is what it does from any session with the same credentials. The
+credential is its **owner's**, scoped to the Manager's tenant (FM-AREQ51), and never wider: the
+Manager can start what its owner could start and nothing else. Superseded by this: the SDK pair
+as the Manager's only environment (§ Channel Management) and the session listener's refusal
+of `POST /api/v1/tasks` as the Manager's situation
+(`issues/2026-11-24-a-manager-session-cannot-start-a-worker-and-no-spec-says-how.org`).
+
+**Instructions.** The Manager's prompts name the commands above, as FM-AREQ49 requires of every
+power (a command without its instructions does not meet it), and the label convention below.
+
+**The label of a conversation's worker.** A worker started from a conversation carries the label
+`ah.conversation=<id>` (the conversation's id). Today only `ah task create --labels k=v` accepts
+labels; `ah session new` and `ah <agent>` take none, so for those the convention is a
+requirement on the FM23 worker-to-conversation spec (whether they gain `--label k=v`, or the
+daemon applies it from the Manager's session environment), to be fixed there before the prompts
+promise it.
+
+_Serves: D2. Plan: FM23 in [Fleet-and-Campaign-Manager](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org)._
+
+### FM-AREQ53: A worker started from a conversation is linked to it
+
+☐ Proposed (2026-11-25), not approved. A worker started from a Manager conversation carries the
+label `ah.conversation=<id>` (FM-AREQ52). When that worker's turn ends, the end becomes a
+turn in that conversation (§ Manager Conversations: the registry's turn, with the worker's
+summary and a link to the session), so the Manager learns the result without polling and the
+operator sees it in the conversation. A label that names no conversation, or one the worker's
+owner cannot see, produces no turn.
+
+### FM-AREQ54: The Manager answers and approves inbox items with `ah inbox`
+
+☐ Proposed (2026-11-25), not approved. `ah inbox` gains `answer`, `route` and `approve`
+([CLI/inbox.md](CLI/inbox.md) has `list` today; FM9 adds `watch|next|prev`). Each is a thin
+client of a route that exists, and adds no server behaviour:
+
+- `ah inbox answer <ITEM> <TEXT>` answers a blocked question:
+  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` (or
+  `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond` for an async feedback request);
+- `ah inbox approve <ITEM>` decides a permission gate:
+  `POST /api/v1/sessions/{id}/permissions/{reqId}`;
+- `ah inbox route <ITEM> <SESSION>` hands an item's text to another session as
+  `POST /api/v1/sessions/{id}/prompt`. ☐ Open: no inbox route re-assigns an item today, so what
+  "route" means (a prompt to another session, or a re-assignment that needs a new route) is the
+  operator's to say; the other two are not blocked by it.
+
+These are the same actions the operator has in the inbox, and the consent boundary
+(`--auto-answer`, [the consent boundary](#the-consent-boundary-and-the---auto-answer-knob))
+still decides what a Manager may answer without the operator.
+
 ## Manager Roles
 
 Decided (operator, 2026-11-17): a manager role belongs to the workspace's
@@ -1432,7 +1548,8 @@ process, through admission as `POST /api/v1/tasks` launches one, under the launc
 seed and then the event part as its prompt, no repository, and the agent and model that
 `manager.agent` and `manager.model` resolve to. It carries the label
 `ah.manager.role = evaluation` and runs in the default organization, as its owner on a
-single-user deployment. Every session runs in one fixed directory outside any git
+single-user deployment (on a multi-tenant one, in its tenant's organization, as that tenant's owner:
+[FM-AREQ51](#fm-areq51-the-manager-session-is-placed-like-any-session-on-any-server)). Every session runs in one fixed directory outside any git
 repository, so the agent's start-up puts the same context ahead of the seed each time.
 The directory must be an absolute path that the server's execution settings allow for
 a workspace. A directory inside a repository is refused, because the agent would add
@@ -1456,9 +1573,11 @@ The server starts this Manager when its configuration resolves a Manager agent a
 names where the Manager's sessions are made from: the workspace whose journal seeds
 them and the directory they run in. Without the second, it reports
 `manager_session_unavailable`. It also reports that code, with the reason, when it
-could not start the Manager. It does not start one on a multi-tenant server, which has
-no single organization for it to serve, or for an ACP agent, since `manager.agent`
-names no ACP command to launch one with. ☐ Open, for the operator: which workspace the per-user daemon's Manager reads
+could not start the Manager. _Superseded: "It does not start one on a multi-tenant server, which has
+no single organization for it to serve" (operator decision, 2026-11-24, D1 of
+[FM-AREQ51](#fm-areq51-the-manager-session-is-placed-like-any-session-on-any-server)): a
+multi-tenant server installs a Manager scoped to each tenant._ It does not start one for
+an ACP agent, since `manager.agent` names no ACP command to launch one with. ☐ Open, for the operator: which workspace the per-user daemon's Manager reads
 its seed from, since one machine may enroll several. Until that is decided, the daemon
 names none and starts no Manager.
 
@@ -1537,6 +1656,19 @@ refuses it unless the session's execution contract was admitted for the caller
 (`POST /api/v1/sessions`). A sub-session never inherits the setting: the SDK
 removes it from an agent it copies.
 
+**A baseline launched from the command line** (`FM-AREQ4`, `FM-AREQ33`, approved
+by the operator 2026-11-24) names a launch configuration in its `managerFeed`
+setting, `launchConfig`, and every start, feed and fork of it carries the same one.
+It holds `workdir` (the launch's own directory, used instead of the fixed one; it may
+be inside a git repository, § The seed script), `env` (variables added to the
+agent's environment ahead of those the launch sets itself, which win),
+`appendSystemPromptFile` (passed as Claude Code's `--append-system-prompt-file`
+after its own arguments) and `pinnedExecutor` (the executor every process runs on,
+without executor selection: a resume or a fork finds the baseline's transcript only
+on the host and in the directory that wrote it). Each part is optional. A malformed
+one fails the launch, naming the part
+(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`).
+
 Every launch of one baseline uses the same fixed directory, `in_place`, the
 same account and the same MCP servers (`FM-AREQ38`): the executor adds
 `--strict-mcp-config` after the setting's arguments (`manager_feed_cli_args`),
@@ -1577,6 +1709,214 @@ keeps the fresh spawn until the long-lived ACP agent host (below) is built.
   spec's `baseline_conversation` (Active Proxy, "One account"). This is
   proposed instead of the launcher sending `continues_native_session` for a
   `--session-id` launch, which keeps that field meaning a continuation.
+
+<a id="the-seed-script"></a>
+
+#### The seed script (the seeded start's format, `FM-AREQ36`)
+
+◐ Agreed 2026-11-24 between the launch (BRM5b, FM21) and the proxy (BRM5a, FM20)
+before either builds on it. It is the format of the seeded start (`FM-AREQ36`,
+approved by the operator 2026-11-24). The operator's words (2026-11-24, verbatim,
+abridged): "we drive the real third-party agent through a prescripted sequence fed
+by the proxy … all the way to the moment we need to fork the session and then we
+fork it and let the upstream LLM provider drive it for real (in reaction to events
+or operator messages)."
+
+**Who plays what.** The launcher assembles a **seed script** from the workspace
+(below), starts the baseline conversation S with a fixed first user turn
+(`SEED_START_PROMPT`), and hands the script to S's proxy in its feed spec. The proxy answers
+each of S's main-loop requests with the script's next scripted assistant turn. The
+agent executes that turn's tool calls for real and sends their results, and the
+proxy answers that request with the turn after it. The last turn is the **hand-off
+turn**, a text-only turn that ends the loop. After it, S is an ordinary baseline:
+every later turn of S is a journal-feed turn the proxy answers itself
+([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)),
+and S never reaches the model. **The upstream model drives forks of S only.** The
+operator's conversation is a fork of S that the launcher attaches the operator's
+terminal to, and each event's evaluation is a fork of S that the Manager host starts.
+Every fork starts from the seeded state and shares its prefix, and the proxy forwards
+every request a fork makes.
+
+**The type** is `ah_domain_types::manager_feed::SeedScript`, carried inline in the
+baseline's feed spec (`ManagerFeedSpec::seed`; only role `baseline` may carry one).
+It is carried inline, not as a path, because in fleet mode the spec travels in the
+capture-session request and the fleet proxy can't read a path on the device. In
+local mode the spec is an argument (`--manager-feed <json>`), and Linux caps one
+argument at 128 KiB, so the script is at most 64 KiB serialized: tool calls with
+their paths and short texts, never the system prompt or file contents. Its JSON
+form:
+
+```json
+{
+  "version": 1,
+  "agent": "claude",
+  "steps": [
+    {
+      "text": "Reading my behaviour files.",
+      "calls": [{ "name": "Read", "input": { "file_path": "/abs/AGENTS.md" } }]
+    }
+  ],
+  "handoff": { "text": "Seeded. …" },
+  "watches": [{ "name": "Monitor", "input": { "command": "ah agent monitor", "description": "…" } }]
+}
+```
+
+- **The system prompt is not in the script** (step 1 of the seeded start). The
+  launcher writes it to a file and launches S and every fork of S with
+  `--append-system-prompt-file <file>`. A fork inherits S's transcript but not
+  S's command line, so the fork's launcher names the file again (§ One launch
+  configuration, below).
+- **`steps`**: the scripted assistant turns, in order. Each turn has optional `text`
+  and at least one call. A call is `name` and `input` in the agent's own tool schema,
+  verbatim (`agent` names whose; `claude` is the only agent in version 1). For
+  Claude Code: `Read {file_path (absolute), offset?, limit?}`, `Bash {command,
+description?, timeout?}`. The calls of one step run in parallel and their results
+  return in one user turn. Steps exist only to order them: a script is fixed, so no
+  call depends on another's result.
+- **`handoff`**: the final text-only turn, with stop reason `end_turn`. A text turn,
+  not "forward the last tool results": with extended thinking on, the provider
+  refuses a request whose last assistant turn continues a tool loop without a signed
+  thinking block, which a scripted turn can't carry. The text tells the Manager that
+  the calls up to here were made by Agent Harbor's launcher on its behalf, so it
+  doesn't take them for its own judgement.
+- **`watches`**: the Manager's `ah agent monitor` readers (`FM-AREQ14`). They are not
+  played in S. A watch armed inside S's process would end with that process while
+  S's transcript still said it was running, and every fork would believe it. They
+  are armed in the **operator's conversation fork**, the long-lived one whose
+  process runs them for real. An event's fork evaluates one event and ends, and it
+  arms none: it is started by the event it answers, and a heartbeat armed in every
+  fork would run once per event. Every fork, the event forks included, also gets
+  its own session's reader from the first-response monitor bootstrap
+  ([Agent Notification Channel → Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
+  ◐ Version 1: the proxy refuses a script that lists watches (the launch fails
+  before the agent starts, so no list is dropped silently). The launcher keeps
+  `watches` empty, and arms them through the operator's fork's first message, which
+  names each watch's command for the model to start with its stream-watching tool,
+  and says to re-arm each one at its expiry notice (Claude Code's `Monitor` ends a
+  stream after 30 minutes).
+  ☐ Next: the operator fork's proxy plays the list as that fork's first turn, folded
+  as the bootstrap folds its call.
+- **Tool-use ids** are not in the script. The proxy derives them from position
+  (`toolu_ahseed_<step>_<call>`), so one script yields byte-identical turns and the
+  same cached prefix in every baseline built from it. The prefix is distinct from the
+  bootstrap's `toolu_agentharbor_monitor_`, which the fold removes. Seed turns are
+  never folded: the Manager is meant to see the reads as its own tool use, holding
+  the files' exact bytes.
+
+**Which request gets which step.** The step is read from the request, not from a
+counter, so a retried request gets the same answer. The first step answers the
+first main-loop request (it offers tools, and its last user turn carries no seed
+tool result).
+Step _k + 1_ answers the request whose last user turn carries the results of step
+_k_'s calls (by their ids). The hand-off turn answers the request carrying the last
+step's results; a script with no steps answers the first main-loop request with
+the hand-off. A retry of a request gets the same turn. Side requests of S (a title, a quota probe: no tools offered) get the
+feed stage's fixed reply, as today. Before it plays a step, the proxy checks that
+every call's tool is in the request's `tools`.
+
+**Failure.** A step fails when any of its calls' results is `is_error: true` (Claude
+Code reports a refused permission, a missing file, a Read over its size cap and a
+non-zero Bash exit this way) or is missing, or when a call's tool isn't offered. The
+proxy then records the failure and refuses every further turn of S (`400`; a `409` would be retried): it never
+hands off a session that believes something false, and a failed S is never fed or
+forked. The launcher forks S only once the ledger holds `manager_seed_handoff` for
+it, and otherwise reports the failure.
+
+**What the launcher reads.** The proxy records each step in the session's
+synthesized-turn ledger, beside the feed turns: `manager_seed_turn {conversation,
+step, tools, ids}`, `manager_seed_handoff {conversation, steps}`,
+`manager_seed_failed {conversation, step, call, tool, error}`. The error is
+truncated and holds no file contents. The launcher waits for `manager_seed_handoff`
+or `manager_seed_failed`.
+
+**The launch's obligations.** Every scripted call must run without a permission
+prompt. The launcher allows exactly the tools and the Bash commands the script uses
+(`--allowedTools`), or the seed stalls at a dialog. A Read stays under the agent's
+size cap: a larger file is read as several Reads with `offset`/`limit`, by lines. The
+files the Manager will edit (the Behavior Files, the Workspace Index,
+`standing-state.org`) are Read, never `cat`'ed through Bash: Claude Code edits only a
+file it has Read.
+
+**Assembly from the workspace** (`ah manager tui --workspace <dir>`, ◐ in progress):
+
+1. The system prompt file: the product's Manager role prompt
+   (`ah-lib/agents/Manager-Agent.md`), then the workspace's system-prompt file when
+   it names one (`[manager_agent.seed] system-prompt-path`), then where the
+   Behavior Files, the journal and the Workspace Index are, and the watches by
+   command.
+2. One step of Reads of the Behavior Files, in the order of `manager-behavior-paths`
+   (a directory: its files by path).
+3. One step: a Read of `standing-state.org`, and a Bash call of
+   `ah manager journal --workspace <dir>`, which prints the journal window
+   (`manager-journal-window-tokens`) entry by entry, each under its path, after one
+   line stating the cut ("the last N of M entries; older ones in `<dir>`").
+4. One step of Reads of the Workspace Index.
+5. The hand-off turn. `watches` comes from `[manager_agent.seed] watches`.
+
+The workspace configures it in its repository configuration
+(`<workspace>/.agents/config.toml`), with the existing `[manager_agent.context]` keys
+and a `[manager_agent.seed]` table:
+
+```toml
+[manager_agent.seed]
+system-prompt-path = ".ah/manager/system-prompt.md"   # optional
+watches = [ { name = "fleet-events", command = "ah agent monitor" } ]  # description optional
+inherit-env = []   # beyond PATH and SSH_AUTH_SOCK, which are always inherited
+operator-env = ["TMUX", "TMUX_PANE"]   # the operator's fork only
+```
+
+`operator-env` names variables that only the **operator's** fork inherits, such as a
+terminal multiplexer's. The launcher adds them to its own fork and never to the
+launch configuration, which S and the event forks share, so a fork that runs
+unwatched never has them (bridge-behaviour, 2026-11-25: panes for root or
+credential steps belong to the watched conversation only). Every process also
+learns its part from `AH_MANAGER_FORK_ROLE`: `baseline` for S, `event` for a fork
+the host starts, `operator` for the fork the terminal is attached to. Environment
+variables are not part of the agent's prompt, so none of this changes the cached
+prefix.
+
+Only the variables named are inherited from the launching environment (`PATH`,
+`SSH_AUTH_SOCK` and `inherit-env`), so a credential in the operator's shell reaches
+the Manager's sessions only when the workspace names it. A leading `~/` in a path
+key is the launching user's home.
+
+A seed is a pure function of the workspace's files at launch: the same files give the
+same script, and so the same cached prefix.
+
+<a id="one-launch-configuration"></a>
+
+**One launch configuration for S and its forks.** S, the operator's fork and every
+event fork run in the launch's working directory, with the launch's environment
+(`PATH`, `SSH_AUTH_SOCK` and the variables `inherit-env` names), the same system prompt file, agent version,
+model, tools and MCP servers (`FM-AREQ4`, `FM-AREQ33`, `FM-AREQ38`). The Manager host
+starts event forks with the configuration the launcher registered, never with the
+fixed `<daemon-db-dir>/manager-workdir`. The working directory is not optional:
+Claude Code keeps a conversation under its working directory, so a fork started
+anywhere else wouldn't find S. S's own requests never reach the model, but its warm
+calls do, and they warm only the prefix the forks share if S was launched the same
+way.
+
+**Inside a git repository** (operator direction, 2026-11-24: the Manager is
+launched from `~/dotfiles`, a git repository, and its forks inherit that directory;
+FM-AREQ4, FM-AREQ33). The fresh-spawn host refuses a working directory inside a git
+repository (`manager_fresh_spawn.rs`, `refuse_inside_repository`, since 2026-11-15).
+Its one reason is the cached prefix: Claude Code adds the repository's status
+(branch, `git status`, recent commits) to the context of every process it starts
+(§ Fresh spawn (A), "Prefix"). The status changes with every commit, so each fork
+would recompute a different prefix and miss the cache for all of S. Trust,
+per-project settings and commits weren't the reason. The seeded launch removes that
+reason itself and runs where it is launched: S and every fork run with
+`CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`, which in Claude Code 2.1.322 leaves out
+both the git status and the built-in commit and PR instructions (read from the
+2.1.322 build: the status is added only when that variable is unset and the
+`includeGitInstructions` setting, default true, holds). A fork then commits only
+through its explicit tools, as the Behavior Files instruct. Leaving out the commit
+instructions is wanted, since the Behavior Files say how the workspace commits. The
+fresh-spawn host's fixed directory keeps the refusal: that directory is the
+product's own, and nothing there needs a repository. What the repository's own files
+add (its `CLAUDE.md` or `AGENTS.md`) is stable between commits to those files, and
+it's wanted: those files carry the tools' index. ☐ Open: each agent version's
+equivalent, checked on an upgrade (an upgrade is a cache reset anyway).
 
 #### Mechanism selection follows the session UI style
 
@@ -2656,12 +2996,16 @@ Channel registration is workspace-scoped: each workspace's Manager Agent maintai
 
 When a Manager Agent joins a channel, it begins routing notifications and feedback requests through that channel according to the user's [notification preferences](Communication-Channels.md).
 
-At runtime, the Manager Agent itself does not receive full REST credentials or
-channel-registration knobs. Manager sessions are launched with `AH_SDK_TOKEN`
-and `AH_SDK_BASE_URL` only, and communicate through the task-scoped
-TaskOrchestrationSDK. The SDK exposes `channels.notify` for outbound messages;
-creating, updating, testing, and deleting channels remains a user/admin REST or
-CLI operation.
+_Superseded: "At runtime, the Manager Agent itself does not receive full REST credentials or
+channel-registration knobs. Manager sessions are launched with `AH_SDK_TOKEN` and
+`AH_SDK_BASE_URL` only, and communicate through the task-scoped TaskOrchestrationSDK" (operator
+decision, 2026-11-24: [FM-AREQ52](#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)).
+The Manager session's environment carries the credentials the ordinary CLI accepts, so it starts
+workers with `ah` (FM-AREQ52), and the SDK pair is no longer its only route. What stays: the SDK's
+`channels.notify` is how a Manager sends an outbound message, and creating, updating, testing and
+deleting channels remains a user/admin REST or CLI operation. A Manager's credentials are those of
+its owner's session, never wider (FM-AREQ52), so a Manager cannot do to a channel what its owner
+may not._
 
 ## WebUI Follow-Up Surface
 
@@ -3087,7 +3431,8 @@ was given, and so it does not schedule evaluations.
   one session before). The decision is still clamped by
   `DecisionFramework`'s consent boundary and carried out by the server
   (§ How a decision is delivered); the Manager session does not deliver it
-  itself.
+  itself. That is the evaluation's decision only: starting a worker is not
+  a decision, and the Manager does it with the ordinary CLI (FM-AREQ52).
   The user chooses the agent software and model in configuration
   ([Configuration.md → `[manager]` Section](Configuration.md#manager-section)):
   - `manager.agent` (`--manager-agent`, `AH_MANAGER_AGENT`): the agent the
@@ -3112,15 +3457,28 @@ was given, and so it does not schedule evaluations.
     reports that nothing is evaluated and why
     ([REST-Service/API.md → Manager Status](REST-Service/API.md#manager-status)).
   - **Where it runs, and what it may touch** (operator decision,
-    2026-11-11). The Manager session runs in the **workspace root**, the
-    directory that holds the workspace's `.ah/`, and it is **read-mostly**:
+    2026-11-11, amended 2026-11-24 by [FM-AREQ51](#fm-areq51-the-manager-session-is-placed-like-any-session-on-any-server)
+    and [FM-AREQ52](#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)).
+    The Manager session runs in the **workspace root**, the directory that holds
+    the workspace's `.ah/`, and it is **read-mostly with respect to the repository**:
     - it runs sandboxed, like any session Agent Harbor launches;
-    - the only files it writes are its own, under `.ah/`: the Manager
+    - the only repository files it writes are its own, under `.ah/`: the Manager
       Journal, the Workspace Index and the Manager Behavior Files (§ The
       Manager's Three-Part Context);
-    - it acts on other sessions only by the decisions it returns, which the
-      server delivers (§ How a decision is delivered);
-    - it edits no code.
+    - it edits no code;
+    - it acts on a **waiting** session by the decision it returns, which the
+      server delivers (§ How a decision is delivered), and it acts **otherwise**
+      as any session does, with the ordinary CLI (`ah session new`,
+      `ah <agent>`, `ah task create`, `ah session prompt`, `ah session stop`;
+      FM-AREQ52), under its owner's credentials.
+    - _Superseded: "it acts on other sessions only by the decisions it returns,
+      which the server delivers" (operator decision, 2026-11-11), and the
+      placement it implied, a fixed `runtime: local` task on a single-user
+      server (operator decision, 2026-11-24). D1 and D2 of § The operator's
+      decisions of 2026-11-24 (FM-AREQ51) replace them: the Manager session is
+      not different from any other session._
+    - _Where a Manager runs is FM-AREQ51's: placed like any session, on any
+      server._
   - **Its lifetime: one spawned session per evaluation** (operator
     decision, 2026-11-13). The scheduler follows the execution model this
     spec gives the Manager (FM-AREQ25; § Spawn-From-Journal Execution), and
@@ -3454,6 +3812,14 @@ writing to the PTY. Every Manager decision reaches the agent through the wrapper
 by typing into a terminal or multiplexer pane that shows the session: those bytes reach
 the same PTY behind the wrapper's back, and can land in the composer or collide with
 what the wrapper or the operator types.
+
+A Manager session that **starts or steers** a worker (`ah session new`, `ah <agent>`,
+`ah task create`, `ah session prompt`, `ah session stop`) does not deliver a decision: it runs
+the ordinary CLI as any session does (operator decision, 2026-11-24, D2 of
+[FM-AREQ52](#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)).
+What this section requires of the wrapper (it is the only writer into the agent's terminal)
+concerns a decision the server delivers; _Superseded: "Every Manager decision reaches the agent
+through the wrapper" read as the Manager's only way to act on a session_.
 
 For the unblock-a-parked-session case, the session leaves `Dormant` emitting `SessionResumed`
 with the deliverer marked as the **Manager** — which is what lets analytics count it as a

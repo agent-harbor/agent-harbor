@@ -1062,6 +1062,125 @@ mod tests {
         drop(listener);
     }
 
+    /// A socket carried read-only by its exact path, enforced by the kernel:
+    /// the daemon's `$AH_HOME/task-manager.sock` handed to a sandboxed
+    /// workload, in a directory that also holds the daemon's control socket
+    /// and the agent's writable managed home, so the directory cannot be
+    /// carried read-only as a whole. Under a network-denied profile that
+    /// admits a connect to exactly that socket, the workload connects to it
+    /// but not to the control socket beside it; it can neither unlink the
+    /// socket, rename it away, rename another file onto it nor rename the
+    /// directory, while writing in its home beside the socket still works.
+    /// Each refusal has a control without the carry, so the refusal is the
+    /// profile's (`specs/Sandboxing/Local-Sandboxing-on-macOS.md` §5.2;
+    /// `specs/ACP.md` § "Which daemon a recorded launch reports to").
+    #[test]
+    fn a_socket_carried_by_its_exact_path_is_connectable_but_cannot_be_replaced() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical tempdir");
+        let ah_home = root.join("ah-home");
+        let agent_home = ah_home.join("agents").join("acp");
+        std::fs::create_dir_all(&agent_home).expect("mkdir");
+        let accept_all = |listener: &UnixListener| {
+            let accepting = listener.try_clone().expect("clone listener");
+            std::thread::spawn(move || {
+                for stream in accepting.incoming() {
+                    drop(stream);
+                }
+            });
+        };
+        let socket = ah_home.join("task-manager.sock");
+        let listener = UnixListener::bind(&socket).expect("bind the task-manager socket");
+        accept_all(&listener);
+        let control = ah_home.join("daemon.sock");
+        let control_listener = UnixListener::bind(&control).expect("bind the control socket");
+        accept_all(&control_listener);
+        let profile_with = |carry: bool| {
+            let mut builder = SbplBuilder::new()
+                .allow_read_subpath("/")
+                .allow_exec_subpath("/bin")
+                .allow_exec_subpath("/usr/bin")
+                .allow_write_subpath("/dev")
+                .allow_write_subpath(root.to_string_lossy())
+                .allow_unix_socket(socket.to_string_lossy())
+                .allow_process_fork();
+            if carry {
+                builder = builder.deny_write_subpath(socket.to_string_lossy());
+            }
+            builder.build()
+        };
+        let carried = profile_with(true);
+        let open = profile_with(false);
+        let q = |p: &std::path::Path| format!("'{}'", p.display());
+        let connect = |p: &std::path::Path| format!("/usr/bin/nc -U {} </dev/null", q(p));
+        assert!(
+            sandboxed_sh(&carried, &connect(&socket)),
+            "the carried socket stays connectable:\n{carried}"
+        );
+        assert!(
+            !sandboxed_sh(&carried, &connect(&control)),
+            "the control socket beside it is not admitted:\n{carried}"
+        );
+        assert!(
+            sandboxed_sh(
+                &carried,
+                &format!(
+                    "echo x > {f} && /bin/mv {f} {g} && /bin/rm {g}",
+                    f = q(&agent_home.join("f")),
+                    g = q(&agent_home.join("g"))
+                )
+            ),
+            "the agent's home beside the socket stays writable:\n{carried}"
+        );
+        let decoy = ah_home.join("decoy");
+        let cases = [
+            ("unlink the socket", format!("/bin/rm {}", q(&socket))),
+            (
+                "rename the socket away",
+                format!("/bin/mv {} {}", q(&socket), q(&ah_home.join("moved.sock"))),
+            ),
+            (
+                "rename a file onto the socket",
+                format!(
+                    "echo x > {d} && /bin/mv -f {d} {s}",
+                    d = q(&decoy),
+                    s = q(&socket)
+                ),
+            ),
+            (
+                "rename its directory",
+                format!("/bin/mv {} {}", q(&ah_home), q(&root.join("moved"))),
+            ),
+        ];
+        for (what, script) in &cases {
+            assert!(
+                !sandboxed_sh(&carried, script),
+                "{what} must be refused:\n{carried}"
+            );
+            let _ = std::fs::remove_file(&decoy);
+        }
+        // The controls replace the socket, so each starts from a freshly
+        // bound one.
+        let mut listeners = vec![listener];
+        for (what, script) in &cases {
+            if root.join("moved").exists() {
+                std::fs::rename(root.join("moved"), &ah_home).expect("restore AH_HOME");
+            }
+            let _ = std::fs::remove_file(&socket);
+            let _ = std::fs::remove_file(ah_home.join("moved.sock"));
+            let rebound = UnixListener::bind(&socket).expect("rebind the socket");
+            accept_all(&rebound);
+            listeners.push(rebound);
+            assert!(
+                sandboxed_sh(&open, script),
+                "control: {what} succeeds without the carry"
+            );
+        }
+        drop(listeners);
+        drop(control_listener);
+    }
+
     /// A network-denied profile from the builder, with what `nc` and
     /// `perl` need to run, plus the given MACSB-AREQ2 port carve-outs.
     fn offline_profile(ports: &[u16]) -> String {

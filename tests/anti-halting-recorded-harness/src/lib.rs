@@ -281,7 +281,7 @@ pub enum HarnessShape {
     /// opencode 1.19.0's shell tool: `$SHELL -c <cmd>` spawned `detached`,
     /// stdin ignored, two pipes; the call completes on **`close`** (exit and
     /// both pipes closed, no cap), and a **non-zero exit sends one `SIGTERM`
-    /// to the process group** — which exit 130 is. The model is shown the
+    /// to the process group** — which the detach's exit 119 is. The model is shown the
     /// output text and no exit code at all.
     /// (the 1.19.0 bundle's `ChildProcess.make`/`CrossSpawnSpawner`, extracted
     /// as `oc-bash-region.js` / `opencode-strings.txt:114448,114453`.)

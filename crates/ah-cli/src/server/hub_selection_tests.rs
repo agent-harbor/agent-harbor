@@ -1684,3 +1684,223 @@ fn an_unwritable_runtime_dir_is_an_error_not_a_panic() {
         "the record is the last step, after the outputs"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `--reset`: changing the recorded choice on purpose
+// (spec § Runtime Selection, section 5)
+// ---------------------------------------------------------------------------
+
+impl Fixture {
+    /// The reset options of this fixture; the hub's PID file is
+    /// `<state>/server.pid`, where the appliance's unit writes it.
+    fn reset_options(&self) -> ResetOptions {
+        ResetOptions {
+            state_dir: self.state.clone(),
+            mountinfo: self.mountinfo.clone(),
+            pid_file: self.state.join("server.pid"),
+        }
+    }
+
+    /// A PID file in the hub's format naming `pid`.
+    fn write_pid_file(&self, pid: u32) {
+        fs::write(
+            self.state.join("server.pid"),
+            format!(
+                r#"{{"pid":{pid},"version":"0","started_at":"2026-11-22T10:00:00Z","control_sock":"/tmp/x.sock"}}"#
+            ),
+        )
+        .unwrap();
+    }
+}
+
+/// The PID of a process that has exited (real, not invented: a child that was
+/// started and reaped), so "stale PID file" is tested with a real dead PID.
+fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
+#[test]
+fn reset_removes_the_record_and_nothing_else() {
+    let fixture = Fixture::new();
+    fixture.write_env("");
+    run_selection(&fixture.options()).unwrap();
+    fixture.put_sqlite_state();
+    let env_before = sha256_file(&fixture.env);
+    let tree_before = Fixture::tree(&fixture.state);
+    let selection_before = Fixture::tree(&fixture.selection_dir());
+
+    let outcome = reset_selection(&fixture.reset_options()).unwrap();
+
+    assert!(outcome.removed);
+    assert_eq!(outcome.path, fixture.record_path());
+    let previous = outcome.previous.expect("the removed choice is reported");
+    assert_eq!(previous.database, DatabaseBackend::Sqlite);
+    assert!(!fixture.record_path().exists());
+    let mut expected = tree_before;
+    expected.remove("config/hub-selection.toml");
+    assert_eq!(
+        Fixture::tree(&fixture.state),
+        expected,
+        "only the record goes"
+    );
+    assert_eq!(
+        sha256_file(&fixture.env),
+        env_before,
+        "the launcher file is untouched"
+    );
+    assert_eq!(
+        Fixture::tree(&fixture.selection_dir()),
+        selection_before,
+        "the tmpfs outputs of this boot are left to the next selection"
+    );
+}
+
+#[test]
+fn after_a_reset_the_next_selection_resolves_the_inputs_again() {
+    let fixture = Fixture::new();
+    fixture.write_env("");
+    let first = run_selection(&fixture.options()).unwrap();
+    assert_eq!(first.record.tls_mode, TlsMode::InternalCa);
+    // The operator changes the input on purpose: the old choice stays in force
+    // until the reset (spec section 5).
+    fixture.write_env("AH_PUBLIC_DOMAIN=hub.example.com\nAH_ACME_EMAIL=ops@example.com\n");
+    let kept = run_selection(&fixture.options()).unwrap();
+    assert!(!kept.recorded_now);
+    assert_eq!(kept.record.tls_mode, TlsMode::InternalCa);
+
+    reset_selection(&fixture.reset_options()).unwrap();
+    let again = run_selection(&fixture.options()).unwrap();
+
+    assert!(again.recorded_now, "a new record is written");
+    assert_eq!(again.record.tls_mode, TlsMode::Acme);
+    assert_eq!(again.record.domain.as_deref(), Some("hub.example.com"));
+}
+
+#[test]
+fn a_reset_does_not_lift_the_refusal_of_another_databases_data() {
+    // Spec section 5: "including the rule that data of another database
+    // refuses the choice. The database is never migrated by this path."
+    let fixture = Fixture::new();
+    fixture.write_env("");
+    run_selection(&fixture.options()).unwrap();
+    fixture.put_sqlite_state();
+    reset_selection(&fixture.reset_options()).unwrap();
+
+    fixture.write_env("AH_DATABASE_BACKEND=postgresql\n");
+    let refusal = run_selection(&fixture.options()).unwrap_err();
+    assert_names(&refusal, "AH_DATABASE_BACKEND");
+    assert!(
+        !fixture.record_path().exists(),
+        "no record of a refused choice"
+    );
+    assert!(
+        !fixture.state.join("postgresql").exists(),
+        "no empty PostgreSQL next to the SQLite data"
+    );
+
+    fixture.write_env("");
+    let outcome = run_selection(&fixture.options()).unwrap();
+    assert_eq!(outcome.record.database, DatabaseBackend::Sqlite);
+}
+
+#[test]
+fn reset_refuses_while_the_hub_runs_and_changes_nothing() {
+    let fixture = Fixture::new();
+    fixture.write_env("");
+    run_selection(&fixture.options()).unwrap();
+    // This very test process stands for the running hub: its PID is alive.
+    fixture.write_pid_file(std::process::id());
+    let before = sha256_file(&fixture.record_path());
+
+    let refusal = reset_selection(&fixture.reset_options()).unwrap_err();
+
+    let text = refusal.to_string();
+    assert!(
+        text.contains("running") && text.contains(&std::process::id().to_string()),
+        "{text}"
+    );
+    assert!(
+        text.contains("stop"),
+        "the remedy says to stop the hub: {text}"
+    );
+    assert_eq!(sha256_file(&fixture.record_path()), before);
+}
+
+#[test]
+fn reset_accepts_a_stale_pid_file() {
+    let fixture = Fixture::new();
+    fixture.write_env("");
+    run_selection(&fixture.options()).unwrap();
+    fixture.write_pid_file(dead_pid());
+    assert!(reset_selection(&fixture.reset_options()).unwrap().removed);
+    assert!(!fixture.record_path().exists());
+}
+
+#[test]
+fn reset_fails_closed_on_a_pid_file_it_cannot_read() {
+    let fixture = Fixture::new();
+    fixture.write_env("");
+    run_selection(&fixture.options()).unwrap();
+    fs::write(fixture.state.join("server.pid"), "not json").unwrap();
+    let refusal = reset_selection(&fixture.reset_options()).unwrap_err();
+    assert!(refusal.to_string().contains("server.pid"), "{refusal}");
+    assert!(
+        fixture.record_path().exists(),
+        "unknown is treated as running"
+    );
+}
+
+#[test]
+fn reset_removes_a_record_that_cannot_be_parsed() {
+    // The record's own remedy (section 5, "unusable record") is this command.
+    let fixture = Fixture::new();
+    fixture.write_env("");
+    run_selection(&fixture.options()).unwrap();
+    fs::write(fixture.record_path(), "schema_version = 99\n").unwrap();
+    assert!(run_selection(&fixture.options()).is_err());
+
+    let outcome = reset_selection(&fixture.reset_options()).unwrap();
+
+    assert!(outcome.removed);
+    assert!(
+        outcome.previous.is_none(),
+        "an unusable record has no summary"
+    );
+    assert!(run_selection(&fixture.options()).unwrap().recorded_now);
+}
+
+#[test]
+fn reset_without_a_record_is_a_successful_no_op() {
+    let fixture = Fixture::new();
+    let before = Fixture::tree(&fixture.state);
+    let outcome = reset_selection(&fixture.reset_options()).unwrap();
+    assert!(!outcome.removed);
+    assert_eq!(Fixture::tree(&fixture.state), before, "nothing is created");
+}
+
+#[test]
+fn reset_refuses_a_state_directory_that_is_not_the_volume() {
+    let fixture = Fixture::new();
+    let mut options = fixture.reset_options();
+    options.state_dir = fixture.root.join("plain");
+    options.pid_file = options.state_dir.join("server.pid");
+    fs::create_dir(&options.state_dir).unwrap();
+    let refusal = reset_selection(&options).unwrap_err();
+    assert!(refusal.to_string().contains("mount"), "{refusal}");
+}
+
+#[test]
+fn reset_reports_a_record_it_cannot_remove() {
+    let fixture = Fixture::new();
+    // A directory where the record should be: removing it as a file fails, and
+    // the failure is an error naming the path, not a panic or a false success.
+    fs::create_dir_all(fixture.record_path()).unwrap();
+    let refusal = reset_selection(&fixture.reset_options()).unwrap_err();
+    assert!(
+        refusal.to_string().contains("hub-selection.toml"),
+        "{refusal}"
+    );
+}

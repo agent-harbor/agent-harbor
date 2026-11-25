@@ -224,14 +224,16 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// server keeps (a multi-tenant one answers `404` on every proposal route),
 /// and the persisted per-session wait state
 /// (`20261120000200_session_wait_state`), which only a single-user server
-/// keeps, and the recorded workspace circuit-breaker states
+/// keeps, the cloud-session registry
+/// (`20261125000100_cloud_sessions`), whose routes the open server alone
+/// mounts, and the recorded workspace circuit-breaker states
 /// (`20261123000100_workspace_breaker_states`), which the dispatch gate
 /// writes beside the spend ledger and no hosted path reads or writes yet. The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 41] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
     "agents",
     "runtimes",
     "operations",
@@ -255,6 +257,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 41] = [
     "account_limit_device_status",
     "account_limit_latest_bindings",
     "account_standings",
+    "cloud_sessions",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -4966,7 +4969,15 @@ impl DefaultServerDependencies {
             } else {
                 format!("sqlite:{}", config.database_path)
             };
-            Arc::new(Database::open(&db_url, &Default::default()).await?)
+            // HHP-M1: opening the database, its migrations included, is timed
+            // as the `migration` job (logged when over 1 s).
+            Arc::new(
+                ah_hub_metrics::time_job(
+                    ah_hub_metrics::Job::Migration,
+                    Database::open(&db_url, &Default::default()),
+                )
+                .await?,
+            )
         };
         if real_hosted {
             let names = config
@@ -5222,11 +5233,13 @@ impl DefaultServerDependencies {
         }
 
         // Create AHR event writer registry if recordings directory is configured
+        // The hub keeps a writer open per active session: its cap follows
+        // its open-file limit rather than the daemon's 64 (HHP-M5, I5).
         let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
-            Arc::new(AhrEventWriterRegistry::new(
-                recordings_dir.clone(),
-                config.event_storage_policy,
-            ))
+            Arc::new(
+                AhrEventWriterRegistry::new(recordings_dir.clone(), config.event_storage_policy)
+                    .with_max_cached_writers(crate::ahr_events::writer_cap_for_this_process()),
+            )
         });
 
         let session_store = match (real_hosted, ahr_event_writers.as_ref()) {
@@ -6199,7 +6212,7 @@ impl DefaultServerDependencies {
             // presence-poll step.  The `ah server start` wiring swaps
             // this for a real Tart-backed launcher.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -6212,6 +6225,9 @@ impl DefaultServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
+            capability_registry: std::sync::Arc::new(
+                ah_rest_api_contract::CapabilityRegistry::default(),
+            ),
         };
 
         // Best-effort: pick up adapter manifests from

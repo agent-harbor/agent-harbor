@@ -1900,16 +1900,32 @@
       # Portable ah CLI binary for non-Nix Linux systems
       # Uses the musl static build for maximum portability - no glibc version dependencies.
       # The binary is fully self-contained with libseccomp statically linked.
-      ah-portable = pkgs.runCommand "ah-portable" { } ''
-        mkdir -p $out/bin
-        # Use the musl static build - fully self-contained, no external dependencies
-        cp ${ah-musl}/bin/ah $out/bin/ah
-      '';
+      #
+      # Stripped (BPP-M2p size follow-up, specs/Packaging.md § 2. Native
+      # Packages via nfpm): every package that ships this `ah` (the nFPM
+      # packages, the Electron app's resources/cli/, the portable tarball)
+      # carried its symbol table, 26 MB of v0.6.17's 251 MB, which nothing
+      # reads at run time; the release profile writes no DWARF, so the symbol
+      # table is all a strip removes. Panic backtraces then show addresses
+      # only. The unstripped binary of the same source stays buildable as
+      # `ah-musl` / `ah-musl-release`. scripts/check_nfpm_packages.py
+      # --stripped-ah refuses a release package whose `ah` has a symbol table.
+      stripPortableAh =
+        name: ah:
+        pkgs.runCommand name { } ''
+          mkdir -p $out/bin
+          cp ${ah}/bin/ah $out/bin/ah
+          chmod +w $out/bin/ah
+          ${pkgs.stdenv.cc.bintools.bintools}/bin/strip --strip-all $out/bin/ah
+          chmod -w $out/bin/ah
+        '';
 
-      ah-portable-release = pkgs.runCommand "ah-portable-release" { } ''
-        mkdir -p $out/bin
-        cp ${withReleaseChannel (releaseOutputName "ah-portable-release") ah-musl}/bin/ah $out/bin/ah
-      '';
+      # Use the musl static build - fully self-contained, no external dependencies
+      ah-portable = stripPortableAh "ah-portable" ah-musl;
+
+      ah-portable-release = stripPortableAh "ah-portable-release" (
+        withReleaseChannel (releaseOutputName "ah-portable-release") ah-musl
+      );
 
       # Portable ah-fs-snapshots-daemon binary for non-Nix Linux systems
       # Uses the musl static build for maximum portability - no glibc version dependencies.
