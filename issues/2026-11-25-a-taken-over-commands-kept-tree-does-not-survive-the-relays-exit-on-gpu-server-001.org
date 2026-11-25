@@ -1,0 +1,125 @@
+#+TITLE: A taken-over command's kept tree does not survive the relay's exit: four tests assert the command keeps running and find it already gone, identically on =origin/agents=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =263f9bd0f8= (origin/agents) and the same tree with the detach exit-code change; host gpu-server-001 (NixOS, Linux 6.18.55)
+  :area: crates/ah-command-relay/tests/relay.rs, crates/ah-cli/tests/live_anti_halting_record.rs, crates/ah-command-relay/src/keeper.rs
+  :END:
+
+* Observed
+
+  Four tests assert that a command Agent Harbor took over is *still running*
+  once the agent's call has been released. All four find it gone:
+
+  | test                                                           | file:line                       |
+  |----------------------------------------------------------------+---------------------------------|
+  | =test_a_takeover_releases_the_waiting_parent_with_the_block=    | =relay.rs:780=                  |
+  | =test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal= | =relay.rs:920=                |
+  | =test_a_goose_shaped_call_without_a_terminal_is_released_by_the_takeover= | =relay.rs:1485=      |
+  | =test_an_opencode_shell_call_is_released_by_the_takeover=       | =live_anti_halting_record.rs:2364= |
+
+  The first three fail on =assert!(!gone(command_pid), "the command keeps
+  running")=; the fourth on "the taken-over command keeps running after the call
+  returned".
+
+  *These are not timeouts.* Run one at a time, each fails in *1.1-2.2 seconds*:
+
+  #+begin_example
+  Summary [   1.099s] 1 test run: 0 passed, 1 failed, 19 skipped
+  Summary [   2.182s] 1 test run: 0 passed, 1 failed, 19 skipped
+  Summary [   1.866s] 1 test run: 0 passed, 1 failed, 19 skipped
+  #+end_example
+
+  The transport's own handshake *succeeds* every time. From the relay log of a
+  failing run on =origin/agents=:
+
+  #+begin_example
+  {"event":"interpose","role":"relay","detail":"stdin Fifo, stdout File, stderr File","pid":1466107}
+  {"event":"started","role":"keeper","detail":"command 1466112","pid":1466110}
+  {"event":"detached","role":"keeper","detail":"Pipes { stdin: true, outputs: 1 }","pid":1466110}
+  {"event":"released","role":"relay","detail":"block written: 94 of 94 bytes; exit 130","pid":1466107}
+  {"event":"committed","role":"keeper","detail":"relay released: true","pid":1466110}
+  #+end_example
+
+  So the command is interposed on, the keeper starts it, the keeper detaches it
+  (new session, own descriptors), the relay writes the block and exits with the
+  synthetic status, and the keeper confirms the release -- and by the time the
+  test looks, the command is gone.
+
+** Not caused by the detach exit-code change
+
+  Found while landing the change that moves the detach status from =130= to
+  =119=. It is not the cause. Each of the three relay tests was run alone
+  against both trees, with only =crates/ah-command-relay/tests/relay.rs=
+  swapped:
+
+  | test             | this branch (exit 119)         | =origin/agents= (exit 130)     |
+  |------------------+--------------------------------+--------------------------------|
+  | releases_parent  | FAIL =relay.rs:780=            | FAIL =relay.rs:780=            |
+  | terminal_handover | FAIL =relay.rs:920=           | FAIL =relay.rs:920=            |
+  | goose_shape      | FAIL =relay.rs:1485=           | FAIL =relay.rs:1485=           |
+
+  Same assertion, same line, same message, both trees. The assertions *before*
+  the survival check pass in both: the agent's direct child exits normally with
+  the expected status, and the block's text lands byte-for-byte where expected.
+
+* Expected
+
+  The takeover's entire premise is that the command outlives the call. The spec
+  says so in § "Cleanup Safety Guarantees" item 2
+  (=specs/Agent-Anti-Halting.md=): because =auto_background= returns a
+  synthetic exit code, the harness believes the command finished and will never
+  clean it up, so *Agent Harbor becomes the sole owner of the taken-over process
+  tree* and must terminate it at session end. A tree that dies at the moment of
+  detachment makes =ah agent pty-snapshot=, =send-keys=, =kill= and
+  =list-background= address nothing, and the =[AH-ANTI-HALT]= block tells the
+  model to drive a process that no longer exists.
+
+* Evidence
+
+  - The four assertions above, each run in isolation (one test name per
+    =cargo nextest= invocation; a multi-name filter string matches nothing and
+    still exits 0).
+  - Relay logs of failing runs, quoted above: the handshake completes in full.
+  - =crates/ah-command-relay/tests/relay.rs= line 780 and its siblings also
+    assert =session(command_pid) == command_pid= and
+    =process_group(command_pid) != relay=, i.e. the kept tree is expected to
+    have left the agent's session and group -- which the keeper's =detached=
+    event says it did.
+  - Four packages' takeover tests pass on the same host in the same hours
+    (=ah-background-proc= 126/126, =llm-api-proxy= 17/17,
+    =ah-command-trace-server= 1/1, =ah-agents= 3/3, the last including
+    =test_the_relay_transport_detaches_a_blocked_command_and_the_manager_drives_it=,
+    which drives the real transport and *does* see its tree). So the failure is
+    narrower than "the transport is broken".
+
+* Open question: is this the host?
+
+  Only measured on gpu-server-001. Deliberately not claimed as
+  platform-independent. Two hypotheses, neither tested:
+
+  1. *Something on the host reaps the orphaned session.* The kept tree is left
+     as a session leader with no controlling terminal and no living parent of
+     the agent's. A =systemd-logind= session scope being cleaned up, or a
+     cgroup teardown, would do this and would be invisible to the relay.
+  2. *Cross-session interference.* Several Agent Harbor daemons from other
+     workspaces run on this host (=ah-fs-snapshots-daemon=,
+     =agentharborfs-fuse-host=, from at least six checkouts). A concurrent
+     session's =BackgroundProcessManager::terminate_all()= or an
+     =ah-proc-contain= cleanup that addresses a process *group* could kill a
+     tree it does not own.
+
+  The cheap discriminator is to run one of these tests on a quiet host, and, if
+  it passes there, to capture what signal the command receives here
+  (=strace=/=bpftrace= on the kept pid, or an exit-reason probe in the test).
+
+* Related
+
+  - =issues/2026-11-24-the-anti-halt-takeovers-synthetic-exit-130-is-a-sigint-death-so-a-driver-retries-the-detached-command.org=
+    -- the change during which this was found. The two are independent: that
+    one is about the status a *released* call reports, this one about whether
+    the detached command is still there afterwards.
+  - =specs/Agent-Anti-Halting.md= § "The transport: =ah-command-relay=" and
+    § "Cleanup Safety Guarantees".
