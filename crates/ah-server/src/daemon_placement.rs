@@ -212,16 +212,17 @@ mod tests {
         move |name| values.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
     }
 
-    /// The default is the daemon's 2 GiB ceiling on a large host; the unit's
-    /// limit is a quarter above it, and the daemon is told the cap in bytes.
+    /// The daemon's default is a quarter of the host between 4 GiB and 8 GiB;
+    /// the unit's limit is a quarter above it, and the daemon is told the cap
+    /// in bytes.
     #[test]
     fn the_unit_limit_is_a_quarter_above_the_daemons_cap() {
         let limit = MemoryLimit::resolve(lookup(&[]), Some(64 * GIB));
-        assert_eq!(limit.cap, Some(2 * GIB));
+        assert_eq!(limit.cap, Some(8 * GIB));
         assert_eq!(
             limit.properties(),
             [
-                format!("MemoryMax={}", 2 * GIB + GIB / 2),
+                format!("MemoryMax={}", 10 * GIB),
                 "MemorySwapMax=0".to_string()
             ]
         );
@@ -229,9 +230,12 @@ mod tests {
             limit.guard_value(),
             Some((
                 OsString::from("AH_MEMORY_CAP_DAEMON"),
-                OsString::from((2 * GIB).to_string())
+                OsString::from((8 * GIB).to_string())
             ))
         );
+        // A small host still gives the daemon its 4 GiB floor.
+        let small = MemoryLimit::resolve(lookup(&[]), Some(8 * GIB));
+        assert_eq!(small.cap, Some(4 * GIB));
     }
 
     /// A percentage is taken of the spawner's memory, not of the unit's.
