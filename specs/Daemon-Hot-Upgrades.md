@@ -1725,8 +1725,13 @@ Recommended layout:
   bin/llm-api-proxy
   share/agent-harbor/ah-lib
 /var/lib/agent-harbor/current -> versions/<version>
+/var/lib/agent-harbor/users/<uid>/           # one user's live references and pins
 /usr/bin/ah                                  # stable launcher
 ```
+
+<!-- The users/<uid>/ line (S5), approved by Zahary Karadjov, 2026-11-25
+(bpp-answers-2026-11-25.md Part 12, AS3); not implemented until BPP-M2q. The
+rules are Packaging.md § Store access by other users. -->
 
 For systemd-managed per-user daemon installs, package a user `.socket` and
 `.service` pair. Use socket activation for `control_sock`, `task_manager_sock`,

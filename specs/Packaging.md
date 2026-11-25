@@ -1570,14 +1570,14 @@ responsibility of the package integration.
 
 ### Canonical Locations
 
-| Channel                  | Package source                                       | Activation store                                                                                                                                                                             | Current launcher                                          |
-| ------------------------ | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| Nix profile/home-manager | `/nix/store/<hash>-...` via profile symlinks         | Nix store path plus explicit runner GC root                                                                                                                                                  | Profile `bin/ah`                                          |
-| Linux native packages    | `/usr/lib/agent-harbor/pkg/<version>/`               | `/var/lib/agent-harbor/versions/<version>/`                                                                                                                                                  | `/usr/bin/ah` launcher                                    |
-| Portable tarball         | User-owned side-by-side extracted tarball directory  | Same external immutable directory; Agent Harbor records live references but does not delete it                                                                                               | Stable `ah` launcher resolving activation-store `current` |
-| macOS DMG/cask           | `/Applications/Agent Harbor.app/Contents/Resources/` | `~/Library/Application Support/Agent Harbor/versions/<version>/` for user daemons/runners; `/Library/Application Support/Agent Harbor/privileged/versions/<version>/` for privileged helpers | `/usr/local/bin/ah` launcher                              |
-| Homebrew formula         | `$(brew --cellar)/agent-harbor/<version>/`           | `$(brew --prefix)/var/agent-harbor/versions/<version>/` unless running directly from a pinned keg                                                                                            | Homebrew `bin/ah` wrapper                                 |
-| Windows MSI              | `<install dir>\\resources\\`                         | `%ProgramData%\\Agent Harbor\\versions\\<version>\\` for per-machine installs or `%LOCALAPPDATA%\\Agent Harbor\\versions\\<version>\\` for per-user installs                                 | Stable `ah.exe` launcher                                  |
+| Channel                  | Package source                                       | Activation store                                                                                                                                                                                               | Current launcher                                          |
+| ------------------------ | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| Nix profile/home-manager | `/nix/store/<hash>-...` via profile symlinks         | Nix store path plus explicit runner GC root                                                                                                                                                                    | Profile `bin/ah`                                          |
+| Linux native packages    | `/usr/lib/agent-harbor/pkg/<version>/`               | `/var/lib/agent-harbor/versions/<version>/`, written by root; each other user's live references and pins in `/var/lib/agent-harbor/users/<uid>/` ([Store access by other users](#store-access-by-other-users)) | `/usr/bin/ah` launcher                                    |
+| Portable tarball         | User-owned side-by-side extracted tarball directory  | Same external immutable directory; Agent Harbor records live references but does not delete it                                                                                                                 | Stable `ah` launcher resolving activation-store `current` |
+| macOS DMG/cask           | `/Applications/Agent Harbor.app/Contents/Resources/` | `~/Library/Application Support/Agent Harbor/versions/<version>/` for user daemons/runners; `/Library/Application Support/Agent Harbor/privileged/versions/<version>/` for privileged helpers                   | `/usr/local/bin/ah` launcher                              |
+| Homebrew formula         | `$(brew --cellar)/agent-harbor/<version>/`           | `$(brew --prefix)/var/agent-harbor/versions/<version>/` unless running directly from a pinned keg                                                                                                              | Homebrew `bin/ah` wrapper                                 |
+| Windows MSI              | `<install dir>\\resources\\`                         | `%ProgramData%\\Agent Harbor\\versions\\<version>\\` for per-machine installs or `%LOCALAPPDATA%\\Agent Harbor\\versions\\<version>\\` for per-user installs                                                   | Stable `ah.exe` launcher                                  |
 
 The activation store contains every file a runner may need after the
 package source changes: `ah`, `llm-api-proxy`, bundled agent helpers, `ah-lib`,
@@ -1593,6 +1593,58 @@ installed-version activation channel either: it creates no side-by-side root,
 and its processes run from the image's own mount
 ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) facts A1, A2 and A9). A Linux
 install without a package manager uses the portable tarball row.
+
+#### Store access by other users
+
+☐ Approved, not implemented (BPP-M2q). Approved by Zahary Karadjov,
+2026-11-25 (bpp-answers-2026-11-25.md Part 12, AS1 to AS3 and AS7).
+
+A store that a package's root script creates, such as the Linux native
+packages' `/var/lib/agent-harbor`, is used by every local user, while only
+root writes its versions, its current pointer and its own `live-references/`
+and `terminal-releases/`.
+
+- **Reads.** Opening an existing store creates nothing. Reading it (the
+  current pointer, version roots, live references) takes the store's gate,
+  `.activation-mutation.lock`, as a shared lock on a read-only handle, so
+  reads still exclude writers. The package creates the gate (mode 0644) and
+  every directory; a process that does not own the store and finds either
+  missing fails, naming the store.
+- **Scope.** A process that can write the store root uses the store's own
+  directories. Any other process records its live references, its
+  session-obligation pins and their terminal-release fences in
+  `users/<uid>/` of the store (mode 0700, owned by that uid; its own
+  `.activation-mutation.lock`, `live-references/` and `terminal-releases/`),
+  and nowhere else. It refuses a `users/<uid>/` that is not a directory owned
+  by its uid, naming the path and the fix.
+- **Locks.** Adding a reference or pin holds the store's gate shared, then the
+  user's gate exclusive, in that order. Removing one, or a terminal release,
+  holds the user's gate only. Staging, activation and cleanup hold the
+  store's gate exclusive. A root writer waits for it at most 120 seconds
+  (configurable), then fails and names each holder (PID, user, command); a
+  failed activation leaves the current pointer unchanged.
+- **The package's part.** The package creates `users/` (mode 1733, owned by
+  root: a user can create an entry but cannot list or remove another's) and,
+  at each install and upgrade, `users/<uid>/` for every existing account in
+  `UID_MIN..UID_MAX` of `/etc/login.defs`.
+- **Cleanup.** Besides the store's own references, cleanup counts as a
+  blocker every reference in every `users/<uid>/live-references/` and every
+  running process whose executable or a mapped file is under the version
+  (`/proc/<pid>/exe`, `/proc/<pid>/maps`). It opens user files without
+  following links and without blocking, accepts only regular files of
+  bounded size, never writes, renames or removes anything under `users/`,
+  and never acts on a GC root that a user reference names. A user directory
+  that it cannot read or parse, or whose owner is not the uid it is named
+  after, blocks cleanup of every version and is reported, as are the
+  references of a uid with no account.
+
+The store's own directories stay root-only, so no user can change what root
+reads or deletes, and users never share a writable directory or a lock. A
+user can delay root's activation or cleanup by holding the gate, at most
+for the bounded wait, and can keep a version installed by referencing it, as
+a process running from it does. <!-- AS1 (B2) and AS2, decided by Zahary
+Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md Part 12); the design and the
+rejected options A, B and C are in bpp-activation-store-question.md. -->
 
 ### Activation Procedure
 
@@ -1674,14 +1726,18 @@ state, and remove package pins or delayed-delete records for Agent Harbor files.
 It must not silently remove arbitrary user workspaces, project directories, or
 portable roots outside the paths explicitly named by the operator.
 
-| Channel                  | Normal cleanup and probes                                                                                                                                                                                                        | Final uninstall                                                                                                                                                                                                                                 | Forced destructive uninstall                                                                                                                                                                                                                                                            |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Nix profile/home-manager | Probe external immutable `/nix/store` roots with `cleanup-installed-version --storage-mode external-immutable`; remove Agent Harbor-created daemon or runner GC roots only after no live references use them.                    | Remove Home Manager/profile activation wiring, shell integration, user service metadata, and Agent Harbor activation metadata that has no live references; leave referenced store paths pinned until the references drain.                      | Stop the user service, terminate Agent Harbor daemons/runners after explicit confirmation, remove Agent Harbor activation metadata and indirect GC roots, then allow normal Nix garbage collection to collect unreferenced store paths.                                                 |
-| Linux native packages    | Delete old managed `/var/lib/agent-harbor/versions/<version>/` directories only when they are non-current, older than retention, and unreferenced; probe package source directories before package purge removes them.           | Remove `/usr/bin/ah` launcher, package source under `/usr/lib/agent-harbor/pkg/<version>/`, service metadata, completions, and desktop files; preserve activation-store versions with live references and report blockers.                      | Stop systemd/user services and privileged helpers, terminate Agent Harbor daemons/runners/mount hosts if requested, unmount AgentHarborFS mounts, remove `/var/lib/agent-harbor` activation versions and live-reference metadata, and purge Agent Harbor package/service files.         |
-| Portable tarball         | Probe side-by-side extracted tarball roots; never delete user-owned extraction directories from normal cleanup.                                                                                                                  | Remove stable launchers, shell integration, current pointers, and activation metadata that is not live; leave extracted tarball directories for the user to delete.                                                                             | Stop Agent Harbor processes, remove activation-store state and stable launchers, and delete extracted tarball roots only when the operator explicitly supplies those paths.                                                                                                             |
-| macOS DMG/cask           | Delete old user activation-store versions and privileged helper versions only when unreferenced; probe moved-aside app bundles before deferred cleanup.                                                                          | Remove the app bundle, stable CLI launcher, LaunchAgent, LaunchDaemon plist, desktop/LaunchServices integration, and unreferenced user or privileged activation payloads; app drag-to-trash alone is not final uninstall of privileged helpers. | Boot out LaunchAgent/LaunchDaemon jobs, terminate Agent Harbor daemons/runners, unmount AgentHarborFS/FSKit mounts, remove user and privileged activation stores, remove moved-aside bundles, and remove Agent Harbor plists/log directories after explicit administrator confirmation. |
-| Homebrew formula         | Probe old Cellar kegs as external immutable roots or delete Homebrew-managed activation-store copies only when unreferenced; Homebrew cleanup must not remove a keg still pinned by a live runner.                               | Remove formula/cask wrappers, completions, service files, and unreferenced activation-store versions; leave pinned kegs or activation payloads until live references drain.                                                                     | Stop Homebrew services, terminate Agent Harbor processes after confirmation, remove Agent Harbor activation state, remove AH-created pins, and allow `brew cleanup` or explicit keg deletion to remove unreferenced package roots.                                                      |
-| Windows MSI              | Delete old `%ProgramData%\Agent Harbor\versions\<version>\` or `%LOCALAPPDATA%\Agent Harbor\versions\<version>\` directories only when unreferenced; for locked files, schedule delayed deletion only after references are gone. | Remove stable `ah.exe` launchers, Start Menu and PATH integration, services, installer registry entries, and unreferenced activation versions; preserve locked or live-referenced EXE, DLL, model, and shim payloads.                           | Stop Windows services, terminate Agent Harbor daemons/runners, unmount WinFsp mounts, remove ProgramData/LocalAppData activation stores, remove registry/PATH integration, and schedule `MoveFileEx` delayed deletion for remaining locked Agent Harbor files.                          |
+| Channel                  | Normal cleanup and probes                                                                                                                                                                                                                                                                                                                                          | Final uninstall                                                                                                                                                                                                                                 | Forced destructive uninstall                                                                                                                                                                                                                                                                                          |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Nix profile/home-manager | Probe external immutable `/nix/store` roots with `cleanup-installed-version --storage-mode external-immutable`; remove Agent Harbor-created daemon or runner GC roots only after no live references use them.                                                                                                                                                      | Remove Home Manager/profile activation wiring, shell integration, user service metadata, and Agent Harbor activation metadata that has no live references; leave referenced store paths pinned until the references drain.                      | Stop the user service, terminate Agent Harbor daemons/runners after explicit confirmation, remove Agent Harbor activation metadata and indirect GC roots, then allow normal Nix garbage collection to collect unreferenced store paths.                                                                               |
+| Linux native packages    | Delete old managed `/var/lib/agent-harbor/versions/<version>/` directories only when they are non-current, older than retention, and unreferenced: no reference in `live-references/` or in any `users/<uid>/live-references/`, and no running process executing or mapping a file under them; probe package source directories before package purge removes them. | Remove `/usr/bin/ah` launcher, package source under `/usr/lib/agent-harbor/pkg/<version>/`, service metadata, completions, and desktop files; preserve activation-store versions with live references and report blockers.                      | Stop systemd/user services and privileged helpers, terminate Agent Harbor daemons/runners/mount hosts if requested, unmount AgentHarborFS mounts, remove `/var/lib/agent-harbor` activation versions and live-reference metadata, every user's `users/<uid>/` included, and purge Agent Harbor package/service files. |
+| Portable tarball         | Probe side-by-side extracted tarball roots; never delete user-owned extraction directories from normal cleanup.                                                                                                                                                                                                                                                    | Remove stable launchers, shell integration, current pointers, and activation metadata that is not live; leave extracted tarball directories for the user to delete.                                                                             | Stop Agent Harbor processes, remove activation-store state and stable launchers, and delete extracted tarball roots only when the operator explicitly supplies those paths.                                                                                                                                           |
+| macOS DMG/cask           | Delete old user activation-store versions and privileged helper versions only when unreferenced; probe moved-aside app bundles before deferred cleanup.                                                                                                                                                                                                            | Remove the app bundle, stable CLI launcher, LaunchAgent, LaunchDaemon plist, desktop/LaunchServices integration, and unreferenced user or privileged activation payloads; app drag-to-trash alone is not final uninstall of privileged helpers. | Boot out LaunchAgent/LaunchDaemon jobs, terminate Agent Harbor daemons/runners, unmount AgentHarborFS/FSKit mounts, remove user and privileged activation stores, remove moved-aside bundles, and remove Agent Harbor plists/log directories after explicit administrator confirmation.                               |
+| Homebrew formula         | Probe old Cellar kegs as external immutable roots or delete Homebrew-managed activation-store copies only when unreferenced; Homebrew cleanup must not remove a keg still pinned by a live runner.                                                                                                                                                                 | Remove formula/cask wrappers, completions, service files, and unreferenced activation-store versions; leave pinned kegs or activation payloads until live references drain.                                                                     | Stop Homebrew services, terminate Agent Harbor processes after confirmation, remove Agent Harbor activation state, remove AH-created pins, and allow `brew cleanup` or explicit keg deletion to remove unreferenced package roots.                                                                                    |
+| Windows MSI              | Delete old `%ProgramData%\Agent Harbor\versions\<version>\` or `%LOCALAPPDATA%\Agent Harbor\versions\<version>\` directories only when unreferenced; for locked files, schedule delayed deletion only after references are gone.                                                                                                                                   | Remove stable `ah.exe` launchers, Start Menu and PATH integration, services, installer registry entries, and unreferenced activation versions; preserve locked or live-referenced EXE, DLL, model, and shim payloads.                           | Stop Windows services, terminate Agent Harbor daemons/runners, unmount WinFsp mounts, remove ProgramData/LocalAppData activation stores, remove registry/PATH integration, and schedule `MoveFileEx` delayed deletion for remaining locked Agent Harbor files.                                                        |
+
+<!-- S3b (the Linux native packages row's cleanup and forced-uninstall cells),
+approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md Part 12,
+AS3); not implemented until BPP-M2q. -->
 
 ### Package Script Rules
 
@@ -2238,7 +2294,13 @@ For native packages, `/usr/bin/ah` is a small launcher or wrapper. It resolves
 the active payload in `/var/lib/agent-harbor/current` and then
 execs `versions/<version>/bin/ah`. Package post-install hooks are responsible
 for activating the newly installed payload into `/var/lib/agent-harbor/versions`
-before invoking `ah server activate-installed-version`.
+before invoking `ah server activate-installed-version`. The store is
+root's; every other user's processes read it and record their live
+references and pins under `/var/lib/agent-harbor/users/<uid>/`
+([Store access by other users](#store-access-by-other-users)).
+
+<!-- S3, approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md
+Part 12, AS3); not implemented until BPP-M2q. -->
 
 The `ah-fs-snapshots-daemon` systemd units are a socket-activated pair: the
 `.socket` unit owns the machine-wide `/run/agentharborfsd/ah-fs-snapshots-daemon`
