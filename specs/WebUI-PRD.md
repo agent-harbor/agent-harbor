@@ -112,7 +112,13 @@ switch confirmation states, labelled as such
 ([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)); and the fleet
 summary's Token burn details: the API-rate equivalent per model and in total,
 the savings, and the subscription spend where there is room
-([Fleet-Summary.md → The tree of details](Fleet-Balance/Fleet-Summary.md#the-tree-of-details)).
+([Fleet-Summary.md → The tree of details](Fleet-Balance/Fleet-Summary.md#the-tree-of-details));
+and the budget approval card's details: the paused window's spend as the real
+cost (subscription-equivalent; the budget does not carry it yet, and the card
+says so) and the labelled API-equivalent cost, with a refused top-up's dollar
+detail labelled as API-equivalent dollars
+([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md), operator decision
+2026-11-25).
 The operator approved the status-row cost features in the WebUI on 2026-11-12
 and the compact cost chip on 2026-11-14, as exceptions to the earlier wording;
 under the amended requirement they are its applications.

@@ -117,6 +117,19 @@ describe('StatusRowChips', () => {
     expect(cost.getAttribute('aria-controls')).toBe(popup.id);
     expect(screen.getByTestId('cost-popup-figure-real').textContent).toContain('~$0.41');
     expect(screen.getByTestId('cost-popup-figure-api-equivalent').textContent).toContain('$0.61');
+    // WUI-AREQ1: the real figure is the subscription-equivalent one, the other is
+    // labelled as an API-rate equivalent, each name with its tooltip.
+    const name = (figure: string) =>
+      screen.getByTestId(`cost-popup-figure-${figure}`).querySelector('span[title]');
+    expect(name('real')?.textContent).toBe('Real cost');
+    expect(name('real')?.getAttribute('title')).toMatch(/^Subscription-equivalent: /);
+    expect(name('api-equivalent')?.textContent).toBe('API-equivalent cost');
+    expect(name('api-equivalent')?.getAttribute('title')).toMatch(/^API-rate equivalent: /);
+    expect(screen.getByTestId('cost-popup-figure-real').textContent).toContain(
+      'subscription: share of the plan price (2 requests)',
+    );
+    // The savings, labelled as savings.
+    expect(screen.getByTestId('cost-popup-savings').textContent).toBe('Saved vs API rates~$0.20');
     expect(screen.getByTestId('cost-popup-rate').textContent).toContain('~$1.80/h');
     expect(screen.getByTestId('cost-popup-sparkline').getAttribute('role')).toBe('img');
     // The popup itself takes the focus: no ring on its first setting.

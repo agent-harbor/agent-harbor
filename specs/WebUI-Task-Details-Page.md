@@ -1313,6 +1313,14 @@ indicators in the middle" / "No, I meant that they should be dropped".
     sub-agent may use a different model than the main session ("When I click
     on the money spent, the shown dialog will still show me the spend of
     sub-agents per model since sub-agents may use a different model").
+    Money in it follows [WUI-AREQ1](WebUI-PRD.md#wui-areq1): the session's
+    cost is the **Real cost** (subscription-equivalent dollars, the
+    subscription requests' share of the plan price), with the
+    **API-equivalent cost** labelled under it and, when the two differ,
+    **Saved vs API rates** (or **Cost more than API rates**). The per-model
+    table is headed **By model, with the sub-agents (API-equivalent)**: its
+    dollars are API-rate equivalents, and the heading's tooltip says so in the
+    cost popup's words.
   - **The context pie** is the context indicator drawn as a small pie whose
     figure is only in its tooltip ([WPAR-AREQ2](WebUI-PRD.md#wpar-areq2)).
     Clicking it opens the context breakdown popup.

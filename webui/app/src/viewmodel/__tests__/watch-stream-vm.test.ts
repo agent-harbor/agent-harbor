@@ -322,7 +322,7 @@ describe('a card stream (WDASH-AREQ1: open while visible, closed when hidden or 
   });
 });
 
-describe('the compact cost chip (WUI-AREQ1 exception, WebUI-PRD.md § Where the figures come from)', () => {
+describe('the compact cost chip (WUI-AREQ1: the cost in subscription-equivalent dollars, WebUI-PRD.md § Where the figures come from)', () => {
   it('shows the real figure with ~ when the card says it is approximate, by default', () => {
     expect(compactCostChip(COST, true)).toEqual({
       text: '~$0.41',
