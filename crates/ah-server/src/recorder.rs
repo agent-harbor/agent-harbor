@@ -108,6 +108,11 @@ pub struct RecordingAggregator {
     /// (what `/pty` and `/terminal` stream). See
     /// [`Self::with_prompt_subscriber_controller`].
     prompt_controller: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
+    /// The host's one native-watch hub (`specs/AHR-Event-Fusion.md`
+    /// § "Discovery wakeups through the daemon"), started by the first
+    /// `RegisterNativeWatchSubscriber` connection and shared by every clone.
+    native_watch_hub:
+        Arc<std::sync::OnceLock<ah_agents::session_watchers::native_watch_hub::NativeWatchHub>>,
     /// Self-Hosted-Fleet M20: told of every session that registers here and
     /// of every event it writes, so the session is registered with and
     /// streamed to every connected server ([`crate::direct_upstream`]). It
@@ -383,6 +388,7 @@ impl RecordingAggregator {
                 supervised_ends: Mutex::new(SupervisedEnds::default()),
             }),
             prompt_controller: None,
+            native_watch_hub: Arc::default(),
             direct_upstream: None,
             reconnect_window: ReconnectWindow::default(),
             session_observers: Vec::new(),
@@ -708,6 +714,15 @@ impl RecordingAggregator {
                     );
                 };
                 return controller.serve_prompt_subscriber(stream, session_id).await;
+            }
+            TaskManagerMessage::RegisterNativeWatchSubscriber(payload) => {
+                use ah_agents::session_watchers::native_watch_hub::{
+                    NativeWatchHub, serve_native_watch_subscriber,
+                };
+                let hub = self.native_watch_hub.get_or_init(NativeWatchHub::spawn).clone();
+                return serve_native_watch_subscriber(&hub, stream, &payload)
+                    .await
+                    .context("serving a native-watch subscriber");
             }
             TaskManagerMessage::RegisterRecorderControl(payload) => {
                 let session_socket = payload.session_socket_path();
@@ -2045,6 +2060,9 @@ impl RecordingAggregator {
             // its followers only.
             | TaskManagerMessage::SessionControlAckRequest(_)
             | TaskManagerMessage::SessionControlAck(_)
+            | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
+            | TaskManagerMessage::NativeWatchVerdict(_)
+            | TaskManagerMessage::NativeFilesChanged(_)
             | TaskManagerMessage::ScreenBacklogRequest(_) => {
                 debug!(
                     session_id = %session_id,
@@ -2547,6 +2565,9 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
         TaskManagerMessage::SessionControlAckRequest(_) => "SessionControlAckRequest",
         TaskManagerMessage::SessionControlAck(_) => "SessionControlAck",
+        TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
+        TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
+        TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
     }
 }
 
