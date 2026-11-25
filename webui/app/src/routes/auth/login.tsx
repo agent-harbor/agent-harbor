@@ -18,6 +18,7 @@
 import { Title } from '@solidjs/meta';
 import { useNavigate, useSearchParams } from '@solidjs/router';
 
+import { resyncAccountTheme } from '~/contexts/ThemeContext';
 import { resolvePostLoginTarget } from '~/lib/auth-redirect';
 import { AuthFormPageView } from '~/pages/auth/AuthFormPageView';
 import { createAuthFormPageVM } from '~/pages/auth/auth-form-page-vm';
@@ -37,7 +38,13 @@ export default function LoginRoute() {
   // redirect).
   const vm = createAuthFormPageVM(useAuthPageServices(), {
     kind: 'login',
-    navigate: (path, options) => navigate(resolvePostLoginTarget(path, getParam('next')), options),
+    // Signing in is a navigation inside the app, not a load: read the account's
+    // theme again, so the one chosen on another surface is shown (Themes.md
+    // THM-8b).
+    navigate: (path, options) => {
+      void resyncAccountTheme();
+      navigate(resolvePostLoginTarget(path, getParam('next')), options);
+    },
     getParam,
   });
   return (
