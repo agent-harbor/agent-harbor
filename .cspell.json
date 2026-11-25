@@ -3261,6 +3261,7 @@
     "textwrap",
     "tfile",
     "tftpl",
+    "tfvars",
     "Tgid",
     "theevilbit",
     "thinked",
