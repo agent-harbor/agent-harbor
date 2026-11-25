@@ -148,7 +148,7 @@
   margin-inline: -8px;
   padding-inline: 8px;
   border-radius: 8px;
-  transition: background-color var(--af-d-fade) ease-out;
+  transition: background-color var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af:hover:not(:has(.af:hover)) {
@@ -308,11 +308,11 @@
   border-radius: 6px;
   color: var(--af-work-icon);
   opacity: 0;
-  transition: opacity var(--af-d-fade) ease-out;
+  transition: opacity var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af-disclosure.af-d-disclosure svg {
-  transition: transform var(--af-d-fade) ease-out;
+  transition: transform var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af-disclosure.af-d-disclosure[aria-expanded='true'] svg {
@@ -345,13 +345,6 @@
 
 .af-disclosure.af-d-disclosure[aria-expanded='true'] {
   color: var(--text-secondary);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-disclosure.af-d-disclosure,
-  .af-disclosure.af-d-disclosure svg {
-    transition: none;
-  }
 }
 
 /*
@@ -781,7 +774,7 @@
   font-size: 13px;
   color: var(--af-work-fg);
   cursor: pointer;
-  transition: color var(--af-d-fade) ease-out;
+  transition: color var(--af-d-fade) var(--motion-ease-out);
 }
 
 /* The metadata ends at the text edge: the line's 6 px gap is part of the rail gap. */
@@ -862,7 +855,7 @@
 .af-dot[data-state='running'] {
   background: var(--status-active);
   box-shadow: 0 0 0 3px color-mix(in oklch, var(--status-active) 22%, transparent);
-  animation: af-pulse 1.4s ease-in-out infinite;
+  animation: af-pulse calc(var(--motion-duration-cycle) * 1.4) var(--motion-ease-standard) infinite;
 }
 
 .af-dot[data-state='group'] {
@@ -873,12 +866,6 @@
 @keyframes af-pulse {
   50% {
     opacity: 0.45;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-dot[data-state='running'] {
-    animation: none;
   }
 }
 
@@ -1196,12 +1183,6 @@ button.af-divider-label:hover {
 
 .af-line .af-detail {
   color: inherit;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-line {
-    transition: none;
-  }
 }
 
 /* Output under a line (FST-B-24): one code block, its gutter at rest and open. */
@@ -1545,7 +1526,7 @@ button.af-divider-label:hover {
 }
 
 .af-exec-chevron {
-  transition: transform var(--af-d-fade) ease-out;
+  transition: transform var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af-exec-expand[aria-expanded='true'] .af-exec-chevron {
@@ -1560,12 +1541,6 @@ button.af-divider-label:hover {
   margin: 2px 0 8px 9px;
   padding: 2px 0 4px 13px;
   border-left: 2px solid var(--af-guide);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-exec-chevron {
-    transition: none;
-  }
 }
 
 /* A plain command (production's CommandLine): one line, an ellipsis at the end. */
@@ -1643,7 +1618,7 @@ button.af-divider-label:hover {
   height: 6px;
   border-radius: 999px;
   background: var(--status-active);
-  animation: af-pulse 1.6s ease-in-out infinite;
+  animation: af-pulse calc(var(--motion-duration-cycle) * 1.6) var(--motion-ease-standard) infinite;
 }
 
 .af-running-stop {
@@ -1668,12 +1643,6 @@ button.af-divider-label:hover {
 @keyframes af-pulse {
   50% {
     opacity: 0.35;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-running-dot {
-    animation: none;
   }
 }
 

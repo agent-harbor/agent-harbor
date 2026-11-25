@@ -239,7 +239,7 @@ const SYNTAX_TEXT = [
 ];
 const LANES = Array.from({ length: 12 }, (_, i) => `--lane-${i + 1}`);
 /** The `:root` tokens that are layout, not colour: the same in every theme. */
-const NOT_THEMED = /^--(card-|content-|center-column-|window-)/;
+const NOT_THEMED = /^--(card-|content-|center-column-|window-|motion-)/;
 /** Derived tokens, one rule for every theme: the syntax colours are the command line's. */
 const DERIVED = /^--syntax-/;
 

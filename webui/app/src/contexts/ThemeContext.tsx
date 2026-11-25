@@ -16,7 +16,8 @@
  * (`themeBootScript`, entry-server.tsx), so there is no flash of the default;
  * this module keeps the choice in one signal for the hamburger menu's theme
  * list and the settings page, and `ThemeProvider` follows the OS while the
- * choice is `system`.
+ * choice is `system`. It also starts the motion setting (`ui.motion`,
+ * @agent-harbor/webui-shared/lib/motion), which marks the same root.
  */
 
 import { createSignal, onCleanup, onMount, type JSX } from 'solid-js';
@@ -29,6 +30,7 @@ import {
   type ThemeId,
   type ThemeSetting,
 } from '@agent-harbor/webui-shared/lib/themes';
+import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
 import { readThemeSetting, saveThemeSetting } from '@agent-harbor/webui-shared/lib/ui-settings';
 
 const [setting, setSettingSignal] = createSignal<ThemeSetting>(readThemeSetting());
@@ -84,9 +86,13 @@ function selection(): ThemeSetting {
 
 const STATE: ThemeState = { setting, selection, theme: shown, setSetting: setThemeSetting };
 
-/** Follows the OS's dark/light preference while the choice is `system`. */
+/**
+ * Follows the OS's dark/light preference while the choice is `system`, and
+ * its reduced-motion preference while `ui.motion` is `system`.
+ */
 export function ThemeProvider(props: { children: JSX.Element }) {
   onMount(() => {
+    onCleanup(startMotion());
     show(setting());
     const query = globalThis.matchMedia?.('(prefers-color-scheme: light)');
     if (!query) return;
