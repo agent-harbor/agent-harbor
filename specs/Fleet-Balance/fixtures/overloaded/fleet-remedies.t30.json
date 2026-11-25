@@ -3,29 +3,20 @@
     {
       "id": "rem_rent",
       "kind": "compute",
-      "action": "compute.rent",
+      "action": "compute.rent_managed",
       "pool": "any",
-      "summary": "Rent a managed executor (16 cores) for 4 h",
+      "summary": "Get more throughput by renting a managed executor (16 cores) for 4 h",
       "runs_inline": false,
       "href": "/portal/executors"
     },
     {
       "id": "rem_enroll",
       "kind": "compute",
-      "action": "compute.enroll",
+      "action": "compute.enroll_owned",
       "pool": "any",
-      "summary": "Enroll the idle workstation ws-02",
+      "summary": "Get more throughput by enrolling the idle workstation ws-02",
       "runs_inline": false,
       "href": "/portal/executors"
-    },
-    {
-      "id": "rem_release",
-      "kind": "release",
-      "action": "release.quota",
-      "pool": "any",
-      "summary": "Queue ready work onto team-pool-b before its quota resets",
-      "runs_inline": false,
-      "href": "/"
     }
   ]
 }

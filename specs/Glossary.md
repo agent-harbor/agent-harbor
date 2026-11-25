@@ -1088,9 +1088,10 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   throughput drawn as a dashed square. A balanced fleet draws an even square;
   the binding corner touches the dashed square and the others reach out by
   their slack.
-- **Code**: Planned. No code yet.
-- **Notes**: See [Fleet-Summary.md → The balance square](Fleet-Balance/Fleet-Summary.md#the-balance-square).
-  Read the corners, not the area.
+- **Code**: None: superseded on 2026-11-25 (the fleet dialog draws the four
+  capacities as bars on one scale with the throughput rule).
+- **Notes**: See [Fleet-Summary.md → The balance square](Fleet-Balance/Fleet-Summary.md#the-balance-square)
+  and [The dialog](Fleet-Balance/Fleet-Summary.md#the-dialog).
 
 **Operator Interview**
 

@@ -57,7 +57,9 @@ describe('the strip', () => {
   it('names the binding resource from the balance', async () => {
     const vm = await scenario('above');
     expect(vm.balanceWord()).toBe('Compute');
-    expect(vm.headline()).toBe('Limited by compute: 9 of 19 sessions');
+    expect(vm.headline()).toBe(
+      'The current bottleneck is machines: 9 sessions can run; 19 could without it.',
+    );
   });
 
   it('says a gap is a gap: today a server serves the activity, not the balance', async () => {

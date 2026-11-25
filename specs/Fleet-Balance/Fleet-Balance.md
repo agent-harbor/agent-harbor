@@ -36,7 +36,8 @@ resource. This suite adds four things:
 
 - A **balance model** that puts the four resources in one unit, so the
   operator can see which one binds and how much slack the others have, drawn
-  at a glance as the [balance square](Fleet-Summary.md#the-balance-square).
+  at a glance as the current bottleneck and the four capacities on one scale
+  ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog)).
 - A **fleet popup** that opens from the tray icon and shows the balance and
   the fleet's vital statistics at a glance, and the WebUI's **fleet pulse**
   (the sidebar's top row and its dialog), both presenting one
@@ -250,6 +251,12 @@ and a scripted operator who answers slower than the target, the operator is
 named the binding resource and the square's operator corner is the short
 one; the attention signals stay on the operator's machine unless the
 operator shares them.
+
+_Amended 2026-11-25:_ the operator chose a fleet dialog that draws the four
+as bars on one scale with the throughput as a rule and names the current
+bottleneck in a sentence; the square is superseded
+([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog)). The
+observation reads the same with the operator's bar the short one.
 
 ### FBAL-AREQ13: An operator deficit is remedied by dreaming and an interview that codifies policy
 

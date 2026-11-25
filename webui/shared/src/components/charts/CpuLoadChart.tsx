@@ -5,9 +5,9 @@
  * CpuLoadChart -- the fleet's CPU load over time
  * (specs/Fleet-Balance/Fleet-Summary.md § Fleet CPU over time), a
  * word-sized time series like the strip's other two: the average load of the
- * online executors as the 1.5 px line, the highest and the lowest either as
- * two thin light lines (`lines`) or as a faint band between them (`band`),
- * against the ideal as a thin solid reference line at two thirds of the
+ * online executors as the 1.5 px line, the highest and the lowest as two
+ * thin light lines (the operator accepted the tile, 2026-11-25), each a
+ * monotone curve, against the ideal as a thin solid reference line at two thirds of the
  * height (the tok/s target's style). Whatever rises above the ideal is drawn
  * in a vertical gradient from the warning colour at the ideal to the error
  * colour at the top, so overload reads by position and colour together.
@@ -18,11 +18,24 @@
  * strokes), so the caller sizes it with classes. An `img` named by `label`.
  */
 
-import { For, Show, createMemo, createUniqueId, type JSX } from 'solid-js';
+import {
+  For,
+  Show,
+  createMemo,
+  createSignal,
+  createUniqueId,
+  onCleanup,
+  onMount,
+  type JSX,
+} from 'solid-js';
 
 import { CPU_TARGET, MAX_LENGTH } from '../../lib/fleet-summary/cpu-profile.js';
 import { cpuStatSeries, type CpuStat } from '../../lib/fleet-summary/cpu-series.js';
-import type { SeriesPoint } from '../../lib/charts/series-geometry.js';
+import {
+  crispPosition,
+  smoothRunPath,
+  type SeriesPoint,
+} from '../../lib/charts/series-geometry.js';
 
 const W = 100;
 const H = 24;
@@ -35,8 +48,12 @@ export interface CpuLoadChartProps {
   target?: number;
   /** A longer stretch without a sample is a gap (ms). */
   maxGapMs: number;
-  /** The highest and lowest loads as two thin lines, or as a band between them. */
-  spread?: 'lines' | 'band';
+  /**
+   * The scale's top load; default 1.5 ideals, loads above it capped (the
+   * strip's tile). The dialog passes the window's highest load, rounded up,
+   * so an overloaded fleet is drawn, not flattened.
+   */
+  top?: number;
   label: string;
   class?: string;
   testId?: string;
@@ -47,14 +64,35 @@ type XY = [number, number];
 export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
   const uid = createUniqueId();
   const target = () => props.target ?? CPU_TARGET;
-  const top = () => target() * MAX_LENGTH;
+  const top = () => props.top ?? target() * MAX_LENGTH;
   const inner = H - 2 * INSET;
   const x = (t: number) => {
     const s = props.span;
     return s.to > s.from ? ((t - s.from) / (s.to - s.from)) * W : W / 2;
   };
   const y = (v: number) => INSET + inner - (Math.min(Math.max(v, 0), top()) / top()) * inner;
-  const refY = () => y(target());
+  // The box stretches, so a user unit is not a pixel: the ideal rule is
+  // placed on whole device pixels from the rendered height.
+  let svg: SVGSVGElement | undefined;
+  // Its rendered height and the fraction of a pixel its top sits at: a rule
+  // is snapped where it lands on the screen, not within the drawing.
+  const [rendered, setRendered] = createSignal({ height: 0, top: 0 });
+  onMount(() => {
+    if (!svg || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const r = svg?.getBoundingClientRect();
+      if (r) setRendered({ height: r.height, top: r.top - Math.floor(r.top) });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(svg);
+    onCleanup(() => observer.disconnect());
+  });
+  const refY = () => {
+    const yv = y(target());
+    const { height: px, top } = rendered();
+    return px > 0 ? (crispPosition(top + (yv * px) / H) - top) * (H / px) : yv;
+  };
 
   /** The stretches of a series, in box coordinates. */
   const runs = (points: readonly SeriesPoint[]): XY[][] => {
@@ -69,12 +107,13 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
     if (run.length) out.push(run);
     return out;
   };
+  /** Each stretch a monotone curve (a load is a rate: no overshoot between samples). */
   const path = (rs: XY[][]) =>
     rs
       .map(r =>
         r.length === 1
           ? `M${(r[0]![0] - 1).toFixed(2)},${r[0]![1].toFixed(2)}h2`
-          : r.map(([px, py], i) => `${i ? 'L' : 'M'}${px.toFixed(2)},${py.toFixed(2)}`).join(''),
+          : smoothRunPath(r),
       )
       .join('');
 
@@ -86,20 +125,6 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
   const meanPath = createMemo(() => path(runs(series().mean)));
   const minPath = createMemo(() => path(runs(series().min)));
   const maxPath = createMemo(() => path(runs(series().max)));
-  /** The band: each stretch's highest loads forward and its lowest back. */
-  const bandPath = createMemo(() => {
-    const hi = runs(series().max);
-    const lo = runs(series().min);
-    return hi
-      .map((r, i) => {
-        const back = (lo[i] ?? []).slice().reverse();
-        if (r.length < 2 || back.length < 2) return '';
-        const fwd = r.map(([px, py], k) => `${k ? 'L' : 'M'}${px.toFixed(2)},${py.toFixed(2)}`);
-        const rev = back.map(([px, py]) => `L${px.toFixed(2)},${py.toFixed(2)}`);
-        return `${fwd.join('')}${rev.join('')}Z`;
-      })
-      .join('');
-  });
   const last = createMemo(() => {
     const m = series().mean;
     for (let i = m.length - 1; i >= 0; i--) {
@@ -112,38 +137,25 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
   const below = `cpu-below-${uid}`;
   const above = `cpu-above-${uid}`;
   const hot = `cpu-hot-${uid}`;
-  const spread = () => props.spread ?? 'lines';
   /** The drawing, once in the brand colour below the ideal and once in the gradient above it. */
   const Layer = (layer: { over: boolean }) => {
     const stroke = layer.over ? `url(#${hot})` : 'currentColor';
     return (
       <g clip-path={`url(#${layer.over ? above : below})`}>
-        <Show
-          when={spread() === 'band'}
-          fallback={
-            <For each={[minPath(), maxPath()]}>
-              {d => (
-                <path
-                  d={d}
-                  fill="none"
-                  stroke={stroke}
-                  stroke-opacity={layer.over ? '0.8' : '0.45'}
-                  stroke-width="1"
-                  stroke-linejoin="round"
-                  stroke-linecap="round"
-                  vector-effect="non-scaling-stroke"
-                />
-              )}
-            </For>
-          }
-        >
-          <path
-            d={bandPath()}
-            fill={layer.over ? `url(#${hot})` : 'currentColor'}
-            fill-opacity={layer.over ? '0.55' : '0.2'}
-            stroke="none"
-          />
-        </Show>
+        <For each={[minPath(), maxPath()]}>
+          {d => (
+            <path
+              d={d}
+              fill="none"
+              stroke={stroke}
+              stroke-opacity={layer.over ? '0.8' : '0.45'}
+              stroke-width="1"
+              stroke-linejoin="round"
+              stroke-linecap="round"
+              vector-effect="non-scaling-stroke"
+            />
+          )}
+        </For>
         <path
           d={meanPath()}
           fill="none"
@@ -160,13 +172,13 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
 
   return (
     <svg
+      ref={svg}
       role="img"
       aria-label={props.label}
       viewBox={`0 0 ${W} ${H}`}
       preserveAspectRatio="none"
       class={props.class}
       data-testid={props.testId}
-      data-spread={spread()}
       data-points={props.stats.length}
       shape-rendering="geometricPrecision"
     >

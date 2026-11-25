@@ -24,8 +24,10 @@
 
 import { CPU_TARGET, cpuDemand } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 import type { AccountsSummary } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
+import type { CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 import {
   RANGE_MS,
+  type ActivitySample,
   type BalanceHistory,
   type BalanceSample,
   type BalanceSnapshot,
@@ -91,6 +93,7 @@ const TYPICAL: Record<SimScenario, Supplies> = {
   busy: { compute: 27, inference: 22, backlog: 26, operator: 30 },
   overloaded: { compute: 15, inference: 34, backlog: 40, operator: 34 },
   away: { compute: 27, inference: 30, backlog: 22, operator: 3 },
+  limit: { compute: 30, inference: 36, backlog: 30, operator: 14 },
 };
 
 function drift(t: number, seed: number): number {
@@ -123,6 +126,36 @@ export function syntheticSample(scenario: SimScenario, t: number): BalanceSample
     running,
     ready: Math.max(0, Math.round(sup.backlog - running)),
     waiting_on_operator: night ? Math.round(running * 0.4) : Math.round(running * 0.12),
+  };
+}
+
+/** A past activity sample of the scenario (its typical day), for the hours before the simulation recorded. */
+export function syntheticActivity(scenario: SimScenario, t: number): ActivitySample {
+  const b = syntheticSample(scenario, t);
+  const working = Math.max(0, b.running - b.waiting_on_operator);
+  return {
+    t,
+    activeAgents: working,
+    tokensPerSec: Math.round(working * 280 * (1 + 0.08 * drift(t, 6))),
+    targetTokensPerSec: 3900,
+    waiting: b.waiting_on_operator,
+  };
+}
+
+/** A past CPU sample of the scenario: the fleet's loads follow its running sessions. */
+export function syntheticCpu(scenario: SimScenario, t: number, machines: number): CpuStat {
+  const b = syntheticSample(scenario, t);
+  const busy = Math.min(1.6, 0.1 + (b.running / Math.max(1, b.compute)) * 0.7);
+  const mean = Math.max(0.05, busy * (1 + 0.05 * drift(t, 7)));
+  const max = Math.min(2, mean * (1.3 + 0.1 * drift(t, 8)));
+  return {
+    t,
+    online: machines,
+    total: machines,
+    mean,
+    min: mean * 0.55,
+    max,
+    overloaded: max > 1.25 ? 1 : 0,
   };
 }
 
@@ -276,6 +309,7 @@ export function simHistory(
 export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
   const pool = b.pools[0]!;
   const out: RemedySummary[] = [];
+  // The summary is "<outcome> by <doing what>" (Remedies.md § The summary line).
   const r = (
     id: string,
     kind: RemedySummary['kind'],
@@ -289,10 +323,10 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
       if (s.waiting > 0)
         out.push(
           r(
-            'rem_answer',
-            'operator',
-            'operator.answer',
-            `Answer ${s.waiting} session${s.waiting === 1 ? '' : 's'} waiting on you`,
+            'rem_unblock',
+            'backlog',
+            'backlog.unblock',
+            `Get ${s.waiting} session${s.waiting === 1 ? '' : 's'} moving again by answering ${s.waiting === 1 ? 'it' : 'them'}`,
             '/',
             true,
           ),
@@ -302,7 +336,7 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
           'rem_delegate',
           'operator',
           'operator.delegate',
-          'Let the manager answer routine permission prompts',
+          'Make Agent Harbor more autonomous by letting the manager answer routine permission prompts',
           '/settings',
         ),
       );
@@ -311,7 +345,7 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
           'rem_interview',
           'operator',
           'operator.interview',
-          'Take the operator interview: 9 questions from last week',
+          'Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week',
           '/',
         ),
       );
@@ -320,10 +354,10 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
       if (signedOut)
         out.push(
           r(
-            'rem_signin',
+            'rem_relogin',
             'inference',
-            'inference.reclaim',
-            `Sign in to ${signedOut.name} again`,
+            'inference.relogin',
+            `Get more quota by signing in to ${signedOut.name} again`,
             '/portal/account-limits',
             true,
           ),
@@ -332,8 +366,8 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
         r(
           'rem_upgrade',
           'inference',
-          'inference.upgrade',
-          'Upgrade team-pool-a to the next plan',
+          'inference.upgrade_plan',
+          'Get more quota by upgrading team-pool-a to the next plan',
           '/portal/account-limits',
         ),
       );
@@ -342,8 +376,8 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
         r(
           'rem_rent',
           'compute',
-          'compute.rent',
-          'Rent a managed executor (16 cores) for 4 h',
+          'compute.rent_managed',
+          'Get more throughput by renting a managed executor (16 cores) for 4 h',
           '/portal/executors',
         ),
       );
@@ -351,8 +385,8 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
         r(
           'rem_enroll',
           'compute',
-          'compute.enroll',
-          'Enroll the idle workstation ws-02',
+          'compute.enroll_owned',
+          'Get more throughput by enrolling the idle workstation ws-02',
           '/portal/executors',
         ),
       );
@@ -362,25 +396,30 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
           'rem_plan',
           'backlog',
           'backlog.plan',
-          'Plan the next milestone: 3 approved specs wait for a plan',
+          'Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan',
           '/',
         ),
       );
       out.push(
-        r('rem_hunt', 'backlog', 'backlog.hunt', 'Start a spec-review hunt in agent-harbor', '/'),
+        r(
+          'rem_hunt',
+          'backlog',
+          'backlog.hunt',
+          'Keep the fleet busy by starting a spec-review hunt in agent-harbor',
+          '/',
+        ),
       );
     }
   }
-  // Using spare quota helps only when neither ready work nor the operator is the limit.
-  const quota = b.perishable.find(p => p.kind === 'quota_resetting_unused');
-  if (quota && !/inference|backlog|operator/.test(pool.state))
+  const idle = b.perishable.find(p => p.kind === 'rented_compute_idling');
+  if (idle && idle.kind === 'rented_compute_idling')
     out.push(
       r(
-        'rem_release',
+        'rem_stop',
         'release',
-        'release.quota',
-        `Queue ready work onto ${quota.account} before its quota resets`,
-        '/',
+        'release.stop_rented',
+        `Stop paying for idle capacity by stopping ${idle.executor}, idle ${idle.idle_hours} h`,
+        '/portal/executors',
       ),
     );
   return out.slice(0, 3);
