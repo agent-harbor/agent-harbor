@@ -1916,6 +1916,36 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: REST mock server of the TUI test harness
 
+** FM21: The Seeded Launch: ah manager tui --workspace, Seed Assembly, Hand-off, Forks in the Launch Environment
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: FM20
+   :complexity: large
+   :executor: mgr-seed-launch@agent-upgrades (high-mem-server)
+   :plan_of_record: dotfiles milestones/2026-11-24-Bridge-Manager.milestones.org, BRM5b
+   :END:
+
+   =specs/Manager-Agent.md= FM-AREQ4 (launched from the command line), FM-AREQ36 (the seeded start), FM-AREQ33 (forks from the seeded state, in its environment), § The seed script; approved by the operator 2026-11-24. FM20 (the proxy playing the script, BRM5a, mgr-seed-proxy) plays what this milestone assembles.
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= § The seed script: the format (agreed with FM20, 2026-11-24), assembly from the workspace, one launch configuration for S and its forks, and why the seeded launch may run inside a git repository.
+    - =specs/CLI/manager.md=: =ah manager tui=, =ah manager journal=.
+
+*** Deliverables
+    - [X] The format, agreed with FM20 (=specs/Manager-Agent.md= § The seed script). Its type, =ah_domain_types::manager_seed::SeedScript=, lands with FM20's branch.
+    - [ ] The launch configuration seam, agreed with FM22/FM23 (manager-act): =managerFeed.launchConfig= ={workdir, env, appendSystemPromptFile, pinnedExecutor}=, applied by the executor at =manager_feed_cli_args= and by =FreshSpawnHost::request=. It lands before FM22's placement, which keeps a pinned executor.
+    - [ ] =ah manager tui --workspace <dir>=, run in the current directory: assembles the seed from the workspace's =.agents/config.toml= (=[manager_agent.context]=, =[manager_agent.seed]=), starts the baseline S with the feed spec's script, waits for =manager_seed_handoff=, then attaches the operator's terminal to a fork of S.
+    - [ ] =ah manager journal --workspace <dir>=: the journal window with its cut stated, for the seed's journal step.
+    - [ ] Event forks start from S with the launch's working directory, environment and system-prompt file, not =<daemon-db-dir>/manager-workdir=. Split agreed with manager-ux-spec (FM14) 2026-11-24: this milestone owns =FreshSpawnHost::{new, request, launch}=, the proxy-fed host's adoption of an externally seeded baseline, the executor's in-process environment for a Manager task and the daemon registration; FM14 owns the =ManagerSessionHost= trait (its defaulted =continue_turn=), =manager_conversation_reply.rs= and =install()='s event-fork settings. A fork launched with the launch configuration must accept =continue_turn= (event-forking TTL above 0).
+    - [ ] Watches armed in the operator's fork (v1: through its first message).
+
+*** Verification
+    - test_name: seeded_launch_fork_runs_a_tool_on_the_launch_path
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_seeded_launch.rs
+      description: Launched in a directory with a tool on PATH, a fork at an event can run that tool, and its first request's prefix is served from the cache.
+      status: pending
+      allowed_mocks: scenario LLM mock for the upstream provider
+
 ** FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
    :PROPERTIES:
    :status: planned
@@ -2067,7 +2097,6 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: A block written to a cached session's row is the one the store answers.
       status: passing
     - The Manager answering a consenting session's native-TUI question and refusing a non-consenting one's, end to end, rides on inbox7's =manager_full_loop_e2e.rs= cases 2-3, which are ignored until a headless passthrough recording runs the question pipe (=issues/2026-11-24-a-headless-passthrough-recording-runs-no-native-tui-question-pipe.org=); the scheduler-level cases are =evaluation_scheduler_rest.rs=.
-||||||| 3239f5a8ea
 
 ** FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
    :PROPERTIES:
