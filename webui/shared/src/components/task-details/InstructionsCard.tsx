@@ -309,49 +309,52 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       data-submission-state={props.submissionState ?? 'idle'}
       data-fork-mode={props.isForkMode ?? false}
     >
-      {/* Fork mode indicator (TDP-AREQ7): "Fork Instructions", with a ×
-          that cancels the fork when the host can. */}
+      {/* Fork mode indicator (TDP-AREQ7): the card's header line, an
+          edgeless "Fork Instructions" chip with a × that cancels the fork
+          when the host can. In flow, so it never covers the row above. */}
       <Show when={props.isForkMode}>
-        <div
-          class={`absolute -top-3 left-4 z-10 inline-flex items-center gap-1.5 py-0.5 rounded-full bg-surface-elevated text-xs font-medium text-primary shadow-sm ${
-            props.onCancelFork ? 'pl-2 pr-0.5' : 'px-2'
-          }`}
-          data-testid="fork-indicator"
-        >
-          <svg
-            class="w-3 h-3 text-status-waiting-text"
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-            aria-hidden="true"
+        <div class="flex px-3 pt-2">
+          <div
+            class={`inline-flex min-h-6 items-center gap-1.5 rounded-full bg-surface-elevated text-xs font-medium text-primary ${
+              props.onCancelFork ? 'pl-2.5 pr-0.5' : 'px-2.5'
+            }`}
+            data-testid="fork-indicator"
           >
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="2"
-              d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"
-            />
-          </svg>
-          <span>Fork Instructions</span>
-          <Show when={props.onCancelFork}>
-            <button
-              type="button"
-              class="-my-1 inline-flex h-6 w-6 items-center justify-center rounded-full text-secondary hover:bg-surface-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-brand-primary"
-              aria-label="Cancel the fork"
-              title="Cancel the fork (Esc)"
-              data-testid="fork-indicator-dismiss"
-              onClick={() => props.onCancelFork?.()}
+            <svg
+              class="w-3 h-3 text-status-waiting-text"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
             >
-              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-                <path
-                  d="M3 3l6 6M9 3l-6 6"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </button>
-          </Show>
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"
+              />
+            </svg>
+            <span>Fork Instructions</span>
+            <Show when={props.onCancelFork}>
+              <button
+                type="button"
+                class="inline-flex h-6 w-6 items-center justify-center rounded-full text-secondary hover:bg-surface-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-brand-primary"
+                aria-label="Cancel the fork"
+                title="Cancel the fork (Esc)"
+                data-testid="fork-indicator-dismiss"
+                onClick={() => props.onCancelFork?.()}
+              >
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                  <path
+                    d="M3 3l6 6M9 3l-6 6"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </button>
+            </Show>
+          </div>
         </div>
       </Show>
 

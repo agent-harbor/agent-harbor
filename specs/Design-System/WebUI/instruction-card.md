@@ -299,7 +299,8 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   says that the agent waits on a question and links to it (the question row
   at the top of the column, TDP-AREQ22); sending a message stays possible.
 - **CARD-36 Fork mode** (`--fork-mode`, TDP-AREQ7): while a fork is
-  pending the card shows a **Fork Instructions** chip on its top edge (the
+  pending the card's header line (above the field, in flow, so it never
+  covers the feed's last row) is a **Fork Instructions** chip (the
   operator, 2026-11-25: "In the instructions composer, the current "Fork
   Point" label at the top of the composer should read Fork Instructions.
   Both indicators should have a button that can be used to dismiss the
