@@ -144,7 +144,7 @@
   },
   "key": "minimax-code/native_cli@undeclared",
   "program": "mcode",
-  "revision_id": "minimax-code/native_cli@undeclared#r1+sha256:98ab4ebd5443a0652e0c5dddd14ae319fbc1c576387492671e682a83673b8e0e",
+  "revision_id": "minimax-code/native_cli@undeclared#r2+sha256:27f3060888da02946836bd8496cf3ab1e1a09d2a14afbfd20d5cf12f1207017c",
   "version_boundaries": {
     "any": {
       "refused": {
