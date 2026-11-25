@@ -8,7 +8,7 @@ last_updated: 2026-11-25
 
 ## Summary
 
-The Manager Agent is **relatively stateless** ([`Manager-Agent.md`](Manager-Agent.md)): it is
+The Manager Agent keeps its state in files ([`Manager-Agent.md` → Memory Layers](Manager-Agent.md#memory-layers)): it is
 woken in a specific situation, the system assembles the relevant context, and a **prompt
 template** tells it what to accomplish. This spec is the **specification** of that mechanism —
 it does not contain the prompts themselves. It enumerates every situation the Manager is
@@ -109,8 +109,8 @@ system fills with the situation's context. Conventions:
 ### New-task triage
 
 - **Injected context.** User prompt; workspace + project summary; user preferences;
-  the **authoritative requirements** (read from the project spec files via `{{SPEC_ROOT}}`); relevant specs/memory (Semantic
-  Index + Agent Memory); available strategies and CLI commands.
+  the **authoritative requirements** (read from the project spec files via `{{SPEC_ROOT}}`); relevant specs and journal entries (the seed's
+  Workspace Index and Manager Journal, with Semantic Index search on demand); available strategies and CLI commands.
 - **Desired outcome.** Choose ONE-OFF / PLANNING / RESEARCH / SPEC_WRITING / CUSTOM and launch
   it (the existing mode prompts encode the strategy menu).
 - **Context sufficiency.** Strategy choice needs the task text + project context + the
