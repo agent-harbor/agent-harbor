@@ -3,7 +3,7 @@ status: Draft
 last_updated: 2026-11-25
 ---
 
-<!-- cspell:ignore autonous -- the operator's verbatim quote keeps its typo -->
+<!-- cspell:ignore autonous resounable -- the operator's verbatim quotes keep their typos -->
 
 # Remedies
 
@@ -103,6 +103,40 @@ every presentation, because the server renders them. The phrases of the
 operator's own actions are in
 [Operator-Remedies.md → Catalogue](Operator-Remedies.md#catalogue).
 
+## Ranking principles
+
+_Amended 2026-11-25 (☐ proposed,
+[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
+The operator: "Ultimately, our goal is to bring everything to the state
+where the operator is the bottleneck and we've exhausted the resounable
+remedies to improve things further." The objective is speed
+([Fleet-Balance.md → Objective and the end state](Fleet-Balance.md#objective-and-the-end-state)),
+and the operator's decisions are the one capacity money cannot add. So the
+remedies move the bottleneck towards the operator, then shrink what the
+operator is needed for:
+
+1. **Grow what can be grown.** While inference, compute or backlog binds,
+   its remedies come first: more subscriptions while acquisition is open
+   ([Inference-Remedies.md → Acquisition open or capped](Inference-Remedies.md#acquisition-open-or-capped)),
+   compute to use the inference, and ready, well-specified work to keep
+   both busy. They are sized so that each stops where the next resource
+   would bind ([§ Sizing](#sizing)), so the chain advances one link at a
+   time.
+2. **Need less of the operator.** Once the operator binds, the remedies
+   reduce the steering a session needs:
+   [Operator-Remedies.md](Operator-Remedies.md)'s delegation, dreaming,
+   interview and autonomy changes, and the backlog remedies that make work
+   need less steering: plans from detailed specs, and issues with clear
+   verification criteria (a hunted issue becomes ready only with a failing
+   test, [FBAL-AREQ10](Fleet-Balance.md#fbal-areq10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it)).
+   None asks the operator to answer faster.
+3. **Reassure at the limit.** When the operator binds and nothing reasonable
+   is left, the presentations say so ([§ Near the practical limit](#near-the-practical-limit)).
+
+A capacity held down by the workspace's own cap is not a remedy target: the
+bottleneck names the cap, and only the free remedies within it are offered.
+[§ Ranking](#ranking) orders the remedies within these steps.
+
 ## Near the practical limit
 
 The operator, 2026-11-25 (verbatim): "I guess the autonomy metric
@@ -114,7 +148,8 @@ operating near what's practically possible".
 
 A pool is **near the practical limit** when, over the operator's activity
 span ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog), the last
-7 days by default), all three hold:
+7 days by default), all four hold (the fourth _amended 2026-11-25_,
+[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
 
 1. **The operator binds** the pool `any` (alone or with another capacity).
 2. **Resolved without you is high**: the blocked items answered by the
@@ -127,11 +162,24 @@ span ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog), the last
    days, scaled to the span; at the prior 40 active minutes per present
    hour of [Balance-Model.md → Operator supply](Balance-Model.md#operator-supply-o)
    that is about 37 present hours a week).
+4. **The reasonable remedies are exhausted** (the operator: "we've
+   exhausted the resounable remedies to improve things further"):
+   - no remedy of another kind applies to the pool: no `inference.*`,
+     `compute.*` or `backlog.*` remedy (but `backlog.unblock`) and no
+     `operator.away_work` is open, where a remedy kept from the offers only
+     by the workspace's cap ([§ Ranking principles](#ranking-principles))
+     does not count; and
+   - no steering-reduction remedy is unaddressed: no `operator.*` remedy
+     (but `away_work`) is `proposed`, `offered` or snoozed by a dismissal.
+     One that ended `done`, `verified`, `unverified` or under a standing
+     "Don't suggest this again" rule is addressed.
 
 Then the fleet runs close to what is practically possible: more of the
-operator's time is not a remedy, and the manager already handles most of
-what reaches it. The state is `near-practical-limit` (else `normal`), and
-the presentations:
+operator's time is not a remedy, the manager already handles most of what
+reaches it, and nothing reasonable is left to try. The state is
+`near-practical-limit`. When 1 to 3 hold and 4 does not, the state is
+`remedies-left`; otherwise it is `normal`. The presentations, at
+`near-practical-limit`:
 
 - **Reassure** instead of naming a deficit: "The fleet is running close to
   what's practically possible: the manager already resolves _s_% of blocked
@@ -139,26 +187,28 @@ the presentations:
   the bottleneck sentence in the secondary text and "That is expected at
   this level of autonomy."
 - **Do not ask the operator to answer faster**: `backlog.unblock` is not
-  offered, and the remaining remedies (the operator's own, which make Agent
-  Harbor more autonomous, and any other capacity's) are listed after "If
-  you have time", none highlighted. With none: "Nothing to do: this is a
-  healthy load."
+  offered, and "Nothing to do: this is a healthy load." takes the remedies'
+  place.
+
+At `remedies-left` (_amended 2026-11-25_), the operator already gives a
+full load and the manager already resolves most items, but the fleet has
+not reached the limit: the bottleneck sentence stands, `backlog.unblock` is
+not offered, and the remaining remedies are listed under "What's left
+before the practical limit", ranked by [§ Ranking principles](#ranking-principles),
+the first one highlighted. (Before this amendment, the reassurance showed
+at 1 to 3 with the remaining remedies under "If you have time".)
 
 The server computes the state with the snapshot (the operator block's
-`verdict` gains `near_limit`, ☐ with G2) and ranks remedies accordingly; until
-it does, the presentations compute it from G7 and G8
-(`practicalLimit` in `webui/shared/src/lib/fleet-summary/operator-numbers.ts`).
+`verdict` gains `near_limit`, ☐ with G2; _amended 2026-11-25:_ its value is
+the state, `normal`, `remedies-left` or `near-practical-limit`) and ranks
+remedies accordingly; until it does, the presentations compute it from G7
+and G8 (`practicalLimit` in `webui/shared/src/lib/fleet-summary/operator-numbers.ts`)
+and the open remedies they list (☐ condition 4 is not yet computed there).
 
 ## Away hours
 
-☐ TODO(ux-away-policy): the remedy for capacity left unused while the
-operator is away (the operator, 2026-11-25: "set up activities while you
-are away") is being defined on the branch `ux-away-policy`: its evidence,
-its action (asking the fleet manager, with a manager guide) and when it
-stops. The presentations already show it as a remedy row whose action is
-"Ask the manager to use the hours you're away", from the evidence
-`webui/shared/src/lib/fleet-summary/away-activities.ts` computes
-([Fleet-Summary.md → The tree of details](Fleet-Summary.md#the-tree-of-details)).
+Capacity left unused while the operator is away has its own evidence and
+remedy, `operator.away_work`, specified in [Away-Hours.md](Away-Hours.md).
 
 ## Lifecycle
 
@@ -276,7 +326,10 @@ Open remedies of all kinds are ranked by, in order:
    costing money. _Amended 2026-11-24:_ while the operator binds, a remedy
    that needs the operator's time (an interview, `backlog.unblock`) ranks
    after the free ones that do not, because the operator's attention is the
-   resource in deficit.
+   resource in deficit. _Amended 2026-11-25:_ cost class orders the ways
+   of growing the same capacity; it never holds back a costing remedy that
+   the free ones do not cover, because the objective is speed
+   ([§ Ranking principles](#ranking-principles)).
 2. **Perishability.** Remedies that use perishable surplus before its deadline.
 3. **Throughput gained.** `min(effect_sessions, deficit)`.
 4. **Time to effect.** Shorter first.

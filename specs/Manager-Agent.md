@@ -1304,7 +1304,13 @@ responsibilities, in priority order:
    short side ([Backlog-Remedies.md](Fleet-Balance/Backlog-Remedies.md)), and
    offers the operator the rest, such as adding accounts, renting executors and,
    when the fleet economics favour it, buying a machine
-   ([Remedies.md](Fleet-Balance/Remedies.md)). _Proposed 2026-11-25:_ when
+   ([Remedies.md](Fleet-Balance/Remedies.md)). _Proposed 2026-11-25:_ it
+   reasons with the suite's objective and end state
+   ([Fleet-Balance.md → Objective and the end state](Fleet-Balance/Fleet-Balance.md#objective-and-the-end-state)):
+   grow inference, compute and backlog until the operator binds, then need
+   less of the operator, and reassure at the practical limit, following
+   [`ah-lib/guides/Fleet-Economics-For-Managers.md`](../ah-lib/guides/Fleet-Economics-For-Managers.md).
+   _Proposed 2026-11-25:_ when
    compute or inference went unused while the operator was away, the
    `operator.away_work` remedy asks it to set up away-hours work; it follows
    [`ah-lib/guides/Away-Hours-Work.md`](../ah-lib/guides/Away-Hours-Work.md),

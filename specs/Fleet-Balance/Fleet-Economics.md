@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-09
+last_updated: 2026-11-25
 ---
 
 # Fleet Economics
@@ -31,6 +31,33 @@ written with the ah-lib guide
 **acquisition review**, an agent session, reads the measurements and that
 document and recommends what to do, following the document's agentic and human
 procedures. Agent Harbor prepares decisions. People order, sign and cancel.
+
+_Amended 2026-11-25 (☐ proposed,
+[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
+The operator: "the operators can just obtain more subscriptions (unless they
+have set a hard budget/limit on that in their workspace policy I guess). If
+there are more subscriptions, we need more hardware to utilize them, then we
+need enough of a backlog to define what the agents should be working on."
+The measurements serve the suite's objective, speed
+([Fleet-Balance.md → Objective and the end state](Fleet-Balance.md#objective-and-the-end-state)),
+so they answer two questions, in this order:
+
+1. **Is the fleet held back by something money can fix?** Hours in which
+   inference, compute or backlog bound are the case for growing it, within
+   the workspace's budgets and policies. Hours in which the operator bound
+   are not: their remedy is less steering, never more machines or
+   subscriptions.
+2. **Which way of growing it, and what to release?** Cost per session-hour
+   chooses among options that give the same throughput, and finds capacity
+   that idles. It does not decide whether to grow: a cheaper fleet that
+   delivers less is not the objective.
+
+The chain links the reviews: inference added while acquisition is open
+([Inference-Remedies.md → Acquisition open or capped](Inference-Remedies.md#acquisition-open-or-capped))
+moves the next deficit to compute, so an acquisition review counts the
+compute the planned inference would need, and recommends nothing that the
+backlog could not keep busy (the next resource binds,
+[Remedies.md → Sizing](Remedies.md#sizing)).
 
 ## Cost inputs
 
