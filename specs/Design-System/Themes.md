@@ -1,4 +1,4 @@
-<!-- cspell:words imlementation crete popupar swithing differen Shiki lightbox -->
+<!-- cspell:words configuraton imlementation crete popupar swithing differen Shiki lightbox -->
 
 # Themes
 
@@ -375,14 +375,36 @@ and the Desktop App's onboarding wizard
   `ah onboard` (the TUI wizard) has no theme step. If the TUI gains named
   palettes, a mapping from the WebUI ids (or at least their dark/light
   base) is specified then.
-- **THM-8k Implementation.** `webui/app/src/lib/theme-account-sync.ts`
-  holds the rules above behind a service interface
-  (`ThemePreferenceService`: read and write the account's `theme`); the
-  live service calls the REST client, the stand-in
+- **THM-8k Implementation.** The rules above are not the theme's own: they
+  are `webui/app/src/lib/account-preference-sync.ts`, generic over a `ui.*`
+  setting (`createAccountPreferenceSync<T>`: a service that reads and writes
+  the setting's account field, the device's copy and pending mark, a parser
+  that knows the setting's values). `theme-account-sync.ts` is the theme's
+  instance (field `theme`, values `system` and THM-1's ids); the live
+  service calls the REST client, the stand-in
   (`webui/app/src/stand-ins/theme-preference.ts`) keeps the value in
   memory and can answer "unavailable" or fail. `ThemeProvider` starts the
-  sync when the app gives it a service (`app.tsx`); without one (Storybook,
-  tests) the theme is local only, as before.
+  theme's sync when the app gives it a service (`app.tsx`); without one
+  (Storybook, tests) the theme is local only, as before.
+- **THM-8l Every `ui.*` account preference syncs the same way.** The
+  operator, 2026-11-25: "The use of animations should be controlled by a
+  configuraton value everywhere", which the design campaign makes the
+  personal setting `ui.motion` (System/On/Off). `ui.motion` is an account
+  preference by the same rules, THM-8a to THM-8i word for word with
+  "motion" for "theme": its account field is `motion` (`system`, `on`,
+  `off`; ☐ planned on the server, [API.md § User Preferences](../REST-Service/API.md#user-preferences)),
+  its device copy `ah.ui.motion`, its pending mark `ah.ui.motion.pending`,
+  `?motion=` (if the setting defines one) pins a page, and `system` follows
+  each device's `prefers-reduced-motion`. The list of such settings and
+  their fields is one table, `ACCOUNT_UI_PREFERENCE_FIELDS` (`ui.theme` →
+  `theme`, `ui.motion` → `motion`); the setting's provider starts its sync
+  with `createLiveAccountPreferenceService(client, 'ui.motion')` as
+  `ThemeProvider` does for the theme. Until a hub keeps `motion`, it reads
+  as unset and the write is dropped by the server, so the setting is local
+  only there (THM-8f), with no error. Another `ui.*` setting becomes an
+  account preference by a row in that table, a field on the server and the
+  same wiring; the per-device settings (`ui.sidebar.*`,
+  `ui.activity.verbosity`, `ui.timeline.scrub`) stay on the device.
 
 ## THM-9 The theme step of first-run onboarding
 

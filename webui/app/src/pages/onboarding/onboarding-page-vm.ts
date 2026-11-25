@@ -14,8 +14,13 @@ import type { OnboardingWizardProps } from '@agent-harbor/platform-contract/onbo
 
 import type { OnboardingPageServices } from './services';
 
-/** Where a finished onboarding lands: the portal. */
-export const ONBOARDING_SUCCESS_PATH = '/portal';
+/**
+ * Where a finished onboarding lands: the theme step, then the portal (the
+ * hosted app's onboarding subset, specs/User-Onboarding.md § Automatic
+ * Desktop App & WebUI Trigger; Themes.md THM-9). The step goes straight on
+ * when the account already has a theme.
+ */
+export const ONBOARDING_SUCCESS_PATH = '/welcome?next=/portal';
 
 export type OnboardingPageVM = Required<OnboardingWizardProps>;
 

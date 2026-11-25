@@ -30,6 +30,7 @@ export { createFakeInbox, FakeInboxProvider, storyInboxItems } from './inbox';
 export { createStandInSearch } from './search';
 export { createStandInWorkspaceSidebarServices } from './sidebar';
 export { createMockTaskDetailsServices, defaultTaskDetailsFixture } from './task-details';
+export { createStandInThemePreferenceService } from './theme-preference';
 export { standInWorkspaceIndexApi } from './workspace-index';
 export { createFakeWorkspaceSwitcher } from './workspaces';
 
