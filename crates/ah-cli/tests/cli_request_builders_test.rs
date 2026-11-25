@@ -318,7 +318,6 @@ fn test_cli_branch_create_response() {
             id: b"01HZZZZZZZZZZZZZZZZZZZZZ".to_vec(),
             name: Some(b"my-branch".to_vec()),
             parent: b"01HXXXXXXXXXXXXXXXXXXXXX".to_vec(),
-            parent_branch: Vec::new(),
         },
         cleanup_token: None,
     });

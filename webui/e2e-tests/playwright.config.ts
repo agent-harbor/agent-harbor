@@ -183,7 +183,7 @@ export default defineConfig({
         // context chips and popups of the task details page, over the mock's real usage-summary
         // routes with usage records pushed into a seeded session.
         '**/status-row-parity-cost-context.spec.ts',
-        // Status-Row-And-Cost-Meter M12a (WPAR-AREQ1, WUI-AREQ1 exception): the compact cost chip on
+        // Status-Row-And-Cost-Meter M12a (WPAR-AREQ1, WUI-AREQ1): the compact cost chip on
         // a dashboard task card, with usage pushed into one of two seeded sessions and the card's
         // watch-stream requests counted.
         '**/status-row-parity-card-chip.spec.ts',
@@ -273,6 +273,9 @@ export default defineConfig({
         '**/complete-rest-m13-open-ide-modes.spec.ts',
         '**/complete-rest-m66-task-details-starting-points.spec.ts',
         '**/complete-rest-m66-task-details-ah-browser.spec.ts',
+        // NSP5: the task page's contraction record (removed repositories and
+        // why), on the M66 task-details fixture.
+        '**/nsp5-task-details-contraction.spec.ts',
         '**/complete-rest-m17-custom-form-feedback.spec.ts',
         '**/share-task.spec.ts',
         '**/spec-suggestions.spec.ts',

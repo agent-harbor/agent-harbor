@@ -18,7 +18,8 @@ use agentharborfs_core::{
     CachePolicy, CaseSensitivity, FsConfig, FsCore, FsLimits, MemoryPolicy, OpenOptions,
 };
 use agentharborfs_proto::{
-    BranchInfo, Request, Response, SnapshotCreateRequest, SnapshotInfo, SnapshotListRequest,
+    BranchGenesisInfo, BranchInfo, Request, Response, SnapshotCreateRequest, SnapshotGenesisInfo,
+    SnapshotInfo, SnapshotListRequest,
 };
 use ssz::{Decode, Encode};
 use std::collections::HashMap;
@@ -883,9 +884,11 @@ pub unsafe extern "C" fn af_control_request(
 fn handle_control_request(core: &FsCore, request: Request) -> Response {
     match request {
         Request::SnapshotCreate((_, req)) => handle_snapshot_create(core, req),
-        Request::SnapshotList(_) => handle_snapshot_list(core, SnapshotListRequest {}),
+        Request::SnapshotList(_) => {
+            handle_snapshot_list(core, SnapshotListRequest {}, request.wants_genesis())
+        }
         Request::BranchCreate((_, req)) => handle_branch_create(core, req),
-        Request::BranchList(_) => handle_branch_list(core),
+        Request::BranchList(_) => handle_branch_list(core, request.wants_genesis()),
         Request::SnapshotExport((_, _)) => Response::error(
             "Snapshot export not supported via FFI control".into(),
             Some(95),
@@ -952,16 +955,20 @@ fn handle_snapshot_create(core: &FsCore, req: SnapshotCreateRequest) -> Response
     }
 }
 
-fn handle_snapshot_list(core: &FsCore, _req: SnapshotListRequest) -> Response {
-    let snapshots = core.snapshot_list();
-    let infos: Vec<SnapshotInfo> = snapshots
+/// `snapshot.list`, at the version the request asked for (version 2 adds
+/// each snapshot's source branch and orphan flag).
+fn handle_snapshot_list(core: &FsCore, _req: SnapshotListRequest, with_genesis: bool) -> Response {
+    let infos = core
+        .snapshot_records()
         .into_iter()
-        .map(|(id, name)| SnapshotInfo {
-            id: id.to_string().into_bytes(),
-            name: name.map(|s| s.into_bytes()),
+        .map(|s| SnapshotGenesisInfo {
+            id: s.id.to_string().into_bytes(),
+            name: s.name.map(String::into_bytes),
+            source_branch: s.source_branch.map(|b| b.to_string()).unwrap_or_default().into_bytes(),
+            orphaned: s.orphaned,
         })
         .collect();
-    Response::snapshot_list(infos)
+    Response::snapshot_list_reply(with_genesis, infos)
 }
 
 fn handle_branch_create(core: &FsCore, req: agentharborfs_proto::BranchCreateRequest) -> Response {
@@ -993,11 +1000,6 @@ fn handle_branch_create(core: &FsCore, req: agentharborfs_proto::BranchCreateReq
                         id: info.id.to_string().into_bytes(),
                         name: info.name.clone().map(|s| s.into_bytes()),
                         parent: info.parent.map(|p| p.to_string()).unwrap_or_default().into_bytes(),
-                        parent_branch: info
-                            .parent_branch
-                            .map(|b| b.to_string())
-                            .unwrap_or_default()
-                            .into_bytes(),
                     })
                 }
                 None => {
@@ -1038,18 +1040,20 @@ fn handle_branch_delete(core: &FsCore, req: agentharborfs_proto::BranchDeleteReq
     }
 }
 
-fn handle_branch_list(core: &FsCore) -> Response {
+/// `branch.list`, at the version the request asked for (version 2 adds each
+/// branch's genesis parent).
+fn handle_branch_list(core: &FsCore, with_genesis: bool) -> Response {
     let branches = core.branch_list();
-    let infos: Vec<BranchInfo> = branches
+    let infos = branches
         .into_iter()
-        .map(|b| BranchInfo {
+        .map(|b| BranchGenesisInfo {
             id: b.id.to_string().into_bytes(),
             name: b.name.clone().map(|s| s.into_bytes()),
             parent: b.parent.map(|p| p.to_string()).unwrap_or_default().into_bytes(),
             parent_branch: b.parent_branch.map(|b| b.to_string()).unwrap_or_default().into_bytes(),
         })
         .collect();
-    Response::branch_list(infos)
+    Response::branch_list_reply(with_genesis, infos)
 }
 
 fn map_fs_error(error: &agentharborfs_core::FsError) -> u32 {

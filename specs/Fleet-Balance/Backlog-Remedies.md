@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-09
+last_updated: 2026-11-25
 ---
 
 # Backlog Remedies
@@ -20,6 +20,21 @@ issues from the operator and from external trackers, and runs
 [issue-hunting campaigns](Issue-Hunting-Campaigns.md) that find defects worth
 fixing. Every remedy here is free in money. They cost quota and compute, which
 is exactly the surplus a backlog deficit leaves unused.
+
+_Amended 2026-11-25 (☐ proposed,
+[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
+The operator: "If there are more subscriptions, we need more hardware to
+utilize them, then we need enough of a backlog to define what the agents
+should be working on." The backlog is the last link of the chain that grows
+throughput towards the operator
+([Fleet-Balance.md → Objective and the end state](Fleet-Balance.md#objective-and-the-end-state)),
+and the work it adds should need little steering, or it moves the deficit
+straight to the operator: plans are made from detailed specs, and an issue
+is well defined when it states how its fix is verified ("well defined issues
+with clear verification criteria can often be fixed without steering").
+Triage records those criteria (below, **Untriaged issues**), and a hunted
+issue becomes ready only with a failing test
+([FBAL-AREQ10](Fleet-Balance.md#fbal-areq10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it)).
 
 ## Catalogue
 
@@ -83,9 +98,10 @@ with any plan edit ([Milestones-Files.md](../Milestones-Files.md)).
   priority.
 - **Untriaged issues.** Open issues without a priority are not ready
   ([Balance-Model.md → Backlog supply](Balance-Model.md#backlog-supply-b)). An
-  investigator session triages them, setting priority and checking
-  reproducibility, and following the method of
-  [Recording-Issues.md](../../ah-lib/guides/Recording-Issues.md).
+  investigator session triages them, setting priority, checking
+  reproducibility and (_amended 2026-11-25_) stating the verification
+  criteria a fix must meet where the issue lacks them, following the method
+  of [Recording-Issues.md](../../ah-lib/guides/Recording-Issues.md).
 - **The operator.** The remedy reminds the operator that issues they know about
   can be filed in one line from the launcher, by voice, or with `ah issue new`
   ([Agentic-Issue-Tracking.md → `ah issue`](../Agentic-Issue-Tracking.md#ah-issue--filing-and-searching)).

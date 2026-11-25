@@ -78,7 +78,13 @@ something inside it):
   state at `--cwd`, which must lie inside `B`'s working copy, and the new
   branch's parent is `B`. With `--from-snapshot`, the parent is the branch the
   snapshot was taken of, or none when it was taken of a plain directory. The
-  parent is recorded with the branch's cleanup obligation, before allocation.
+  parent is recorded with the branch's cleanup obligation. A provider whose
+  obligation is a resource-ledger row (ZFS, AgentHarborFS) commits the
+  parent with that row, before allocation. A provider whose branch is
+  reclaimed through its recorded cleanup token (Git, Btrfs) has no ledger
+  row, and is given none for the parent, because a ledger row would route
+  its reclaim through the ledger instead of the token; its parent is
+  recorded with the branch's working-copy record, which is that obligation.
   Branches form a tree of genesis: the parent is recorded once and never
   changes. A branch's lifetime does not depend on its parent's: deleting a
   parent leaves its children, which keep their recorded parent.
@@ -226,7 +232,9 @@ provisioning records its obligations:
   on ZFS the clone that depends on the branch's newest depended-on snapshot is
   promoted (`zfs promote`), taking those snapshots into its own obligation;
   on AgentHarborFS a snapshot a child was made from survives as an orphan
-  snapshot until its last dependent is deleted. Run inside a branch, `delete`
+  snapshot until its last dependent is deleted, and a snapshot of the
+  deleted branch that no child was made from stays as an explicit snapshot
+  until it is deleted. Run inside a branch, `delete`
   accepts only that branch's descendants; the branch itself and anything
   above or beside it are refused. A branch with no ledger obligation is reclaimed through its recorded
   cleanup token instead, so a git worktree or Btrfs subvolume created by

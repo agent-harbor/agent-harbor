@@ -693,3 +693,53 @@ fn a_snapshot_without_dependents_outlives_its_deleted_branch() {
     let later = core.branch_create_from_snapshot(sb, None).expect("and can still be branched");
     assert_eq!(parent_of(&core, later), Some(b));
 }
+
+/// WA3b A2: the scopes a branch or snapshot was created within
+/// (`created_within`, `AgentHarborFS-Control-Messages.md` § Bound control
+/// channels) are part of its persistent record (`AgentHarborFS-Persistence.md`),
+/// so a daemon that reopens its store still confines a bound channel to what
+/// it created. The whole chain is recorded, so it still answers after a
+/// branch in it is deleted. Objects created outside any bound channel record
+/// none.
+#[test]
+fn created_within_survives_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let (b, c, d, s);
+    {
+        let core = open(&store);
+        let base = core.snapshot_create(None).unwrap();
+        b = core.branch_create_from_snapshot(base, Some("b")).unwrap();
+        s = core.snapshot_create_for_branch_within(b, Some("s"), Some(b)).unwrap();
+        c = core
+            .branch_create_from_snapshot_within(s, Some("c"), None, None, Some(b))
+            .unwrap();
+        let sc = core.snapshot_create_for_branch_within(c, None, Some(c)).unwrap();
+        d = core
+            .branch_create_from_snapshot_within(sc, Some("d"), None, None, Some(c))
+            .unwrap();
+        assert_eq!(core.branch_created_within(c), vec![b]);
+        assert_eq!(core.snapshot_created_within(s), vec![b]);
+        assert_eq!(core.branch_created_within(d), vec![c, b], "the whole chain");
+        assert!(
+            core.branch_created_within(b).is_empty(),
+            "B was created unbound"
+        );
+        assert!(core.snapshot_created_within(base).is_empty());
+        core.branch_delete(c, true).unwrap();
+        assert_eq!(
+            core.branch_created_within(d),
+            vec![c, b],
+            "kept after C is deleted"
+        );
+        core.commit().unwrap();
+    }
+    let core = open(&store);
+    assert_eq!(
+        core.snapshot_created_within(s),
+        vec![b],
+        "survives a reopen"
+    );
+    assert_eq!(core.branch_created_within(d), vec![c, b]);
+    assert!(core.branch_created_within(b).is_empty());
+}

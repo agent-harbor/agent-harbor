@@ -6048,12 +6048,44 @@ pub async fn resolve_session_reference(
     Ok(Json(ResolvedSession { view, superseded }).into_response())
 }
 
+/// What a [`session_view`] computes besides the session's record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDetail {
+    /// Everything `GET /api/v1/sessions/{id}` answers, including the
+    /// prompt-cache warmth estimate, which reads the session's history the
+    /// first time the tracker sees the session.
+    Full,
+    /// The view without the estimate, so without reading the history: for a
+    /// caller that uses only the record's fields, such as the daemon's
+    /// upstream registering the session with a server on every upload pass
+    /// (`ah_server::direct_upstream`). Reading a recording of hundreds of
+    /// megabytes there decoded all of it, gigabytes in memory, each time
+    /// (AH-MEM-CAP, bare-001 2026-11-25, `specs/Process-Memory-Bounds.md`
+    /// PMB-AREQ1).
+    Registration,
+}
+
 /// Get a specific session
 pub async fn get_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionView>> {
+    session_view(&state, &tenant_ctx, &session_id, SessionDetail::Full)
+        .await
+        .map(Json)
+}
+
+/// The session `session_id` as [`get_session`] answers it, with `detail`.
+pub async fn session_view(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    detail: SessionDetail,
+) -> ServerResult<SessionView> {
+    let state = state.clone();
+    let tenant_ctx = tenant_ctx.clone();
+    let session_id = session_id.to_string();
     let mut internal_session = match require_tenant_session(&state, &tenant_ctx, &session_id).await
     {
         Ok(session) => session,
@@ -6064,7 +6096,7 @@ pub async fn get_session(
                 let session =
                     crate::handlers::fleet_sessions::fleet_session_view(upstream.as_ref(), &entry)
                         .await;
-                return Ok(Json(SessionView::new(session)));
+                return Ok(SessionView::new(session));
             }
             return Err(ServerError::SessionNotFound(missing));
         }
@@ -6096,13 +6128,16 @@ pub async fn get_session(
         .await;
     }
     // The session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
-    // § "Where it lives").
-    internal_session.session.activity.cache_warmth = state
-        .cache_warmth
-        .session_warmth(&internal_session.session, || async {
-            load_session_events_with_ahr(&state, &session_id).await.events
-        })
-        .await;
+    // § "Where it lives"); a registration view leaves it out rather than read
+    // the history for it.
+    if detail == SessionDetail::Full {
+        internal_session.session.activity.cache_warmth = state
+            .cache_warmth
+            .session_warmth(&internal_session.session, || async {
+                load_session_events_with_ahr(&state, &session_id).await.events
+            })
+            .await;
+    }
     // Whether its recorder has not reconnected since this daemon started
     // (`specs/Live-Upgrades.md` OD-5).
     state
@@ -6161,10 +6196,10 @@ pub async fn get_session(
         stored.as_ref().map(|stored| &stored.session.status),
     );
     let view = SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
-    Ok(Json(match origin {
+    Ok(match origin {
         Some(origin) => view.with_origin(origin),
         None => view,
-    }))
+    })
 }
 
 /// Whether the store (`stored`, the status its row holds) already holds the
@@ -18437,6 +18472,130 @@ mod tests {
         assert_eq!(
             live_one.map(|session| &session.status),
             Some(&SessionStatus::Running)
+        );
+    }
+
+    /// HHP-M2 L1: a page's costs are read from the rows' usage folds, in one
+    /// read, and a row without one costs no history: GET /sessions over
+    /// sessions whose rows have no usage fold reads none of their histories,
+    /// shows no cost for them, and has their usage filled in the background,
+    /// one recording at a time, after which the page shows the usage
+    /// summary's figures.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn list_costs_without_a_usage_fold_read_no_history() {
+        use ah_rest_api_contract::{SessionLlmUsageEvent, TokenUsage};
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let config = crate::ServerConfig {
+            recordings_dir: Some(temp.path().join("recordings")),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let registry = state.ahr_event_writers.clone().expect("a writer registry");
+        let usage = |request_id: &str, input: u64| {
+            SessionEvent::LlmUsage(SessionLlmUsageEvent {
+                request_id: request_id.as_bytes().to_vec(),
+                role: b"main".to_vec(),
+                model: b"claude-opus-5-5".to_vec(),
+                source: b"local-proxy".to_vec(),
+                usage: Some(Arc::new(TokenUsage {
+                    input_tokens: Some(input),
+                    output_tokens: Some(10),
+                    ..TokenUsage::default()
+                })),
+                completed_at_ms: 1_786_000_000_000,
+                ..Default::default()
+            })
+        };
+        let ids: Vec<String> = (0..6).map(|index| format!("hhp-m2-l1-{index}")).collect();
+        for (index, id) in (1_u64..).zip(&ids) {
+            let events = [
+                SessionEvent::status(SessionStatus::Running, 1_786_000_000_000),
+                usage(&format!("{id}-req-1"), 1_000 * index),
+                usage(&format!("{id}-req-2"), 2_000 * index),
+            ];
+            for (event_idx, event) in (0_u32..).zip(&events) {
+                registry.write_event(id, event, event_idx).expect("write event");
+            }
+            registry.flush_session(id);
+        }
+        crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
+        // The rows as a build before HHP-M2 L1 left them (no usage fold),
+        // read by a server just started (nothing in memory).
+        sqlx::query("UPDATE recording_summaries SET usage_fold = NULL, usage_window = NULL")
+            .execute(state.db.pool())
+            .await
+            .expect("clear the usage folds");
+        registry.recording_summaries().expect("a maintainer").forget_usage_ledgers();
+
+        let start = Utc::now();
+        let page = || {
+            ids.iter()
+                .map(|id| test_session(id, SessionStatus::Running, start))
+                .collect::<Vec<_>>()
+        };
+        let loads_before = ids.iter().map(|id| history_loads_of(id)).collect::<Vec<_>>();
+        let mut sessions = page();
+        crate::handlers::usage_summary::attach_list_costs(
+            &state,
+            &TenantContext::default(),
+            &axum::http::Extensions::new(),
+            &mut sessions,
+        )
+        .await;
+        assert!(
+            sessions.iter().all(|session| session.cost.is_none()),
+            "no usage fold, no cost: {:?}",
+            sessions.iter().map(|session| &session.cost).collect::<Vec<_>>()
+        );
+
+        // The background fill makes them.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            sessions = page();
+            crate::handlers::usage_summary::attach_list_costs(
+                &state,
+                &TenantContext::default(),
+                &axum::http::Extensions::new(),
+                &mut sessions,
+            )
+            .await;
+            if sessions.iter().all(|session| session.cost.is_some()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the usage folds were not filled"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let table = crate::budget::price_table().expect("prices");
+        for ((index, id), session) in (1_u64..).zip(&ids).zip(&sessions) {
+            let mut summary = crate::usage_summary::UsageSummaryState::new();
+            summary.fold(&usage(&format!("{id}-req-1"), 1_000 * index));
+            summary.fold(&usage(&format!("{id}-req-2"), 2_000 * index));
+            assert_eq!(
+                session.cost,
+                crate::usage_summary::list_cost(&summary.summary(id, 0, table)),
+                "{id}: the usage summary's figure"
+            );
+        }
+        assert_eq!(
+            ids.iter().map(|id| history_loads_of(id)).collect::<Vec<_>>(),
+            loads_before,
+            "listing and filling read no session's history"
+        );
+        // The page was read many times while the fills ran (every 100 ms):
+        // each session's recording was filled once.
+        let maintainer = Arc::clone(registry.recording_summaries().expect("a maintainer"));
+        assert_eq!(
+            ids.iter().map(|id| maintainer.usage_fills_of(id)).collect::<Vec<_>>(),
+            vec![1; ids.len()],
+            "repeated pages over the same rows fill each one once"
         );
     }
 

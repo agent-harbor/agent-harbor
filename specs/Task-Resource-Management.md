@@ -388,6 +388,19 @@ persistent record, and no persistent workspace intent of the local
 resource-intent ledger, names it or its branch; and the local ledger could be
 read at all (a pass that cannot read it destroys nothing).
 
+When `ah branch delete` keeps a deleted ZFS branch's children by promoting the
+dependent clone ([snapshot.md § delete](CLI/snapshot.md#ah-branch)), the
+snapshots `zfs promote` moves to that clone keep their own identities, and the
+deleted branch's origin snapshot, which the promoted clone now depends on, is
+**charged** to the promoted branch: the snapshots daemon sets its `ah:branch`
+and `ah:lease-id` to the promoted branch's and records the former owner as
+`ah:charged-from=<branch>/<lease-id>`. The former owner's exact delete and
+absence check then find it no longer its own and treat it as gone from that
+obligation; the promoted branch's teardown deletes it after its clone. Before
+promoting, the daemon deletes the deleted branch's own snapshots that nothing
+depends on, so none is moved where no obligation would delete it. (WA3b D1,
+2026-11-25.)
+
 1. **Attributed** — a record in **this user's** registry names that exact
    object, with the same `ah:branch` and a kind matching its lifecycle (exactly
    one record per branch), and the recorded owner is **provably dead**: its

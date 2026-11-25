@@ -1752,8 +1752,13 @@ Recommended layout:
   bin/llm-api-proxy
   share/agent-harbor/ah-lib
 /var/lib/agent-harbor/current -> versions/<version>
+/var/lib/agent-harbor/users/<uid>/           # one user's live references and pins
 /usr/bin/ah                                  # stable launcher
 ```
+
+<!-- The users/<uid>/ line (S5), approved by Zahary Karadjov, 2026-11-25
+(bpp-answers-2026-11-25.md Part 12, AS3); not implemented until BPP-M2q. The
+rules are Packaging.md § Store access by other users. -->
 
 For systemd-managed per-user daemon installs, package a user `.socket` and
 `.service` pair. Use socket activation for `control_sock`, `task_manager_sock`,
@@ -1857,7 +1862,9 @@ Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md, IS-M6 Q3: "D1: approve,
 from bpp-is-m6-q3-deadline-question.md. Amended with the implementation
 (2026-11-25): how `upgrade` tells "replaced" from "deferred" (the PID file's
 inode; the last two sentences of the "Upgrade request" rule) and that a
-starting image removes an earlier image's state file. -->
+starting image removes an earlier image's state file. These implementation
+amendments (QA1-QA4) were Approved by Zahary Karadjov, 2026-11-25
+(bpp-answers-2026-11-25.md Part 13). -->
 
 OpenRC has no socket activation. `supervise-daemon` starts the daemon, the
 daemon binds the socket itself, and once it exits nothing accepts
@@ -2087,6 +2094,13 @@ The hot-upgrade guarantee on Windows starts after runners are launched from the
 activation store. Packages that launch `ah agent record` directly from
 installer-owned `resources\cli\ah.exe` are not hot-upgrade capable because
 the MSI may attempt to replace or remove that file.
+Until then, the MSI refuses an install, upgrade or repair, killing nothing,
+while any process runs from its installation directory, and the app's updater
+defers while sessions are live
+([Packaging.md § Windows Updates](Packaging.md#windows-updates)). That updater
+stops an idle daemon by listing its sessions and then stopping it; the window
+between the two is accepted until the daemon offers an atomic "stop if idle"
+(`issues/2026-11-25-the-per-user-daemon-has-no-atomic-stop-if-idle-so-a-session-started-between-the-check-and-the-stop-is-cut-off.org`).
 
 Named pipe reconnect is the default Windows transport strategy. TCP REST socket
 sharing through `WSADuplicateSocket` is optional and must be capability-gated;

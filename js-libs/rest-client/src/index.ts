@@ -387,6 +387,8 @@ export type {
   ContractLlmPolicy,
   ContractContraction,
   ContractPathFocus,
+  LaunchNamedStartingPoint,
+  PreviewConfiguredAccount,
   ContractRepository,
   ExecutionContract,
   ExecutionContractRecord,

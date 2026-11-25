@@ -44,6 +44,7 @@ pub mod fragment;
 pub mod gateway_launch;
 pub mod grants;
 pub mod install;
+pub mod intent_requests;
 pub mod manage;
 pub mod market;
 pub mod options;

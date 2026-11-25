@@ -19,7 +19,7 @@
  * Pure.
  */
 
-import type { OperatorAttention, OperatorHistory } from './model.js';
+import type { NearLimitState, OperatorAttention, OperatorHistory, RemedySummary } from './model.js';
 
 export interface AttentionTotals {
   activeSeconds: number;
@@ -110,22 +110,60 @@ export const NEAR_LIMIT_MIN_ANSWERED = 20;
 export const HEALTHY_ACTIVE_HOURS_PER_WEEK = 25;
 
 export interface PracticalLimit {
-  /** `near-practical-limit` when every condition holds, else `normal`. */
-  state: 'normal' | 'near-practical-limit';
+  state: NearLimitState;
   /** Resolved without you over the span, 0..1; `null` under the minimum of answered items. */
   share: number | null;
   activeHours: number;
   /** The healthy load scaled to the span, in active hours. */
   healthyHours: number;
+  /**
+   * The offered remedies that keep the fleet from the limit (condition 4),
+   * in the order to list them: `operator.away_work` first, then as offered.
+   * Empty unless the state is `remedies-left`.
+   */
+  left: RemedySummary[];
 }
 
 /**
- * Whether the fleet already runs close to what is practically possible
- * (specs/Fleet-Balance/Remedies.md § Near the practical limit; the operator,
- * 2026-11-25): the operator is the bottleneck, the manager and automatic
- * answers already resolve most blocked sessions without them, and they have
- * already put in a full load of active time. Then the presentations reassure
- * instead of asking the operator to answer faster.
+ * Whether a remedy keeps the fleet from the practical limit (Remedies.md §
+ * Near the practical limit, condition 4): a remedy of another kind that
+ * applies (`inference.*`, `compute.*`, `backlog.*` but `backlog.unblock`,
+ * and `operator.away_work`), or a steering-reduction remedy not yet
+ * addressed (any other `operator.*`). A remedy the server offers is open
+ * and unaddressed; one kept from the offers by the workspace's cap, or
+ * addressed (done, verified, unverified, or under a "Don't suggest this
+ * again" rule), is not offered, so it does not count. `release.*` grows
+ * nothing and does not count either.
+ */
+export function keepsFromLimit(r: RemedySummary): boolean {
+  const [family] = r.action.split('.');
+  if (r.action === 'backlog.unblock') return false;
+  return (
+    family === 'inference' || family === 'compute' || family === 'backlog' || family === 'operator'
+  );
+}
+
+/**
+ * The offered remedies that keep the fleet from the limit, in the order
+ * "What's left before the practical limit" lists them: the away-hours
+ * remedy first, since it asks for no more of the operator than a
+ * conversation (Away-Hours.md § Ranking), then as the server ranked them.
+ */
+export function remediesLeft(remedies: readonly RemedySummary[]): RemedySummary[] {
+  const away = (r: RemedySummary) => r.action === 'operator.away_work';
+  const left = remedies.filter(keepsFromLimit);
+  return [...left.filter(away), ...left.filter(r => !away(r))];
+}
+
+/**
+ * How far the fleet is from its end state (specs/Fleet-Balance/Remedies.md
+ * § Near the practical limit; the operator, 2026-11-25, amended by
+ * FBAL-AREQ16): the operator is the bottleneck, the manager and automatic
+ * answers already resolve most blocked sessions without them, they have
+ * already put in a full load of active time, and the reasonable remedies
+ * are exhausted. With the first three and remedies left, `remedies-left`;
+ * otherwise `normal`. `remedies` are the offered remedies; `null` while
+ * they are not read, which leaves the fourth condition unproven.
  */
 export function practicalLimit(input: {
   operatorBinds: boolean;
@@ -133,6 +171,7 @@ export function practicalLimit(input: {
   forYou: number;
   activeSeconds: number;
   spanMs: number;
+  remedies: readonly RemedySummary[] | null;
   autonomy?: number;
   healthyHoursPerWeek?: number;
 }): PracticalLimit {
@@ -142,10 +181,16 @@ export function practicalLimit(input: {
   const healthyHours =
     ((input.healthyHoursPerWeek ?? HEALTHY_ACTIVE_HOURS_PER_WEEK) * input.spanMs) /
     (7 * 86_400_000);
-  const near =
+  const loaded =
     input.operatorBinds &&
     share !== null &&
     share >= (input.autonomy ?? NEAR_LIMIT_AUTONOMY) &&
     activeHours >= healthyHours;
-  return { state: near ? 'near-practical-limit' : 'normal', share, activeHours, healthyHours };
+  const left = remediesLeft(input.remedies ?? []);
+  const state: NearLimitState = !loaded
+    ? 'normal'
+    : input.remedies === null || left.length > 0
+      ? 'remedies-left'
+      : 'near-practical-limit';
+  return { state, share, activeHours, healthyHours, left: state === 'remedies-left' ? left : [] };
 }
