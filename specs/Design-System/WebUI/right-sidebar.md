@@ -179,7 +179,14 @@ Top workflows, each of which must be fast and obvious from a screenshot:
 - **RSB-15** **Proposed, expanded:** the whole text, soft-wrapped paragraphs
   (no hard line breaks from the spec file), line measure 45–75 ch at every
   width (the `prose-card-grid` with `--card-min: 40ch` and a ≤ 80 ch
-  maximum); `less ▴` collapses.
+  maximum); `less ▴` collapses. A group with **one card** in a sidebar wide
+  enough for two measures: the card spans the full width and its prose flows
+  into **two balanced columns** (operator, 2026-11-25, asked how a lone wide
+  card should keep its measure: "Two text columns"), each 45–75 ch, a
+  paragraph kept in one column where it can be, the page gutter between
+  them; the clamped excerpt shows three lines in each column. Narrower than
+  two measures, or with two or more cards, nothing changes (`.prose-columns`
+  in app.css).
 - **RSB-16** **Editing (title or text):** hovering an editable field shows a
   dashed outline and a text cursor; editing replaces it with an input or an
   auto-growing textarea of the same font size and position (no jump > 2 px

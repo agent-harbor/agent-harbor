@@ -2853,6 +2853,30 @@ select option {
       grid-template-columns: minmax(0, 1fr);
     }
   }
+  /* A group's one card, as wide as the sidebar (right-sidebar.md RSB-15; the
+     operator, 2026-11-25: "Two text columns"): its prose flows into two
+     balanced columns once two measures fit (45ch each, the measure's floor),
+     each at most 75ch, a paragraph kept in one column where it can be; the
+     gap is the page gutter, as between two text columns of a page. A
+     narrower card keeps one column. */
+  .prose-card-grid > :only-child .prose-columns {
+    columns: 2 45ch;
+    column-gap: var(--spacing-gutter-page);
+    max-width: calc(150ch + var(--spacing-gutter-page));
+  }
+  .prose-card-grid > :only-child .prose-columns > * {
+    break-inside: avoid-column;
+  }
+  /* The clamped excerpt: three lines in each column, then cut (its "more"
+     shows the rest); a line clamp cannot span columns. */
+  .prose-card-grid > :only-child p.prose-columns {
+    display: block;
+    -webkit-line-clamp: none;
+    line-clamp: none;
+    column-fill: auto;
+    height: 3lh;
+    overflow: hidden;
+  }
 }
 
 /* =============================================================================
