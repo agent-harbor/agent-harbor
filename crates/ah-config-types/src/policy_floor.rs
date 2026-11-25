@@ -1558,6 +1558,27 @@ security_critical_keys! {
         // absent floor: Reprobuild's cache-root resolution stands.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[badges] merge-detector-interval` (`specs/Configuration.md`
+    /// § "`[badges]` Section", badge M6): the periodic merge detector's
+    /// cadence. Honoured only from trusted scopes, as every
+    /// `[repository-fetcher]` key is, and read by the daemon only from the
+    /// system, managed and user files (`crate::host_section`): the detector
+    /// is one per machine, and a repository must not make it pass at its
+    /// floor. Neither direction is "safe", so the rule is not to listen.
+    BadgesMergeDetectorInterval => "badges.merge-detector-interval",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (1m) stands.
+        AbsentFloor::LowerScopeStands,
+        // The detector is the user's own; a third-party grant adds nothing.
+        GrantFloor::LatticeOnly;
+    /// `[badges] merge-detector-lookback`: the oldest request the detector
+    /// watches. A repository must not shorten it to stop the user's merges
+    /// being observed, nor lengthen it to keep heads and interests longer.
+    BadgesMergeDetectorLookback => "badges.merge-detector-lookback",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (90d) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -2994,7 +3015,8 @@ mod tests {
         // passkey keys (passkey-import.enabled and the templated
         // passkey-unattended.<provider> — Passkey-Credential-Importer PCI-M1)
         // and 14 repository-fetcher keys (the whole `[repository-fetcher]`
-        // section — Repository-State-Fetcher RSF-M1 stage 4).
+        // section — Repository-State-Fetcher RSF-M1 stage 4) and 2 badge
+        // detector keys (the whole `[badges]` section — badge M6, D7).
         assert_eq!(
             10 + 3
                 + 5
@@ -3018,10 +3040,11 @@ mod tests {
                 + 17
                 + 5
                 + 2
-                + 14,
-            110
+                + 14
+                + 2,
+            112
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 110);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 112);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3806,6 +3829,15 @@ mod tests {
             ),
             (
                 K::RepositoryFetcherReprobuildClonesRoot,
+                AbsentFloor::LowerScopeStands,
+            ),
+            // Badge M6 (D7): as the fetcher's keys.
+            (
+                K::BadgesMergeDetectorInterval,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::BadgesMergeDetectorLookback,
                 AbsentFloor::LowerScopeStands,
             ),
         ];

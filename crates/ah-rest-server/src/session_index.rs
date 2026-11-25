@@ -1280,12 +1280,16 @@ fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) 
                     break;
                 }
                 for item in pending {
-                    let result = index_session_full(
-                        &state,
-                        &store,
-                        &org_id,
-                        &item.session_id,
-                        item.has_session_row,
+                    // HHP-M1: each session indexed is timed as `session_index`.
+                    let result = ah_hub_metrics::time_job(
+                        ah_hub_metrics::Job::SessionIndex,
+                        index_session_full(
+                            &state,
+                            &store,
+                            &org_id,
+                            &item.session_id,
+                            item.has_session_row,
+                        ),
                     )
                     .await;
                     match result {

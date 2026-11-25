@@ -7592,6 +7592,43 @@ fn preserve_native_session_files_env_suppresses_cleanup_targeting() {
     );
 }
 
+/// MiniMax Code campaign M5: a supervised run's session histories go
+/// together with the SQLite index that lists them; the login, the config
+/// (custom providers) and the MCP list stay.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn prunes_minimax_code_sessions_with_their_index_without_removing_auth() {
+    let _log = create_test_log("minimax-code-session-artifact-prune");
+    let home = tempfile::TempDir::new().expect("temp agent home should be created");
+    let kept = [
+        home.path().join(".minimax/auth/prod/global/client/auth.json"),
+        home.path().join(".minimax/config.yaml"),
+        home.path().join(".minimax/mcp.json"),
+    ];
+    let pruned = [
+        home.path()
+            .join(".minimax/v2/sessions/2026/11/24/05-53-53-951-session_bXZz/messages.jsonl"),
+        home.path().join(".minimax/v2/sqlite/session-index.sqlite"),
+    ];
+    for path in kept.iter().chain(&pruned) {
+        tokio::fs::create_dir_all(path.parent().unwrap()).await.expect("parent");
+        tokio::fs::write(path, "{}").await.expect("fixture file");
+    }
+
+    let report =
+        AgentStartArgs::prune_agent_home_session_artifacts(AgentSoftware::MinimaxCode, home.path())
+            .await;
+
+    assert_eq!(report.failed_paths, 0);
+    assert_eq!(report.removed_paths, 2, "v2/sessions/ and v2/sqlite/");
+    for path in &kept {
+        assert!(path.exists(), "{} must be preserved", path.display());
+    }
+    for path in &pruned {
+        assert!(!path.exists(), "{} should be pruned", path.display());
+    }
+}
+
 /// Muse campaign M5: a supervised Muse run's session logs go together with
 /// the index that lists them; the credential, settings and installed
 /// plugins stay.
@@ -8158,6 +8195,10 @@ fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
         "AH_CMDTRACE_CONNECT_REDIRECTS",
         "93.184.216.34:443=127.0.0.1:5555",
     );
+    let _hosts = EnvVarGuard::set(
+        "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS",
+        "example.com:443=127.0.0.1:5555",
+    );
     let _skip_count = EnvVarGuard::set(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV, "1");
     let _shim = EnvVarGuard::set_path(RAW_CONNECT_REDIRECT_SHIM_ENV, &shim);
     let _preload = EnvVarGuard::remove(native_preload_var());
@@ -8169,6 +8210,10 @@ fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
     assert_eq!(
         env_map.get("AH_CMDTRACE_CONNECT_REDIRECTS"),
         Some(&"93.184.216.34:443=127.0.0.1:5555".to_string())
+    );
+    assert_eq!(
+        env_map.get("AH_CMDTRACE_CONNECT_REDIRECT_HOSTS"),
+        Some(&"example.com:443=127.0.0.1:5555".to_string())
     );
     // Propagation is never scoped to the immediate child, on any platform:
     // the propagation hooks protect the images that cannot take the shim
@@ -8275,6 +8320,7 @@ async fn test_mcp_config_tilde_expansion() {
         grok_model: None,
         muse_model: None,
         zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -8284,6 +8330,7 @@ async fn test_mcp_config_tilde_expansion() {
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
@@ -8429,6 +8476,7 @@ async fn test_mcp_config_absolute_path() {
         grok_model: None,
         muse_model: None,
         zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -8438,6 +8486,7 @@ async fn test_mcp_config_absolute_path() {
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
@@ -9390,7 +9439,11 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
             adds_route,
             pid_file.clone(),
             control_sock.clone(),
-            known_socket.then(|| daemon_socket.clone()),
+            &DaemonTaskManagerSockets {
+                candidates: vec![daemon_socket.clone()],
+                own_socket: known_socket.then(|| daemon_socket.clone()),
+                observed: true,
+            },
         )
     };
     let mut lines = Vec::new();
@@ -9422,7 +9475,8 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
         assert_eq!(
             route(false, true, known_socket),
             RecordedAcpEventRoute::DirectToDaemon {
-                daemon_pid_file: pid_file.clone()
+                daemon_pid_file: pid_file.clone(),
+                daemon_observed: true,
             },
             "log: {}",
             log.display()
@@ -9433,6 +9487,7 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
         RecordedAcpEventRoute::DirectToDaemonSocket {
             daemon_pid_file: pid_file.clone(),
             daemon_socket: daemon_socket.clone(),
+            daemon_observed: true,
         },
         "a recorder socket that is not the daemon's is replaced by the daemon's own; log: {}",
         log.display()
@@ -9447,6 +9502,330 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
         },
         "with no daemon socket known, the daemon-client route names this launch's daemon; \
          log: {}",
+        log.display()
+    );
+}
+
+/// A recorded ACP launch whose recorder's socket is not the daemon's is
+/// handed the direct route to the daemon's own socket only while a daemon is
+/// running or being started at the launch's PID file; with none — no lock
+/// file beside the PID file, or a stale one — nothing will bind that socket,
+/// and the daemon-client route to the launch's daemon serves it instead. A
+/// recorder handed the cold-start socket keeps the direct route to it
+/// whatever the daemon's state (its own daemon start binds it), naming
+/// whether the launch could see that daemon.
+///
+/// Before this the cold-start socket was offered as the daemon's own whenever
+/// no daemon had published one, so a launch whose recorder reports to no
+/// daemon (`remote_agent_matrix`'s real-agent cells) had its wrapper wait for
+/// a socket nothing binds until the ACP client's watchdog
+/// (the resolved issue `2026-11-24-a-recorded-real-acp-cells-agent-start-waits-on-a-daemon-socket-nothing-serves`);
+/// the first assertion failed on that code.
+///
+/// @tag acp
+/// @tag recorder
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+#[test]
+#[serial_test::parallel(env)]
+fn recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves_it() {
+    use ah_server::client::DaemonStartState::{Absent, Running, Starting, Unobservable};
+    let log = create_test_log("recorded-acp-daemon-own-socket");
+    let pid_file = PathBuf::from("/run/ah/server.pid");
+    let control_sock = PathBuf::from("/run/ah/control.sock");
+    let cold_start = PathBuf::from("/run/ah/task-manager.sock");
+    let custom = PathBuf::from("/run/ah/custom-daemon.sock");
+    let recorder_own = PathBuf::from("/tmp/ah-m12-tm-qwen-4242.sock");
+    let published = |served: Option<&PathBuf>| {
+        Some(Box::new(ah_server::pidfile::DaemonPidFile {
+            pid: 4242,
+            version: "test".into(),
+            started_at: "now".into(),
+            control_sock: control_sock.clone(),
+            task_manager_sock: served.cloned(),
+            ..Default::default()
+        }))
+    };
+    let mut lines = Vec::new();
+    let mut route = |state: ah_server::client::DaemonStartState, recorder_socket: &Path| {
+        let sockets = daemon_task_manager_sockets(&state, cold_start.clone());
+        let route = recorded_acp_event_route(
+            false,
+            recorded_acp_requests_direct_route(
+                AgentSoftware::Acp,
+                true,
+                Some(recorder_socket),
+                &sockets.candidates,
+            ),
+            pid_file.clone(),
+            control_sock.clone(),
+            &sockets,
+        );
+        lines.push(format!(
+            "{state:?} recorder={} -> {sockets:?} -> {route:?}",
+            recorder_socket.display()
+        ));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        route
+    };
+    let daemon_client = RecordedAcpEventRoute::DaemonClient {
+        daemon: ah_core::task_manager_wire::AcpClientDaemon {
+            pid_file: pid_file.clone(),
+            control_sock: control_sock.clone(),
+        },
+    };
+    let own = |socket: &PathBuf| RecordedAcpEventRoute::DirectToDaemonSocket {
+        daemon_pid_file: pid_file.clone(),
+        daemon_socket: socket.clone(),
+        daemon_observed: true,
+    };
+
+    // No daemon running or being started: no lock file at all (nobody ever
+    // started one there), or lock files nobody holds (a stale PID file).
+    for state in [Unobservable, Absent] {
+        assert_eq!(
+            route(state.clone(), &recorder_own),
+            daemon_client,
+            "{state:?}: nothing will bind the daemon's socket, so the wrapper is not sent to \
+             wait for it; log: {}",
+            log.display()
+        );
+    }
+
+    // A daemon running or being started serves the launch over its own
+    // socket (the regression guard for the route's purpose).
+    for state in [Starting, Running { published: None }] {
+        assert_eq!(
+            route(state.clone(), &recorder_own),
+            own(&cold_start),
+            "{state:?}: the daemon being started binds the cold-start socket; log: {}",
+            log.display()
+        );
+    }
+    assert_eq!(
+        route(
+            Running {
+                published: published(Some(&custom))
+            },
+            &recorder_own
+        ),
+        own(&custom),
+        "a running daemon's published socket; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        route(
+            Running {
+                published: published(None)
+            },
+            &recorder_own
+        ),
+        daemon_client,
+        "a running daemon that serves no task-manager socket; log: {}",
+        log.display()
+    );
+
+    // A recorder handed the daemon's cold-start socket reports over it and
+    // keeps the direct route to it, as on a cold start.
+    for (state, observed) in [(Unobservable, false), (Absent, true), (Starting, true)] {
+        assert_eq!(
+            route(state.clone(), &cold_start),
+            RecordedAcpEventRoute::DirectToDaemon {
+                daemon_pid_file: pid_file.clone(),
+                daemon_observed: observed,
+            },
+            "{state:?}; log: {}",
+            log.display()
+        );
+    }
+}
+
+/// The Linux sandbox carries the directory of the task-manager socket the
+/// agent is handed, not only the recorder's. On the direct route to the
+/// daemon's own socket the Harbor ACP wrapper's `--task-manager-socket` is the
+/// daemon's (in dev mode `<runtime>/ah-dev/<checkout>/task-manager.sock`)
+/// while the recorder's is a local `ah task create`'s, in another directory;
+/// carrying only the recorder's left the wrapper unable to reach the socket
+/// it was handed, and it waited its whole connect budget (issue
+/// `2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed`).
+/// The first assertion failed on that code.
+///
+/// Real directories, no mocks: the helper's only input from the world is
+/// whether each directory exists.
+///
+/// @tag acp
+/// @tag sandbox
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+/// @spec specs/Sandboxing/Local-Sandboxing-on-Linux.md
+#[test]
+fn the_linux_sandbox_carries_the_directory_of_the_socket_the_agent_is_handed() {
+    let log = create_test_log("sandbox-carries-handed-task-manager-socket-dir");
+    let root = tempfile::tempdir().expect("scratch directory");
+    let recorder_dir = root.path().join("ah-task-create");
+    let daemon_dir = root.path().join("ah-dev").join("checkout");
+    std::fs::create_dir_all(&recorder_dir).expect("recorder socket directory");
+    std::fs::create_dir_all(&daemon_dir).expect("daemon socket directory");
+    let recorder_socket = recorder_dir.join("tm-4242-0.sock");
+    let daemon_socket = daemon_dir.join("task-manager.sock");
+    let mut lines = Vec::new();
+    let mut carried = |recorder: Option<&Path>, agent: Option<&Path>| {
+        let dirs = sandbox_task_manager_socket_dirs(recorder, agent);
+        lines.push(format!("recorder={recorder:?} agent={agent:?} -> {dirs:?}"));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        dirs
+    };
+
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&daemon_socket)),
+        vec![recorder_dir.clone(), daemon_dir.clone()],
+        "the direct route to the daemon's own socket: both the recorder's socket directory \
+         (AH_TASK_MANAGER_SOCKET) and the daemon's, which the wrapper connects to; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&recorder_socket)),
+        vec![recorder_dir.clone()],
+        "the agent handed the recorder's own socket: its directory, once; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        carried(None, Some(&daemon_socket)),
+        vec![daemon_dir.clone()],
+        "no recorder socket: the agent's; log: {}",
+        log.display()
+    );
+    let gone = root.path().join("never-created").join("task-manager.sock");
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&gone)),
+        vec![recorder_dir],
+        "a directory that does not exist is not carried (nothing to bind); log: {}",
+        log.display()
+    );
+    assert!(
+        carried(None, None).is_empty(),
+        "no socket, nothing carried; log: {}",
+        log.display()
+    );
+}
+
+/// The macOS sandbox admits a connect to exactly the task-manager sockets the
+/// workload is handed — the recorder's and, on the direct route to the
+/// daemon's own socket, the daemon's `$AH_HOME/task-manager.sock` — each as
+/// given and as Seatbelt resolves it (`/private/var/folders/…` for the
+/// temporary directory's `/var/folders/…`), and never a directory, the
+/// daemon's control socket or its ACP socket, even through a symbolic link.
+/// Before, the macOS arm named neither task-manager socket, so the Harbor ACP
+/// wrapper's connect was refused with `EPERM`.
+///
+/// Real directories and socket paths, no mocks: the helper's only input from
+/// the world is how each path resolves.
+///
+/// @tag acp
+/// @tag sandbox
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+/// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_sandbox_admits_exactly_the_task_manager_sockets_the_workload_is_handed() {
+    let log = create_test_log("macos-sandbox-admits-handed-task-manager-sockets");
+    // Every socket is handed through a symbolic link to its real directory,
+    // as `/var/folders/…` reaches `/private/var/folders/…`, so each has a
+    // resolved form distinct from the path it is handed as, wherever the
+    // temporary directory is.
+    let root = tempfile::tempdir().expect("scratch directory");
+    let real = root.path().join("real");
+    std::fs::create_dir_all(&real).expect("real directory");
+    let linked = root.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).expect("link to the real directory");
+    let ah_home = linked.join("ah-home");
+    let recorder_dir = linked.join("ah-task-create");
+    std::fs::create_dir_all(&ah_home).expect("AH_HOME");
+    std::fs::create_dir_all(&recorder_dir).expect("recorder socket directory");
+    let recorder_socket = recorder_dir.join("tm-4242-0.sock");
+    let daemon_socket = ah_home.join("task-manager.sock");
+    let control_socket = ah_home.join("daemon.sock");
+    let custom_control_socket = ah_home.join("c.sock");
+    let acp_socket = recorder_dir.join("acp.sock");
+    let never_admitted = vec![control_socket.clone(), custom_control_socket.clone()];
+    let resolved = |socket: &Path| {
+        socket
+            .parent()
+            .expect("socket parent")
+            .canonicalize()
+            .expect("canonical socket directory")
+            .join(socket.file_name().expect("socket name"))
+    };
+    assert_ne!(
+        resolved(&daemon_socket),
+        daemon_socket,
+        "precondition: the linked directory resolves elsewhere ({})",
+        linked.display()
+    );
+    let mut lines = Vec::new();
+    let mut admitted = |recorder: Option<&Path>, agent: Option<&Path>| {
+        let forms = macos_sandbox_task_manager_sockets(recorder, agent, &never_admitted);
+        lines.push(format!(
+            "recorder={recorder:?} agent={agent:?} -> {forms:?}"
+        ));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        forms
+    };
+
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&daemon_socket)),
+        vec![
+            recorder_socket.clone(),
+            resolved(&recorder_socket),
+            daemon_socket.clone(),
+            resolved(&daemon_socket),
+        ],
+        "the direct route to the daemon's own socket: the recorder's socket and the daemon's, \
+         each as handed and resolved, and nothing else; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&recorder_socket)),
+        vec![recorder_socket.clone(), resolved(&recorder_socket)],
+        "the agent handed the recorder's own socket: admitted once; log: {}",
+        log.display()
+    );
+    for private in [&control_socket, &custom_control_socket, &acp_socket] {
+        assert_eq!(
+            admitted(Some(&recorder_socket), Some(private)),
+            vec![recorder_socket.clone(), resolved(&recorder_socket)],
+            "{} is the daemon's control or ACP socket and is never admitted, even when handed \
+             as a task-manager socket; log: {}",
+            private.display(),
+            log.display()
+        );
+    }
+    assert_eq!(
+        admitted(None, Some(&resolved(&control_socket))),
+        Vec::<PathBuf>::new(),
+        "the control socket by its resolved path is refused too; log: {}",
+        log.display()
+    );
+    // A handed socket that is itself a symbolic link to the control socket
+    // resolves to it, and is refused although neither its name nor the path
+    // it is handed as is the control socket's.
+    std::fs::write(&control_socket, b"").expect("stand-in for the control socket");
+    let linked_socket = recorder_dir.join("tm-link.sock");
+    std::os::unix::fs::symlink(&control_socket, &linked_socket)
+        .expect("link to the control socket");
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&linked_socket)),
+        vec![recorder_socket.clone(), resolved(&recorder_socket)],
+        "a socket linked to the control socket is never admitted; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        admitted(Some(Path::new("relative/tm.sock")), None),
+        Vec::<PathBuf>::new(),
+        "a relative path names no socket the profile can match; log: {}",
+        log.display()
+    );
+    assert!(
+        admitted(None, None).is_empty(),
+        "no socket, nothing admitted; log: {}",
         log.display()
     );
 }
@@ -9484,29 +9863,29 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         ..Default::default()
     };
     let observe = |label: &str| {
-        let candidates = daemon_task_manager_socket_candidates(&pid_file, cold_start.clone());
+        let sockets = observe_daemon_task_manager_sockets(&pid_file, cold_start.clone());
+        let candidates = &sockets.candidates;
         let direct_for_cold_start = recorded_acp_requests_direct_route(
             AgentSoftware::Acp,
             true,
             Some(&cold_start),
-            &candidates,
+            candidates,
         );
-        let direct_for_custom = recorded_acp_requests_direct_route(
-            AgentSoftware::Acp,
-            true,
-            Some(&custom),
-            &candidates,
-        );
+        let direct_for_custom =
+            recorded_acp_requests_direct_route(AgentSoftware::Acp, true, Some(&custom), candidates);
         std::fs::write(
             &log,
             format!(
-                "{}{label}: candidates={candidates:?} direct(cold_start)={direct_for_cold_start} \
+                "{}{label}: sockets={sockets:?} direct(cold_start)={direct_for_cold_start} \
                  direct(custom)={direct_for_custom}\n",
                 std::fs::read_to_string(&log).unwrap_or_default()
             ),
         )
         .expect("write the test log");
-        (direct_for_cold_start, direct_for_custom)
+        (
+            (direct_for_cold_start, direct_for_custom),
+            sockets.own_socket,
+        )
     };
 
     // A running daemon (it holds its instance lock) published a custom socket.
@@ -9521,7 +9900,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         .expect("publish the PID file");
     assert_eq!(
         observe("running daemon on a custom socket"),
-        (false, true),
+        ((false, true), Some(custom.clone())),
         "the running daemon owns only the socket it publishes: a recorder handed the default \
          socket gets no direct route to it; log: {}",
         log.display()
@@ -9532,8 +9911,9 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
     drop(daemon);
     assert_eq!(
         observe("stale PID file"),
-        (true, false),
-        "a stale PID file's socket belongs to no daemon; log: {}",
+        ((true, false), None),
+        "a stale PID file's socket belongs to no daemon, and with no daemon running or being \
+         started no socket is the daemon's own to hand a wrapper; log: {}",
         log.display()
     );
 
@@ -9541,7 +9921,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
     std::fs::remove_file(&pid_file).expect("remove the PID file");
     assert_eq!(
         observe("cold start"),
-        (true, false),
+        ((true, false), None),
         "log: {}",
         log.display()
     );
@@ -9557,7 +9937,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
     .expect("no other daemon holds it");
     assert_eq!(
         observe("starting daemon"),
-        (true, false),
+        ((true, false), Some(cold_start.clone())),
         "log: {}",
         log.display()
     );
@@ -11797,6 +12177,7 @@ fn vm_orch_test_args(
         grok_model: None,
         muse_model: None,
         zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -11806,6 +12187,7 @@ fn vm_orch_test_args(
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: vm_orchestrator.to_string(),
         vm_guest_os: vm_guest_os.to_string(),

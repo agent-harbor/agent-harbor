@@ -35,41 +35,16 @@
 //! logged with the key or the file, and `ah workspace repos` shows the model
 //! as not being refreshed.
 
-use std::collections::BTreeSet;
-
-use ah_config_types::repository_fetcher::{
-    DAEMON_SCOPE_TAGS, RepositoryFetcherLayer, ResolvedRepositoryFetcher,
-    resolve_repository_fetcher,
-};
+use ah_config_types::repository_fetcher::{RepositoryFetcherConfig, ResolvedRepositoryFetcher};
 use ah_repository_fetcher::FetcherConfig;
-use anyhow::Context;
 
 use crate::config::ConfigResult;
 
 /// The section's layers of `config` (lowest precedence first) resolved as
-/// the daemon reads them. A layer the daemon reads that failed to load is an
-/// error (module documentation).
+/// the daemon reads them ([`crate::host_section_config::resolve`]). A layer
+/// the daemon reads that failed to load is an error (module documentation).
 pub fn resolve(config: &ConfigResult) -> anyhow::Result<ResolvedRepositoryFetcher> {
-    if let Some(error) = config
-        .layer_errors
-        .iter()
-        .find(|error| DAEMON_SCOPE_TAGS.contains(&error.scope.policy_tag()))
-    {
-        // `LayerLoadError`'s `Display` names the file and the fault's key or
-        // position, never a value from it.
-        anyhow::bail!("{error}");
-    }
-    let layers = config
-        .effective
-        .layers()
-        .iter()
-        .filter_map(|view| {
-            RepositoryFetcherLayer::from_layer_document(view.scope.clone(), &view.document)
-                .transpose()
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .context("reading the [repository-fetcher] configuration")?;
-    resolve_repository_fetcher(&layers).map_err(|error| anyhow::anyhow!("{error}"))
+    crate::host_section_config::resolve::<RepositoryFetcherConfig>(config)
 }
 
 /// `base` with the section of `config` laid over it (module documentation).
@@ -79,7 +54,7 @@ pub fn fetcher_config(config: &ConfigResult, base: FetcherConfig) -> FetcherConf
         Ok(resolved) => resolved,
         Err(error) => return refused(base, &error),
     };
-    log_ignored(&resolved);
+    crate::host_section_config::log_ignored::<RepositoryFetcherConfig>(&resolved.ignored);
     match ah_rest_server::repository_fetcher::apply_repository_fetcher_settings(
         base.clone(),
         &resolved.settings,
@@ -122,25 +97,6 @@ fn refused(base: FetcherConfig, error: &anyhow::Error) -> FetcherConfig {
     FetcherConfig {
         enabled: false,
         ..base
-    }
-}
-
-fn log_ignored(resolved: &ResolvedRepositoryFetcher) {
-    let scopes: BTreeSet<&str> =
-        resolved.ignored.iter().map(|ignored| ignored.scope.as_str()).collect();
-    for scope in scopes {
-        let keys: Vec<&str> = resolved
-            .ignored
-            .iter()
-            .filter(|ignored| ignored.scope == scope)
-            .map(|ignored| ignored.key)
-            .collect();
-        tracing::warn!(
-            scope,
-            keys = ?keys,
-            "repository fetcher: ignoring [repository-fetcher] values from a layer the daemon \
-             does not take them from (only the system, managed and user configuration files)"
-        );
     }
 }
 

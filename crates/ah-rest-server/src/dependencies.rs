@@ -691,6 +691,19 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no recorder is reachable for session {session_id}")
     }
 
+    /// Deliver a person's answer to the question `session_id`'s recorder has
+    /// parked (a native TUI's question, AQA-AREQ1): the recorder's question
+    /// pipe recognizes the question on screen, drives `answer` (an option's
+    /// label, or the text) into it, marks the session attended and resumes it
+    /// as `Human`. A successful return means the recorder received the frame,
+    /// not that the agent took the answer.
+    ///
+    /// The default errors: a controller with no recorder must not report a
+    /// delivery it did not make.
+    async fn deliver_question_answer(&self, session_id: &str, _answer: &str) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is available to take an answer for session {session_id}")
+    }
+
     /// Snapshot whether a dedicated structured-prompt consumer is registered.
     /// [`Self::send_prompt`] revalidates this at the write boundary.
     async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
@@ -968,6 +981,10 @@ impl TaskController for TaskExecutor {
         answer: &str,
     ) -> anyhow::Result<()> {
         TaskExecutor::deliver_manager_question_answer(self, session_id, answer).await
+    }
+
+    async fn deliver_question_answer(&self, session_id: &str, answer: &str) -> anyhow::Result<()> {
+        TaskExecutor::deliver_question_answer(self, session_id, answer).await
     }
 
     async fn structured_prompt_ready(&self, session_id: &str) -> bool {
@@ -4949,7 +4966,15 @@ impl DefaultServerDependencies {
             } else {
                 format!("sqlite:{}", config.database_path)
             };
-            Arc::new(Database::open(&db_url, &Default::default()).await?)
+            // HHP-M1: opening the database, its migrations included, is timed
+            // as the `migration` job (logged when over 1 s).
+            Arc::new(
+                ah_hub_metrics::time_job(
+                    ah_hub_metrics::Job::Migration,
+                    Database::open(&db_url, &Default::default()),
+                )
+                .await?,
+            )
         };
         if real_hosted {
             let names = config
@@ -5205,11 +5230,13 @@ impl DefaultServerDependencies {
         }
 
         // Create AHR event writer registry if recordings directory is configured
+        // The hub keeps a writer open per active session: its cap follows
+        // its open-file limit rather than the daemon's 64 (HHP-M5, I5).
         let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
-            Arc::new(AhrEventWriterRegistry::new(
-                recordings_dir.clone(),
-                config.event_storage_policy,
-            ))
+            Arc::new(
+                AhrEventWriterRegistry::new(recordings_dir.clone(), config.event_storage_policy)
+                    .with_max_cached_writers(crate::ahr_events::writer_cap_for_this_process()),
+            )
         });
 
         let session_store = match (real_hosted, ahr_event_writers.as_ref()) {
@@ -6182,7 +6209,7 @@ impl DefaultServerDependencies {
             // presence-poll step.  The `ah server start` wiring swaps
             // this for a real Tart-backed launcher.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -6195,6 +6222,9 @@ impl DefaultServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
+            capability_registry: std::sync::Arc::new(
+                ah_rest_api_contract::CapabilityRegistry::default(),
+            ),
         };
 
         // Best-effort: pick up adapter manifests from

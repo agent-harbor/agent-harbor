@@ -13,16 +13,15 @@
 
 import { Title } from '@solidjs/meta';
 import { useParams } from '@solidjs/router';
-import { TenantDetail } from '~/components/admin';
+
+import { TenantDetailPageView } from '~/pages/admin/TenantDetailPageView';
 
 export default function TenantDetailPage() {
   const params = useParams<{ id: string }>();
-
   return (
     <>
       <Title>Tenant Details - Agent Harbor Admin</Title>
-
-      <TenantDetail tenantId={params.id} />
+      <TenantDetailPageView tenantId={params.id} />
     </>
   );
 }

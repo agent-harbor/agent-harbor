@@ -587,11 +587,25 @@ pub type SqliteConnectHook = fn(&std::path::Path, SqliteConnectOptions) -> Sqlit
 static SQLITE_CONNECT_HOOK: std::sync::OnceLock<SqliteConnectHook> = std::sync::OnceLock::new();
 
 /// Install this process's [`SqliteConnectHook`], once; a second install is
-/// ignored. `ah` installs one at start that keys the daemon's encrypted
-/// `daemon.sqlite` when the process holds its key (SDS3 decision 3c,
-/// `ah_local_db::daemon_db_key`), so this crate needs no knowledge of keys.
+/// ignored. `ah` (and the standalone `llm-api-proxy`) installs one at start
+/// that keys the daemon's encrypted `daemon.sqlite` with the daemon key the
+/// process holds or loads (SDS3, `ah_local_db::daemon_db_key`), so this crate
+/// needs no knowledge of keys.
 pub fn install_sqlite_connect_hook(hook: SqliteConnectHook) {
     let _ = SQLITE_CONNECT_HOOK.set(hook);
+}
+
+/// `options` for the SQLite file `file`, adjusted by the process's
+/// [`SqliteConnectHook`] when one is installed: every pool this crate opens
+/// on a file goes through it.
+pub(crate) fn apply_sqlite_connect_hook(
+    file: &std::path::Path,
+    options: SqliteConnectOptions,
+) -> SqliteConnectOptions {
+    match SQLITE_CONNECT_HOOK.get() {
+        Some(hook) => hook(file, options),
+        None => options,
+    }
 }
 
 /// sqlx-backed CRUD store for notification routes (and stubs for
@@ -744,13 +758,8 @@ impl NotificationStore {
             .map_err(|e| StoreError::Blob(format!("invalid sqlite URL: {e}")))?
             .create_if_missing(true)
             .busy_timeout(Duration::from_secs(5));
-        let options = match SQLITE_CONNECT_HOOK.get() {
-            Some(hook) => {
-                let file = options.get_filename().to_path_buf();
-                hook(&file, options)
-            }
-            None => options,
-        };
+        let file = options.get_filename().to_path_buf();
+        let options = apply_sqlite_connect_hook(&file, options);
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
             .max_connections(4)

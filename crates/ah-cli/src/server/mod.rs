@@ -21,6 +21,8 @@ pub mod drop_privs_exec;
 pub mod hub_select;
 #[cfg(unix)]
 pub mod hub_selection;
+#[cfg(unix)]
+pub mod hub_status;
 // M13 — the Windows counterpart of `drop-privs-exec`: obtain a primary
 // token for the resolved user (no stored credential), load their
 // profile, and `CreateProcessAsUserW` the agent.
@@ -262,6 +264,21 @@ pub enum ServerCommands {
 }
 
 impl ServerArgs {
+    /// The PID file of the daemon this command runs, when that daemon is the
+    /// per-user daemon that takes in-place hand-overs (`ah server start
+    /// --no-access-point-loop` without a fleet listener). `main` runs the
+    /// in-place hand-over's startup step for it before anything else
+    /// (`ah_server::exec_handover::startup`).
+    pub fn in_place_daemon_pid_file(&self) -> Option<std::path::PathBuf> {
+        let args = match &self.command {
+            Some(ServerCommands::Start(args)) => args,
+            None => &self.access_point,
+            Some(_) => return None,
+        };
+        (args.no_access_point_loop && args.fleet_listen.is_none())
+            .then(|| crate::daemon::resolve_pid_file_path(args.pid_file.as_deref()))
+    }
+
     /// Whether this is the per-user startup service: `ah server start
     /// --at-startup`, or the flat form with the same flag.
     pub fn is_startup_service(&self) -> bool {
@@ -336,12 +353,44 @@ impl ServerArgs {
 /// trace and exits 0, which its supervisor does not restart
 /// (`crate::daemon::runtime::startup_service_should_exit`).
 async fn run_server_start(
-    args: AccessPointArgs,
+    mut args: AccessPointArgs,
     config: &crate::config::ConfigResult,
 ) -> Result<()> {
-    if let Some(message) =
-        crate::daemon::runtime::startup_service_should_exit(args.at_startup, &config.resolved_json)
+    // A start an `ah` command asked launchd for (DMI-AREQ1 decision D6,
+    // `crate::daemon::launchd_start`): it runs whatever the run-at-startup
+    // setting says, and a hand-over takes over the daemon the request names
+    // through the hot-upgrade successor path. Only the startup service reads
+    // requests; launchd starts nothing else.
+    let launchd_request = if args.at_startup {
+        crate::daemon::launchd_start::take_launchd_request(&crate::daemon::resolve_pid_file_path(
+            args.pid_file.as_deref(),
+        ))
+    } else {
+        None
+    };
+    if let Some(request) = &launchd_request {
+        let pid_file = crate::daemon::resolve_pid_file_path(args.pid_file.as_deref());
+        if let Some(predecessor) =
+            crate::daemon::launchd_start::predecessor_to_take_over(&pid_file, request)
+        {
+            tracing::info!(
+                predecessor,
+                "launchd started this daemon to take over from one started outside launchd"
+            );
+            args.upgrade_from = Some(pid_file);
+        }
+    }
+    // An image started by an in-place exec (the new build, or the previous
+    // one after a failed hand-over) continues the daemon that was running:
+    // whatever started that one decided already.
+    let exit_message = if launchd_request.is_some()
+        || crate::daemon::exec_in_place::started_by_exec()
     {
+        None
+    } else {
+        crate::daemon::runtime::startup_service_should_exit(args.at_startup, &config.resolved_json)
+    };
+    if let Some(message) = exit_message {
         use std::io::Write as _;
         tracing::info!(message, "startup service exiting");
         // The supervisor's journal is where the user looks; a write that

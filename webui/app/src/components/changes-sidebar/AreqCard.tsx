@@ -379,11 +379,10 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
 
   return (
     <article
-      // A proposed card carries a brand accent bar on its left edge, so a
-      // pending card is spotted in a column of cards (RSB-14); its frame stays
-      // the one hairline of every card (Design-System.md, "Borders").
+      // Every card has the one hairline frame; a proposed card is told by its
+      // stage chip, not a left-edge bar (RSB-14; Design-System.md, "Borders",
+      // "No left-edge accent bars").
       class={`${SIDEBAR_CARD} flex min-w-0 flex-col gap-1 p-inset-card`}
-      classList={{ 'border-l-2 border-l-brand': a().stage === 'proposed' }}
       data-testid={`areq-card-${key()}`}
       data-stage={a().stage}
     >

@@ -18,6 +18,7 @@ export const SETTINGS_TABS = [
   { id: 'agents', label: 'Agent Settings' },
   { id: 'active', label: 'Active Agents' },
   { id: 'extras', label: 'Extras' },
+  { id: 'capability-policy', label: 'Capability policy' },
   { id: 'telemetry', label: 'Telemetry' },
   { id: 'badge', label: 'Public Badge' },
 ] as const;

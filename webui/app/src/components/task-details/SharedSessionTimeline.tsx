@@ -28,7 +28,7 @@
  * data, so the shared viewer gains no write action.
  */
 
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { For, Show, createResource, createSignal } from 'solid-js';
 
 import { SessionTimelineScrubber } from '@agent-harbor/webui-shared/components/task-details/SessionTimelineScrubber';

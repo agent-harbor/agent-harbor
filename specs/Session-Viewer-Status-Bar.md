@@ -1485,6 +1485,14 @@ degrading every widget the same way:
   `{ "kind": "command", "command": "<name>" }` or
   `{ "kind": "link", "href": "<url>" }`. A link of another scheme is no action:
   a plugin cannot make the viewer open a local file or a custom scheme.
+  A fourth kind, `{ "kind": "intent", "url": "agent-harbor://..." }`
+  (approved by the operator on 2026-11-25; ☐ not implemented yet), sends an
+  Agent Harbor intent with the widget's Extension as its origin. It runs only
+  when that Extension holds the grant for the intent's form, and with no
+  confirmation then ([Intents.md](Intents.md), INT-AREQ3 and INT-AREQ7). Until
+  it is built (the plan's M9c), a widget with this action has none. The `command` action stays as specified and waits for
+  [Input Commands](Input-Commands.md); a click on it does nothing until they
+  are implemented.
 
 The plugin is told the viewed session's id and the view (`native-live`,
 `post-record` or `activity`) when a viewer opens the widget, and again

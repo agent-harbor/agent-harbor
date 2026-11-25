@@ -687,9 +687,11 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When selected: the selected session card's brand border and left bar
+      // When selected: the selected session card's brand border and tint, no
+      // left-edge bar (Design-System.md, "Borders", rule 7)
       expect(card.classList.contains('border-brand')).toBe(true);
-      expect(card.classList.contains('shadow-[inset_3px_0_0_var(--brand-primary)]')).toBe(true);
+      expect(card.classList.contains('bg-brand/[0.06]')).toBe(true);
+      expect(card.className).not.toMatch(/shadow-\[inset_[1-9]/);
     });
 
     it('test_draft_card_keyboard_not_selected_dark_background', () => {

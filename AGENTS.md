@@ -14,7 +14,8 @@ Top-level `ah` subcommands relevant to agent-driven work:
 - `ah implement` — execute a `.milestones.org` file end-to-end.
 - `ah review` — run code-review agents over a diff.
 - `ah branch` — create / enter / list / delete filesystem branches.
-- `ah claude`, `ah codex`, `ah goose`, `ah grok`, `ah muse`, `ah opencode`, `ah zcode` —
+- `ah claude`, `ah codex`, `ah goose`, `ah grok`, `ah minimax-code`, `ah muse`, `ah opencode`,
+  `ah zcode` —
   launch a coding agent with AHR session recording enabled.
 - `ah tui` — open the dashboard TUI.
 

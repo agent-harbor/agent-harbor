@@ -17,7 +17,7 @@ import type {
   ScheduledTaskDto,
   ScheduledTaskRunDto,
   ScheduledTaskRunListResponse,
-} from '../../services/scheduled-tasks-client';
+} from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 
 // =============================================================================
 // Fixtures

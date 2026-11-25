@@ -177,6 +177,9 @@ members = [
   # History adapters for communication tools (Sensitive Data Sources SDS9)
   "crates/ah-history-adapters",
   "crates/ah-hosted-catalog",
+  # Load harness for the hub's hot paths (REST-Service/API.md HPA-AREQ3)
+  "crates/ah-hub-loadgen",
+  "crates/ah-hub-metrics",
   "crates/ah-identifiers",
   "crates/ah-identity-provider",
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
@@ -628,6 +631,7 @@ ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-history-adapters = { path = "./crates/ah-history-adapters" }
 ah-hosted-catalog = { path = "./crates/ah-hosted-catalog" }
+ah-hub-metrics = { path = "./crates/ah-hub-metrics" }
 ah-identifiers = { path = "./crates/ah-identifiers" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }

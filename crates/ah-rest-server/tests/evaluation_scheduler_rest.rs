@@ -617,6 +617,24 @@ async fn test_manager_request_survives_an_update_and_a_restart() {
     assert_eq!(stored.manager_request, Some(manager));
 }
 
+/// Run a test body on `ah_core`'s entrypoint stack, with a two-worker
+/// runtime whose workers get the same stack. A server-starting test
+/// overflows the default 2 MiB test-thread stack on some builds
+/// (`issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org`);
+/// this is that issue's workaround until the harness or the router is fixed.
+fn on_entrypoint_stack<F: std::future::Future<Output = ()> + 'static>(body: fn() -> F) {
+    ah_core::async_entrypoint::run_on_entrypoint_stack("scheduler-test", move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+            .enable_all()
+            .build()
+            .expect("build the test's runtime")
+            .block_on(Box::pin(body()));
+    })
+    .expect("start the test's thread");
+}
+
 /// An interactive session carries the Manager's consent as a task does
 /// (`specs/Manager-Agent.md` FM-AREQ8, the operator's decision of
 /// 2026-11-24): `POST /api/v1/sessions` takes the task's `manager` block and
@@ -624,8 +642,12 @@ async fn test_manager_request_survives_an_update_and_a_restart() {
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_a_created_session_keeps_its_manager_consent_across_a_restart() {
+#[test]
+fn e2e_a_created_session_keeps_its_manager_consent_across_a_restart() {
+    on_entrypoint_stack(e2e_a_created_session_keeps_its_manager_consent_across_a_restart_body);
+}
+
+async fn e2e_a_created_session_keeps_its_manager_consent_across_a_restart_body() {
     use ah_domain_types::{AutoAnswerCategory, AutoAnswerTiming};
     use ah_rest_api_contract::ManagerRequest;
     use ah_rest_server::models::DatabaseSessionStore;
@@ -880,8 +902,12 @@ async fn e2e_scheduler_answers_a_permission_gate_under_permissions() {
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Agent-Question-Automation.md#delivering-to-a-held-question
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_scheduler_answers_a_native_tui_question_through_its_recorder() {
+#[test]
+fn e2e_scheduler_answers_a_native_tui_question_through_its_recorder() {
+    on_entrypoint_stack(e2e_scheduler_answers_a_native_tui_question_through_its_recorder_body);
+}
+
+async fn e2e_scheduler_answers_a_native_tui_question_through_its_recorder_body() {
     use ah_domain_types::AutoAnswerCategory;
     let mut log = TestLog::new("native-tui-question");
     let fixture = Fixture::answering("JWT (Recommended)").await;
@@ -903,8 +929,12 @@ async fn e2e_scheduler_answers_a_native_tui_question_through_its_recorder() {
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_scheduler_never_answers_a_native_tui_gate_under_questions_alone() {
+#[test]
+fn e2e_scheduler_never_answers_a_native_tui_gate_under_questions_alone() {
+    on_entrypoint_stack(e2e_scheduler_never_answers_a_native_tui_gate_under_questions_alone_body);
+}
+
+async fn e2e_scheduler_never_answers_a_native_tui_gate_under_questions_alone_body() {
     use ah_domain_types::AutoAnswerCategory;
     let mut log = TestLog::new("native-tui-gate-under-questions");
     let fixture = Fixture::answering("Yes, run it.").await;
@@ -925,8 +955,15 @@ async fn e2e_scheduler_never_answers_a_native_tui_gate_under_questions_alone() {
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_scheduler_answers_a_native_tui_gate_under_permissions_with_its_allow_once_option() {
+#[test]
+fn e2e_scheduler_answers_a_native_tui_gate_under_permissions_with_its_allow_once_option() {
+    on_entrypoint_stack(
+        e2e_scheduler_answers_a_native_tui_gate_under_permissions_with_its_allow_once_option_body,
+    );
+}
+
+async fn e2e_scheduler_answers_a_native_tui_gate_under_permissions_with_its_allow_once_option_body()
+{
     use ah_domain_types::AutoAnswerCategory;
     let mut log = TestLog::new("native-tui-gate-under-permissions");
     let fixture = Fixture::answering("Yes, run it.").await;
@@ -941,6 +978,56 @@ async fn e2e_scheduler_answers_a_native_tui_gate_under_permissions_with_its_allo
         frames,
         [InjectedFrame::ManagerQuestionAnswer(b"Allow once".to_vec())],
         "the approval selects the allow-once option"
+    );
+}
+
+/// BRM6 (operator decision 2026-11-24, `specs/Manager-Agent.md` FM-AREQ8): a
+/// session launched with `ah <agent> --auto-answer questions` carries its
+/// consent on its row, where the launcher writes it (`manager_request` in
+/// the row's runtime configuration), not on a create request. The Manager
+/// answers that session's native-TUI question through its recorder, and
+/// answers nothing for a session launched without consent, though the
+/// server cached both before the row was written.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_only_the_session_whose_launch_consented() {
+    use ah_local_db::models::SessionStore as DbSessionStore;
+    let mut log = TestLog::new("launch-consent");
+    let database = Arc::new(ah_local_db::Database::open_in_memory().await.expect("open db"));
+    let llm = Arc::new(ScriptedManagerLlm::new().with(
+        ManagerSituation::AnswerImplementerQuestion,
+        r#"{"action":"answer_blocking_question","answer":"JWT (Recommended)"}"#.to_string(),
+    ));
+    let fixture = Fixture::start_over(llm.clone(), llm, Some(database.clone()), None).await;
+    let consenting = fixture.running_session().await;
+    let silent = fixture.running_session().await;
+
+    // What `ah claude --auto-answer questions` writes on its session's row
+    // (crates/ah-cli/src/run_sessions.rs, `run_runtime_config`).
+    let tenant = ah_local_db::TenantContext::default();
+    let rows = DbSessionStore::new(database.pool(), &tenant);
+    let mut record = rows.get(&consenting).await.expect("read row").expect("a row");
+    let mut config: serde_json::Value =
+        serde_json::from_str(record.runtime_config.as_deref().unwrap_or("{}")).expect("JSON");
+    config["manager_request"] = serde_json::json!({ "autoAnswer": ["questions"] });
+    record.runtime_config = Some(config.to_string());
+    rows.update(&record).await.expect("write row");
+    log.record(format!("consenting {consenting}, silent {silent}"));
+
+    let frames = fixture.native_question_frames_of(&consenting, &[], &mut log).await;
+    assert_eq!(
+        frames,
+        [InjectedFrame::ManagerQuestionAnswer(
+            b"JWT (Recommended)".to_vec()
+        )],
+        "the consenting session's question is answered through its recorder"
+    );
+    let frames = fixture.native_question_frames_of(&silent, &[], &mut log).await;
+    assert!(
+        frames.is_empty(),
+        "nothing reaches a session that did not consent: {frames:?}"
     );
 }
 
@@ -983,6 +1070,18 @@ impl Fixture {
             ..ManagerRequest::default()
         });
         let session_id = self.running_session_with(request).await;
+        self.native_question_frames_of(&session_id, options, log).await
+    }
+
+    /// [`Self::native_question_frames`] for the running session
+    /// `session_id`, whatever its consent.
+    async fn native_question_frames_of(
+        &self,
+        session_id: &str,
+        options: &[ah_rest_api_contract::SessionAgentQuestionOption],
+        log: &mut TestLog,
+    ) -> Vec<InjectedFrame> {
+        let session_id = session_id.to_string();
         let at = millis(self.now);
         let tool_use = "toolu_01NativeQuestion";
         let kind = if options.is_empty() {

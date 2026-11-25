@@ -129,8 +129,9 @@ impl Session {
         self.ws.path().join(rel)
     }
 
+    /// `rel` in the path-mirrored upper, under the backstore root.
     pub(super) fn bs(&self, rel: &str) -> PathBuf {
-        self.bs.path().join(rel)
+        crate::storage::path_mirrored_upper(self.bs.path()).join(rel)
     }
 
     pub(super) fn open(&self, path: &Path, flags: u32) -> Result<WindowsOpenTarget, FsError> {

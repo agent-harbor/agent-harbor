@@ -35,6 +35,7 @@ SUPPORTED AGENTS
   ah grok        Grok Build
   ah muse        Muse Code
   ah zcode       ZCode (Z.ai)
+  ah minimax-code MiniMax Code (alias: ah mcode)
   ah amp         Sourcegraph Amp
   ah cursor      Cursor CLI (alias: ah cursor-agent, ah cursor-cli)
   ah opencode    OpenCode
@@ -149,6 +150,34 @@ COMMON OPTIONS
                            working directory they never learn
                            ([session.md](session.md#ah-session-new)). None by
                            default; nothing derives one.
+  --auto-answer <SET>     The session's consent to the Manager: which waiting
+                           items (`questions`, `permissions`, `feedback`,
+                           `product-decisions`, `all`, `none`; plus
+                           `safety-prompts`, which `all` does not cover) a
+                           Manager may answer on the operator's behalf while
+                           the session stays open. Precedence: the flag >
+                           `AH_AUTO_ANSWER` > `[manager] auto-answer`; the
+                           default is `none` (`--task-executor agent-harbor`:
+                           `all`). A set that grants something is recorded
+                           with the session as its `manager` block, the block a
+                           task carries on `POST /api/v1/tasks` and an
+                           interactive session on `POST /api/v1/sessions`: on
+                           its row on this machine, on every server this
+                           machine's daemon registers it with (`PUT
+                           /api/v1/sessions/{id}/direct`), and on the task a
+                           `--server` launch creates. It is enforced there the
+                           same way ([Manager-Agent.md](../Manager-Agent.md)
+                           FM-AREQ8; operator decision 2026-11-24). A session
+                           that grants nothing carries no block, and a Manager
+                           only drafts for it.
+  --auto-answer-timing <MODE>
+                           When the Manager evaluates the session's waiting
+                           items: `elapsed`, `cache-deadline` or `earliest`, as
+                           for `ah task` ([task.md](task.md)). Precedence: the
+                           flag > `AH_AUTO_ANSWER_TIMING` > `[manager]
+                           auto-answer-timing`; `elapsed` by default. Recorded
+                           in the `manager` block, so it has effect only with
+                           a consent `--auto-answer` grants.
   --mcp-config <PATH>     Path to MCP configuration file (JSON)
   --detach                Start the agent in a detached child, print its
                            coordinates and return immediately. The printed id is
@@ -332,16 +361,17 @@ prompts bypassed, with or without its OS sandbox, `--no-sandbox` included
 tree, and a direct launch exists to run unattended, including
 non-interactively (`-p`, `exec`, `run`). The argument each agent receives:
 
-| Agent         | Bypass argument                              |
-| ------------- | -------------------------------------------- |
-| `ah claude`   | `--dangerously-skip-permissions`             |
-| `ah agy`      | `--dangerously-skip-permissions`             |
-| `ah codex`    | `--dangerously-bypass-approvals-and-sandbox` |
-| `ah grok`     | `--always-approve`                           |
-| `ah muse`     | `--approval-mode never --disable-sandbox`    |
-| `ah zcode`    | `--mode yolo`                                |
-| `ah amp`      | `--dangerously-allow-all`                    |
-| `ah opencode` | none                                         |
+| Agent             | Bypass argument                                                              |
+| ----------------- | ---------------------------------------------------------------------------- |
+| `ah claude`       | `--dangerously-skip-permissions`                                             |
+| `ah agy`          | `--dangerously-skip-permissions`                                             |
+| `ah codex`        | `--dangerously-bypass-approvals-and-sandbox`                                 |
+| `ah grok`         | `--always-approve`                                                           |
+| `ah muse`         | `--approval-mode never --disable-sandbox`                                    |
+| `ah zcode`        | `--mode yolo`                                                                |
+| `ah minimax-code` | `permissionMode: bypassPermissions` (TUI, ACP); `--permission full` (`exec`) |
+| `ah amp`          | `--dangerously-allow-all`                                                    |
+| `ah opencode`     | none                                                                         |
 
 OpenCode gets no bypass argument from Agent Harbor: its default permission
 set already allows its tools, and an operator who wants its `--auto` passes it
@@ -358,6 +388,12 @@ writes into ZCode's synthetic HOME, and a one-shot turn also disallows
 answer ([Zai-ZCode.md](../3rd-Party-Agents/Zai-ZCode.md)). Its TUI takes no
 initial prompt, so an interactive `ah zcode` that carries one is refused until
 the output matcher can type it.
+MiniMax Code takes its bypass from the `config.yaml` Agent Harbor writes into
+its synthetic data dir (`MINIMAX_DATA_DIR`), where `--llm-api` also becomes an
+`agent-harbor` anthropic-messages custom provider selected as `defaultModel`;
+without `--llm-api`, `--minimax-code-model` (or `--model`) becomes `mcode
+--model`, a bare MiniMax id prefixed `minimax/`
+([MiniMax-Code.md](../3rd-Party-Agents/MiniMax-Code.md)).
 
 The bypass appears on the agent's argv exactly once. When the arguments after
 `--` already contain the same argument (`--flag` or `--flag=value`, before any
@@ -515,16 +551,17 @@ nobody at the agent's terminal. A launch is one-shot when it has
 `--non-interactive`, or when the arguments after `--` select the agent's own
 one-shot mode (before any inner `--`):
 
-| Agent         | One-shot arguments           |
-| ------------- | ---------------------------- |
-| `ah codex`    | `exec` (or its alias `e`)    |
-| `ah opencode` | `run`                        |
-| `ah claude`   | `-p`, `--print`              |
-| `ah grok`     | `-p`, `--single`             |
-| `ah muse`     | `exec`                       |
-| `ah zcode`    | `-p`, `--prompt`, `--target` |
-| `ah agy`      | `-p`, `--print`, `--prompt`  |
-| `ah amp`      | `-x`, `--execute`            |
+| Agent             | One-shot arguments           |
+| ----------------- | ---------------------------- |
+| `ah codex`        | `exec` (or its alias `e`)    |
+| `ah opencode`     | `run`                        |
+| `ah claude`       | `-p`, `--print`              |
+| `ah grok`         | `-p`, `--single`             |
+| `ah muse`         | `exec`                       |
+| `ah zcode`        | `-p`, `--prompt`, `--target` |
+| `ah minimax-code` | `exec`                       |
+| `ah agy`          | `-p`, `--print`, `--prompt`  |
+| `ah amp`          | `-x`, `--execute`            |
 
 A stdin that is not a terminal is not a signal either way: a wrapper commonly
 gives `ah` a pseudo-terminal, and an interactive launch may be fed from a pipe

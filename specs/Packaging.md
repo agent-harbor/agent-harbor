@@ -2039,6 +2039,8 @@ with bundled libs) or musl static binaries. These declare system dependencies li
 - Con: portable variants require glibc 2.39+ (Ubuntu 24.04+); musl static works everywhere
 - Size (v0.6.17, `.deb`): `agent-harbor` 359 MB, 1.14 GB installed;
   `agent-harbor-ai-tools` 221 MB, 0.81 GB installed; `agent-harbor-fs` 4.9 MB, 16 MB
+  installed. With the BPP-M2p size follow-ups below (one copy of the CLI, a stripped `ah`,
+  locales pruned to en-US), `agent-harbor` built from v0.6.17's payloads is 243 MB, 0.75 GB
   installed.
 - Config files: `packaging/nfpm/agent-harbor.yaml`, `agent-harbor-fs.yaml`, `agent-harbor-ai-tools.yaml`
 - Release check: before anything uploads them, the Linux packages job runs
@@ -2050,12 +2052,37 @@ with bundled libs) or musl static binaries. These declare system dependencies li
   - `agent-harbor` lacks `/usr/bin/ah`, `/usr/bin/oq` or the Electron app
     (`opt/agent-harbor/electron/agent-harbor-gui` under `/usr/lib/agent-harbor/pkg/<version>/`),
     or any `/usr/bin` entry lacks its payload under `/usr/lib/agent-harbor/pkg/<version>/bin/`;
+  - the Electron app in `agent-harbor` has no `resources/cli/ah`, or carries one of the
+    package's own `bin/` payloads in `resources/cli/` as anything but a relative link that
+    resolves to that payload (see "One copy of the CLI" below);
   - two packages install the same path, or a package other than `agent-harbor`,
     `agent-harbor-fs` and `agent-harbor-ai-tools` is present;
   - an Arch package or `.apk` has an install hook but no identical upgrade hook. pacman runs only
     `post_upgrade()` on an upgrade and apk only `.post-upgrade`, so the new version would never be
     activated ([Package Script Rules](#package-script-rules));
-  - the packaged `ah --version` does not report `channel release`.
+  - the packaged `ah --version` does not report `channel release`;
+  - the packaged `ah` still has a symbol table (`.symtab` and its string table) or debug sections
+    (`--stripped-ah`).
+- One copy of the CLI (BPP-M2p size follow-up, approved with the milestone): the Electron app
+  that electron-builder builds carries the CLI in `resources/cli/` (`ah`,
+  `ah-fs-snapshots-daemon`, `llm-api-proxy`, `oq`, `ah-mcp-connector`), and `agent-harbor`
+  carries the same binaries, from the same Nix derivations, in its payload's `bin/`. In
+  `agent-harbor` each of the app's copies of a `bin/` payload is a relative link to
+  `../../../../../bin/<name>` (`scripts/stage-nfpm-electron-tree.sh`, run by
+  `scripts/build-lightweight-packages.sh` on a copy of the tree). The link holds in the
+  package-source directory and in every activated copy, which activation makes with `cp -a`.
+  The AppImage, DMG and MSI keep their own copy: they have no payload `bin/` beside the app. The
+  release's check that the packages carry the Electron x64 app it built
+  (`scripts/electron-linux-app-artifact.py verify-unified`) reads a link that leaves the app as
+  the package file it resolves to, so it passes only when the payload's binaries have the bytes
+  the app was built with. `ah` started by the app runs as `<payload>/bin/ah`, the same file as
+  the `ah` on `PATH`.
+- Stripped `ah` (BPP-M2p size follow-up): the `ah-portable` and `ah-portable-release` outputs
+  strip the symbol table (`strip --strip-all`), so every package that ships them (the nFPM
+  packages, the Electron app's `resources/cli/`, the portable tarball) carries the stripped
+  binary. The release profile writes no DWARF, so the symbol table is all a strip removes;
+  panic backtraces show addresses only. No separate debug-symbol artifact is published: the
+  unstripped binary of a release is rebuilt from its commit as `ah-musl-release`.
 
 #### 3. Portable Tarballs
 
@@ -2381,11 +2408,27 @@ without `ELECTRON_RUN_AS_NODE` it opens the app instead. Agent Harbor does not
 run those methods (it selects a credential headlessly), so this matters only
 to another ACP client pointed at the bundled launcher.
 
-`scripts/check-macos-claude-code-acp.sh` checks a signed app under `env -i`:
+**Open conflict, awaiting an operator decision (2026-11-24):** the DMG's app
+cannot run the launcher. electron-builder's `afterPack` flips the hardened
+Electron fuses on every platform (`electron-app/build-resources/fuses.config.cjs`),
+and they disable `RunAsNode`, as
+[Sensitive-Store-Key-Custody.md § Tier 1, "Client hardening"](Sensitive-Store-Key-Custody.md)
+requires. With that fuse disabled Electron ignores `ELECTRON_RUN_AS_NODE`, so the
+launcher starts the GUI app instead of Node.js. Release dry runs 45320467851 and
+45414257822 show this: the process was killed (SIGKILL) after 5 s with no output.
+K1 (a) and the Client hardening requirement cannot both hold. See
+`issues/2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org`.
+
+`scripts/check-macos-claude-code-acp.sh` checks a signed app under `env -i`.
+First it reads the app's Electron fuse wire, and it fails at once, naming the
+fuse, when `RunAsNode` is disabled. Then
 `claude-code-acp --version` prints the bundled adapter's version,
 `claude-code-acp --cli --help` reaches Claude Code through the adapter, and the
-bundled `claude --version` reports `claude-code-default`. The release job runs
-it after "Sign App Bundle", and the fleet signing job in its verification.
+bundled `claude --version` reports `claude-code-default`. Each command is
+bounded at 300 s, at least twice the slowest first launch of a freshly signed
+executable measured on the release runners (46 s). Each report gives the
+elapsed time, the signal that ended the command, if any, and the processes it
+started. The release job runs it after "Sign App Bundle", and the fleet signing job in its verification.
 `tests/macos_claude_code_acp_contract.py` (`just
 test-macos-claude-code-acp-contract`, in CI) holds the staging, the launcher,
 the signing arguments and the check to this text; `just

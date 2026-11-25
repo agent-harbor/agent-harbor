@@ -230,7 +230,8 @@ modals are where they configure something larger. Top workflows:
 - **POP-27** Toasts appear bottom-right above the status bar (or top-right
   **below** the 54 px top bar, never over it — today `top-4 right-4` covers
   the search box and the right toggle), 360 px wide, the popup surface with
-  a 3 px leading status rail and a 16 px status icon (not emoji glyphs),
+  the status tint and a 16 px status icon (not emoji glyphs; no leading
+  status rail (Design-System.md, "Borders", rule 7)),
   13 px message, an optional action button and a 24 px close; at most three
   stacked with 8 px gaps; info/success auto-dismiss after 5 s (paused on
   hover/focus), errors persist until dismissed; `role="status"` for info,

@@ -1,7 +1,7 @@
 ---
 title: Session Sharing
 status: Draft
-last_updated: 2026-07-12
+last_updated: 2026-11-25
 ---
 
 # Session Sharing
@@ -233,6 +233,18 @@ affordance:
 - **drive** — the joiner **registers on the live roster** (a join announcement is
   emitted) and each composed prompt **steers the agent directly**, attributed
   `[from: <user> (guest)]` (collaborative driving, [M8](#access-control)).
+  When the join came from a link through the operating system's URL handler
+  or `ah open` (the `os` origin of [Intents.md](Intents.md#origins)), the
+  joiner asks first: after resolving the descriptor and before it registers
+  on the roster or enables the composer, it shows a confirmation in Agent
+  Harbor's own UI naming the session (its description, owner and id), the
+  `drive` grant, the server origin and where the link came from. It joins
+  only when the user confirms; "Join read-only" joins with `view`; cancel or
+  the 60-second timeout joins nothing and emits no join announcement
+  ([Intents.md § Joining a shared session to drive it](Intents.md#joining-a-shared-session-to-drive-it);
+  decided by the operator on 2026-11-25, ☐ not implemented yet). A `drive`
+  join typed as `ah session join <link>` is the user's own command and does
+  not ask. `view` and `suggest` joins never ask.
 
 `--mode <view|suggest|drive>` is only a hint passed to resolution; the resolved
 descriptor is the source of truth and is never overridden upward by the hint.

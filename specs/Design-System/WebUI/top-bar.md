@@ -1,4 +1,4 @@
-<!-- cspell:words cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps -->
+<!-- cspell:words topbar hte cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps harmburger autohide -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Top bar — design brief (prefix `TOP`)
@@ -84,6 +84,35 @@ conversation and the new-conversation page show only the "every page" slots
   buttons) keep their tight 2 px clusters. Key caps — the search box's
   `⌘K` / `Ctrl K` and every status-bar hint key — are the one `.kbd` style:
   a 11 px mono label on a tonal fill, no edge.
+- **TOP-68 The menu sits evenly between its neighbors, as the eye sees
+  it.** The operator, 2026-11-24 (verbatim): "The chevron before the
+  workspace in the top bar appears a bit too far from the hamburger menu on
+  its left. I think the space around the menu should be equal with regard to
+  the sidebar button on the left and the chevron on the right", and, after a
+  fix that measured button boxes, "The chevron in the top bar is still far
+  from the hamburger menu." The gaps are measured between what is
+  **visible**: from the left toggle's pressed fill (its state whenever the
+  left sidebar is shown; its glyph when it is not) to the menu's glyph, and
+  from the menu's glyph to the workspace crumb's ▾ (TOP-65). Then, the
+  operator, 2026-11-24 (verbatim): "slightly increase the distances between
+  the sidebar button, the harmburger menu and the workspace picker
+  chevron." Both are **18 px** at every width (equal within 1 px, each
+  17–20 px). The menu is the bar's 28 px icon button
+  (TOP-7), its glyph 6 px inside its box like the toggles'; the spacing
+  tokens `topbar-toggle` (10 px, between the toggle's and the menu's boxes)
+  and `topbar-leading` (6 px, between the menu's box and the crumb) and the
+  crumb's 2 px of padding before its ▾ make the two visible gaps equal once
+  the glyphs' own insets (about 2 px in a 16 px icon, 2.25 px in the 12 px ▾)
+  are counted. With the left sidebar hidden the first gap is measured from
+  the toggle's glyph and is wider by the toggle's 6 px inset. `PageTopBar`
+  applies the tokens to its `left` and `crumbs` slots, so every page with
+  its own top bar (task, home, conversation, workspace index) and every page
+  in the shell's `Navbar` gets them; the window-controls inset (TOP-57)
+  only moves where the toggle starts. The `TopBarSpacing` story renders the
+  shell's own bar (`AppShellView` in the story frame) at two widths and
+  under each OS's window controls, and measures the glyphs' and the fill's
+  drawn boxes, not the buttons', and fails when the two differ by more
+  than 1 px or either leaves 17–20 px.
 - **TOP-4** Every control's vertical centre is on the row's axis (± 0.5 px);
   icon glyphs are 16 px in 28 px buttons and 14 px in 24 px crumb buttons;
   stroke width 2 px everywhere in the bar (the priority chevrons may be
@@ -130,6 +159,19 @@ conversation and the new-conversation page show only the "every page" slots
   pages never shifts the hamburger, the crumbs or the search. The user's
   open/closed choice is remembered per sidebar across pages (`ui.sidebar.left`,
   `ui.sidebar.right`; LSB-58).
+- **TOP-69 The toggles on narrow windows.** At every width both toggles keep
+  their places (TOP-66) and their pressed state shows whether the sidebar is
+  shown. Below 808 px a toggle shows its sidebar beside the centre and hides
+  the other one; below 584 px it opens its sidebar as a full-screen overlay
+  under the top bar (pressed while it is open; a second click, the overlay's
+  ×, or Escape closes it), never pushing or squeezing the centre; what the
+  width hides is not a choice: widening the window shows the sidebars the
+  user had open (only a toggle saves the open/closed choice, TOP-66)
+  ([WUI-SH-12](../WebUI-Design-Brief.md#one-layout-on-every-page-wui-sh-10-wui-sh-11);
+  the operator, 2026-11-24: "When the screen becomes narrow enough, the
+  sidebars should autohide as they do now, but then the their buttons should
+  start switching to their full screen version (so they hide the content below
+  them when toggled)").
 
 ### 2.3 Hamburger menu
 
@@ -192,7 +234,10 @@ conversation and the new-conversation page show only the "every page" slots
   crumbs' chevron, shown once on the page
   ([TDP-AREQ2](../../WebUI-Task-Details-Page.md#tdp-areq2-one-top-bar-one-breadcrumb),
   [Workspace Navigation](../../WebUI-PRD.md#workspace-navigation)). Trigger
-  24–28 px tall, name at the breadcrumb size (13 px, 500), max 160 px then
+  24–28 px tall, the name at the breadcrumb size, **13 px, 500, sans,
+  `--text-primary`** (the operator, 2026-11-24: "I think hte workspace label
+  got smaller for some reason as well. Looks a bit wrong now": a change to
+  the sans font had left it at 12 px in the icons' quieter grey), max 160 px then
   truncated with a tooltip; a ▾ glyph that reads as a dropdown, drawn on the
   left of the label (TOP-65); a single-workspace deployment shows the name
   without the ▾ and without hover.

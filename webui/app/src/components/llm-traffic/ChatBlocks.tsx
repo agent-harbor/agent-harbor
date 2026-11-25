@@ -46,16 +46,18 @@ export const ExchangeName = createContext<(id: string) => string>(id => id);
 /** Lines a block shows before "show all". */
 export const CLAMP_LINES = 12;
 
-const ROLE_RULE: Record<string, string> = {
-  system: 'border-l-status-warning',
-  developer: 'border-l-status-warning',
-  user: 'border-l-brand',
-  assistant: 'border-l-status-success',
-  tool: 'border-l-cmd-op',
-  response: 'border-l-status-success',
+/** The role label's colour: the role is told by its label, not a left-edge rule
+ * (Design-System.md, "No left-edge accent bars"). */
+const ROLE_TONE: Record<string, string> = {
+  system: 'text-status-warning-text',
+  developer: 'text-status-warning-text',
+  user: 'text-brand',
+  assistant: 'text-status-success-text',
+  tool: 'text-cmd-op',
+  response: 'text-status-success-text',
 };
-const ruleOf = (role: string, block: LlmTrafficBlock) =>
-  block.kind === 'tool_result' ? 'border-l-cmd-op' : (ROLE_RULE[role] ?? 'border-l-bdr');
+const toneOf = (role: string, block: LlmTrafficBlock) =>
+  block.kind === 'tool_result' ? 'text-cmd-op' : (ROLE_TONE[role] ?? 'text-secondary');
 
 /** About four characters a token. */
 export const estimateTokens = (chars: number) => Math.round(chars / 4);
@@ -136,13 +138,11 @@ export function ChatBlock(props: {
     }
   };
   return (
-    <div
-      class={`border-l-2 ${ruleOf(props.role, b())} py-0.5 pl-2`}
-      data-role={props.role}
-      data-kind={b().kind}
-    >
+    <div class="py-0.5" data-role={props.role} data-kind={b().kind}>
       <div class="flex items-center gap-2 text-[11px] text-secondary">
-        <span class="font-semibold uppercase tracking-wide">{props.role}</span>
+        <span class={`font-semibold uppercase tracking-wide ${toneOf(props.role, b())}`}>
+          {props.role}
+        </span>
         <Show when={kindLabel()}>
           <span classList={{ 'text-status-error-text': !!b().isError }}>{kindLabel()}</span>
         </Show>
@@ -268,7 +268,7 @@ function ResponseBlocks(props: {
       <Show when={response()?.error}>
         {error => (
           <div
-            class="border-l-2 border-l-status-error py-0.5 pl-2 text-xs text-status-error-text"
+            class="rounded bg-status-error-bg px-2 py-1 text-xs text-status-error-text"
             data-kind="error"
           >
             error · {error()}
@@ -456,9 +456,12 @@ function Collapsible(props: {
 const messageChars = (message: LlmTrafficMessage) =>
   message.blocks.reduce((n, b) => n + (b.text ?? b.input ?? b.raw ?? '').length, 0);
 
+/** The cached prefix: a faint brand tint (not a left-edge rule), its divider
+ * lines in the brand at 45%. */
 const CACHED_RAIL: JSX.CSSProperties = {
-  'border-color': 'color-mix(in oklab, var(--brand-primary) 45%, transparent)',
+  'background-color': 'color-mix(in oklab, var(--brand-primary) 6%, transparent)',
 };
+const CACHED_LINE = 'color-mix(in oklab, var(--brand-primary) 45%, transparent)';
 
 /** `— cached above (12.3k tokens) —`: where the provider's cache stopped matching. */
 function CachedDivider(props: { prefix: CachedPrefix }): JSX.Element {
@@ -474,9 +477,9 @@ function CachedDivider(props: { prefix: CachedPrefix }): JSX.Element {
       }
       data-testid="conversation-cached-divider"
     >
-      <span class="h-px flex-1" style={{ 'background-color': CACHED_RAIL['border-color'] }} />
+      <span class="h-px flex-1" style={{ 'background-color': CACHED_LINE }} />
       <span>{cachedPrefixLabel(props.prefix)}</span>
-      <span class="h-px flex-1" style={{ 'background-color': CACHED_RAIL['border-color'] }} />
+      <span class="h-px flex-1" style={{ 'background-color': CACHED_LINE }} />
     </div>
   );
 }
@@ -492,7 +495,7 @@ export function ConversationTab(props: {
   );
   const recent = () => Math.min(indexed().length, 4);
   // Where the provider's cache stopped matching (LTV-AREQ10): the messages
-  // before it ride a quiet "cached" rail, a divider marks the stop.
+  // before it sit on a faint brand tint, a divider marks the stop.
   const prefix = createMemo(() => cachedPrefix(props.detail));
   /**
    * The messages in chunks: the earlier ones in collapsed groups, the last
@@ -571,7 +574,7 @@ export function ConversationTab(props: {
                   </Show>
                   <div
                     class="flex flex-col gap-1.5"
-                    classList={{ 'border-l-2 pl-1.5': chunk.cached }}
+                    classList={{ 'rounded p-1.5': chunk.cached }}
                     style={chunk.cached ? CACHED_RAIL : {}}
                     data-cached={chunk.cached ? 'true' : undefined}
                   >

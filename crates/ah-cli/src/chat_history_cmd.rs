@@ -255,6 +255,41 @@ pub fn history_key_storage_from_resolved(
     }
 }
 
+/// The loader of the daemon key for `database` (SDS3,
+/// `specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon key"):
+/// the daemon key's storage policy with the host's `[history] key-storage`.
+///
+/// The storage is read from the host's own layers (system, user,
+/// environment; [`crate::config::load_host_config`]), never a workspace's:
+/// the daemon key is one per host, so the directory a process runs in must
+/// not move it, and reading the host layers opens no database (a workspace's
+/// configuration can read `daemon.sqlite`, whose key this is). The daemon
+/// loads its key with this at start; every other `ah` process loads it
+/// through [`daemon_database_key_loader_for_opener`].
+pub fn host_daemon_database_key_loader(
+    database: &std::path::Path,
+) -> ah_local_db::ChatHistoryMasterKeyLoader {
+    let storage = match crate::config::load_host_config() {
+        Ok(config) => history_key_storage_from_resolved(&config.resolved_json),
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "could not load the host configuration; [history] key-storage defaults to \"os-store\"");
+            ah_local_db::ChatHistoryKeyStorage::OsStore
+        }
+    };
+    ah_local_db::history::migration::daemon_database_key_loader(storage, database)
+}
+
+/// The daemon-key loader an `ah` process that is not the daemon opens
+/// `daemon.sqlite` with ([`ah_local_db::daemon_db_key::install_daemon_database_key_loader`]):
+/// [`host_daemon_database_key_loader`], allowed to show a keystore dialog only
+/// when a person runs the command in a terminal.
+pub fn daemon_database_key_loader_for_opener(
+    database: &std::path::Path,
+) -> ah_local_db::ChatHistoryMasterKeyLoader {
+    host_daemon_database_key_loader(database)
+        .with_interaction(ah_local_db::KeystoreInteraction::of_command_line_process())
+}
+
 /// The chat history key source the CLI uses: the production loader for the
 /// configured storage. There is no fallback key.
 ///

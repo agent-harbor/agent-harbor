@@ -178,6 +178,7 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
         AgentSoftware::Amp => Box::new(ah_agents::amp()),
         AgentSoftware::Muse => Box::new(ah_agents::muse()),
         AgentSoftware::Zcode => Box::new(ah_agents::zcode()),
+        AgentSoftware::MinimaxCode => Box::new(ah_agents::minimax_code()),
         AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor
@@ -1736,10 +1737,11 @@ fn should_use_acp_socket_forwarding(
 ///   `ah task create` owns and removes when it exits right after opening the
 ///   task window — is not the daemon's, may already be **gone**, and will
 ///   never come back. Waiting for it would only delay a doomed connect, so
-///   such launches are handed the daemon's own socket instead
-///   ([`RecordedAcpEventRoute::DirectToDaemonSocket`]); before that they kept
-///   the daemon-client route, a second sequenced producer the daemon dropped
-///   as replays.
+///   such launches are handed the daemon's own socket instead while a daemon
+///   is running or being started to serve it
+///   ([`RecordedAcpEventRoute::DirectToDaemonSocket`]), and otherwise keep the
+///   daemon-client route; before that they always kept the daemon-client
+///   route, a second sequenced producer the daemon dropped as replays.
 ///
 /// An explicit `AH_TASK_MANAGER_DIRECT_SOCKET` set by the caller (the REST
 /// executor or a harness that owns its socket) is not affected: this only
@@ -1779,40 +1781,100 @@ fn recording_daemon_control_socket() -> PathBuf {
         .unwrap_or_else(ah_server::paths::default_control_socket_path)
 }
 
-/// The task-manager sockets the daemon recorded in `pid_file` owns or is
-/// about to own, given `cold_start_socket`, the one the recorder spawns a cold
-/// daemon with (`ah_tui::record::daemon_spawn_args_for_recording`; production
-/// passes [`ah_core::task_manager_wire::task_manager_socket_path`], which reads
-/// this process's environment, so callers must compute it before the daemon
+/// What `ah agent start` sees, before its scrub, of the task-manager sockets
+/// of the daemon a recorded ACP launch reports to
+/// ([`daemon_task_manager_sockets`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DaemonTaskManagerSockets {
+    /// The sockets the daemon owns or is about to own: a recorder handed one
+    /// of these is reporting over the daemon's own socket
+    /// ([`recorded_acp_requests_direct_route`]).
+    candidates: Vec<PathBuf>,
+    /// The daemon's own socket a wrapper whose recorder holds another one can
+    /// be handed in its place ([`RecordedAcpEventRoute::DirectToDaemonSocket`]):
+    /// only while a daemon is running or being started, since only then will
+    /// something serve it.
+    own_socket: Option<PathBuf>,
+    /// Whether the daemon's state was observable from this process: its lock
+    /// files or a live process at its PID file
+    /// ([`ah_server::client::DaemonStartState::Unobservable`] otherwise).
+    /// Handed to the wrapper on a direct route, so it can tell a view of the
+    /// daemon its sandbox hides from a daemon that was never started.
+    observed: bool,
+}
+
+/// The task-manager sockets of the daemon whose start state is `state`, given
+/// `cold_start_socket`, the one the recorder spawns a cold daemon with
+/// (`ah_tui::record::daemon_spawn_args_for_recording`; production passes
+/// [`ah_core::task_manager_wire::task_manager_socket_path`], which reads this
+/// process's environment, so callers must compute it before the daemon
 /// coordinates are scrubbed).
 ///
 /// * A daemon that is running and has published its PID file owns exactly the
 ///   socket that file advertises — possibly a custom `--task-manager-sock` —
 ///   or none. The recorder talks to that daemon instead of spawning one, so
-///   the cold-start socket is not the daemon's: a recorder handed it gets the
-///   daemon-client route, as every recorded ACP launch did before the direct
-///   route existed, rather than a direct route to a socket nobody will bind.
-/// * Otherwise — no daemon, a stale PID file, or a daemon still starting that
-///   has not published yet — the daemon that will serve the session is the
-///   one the recorder spawns, which binds `cold_start_socket`. A stale PID
-///   file's socket is not a candidate: its daemon is gone and the replacement
-///   binds the cold-start socket.
+///   the cold-start socket is not the daemon's: a recorder handed it does not
+///   get a direct route to it, as a socket nobody will bind.
+/// * A daemon running that has not published yet, or one a client is
+///   starting, binds `cold_start_socket`; that is its own socket.
+/// * With no daemon running or being started — none ever, or a stale PID
+///   file, whose socket is not a candidate: its daemon is gone — a recorder
+///   that reports to this daemon will spawn one binding `cold_start_socket`,
+///   so a recorder handed that socket is reporting over the daemon's own.
+///   But nothing serves it yet and nothing may: a recorder handed another
+///   socket may report to no daemon at all (a harness that owns the socket),
+///   so `cold_start_socket` is not offered as the daemon's own socket. Before
+///   this distinction such a launch's wrapper was handed it and waited for it
+///   until its watchdog (`specs/ACP.md` § "Which daemon a recorded launch
+///   reports to").
 ///
 /// One race remains: a daemon started by someone else with a custom socket
 /// that holds its instance lock but has not published its PID file yet is
 /// taken to bind the cold-start socket. The wrapper's wait then reports that
 /// the daemon "serves task-manager socket … instead" as soon as the PID file
 /// appears, so the launch fails promptly and says why rather than hanging.
-fn daemon_task_manager_socket_candidates(
+fn daemon_task_manager_sockets(
+    state: &ah_server::client::DaemonStartState,
+    cold_start_socket: PathBuf,
+) -> DaemonTaskManagerSockets {
+    use ah_server::client::DaemonStartState;
+    let observed = !matches!(state, DaemonStartState::Unobservable);
+    match state {
+        DaemonStartState::Running {
+            published: Some(published),
+        } => {
+            let candidates: Vec<PathBuf> = published.task_manager_sock.iter().cloned().collect();
+            DaemonTaskManagerSockets {
+                own_socket: candidates.first().cloned(),
+                candidates,
+                observed,
+            }
+        }
+        DaemonStartState::Running { published: None } | DaemonStartState::Starting => {
+            DaemonTaskManagerSockets {
+                candidates: vec![cold_start_socket.clone()],
+                own_socket: Some(cold_start_socket),
+                observed,
+            }
+        }
+        DaemonStartState::Absent | DaemonStartState::Unobservable => DaemonTaskManagerSockets {
+            candidates: vec![cold_start_socket],
+            own_socket: None,
+            observed,
+        },
+    }
+}
+
+/// [`daemon_task_manager_sockets`] of the daemon recorded in `pid_file`, as
+/// it is now.
+fn observe_daemon_task_manager_sockets(
     pid_file: &Path,
     cold_start_socket: PathBuf,
-) -> Vec<PathBuf> {
-    match ah_server::client::observe_daemon_start(pid_file) {
-        ah_server::client::DaemonStartState::Running {
-            published: Some(published),
-        } => published.task_manager_sock.into_iter().collect(),
-        _ => vec![cold_start_socket],
-    }
+) -> DaemonTaskManagerSockets {
+    daemon_task_manager_sockets(
+        &ah_server::client::observe_daemon_start(pid_file),
+        cold_start_socket,
+    )
 }
 
 /// The event route a recorded ACP launch hands the Harbor ACP wrapper, as
@@ -1826,48 +1888,60 @@ enum RecordedAcpEventRoute {
     /// This launch adds the direct route to the daemon's own socket, and
     /// names the daemon (its PID file) so the wrapper can wait for a socket
     /// the daemon is still binding and stop waiting once the daemon is gone.
-    DirectToDaemon { daemon_pid_file: PathBuf },
+    /// `daemon_observed` is [`DaemonTaskManagerSockets::observed`].
+    DirectToDaemon {
+        daemon_pid_file: PathBuf,
+        daemon_observed: bool,
+    },
     /// The recorder's socket is not the daemon's (a local `ah task create`'s
-    /// short-lived one): the wrapper is handed the direct route to the
-    /// daemon's own socket instead of the recorder's, naming the daemon as
-    /// [`Self::DirectToDaemon`] does. Its events then join the recording the
-    /// recorder streams to that daemon as unsequenced frames. The
-    /// daemon-client route would make the wrapper a second sequenced
-    /// producer of the session beside the recorder, whose frames the daemon
-    /// drops as replays of the recorder's (`specs/ACP.md` § "Which daemon a
-    /// recorded launch reports to").
+    /// short-lived one) and a daemon is running or being started: the
+    /// wrapper is handed the direct route to that daemon's own socket instead
+    /// of the recorder's, naming the daemon as [`Self::DirectToDaemon`] does.
+    /// Its events then join the recording the recorder streams to that daemon
+    /// as unsequenced frames. The daemon-client route would make the wrapper a
+    /// second sequenced producer of the session beside the recorder, whose
+    /// frames the daemon drops as replays of the recorder's (`specs/ACP.md` §
+    /// "Which daemon a recorded launch reports to").
     DirectToDaemonSocket {
         daemon_pid_file: PathBuf,
         daemon_socket: PathBuf,
+        daemon_observed: bool,
     },
-    /// Neither socket is known: the daemon runs and advertises no
-    /// task-manager socket. Keep the daemon-client route, to the daemon this
-    /// launch's recorder reports to. Its coordinates are handed to the
-    /// wrapper explicitly ([`ah_core::task_manager_wire::AcpClientDaemon`]):
-    /// the wrapper runs after the `AH_HOME` scrub, and its own discovery
-    /// would name the default daemon of whatever `HOME` it has.
+    /// No socket of the daemon's can serve the wrapper: the daemon runs and
+    /// advertises no task-manager socket, or the recorder's socket is not the
+    /// daemon's and no daemon is running or being started, so nothing would
+    /// bind the daemon's socket for a direct route. Keep the daemon-client
+    /// route, to the daemon this launch's recorder reports to. Its coordinates
+    /// are handed to the wrapper explicitly
+    /// ([`ah_core::task_manager_wire::AcpClientDaemon`]): the wrapper runs
+    /// after the `AH_HOME` scrub, and its own discovery would name the default
+    /// daemon of whatever `HOME` it has.
     DaemonClient {
         daemon: ah_core::task_manager_wire::AcpClientDaemon,
     },
 }
 
-/// `daemon_socket` is the daemon's own task-manager socket, when one is known
-/// ([`daemon_task_manager_socket_candidates`]).
+/// `daemon` is what this launch sees of the daemon's task-manager sockets
+/// ([`daemon_task_manager_sockets`]).
 fn recorded_acp_event_route(
     caller_requested_direct: bool,
     adds_direct_route: bool,
     daemon_pid_file: PathBuf,
     daemon_control_sock: PathBuf,
-    daemon_socket: Option<PathBuf>,
+    daemon: &DaemonTaskManagerSockets,
 ) -> RecordedAcpEventRoute {
     if caller_requested_direct {
         RecordedAcpEventRoute::DirectAsRequested
     } else if adds_direct_route {
-        RecordedAcpEventRoute::DirectToDaemon { daemon_pid_file }
-    } else if let Some(daemon_socket) = daemon_socket {
+        RecordedAcpEventRoute::DirectToDaemon {
+            daemon_pid_file,
+            daemon_observed: daemon.observed,
+        }
+    } else if let Some(daemon_socket) = daemon.own_socket.clone() {
         RecordedAcpEventRoute::DirectToDaemonSocket {
             daemon_pid_file,
             daemon_socket,
+            daemon_observed: daemon.observed,
         }
     } else {
         RecordedAcpEventRoute::DaemonClient {
@@ -1877,6 +1951,168 @@ fn recorded_acp_event_route(
             },
         }
     }
+}
+
+/// Name, in the wrapper's environment, the daemon that owns its direct route
+/// (`ah_core::task_manager_wire`'s
+/// `TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV` and
+/// `TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV`).
+fn name_direct_route_daemon(daemon_pid_file: &Path, daemon_observed: bool) {
+    std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+    std::env::set_var(
+        ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+        daemon_pid_file,
+    );
+    if daemon_observed {
+        std::env::set_var(
+            ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV,
+            "1",
+        );
+    }
+}
+
+/// The directories of the task-manager sockets a sandboxed launch hands its
+/// workload, which the Linux sandbox carries across read-only
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1, "Agent Harbor
+/// endpoint directories are read-only"), each once and only when it exists:
+///
+/// * `recorder_socket`, the recorder's socket, which the workload is handed as
+///   `AH_TASK_MANAGER_SOCKET`;
+/// * `agent_socket`, the agent's own `--task-manager-socket`
+///   ([`ah_agents::AgentLaunchConfig::task_manager_socket`]). It is the
+///   recorder's, except on the "Direct to the daemon's own socket" route
+///   ([`RecordedAcpEventRoute::DirectToDaemonSocket`]), where the Harbor ACP
+///   wrapper is handed the daemon's own socket in its place. That socket's
+///   directory is the daemon's (a dev-mode worktree's `ah-dev/<checkout>/`,
+///   or `$AH_HOME`), not the recorder's (a local `ah task create`'s socket
+///   directory). Before both were carried, only the recorder's was, so the
+///   wrapper could not reach the socket it was handed and waited its whole
+///   connect budget for it (`specs/ACP.md` § "Which daemon a recorded launch
+///   reports to").
+///
+/// Requesting a directory does not guarantee it is carried: the sandbox
+/// refuses one that contains a path it keeps writable or hidden. `$AH_HOME`
+/// is such a directory, since it holds the agent's managed home
+/// (`$AH_HOME/agents/<agent>`), so a daemon under `AH_HOME` stays unreachable
+/// from the sandbox; the sandbox logs "endpoint directory not carried".
+///
+/// Nothing else of the daemon's state directory is carried: inside a carried
+/// endpoint directory the sandbox hides the subdirectories that are not this
+/// launch's own, and the daemon's sensitive entries stay hidden on their own.
+#[cfg(any(target_os = "linux", test))]
+fn sandbox_task_manager_socket_dirs(
+    recorder_socket: Option<&Path>,
+    agent_socket: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for socket in [recorder_socket, agent_socket].into_iter().flatten() {
+        if let Some(dir) = socket.parent().filter(|dir| dir.exists()) {
+            if !dirs.iter().any(|known| known == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    }
+    dirs
+}
+
+/// File names of the daemon sockets no sandboxed workload may connect to,
+/// whatever directory they are in: the control socket (`daemon.sock`,
+/// [`ah_server::paths::default_control_socket_path`]) and the ACP socket
+/// (`acp.sock`). [`macos_sandbox_task_manager_sockets`] refuses to admit a
+/// handed "task-manager socket" by either name.
+#[cfg(target_os = "macos")]
+const DAEMON_PRIVATE_SOCKET_NAMES: &[&str] = &["daemon.sock", "acp.sock"];
+
+/// The sockets of the daemon this launch's recorder reports to that a
+/// sandboxed workload must never reach: its control socket
+/// ([`recording_daemon_control_socket`]) and the control and ACP sockets its
+/// PID file publishes. Read from this process's environment, so callers must
+/// run it before the daemon coordinates are scrubbed.
+#[cfg(target_os = "macos")]
+fn recording_daemon_private_sockets() -> Vec<PathBuf> {
+    let mut sockets = vec![recording_daemon_control_socket()];
+    let pid_file = recording_daemon_pid_file();
+    match ah_server::pidfile::read_pid_file_opt(&pid_file) {
+        Ok(Some(published)) => {
+            sockets.push(published.control_sock);
+            sockets.extend(published.acp_sock);
+        }
+        Ok(None) => {}
+        // An unreadable PID file publishes nothing; the sockets it would have
+        // named stay refused by name ([`DAEMON_PRIVATE_SOCKET_NAMES`]) unless
+        // the daemon was started with custom ones, which the launch then
+        // cannot tell apart from a task-manager socket.
+        Err(err) => tracing::warn!(
+            pid_file = %pid_file.display(),
+            error = %err,
+            "macOS sandbox: cannot read the daemon's PID file for the sockets it publishes"
+        ),
+    }
+    sockets
+}
+
+/// The paths a macOS-sandboxed launch admits a connect to, and carries
+/// read-only, for the task-manager sockets it hands its workload:
+///
+/// * `recorder_socket`, the recorder's (`--task-manager-socket` or
+///   `AH_TASK_MANAGER_SOCKET`);
+/// * `agent_socket`, the agent's own `--task-manager-socket`
+///   ([`ah_agents::AgentLaunchConfig::task_manager_socket`]), the daemon's own
+///   socket on the "Direct to the daemon's own socket" route
+///   ([`RecordedAcpEventRoute::DirectToDaemonSocket`]).
+///
+/// With the network denied, Seatbelt admits a Unix-socket connect only to a
+/// path the profile names, so a socket left out here is refused with `EPERM`:
+/// before this, neither was named and the Harbor ACP wrapper failed with
+/// "connect direct task-manager socket …: Operation not permitted"
+/// (`specs/Sandboxing/Local-Sandboxing-on-macOS.md` §5.2; `specs/ACP.md` §
+/// "Which daemon a recorded launch reports to").
+///
+/// Each socket is admitted once, as given and as resolved
+/// ([`crate::sandbox::seatbelt_path_forms`]: Seatbelt matches the resolved
+/// path, `/private/var/…` for `/var/…`). Exact paths only: never a directory,
+/// and never a socket in `never_admitted` (the daemon's control and ACP
+/// sockets, [`recording_daemon_private_sockets`]) or named like one
+/// ([`DAEMON_PRIVATE_SOCKET_NAMES`]), even if a caller hands one as its
+/// task-manager socket, directly or through a symbolic link: every form is
+/// checked.
+#[cfg(target_os = "macos")]
+fn macos_sandbox_task_manager_sockets(
+    recorder_socket: Option<&Path>,
+    agent_socket: Option<&Path>,
+    never_admitted: &[PathBuf],
+) -> Vec<PathBuf> {
+    let is_private = |path: &Path| {
+        let private_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| DAEMON_PRIVATE_SOCKET_NAMES.contains(&name));
+        private_name
+            || never_admitted
+                .iter()
+                .any(|private| ah_core::task_manager_wire::same_socket_path(private, path))
+    };
+    let mut forms: Vec<PathBuf> = Vec::new();
+    for socket in [recorder_socket, agent_socket].into_iter().flatten() {
+        // Every form is checked, not only the path as handed: the resolved
+        // form follows a symbolic link at the socket itself, so a handed
+        // `tm.sock` linking to `daemon.sock` resolves to the control socket.
+        let socket_forms = crate::sandbox::seatbelt_path_forms(socket);
+        if !socket.is_absolute() || socket_forms.iter().any(|form| is_private(form)) {
+            tracing::warn!(
+                socket = %socket.display(),
+                "macOS sandbox: not admitting a connect to a handed task-manager socket that is \
+                 (or resolves to) the daemon's control or ACP socket, or not an absolute path"
+            );
+            continue;
+        }
+        for form in socket_forms {
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    forms
 }
 
 async fn resolve_devcontainer_starting_point_image_with<T, S, SFut, E, EFut, V, VFut, M, MFut>(
@@ -2878,7 +3114,7 @@ async fn mint_limit_ingest_capability(
     let mint = async {
         let options = crate::rest_cli::observer_local_daemon_ensure_options()
             .map_err(|error| format!("{error:#}"))?;
-        let mut stream = ah_server::ensure_daemon_running(options)
+        let mut stream = crate::daemon::launchd_start::ensure_daemon_running(options)
             .await
             .map_err(|error| format!("{error:#}"))?;
         let capability = ah_server::rpc::client::request_session_capability_on_stream(
@@ -3769,6 +4005,11 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub zcode_model: Option<String>,
 
+    /// Model to use specifically for MiniMax Code agent, as `provider/model`
+    /// or a bare MiniMax model id (overrides --model)
+    #[arg(long)]
+    pub minimax_code_model: Option<String>,
+
     /// Additional writable paths to bind mount
     #[arg(long)]
     pub mount_rw: Vec<PathBuf>,
@@ -3869,6 +4110,15 @@ pub struct AgentStartArgs {
         value_name = "SET"
     )]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
+    /// When the Manager evaluates this session's waiting items: `elapsed`,
+    /// `cache-deadline` or `earliest`, as for `ah task`. Sent with the
+    /// session's Manager block, so it applies only when `--auto-answer` grants
+    /// something. Precedence-participating (no clap default):
+    /// `--auto-answer-timing` > `AH_AUTO_ANSWER_TIMING` > `[manager]
+    /// auto-answer-timing`; `elapsed` when none is set.
+    #[arg(long = "auto-answer-timing", value_enum, value_name = "MODE")]
+    pub auto_answer_timing: Option<ah_domain_types::AutoAnswerTiming>,
 
     /// Priority of the session this launch creates: urgent, high, normal or
     /// low. Precedence-participating (no clap default): `--priority` >
@@ -5091,6 +5341,7 @@ pub(crate) fn agent_needs_scoped_credentials(agent: AgentSoftware) -> bool {
             | AgentSoftware::Opencode
             | AgentSoftware::Grok
             | AgentSoftware::Muse
+            | AgentSoftware::MinimaxCode
             | AgentSoftware::AntiGravity
             | AgentSoftware::Copilot
             | AgentSoftware::CursorCli
@@ -5234,7 +5485,7 @@ impl AgentStartArgs {
         let requested = self.session_id.clone().unwrap_or_default();
         let start = async {
             let options = options.map_err(|error| format!("{error:#}"))?;
-            let mut stream = ah_server::ensure_daemon_running(options)
+            let mut stream = crate::daemon::launchd_start::ensure_daemon_running(options)
                 .await
                 .map_err(|error| format!("{error:#}"))?;
             let grant = ah_server::rpc::client::request_browser_session_on_stream(
@@ -7039,6 +7290,9 @@ impl AgentStartArgs {
             // Muse's endpoint is an argument (`--base-url`), not a variable;
             // its synthetic HOME is rebuilt by the adapter in the guest.
             AgentSoftware::Muse => &["META_API_KEY"],
+            // MiniMax Code's endpoint lives in config.yaml, which the adapter
+            // writes in the guest; only the Token Plan key is a variable.
+            AgentSoftware::MinimaxCode => &["MCODE_PROVIDER_API_KEY"],
             // agy has no API-key env surface; credentials are the stored OAuth
             // token, reached by relocating GEMINI_DIR.
             AgentSoftware::AntiGravity => &[],
@@ -7066,6 +7320,7 @@ impl AgentStartArgs {
             AgentSoftware::Goose => Some("OPENAI_API_KEY"),
             AgentSoftware::Grok => Some("XAI_API_KEY"),
             AgentSoftware::Muse => Some("META_API_KEY"),
+            AgentSoftware::MinimaxCode => Some("MCODE_PROVIDER_API_KEY"),
             AgentSoftware::AntiGravity => None,
             AgentSoftware::Copilot => Some("GITHUB_TOKEN"),
             AgentSoftware::CursorCli | AgentSoftware::Cursor => Some("CURSOR_API_KEY"),
@@ -7104,6 +7359,7 @@ impl AgentStartArgs {
             ],
             AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "api_key", "apiKey"],
             AgentSoftware::Muse => &["META_API_KEY"],
+            AgentSoftware::MinimaxCode => &["MCODE_PROVIDER_API_KEY"],
             AgentSoftware::Copilot => &[
                 "GITHUB_TOKEN",
                 "GITHUB_COPILOT_TOKEN",
@@ -7651,6 +7907,7 @@ impl AgentStartArgs {
             ],
             AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
             AgentSoftware::Muse => &["META_API_KEY"],
+            AgentSoftware::MinimaxCode => &["MCODE_PROVIDER_API_KEY"],
             // agy has no API-key env surface; credentials are the stored OAuth
             // token, reached by relocating GEMINI_DIR.
             AgentSoftware::AntiGravity => &[],
@@ -8333,13 +8590,19 @@ impl AgentStartArgs {
         if self.direct_remote_base_url().is_some() {
             return Ok(crate::session_priority::LaunchAdoption::default());
         }
+        let config =
+            crate::config::load_config(self.cwd.as_ref().and_then(|cwd| cwd.to_str()), None, None)?;
         let resolved = crate::session_priority::resolve_session_priority_with_source_from_config(
             self.priority,
-            &crate::config::load_config(
-                self.cwd.as_ref().and_then(|cwd| cwd.to_str()),
-                None,
-                None,
-            )?,
+            &config,
+        )?;
+        // The session's consent to the Manager (FM-AREQ8), recorded on the
+        // row this launch registers when nothing registered one for it.
+        let manager = crate::auto_answer::resolve_launch_manager_request(
+            self.auto_answer.clone(),
+            self.auto_answer_timing,
+            self.task_executor,
+            &config,
         )?;
         let launch = || crate::detach::LaunchSession {
             unit: "agent start",
@@ -8358,6 +8621,7 @@ impl AgentStartArgs {
             // (`crate::agent_launchers::AgentLaunch`), never through these
             // arguments.
             name: None,
+            manager: manager.clone(),
         };
         crate::session_priority::settle_unrecorded_launch_priority(
             &resolved,
@@ -8425,6 +8689,9 @@ impl AgentStartArgs {
             AgentSoftware::Grok => self.grok_model.clone().or_else(|| self.model.clone()),
             AgentSoftware::Muse => self.muse_model.clone().or_else(|| self.model.clone()),
             AgentSoftware::Zcode => self.zcode_model.clone().or_else(|| self.model.clone()),
+            AgentSoftware::MinimaxCode => {
+                self.minimax_code_model.clone().or_else(|| self.model.clone())
+            }
             _ => self.model.clone(),
         };
         model.unwrap_or_else(|| "default".to_string())
@@ -8545,13 +8812,17 @@ impl AgentStartArgs {
 
         // `--priority` > `AH_PRIORITY` > `[inbox] default-priority` > normal,
         // resolved against the same configuration layers as every other launch.
-        let priority = crate::session_priority::resolve_session_priority_from_config(
-            self.priority,
-            &crate::config::load_config(
-                self.cwd.as_ref().and_then(|cwd| cwd.to_str()),
-                None,
-                None,
-            )?,
+        let config =
+            crate::config::load_config(self.cwd.as_ref().and_then(|cwd| cwd.to_str()), None, None)?;
+        let priority =
+            crate::session_priority::resolve_session_priority_from_config(self.priority, &config)?;
+        // The session's consent to the Manager (FM-AREQ8): none unless
+        // `--auto-answer` or its layers grant something.
+        let manager = crate::auto_answer::resolve_launch_manager_request(
+            self.auto_answer.clone(),
+            self.auto_answer_timing,
+            self.task_executor,
+            &config,
         )?;
 
         Ok(CreateTaskRequest {
@@ -8588,7 +8859,7 @@ impl AgentStartArgs {
             output,
             task_executor,
             extras: None,
-            manager: None,
+            manager,
             // Agentic-UX M9: `--executor <id>` rides the placement label the
             // hosted task path already reads
             // (`handlers::tasks::requested_hosted_executor_id`), so a session
@@ -10200,13 +10471,16 @@ impl AgentStartArgs {
         std::env::remove_var(
             ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
         );
+        std::env::remove_var(
+            ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV,
+        );
         for key in ah_core::task_manager_wire::AcpClientDaemon::ENV_KEYS {
             std::env::remove_var(key);
         }
         if agent_software == AgentSoftware::Acp && socket_from_recorder_env {
             let daemon_pid_file = recording_daemon_pid_file();
             let daemon_control_sock = recording_daemon_control_socket();
-            let candidates = daemon_task_manager_socket_candidates(
+            let daemon_sockets = observe_daemon_task_manager_sockets(
                 &daemon_pid_file,
                 ah_core::task_manager_wire::task_manager_socket_path(),
             );
@@ -10216,11 +10490,11 @@ impl AgentStartArgs {
                     agent_software,
                     socket_from_recorder_env,
                     self.task_manager_socket.as_deref(),
-                    &candidates,
+                    &daemon_sockets.candidates,
                 ),
                 daemon_pid_file,
                 daemon_control_sock,
-                candidates.first().cloned(),
+                &daemon_sockets,
             );
             match &route {
                 RecordedAcpEventRoute::DirectAsRequested => tracing::info!(
@@ -10228,15 +10502,15 @@ impl AgentStartArgs {
                     "Recorded ACP launch keeps the direct task-manager event route its caller \
                      requested"
                 ),
-                RecordedAcpEventRoute::DirectToDaemon { daemon_pid_file } => {
-                    std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
-                    std::env::set_var(
-                        ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
-                        daemon_pid_file,
-                    );
+                RecordedAcpEventRoute::DirectToDaemon {
+                    daemon_pid_file,
+                    daemon_observed,
+                } => {
+                    name_direct_route_daemon(daemon_pid_file, *daemon_observed);
                     tracing::info!(
                         socket = ?self.task_manager_socket,
                         daemon_pid_file = %daemon_pid_file.display(),
+                        daemon_observed,
                         "Recorded ACP launch uses the direct event route to the daemon's \
                          task-manager socket"
                     );
@@ -10244,12 +10518,9 @@ impl AgentStartArgs {
                 RecordedAcpEventRoute::DirectToDaemonSocket {
                     daemon_pid_file,
                     daemon_socket,
+                    daemon_observed,
                 } => {
-                    std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
-                    std::env::set_var(
-                        ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
-                        daemon_pid_file,
-                    );
+                    name_direct_route_daemon(daemon_pid_file, *daemon_observed);
                     // The wrapper's `--task-manager-socket`; the recorder
                     // keeps its own.
                     config = config.task_manager_socket(daemon_socket.clone());
@@ -10272,10 +10543,11 @@ impl AgentStartArgs {
                     }
                     tracing::info!(
                         socket = ?self.task_manager_socket,
-                        daemon_sockets = ?candidates,
+                        daemon_sockets = ?daemon_sockets,
                         daemon_pid_file = %daemon.pid_file.display(),
-                        "Recorded ACP launch keeps the daemon-client event route: the \
-                         daemon advertises no task-manager socket"
+                        "Recorded ACP launch keeps the daemon-client event route: no \
+                         task-manager socket of the daemon's can serve it (the daemon \
+                         advertises none, or no daemon is running or being started)"
                     );
                 }
             }
@@ -10297,6 +10569,17 @@ impl AgentStartArgs {
         // scrub removes the first two (`scrub_internal_env_vars_after`); the
         // agent's managed `HOME` replaces the user's only in the agent's own
         // environment.
+        // The daemon's control and ACP sockets, which the macOS sandbox arm
+        // never admits a connect to even when a task-manager socket it is
+        // handed names one (`macos_sandbox_task_manager_sockets`). Resolved,
+        // like the hidden state, before the scrub removes the daemon
+        // coordinates they are read from.
+        #[cfg(target_os = "macos")]
+        let daemon_private_sockets = if self.sandbox {
+            recording_daemon_private_sockets()
+        } else {
+            Vec::new()
+        };
         #[cfg(target_os = "macos")]
         let hidden_state_paths = scrub_internal_env_vars_after(|| {
             if self.sandbox {
@@ -10682,6 +10965,37 @@ impl AgentStartArgs {
                         }
                     }
                 }
+                // The task-manager sockets the workload is handed: the
+                // recorder's (`--task-manager-socket` or
+                // `AH_TASK_MANAGER_SOCKET`) and the agent's own
+                // `--task-manager-socket` (`config`), which on the direct
+                // route to the daemon's own socket is the daemon's
+                // (`specs/ACP.md` § "Which daemon a recorded launch reports
+                // to"). Each is admitted by its exact path and its resolved
+                // form, and carried read-only by that exact path, not its
+                // directory: the daemon's lies in `$AH_HOME` beside the
+                // agent's writable managed home, which a directory carry
+                // would seal. The daemon's control and ACP sockets are never
+                // admitted (`macos_sandbox_task_manager_sockets`).
+                let recorder_task_manager_socket = self
+                    .task_manager_socket
+                    .clone()
+                    .or_else(|| std::env::var_os("AH_TASK_MANAGER_SOCKET").map(PathBuf::from));
+                let task_manager_socket_forms = macos_sandbox_task_manager_sockets(
+                    recorder_task_manager_socket.as_deref(),
+                    config.task_manager_socket.as_deref(),
+                    &daemon_private_sockets,
+                );
+                for form in &task_manager_socket_forms {
+                    tracing::info!(
+                        socket = %form.display(),
+                        "macOS sandbox: admitting a connect to a task-manager socket the workload \
+                         is handed"
+                    );
+                    if !unix_socket_allow.contains(form) {
+                        unix_socket_allow.push(form.clone());
+                    }
+                }
 
                 // MACSB-AREQ2 (specs/Sandboxing/Local-Sandboxing-on-macOS.md):
                 // the network-denied profile still lets the workload connect
@@ -10827,6 +11141,14 @@ impl AgentStartArgs {
                     launcher_config =
                         launcher_config.deny_write(dir.to_string_lossy().into_owned());
                 }
+                // Each handed task-manager socket, carried read-only by its
+                // exact path (and its ancestors pinned against renaming), so
+                // the workload can neither unlink it nor bind a listener in
+                // its place while the rest of its directory keeps its grants.
+                for socket in &task_manager_socket_forms {
+                    launcher_config =
+                        launcher_config.deny_write(socket.to_string_lossy().into_owned());
+                }
                 // MACSB-AREQ2: the loopback carve-outs (ignored when the
                 // network is allowed).
                 for port in loopback_tcp_ports {
@@ -10966,25 +11288,29 @@ impl AgentStartArgs {
                 // place for an unsandboxed client to reach
                 // (specs/Sandboxing/Local-Sandboxing-on-Linux.md §5.4.1).
                 //
-                // The task-manager socket path can come from either:
+                // The recorder's task-manager socket path can come from either:
                 // - CLI argument: --task-manager-socket
                 // - Environment variable: AH_TASK_MANAGER_SOCKET (set by ah agent record)
+                //
+                // The agent's own `--task-manager-socket` (`config`) is carried
+                // too: on the direct route to the daemon's own socket it is
+                // the daemon's, in another directory
+                // (`sandbox_task_manager_socket_dirs`).
                 let mut ipc_endpoint_dirs: Vec<PathBuf> =
                     crate::sandbox::ah_endpoint_dirs_from_env();
                 let socket_path_opt = self
                     .task_manager_socket
                     .clone()
                     .or_else(|| std::env::var("AH_TASK_MANAGER_SOCKET").ok().map(PathBuf::from));
-                if let Some(ref socket_path) = socket_path_opt {
-                    if let Some(socket_dir) = socket_path.parent() {
-                        if socket_dir.exists() {
-                            tracing::info!(
-                                socket_dir = %socket_dir.display(),
-                                "Linux sandbox: carrying the task manager socket directory read-only"
-                            );
-                            ipc_endpoint_dirs.push(socket_dir.to_path_buf());
-                        }
-                    }
+                for socket_dir in sandbox_task_manager_socket_dirs(
+                    socket_path_opt.as_deref(),
+                    config.task_manager_socket.as_deref(),
+                ) {
+                    tracing::info!(
+                        socket_dir = %socket_dir.display(),
+                        "Linux sandbox: carrying the task manager socket directory read-only"
+                    );
+                    ipc_endpoint_dirs.push(socket_dir);
                 }
                 if let Some(out_dir) = prepared_request_capture_output_dir(&cmd, capture_wrapped)? {
                     extended_mount_rw.push(out_dir);
@@ -14634,6 +14960,10 @@ impl AgentStartArgs {
                 // zcode-model takes precedence over model
                 self.zcode_model.clone().or_else(|| self.model.clone())
             }
+            AgentSoftware::MinimaxCode => {
+                // minimax-code-model takes precedence over model
+                self.minimax_code_model.clone().or_else(|| self.model.clone())
+            }
             AgentSoftware::AntiGravity => self.model.clone(),
             AgentSoftware::Acp => self.model.clone(),
             // For other agents, use the general model flag or None
@@ -16094,6 +16424,7 @@ impl AgentStartArgs {
             AgentSoftware::Grok => "grok",
             AgentSoftware::Muse => "muse",
             AgentSoftware::Zcode => "zcode",
+            AgentSoftware::MinimaxCode => "minimax-code",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
@@ -17435,6 +17766,15 @@ impl AgentStartArgs {
                     db.join("db.sqlite-shm"),
                 ]
             }
+            AgentSoftware::MinimaxCode => {
+                // MiniMax Code keeps each session's history in
+                // `v2/sessions/<dated>/<id>/` and indexes it in SQLite
+                // (specs/3rd-Party-Agents/MiniMax-Code.md § Where are chat
+                // sessions stored?); the directory tree and the index travel
+                // together.
+                let v2 = PathBuf::from(".minimax/v2");
+                vec![v2.join("sessions"), v2.join("sqlite")]
+            }
             _ => Vec::new(),
         }
     }
@@ -17759,6 +18099,7 @@ impl AgentStartArgs {
                 &self.grok_model,
                 &self.muse_model,
                 &self.zcode_model,
+                &self.minimax_code_model,
                 &self.copilot_model,
             ]
             .iter()
@@ -20144,6 +20485,7 @@ fn vm_session_daemon_options_for(
         expected_version: Some(payload_version),
         version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: ah_server::client::daemon_discovery_timeout(),
+        launchd_registration: None,
     }
 }
 
@@ -20168,7 +20510,7 @@ async fn ensure_vm_session_daemon_endpoints_once(
 ) -> anyhow::Result<VmSessionDaemonEndpoints> {
     let pid_file_path = opts.pid_file_path.clone();
     let timeout = opts.overall_timeout;
-    let stream = ah_server::client::ensure_daemon_running(opts)
+    let stream = crate::daemon::launchd_start::ensure_daemon_running(opts)
         .await
         .context("ensuring fleet-capable local daemon is running for VM session launch")?;
     drop(stream);
@@ -21361,6 +21703,12 @@ fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLau
     };
 
     config = config.env("AH_CMDTRACE_CONNECT_REDIRECTS", redirects);
+    // The host rules travel with the literal ones: they redirect the
+    // addresses the agent's own lookups return for a routed provider host
+    // (`crates/ah-command-trace-shim/src/net_redirect.rs`).
+    if let Ok(hosts) = std::env::var("AH_CMDTRACE_CONNECT_REDIRECT_HOSTS") {
+        config = config.env("AH_CMDTRACE_CONNECT_REDIRECT_HOSTS", hosts);
+    }
     // The shim propagates into every descendant on every platform, so the
     // live monitor sees what the agent's shells run and AHR event fusion can
     // attribute their syscalls. On macOS this once stopped at the agent

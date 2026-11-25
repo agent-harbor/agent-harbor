@@ -17,7 +17,10 @@
 
 import { describe, it, expect } from 'vitest';
 
-import { tokenizeCommand, type Token } from '../commandSyntaxHighlight';
+import {
+  tokenizeCommand,
+  type Token,
+} from '@agent-harbor/webui-shared/utils/commandSyntaxHighlight';
 
 describe('M14: Command Syntax Highlighting Tests', () => {
   // Helper to get token values as a simple array

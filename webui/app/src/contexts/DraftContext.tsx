@@ -58,7 +58,7 @@ import {
   type DraftRepository,
 } from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
 import type { SaveStatusType } from '@agent-harbor/webui-shared/components/task-feed/draft/SaveStatus';
-import { getLiveClock } from '~/services/clock';
+import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 import { getLiveStore } from '~/state/live-store';
 import { Effect } from 'effect';
 import { useNavigate } from '@solidjs/router';
@@ -66,7 +66,7 @@ import {
   SchedulingVM,
   resolveBrowserTimezone,
 } from '@agent-harbor/webui-shared/viewmodel/scheduling-vm';
-import { ScheduledTasksClient } from '~/services/scheduled-tasks-client';
+import { ScheduledTasksClient } from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 import { API_BASE_URL } from '~/lib/scheduled-tasks-base-url';
 import {
   buildScheduledTaskBody,

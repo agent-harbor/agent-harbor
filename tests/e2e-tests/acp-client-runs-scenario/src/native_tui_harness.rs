@@ -3307,6 +3307,18 @@ impl NativeTuiHarness {
                      agy has no endpoint-override environment or flag"
                 );
             }
+            AgentType::MinimaxCode => {
+                // MiniMax Code native TUI in the per-test HOME: the data dir's
+                // config.yaml (written by the production adapter's
+                // `config_yaml`) routes an anthropic-messages custom provider
+                // to the mock proxy and bypasses approvals, as Grok's
+                // `--always-approve` does.
+                let data_dir = self.prepare_minimax_code_home()?;
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("MINIMAX_DATA_DIR", &data_dir);
+                cmd.env("AH_AGENT_WORKING_DIR", &self.working_dir);
+            }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
                 anyhow::bail!("MockAgent does not support native TUI mode");
@@ -3815,6 +3827,21 @@ impl NativeTuiHarness {
                     esc(ah_bin.to_string_lossy().into_owned()),
                     esc(backend),
                 ))
+            }
+            AgentType::MinimaxCode => {
+                let data_dir = self.prepare_minimax_code_home()?;
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                let env_prefix = [
+                    ("HOME", home_str.clone()),
+                    ("USERPROFILE", home_str.clone()),
+                    ("MINIMAX_DATA_DIR", data_dir.to_string_lossy().into_owned()),
+                    ("AH_AGENT_WORKING_DIR", home_str.clone()),
+                ]
+                .into_iter()
+                .map(|(key, value)| format!("{key}={}", shell_escape::escape(value.into())))
+                .collect::<Vec<_>>()
+                .join(" ");
+                Ok(format!("{} {}", env_prefix, self.agent_type.binary_name()))
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support native TUI mode")
@@ -4708,6 +4735,28 @@ impl NativeTuiHarness {
         Ok(())
     }
 
+    /// Write the MiniMax Code data dir (`<home>/.minimax`) a native launch
+    /// uses: the production adapter's `config.yaml`, routing to the mock proxy
+    /// with approvals bypassed. Returns the data dir.
+    fn prepare_minimax_code_home(&self) -> Result<PathBuf> {
+        use ah_agents::minimax_code::{CONFIG_FILE, MinimaxCodeAgent};
+        let base_url = format!("http://localhost:{}", self.effective_proxy_port());
+        let model = ah_domain_types::model_defaults::provider_model("minimax");
+        let yaml = MinimaxCodeAgent::config_yaml(
+            None,
+            Some((&base_url, "agent-harbor-placeholder", &model)),
+            true,
+        )
+        .map_err(|e| anyhow::anyhow!("MiniMax Code config.yaml: {e}"))?;
+        let config_path = self.working_dir.join(CONFIG_FILE);
+        if let Some(parent) = config_path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        fs::write(&config_path, serde_yaml::to_string(&yaml)?)
+            .with_context(|| format!("write {}", config_path.display()))?;
+        Ok(self.working_dir.join(".minimax"))
+    }
+
     fn prepare_grok_home(&self) -> Result<PathBuf> {
         let grok_home = self.working_dir.join(".grok");
         fs::create_dir_all(&grok_home)
@@ -4968,6 +5017,13 @@ impl NativeTuiHarness {
                 dirs
             }
             AgentType::Grok => {
+                let mut dirs = Vec::new();
+                collect_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
+            // MiniMax Code nests each session four levels below the sessions
+            // root (date, then the session directory).
+            AgentType::MinimaxCode => {
                 let mut dirs = Vec::new();
                 collect_session_search_dirs(session_dir, &mut dirs);
                 dirs
@@ -5621,6 +5677,7 @@ impl NativeTuiHarness {
             AgentType::AntiGravity => {
                 ah_agents::agy_session::source::is_transcript_file_name(&file_name)
             }
+            AgentType::MinimaxCode => file_name == "messages.jsonl",
             AgentType::MockAgent => false,
         }
     }
@@ -5750,6 +5807,9 @@ impl NativeTuiHarness {
             AgentType::AntiGravity => {
                 self.working_dir.join(".ah-home/agents/agy/.gemini/antigravity-cli/brain")
             }
+            // MiniMax Code: <data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<time>-session_<b64>/
+            // (`ah_agents::session_watchers::minimax_code`).
+            AgentType::MinimaxCode => self.working_dir.join(".minimax/v2/sessions"),
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");
             }
@@ -6218,52 +6278,19 @@ impl NativeTuiHarness {
                 recorder.output_log_hint(),
             )
         };
-
-        let frame = ah_core::task_manager_wire::TaskManagerMessage::InjectInput(bytes)
-            .to_length_prefixed_bytes();
+        let frame = ah_core::task_manager_wire::TaskManagerMessage::InjectInput(bytes);
 
         std::thread::spawn(move || -> Result<()> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .context("build recorder-inject runtime")?;
-            rt.block_on(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut socket = ah_ipc::connect(&socket_path).await.with_context(|| {
-                    format!(
-                        "connect recorder session socket {}; {recorder_output_hint}",
-                        socket_path.display()
-                    )
-                })?;
-                socket
-                    .write_all(&frame)
-                    .await
-                    .with_context(|| format!("write InjectInput frame; {recorder_output_hint}"))?;
-                socket
-                    .flush()
-                    .await
-                    .with_context(|| format!("flush InjectInput frame; {recorder_output_hint}"))?;
-                // The recorder's session-socket handler (record.rs
-                // `setup_session_socket`) streams the buffered PTY backlog to every
-                // follower BEFORE it enters its read loop for injected frames. If we
-                // close immediately without reading, that backlog write fails and the
-                // handler returns BEFORE consuming our InjectInput frame — so the
-                // keystrokes never reach the agent's PTY. Drain (and discard) the
-                // backlog for a short grace period so the recorder's writer completes,
-                // it reaches the read loop, and our frame is delivered.
-                let mut scratch = [0u8; 8192];
-                let _ = tokio::time::timeout(Duration::from_millis(800), async {
-                    loop {
-                        match socket.read(&mut scratch).await {
-                            Ok(0) => break,
-                            Ok(_) => continue,
-                            Err(_) => break,
-                        }
-                    }
-                })
-                .await;
-                Ok(())
-            })
+            rt.block_on(send_recorder_command(
+                &socket_path,
+                &recorder_output_hint,
+                frame,
+                "InjectInput",
+            ))
         })
         .join()
         .map_err(|_| anyhow::anyhow!("recorder-inject thread panicked"))?
@@ -6282,7 +6309,6 @@ impl NativeTuiHarness {
     /// — a blocking `thread::join` here would be un-cancellable and could hang the
     /// test under host load if the socket connect/drain stalled.
     pub async fn deliver_human_answer(&self, answer: &str) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
         let (socket_path, recorder_output_hint) = {
             let guard = self.recorder.lock().unwrap();
             let recorder = guard.as_ref().context("Recorder not available")?;
@@ -6291,33 +6317,15 @@ impl NativeTuiHarness {
                 recorder.output_log_hint(),
             )
         };
-        let frame = ah_core::task_manager_wire::TaskManagerMessage::DeliverQuestionAnswer(
-            answer.as_bytes().to_vec(),
+        send_recorder_command(
+            &socket_path,
+            &recorder_output_hint,
+            ah_core::task_manager_wire::TaskManagerMessage::DeliverQuestionAnswer(
+                answer.as_bytes().to_vec(),
+            ),
+            "DeliverQuestionAnswer",
         )
-        .to_length_prefixed_bytes();
-
-        let mut socket = ah_ipc::connect(&socket_path).await.with_context(|| {
-            format!(
-                "connect recorder session socket {}; {recorder_output_hint}",
-                socket_path.display()
-            )
-        })?;
-        socket.write_all(&frame).await.with_context(|| {
-            format!("write DeliverQuestionAnswer frame; {recorder_output_hint}")
-        })?;
-        socket.flush().await.with_context(|| {
-            format!("flush DeliverQuestionAnswer frame; {recorder_output_hint}")
-        })?;
-        // Half-close instead of dropping the connection outright. A Windows
-        // named pipe is not a socket: `CloseHandle` on the writing end can
-        // discard bytes the reader has not consumed yet, and the recorder is
-        // busy replaying its PTY backlog to this brand-new follower before it
-        // gets to our frame. `shutdown` ends the write direction in an ordered
-        // way, so the already-written frame stays readable.
-        socket.shutdown().await.with_context(|| {
-            format!("half-close after DeliverQuestionAnswer; {recorder_output_hint}")
-        })?;
-        Ok(())
+        .await
     }
 
     /// Reconstruct the recorder's current terminal screen and run the same
@@ -8789,6 +8797,47 @@ impl NativeTuiHarnessBuilder {
         harness.set_native_model(self.native_model);
         Ok(harness)
     }
+}
+
+/// Send one command frame to a recorder's session socket at `socket_path` and
+/// keep the connection until the recorder acknowledges it
+/// ([`ah_core::session_control::send_acknowledged`]).
+///
+/// Closing right after the write lost frames two ways: on macOS the recorder
+/// refuses a peer that has already closed when it is accepted (it attests
+/// peers by a pid the kernel stops reporting then; `specs/Auto-Daemonization.md`, the session socket's steering rule),
+/// and a Windows named pipe can discard bytes its reader had not consumed when
+/// the writing end is closed. Waiting for the answer avoids both, and replaces
+/// the backlog drain and the half-close these clients used before.
+///
+/// A refused or unapplied frame is an error; an unconfirmed one (a recorder
+/// that predates acknowledgements, or no answer in time) is logged and
+/// accepted.
+async fn send_recorder_command(
+    socket_path: &std::path::Path,
+    recorder_output_hint: &str,
+    frame: ah_core::task_manager_wire::TaskManagerMessage,
+    what: &str,
+) -> Result<()> {
+    let mut socket = ah_ipc::connect(socket_path).await.with_context(|| {
+        format!(
+            "connect recorder session socket {}; {recorder_output_hint}",
+            socket_path.display()
+        )
+    })?;
+    let outcome = ah_core::session_control::send_acknowledged(
+        &mut socket,
+        std::slice::from_ref(&frame),
+        ah_core::session_control::SESSION_CONTROL_ACK_TIMEOUT,
+    )
+    .await
+    .with_context(|| format!("send {what} frame; {recorder_output_hint}"))?
+    .into_result()
+    .with_context(|| format!("{what} frame dropped; {recorder_output_hint}"))?;
+    if let ah_core::session_control::SessionControlOutcome::Unconfirmed(reason) = outcome {
+        tracing::warn!(%reason, what, "recorder did not confirm a session-socket command");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

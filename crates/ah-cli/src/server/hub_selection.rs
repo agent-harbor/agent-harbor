@@ -230,9 +230,9 @@ const KEYS: [&str; 6] = [
 ];
 
 /// The line a refusal of the record gives as its remedy.
-const RECORD_REMEDY: &str = "stop the hub, then remove /var/lib/ah/config/hub-selection.toml \
-     (`ah server hub-select --reset` once it exists) to select again; the database is never \
-     migrated by this path";
+const RECORD_REMEDY: &str = "stop the hub, then run `ah server hub-select --reset` (it removes \
+     /var/lib/ah/config/hub-selection.toml) to select again; the database is never migrated by \
+     this path";
 
 fn io_refusal(key: impl Into<String>, what: &str, error: &std::io::Error) -> Refusal {
     Refusal::new(
@@ -1105,6 +1105,109 @@ pub fn write_record(
     result
 }
 
+// ---------------------------------------------------------------------------
+// (4b) Changing the choice on purpose: `ah server hub-select --reset`
+// ---------------------------------------------------------------------------
+
+/// What [`reset_selection`] needs from outside.
+#[derive(Debug, Clone)]
+pub struct ResetOptions {
+    /// The hub state directory (the data volume); the record is under it.
+    pub state_dir: PathBuf,
+    /// The mount table the volume check reads (as in [`SelectOptions`]).
+    pub mountinfo: PathBuf,
+    /// The hub's PID file (`<state dir>/server.pid` on the appliance), which
+    /// says whether the hub runs.
+    pub pid_file: PathBuf,
+}
+
+/// What [`reset_selection`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetOutcome {
+    /// The record's path.
+    pub path: PathBuf,
+    /// Whether a record existed and was removed (`false`: nothing to do).
+    pub removed: bool,
+    /// The choice that was removed, when the record could still be read; a
+    /// record that is unusable (the reason to reset it) has none.
+    pub previous: Option<Record>,
+}
+
+/// Remove the record so that the next boot (or a restart of the selection
+/// unit) selects again under § 2 of the spec (§ 5, "Changing the choice on
+/// purpose"). The command is for a stopped hub: it refuses when the hub's PID
+/// file names a live process, and when that file cannot be read at all (it
+/// could not be shown that the hub is stopped).
+///
+/// Only the record goes. The launcher file, the data and certificates on the
+/// volume and the tmpfs outputs of this boot are not touched, so a refusal of
+/// the next selection (data of another database, § 2) leaves the volume as it
+/// was and the database is never migrated by this path. A record that cannot
+/// be parsed is removed too: this is the remedy its refusal names. With no
+/// record the call succeeds and changes nothing.
+pub fn reset_selection(options: &ResetOptions) -> Result<ResetOutcome, Refusal> {
+    require_mount_point(&options.state_dir, &options.mountinfo)?;
+    require_hub_stopped(&options.pid_file)?;
+
+    let path = record_path(&options.state_dir);
+    // Best effort: the summary is for the operator's log, the removal does not
+    // depend on the record being readable.
+    let previous = read_record(&options.state_dir).ok().flatten();
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ResetOutcome {
+                path,
+                removed: false,
+                previous: None,
+            });
+        }
+        Err(error) => {
+            return Err(Refusal::new(
+                RECORD_FILE,
+                format!("cannot remove {}: {error}", path.display()),
+                "fix the path or its permissions, then run `ah server hub-select --reset` again",
+            ));
+        }
+    }
+    // Make the removal durable: after a crash the old choice must not return.
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir).and_then(|handle| handle.sync_all()).map_err(|error| {
+            Refusal::new(
+                RECORD_FILE,
+                format!("cannot sync {}: {error}", dir.display()),
+                "check the volume, then run `ah server hub-select --reset` again",
+            )
+        })?;
+    }
+    Ok(ResetOutcome {
+        path,
+        removed: true,
+        previous,
+    })
+}
+
+/// Refuse while the process named by `pid_file` is alive, or when the file
+/// exists and cannot be read or parsed. An absent file, or one naming a dead
+/// process (a hub that was killed), means the hub is stopped.
+fn require_hub_stopped(pid_file: &Path) -> Result<(), Refusal> {
+    let key = pid_file.display().to_string();
+    match ah_server::pidfile::read_pid_file_opt(pid_file) {
+        Ok(None) => Ok(()),
+        Ok(Some(contents)) if ah_server::pidfile::is_pid_alive(contents.pid) => Err(Refusal::new(
+            key,
+            format!("the hub is running (PID {})", contents.pid),
+            "stop it first (`systemctl stop ah-fleet-hub`), then run `ah server hub-select --reset` again",
+        )),
+        Ok(Some(_)) => Ok(()),
+        Err(error) => Err(Refusal::new(
+            key,
+            format!("cannot tell whether the hub is running: {error:#}"),
+            "stop the hub and remove this file if it is stale, then run `ah server hub-select --reset` again",
+        )),
+    }
+}
+
 /// The path of the record under `state_dir`, for callers that report it.
 pub fn record_file(state_dir: &Path) -> PathBuf {
     record_path(state_dir)
@@ -1303,7 +1406,7 @@ fn select_inner(options: &SelectOptions) -> Result<Outcome, Refusal> {
         let drift = detect_drift(&record, &current);
         let mut warnings = Vec::new();
         let in_force = format!(
-            "the recorded choice stays in force ({} and {}); to change it on purpose, stop the hub and remove {} (the database is never migrated, and data of another database refuses the new choice)",
+            "the recorded choice stays in force ({} and {}); to change it on purpose, stop the hub and run `ah server hub-select --reset` (it removes {}; the database is never migrated, and data of another database refuses the new choice)",
             record.tls_mode.as_str(),
             record.database.as_str(),
             record_path(&options.state_dir).display()
