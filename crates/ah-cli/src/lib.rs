@@ -46,6 +46,7 @@ pub mod browser_real_sites;
 pub mod browser_real_sites_schedule;
 pub mod browser_session;
 pub(crate) mod browser_site_pack;
+pub mod browser_site_pack_health;
 pub mod bundle;
 pub mod bundled_oq;
 pub mod capabilities_cmd;

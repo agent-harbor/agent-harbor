@@ -1253,6 +1253,14 @@ Berlin")` returns the cron `0 9 * * 1-5` with
   extensions
 - [WebUI-PRD](WebUI-PRD.md) — Scheduled Tasks dashboard view +
   Options dialog extensions
+- [Browser-Command § On a schedule](Browser-Automation/Browser-Command.md#on-a-schedule)
+  and [Extensions § Health checks (SP3)](Extensions.md#health-checks-sp3) —
+  not a scheduled task: the real-site suite and the installed site packs'
+  health checks (SITE-AREQ5) run a local `ah browser` command, which refuses
+  to run inside an agent session, so their schedule is the operator's
+  per-user supervisor job, not this scheduler. What a broken workspace pack
+  raises is a task **draft** for its workspace, launched by a person, not a
+  scheduled task.
 
 ## Planned Changes: Extension-Owned Schedules
 
