@@ -373,6 +373,12 @@ export interface ExecutorCpuSeries {
   cores: number;
   /** Busy cores / cores, 0..1 per sample; `null` while offline. */
   points: SeriesPoint[];
+  /**
+   * The load per sample (Fleet CPU profile: the busy share plus the
+   * pressure, so an overloaded machine reads above 1), `null` while offline;
+   * the busy share alone where a sample carries no pressure.
+   */
+  load: SeriesPoint[];
   /** Sessions running per sample. */
   sessions: SeriesPoint[];
 }

@@ -44,6 +44,11 @@ export interface SparklineProps {
    */
   referenceDashed?: boolean;
   /**
+   * The scale's top at least this: small multiples pass one top so every
+   * row is drawn on the same scale (a load of 172 % next to one of 64 %).
+   */
+  top?: number;
+  /**
    * Further series drawn on the same scale (the waiting sessions beside the
    * working ones), each in its own colour class; dashed when `dashed`.
    */
@@ -85,7 +90,10 @@ export function Sparkline(props: SparklineProps): JSX.Element {
   ]);
   const rawDomain = () => {
     const ref = props.reference ?? 0;
-    const base = valueDomain(allPoints(), ref > 0 ? (ref * 1.5) / 1.1 : 0);
+    const base = valueDomain(
+      allPoints(),
+      Math.max(ref > 0 ? (ref * 1.5) / 1.1 : 0, (props.top ?? 0) / 1.1),
+    );
     if (!props.fit) return base;
     const values = allPoints().flatMap(p => (p.v === null ? [] : [p.v]));
     if (values.length === 0) return base;

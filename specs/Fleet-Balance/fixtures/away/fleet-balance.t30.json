@@ -48,10 +48,10 @@
   "perishable": [
     {
       "kind": "quota_resetting_unused",
-      "account": "team-pool-b",
+      "account": "night-pool",
       "window": "weekly",
-      "session_hours": 58.5,
-      "resets_at": "2026-11-25T07:00:00.000Z"
+      "session_hours": 52.5,
+      "resets_at": "2026-11-25T05:00:00.000Z"
     },
     {
       "kind": "rented_compute_idling",
@@ -78,19 +78,19 @@
   },
   "fleet": {
     "machines": {
-      "room": 3,
-      "ok": 3,
+      "room": 6,
+      "ok": 0,
       "full": 0,
       "unknown": 0,
       "offline": 0,
       "executors": [
         {
           "name": "build-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "build-02",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "build-03",
@@ -102,7 +102,7 @@
         },
         {
           "name": "gpu-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "rent-01",

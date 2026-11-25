@@ -63,8 +63,8 @@
   },
   "fleet": {
     "machines": {
-      "room": 5,
-      "ok": 1,
+      "room": 6,
+      "ok": 0,
       "full": 0,
       "unknown": 0,
       "offline": 0,
@@ -83,7 +83,7 @@
         },
         {
           "name": "mac-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "gpu-01",

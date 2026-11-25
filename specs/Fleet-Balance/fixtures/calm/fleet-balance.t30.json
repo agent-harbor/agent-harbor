@@ -48,10 +48,10 @@
   "perishable": [
     {
       "kind": "quota_resetting_unused",
-      "account": "team-pool-b",
+      "account": "ci-pool",
       "window": "weekly",
-      "session_hours": 39,
-      "resets_at": "2026-11-25T07:00:00.000Z"
+      "session_hours": 31,
+      "resets_at": "2026-11-25T03:00:00.000Z"
     },
     {
       "kind": "rented_compute_idling",
@@ -78,8 +78,8 @@
   },
   "fleet": {
     "machines": {
-      "room": 5,
-      "ok": 1,
+      "room": 6,
+      "ok": 0,
       "full": 0,
       "unknown": 0,
       "offline": 0,
@@ -98,7 +98,7 @@
         },
         {
           "name": "mac-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "gpu-01",

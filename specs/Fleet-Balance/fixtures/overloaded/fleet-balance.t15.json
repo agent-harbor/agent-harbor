@@ -48,10 +48,10 @@
   "perishable": [
     {
       "kind": "quota_resetting_unused",
-      "account": "team-pool-b",
+      "account": "review-pool",
       "window": "weekly",
-      "session_hours": 51.8,
-      "resets_at": "2026-11-25T07:00:00.000Z"
+      "session_hours": 57.1,
+      "resets_at": "2026-11-25T09:00:00.000Z"
     }
   ],
   "inference": {
