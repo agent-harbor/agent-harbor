@@ -654,10 +654,11 @@ platform's notification service carries each change once per host, not once
 per recorder; a recorder whose daemon cannot be reached keeps the narrow
 watch below (or its low-rate rescan) as the fallback. A recorder's watching
 cost MUST be proportional to its own session's changes, not to every
-session's. **Status:** direction, not implemented yet; the design below is the
-stopgap that meets the requirement above it on its own and stays as the
-daemon design's fallback. The daemon design will amend this section when it
-lands.
+session's. **Status:** being implemented, in two commits: the daemon
+publishes per-session nudges ([§ Discovery wakeups through the
+daemon](#discovery-wakeups-through-the-daemon)), then the recorder subscribes.
+The design below is the stopgap that meets the requirement above it on its
+own and stays as the daemon design's fallback.
 
 Design (serves the requirements above):
 
@@ -818,6 +819,59 @@ Design (serves the requirements above):
   every 250 ms, 30 s): `fseventsd` 86.6 % CPU and 70,795 deliveries/s to the
   recorders with the whole-tree watch, 4.6 % and 100/s (one coalesced
   delivery per recorder per second) with this design.
+
+#### Discovery wakeups through the daemon
+
+Design (serves the operator decision of 2026-11-25 above, and
+[Auto-Daemonization.md AD-AREQ9](Auto-Daemonization.md)):
+
+- **One watcher per host.** The per-user daemon holds a native-watch hub: one
+  file-system watcher (the backends of [§ Discovery
+  wakeups](#discovery-wakeups): inotify, kqueue and FSEvents, or
+  `ReadDirectoryChangesW`) over every root and side directory its subscribers
+  ask for, each once, released when the last of them leaves. A root is
+  watched whole even when every subscriber narrows it: the hub is the host's
+  only watcher, so each change is delivered once whatever it watches, while a
+  watch narrowed to the union of the subscribers' project directories changes
+  with every new project directory (an FSEvents stream whose paths change is
+  replaced, and replays its history). Measured with 100 subscribers, that
+  replacement cost `fseventsd` more than the changes did. The subscribers'
+  narrowing is applied when changes are routed.
+- **A subscription is a connection.** A recorder opens its own connection to
+  the daemon's `task_manager_sock` and sends `RegisterNativeWatchSubscriber`
+  as the first frame, as a prompt subscriber does with
+  `RegisterPromptSubscriber`. It names the recording's session, its roots
+  (each whole, or narrowed to the entries that can hold the launch's sessions,
+  as [§ Discovery wakeups](#discovery-wakeups) narrows Claude Code's
+  `projects`) and its side directories. The daemon answers
+  `NativeWatchAccepted`, or `NativeWatchUnavailable` with a reason when it
+  cannot watch them. Closing the connection ends the subscription. The
+  recorder's control connection carries none of this, so a recorder or daemon
+  of another version never sees a frame it cannot decode on the connection
+  that controls the session.
+- **Nudges carry only the subscriber's changes.** The daemon sends a
+  subscriber `NativeSessionFilesChanged`: the changed paths its subscription
+  covers, each with its kind (data or structure), or `rescan` after lost
+  events. Each change is matched against every subscription's interest by
+  path once, in the daemon. A subscriber receives nothing for another
+  session's writes, so its cost is proportional to its own session's changes.
+  Nudges are coalesced: at most one per subscriber per
+  `NATIVE_WATCH_NUDGE_INTERVAL` (1 s), after the platform's own coalescing.
+  A subscriber that falls behind gets one `rescan` in place of its backlog.
+- **The recorder judges, the daemon routes.** What a change means
+  (`discovery_interest`, settled rejections, followed sources) stays in the
+  recorder's discovery loop, which treats a nudge exactly as a change its own
+  watcher reported. The daemon keeps no per-session discovery state beyond the
+  subscription.
+- **Fallback.** A recorder whose daemon is not running, cannot be reached,
+  predates this protocol (it fails to decode the first frame and drops the
+  connection), or answers `NativeWatchUnavailable`, watches for itself as
+  [§ Discovery wakeups](#discovery-wakeups) describes. A connection lost
+  later returns the recorder to its own watch until it subscribes again. A
+  recorder never runs both at once.
+- **Measured.** The hub counts its OS watches and its deliveries per
+  subscriber. Its tests hold N subscribers to one watcher, and a subscriber
+  to zero deliveries from other sessions' writes.
 
 The default local discovery root is the AH-managed agent home. A recorder may
 also inspect an explicit native home or child `HOME`/`XDG_DATA_HOME` supplied to

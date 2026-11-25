@@ -323,6 +323,86 @@ pub enum TaskManagerMessage {
     /// so no follower that predates it ever receives it. Appended last to
     /// keep every prior SSZ union selector stable.
     SessionControlAck(SessionControlAckPayload),
+    /// Recorder → daemon, the first frame of a connection of its own:
+    /// subscribe to the daemon's native-watch hub for the native session
+    /// files this recording's discovery would watch
+    /// (`specs/AHR-Event-Fusion.md` § "Discovery wakeups through the
+    /// daemon"). Sent again on the same connection, it replaces the
+    /// subscription. A daemon that predates it fails to decode the frame and
+    /// drops the connection, which the recorder takes as "watch for
+    /// yourself". Appended last to keep every prior SSZ union selector
+    /// stable.
+    RegisterNativeWatchSubscriber(NativeWatchSubscriptionPayload),
+    /// Daemon → a native-watch subscriber: whether the subscription is
+    /// served. A refusal (or this frame sent later with `accepted == 0`)
+    /// ends it; the recorder watches for itself. Appended last to keep every
+    /// prior SSZ union selector stable.
+    NativeWatchVerdict(NativeWatchVerdictPayload),
+    /// Daemon → a native-watch subscriber: native session files its
+    /// subscription covers changed. Sent only on a subscriber's own
+    /// connection, so no recorder that predates it ever receives it.
+    /// Appended last to keep every prior SSZ union selector stable.
+    NativeFilesChanged(NativeFilesChangedPayload),
+}
+
+/// The version of the native-watch payloads this build sends and
+/// understands. A payload of another version is refused as unknown.
+pub const NATIVE_WATCH_VERSION_CURRENT: u8 = 1;
+
+/// One root of [`NativeWatchSubscriptionPayload`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct NativeWatchRootPayload {
+    /// The root's path (Unix: its bytes; Windows: UTF-8).
+    pub path: Vec<u8>,
+    /// `1` when only the entries named in `only` can hold the launch's
+    /// sessions; `0` for the whole root.
+    pub narrowed: u8,
+    /// The names of those entries (UTF-8).
+    pub only: Vec<Vec<u8>>,
+}
+
+/// Payload of [`TaskManagerMessage::RegisterNativeWatchSubscriber`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct NativeWatchSubscriptionPayload {
+    /// [`NATIVE_WATCH_VERSION_CURRENT`].
+    pub version: u8,
+    /// The recording's session id (UTF-8), for the daemon's logs.
+    pub session_id: Vec<u8>,
+    pub roots: Vec<NativeWatchRootPayload>,
+    /// Directories beside the roots whose files discovery reads (paths as in
+    /// [`NativeWatchRootPayload::path`]).
+    pub side_dirs: Vec<Vec<u8>>,
+}
+
+/// Payload of [`TaskManagerMessage::NativeWatchVerdict`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct NativeWatchVerdictPayload {
+    /// [`NATIVE_WATCH_VERSION_CURRENT`].
+    pub version: u8,
+    /// `1`: served; `0`: not (any longer), see `reason`.
+    pub accepted: u8,
+    /// UTF-8: why not; empty when accepted.
+    pub reason: Vec<u8>,
+}
+
+/// [`NativeFilesChangedPayload::kinds`]: only the file's data changed.
+pub const NATIVE_FILE_CHANGE_DATA: u8 = 0;
+/// [`NativeFilesChangedPayload::kinds`]: created, removed, renamed or its
+/// metadata changed. A reader takes any other value as this.
+pub const NATIVE_FILE_CHANGE_STRUCTURE: u8 = 1;
+
+/// Payload of [`TaskManagerMessage::NativeFilesChanged`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct NativeFilesChangedPayload {
+    /// [`NATIVE_WATCH_VERSION_CURRENT`].
+    pub version: u8,
+    /// `1`: changes were lost; a full pass is due.
+    pub rescan: u8,
+    /// The changed paths (as in [`NativeWatchRootPayload::path`]).
+    pub paths: Vec<Vec<u8>>,
+    /// The kind of each change of `paths`, index for index
+    /// ([`NATIVE_FILE_CHANGE_DATA`], [`NATIVE_FILE_CHANGE_STRUCTURE`]).
+    pub kinds: Vec<u8>,
 }
 
 /// [`SessionControlAckPayload::verdict`]: the connection may not steer the

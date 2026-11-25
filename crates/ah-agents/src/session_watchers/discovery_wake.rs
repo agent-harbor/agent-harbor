@@ -94,7 +94,7 @@ const FSEVENTS_LATENCY: f64 = 1.0;
 
 /// What a reported change did to a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChangeKind {
+pub enum ChangeKind {
     /// Only the file's data changed (a write or append). A source whose
     /// verdict its data cannot change ignores it.
     Data,
@@ -166,20 +166,20 @@ pub(crate) enum Interest {
 /// A native session root, and which of its entries can hold this launch's
 /// sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DiscoveryRoot {
-    pub(crate) path: PathBuf,
+pub struct DiscoveryRoot {
+    pub path: PathBuf,
     /// The names of the root's entries (directories) this launch's sessions
     /// are written in: Claude Code's project directory of the launch's
     /// working directory. Only they are watched, each recursively, and the
     /// root itself for its entries ([`WatchMode::Entries`]), so that their
     /// creation is seen. `None`: a session may be written anywhere below the
     /// root, which is watched recursively.
-    pub(crate) only: Option<Vec<String>>,
+    pub only: Option<Vec<String>>,
 }
 
 impl DiscoveryRoot {
     /// A root whose every directory may hold this launch's sessions.
-    pub(crate) fn whole(path: PathBuf) -> Self {
+    pub fn whole(path: PathBuf) -> Self {
         Self { path, only: None }
     }
 }
@@ -197,7 +197,7 @@ pub(crate) enum WatchMode {
 
 /// The paths whose changes discovery cares about.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct InterestSet {
+pub(crate) struct InterestSet {
     /// Paths each of whose descendants is of interest: each whole root, each
     /// project directory of a narrowed root, each side directory.
     subtrees: Vec<PathBuf>,
@@ -207,7 +207,7 @@ struct InterestSet {
 }
 
 impl InterestSet {
-    fn covers(&self, path: &Path) -> bool {
+    pub(crate) fn covers(&self, path: &Path) -> bool {
         self.subtrees.iter().any(|subtree| path.starts_with(subtree))
             || self.roots.iter().chain(&self.subtrees).any(|watched| watched.starts_with(path))
     }
@@ -1500,22 +1500,18 @@ impl DiscoveryWake {
     /// The paths whose changes are of interest, with `found` (the project
     /// directories on disk).
     fn interest(&self, found: &[PathBuf]) -> InterestSet {
-        let mut subtrees = Vec::new();
-        for root in &self.roots {
-            if root.only.is_none() {
-                subtrees.push(root.path.clone());
-            } else {
-                subtrees.extend(self.names_of(root).map(|name| root.path.join(name)));
-            }
-        }
-        subtrees.extend(found.iter().cloned());
-        subtrees.extend(self.side_dirs.iter().cloned());
-        subtrees.sort();
-        subtrees.dedup();
-        InterestSet {
-            subtrees,
-            roots: self.roots.iter().map(|root| root.path.clone()).collect(),
-        }
+        interest_set(&self.roots, &self.learned, &self.side_dirs, found)
+    }
+
+    /// Watch `roots` and `side_dirs` from the next [`Self::ensure_watches`]
+    /// on, in place of what was asked for before: the watches of paths
+    /// asked for both times are kept (the daemon's native-watch hub, whose
+    /// subscribers come and go).
+    pub(crate) fn set_roots(&mut self, roots: &[DiscoveryRoot], side_dirs: &[PathBuf]) {
+        self.roots = roots.to_vec();
+        self.side_dirs = side_dirs.to_vec();
+        self.learned.clear();
+        self.shared.set_interest(self.interest(&[]));
     }
 
     /// What should be watched now, and the project directories found:
@@ -1736,6 +1732,37 @@ impl DiscoveryWake {
             }
             let _ = tokio::time::timeout(timeout, notified).await;
         }
+    }
+}
+
+/// The paths whose changes are of interest to a watch of `roots` (with the
+/// entries `learned` for narrowed roots) and `side_dirs`, given `found`, the
+/// project directories on disk (spelled as the file system spells them).
+pub(crate) fn interest_set(
+    roots: &[DiscoveryRoot],
+    learned: &HashMap<PathBuf, Vec<String>>,
+    side_dirs: &[PathBuf],
+    found: &[PathBuf],
+) -> InterestSet {
+    let mut subtrees = Vec::new();
+    for root in roots {
+        match &root.only {
+            None => subtrees.push(root.path.clone()),
+            Some(names) => subtrees.extend(
+                names
+                    .iter()
+                    .chain(learned.get(&root.path).into_iter().flatten())
+                    .map(|name| root.path.join(name)),
+            ),
+        }
+    }
+    subtrees.extend(found.iter().cloned());
+    subtrees.extend(side_dirs.iter().cloned());
+    subtrees.sort();
+    subtrees.dedup();
+    InterestSet {
+        subtrees,
+        roots: roots.iter().map(|root| root.path.clone()).collect(),
     }
 }
 

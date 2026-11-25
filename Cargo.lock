@@ -4723,6 +4723,7 @@ name = "ah-server"
 version = "0.6.17"
 dependencies = [
  "ah-activation-store",
+ "ah-agents",
  "ah-badge-attribution",
  "ah-config-types",
  "ah-connectivity",
