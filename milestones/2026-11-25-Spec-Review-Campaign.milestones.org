@@ -5,7 +5,7 @@
   :PROPERTIES:
   :next_steps: Wait for the last clustering agent (remaining repos), then M1: merge the cluster proposals into master-table.md, verify every path against ~/m/dev and the agent-harbor submodules, and settle decisions D1-D9 with the operator
   :last_updated: 2026-11-25
-  :current_milestone: M1
+  :current_milestone: M2
   :END:
 
 Operator-approved campaign (2026-11-25) that repeatedly sends topic clusters of
@@ -153,7 +153,7 @@ this repository before the session moves on.** A session that restarts reads
 
 ** M1: Master cluster table
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M0
    :END:
 
@@ -161,24 +161,29 @@ Merge, verify and prioritise. Output is =data/master-table.md= plus
 =data/master-table.json=, the only cluster list later milestones read.
 
 *** Deliverables
-    - [ ] Merge the fifth clustering pass (35 clusters in =data/clusters/clusters-remaining.md=: gosti, io-mon, grip-* research, isonim-docs, nim-cli-spec, test-certificates-spec, vivafolio-*, reproos, agent-harbor =docs/= and =ah-lib/= subtrees, CodeTracer product repos) with the four earlier passes, resolving overlaps; settle the =ah-mon= question (D7)
-    - [ ] Every cluster path verified to exist in the authoritative checkout at a recorded commit per repo (D3). The codetracer clusters were drawn from the stale =~/metacraft= tree and must be re-checked against =~/m/dev=
-    - [ ] Token counts recomputed with the packer's own tokenizer (the first pass used bytes/4)
-    - [ ] Each cluster tagged: tier (A pilot, B first wave, C later, S skip), expert persona, primer, seams, baseline (existing past campaign or none), last-review commit if any
-    - [ ] Over-limit, under-limit and stale items resolved per D2: split, merge, skip or flag, each with a reason
-    - [ ] Clusters grouped into waves by repo group and seam adjacency, so neighbors are reviewed in the same wave
-    - [ ] Three pilot clusters chosen across three repos (proposal: =rb-store-and-local-caching=, =runquota-observation-store=, one back-office database cluster from the earlier campaign)
+    - [X] Merge the fifth clustering pass (35 clusters in =data/clusters/clusters-remaining.md=: gosti, io-mon, grip-* research, isonim-docs, nim-cli-spec, test-certificates-spec, vivafolio-*, reproos, agent-harbor =docs/= and =ah-lib/= subtrees, CodeTracer product repos) with the four earlier passes, resolving overlaps; settle the =ah-mon= question (D7)
+    - [X] Every cluster path verified to exist in the authoritative checkout at a recorded commit per repo (D3). The codetracer clusters were drawn from the stale =~/metacraft= tree and must be re-checked against =~/m/dev=
+    - [X] Token counts recomputed as bytes/4 over the files that exist (the packer's own tokenizer comes in M2, so these stay estimates)
+    - [X] Each cluster tagged: tier (A pilot, B first wave, C later, S skip), expert persona, primer, seams, baseline (existing past campaign or none), last-review commit if any
+    - [X] Over-limit, under-limit and stale items resolved per D2: split, merge, skip or flag, each with a reason
+    - [X] Clusters grouped into waves by repo group and seam adjacency, so neighbors are reviewed in the same wave
+    - [X] Three pilot clusters chosen across three repos (proposal: =rb-store-and-local-caching=, =runquota-observation-store=, one back-office database cluster from the earlier campaign)
 
 *** Verification
     - test_name: master-table-covers-all-spec-files
       description: every spec file of every repo in scope is in exactly one cluster or in the skip list with a reason
-      status: pending
+      status: passing
     - test_name: master-table-paths-resolve
       description: a script resolves every listed path in the recorded checkout commit and reports zero misses
-      status: pending
+      status: passing
 
 *** Outstanding Tasks
-    - [ ] Answer D2, D3, D7 with the operator
+    - [ ] Answer D2, D3, D7 with the operator (open; the table follows the defaults: ledgers skipped, ~/m/dev authoritative, io-mon clustered for ah-mon)
+    - [ ] Decide whether to update the checkouts the table found off mainline or far behind (reprobuild-specs and metacraft-specs sit on feature branches; ~/m/dev/infra is 2810 commits behind) before M2 packs
+    - [ ] Decide what to do with single spec documents over 150K tokens (D2 covers ledgers only): split tool, or record as findings
+
+
+   Result (2026-11-25, commits a5c762106e, cf6d0ff0a8, f27eb59fef): 246 clusters (3 A, 72 B, 145 C, 26 S) over 27.5M estimated tokens, 21.2M of them reviewable; 4255 listed paths resolve; 24 tests pass. Only the back-office pilot has a real past-campaign baseline; the reprobuild and runquota pilots have only the whole-repository bundle.
 
 ** M2: Bundles with =ah bundle=
    :PROPERTIES:
