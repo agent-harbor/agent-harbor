@@ -797,7 +797,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
             data-testid={`status-chip-${chip().id}`}
             data-tone={chip().tone}
             aria-label={chip().ariaLabel}
-            title={props.grouped && chip().id === 'context' ? chip().text : undefined}
+            title={props.grouped && chip().id === 'context' ? chip().text : chip().title}
             aria-haspopup="dialog"
             aria-expanded={open()?.chip === chip().id}
             aria-controls={

@@ -226,8 +226,12 @@ describe('StatusRowChips', () => {
     await fireEvent.click(checkbox);
     await tick();
     expect(writes).toEqual([false]);
-    expect(screen.getByTestId('status-chip-cost').textContent).toBe('$0.61');
-    expect(screen.getByTestId('status-chip-rate').textContent).toBe('$2.49/h');
+    // The API-rate figure is labelled wherever it is shown (WUI-AREQ1).
+    expect(screen.getByTestId('status-chip-cost').textContent).toBe('$0.61 API');
+    expect(screen.getByTestId('status-chip-rate').textContent).toBe('$2.49/h API');
+    expect(screen.getByTestId('status-chip-cost').getAttribute('title')).toMatch(
+      /^API-rate equivalent/,
+    );
     expect((screen.getByTestId('show-real-cost-checkbox') as HTMLInputElement).checked).toBe(false);
   });
 

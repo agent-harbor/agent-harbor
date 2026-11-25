@@ -46,6 +46,7 @@ import {
   watchTransportFor,
   type CardWatchServices,
 } from '@agent-harbor/webui-shared/viewmodel/watch-stream-vm';
+import { API_EQUIVALENT_TOOLTIP } from '@agent-harbor/webui-shared/viewmodel/cost-figures';
 
 const URL_OF = (sessionId: string, level: SessionWatchLevel) =>
   `https://hub.test/api/v1/sessions/${sessionId}/watch?level=${level}`;
@@ -330,10 +331,11 @@ describe('the compact cost chip (WUI-AREQ1: the cost in subscription-equivalent 
     });
   });
 
-  it('shows the API-equivalent figure, with no mark, when Show real cost is off', () => {
+  it('shows the API-equivalent figure, labelled API and with no mark, when Show real cost is off', () => {
     expect(compactCostChip(COST, false)).toEqual({
-      text: '$0.61',
-      ariaLabel: 'Session cost $0.61',
+      text: '$0.61 API',
+      title: API_EQUIVALENT_TOOLTIP,
+      ariaLabel: 'Session cost $0.61 API (API-rate equivalent)',
     });
   });
 

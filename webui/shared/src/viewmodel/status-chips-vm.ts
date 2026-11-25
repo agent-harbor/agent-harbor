@@ -44,6 +44,7 @@ import {
   formatMicroUsd,
   formatTokenCount,
   formatWindow,
+  labelledFigure,
   selectedFigure,
   type CostFigure,
 } from './cost-figures';
@@ -65,6 +66,8 @@ export interface StatusChip {
   text: string;
   /** The accessible name: what the chip shows and what a click opens. */
   ariaLabel: string;
+  /** The chip's tooltip: what an API-rate figure is (WUI-AREQ1), else none. */
+  title?: string | undefined;
   /** The context chip's part used, 0 to 1 (its pie). */
   fraction?: number;
 }
@@ -130,15 +133,24 @@ export function statusChips(
 ): StatusChip[] {
   if (!summary || !summary.usageSource) return [];
   const figure = selectedFigure(showRealCost);
-  const cost = costText(summary, figure);
-  const rate = rateText(summary, figure);
+  // An API-rate figure is labelled (`$0.61 API`, its tooltip) wherever it is
+  // shown (WUI-AREQ1); the real figure needs no label.
+  const cost = labelledFigure(costText(summary, figure), figure);
+  const rate = labelledFigure(rateText(summary, figure), figure);
+  const basis = figure === 'api-equivalent' ? ' (API-rate equivalent)' : '';
   const percent = summary.context?.percent ?? 0;
   return [
-    { id: 'cost', text: cost, ariaLabel: `Session cost ${cost}, open the cost breakdown` },
+    {
+      id: 'cost',
+      text: cost.text,
+      title: cost.title,
+      ariaLabel: `Session cost ${cost.text}${basis}, open the cost breakdown`,
+    },
     {
       id: 'rate',
-      text: rate,
-      ariaLabel: `Spending rate ${rate}, open the cost breakdown`,
+      text: rate.text,
+      title: rate.title,
+      ariaLabel: `Spending rate ${rate.text}${basis}, open the cost breakdown`,
     },
     {
       id: 'context',

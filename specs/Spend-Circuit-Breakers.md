@@ -919,7 +919,11 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    subscription-equivalent spend, the top-up in subscription-equivalent
    dollars and the saving wait for the server to price the window's turns
    at plan cost ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost))
-   and to convert a top-up into the ceiling's unit. The headline stays a
+   and to convert a top-up into the ceiling's unit. ☐ **Pending (server,
+   owner: the Rust/gaps agent):** price the budget window at plan cost (the
+   spend so far in subscription-equivalent dollars and the saving against API
+   rates) and convert a top-up between the two units; budgets stay measured
+   in API-equivalent dollars internally unless a spec says otherwise. The headline stays a
    share of the ceiling, and a token ceiling shows its token figures. The
    breakdown is in tokens, and the top sessions and models are shares of the
    window in the tripped unit. The cache line is time left ("Cache warm for
