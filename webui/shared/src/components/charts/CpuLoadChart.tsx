@@ -5,8 +5,9 @@
  * CpuLoadChart -- the fleet's CPU load over time
  * (specs/Fleet-Balance/Fleet-Summary.md § Fleet CPU over time), a
  * word-sized time series like the strip's other two: the average load of the
- * online executors as the 1.5 px line, the highest and the lowest as two
- * thin light lines (the operator accepted the tile, 2026-11-25), each a
+ * online executors as the 1.5 px line, the highest as a thin light line and
+ * the lowest as a thin dashed one (the operator accepted the tile,
+ * 2026-11-25; the dash tells the two thin lines apart), each a
  * monotone curve, against the ideal as a thin solid reference line at two thirds of the
  * height (the tok/s target's style). Whatever rises above the ideal is drawn
  * in a vertical gradient from the warning colour at the ideal to the error
@@ -143,13 +144,14 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
     return (
       <g clip-path={`url(#${layer.over ? above : below})`}>
         <For each={[minPath(), maxPath()]}>
-          {d => (
+          {(d, i) => (
             <path
               d={d}
               fill="none"
               stroke={stroke}
-              stroke-opacity={layer.over ? '0.8' : '0.45'}
+              stroke-opacity={layer.over ? '0.8' : '0.55'}
               stroke-width="1"
+              stroke-dasharray={i() === 0 ? '2 2' : undefined}
               stroke-linejoin="round"
               stroke-linecap="round"
               vector-effect="non-scaling-stroke"

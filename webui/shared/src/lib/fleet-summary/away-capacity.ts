@@ -21,6 +21,7 @@
  */
 
 import type { BalanceSample, InferenceAcquisition, OperatorAttention } from './model.js';
+import { fmtCount } from './operator-numbers.js';
 
 /** `fleet.balance.away.min-unused`: session-hours per 7 days, scaled to the span. */
 export const AWAY_MIN_UNUSED_PER_WEEK = 10;
@@ -136,14 +137,14 @@ export function awayEvidenceHolds(e: AwayEvidence, spanMs: number): boolean {
 /**
  * The remedy's summary line (Away-Hours.md § The remedy): the combined
  * unused session-hours, or the compute alone when the combined figure is
- * under the minimum.
+ * under the minimum, as a compact count ("1.3k session-hours").
  */
 export function awaySummary(e: AwayEvidence, spanMs: number): string {
   const min = AWAY_MIN_UNUSED_PER_WEEK * (spanMs / (7 * 86_400_000));
   const what =
     e.unused.combined >= min
-      ? `${Math.round(e.unused.combined)} session-hours unused`
-      : `${Math.round(e.unused.compute)} session-hours of compute unused`;
+      ? `${fmtCount(e.unused.combined)} session-hours unused`
+      : `${fmtCount(e.unused.compute)} session-hours of compute unused`;
   return `Use the hours you're away by asking the manager to plan for them: ${what} last week`;
 }
 
