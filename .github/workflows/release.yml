@@ -1334,11 +1334,29 @@ jobs:
       # embedded WebUI rather than the "WebUI not available" fallback. The
       # Electron build above runs the CSR build before compiling `ah`, but
       # nothing else asserted the embed reached the shipped binary.
+      #
+      # On macOS the check also captures the unified log (syspolicyd, XProtect,
+      # amfid) of the binary's first launch, the evidence NT1 waits on
+      # (issues/2026-11-22-the-macos-release-webui-check-counts-a-slow-first-launch-and-hides-the-servers-log.org).
+      # It prints it in this log and saves it for the artifact below.
       - name: Verify macOS ah serves the embedded WebUI
+        env:
+          AH_WEBUI_FIRST_LAUNCH_LOG_FILE: macos-first-launch-unified-log.txt
         run: |
           AH_BIN="ah-macos-arm64/ah"
           [[ -x "$AH_BIN" ]] || AH_BIN="target/aarch64-apple-darwin/release/ah"
           ./scripts/assert-ah-webui-embedded.sh "$AH_BIN"
+
+      # Kept also when the check fails: a slow or failed first launch is the
+      # case the capture explains.
+      - name: Upload the first launch's unified log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-first-launch-unified-log
+          path: macos-first-launch-unified-log.txt
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Upload CLI tarball
         uses: actions/upload-artifact@v4

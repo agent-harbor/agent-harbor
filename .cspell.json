@@ -3192,6 +3192,7 @@
     "sysfs",
     "sysinfo",
     "sysnative",
+    "syspolicyd",
     "sysstat",
     "systemextension",
     "systemextensions",

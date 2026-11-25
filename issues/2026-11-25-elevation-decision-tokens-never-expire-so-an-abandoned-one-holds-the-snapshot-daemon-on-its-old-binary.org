@@ -1,0 +1,104 @@
+#+TITLE: Elevation decision tokens never expire, so one registered and never run holds the snapshot daemon on its old binary for good
+
+* Issue
+  :PROPERTIES:
+  :status: open (not being fixed: the operator asked for it to be recorded, 2026-11-25)
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ a73d31b37cb (agents)
+  :area: crates/ah-fs-snapshots-daemon/src/server.rs (=DecisionTokenTable=); crates/ah-sudo-broker/src/pty_exec.rs (the daemon backend's =run=)
+  :owner_plan: milestones/Sandboxing/Sudo-Broker.milestones.org
+  :END:
+
+* Observed
+
+  From the code at =a73d31b37cb= (a claim about the code, not a run):
+
+  - =DecisionTokenTable= is a =HashMap<Vec<u8>, ElevationCapability>= with no
+    time in it. =register= inserts, =validate_and_consume= removes, and
+    nothing else ever removes an entry: no expiry, no sweep, no limit on how
+    many a peer may register.
+  - =DaemonState::has_live_work= returns true while
+    =decision_tokens.has_unconsumed()= is true, and the idle-exit predicate
+    and the OpenRC idle re-exec both wait for =has_live_work= to be false.
+  - The broker registers before it runs. In the daemon backend of
+    =ah-sudo-broker= (=pty_exec.rs=), =register_decision_token= succeeds and
+    then three steps can still fail before the daemon consumes the token:
+    =ExitStatusListener::bind()?=, the =run_elevated_with_fds= transport, and
+    the broker process itself being killed in between. Each leaves the token
+    registered.
+  - =RegisterDecisionToken= is authorized for root and for a peer whose uid
+    is the daemon's own (=authorize_token_registration=). Under the OpenRC and
+    systemd services the daemon is root, so this is any root process; for a
+    per-user daemon it is that user.
+
+  So one token that is registered and never run keeps =has_live_work= true
+  until the daemon stops. Under systemd the daemon never idle-exits, so the
+  activated package version never replaces it; under OpenRC an upgrade request
+  waits forever. With the IS-M6 deadline (=--replacement-deadline=, 24 h) the
+  request is reported as overdue (=replacement_overdue=, the status file,
+  =ah health=), naming "unconsumed elevation decision token" as the live work,
+  but it is never replaced until someone runs
+  =rc-service ah-fs-snapshots-daemon restart= or restarts the systemd unit.
+  Nothing tells the operator that the token is abandoned rather than an
+  approval still in progress.
+
+* Expected
+
+  - specs/Sandboxing/Sudo-Broker.md, Open Question 2 (RESOLVED, M7), and the
+    =RunElevatedRequest= sketch: the decision token is "opaque, single-use",
+    "minted by the broker after policy + approval" for one invocation. A
+    token whose invocation is gone (the broker failed after registering it,
+    or exited) authorizes nothing anyone will run; keeping it serves no
+    approval.
+  - specs/Daemon-Hot-Upgrades.md, "Privileged Snapshot Daemon Replacement"
+    (the idle predicate: "no decision token is registered and unconsumed")
+    counts a token as live work because a daemon that exits while one is
+    outstanding "would make the approved elevation impossible to run"
+    (=DecisionTokenTable::has_unconsumed='s comment). That reason holds only
+    while the approved run can still arrive.
+
+  Not specified: how long a registered token stays valid, or what ends it
+  other than its consumption. Proposed: a token expires after a short bound
+  from its registration (the broker sends =RunElevated= right after
+  =RegisterDecisionToken=, so seconds to a minute, not hours), an expired
+  token is removed and refused, and the removal is logged with the
+  registering peer, so neither the idle predicate nor a replacement waits on
+  it. Choosing the bound, and whether the broker should also release a token
+  it could not use, is a decision for the Sudo-Broker plan.
+
+* Evidence
+
+  - =DecisionTokenTable= (=register=, =validate_and_consume=,
+    =has_unconsumed=) and =DaemonState::has_live_work= in
+    crates/ah-fs-snapshots-daemon/src/server.rs.
+  - The daemon backend's =run= in crates/ah-sudo-broker/src/pty_exec.rs:
+    the =register_decision_token= call, then =ExitStatusListener::bind()?=
+    and =run_elevated_with_fds=.
+  - The hold is tested as intended behaviour, not as a defect:
+    =stays_up_while_a_decision_token_is_unconsumed= (idle exit) and
+    =replacement_waits_for_unconsumed_token= (idle re-exec) in server.rs both
+    register a token and never consume it until the test ends it.
+  - Raised while drafting the IS-M6 Q3 deadline
+    (=bpp-is-m6-q3-deadline-question.md=, 2026-11-23: "One abandoned
+    approval holds the daemon on the old binary forever. The deadline report
+    makes that visible; giving tokens an expiry is a separate fix"). The
+    operator asked for it to be filed and not fixed in that change
+    (Zahary Karadjov, 2026-11-25).
+
+* Suggested direction (optional)
+
+  Store the registration time beside each =ElevationCapability=, refuse and
+  drop an entry older than the bound in =validate_and_consume=, and sweep
+  expired entries in =has_unconsumed= (or on the server loop's tick) so the
+  idle predicate sees them gone. The trade-off: too short a bound refuses a
+  slow but legitimate run (a broker under load between the two requests),
+  which then fails closed and needs a new approval; too long a bound keeps the
+  hold. A per-peer cap on outstanding tokens would also stop a single
+  registering peer from holding the daemon deliberately.
+
+* Related
+
+  - milestones/Sandboxing/Sudo-Broker.milestones.org (M7, the token table)
+  - milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org, IS-M6
+    (the replacement deadline that reports this hold)
+  - specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle re-exec", "Deadline"
