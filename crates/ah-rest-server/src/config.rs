@@ -788,6 +788,14 @@ pub struct ServerConfig {
     /// Empty by default: a server with no Manager LLM evaluates nothing.
     pub manager_evaluation: crate::evaluation_scheduler::ManagerEvaluationSlot,
 
+    /// The Managers of the other tenants of a multi-tenant server
+    /// (`specs/Manager-Agent.md` FM-AREQ51, "Any server"): one slot per
+    /// tenant, installed when the tenant first needs its Manager
+    /// ([`crate::manager_fresh_spawn::ensure_installed`]).
+    /// [`Self::manager_evaluation`] stays the default tenant's slot, the
+    /// single-user server's one tenant.
+    pub manager_tenants: crate::manager_fresh_spawn::ManagerTenantSlots,
+
     /// What the server's configuration resolved `manager.agent` and
     /// `manager.model` to (`specs/Configuration.md` → `[manager]` Section),
     /// or why it has no Manager agent. `None` when the server resolved none:
@@ -1615,6 +1623,7 @@ impl Default for ServerConfig {
             fleet_upstream: Default::default(),
             badge_observation_delivery: Default::default(),
             manager_evaluation: Default::default(),
+            manager_tenants: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
             areq_ledger: crate::areq_ledger::AreqLedgerService::new(Default::default()),
