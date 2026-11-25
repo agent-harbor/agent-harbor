@@ -61,9 +61,36 @@ export function isEditableStep(request: ApprovalRequest): boolean {
   return typeof request.step.text === 'string' && request.step.text.length > 0;
 }
 
-/** Whether the request is a granted step waiting out its cancel window. */
+/**
+ * Whether the request is a step settled without a person and waiting out its
+ * cancel window: by a session grant (`pendingGrant`, APR-AREQ4) or by the
+ * workspace policy (`pendingPolicy`, APR-AREQ9). It needs no decision; it can
+ * be cancelled until it runs.
+ */
 export function isGrantedStep(request: ApprovalRequest): boolean {
-  return request.pendingGrant !== undefined;
+  return request.pendingGrant !== undefined || request.pendingPolicy !== undefined;
+}
+
+/** When a settled step runs unless cancelled. */
+export function settledRunsAt(request: ApprovalRequest): string | undefined {
+  return request.pendingPolicy?.runsAt ?? request.pendingGrant?.runsAt;
+}
+
+/**
+ * What settled the step, for the card (APR-AREQ11): "Settled by policy" with
+ * the policy revision and the entry's key, or "Settled by grant" with the
+ * grant; `undefined` while a person must decide.
+ */
+export function settledByLabel(request: ApprovalRequest): string | undefined {
+  const policy = request.pendingPolicy?.settlement ?? request.decision?.policy;
+  if (request.pendingPolicy || request.decision?.kind === 'policy') {
+    return policy
+      ? `Settled by policy (revision ${policy.revision}, key ${policy.key})`
+      : 'Settled by policy';
+  }
+  const grant = request.pendingGrant?.grantId ?? request.coveredBy;
+  if (grant !== undefined) return `Settled by grant ${grant}`;
+  return undefined;
 }
 
 /**
@@ -263,7 +290,7 @@ export class ApprovalRequestVM {
     });
   }
 
-  /** Cancel a granted step in its cancel window (withdraw). */
+  /** Cancel a granted or policy-settled step in its cancel window (withdraw). */
   async cancelGrant(requestId: string): Promise<boolean> {
     const request = this.getRequest(requestId);
     if (!request || !isGrantedStep(request)) return false;

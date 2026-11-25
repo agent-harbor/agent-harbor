@@ -41,10 +41,17 @@ function pieceSummary(extra: MarketplaceExtraSummary): {
   return { agent, ui };
 }
 
-export function MarketplaceFramework() {
-  const [catalog, { mutate: mutateCatalog }] = createResource(() => apiClient.browseMarketplace());
+/** The Extras calls the framework makes. */
+export type MarketplaceApi = Pick<
+  typeof apiClient,
+  'browseMarketplace' | 'listExtras' | 'addExtra' | 'setExtraDefaults' | 'reloadConfig'
+>;
+
+export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
+  const api: MarketplaceApi = props.api ?? apiClient;
+  const [catalog, { mutate: mutateCatalog }] = createResource(() => api.browseMarketplace());
   const [effective, { refetch: refetchEffective }] = createResource<ExtrasListResponse>(() =>
-    apiClient.listExtras(),
+    api.listExtras(),
   );
   const [scope, setScope] = createSignal<ExtraOptionsScope>('org');
   const [busy, setBusy] = createSignal<string | null>(null);
@@ -63,9 +70,9 @@ export function MarketplaceFramework() {
     setError(null);
     try {
       // One install path — POST /api/v1/extras lands agent pieces + [[ui_plugins]].
-      await apiClient.addExtra({ name: extra.name });
+      await api.addExtra({ name: extra.name });
       // Enablement is recorded by adding the Extra to the scope's enabled set.
-      await apiClient.setExtraDefaults({
+      await api.setExtraDefaults({
         scope: scope(),
         add: [{ name: extra.name }],
       });
@@ -85,7 +92,7 @@ export function MarketplaceFramework() {
     setReloading(true);
     setError(null);
     try {
-      const result = await apiClient.reloadConfig({ subsystems: ['marketplace'] });
+      const result = await api.reloadConfig({ subsystems: ['marketplace'] });
       const market = result.subsystems.marketplace;
       if (market) {
         // Reflect the reloaded offered catalog in browse (EX15 → the browse
@@ -119,7 +126,7 @@ export function MarketplaceFramework() {
     <div class="mx-auto max-w-5xl space-y-6 px-4 py-6" data-testid="marketplace-framework">
       <div class="flex items-center justify-between">
         <div>
-          <h1 class="text-2xl font-bold text-heading">Marketplace</h1>
+          <h1 class="text-xl font-semibold text-heading">Marketplace</h1>
           <p class="mt-1 text-sm text-secondary">
             Browse the offered catalog and install an Extra in-product. Installing lands the Extra's
             agent pieces and its workspace UI surfaces under the one install path.

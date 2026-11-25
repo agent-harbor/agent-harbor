@@ -13,7 +13,7 @@
  * rendering and user interaction.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Dark surface backgrounds
  * - Status colors: gray (planned), blue (in_progress), green (completed), red (blocked)
  */
@@ -22,12 +22,15 @@ import { For, Show, type JSX } from 'solid-js';
 import {
   getMilestoneStatusIcon,
   getMilestoneStatusColor,
-  calculateProgress,
   getDeliverableProgress,
+  planProgress,
+  progressPercent,
+  progressText,
   getBlockedReason,
   sortByDependency,
   type Milestone,
   type MilestoneStatus,
+  type PlanProgress,
 } from '../../viewmodel/milestone-vm.js';
 
 // =============================================================================
@@ -44,69 +47,95 @@ export interface MilestoneTrackerProps {
   currentMilestone?: string;
   /** Whether data is loading */
   loading?: boolean;
+  /**
+   * The plan's progress when `milestones` cannot tell it (a plan known by its
+   * counts: a campaign's record, a branch's campaigns); default: from
+   * `milestones` (their statuses and deliverables).
+   */
+  progress?: PlanProgress | undefined;
+  /**
+   * Per milestone id, a change marker (the Specs tab's milestones renderer:
+   * what the session changed): a chip in its tone and an optional detail line.
+   */
+  annotations?: Readonly<Record<string, MilestoneAnnotation>>;
+  /** Show each milestone's id before its title (a plan file's view, where ids are cited). */
+  showIds?: boolean;
+  /** The status as written, per id, when it is not one of the four (`partially_completed`). */
+  statusText?: Readonly<Record<string, string>>;
 }
+
+export interface MilestoneAnnotation {
+  chip: string;
+  tone: 'success' | 'brand' | 'error';
+  detail?: string;
+}
+
+const ANNOTATION_CHIP: Record<MilestoneAnnotation['tone'], string> = {
+  success: 'chip-success',
+  brand: 'chip-brand',
+  error: 'chip-error',
+};
 
 // =============================================================================
 // Color mapping helpers (View layer responsibility)
 // =============================================================================
 
+// The status tokens (they follow the theme; the 400 hues stayed pale and the
+// tinted cards loud in light).
 function statusColorClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'success':
-      return 'text-emerald-400';
+      return 'text-status-success-text';
     case 'info':
-      return 'text-blue-400';
+      return 'text-status-active-text';
     case 'error':
-      return 'text-red-400';
+      return 'text-status-error-text';
     case 'muted':
-      return 'text-gray-500';
+      return 'text-muted';
     default:
       return 'text-secondary';
   }
 }
 
-function statusBgClass(semanticColor: string): string {
+/** The status badge: the shared chip in the state's tone. */
+function statusChipClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'success':
-      return 'bg-emerald-400/10 border-emerald-400/20';
+      return 'chip-success';
     case 'info':
-      return 'bg-blue-400/10 border-blue-400/20';
+      return 'chip-active';
     case 'error':
-      return 'bg-red-400/10 border-red-400/20';
+      return 'chip-error';
     case 'muted':
-      return 'bg-gray-500/10 border-gray-500/20';
+      return 'chip-skipped';
     default:
-      return 'bg-surface-hover border-bdr';
+      return 'chip-neutral';
   }
 }
 
 function statusLineClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'success':
-      return 'bg-emerald-400/50';
+      return 'bg-status-success/50';
     case 'info':
-      return 'bg-blue-400/50';
+      return 'bg-status-active/50';
     case 'error':
-      return 'bg-red-400/30';
-    case 'muted':
-      return 'bg-gray-600';
+      return 'bg-status-error/40';
     default:
-      return 'bg-gray-600';
+      return 'bg-bdr-subtle';
   }
 }
 
 function statusDotClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'success':
-      return 'bg-emerald-400 border-emerald-400/30';
+      return 'bg-status-success border-status-success/30';
     case 'info':
-      return 'bg-blue-400 border-blue-400/30';
+      return 'bg-status-active border-status-active/30';
     case 'error':
-      return 'bg-red-400 border-red-400/30';
-    case 'muted':
-      return 'bg-gray-600 border-gray-500/30';
+      return 'bg-status-error border-status-error/30';
     default:
-      return 'bg-gray-600 border-gray-500/30';
+      return 'bg-surface-hover border-bdr-interactive';
   }
 }
 
@@ -159,18 +188,29 @@ function StatusIcon(props: { status: MilestoneStatus }): JSX.Element {
   );
 }
 
-function ProgressBar(props: { progress: number }): JSX.Element {
+/**
+ * The overall progress: the percentage done (deliverables, else milestones)
+ * on the bar, and both ratios under it (the operator, 2026-11-24: "print both
+ * milestones and deliverable rations in tooltips and detailed progress popups").
+ */
+function ProgressBar(props: { progress: PlanProgress }): JSX.Element {
+  const percent = () => progressPercent(props.progress);
   return (
     <div class="mb-4" data-testid="progress-bar">
       <div class="flex items-center justify-between mb-1.5">
         <span class="text-xs font-medium text-secondary">Overall Progress</span>
-        <span class="text-xs font-mono text-cyan-400">{props.progress}%</span>
+        <span class="text-xs tabular-nums text-brand" data-testid="progress-percent">
+          {percent()}%
+        </span>
       </div>
       <div class="w-full h-2 bg-surface-hover rounded-full overflow-hidden border border-bdr/50">
         <div
-          class="h-full bg-gradient-to-r from-cyan-500 to-cyan-400 rounded-full transition-all duration-500"
-          style={{ width: `${props.progress}%` }}
+          class="h-full rounded-full bg-brand-primary transition-all duration-slow"
+          style={{ width: `${percent()}%` }}
         />
+      </div>
+      <div class="mt-1 text-[11px] tabular-nums text-muted" data-testid="progress-ratios">
+        {progressText(props.progress)}
       </div>
     </div>
   );
@@ -193,7 +233,7 @@ function ProgressBar(props: { progress: number }): JSX.Element {
  */
 export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
   const sortedMilestones = () => sortByDependency(props.milestones);
-  const progress = () => calculateProgress(props.milestones);
+  const progress = () => props.progress ?? planProgress(props.milestones);
 
   return (
     <div class="w-full" data-testid="milestone-tracker">
@@ -221,7 +261,7 @@ export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
                   <div
                     class={`w-4 h-4 rounded-full border-2 flex-shrink-0 z-10 ${statusDotClass(color())} ${
                       isCurrent()
-                        ? 'ring-2 ring-cyan-400/30 ring-offset-1 ring-offset-transparent'
+                        ? 'ring-2 ring-brand/40 ring-offset-1 ring-offset-transparent'
                         : ''
                     }`}
                   />
@@ -233,32 +273,46 @@ export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
 
                 {/* Milestone content */}
                 <div
-                  class={`flex-1 min-w-0 -mt-1 rounded-lg p-3 border transition-colors ${
-                    isCurrent() ? 'bg-cyan-400/5 border-cyan-400/20' : `${statusBgClass(color())}`
+                  class={`flex-1 min-w-0 -mt-1 rounded-lg border bg-surface-card p-3 transition-colors ${
+                    isCurrent() ? 'border-brand/50' : 'border-bdr-subtle'
                   }`}
                 >
                   {/* Title row */}
-                  <div class="flex items-center gap-2 mb-1">
+                  <div class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-1">
                     <StatusIcon status={milestone.status} />
-                    <span class="text-sm font-medium text-primary truncate">{milestone.title}</span>
-                    {/* Status badge */}
-                    <span
-                      class={`text-[10px] px-1.5 py-0.5 rounded-full capitalize flex-shrink-0 ${statusColorClass(color())} ${statusBgClass(color())}`}
-                    >
-                      {milestone.status.replace('_', ' ')}
-                    </span>
-                    {/* Current indicator */}
-                    <Show when={isCurrent()}>
-                      <span class="text-[10px] px-1.5 py-0.5 rounded-full bg-cyan-400/10 text-cyan-400 border border-cyan-400/20 flex-shrink-0">
-                        Current
+                    <Show when={props.showIds}>
+                      <span class="font-mono text-xs text-muted">{milestone.id}</span>
+                    </Show>
+                    <span class="min-w-0 text-sm font-medium text-primary">{milestone.title}</span>
+                    {/* The status badge and the current indicator, kept together
+                        when a long title wraps them onto a second line. */}
+                    <span class="inline-flex shrink-0 items-center gap-2">
+                      <span class={`chip ${statusChipClass(color())}`}>
+                        {(props.statusText?.[milestone.id] ?? milestone.status).replace(/_/g, ' ')}
                       </span>
+                      <Show when={isCurrent()}>
+                        <span class="chip chip-brand">Current</span>
+                      </Show>
+                    </span>
+                    <Show when={props.annotations?.[milestone.id]}>
+                      {a => (
+                        <span
+                          class={`chip ${ANNOTATION_CHIP[a().tone]} ml-auto`}
+                          data-testid={`milestone-change-${milestone.id}`}
+                        >
+                          {a().chip}
+                        </span>
+                      )}
                     </Show>
                   </div>
+                  <Show when={props.annotations?.[milestone.id]?.detail}>
+                    {detail => <div class="mt-0.5 text-[11px] text-brand">{detail()}</div>}
+                  </Show>
 
                   {/* Blocked reason */}
                   <Show when={blockedReason()}>
                     <div
-                      class="text-xs text-red-400/80 mt-1 flex items-center gap-1"
+                      class="text-xs text-status-error-text mt-1 flex items-center gap-1"
                       data-testid="blocked-reason"
                     >
                       <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -273,11 +327,25 @@ export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
                     </div>
                   </Show>
 
+                  {/* A plan of its own (a branch's campaign): its counts, in the
+                      summary's words. */}
+                  <Show when={milestone.progress}>
+                    {p => (
+                      <div
+                        class="mt-1 text-[11px] tabular-nums text-muted"
+                        data-testid="milestone-progress"
+                      >
+                        {progressText(p())}
+                        {milestone.current ? ` · now ${milestone.current}` : ''}
+                      </div>
+                    )}
+                  </Show>
+
                   {/* Deliverables */}
                   <Show when={milestone.deliverables.length > 0}>
                     <div class="mt-2">
-                      <div class="text-[10px] text-muted mb-1">
-                        Deliverables ({deliverableText()})
+                      <div class="text-[11px] tabular-nums text-muted mb-1">
+                        {deliverableText()}
                       </div>
                       <div class="space-y-0.5">
                         <For each={milestone.deliverables}>
@@ -287,7 +355,7 @@ export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
                               data-testid="deliverable"
                             >
                               <span
-                                class={`flex-shrink-0 ${deliverable.done ? 'text-emerald-400' : 'text-gray-600'}`}
+                                class={`flex-shrink-0 ${deliverable.done ? 'text-status-success-text' : 'text-muted'}`}
                               >
                                 <Show
                                   when={deliverable.done}
@@ -333,7 +401,7 @@ export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
                                 </Show>
                               </span>
                               <span
-                                class={`${deliverable.done ? 'text-muted line-through' : 'text-primary'}`}
+                                class={`${deliverable.done ? 'text-secondary line-through' : 'text-primary'}`}
                               >
                                 {deliverable.text}
                               </span>
@@ -346,7 +414,7 @@ export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
 
                   {/* Completion date */}
                   <Show when={milestone.completedAt}>
-                    <div class="text-[10px] text-muted mt-2">
+                    <div class="text-[11px] text-muted mt-2">
                       Completed:{' '}
                       {new Date(milestone.completedAt!).toLocaleDateString('en-US', {
                         year: 'numeric',

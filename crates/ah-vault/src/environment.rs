@@ -36,8 +36,8 @@ pub const VAULT_PASSPHRASE_FILE_ENV: &str = "AH_VAULT_PASSPHRASE_FILE";
 /// [module documentation](self) for the rules.
 pub fn passphrase_from_environment() -> Option<String> {
     passphrase_from(
-        std::env::var_os(VAULT_PASSPHRASE_ENV),
-        std::env::var_os(VAULT_PASSPHRASE_FILE_ENV),
+        ah_proc_contain::server_secrets::var_os(VAULT_PASSPHRASE_ENV),
+        ah_proc_contain::server_secrets::var_os(VAULT_PASSPHRASE_FILE_ENV),
     )
 }
 
@@ -51,8 +51,8 @@ pub fn passphrase_from_environment() -> Option<String> {
 /// error reading it met; it never contains anything read from the file.
 pub fn require_passphrase_from_environment() -> Result<String, String> {
     passphrase_or_reason(
-        std::env::var_os(VAULT_PASSPHRASE_ENV),
-        std::env::var_os(VAULT_PASSPHRASE_FILE_ENV),
+        ah_proc_contain::server_secrets::var_os(VAULT_PASSPHRASE_ENV),
+        ah_proc_contain::server_secrets::var_os(VAULT_PASSPHRASE_FILE_ENV),
     )
 }
 

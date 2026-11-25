@@ -41,7 +41,11 @@ the shell. Do not bypass the hook with `--no-verify`.
 
 On native Windows the hooks run prek directly on the PATH of the Reprobuild
 environment, and when Reprobuild's hook dispatcher owns `pre-commit` the
-installer only prepares prek's hook environments. A bare `prek install` replaces
+installer only prepares prek's hook environments, as long as prek is chained
+behind the dispatcher (`<hook>.repro-local`) for every hook type in
+`default_install_hook_types`. When one is missing (a checkout with
+`pre-commit.repro-local` but no `pre-push.repro-local` runs none of the
+pre-push checks), it installs and chains each of them. A bare `prek install` replaces
 the wrappers with prek's plain shims; the next dev-shell entry wraps them
 again. `scripts/test_install_git_hooks.py` (`just test-git-hook-install`)
 specifies the wrapper's behaviour.
@@ -601,6 +605,31 @@ incoming file no crate compiles lints nothing; a pass over an assume-unchanged
 file is not recorded; a conflict resolved by hand, an incoming `clippy.toml`, an incoming edit of the
 hook entry or of anything else in its configuration file, a changed `RUSTFLAGS` and a corrupted cache each lint the whole
 workspace. The cache tests cover the 14-day expiry and the 200-entry cap.
+
+## The repro pre-push gate cannot open `repro_interface_artifacts`
+
+Sometimes `repro check --mode=pre-push` refuses a push with
+`extract_runner_<hash>.nim(2, 8) Error: cannot open file: repro_interface_artifacts`
+or `repro interface extract: error: unsupported interface envelope version`.
+The refusal is followed by `committed_lock_dependency_set_unverified`. Look at
+the last line, `pre-push above was produced by …/bin/.reprobuild-wrapped`. If
+it names that file, the hook runs the Nix package's hidden image without the
+environment its wrapper sets. Reprobuild releases before `c7daf6781` baked
+that image into the hooks they installed, and a cold interface-extraction
+cache then has no reprobuild sources to compile against. Re-anchor the hooks
+from the dev shell, whose `repro` has the fix:
+
+```sh
+repro hooks ensure --vcs --re-anchor .
+```
+
+Then check that `.git/hooks/pre-push.repro-managed` names
+`…/bin/reprobuild` in its `REPRO_INSTALLING_BUILD=` line, and push again.
+Do not use `--no-verify`.
+
+The same recipe also fails when `../reprobuild-llm-agent-packages` is missing.
+`repro.nim` imports it by relative path, so push from a checkout inside a
+workspace that has it, not from a stand-alone worktree.
 
 ## Hooks that start cargo: docs-only commits and the free-disk floor
 

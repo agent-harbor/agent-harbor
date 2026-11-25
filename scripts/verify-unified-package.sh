@@ -122,47 +122,30 @@ fi
 
 echo ""
 
-# 4. Check Homebrew formula includes Electron/ah-lib
-echo "--- Homebrew formula ---"
-brew_file="$REPO_ROOT/packaging/homebrew/agent-harbor.rb"
-if [ -f "$brew_file" ]; then
-  if grep -q 'ah-lib' "$brew_file"; then
-    pass "Homebrew formula references ah-lib"
-  else
-    fail "Homebrew formula missing ah-lib reference"
-  fi
-  if grep -q 'node' "$brew_file"; then
-    pass "Homebrew formula depends on node"
-  else
-    warn "Homebrew formula missing node dependency"
-  fi
+# 4. Check the Homebrew package is the cask: the CLI-only formula is retired
+# (BPP-M2p, specs/Packaging.md PKG-AREQ10).
+echo "--- Homebrew ---"
+if [ -f "$REPO_ROOT/packaging/homebrew/agent-harbor.rb.cask" ] && [ ! -e "$REPO_ROOT/packaging/homebrew/agent-harbor.rb" ]; then
+  pass "the Homebrew package is the cask; no CLI-only formula"
 else
-  fail "Homebrew formula not found: $brew_file"
+  fail "packaging/homebrew must hold the cask and no formula"
 fi
 
 echo ""
 
-# 5. Check the install script offers exactly the published nfpm variants.
-# (This check used to assert that install.sh never names agent-harbor-cli.
-# agent-harbor-cli is still published, from packaging/nfpm/agent-harbor-cli.yaml,
-# and the one installer offers it as --variant agent-harbor-cli,
-# so the check now asserts the installer and the nfpm configs agree instead.)
-echo "--- install script variants ---"
+# 5. Check the install script installs the one published package (BPP-M2p:
+# --variant and agent-harbor-cli are retired, specs/Packaging.md PKG-AREQ10).
+echo "--- install script package ---"
 common_file="$REPO_ROOT/install/lib/common.sh"
-variants_line="$(grep -m1 '^PACKAGE_VARIANTS=' "$common_file" 2>/dev/null || true)"
-if [ -z "$variants_line" ]; then
-  fail "install/lib/common.sh defines no PACKAGE_VARIANTS"
+if grep -qx 'PACKAGE="agent-harbor"' "$common_file" && grep -qx "name: agent-harbor" "$REPO_ROOT/packaging/nfpm/agent-harbor.yaml"; then
+  pass "install script installs agent-harbor (packaging/nfpm/agent-harbor.yaml)"
 else
-  variants_line="${variants_line#PACKAGE_VARIANTS=}"
-  variants_line="${variants_line//\"/}"
-  for variant in $variants_line; do
-    nfpm_variant="$REPO_ROOT/packaging/nfpm/${variant}.yaml"
-    if [ -f "$nfpm_variant" ] && grep -qx "name: ${variant}" "$nfpm_variant"; then
-      pass "install script variant ${variant} is published (packaging/nfpm/${variant}.yaml)"
-    else
-      fail "install script variant ${variant} has no packaging/nfpm/${variant}.yaml"
-    fi
-  done
+  fail "install/lib/common.sh does not install the published agent-harbor package"
+fi
+if [ -e "$REPO_ROOT/packaging/nfpm/agent-harbor-cli.yaml" ]; then
+  fail "packaging/nfpm/agent-harbor-cli.yaml exists: agent-harbor-cli is retired"
+else
+  pass "agent-harbor-cli is not built"
 fi
 
 echo ""

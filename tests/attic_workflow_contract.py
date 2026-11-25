@@ -44,6 +44,7 @@ EXPECTED_CALLERS = {
     "computer-use-macos-executor.yml": 2,
     "durable-ha-ci.yml": 2,
     "electron-tests.yml": 2,
+    "fleet-pin-sign-macos.yml": 1,
     "fs-tests.yml": 2,
     "gui-tests.yml": 3,
     "migration-promotion-gate.yml": 1,
@@ -333,6 +334,10 @@ def setup_blocks(text: str, source: str) -> list[dict[str, str]]:
             candidate = lines[cursor]
             if candidate.strip() and indentation(candidate) <= uses_indent:
                 break
+            # YAML comments inside the with: mapping carry no input.
+            if candidate.strip().startswith("#"):
+                cursor += 1
+                continue
             if candidate.strip() and indentation(candidate) == uses_indent + 2:
                 key, separator, value = candidate.strip().partition(":")
                 require(separator == ":", f"{source}:{cursor + 1}: invalid setup input")
@@ -489,8 +494,8 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     # numbers are independent transcriptions of the same reviewed inventory, so
     # a typo in one of them cannot hide behind the other.
     require(
-        total_calls == 57,
-        f"expected 57 active setup-nix calls, found {total_calls}; update the "
+        total_calls == 58,
+        f"expected 58 active setup-nix calls, found {total_calls}; update the "
         f"literal in {CONTRACT_FILE} and EXPECTED_SETUP_CALLS in {TOTAL_SIBLING}",
     )
 

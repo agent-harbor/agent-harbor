@@ -1,7 +1,7 @@
 ---
 title: Voice Dictation Intents
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-24
 ---
 
 # Voice Dictation Intents
@@ -78,6 +78,7 @@ viewport. The read-back shows each anchor and its source. An anchored item is se
 ```typescript
 interface Anchor {
   item: number;
+  span: [number, number]; // the item's text in the read-back's corrected text, [start, end)
   ref: string; // file:line-range, hunk id, spec section or resource URI
   source: 'gaze' | 'selection' | 'cursor' | 'viewport';
   gaze_quality?: number; // [0, 1], from the gaze record (Eye-Tracking.md)
@@ -120,6 +121,10 @@ commands or launch agents without Agent Harbor's confirmation gate.
 | `project_draft`, `spec_draft` | a draft file; never marked approved                                                                                                                                          | the draft's id               |
 | `question`                    | a request to the Manager Agent                                                                                                                                               | the Manager message's id     |
 | `memo`                        | routed per [Communication Channels](Communication-Channels.md#voice-channel)                                                                                                 | the routed message's id      |
+
+A dictation reaches its destination on the user's OK, or at once when it goes ahead
+([Voice Read-Back → Going Ahead or Waiting for OK](Voice-Read-Back.md#going-ahead-or-waiting-for-ok));
+a project or spec draft is never approved by either. _Approved 2026-11-24 by Zahary Karadjov._
 
 The id is what `POST /api/v1/voice/readbacks/{readBackId}/confirm` returns
 ([REST-Service/API.md](REST-Service/API.md) § Voice Input, TTS, and Calls).

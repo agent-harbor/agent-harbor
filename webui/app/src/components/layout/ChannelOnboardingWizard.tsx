@@ -10,6 +10,7 @@
  */
 
 import { createSignal, For, Show } from 'solid-js';
+import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
 
 // =============================================================================
 // Types
@@ -208,234 +209,193 @@ export const ChannelOnboardingWizard = (props: ChannelOnboardingWizardProps) => 
 
   const typeInfo = () => CHANNEL_TYPES.find(ct => ct.id === selectedType());
 
+  const input =
+    'w-full rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary';
+
   return (
     <Show when={props.isOpen}>
-      {/* Backdrop */}
-      <div
-        class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm"
-        onClick={handleClose}
-        aria-hidden="true"
-      />
-
-      {/* Modal */}
-      <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
-        <div
-          class="popup-surface w-full max-w-lg overflow-hidden rounded-xl"
-          onClick={(e: MouseEvent) => e.stopPropagation()}
-        >
-          {/* Header */}
-          <div class="flex items-center justify-between border-b border-bdr-subtle px-5 py-4">
-            <div class="flex items-center gap-3">
-              <h2 class="font-mono text-sm font-semibold text-heading">Connect Channel</h2>
-              <span class="rounded-full bg-surface-hover px-2 py-0.5 text-xs text-muted">
-                {step()}/3
-              </span>
-            </div>
+      <Modal
+        title="Connect Channel"
+        subtitle={`Step ${step()} of 3`}
+        onClose={handleClose}
+        size="sm"
+        closeLabel="Close wizard"
+        footerStart={
+          <Show when={step() === 2}>
             <button
               type="button"
-              class="rounded-lg p-1 text-muted hover:bg-surface-hover hover:text-heading transition-colors"
-              onClick={handleClose}
-              aria-label="Close wizard"
+              class="btn btn-secondary"
+              onClick={handleTestConnection}
+              disabled={isTesting()}
             >
+              {isTesting() ? 'Testing...' : 'Test Connection'}
+            </button>
+          </Show>
+        }
+        footer={
+          <Show
+            when={step() !== 3}
+            fallback={
+              <button type="button" class="btn btn-primary" onClick={handleClose}>
+                Done
+              </button>
+            }
+          >
+            <Show
+              when={step() === 2}
+              fallback={
+                <button type="button" class="btn btn-secondary" onClick={handleClose}>
+                  Cancel
+                </button>
+              }
+            >
+              <button
+                type="button"
+                class="btn btn-secondary"
+                onClick={() => setStep(1)}
+                aria-label="Back to channel selection"
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary"
+                onClick={handleConnect}
+                disabled={!canConnect()}
+              >
+                Connect
+              </button>
+            </Show>
+          </Show>
+        }
+      >
+        {/* Step 1: Choose Channel Type */}
+        <Show when={step() === 1}>
+          <p class="mb-4 text-sm text-secondary">
+            Choose a channel type to connect your manager agent.
+          </p>
+          <div class="grid grid-cols-2 gap-3">
+            <For each={CHANNEL_TYPES}>
+              {channel => (
+                <button
+                  type="button"
+                  class="group flex flex-col items-center gap-2 rounded-lg border border-bdr-interactive p-4 text-center transition-colors duration-fast hover:border-brand-primary hover:bg-surface-hover"
+                  onClick={() => handleSelectType(channel.id)}
+                >
+                  <svg
+                    class="h-8 w-8 text-secondary transition-colors group-hover:text-brand-primary"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                  >
+                    <path stroke-linecap="round" stroke-linejoin="round" d={channel.iconPath} />
+                  </svg>
+                  <span class="text-sm font-medium text-heading">{channel.name}</span>
+                  <span class="text-xs leading-snug text-secondary">{channel.description}</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        {/* Step 2: Configure Channel */}
+        <Show when={step() === 2}>
+          <p class="mb-4 text-sm text-secondary">
+            Configure <span class="font-medium text-heading">{typeInfo()?.name}</span> channel
+          </p>
+
+          <div class="space-y-3">
+            {/* Display Name */}
+            <div>
+              <label class="mb-1 block text-xs font-medium text-secondary">Channel Name</label>
+              <input
+                type="text"
+                class={input}
+                placeholder="e.g. Production Alerts"
+                value={displayName()}
+                onInput={e => setDisplayName(e.currentTarget.value)}
+              />
+            </div>
+
+            {/* Dynamic fields */}
+            <Show when={selectedType()}>
+              {type => (
+                <For each={CHANNEL_FIELDS[type()]}>
+                  {field => (
+                    <div>
+                      <label class="mb-1 block text-xs font-medium text-secondary">
+                        {field.label}
+                      </label>
+                      <Show
+                        when={field.type === 'select'}
+                        fallback={
+                          <input
+                            type={field.type === 'number' ? 'number' : 'text'}
+                            class={input}
+                            placeholder={field.placeholder}
+                            value={config()[field.key] ?? ''}
+                            onInput={e => updateField(field.key, e.currentTarget.value)}
+                          />
+                        }
+                      >
+                        <select
+                          class="w-full"
+                          value={config()[field.key] ?? field.options?.[0] ?? ''}
+                          onChange={e => updateField(field.key, e.currentTarget.value)}
+                        >
+                          <For each={field.options ?? []}>
+                            {option => <option value={option}>{option}</option>}
+                          </For>
+                        </select>
+                      </Show>
+                    </div>
+                  )}
+                </For>
+              )}
+            </Show>
+          </div>
+
+          {/* Test result */}
+          <Show when={testResult()}>
+            {result => (
+              <div
+                class={`mt-3 rounded-md px-3 py-2 text-xs ${
+                  result() === 'success'
+                    ? 'bg-status-success/10 text-status-success'
+                    : 'bg-status-error/10 text-status-error'
+                }`}
+              >
+                {result() === 'success'
+                  ? 'Connection test passed.'
+                  : 'Connection test failed. Check your configuration.'}
+              </div>
+            )}
+          </Show>
+        </Show>
+
+        {/* Step 3: Success */}
+        <Show when={step() === 3}>
+          <div class="flex flex-col items-center py-6 text-center">
+            <div class="mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-status-success/10">
               <svg
-                class="h-5 w-5"
+                class="h-7 w-7 text-status-success"
                 fill="none"
                 viewBox="0 0 24 24"
                 stroke="currentColor"
                 stroke-width="2"
               >
-                <path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" />
+                <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
               </svg>
-            </button>
+            </div>
+            <h3 class="text-base font-semibold text-heading">Channel connected</h3>
+            <p class="mt-2 text-sm text-secondary">
+              <span class="font-medium text-heading">{displayName()}</span>
+              <span class="text-secondary"> ({typeInfo()?.name})</span>
+            </p>
           </div>
-
-          {/* Step 1: Choose Channel Type */}
-          <Show when={step() === 1}>
-            <div class="p-5">
-              <p class="mb-4 text-sm text-secondary">
-                Choose a channel type to connect your manager agent.
-              </p>
-              <div class="grid grid-cols-2 gap-3">
-                <For each={CHANNEL_TYPES}>
-                  {channel => (
-                    <button
-                      type="button"
-                      class="group flex flex-col items-center gap-2 rounded-lg border border-bdr-subtle bg-surface-card p-4 text-center transition-all duration-150 hover:border-brand-primary hover:bg-surface-hover"
-                      onClick={() => handleSelectType(channel.id)}
-                    >
-                      <svg
-                        class="h-8 w-8 text-muted transition-colors group-hover:text-brand-primary"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                        stroke-width="1.5"
-                      >
-                        <path stroke-linecap="round" stroke-linejoin="round" d={channel.iconPath} />
-                      </svg>
-                      <span class="text-sm font-medium text-heading">{channel.name}</span>
-                      <span class="text-xs text-muted leading-snug">{channel.description}</span>
-                    </button>
-                  )}
-                </For>
-              </div>
-            </div>
-          </Show>
-
-          {/* Step 2: Configure Channel */}
-          <Show when={step() === 2}>
-            <div class="p-5">
-              <div class="mb-4 flex items-center gap-2">
-                <button
-                  type="button"
-                  class="rounded p-0.5 text-muted hover:text-heading transition-colors"
-                  onClick={() => setStep(1)}
-                  aria-label="Back to channel selection"
-                >
-                  <svg
-                    class="h-4 w-4"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    stroke="currentColor"
-                    stroke-width="2"
-                  >
-                    <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
-                  </svg>
-                </button>
-                <p class="text-sm text-secondary">
-                  Configure <span class="font-medium text-heading">{typeInfo()?.name}</span> channel
-                </p>
-              </div>
-
-              <div class="space-y-3">
-                {/* Display Name */}
-                <div>
-                  <label class="mb-1 block text-xs font-medium text-secondary">Channel Name</label>
-                  <input
-                    type="text"
-                    class="w-full rounded-lg border border-bdr-subtle bg-surface-card px-3 py-2 font-mono text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
-                    placeholder="e.g. Production Alerts"
-                    value={displayName()}
-                    onInput={e => setDisplayName(e.currentTarget.value)}
-                  />
-                </div>
-
-                {/* Dynamic fields */}
-                <Show when={selectedType()}>
-                  {type => (
-                    <For each={CHANNEL_FIELDS[type()]}>
-                      {field => (
-                        <div>
-                          <label class="mb-1 block text-xs font-medium text-secondary">
-                            {field.label}
-                          </label>
-                          <Show
-                            when={field.type === 'select'}
-                            fallback={
-                              <input
-                                type={field.type === 'number' ? 'number' : 'text'}
-                                class="w-full rounded-lg border border-bdr-subtle bg-surface-card px-3 py-2 font-mono text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
-                                placeholder={field.placeholder}
-                                value={config()[field.key] ?? ''}
-                                onInput={e => updateField(field.key, e.currentTarget.value)}
-                              />
-                            }
-                          >
-                            <select
-                              class="w-full rounded-lg border border-bdr-subtle bg-surface-card px-3 py-2 font-mono text-sm text-heading focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
-                              value={config()[field.key] ?? field.options?.[0] ?? ''}
-                              onChange={e => updateField(field.key, e.currentTarget.value)}
-                            >
-                              <For each={field.options ?? []}>
-                                {option => <option value={option}>{option}</option>}
-                              </For>
-                            </select>
-                          </Show>
-                        </div>
-                      )}
-                    </For>
-                  )}
-                </Show>
-              </div>
-
-              {/* Test result */}
-              <Show when={testResult()}>
-                {result => (
-                  <div
-                    class={`mt-3 rounded-lg px-3 py-2 text-xs ${
-                      result() === 'success'
-                        ? 'bg-green-500/10 text-green-400'
-                        : 'bg-red-500/10 text-red-400'
-                    }`}
-                  >
-                    {result() === 'success'
-                      ? 'Connection test passed.'
-                      : 'Connection test failed. Check your configuration.'}
-                  </div>
-                )}
-              </Show>
-
-              {/* Actions */}
-              <div class="mt-5 flex items-center justify-between">
-                <button
-                  type="button"
-                  class="rounded-lg border border-bdr-subtle px-3 py-1.5 text-sm text-secondary transition-colors hover:bg-surface-hover hover:text-heading disabled:opacity-40 disabled:cursor-not-allowed"
-                  onClick={handleTestConnection}
-                  disabled={isTesting()}
-                >
-                  {isTesting() ? 'Testing...' : 'Test Connection'}
-                </button>
-                <div class="flex items-center gap-2">
-                  <button
-                    type="button"
-                    class="rounded-lg px-3 py-1.5 text-sm text-muted transition-colors hover:text-heading"
-                    onClick={handleClose}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    class="rounded-lg bg-brand-primary px-4 py-1.5 text-sm font-medium text-black transition-colors hover:bg-brand-primary/80 disabled:opacity-40 disabled:cursor-not-allowed"
-                    onClick={handleConnect}
-                    disabled={!canConnect()}
-                  >
-                    Connect
-                  </button>
-                </div>
-              </div>
-            </div>
-          </Show>
-
-          {/* Step 3: Success */}
-          <Show when={step() === 3}>
-            <div class="flex flex-col items-center px-5 py-10 text-center">
-              {/* Checkmark */}
-              <div class="mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-green-500/10">
-                <svg
-                  class="h-7 w-7 text-green-400"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  stroke="currentColor"
-                  stroke-width="2"
-                >
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
-                </svg>
-              </div>
-              <h3 class="text-lg font-semibold text-heading">Channel connected!</h3>
-              <p class="mt-2 text-sm text-secondary">
-                <span class="font-medium text-heading">{displayName()}</span>
-                <span class="text-muted"> ({typeInfo()?.name})</span>
-              </p>
-              <button
-                type="button"
-                class="mt-6 rounded-lg bg-brand-primary px-6 py-2 text-sm font-medium text-black transition-colors hover:bg-brand-primary/80"
-                onClick={handleClose}
-              >
-                Done
-              </button>
-            </div>
-          </Show>
-        </div>
-      </div>
+        </Show>
+      </Modal>
     </Show>
   );
 };

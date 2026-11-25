@@ -29,6 +29,8 @@ import {
   formatTimeLeft,
   isEditableStep,
   isGrantedStep,
+  settledByLabel,
+  settledRunsAt,
 } from '../../../viewmodel/approval-request-vm.js';
 
 export interface ApprovalRequestCardProps {
@@ -88,7 +90,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
 
             return (
               <div
-                class="mb-3 rounded-lg border border-amber-500/40 bg-amber-950/20 px-4 py-3"
+                class="mb-3 rounded-lg border border-question-border bg-question-bg px-4 py-3"
                 data-testid="approval-request-item"
                 data-request-id={request.id}
                 data-status={request.status}
@@ -96,11 +98,11 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                 {/* Header: label, step kind, required category */}
                 <div class="mb-2 flex flex-wrap items-center gap-2">
                   <span
-                    class="h-2 w-2 flex-shrink-0 animate-pulse rounded-full bg-amber-400"
+                    class="h-2 w-2 flex-shrink-0 animate-pulse rounded-full bg-status-waiting"
                     aria-hidden="true"
                   />
                   <span
-                    class="text-xs font-bold tracking-wider text-amber-300 uppercase"
+                    class="text-xs font-bold tracking-wider text-question-fg uppercase"
                     data-testid="approval-request-label"
                   >
                     {granted() ? 'STEP STARTING SOON' : 'APPROVAL REQUIRED'}
@@ -210,7 +212,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                             <span class="text-primary">{item.label}</span>
                             <span class="ml-1 text-muted">({item.kind})</span>
                             <Show when={item.reference}>
-                              <div class="break-all text-cyan-400">{item.reference}</div>
+                              <div class="break-all text-brand">{item.reference}</div>
                             </Show>
                             <Show when={item.excerpt}>
                               <blockquote class="border-l-2 border-bdr pl-2 break-words text-secondary">
@@ -247,7 +249,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
 
                 <Show when={error()}>
                   <p
-                    class="mb-2 text-xs text-red-400"
+                    class="mb-2 text-xs text-status-error"
                     role="alert"
                     data-testid="approval-request-error"
                   >
@@ -262,14 +264,28 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                       class="flex flex-wrap items-center gap-2"
                       data-testid="approval-request-actions"
                     >
+                      <span
+                        class="rounded-full border border-bdr bg-surface-hover px-2 py-0.5 text-xs text-secondary"
+                        data-testid="approval-request-settled-by"
+                      >
+                        {settledByLabel(request)}
+                      </span>
                       <span class="text-xs text-secondary" data-testid="approval-request-runs-at">
-                        Runs at {request.pendingGrant?.runsAt} unless cancelled.
+                        Runs at {settledRunsAt(request)} unless cancelled
+                        <Show when={formatTimeLeft(settledRunsAt(request), (gate(), now()))}>
+                          {value => (
+                            <span data-testid="approval-request-countdown">
+                              {value() === 'expired' ? ' (running now)' : ` (in ${value()})`}
+                            </span>
+                          )}
+                        </Show>
+                        .
                       </span>
                       <button
                         type="button"
                         disabled={submitting()}
                         onClick={() => void run(request.id, () => props.vm.cancelGrant(request.id))}
-                        class="cursor-pointer rounded-lg border border-red-500/40 bg-red-500/20 px-3 py-1.5 text-sm font-medium text-red-300 hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                        class="cursor-pointer rounded-lg border border-status-error/40 bg-status-error/20 px-3 py-1.5 text-sm font-medium text-status-error-text hover:bg-status-error/30 disabled:cursor-not-allowed disabled:opacity-50"
                         data-testid="approval-request-cancel-step"
                       >
                         Cancel step
@@ -283,7 +299,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                         type="button"
                         disabled={submitting()}
                         onClick={() => void run(request.id, () => props.vm.approve(request.id))}
-                        class="cursor-pointer rounded-lg border border-green-500/40 bg-green-500/20 px-3 py-1.5 text-sm font-medium text-green-300 hover:bg-green-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                        class="cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-3 py-1.5 text-sm font-medium text-status-success-text hover:bg-status-success/30 disabled:cursor-not-allowed disabled:opacity-50"
                         data-testid="approval-request-approve"
                       >
                         Approve
@@ -309,7 +325,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                           props.vm.beginReject(request.id);
                           bump();
                         }}
-                        class="cursor-pointer rounded-lg border border-red-500/40 bg-red-500/20 px-3 py-1.5 text-sm font-medium text-red-300 hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                        class="cursor-pointer rounded-lg border border-status-error/40 bg-status-error/20 px-3 py-1.5 text-sm font-medium text-status-error-text hover:bg-status-error/30 disabled:cursor-not-allowed disabled:opacity-50"
                         data-testid="approval-request-reject"
                       >
                         Reject
@@ -322,7 +338,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                         onClick={() =>
                           void run(request.id, () => props.vm.approveEdited(request.id))
                         }
-                        class="cursor-pointer rounded-lg border border-green-500/40 bg-green-500/20 px-3 py-1.5 text-sm font-medium text-green-300 hover:bg-green-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                        class="cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-3 py-1.5 text-sm font-medium text-status-success-text hover:bg-status-success/30 disabled:cursor-not-allowed disabled:opacity-50"
                         data-testid="approval-request-approve-edited"
                       >
                         Approve edited text
@@ -333,7 +349,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                         type="button"
                         disabled={submitting()}
                         onClick={() => void run(request.id, () => props.vm.reject(request.id))}
-                        class="cursor-pointer rounded-lg border border-red-500/40 bg-red-500/20 px-3 py-1.5 text-sm font-medium text-red-300 hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                        class="cursor-pointer rounded-lg border border-status-error/40 bg-status-error/20 px-3 py-1.5 text-sm font-medium text-status-error-text hover:bg-status-error/30 disabled:cursor-not-allowed disabled:opacity-50"
                         data-testid="approval-request-reject-confirm"
                       >
                         Confirm rejection

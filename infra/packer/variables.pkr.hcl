@@ -22,7 +22,7 @@ variable "ah_version" {
 variable "ah_install_flags" {
   type        = string
   default     = ""
-  description = "Additional flags to pass to the AH install script (e.g., '--variant agent-harbor-cli')."
+  description = "Additional flags to pass to the AH install script (e.g., '--yes')."
 }
 
 variable "disk_size" {

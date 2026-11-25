@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-09
+last_updated: 2026-11-25
 ---
 
 # Inference Remedies
@@ -96,6 +96,44 @@ Harbor does not offer a second individual account for the same person. It
 offers a seat on a team plan, a higher tier, extra usage or an API-key account
 instead. Where the entry says `unknown`, the offer shows the terms link and the
 person confirms they have read them before the purchase request opens.
+
+## Acquisition open or capped
+
+_Amended 2026-11-25 (☐ proposed,
+[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
+The operator: "the operators can just obtain more subscriptions (unless they
+have set a hard budget/limit on that in their workspace policy I guess)".
+Since the objective is speed, quota held is not a fixed budget to ration:
+while acquisition is **open**, actions 5 to 7 are ordinary remedies, and the
+other documents of the suite reason as if more inference can be had. It is
+**capped** for a workspace when any of these holds:
+
+1. **Policy.** `fleet.balance.inference.acquisition = "capped"`, or the plans
+   held already reach `fleet.balance.inference.monthly-limit`, in the scope
+   that pays for subscriptions. Both are security-critical keys, set by the
+   user for their own fleet or by a workspace or org admin, and a
+   repository's configuration can only narrow them.
+2. **Authority.** No holder of `spend.approve` has room in their
+   `[org.spend]` envelope for the smallest option that covers the deficit
+   ([Remedies.md → Spend authority](Remedies.md#spend-authority)).
+3. **Supply.** The catalogue and the provider terms leave no option for the
+   agent families the ready work can use (above, **Provider terms**).
+4. **The operator's rule.** A standing "Don't suggest this again" rule
+   covers actions 6 and 7 for the fleet.
+
+While capped, actions 5 to 7 are not offered, the free actions 1 to 4
+still are, and the bottleneck is named as one the workspace chose: "inference, at the
+workspace's limit". Quota is then a budget, and
+[Away-Hours.md](Away-Hours.md#inference-the-operators-hours-do-not-need)
+reserves the weekly windows the operator's own hours need. The snapshot
+reports `inference.acquisition = open | capped` with the reason
+(`policy`, `authority`, `supply`, `rule`).
+
+```toml
+[fleet.balance.inference]
+acquisition = "open"     # | "capped": the workspace buys no more subscriptions
+# monthly-limit = 400    # optional, in the reporting currency: capped once the plans held cost this much a month
+```
 
 ## The purchase request
 

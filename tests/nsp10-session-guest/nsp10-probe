@@ -8,6 +8,12 @@
 # commands in the guest and reports their output on its terminal (recorded by
 # the session) and in nsp10-probe.out in its working directory, which the
 # launch collects as an output file.
+#
+# NSP10_PROBE_CREDENTIAL and ANTHROPIC_API_KEY (a REST task's Claude session
+# key, when the probe stands in for the `claude` CLI), when the session's
+# scoped credential environment sets them, are reported by their SHA-256
+# only, so a test can see which credential reached the agent without the
+# value itself appearing in the output.
 report() {
   echo "NSP10-PROBE-BEGIN"
   echo "args: $*"
@@ -17,6 +23,9 @@ report() {
   echo "machine-id: $(cat /etc/machine-id)"
   echo "bootstrap-unit: $(systemctl is-active ah-bootstrap-from-carrier.service 2>&1)"
   echo "enrollment-agent: $(systemctl is-active ah-server-enrollment-agent.service 2>&1)"
+  digest() { if [ -n "$1" ]; then printf '%s' "$1" | sha256sum | cut -d' ' -f1; else echo unset; fi; }
+  echo "credential-sha256: $(digest "${NSP10_PROBE_CREDENTIAL:-}")"
+  echo "anthropic-key-sha256: $(digest "${ANTHROPIC_API_KEY:-}")"
   echo "NSP10-PROBE-END"
 }
 report "$@" | tee nsp10-probe.out

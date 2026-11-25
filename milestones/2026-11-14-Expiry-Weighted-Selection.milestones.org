@@ -2375,7 +2375,7 @@
 
 ** EWS9: Weekly-window admission for accounts with no 5-hour limit (MAS-AREQ9)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: EWS8
    :complexity: large
    :requires: os.linux
@@ -2422,6 +2422,23 @@
     - [ ] Burn inputs above ladder rung 4: a measured per-session burn (rung 3 or better) fed to the
       gate at both sites, the piece EWS8 step 2 named as missing (moved from EWS8).
 
+*** Spec Changes
+    - spec: specs/Credentials-Management.md
+      sections: Five-hour admission (Availability and the concurrency cap; Every binding path; When no account passes; What the gate does not touch); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31); Accounts known to be at a limit (rule 2); Durable Persistence and Lifecycle Preservation (item 2 and its implementation note)
+      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). S2b: the local launcher's every strategy (default, round-robin, highest-limit: their order, single-account shortcut and every-account-at-its-limit choice) and its account resolution (the single-active-account shortcut, a task's account hint and the configured default account, preferences like the proxy's hints per rule 2 of Accounts known to be at a limit) are bounded too; the person's pick at the interactive prompt stays outside the bound like --account (an assumption pending approval). S2c: a local continuation's re-binding is bounded too: a session that is not Live (at the launcher, a row not running) keeps its persisted account only below its bound when the gate does not refuse it, else chooses through the admission-aware scored selection over the accounts its persisted policy permits (persisted account included, so with no account with room the gate's override or the logged cap_override applies); the resume rule of Durable Persistence item 2 names the bound and the refusal as reasons to rotate; assumptions pending approval: the continuation selects as an interactive launch, and only a running row is live at the launcher (a crash-restored, interrupted row is a new binding). Status: implemented at every binding path except two local paths that hand an implicit choice to the child launch as --account (the ah review codebase fan-out, the Manager's manifest-only triage launch), which the issue records as open.
+      commits: 696ad7fb410, a4ea62df8e
+      approval: pending
+    - spec: specs/Remote-LLM-Proxy-Account-Selection.md
+      sections: Which account a session gets (steps 2, 3 and 5); the 201 answer's selection_reason
+      summary: S2: a session-affinity record of an AH session no longer live, the conversation record and the associated_account hint bind only an account below its concurrency bound that admission did not refuse, else the opening spills to step 4; step 5 binds only below the bound, a limited account only while no unlimited account is merely at its bound; with every account at its bound an interactive opening takes cap_override and any other is answered 409 remote_proxy_admission_deferred (cause concurrency_cap, retry 60 s); selection_reason adds five_hour_override, weekly_override and cap_override.
+      commits: a4ea62df8e
+      approval: pending
+    - spec: specs/Account-Selection-Test-Strategy.md
+      sections: Mutation list (MUT-115 to MUT-118, MUT-120); test catalog (SEL-T-125, SEL-T-126, SEL-T-133, SEL-T-135, SEL-T-136)
+      summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap. S2b: SEL-T-136 and MUT-120 cover the local launcher's other strategies and its account resolution steps. S2c: SEL-T-136 and MUT-120 cover a local continuation's persisted account and its fallback.
+      commits: 696ad7fb410, a4ea62df8e
+      approval: pending
+
 *** Verification
     - test_name: test_weekly_gate_window_is_derived
       file: crates/ah-credentials/tests/weekly_admission.rs
@@ -2440,7 +2457,7 @@
     - test_name: test_weekly_gate_only_admits_in_stage_2
       file: crates/llm-api-proxy/tests/remote_account_selection_weekly.rs
       description: SEL-T-129, SEL-P-S32, SEL-P-L24: an excluded candidate stays excluded, the boost never chooses a refused one, refuse-all applies the outcome of OD-25, no fallback binds a refused account, and the local launcher and the proxy host decide alike (SEL-T-132).
-      status: pending
+      status: passing 2026-11-21 on ews9-s2 (red before the fix; MUT-110 at the load fallback and before the boost each red)
       allowed_mocks: none (the production proxy ordering and library)
       falsifying_mutation: MUT-110, the refusal lost before the boost or at the load fallback: red
       vacuity_guard: at least 50 decisions with a weekly refusal and 20 refuse-all decisions
@@ -2485,10 +2502,121 @@
       may pass it. The live series show it does not today: up to 143 live sessions on one
       account against a configured 25
       (=issues/2026-11-17-the-fail-safe-cap-of-25-is-not-enforced-on-the-proxys-own-binding-paths.org=).
+    - 2026-11-22, S2 (the fail-safe cap at every binding path, the weekly reason spelling): landed
+      with one comparison open. Verified: =just test-rust-package ah-credentials= 864/864; the
+      llm-api-proxy package fails only in tests that fail on the S1 base too; each per-path mutation
+      and MUT-110 turns its test red. Remaining, follow-up S2b: the ah-cli package run failed 272
+      tests; 239 of them fail on the base (origin/agents) too; the following failed with S2 and passed
+      once on the base (host load 100 to 300) and are not yet compared by focused reruns on each side:
+      - =ah-cli::account_limits_cli_hub e2e_al45_weekly_depleted_accounts_print_in_weekly_reset_order=
+      - =ah-cli::account_limits_hub_view e2e_al40_relayed_and_fallback_answers_carry_no_secret=
+      - =ah-cli::daemon_hot_upgrade_m3 e2e_public_activation_reaps_runner_references_whose_process_is_gone=
+      - =ah-cli::daemon_hot_upgrade_m3 session_list_marks_and_filters_the_sessions_whose_runner_is_behind=
+      - =ah-cli::daemon_lifecycle sigterm_triggers_graceful_shutdown=
+      - =ah-cli::daemon_reconnect events_ahr_contiguous_after_daemon_restart=
+      - =ah-cli::declared_enrollment_e2e test_declared_enrollment_signs_in_and_enrolls_without_ah_login=
+      - =ah-cli::direct_sessions_reach_hub_m20 direct_launch_files_file_and_file_diff_are_answered_through_the_hub=
+      - =ah-cli::fleet_connect_m4_e2e e2e_autostart_registers_and_starts_on_login=
+      - =ah-cli::fleet_connect_m4_e2e e2e_both_modes_off_preserves_every_local_feature=
+      - =ah-cli::fleet_connect_m4_e2e e2e_remote_tasks_disable_keeps_fleet_access=
+      - =ah-cli::fleet_connect_m4_e2e test_a_scoped_daemon_never_rewrites_the_real_users_registration=
+      - =ah-cli::fleet_connect_m4_e2e test_daemon_start_heals_a_stale_autostart_registration=
+      - =ah-cli::fleet_connect_m4_e2e test_remote_tasks_does_not_touch_operator_rows=
+      - =ah-cli::fleet_failure_never_fails_command_e2e e2e_enrollment_failure_never_fails_the_user_command=
+      - =ah-cli::guest_session_host_fs guest_session_host_filesystem_is_untouched=
+      - =ah-cli::live_recorder_lineage_e2e the_live_recorder_resolves_the_lineage_of_a_status_line_report=
+      - =ah-cli::login_api_key_e2e test_login_reuses_a_running_daemon_of_another_build=
+      - =ah-cli::login_api_key_e2e test_login_self_enrolls_executor_on_single_user_server=
+      - =ah-cli::login_bootstrap_token_e2e test_bootstrap_token_tls_fingerprint_pinning_on_ip_endpoint=
+      - =ah-cli::login_bootstrap_token_e2e test_login_with_bootstrap_token_enrolls_workstation=
+      - =ah-cli::login_enroll_m6 test_login_m6_an_enrollment_outlives_the_sign_in=
+      - =ah-cli::recorder_daemon_channel tmux_areq2_view_first_content_under_1s_private_tmux=
+      - =ah-cli::remote_llm_proxy_e2e e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_controller_killed_mid_provision=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_controller_never_returns=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_normal_lifecycle=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_state_lost_quarantine_reclaims=
+      - =ah-cli::sandbox_jobs_rest t_ah_rest_direct_launch_fs_isolation=
+      - =ah-cli::sandbox_jobs_rest t_ah_rest_direct_launch_isolation=
+      - =ah-cli::sandbox_jobs_rest t_ah_rest_job_launcher_runs_with_its_daemons_identity=
+      - =ah-cli::stl_m3_tray_idle_e2e e2e_daemon_idles_out_with_a_resident_tray_client=
+      - =ah-cli::stl_m3_tray_idle_e2e e2e_daemon_stays_up_with_an_ordinary_stream_client=
+      Also open: the local launcher's non-balanced strategies and its account resolution keep no
+      bound (the issue above, in progress).
+    - 2026-11-23, S2b (the fail-safe cap at the local launcher's other strategies and its account
+      resolution): verified on nixos-ci-bare-002. The =default=, =round-robin= and =highest-limit=
+      strategies (order, single-account shortcut, every-account-at-its-limit choice), the
+      single-active-account shortcut, the task hint and the configured default account bind no new
+      session above =new_binding_bound= or on an account the gate refused (SEL-T-136, 8 tests, each
+      red on the base for the right reason and green with the fix; MUT-120 at the task hint, the
+      configured default, the strategies' shortcut and the lone-account arm each turned only its
+      own test red). =just test-rust-package ah-credentials= 874/874; clippy of ah-cli clean. The 33
+      tests of the S2 entry, focused twice on S2b, twice on =agents= with S2 (=8625b36304=) and twice
+      on =agents= before S2 (=31cea2bdf5=): none fails in both runs with the change and passes in both
+      without it; the package run's 24 failures outside the base list, rerun focused the same way,
+      likewise (the S2b commit lists both tables). =just test-rust-package ah-cli=: 258 failed and 1
+      timed out of 7160, none attributable to S2 or S2b. Decision taken as an assumption, pending approval:
+      the pick at the interactive "Select account" prompt is the person's explicit choice, outside
+      the bound like =--account=. Still open: a local continuation's re-binding
+      (=session_affinity::rebind_continuation=) binds a resumed =Dormant= session's account with no
+      bound and no admission stage (the issue above, kept open).
+    - 2026-11-23, S2c (the fail-safe cap at a local continuation's re-binding): implemented; verified
+      2026-11-24 on nixos-ci-bare-001 (targeted runs) and nixos-ci-bare-003 (package runs, tree and base on
+      the same host). =session_affinity::rebind_continuation= keeps a session's persisted account without a
+      bound only while its row is =running= (=session_is_live=); a session that is not Live keeps it only
+      below =new_binding_bound= when the gate does not refuse it (=implicit_choice_refusal=), else chooses
+      through =select_credential_with_admission= (=balanced=, interactive) over the accounts its persisted
+      policy permits, the persisted one included. Tests (SEL-T-136, =session_affinity.rs=):
+      =a_resumed_dormant_session_leaves_its_account_at_its_cap=,
+      =a_resumed_dormant_session_leaves_its_account_refused_by_the_gate=,
+      =a_resumed_dormant_session_keeps_its_account_with_room=,
+      =the_continuation_fallback_keeps_the_cap_and_the_gate=. On the base (=c984e90aef= with the tests
+      only) 3 of the 4 fail for the right reason and the honoured control (=..._keeps_its_account_with_room=)
+      passes; with the change the 61 tests of the touched modules pass (61/61). MUT-120 at the persisted
+      account's bound turns =..._at_its_cap= and the fallback test's lone-account case red (that case needs
+      both the bound and the admission-aware fallback to end in the logged =cap_override=); at the refusal,
+      at the honoured account and at the fallback each turns only its own test red. =cargo clippy -p ah-cli
+      --all-targets -- -D warnings= clean. =just test-rust-package ah-credentials= on the tree: 874/874 on
+      nixos-ci-bare-003; on nixos-ci-bare-001, 868 of 874, the 6 failures all in =enrollment_m17=
+      ("launch Chromium over CDP: ... the browser exited"); those 6, focused twice on the tree and twice
+      on the base on nixos-ci-bare-003, pass all four times, so they are that host's browser environment,
+      not S2c (S2c changes no ah-credentials code). =just test-rust-package ah-cli= (nixos-ci-bare-003):
+      tree 7153 of 7182 run, 6877 passed, 275 failed, 1 timed out; base 7149 of 7178 run, 6881 passed,
+      267 failed, 1 timed out (the same test on both sides); the tree runs 4 more tests (the new ones). By
+      name: 15 fail only on the tree and 7 only on the base. The 15, focused twice per side: 13 pass all
+      four runs; =daemon_upstream j2_in_order_delivery_to_mock_server= fails once on the tree (second run)
+      and passes the other three; =declared_enrollment_e2e
+      test_declared_enrollment_signs_in_and_enrolls_without_ah_login= fails on the base both times. None
+      fails in both runs with S2c and passes in both without it: no failure is caused by S2c. Every focused
+      run also reports a daemon left running by =recorder_daemon_channel
+      another_sessions_agent_cannot_register_as_a_sessions_recorder= on both sides (the issue of
+      2026-11-23 on test daemons outliving their run); it is the only failure of the first tree rerun, which
+      exits 1 with 15/15 passed. The package runs were first tried on high-mem-server: twice there,
+      including once after a pre-build of the setup scripts' binaries, nextest's setup script
+      =build-workspace-bin-llm-api-proxy= hit its 1200 s limit at load 150-370 and the run started no test
+      (rc 105, 0 of 7182 run); its cargo log recompiled the same 9 workspace crates (=ah-rest-server=,
+      =ah-agents=, ...) both times. Logs: nixos-ci-bare-001 =~/ews9c-s2c/logs/= (red2, green, mut-*, clippy,
+      pkgcred), =logs/b003/= (pkgcli, pkgcli-base, pkgcred, rerun-cli-*, rerun-cred-*, the name sets),
+      =logs/hm/= (the two timed-out runs). Assumptions pending approval: the continuation selects as an
+      interactive launch; only a =running= row is live at the launcher.
+    - 2026-11-24, S2c review (a separate agent, on nixos-ci-bare-003 with the tree's code and spec diff
+      byte-identical to the commit tree's): green, the 61 tests of the touched modules, 61/61; red, the
+      4 new tests on the base with the tests only, 3 failed and the honoured control passed; each
+      MUT-120 mutation red as recorded above (bound 59/61, refused, room and fallback 60/61 each,
+      every revert checked against the diff's hash). The package-run name sets (15 with S2c only, 7 on
+      the base only) and every rerun verdict recomputed from the logs agree. The review found two
+      binding paths outside the bound that S2c does not touch: the =ah review codebase= fan-out
+      (=review::invocation::fan_out_accounts_via_policy=: =select_assignments= with no live sessions
+      counted, the shipped weights and no admission stage) and the Manager's manifest-only triage
+      launch (the first account =[manager_agent.llm-policy]= permits), each handed to the child
+      launch as =--account=. The issue above stays open for them, and =specs/Credentials-Management.md=
+      § Five-hour admission, "Every binding path", Status paragraph, names them. Logs:
+      nixos-ci-bare-003 =~/ews9d-s2c/review/logs/=, copied to nixos-ci-bare-001
+      =~/ews9c-s2c/review/logs/=.
 
 ** EWS10: The WebUI shows whether the expiry ordering decided a binding (Option A: two optional wire fields)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EWS5
    :complexity: medium
    :requires: os.linux
@@ -2508,76 +2636,76 @@
    proposal and are unverified: the executor audits them against the code before using them.
 
 *** Deliverables
-    - [ ] Upload: =AccountLimitObservationsBatch.bindings: Vec<AccountBindingUpload>= (=account_id= and the three
+    - [X] Upload: =AccountLimitObservationsBatch.bindings: Vec<AccountBindingUpload>= (=account_id= and the three
       =LatestBinding= members), =#[serde(default, skip_serializing_if = "Vec::is_empty")]=, accepted only from a
       proxy credential (a batch from any other sender that carries one is refused), at most one element per
       account, the newest =at_ms= wins. The proxy host sends the records it wrote since the hub last
       acknowledged them (it already has the batch plumbing: =account-limits:write= service token).
-    - [ ] Serve: an optional =latest_binding: Option<LatestBinding>= on the account entry of
+    - [X] Serve: an optional =latest_binding: Option<LatestBinding>= on the account entry of
       =GET /api/v1/account-limits= (and the single-account route), beside =five_hour_limit=, same =serde(default,
       skip_serializing_if)= rule; omitted by a hub that predates it and for an account never bound through a
       proxy. The SSE stream is unchanged (the dashboard refetches the snapshot, as it does for pacing).
-    - [ ] Hub: one stored row per account (the latest binding only, no history, no account names beyond the
+    - [X] Hub: one stored row per account (the latest binding only, no history, no account names beyond the
       existing account id), with its migration; the =account_limit_observations= history is untouched.
-    - [ ] WebUI: the view model shows "ordering decided this binding" (and the reason) next to the weekly
+    - [X] WebUI: the view model shows "ordering decided this binding" (and the reason) next to the weekly
       reset and the unspent share; nothing is shown when the field is absent.
-    - [ ] Mixed versions degrade silently: an older hub ignores the unknown batch field (the batch type has
+    - [X] Mixed versions degrade silently: an older hub ignores the unknown batch field (the batch type has
       no =deny_unknown_fields=); an older client ignores the new answer field; a newer WebUI on an older hub
       shows nothing for it.
-    - [ ] Specs and contract: =specs/Account-Limits-Dashboard.md= (Push and REST API, one paragraph each, added
+    - [X] Specs and contract: =specs/Account-Limits-Dashboard.md= (Push and REST API, one paragraph each, added
       with this entry), =specs/REST-Service/API.md= (Account Limits, the two fields, added with this entry),
       =public-repo/api/openapi.json= regenerated from the contract crate, =js-libs/rest-client/src/types.ts=
       mirrored, the contract round-trip test and an old-payload test (a body without the field parses).
-    - [ ] Deploy order, stated in the final report and in the milestone Notes: hub, then the proxy host, then
+    - [X] Deploy order, stated in the final report and in the milestone Notes: hub, then the proxy host, then
       the WebUI (the manager passes it to agent-upgrades, who do the pin rollout).
 
 *** Verification
     - test_name: test_binding_fields_round_trip_and_an_old_payload_parses
       file: crates/ah-rest-api-contract/tests/account_limits_bindings.rs
       description: A batch with =bindings= and an answer with =latest_binding= round-trip through serde; a batch body and an answer body written without the fields parse (the old shapes).
-      status: pending
+      status: passing
       allowed_mocks: none
-      falsifying_mutation: =#[serde(default)]= is removed from =bindings= or =latest_binding=: the old-payload half is red.
+      falsifying_mutation: =#[serde(default)]= is removed from =bindings= (the old batch no longer parses), or =skip_serializing_if= is removed from =latest_binding= (a never-bound account is served =null= and the old answer re-encodes differently): red. (Removing =default= from =latest_binding= alone cannot go red: serde reads a missing =Option= member as =None=; amended 2026-11-23, see Notes.)
       vacuity_guard: the test holds one old-shape and one new-shape fixture per type and asserts both were parsed.
-    - test_bindings_are_accepted_only_from_a_proxy_credential
+    - test_name: test_bindings_are_accepted_only_from_a_proxy_credential
       file: crates/ah-rest-server/tests/account_limits_bindings.rs
       description: A batch carrying =bindings= from a proxy service token with =account-limits:write= is accepted; the same batch from a device credential, a user session or a token without the scope is refused and stores nothing.
-      status: pending
+      status: passing
       allowed_mocks: none (the real route and credential check)
       falsifying_mutation: the sender check is dropped (any authenticated sender may upload): red.
       vacuity_guard: at least one accepted and three refused senders per run.
-    - test_hub_keeps_one_row_per_account_and_the_newest_wins
+    - test_name: test_hub_keeps_one_row_per_account_and_the_newest_wins
       file: crates/ah-account-limits-hub/tests/latest_binding.rs
       description: Uploads for several accounts in several orders (including a replay of an older =at_ms=) leave exactly one row per account holding the newest record; no history table grows.
-      status: pending
+      status: passing
       allowed_mocks: none (the real store and migration)
       falsifying_mutation: the oldest wins, or a row is appended per upload: red.
       vacuity_guard: at least three accounts, three uploads each, at least one out of order.
-    - test_answer_carries_latest_binding_only_for_a_bound_account
+    - test_name: test_answer_carries_latest_binding_only_for_a_bound_account
       file: crates/ah-rest-server/tests/account_limits_bindings.rs
       description: The list and the single-account answers carry =latest_binding= for an account with a stored row and omit it for an account never bound; the SSE snapshot event matches the list.
-      status: pending
+      status: passing
       allowed_mocks: none
       falsifying_mutation: the field is always serialized as null, or served for the wrong account: red.
       vacuity_guard: one bound and one never-bound account in the same answer.
-    - test_mixed_version_matrix_degrades_silently
+    - test_name: test_mixed_version_matrix_degrades_silently
       file: crates/ah-account-limits-hub/tests/binding_version_matrix.rs
       description: New proxy to old hub (the old batch type, unknown field ignored, the rest of the batch stored), old proxy to new hub (no field, nothing stored), new WebUI view model on an old answer (nothing shown), old client on a new answer (field ignored).
-      status: pending
+      status: passing
       allowed_mocks: the old shapes are the committed pre-change fixtures, not rebuilt from the new types
       falsifying_mutation: =deny_unknown_fields= on the batch type: the new-proxy-to-old-hub row is red.
       vacuity_guard: all four rows run and each asserts the outcome it names.
-    - test_proxy_sends_the_unacknowledged_bindings
+    - test_name: test_proxy_sends_the_unacknowledged_bindings
       file: crates/llm-api-proxy/tests/remote_binding_upload.rs
       description: The proxy host sends the bindings it wrote since the last acknowledged batch, at most one per account, none already acknowledged, and nothing when none is new.
-      status: pending
+      status: passing
       allowed_mocks: none (the real proxy sender over a fake hub that records batches)
       falsifying_mutation: the sender resends every record on every batch, or sends two for one account: red.
       vacuity_guard: at least two accounts, one acknowledged round, one new record after it.
-    - test_webui_shows_the_ordering_decision_beside_the_weekly_reset
+    - test_name: test_webui_shows_the_ordering_decision_beside_the_weekly_reset
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts and webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
       description: The view model and the dashboard cell show "ordering decided this binding" and its reason next to the weekly reset and the unspent share for an account whose answer carries the field with =reset_ordering_decided= true, show the reason alone when false, and show nothing when the field is absent.
-      status: pending
+      status: passing
       allowed_mocks: none (the real view model and component over contract-typed fixtures)
       falsifying_mutation: the cell is shown whenever the field is present regardless of =reset_ordering_decided=, or shown for an absent field: red.
       vacuity_guard: three fixtures (true, false, absent) per run.
@@ -2595,10 +2723,42 @@
       =GET /api/v1/account-limits/bindings= (strictly more surface for the same data: the same upload and table,
       plus a route, a second request per refresh and an access grant on every client), and the WebUI reading the
       proxy host directly (a new trust boundary).
+    - 2026-11-23, completed (=ews10@selection-and-accounts=, nixos-ci-bare-002). Four slices, each reviewed by a
+      second agent and committed separately: (1+2) the contract fields, the hub table
+      =account_limit_latest_bindings= with its SQLite and Postgres migrations =20261124000100= (renumbered from =20261121000100= at the 2026-11-23 merge, where upstream took that version for =repository_fetcher_interests_keeps= and added =20261122000100=, and again from =20261123000100= at the 2026-11-24 merge, where upstream took that version for =workspace_breaker_states=), the
+      proxy-credential-only ingest and =latest_binding= on the list and single-account answers; (3) the remote
+      proxy's sender (=llm-api-proxy= =IngestBufferSink::with_binding_store=), which keeps the bindings the
+      hub has not acknowledged and sends them, one per account and the newest, until an answer's =accepted=
+      names =bindings=; (4) the WebUI line "ordering decided this binding, reason: ..." in the weekly-reset
+      cell of the account-limits dashboard. All seven named tests pass, and each falsifying mutation was
+      applied and turned its test red, except the one amended above. Beyond the named tests: an older hub
+      gets the bindings again until one acknowledges them; 507 accounts go out as 500 + 7; a restarted proxy
+      sends its records once more; a network error, 408, 429 or 5xx settles nothing, a permanent 4xx settles
+      the bindings as it drops the observations. =public-repo/api/openapi.json= regenerates byte-identical.
+      The mixed-version matrix runs rows (a), (b) and (d) in Rust; row (c), a new WebUI on an old answer, is
+      the "absent" fixture of =test_webui_shows_the_ordering_decision_beside_the_weekly_reset=.
+    - Spec amendments made with this work (refinements of the approved text, none widens it):
+      =specs/Account-Limits-Dashboard.md= § "Push: every collection point to the hub", Bindings: a batch naming
+      one account twice is refused (=400=) and stores nothing; at most 500 bindings per batch (more is =400=);
+      a sender other than a proxy service token with =account-limits:write= is refused (=403=) and nothing is
+      stored; an equal =at_ms= changes nothing; =at_ms= is not corrected for clock skew; =accepted= names
+      =bindings= once stored; the proxy keeps what the hub acknowledged in memory only (a restarted proxy
+      host sends every record once more, a no-op under newest-wins), and a batch the hub refuses for good
+      settles the bindings it carried. =specs/REST-Service/API.md= § Account Limits: the same rules in short.
+      =specs/Remote-LLM-Proxy.md= (=account_bindings_total=): =account-bindings.json= is now uploaded to the hub.
+    - Found on the way: =crates/ah-local-db/tests/migration_back_dated_allowance.rs= built its "older" database
+      with every migration after the spend ledger, so any newer migration made the upgrade see
+      =20261120000500= as back-dated; fixed in the test harness (the older build now also drops the later
+      migrations). Package suites were compared with a clean =origin/agents= tree on the same host by
+      failing-test name sets: no failure in =ah-rest-server=, =ah-tui=, =llm-api-proxy=, =ah-cli= or the
+      WebUI unit suite is caused by this work.
+    - Deploy order (for the manager and agent-upgrades, who do the pin rollout): the hub first, then the
+      proxy host, then the WebUI. Each step is safe alone: an older hub ignores =bindings= (the proxy keeps
+      resending until a new hub acknowledges them) and a WebUI on an older hub shows nothing.
 
 ** EWS11: Selection and admission counters on the remote proxy (OBS-AREQ17 § 4.9)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EWS8
    :complexity: medium
    :requires: os.linux
@@ -2626,7 +2786,7 @@
    carry the account's agent as every =account_*= family does.
 
 *** Deliverables
-    - [ ] *S1, reset ordering (panel a).* =account_reset_order_bindings_total{agent,outcome}=, =outcome= in
+    - [X] *S1, reset ordering (panel a).* =account_reset_order_bindings_total{agent,outcome}=, =outcome= in
       =earliest=, =blocked=, =other=, =not_applicable=, counted once per new binding at the same point as
       =account_bindings_total= (=RemoteAccounts::record_binding=). Applicable: the binding reason is
       =policy=, =load_fallback= or =five_hour_override= (scored selection or the load fallback; never
@@ -2639,38 +2799,39 @@
       The minimum new return data: the proxy ranking (=RankNotes= / =AdmittedOrder=) keeps, per candidate
       that passed the hard exclusions, its weekly reset and unspent share and whether admission or the cap
       refused it; =BindingDecision= carries the outcome.
-    - [ ] *S2, admission.* =admission_decisions_total{agent,decision,cause}=, one count per capture-session
+    - [X] *S2, admission.* =admission_decisions_total{agent,decision,cause}=, one count per capture-session
       opening that reaches the admission stage (runtime switches excluded; named, affinity and associated
       bindings are bound without admission, =MAS-INV5=, and not counted): =deferred= is the 409 answer
       (=cause= =five_hour= or =weekly= from the wait); =overridden= a binding as =five_hour_override= (=cause=
       the override's window) or a =load_fallback= binding of an account at or above its cap (=cause=
       =max_concurrent=); =unavailable= the bound account's admission =Unavailable= (=cause= its window);
-      =admitted= the bound account's =Admitted=, =cause= =none=; =denied= an opening refused with no account
-      and no wait (=cause= =max_concurrent= when every candidate past the hard exclusions was at its bound,
-      =other= otherwise). =entitlement_unknown= is in the closed set and exported at 0; no code path produces
-      it yet. 3 x 5 x 6 = 90 series at most.
-    - [ ] *S2, cap.* The gauge =account_max_concurrent_sessions{agent,account}=, the per-account cap in force:
+      =admitted= the bound account's =Admitted=, =cause= =none=; =denied= an unnamed opening refused with no
+      account and no wait (=cause= =max_concurrent= when every candidate past the hard exclusions was at its
+      bound, =other= otherwise). =entitlement_unknown=, and =denied= with =max_concurrent= (the load fallback
+      binds an opening whose candidates are all at the cap), are in the closed set and exported at 0; no code
+      path produces them yet. 3 x 5 x 6 = 90 series at most.
+    - [X] *S2, cap.* The gauge =account_max_concurrent_sessions{agent,account}=, the per-account cap in force:
       the bound the admission stage applied at the account's latest selection (=concurrency_bound=, returned by
       the library), else the configured =max-concurrent-per-account=.
-    - [ ] *S2, over cap.* =account_over_cap_bindings_total{agent,reason}=, a new binding made while the
+    - [X] *S2, over cap.* =account_over_cap_bindings_total{agent,reason}=, a new binding made while the
       account's live sessions were already at or above its cap in force, by the binding's existing =reason=
       (the =selection_reason= spelling of =account_bindings_total=), so the 38 live sessions against a cap of
       25 seen on 2026-11-21 get a cause (=MAS-AREQ9= baseline, "not established").
-    - [ ] *S3, interrupted sessions (MAS-AREQ9).*
+    - [X] *S3, interrupted sessions (MAS-AREQ9).*
       =account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}=: when an account's
       account-wide weekly window enters a limit, add the number of sessions live on the account at that
       instant; =five_hour_state= (=present=, =absent=, =unknown=, AL48-SEL) is read at the same instant from
       the snapshot the selection reads.
-    - [ ] *S3, limit events (MAS-AREQ2's Observation).* =account_limit_events_total{agent,window,cause}=, one
+    - [X] *S3, limit events (MAS-AREQ2's Observation).* =account_limit_events_total{agent,window,cause}=, one
       count when an (account, window) goes from not limited to limited (a provider 429 that marks it, or a
       header reading whose status becomes =limited=; the repeats while it stays limited count nothing),
       =window= =weekly=, =rolling_5h= or =other= (a 429 that names no window is =other=); =cause= from the
       sessions live on the account at that instant: =placed= when at least one was bound by Agent Harbor's
       choice (=policy=, =only_account=, =load_fallback=, =switched=, =session_affinity=,
       =native_session_affinity=, =associated_account=), =forced= when all are =named= or
-      =five_hour_override=, =outside= when none is live. The minimum new state: the limit book reports
+      an override (=five_hour_override=, =weekly_override=, =cap_override=), =outside= when none is live. The minimum new state: the limit book reports
       whether a mark or a reading is a transition.
-    - [ ] [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics lists the families (landed with
+    - [X] [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics lists the families (landed with
       this entry, before the code); =tests/admin_surface.rs= pins the new family set.
 
 *** Verification
@@ -2680,78 +2841,92 @@
     slice's review.
     - test_name: test_reset_order_outcomes_partition_the_bindings
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
-      description: T1 (OBS-AREQ17 item 5): for a recorded binding set made by the real selection, per agent, earliest + blocked + other + not_applicable equals the count of account_bindings_total.
-      status: pending
-      allowed_mocks: none
-      falsifying_mutation: M1, skip the reset-order count on one binding path (named or load_fallback): red
-      vacuity_guard: at least 20 bindings, at least one of each outcome, at least one named and one load_fallback binding
+      description: T1 (OBS-AREQ17 item 5): through the real serve-remote binary, for a recorded binding set (named, session-affinity and unnamed openings), per agent, earliest + blocked + other + not_applicable equals the count of account_bindings_total; with T9 on the live exposition (every registry agent at 0 before a binding).
+      status: passed
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs (no call to a real provider)
+      falsifying_mutation: M1, skip the reset-order count on one binding path (named, or every binding): red
+      vacuity_guard: 24 Claude bindings, of which at least 4 not applicable (named and affinity) and at least one earliest; the outcomes blocked and other are covered by T4
     - test_name: test_reset_order_named_and_affinity_are_never_applicable
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T2: a named, a session-affinity, a native-affinity and an associated binding on a fleet where a scored binding would be applicable are each not_applicable.
-      status: pending
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M2, decide applicability from the competitors only, not the reason: red
       vacuity_guard: the same fleet gives an applicable outcome for an unnamed opening
     - test_name: test_reset_order_competitor_thresholds
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T3: a candidate under 10% unspent, or with a weekly reset within 6 h of the earliest, is not a competitor (the binding is not_applicable with one competitor left); at exactly 10% and exactly 6 h it is one.
-      status: pending
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M3, the 10% threshold or the 6 h separation dropped or moved: red
       vacuity_guard: cases at 9%, 10%, 5 h 59 min and 6 h
     - test_name: test_reset_order_blocked_and_other
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T4: an earliest-reset competitor denied by the admission stage, or at its concurrency bound, makes a binding elsewhere blocked; a binding elsewhere with no refusal (a strategy reorder) is other; the earliest bound is earliest.
-      status: pending
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M4, blocked counted as other (or the reverse): red
       vacuity_guard: one admission denial, one cap refusal and one unrefused miss
     - test_name: test_admission_decisions_by_decision_and_cause
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T5: openings that are admitted, deferred (five-hour and weekly), overridden (five-hour override, and load_fallback over the cap as max_concurrent), unavailable and denied each add one to their (decision, cause); named, affinity and associated openings and runtime switches add nothing.
-      status: pending
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M5, a decision recorded with the wrong cause, or a named opening counted: red
-      vacuity_guard: at least one opening per decision and both windows for deferred
+      vacuity_guard: at least one opening per decision the code can produce (admitted, deferred, overridden for five_hour and max_concurrent, unavailable, denied) and both deferral causes; the listener-side recording runs end to end in test_admission_and_cap_counters_end_to_end (crates/llm-api-proxy/tests/remote_selection_counters.rs), where each of 20 unnamed openings counts once and every decision agrees with the bindings by reason
     - test_name: test_cap_gauge_and_over_cap_bindings
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T6: the gauge is the cap in force per account (the configured cap, and the fail-safe bound while the gate is unavailable); a binding of an account at or above it counts once under its reason (named, session_affinity, load_fallback); a binding below it counts nothing.
-      status: pending
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M6, the comparison made strictly above the cap, or the reason dropped: red
       vacuity_guard: bindings at cap - 1, at the cap and above it, and both cap values
     - test_name: test_limit_events_count_transitions_by_window_and_cause
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T7: a 429 and a limited header reading enter a limit once (repeats while limited add nothing, a new entry after recovery adds one); window weekly, rolling_5h and other (a 429 with no window); cause placed with a placed and a named session live, forced with only named or five_hour_override sessions, outside with none.
-      status: pending
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M7, every 429 counted (no transition), or affinity counted as forced: red
       vacuity_guard: at least three repeats of one limit and one case per window and per cause
     - test_name: test_weekly_limit_interrupted_sessions_by_five_hour_state
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T8: a weekly limit entry adds the live sessions of the account at that instant under its five_hour_state; a 5-hour entry adds nothing; a repeat adds nothing.
-      status: pending
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M8, add 1 per entry instead of the live sessions, or read the state of another account: red
-      vacuity_guard: entries with 0, 1 and 3 live sessions and at least two five_hour_state values
+      vacuity_guard: entries with 1 and 3 live sessions, the five_hour_state values present and unknown (absent needs a usage-API or page marker the proxy's own readings never write), and a non-weekly entry that adds nothing
     - test_name: test_selection_counters_exported_at_zero_before_the_first_event
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T9 (item 5): before any event every family is present at 0 for its whole closed set (12 reset-order, 90 admission, 27 limit-event series for three agents; three five_hour_state series per account; over-cap per reason); the first event then reads 0 to 1; no series disappears when an account leaves.
-      status: pending
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M9, a series created at its first increment, or one decision x cause pair missing from the set: red
       vacuity_guard: the expected series count is computed from the closed sets, not from the exposition
     - test_name: test_selection_counter_labels_are_bounded
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T10 (item 5, LOSS-INV3): every new family has exactly its label names, every value is in its closed set or is an agent or account name as the existing account_* series write it; no value equals the fixture's session ids, prompt, model or repository path.
-      status: pending
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M10, a session id or model added as a label: red
       vacuity_guard: the fixture's session ids, prompt, model and path appear in the inputs of the openings
-    - test_name: the per-family closed-set tests in remote/observability.rs (unit)
+    - test_name: test_cap_gauge_reports_the_bound_applied_not_the_configured_cap
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T6 through serve-remote (added after the S2 review, whose M11 survived T6 and T5): with a configured cap of 4 and an account the provider leaves unread, the gauge shows 4 before any selection and the applied bound, the shipped 2, after one unnamed opening.
+      status: passed
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs (no call to a real provider)
+      falsifying_mutation: M11, the gauge reads only the configured cap: red
+      vacuity_guard: the two values differ (4 against 2) and the before scrape shows the configured one
+    - test_name: test_extra_usage_rejected_enters_no_limit_event
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T7 (added after the S3 review's probe): a successful response carrying -overage-status rejected, stored as a limited overage window, enters no limit event; a weekly window read limited in the same kind of response still enters weekly.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: the overage window read as a plan window: red
+      vacuity_guard: the test asserts that the readings hold a limited overage window
+    - test_name: the_reset_order_family_has_its_closed_set_per_agent
       file: crates/llm-api-proxy/src/remote/observability.rs
-      description: T11: each render function writes its family's # HELP and # TYPE and exactly its closed label set; the pre-existing families are byte-identical.
-      status: pending
+      description: T11 (unit; one such test per family as S2 and S3 add them): each render function writes its family's # HELP and # TYPE and exactly its closed label set; every pre-existing line of the exposition is unchanged.
+      status: passed
       allowed_mocks: none
       falsifying_mutation: a value renamed or dropped from a closed set: red
       vacuity_guard: the set size is asserted
@@ -2780,12 +2955,247 @@
       The proxy tells them apart: each capture session keeps the =SelectionReason= it was issued with
       (=CaptureSessions::issue=, =remote/server.rs=); a runtime switch rewrites it to =switched=, which is
       Agent Harbor's choice and counts as =placed=.
+    - *The later overrides (merge of =agents=, 2026-11-23).* EWS9-S2 added the reasons =weekly_override= and
+      =cap_override= after S1 landed, and with them a =concurrency_cap= wait and the slot outcome
+      =CapOverridden=. They join every closed =reason= set (=SelectionReason::ALL=, so they are exported at 0);
+      admission counts =weekly_override= as =overridden= with its window, and =cap_override= and a
+      =CapOverridden= slot as =overridden= with =max_concurrent=; the =concurrency_cap= wait is =deferred= with
+      =max_concurrent=; both overrides are =forced= for the limit-event cause, as =five_hour_override= is (each is
+      launched after a warning, the explicit override =MAS-AREQ2='s measure lists). The manager's rule of
+      2026-11-22 named the overrides that existed then; this extends it and is reported to the manager.
+    - *Limit events at the proxy (S3).* The proxy learns of a limit only from the answer to a request, so a
+      session is live at every entry it sees and =cause="outside"= is exported at 0 and stays there; a
+      request detoured to an account counts as one placed session on it; scoped windows (one model's) are
+      not counted, nor is the overage window (its =rejected= on a successful response means extra usage is
+      unavailable; found by the S3 review). A limit seen in a response's readings is counted by a task (the reading hook is
+      synchronous and the account mapping is not); the sessions are read at the instant of the entry.
     - *Honest limits.* Proxy-hosted sessions only. =five_hour_state= reads what the proxy's snapshot knows;
       where the usage-API and page markers have not reached it, an account reads =present= or =unknown=,
       not =absent=. A provider 429 without window headers is =other=. Counters restart at 0 with the proxy.
     - *Deploy.* No configuration and no new endpoint: the families appear on =/metrics= of =serve-remote= with
       the next Agent Harbor pin that agent-upgrades rolls out to the proxy host; the infra rules of OBS-M13
       read "no data: counter not exported yet" until then.
+
+** EWS12: Usage metrics on the remote proxy (OBS-AREQ16, RUM-AREQ1 to RUM-AREQ5)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EWS11
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Added 2026-11-23 for the operator-approved OBS-AREQ16 (metacraft-pm =infrastructure/fleet-observability.md=
+   § 4.8, milestone OBS-M12), routed through =main-manager= and =observability-mgr= on 2026-11-23 (Operator
+   Requests Ledger, R70). The Agent Harbor text is
+   [[file:../specs/Remote-LLM-Proxy-Usage-Metrics.md][Remote-LLM-Proxy-Usage-Metrics.md]] (=agents=, from
+   b3a6abcfbe, read at 4ca2587178): it fixes the names, the label sets, the semantics and the tests RUM-T-1 to
+   RUM-T-8 named below. The approval is cited from =main-manager='s message of 2026-11-23, relayed by the
+   =selection-and-accounts= manager; the spec's own status line is =observability-mgr='s to update, and this
+   entry does not edit it. This entry changes no routing, selection
+   or admission decision and no pre-existing series: the families are observations of each relayed exchange.
+   It does not change the usage feed (=remote/usage_feed.rs=), whose buffer and retry fix belongs to
+   =ah-status-row= (issues/2026-11-23-the-remote-proxy-drops-usage-records-when-the-hub-is-down-for-longer-than-its-fifteen-second-re-post-window.org).
+
+   Common to every family: the prefix =ah_llm_proxy_usage_= (=ah_llm_proxy_account_ratelimit_= for RUM-AREQ4),
+   rendered by =render_usage= in =remote/observability.rs=, called from =render_metrics= beside
+   =render_cold_cache_loss=, with =# HELP= and =# TYPE= even with no sample; a =UsageLedger= fed at the remote
+   path's hook in =remote/injection.rs=, next to =self.accounts.cold_cache.record(exchange)=, with the same
+   exchange, after the response is relayed (RUM-INV1). Labels (RUM-AREQ5): =agent= is the account's agent
+   (=cli_arg=, as every =account_*= family); =account= is written exactly as the =account_*= families write it
+   (the manager's decision A of EWS11); =provider= is =anthropic=, =openai=, =gemini=, =xai= or =other=, from
+   the upstream the exchange went to; =model= is the served model id when it is in the allow-list, else
+   =other=. The allow-list is every model id of the builtin price table (53 today), each allowed under its own
+   provider's section only (anthropic 18, openai 26, google 9): an id served on an account of another provider
+   is =other= (manager's decisions, 2026-11-23: the whole table, bounded per provider); the price lookup uses
+   the real id. No session, request,
+   device, campaign, prompt, path or token is a label. Zero-born (manager's decision, 2026-11-23: the spec as
+   written): only =usage_unpriced_exchanges_total= and the =source="provider_reported"= series of the dollar
+   counter are created at 0, for every known account and allow-listed model (=other= included) at start and
+   for a pair first seen later before its first increment; the token, reasoning, exchange and
+   =price_table= dollar series are created at their first increment.
+
+*** Deliverables
+    - [X] *S1, tokens and coverage (RUM-AREQ1, RUM-AREQ2, RUM-AREQ5).*
+      =usage_tokens_total{agent,provider,account,model,type}=, =type= in =input=, =cache_read=,
+      =cache_write_5m=, =cache_write_1h=, =cache_write=, =output=, from =normalize_usage= and
+      =UsageBreakdown::from_usage= per the spec's table (a count the response does not carry adds nothing);
+      =usage_reasoning_tokens_total{agent,provider,account,model}= where reported, never added to =output=;
+      =usage_exchanges_total{agent,provider,account,model,usage}=, =usage= in =reported=, =estimated= (a
+      stream cut before its final usage event: its wire-reported counts are added, an output estimated from
+      streamed text is not) and =absent= (a non-2xx answer, a body with no usage object, or a body that fails
+      to parse). RUM-Q3 is answered here: the counts come from =ah_llm_cost::response_usage=, which merges only
+      the usage pieces on the wire, and =live_usage::stream_usage= is read only for whether the stream was cut,
+      so the ledger never reads an estimate and =live_usage= is unchanged. A fault answer the replay loop
+      replays or detours (a =401= detoured to another account) is an exchange too: =absent=, under the
+      account it was sent on, through a new =UpstreamRequestHooks::record_replayed_fault= call in the loop
+      (manager, 2026-11-23); the usage feed is not touched. The model allow-list and the =provider= mapping;
+      =promtool= joins the dev shell for RUM-T-7.
+    - [X] *S2, list-price dollars (RUM-AREQ3, RUM-AREQ5 zero-born).*
+      =usage_list_price_cost_usd_total{agent,provider,account,model,source}=, =source= =provider_reported=
+      (=reported_cost_usd=, verbatim) or =price_table= (=PriceTable::builtin_shared()=, the UTC day of the
+      response), computed by the code =session_cost::request_cost= uses, factored to take the model,
+      =TokenUsage= and day so the proxy and the session viewer cannot differ;
+      =usage_unpriced_exchanges_total{agent,provider,account,model}= for an exchange with usage that cannot be
+      priced, adding nothing to the dollars; the zero-born series of the two rare families. Never
+      =RealCostBasis= or =plan_real_cost=.
+    - [X] *S3, rate-limit headroom (RUM-AREQ4).* =account_ratelimit_limit=, =account_ratelimit_remaining= and
+      =account_ratelimit_reset_timestamp_seconds{agent,account,resource}=, gauges, =resource= in =requests=,
+      =tokens=, =input_tokens=, =output_tokens=, from the =anthropic-ratelimit-*= and =x-ratelimit-*= response
+      headers of API-key accounts (a reset as an RFC 3339 time or a duration becomes a Unix timestamp);
+      subscription accounts set none. The family may be empty on today's fleet.
+    - [X] [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics lists the families, each with the
+      slice that implements it; =tests/admin_surface.rs= pins the new family set.
+
+*** Verification
+    Each test runs the production code (the usage ledger, =ah-llm-cost=, the counters and the Prometheus
+    writer) over recorded, invented fixtures (=account-A=, =account-B=, …), with no hub and no network. The
+    reviewer, not the executor, applies each mutation and records red/green in the slice's review.
+    - test_name: test_usage_tokens_by_type_per_dialect
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-1 (S1): one recorded exchange per dialect (Anthropic with cache read and both write tiers, OpenAI Chat, OpenAI Responses, Gemini) gives the table's counters for every type; the same underlying request in Anthropic and OpenAI form gives equal input; reasoning tokens are counted apart and not added to output.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M1a, map OpenAI input to prompt_tokens (cache included): red; M1b, add reasoning tokens to output: red; M1c, drop the untiered cache_creation_input_tokens fallback to cache_write_5m: red
+      vacuity_guard: every one of the six types is non-zero in at least one dialect, and cache_read is non-zero for both Anthropic and OpenAI; an Anthropic write with no tier split is a fixture of its own (the S1 review found M1c survived the tiered fixture alone)
+    - test_name: test_usage_coverage_reported_estimated_absent
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-2 (S1): a complete stream counts reported; a stream cut before its final usage counts estimated and adds message_start's counts but no estimated output; a 429, a 500 whose body carries usage and a 200 body with no usage count absent and add no tokens; a Gemini stream whose last chunk has no finishReason is estimated with its wire counts, the same stream ended is reported.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M2a, add the stream's estimated output to output: red; M2b, drop the non-2xx check: red; M2c, read only stream_usage for a cut (no Gemini rule): red
+      vacuity_guard: the cut stream streamed enough text that the estimate is non-zero and larger than message_start's output
+    - test_name: test_usage_model_label_is_bounded_and_account_joins
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-5 (S1): a thousand distinct model strings outside the allow-list add one model="other" series per family; every account value on the usage series equals the value the account_* series carry for the same account; no label value is a session, request or device id.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M5a, label by the raw model string: red; M5b, write a hashed or prefixed account value: red; M5c, allow every table id on every provider: red
+      vacuity_guard: at least one allow-listed model is also recorded and keeps its own series, and an OpenAI model id sent on a Claude account is recorded as other
+    - test_name: test_usage_counting_never_changes_the_relayed_response
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-6 (S1): through the real serve-remote binary over the loopback provider simulator, a response whose body fails to parse is relayed byte-for-byte and counts absent; a well-formed one is relayed unchanged and counts reported with its tokens; a 401 the proxy detours counts absent on the account it was sent on and the detoured attempt reported on the other.
+      status: passed
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs (no call to a real provider)
+      falsifying_mutation: M6, propagate the parse error to the exchange (or skip the relay on it): red; M6b, drop the record_replayed_fault call: red
+    - test_name: test_usage_switch_counts_the_fault_on_the_account_it_was_sent_on
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: S1 review fix (RUM-AREQ2, each under its own account): through the real serve-remote binary, an organization refusal on account-A switches the session to account-B, which answers; the refused attempt is account-A's absent exchange and account-B has none.
+      status: passed
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
+      falsifying_mutation: M6c, resolve the attempt's account after the replay decision (the switch): red
+      vacuity_guard: the request is answered 200 and counted reported on account-B, so the switch happened
+    - test_name: test_usage_non_inference_faults_are_not_exchanges
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: S1 review fix: a count_tokens request whose 401 is detoured adds no exchange, as its answer adds none (only inference requests are exchanges, as for the usage record).
+      status: passed
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
+      falsifying_mutation: M6d, drop the inference guard of the replay loop's hook call: red
+      vacuity_guard: the simulator saw both accounts asked, so the 401 was detoured
+    - test_name: a_local_answer_is_marked_and_an_upstream_one_is_not
+      file: crates/llm-api-proxy/src/mitm.rs
+      description: S1 review fix (manager, 2026-11-24): a switch's local answer is marked, so its capture's local_answer is set and the usage metrics skip it (the fault it replaced is counted under the old account); a response from upstream is not marked.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M6e, never set the mark in LocalAnswer::into_response: red
+      vacuity_guard: the unmarked response is checked in the same test
+    - test_name: the_usage_feed_record_ignores_local_answer
+      file: crates/llm-api-proxy/src/mitm.rs
+      description: S1 review fix: the usage feed reads MitmCapture, and its record for an exchange is byte-for-byte the same whether local_answer is set or not.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M6f, make the feed record depend on local_answer: red
+      vacuity_guard: the feed record does change with the capture's origin host (its receipt time, the clock's, is set aside)
+      vacuity_guard: the well-formed exchange is seen on /metrics with non-zero tokens in the same run
+    - test_name: test_usage_exposition_passes_promtool
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-7 (S1, extended by S2 and S3): the real promtool check metrics accepts the rendered exposition, both before any exchange (empty families) and after one per dialect.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M7, render one usage family without its # TYPE line: red
+      vacuity_guard: the test fails, not skips, when promtool is missing from the dev shell; both expositions name every usage family. promtool 3.11.3 accepts an exposition with no # TYPE line (found by the S1 review), so M7 is caught by the test's own check of each # TYPE line
+    - test_name: test_usage_list_price_dollars_match_request_cost
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-3 (S2): for one exchange per dialect the dollar counter equals request_cost(...).api_equivalent of the same usage and day, with source="price_table"; an unknown model raises usage_unpriced_exchanges_total and not the dollars; a usage.cost is counted verbatim with source="provider_reported".
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M3a, price with a stale table (a fixed older version, or the request's day ignored): red; M3b, add 0 dollars for an unpriced exchange (or skip the unpriced count): red; M3c, price a provider-reported exchange from the table: red
+      vacuity_guard: the dialects' expected dollars are pairwise different and non-zero, and the stale table of M3a prices the fixture differently
+    - test_name: test_usage_rare_counters_are_zero_born
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-8 (S2): through the real serve-remote binary, before any exchange, usage_unpriced_exchanges_total and the source="provider_reported" dollar series exist at 0 for every configured account and every allow-listed model and other; one unpriced exchange then reads as 1 on the one series (agent, provider, account, model) that was 0, and nothing else moved.
+      status: passed
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
+      falsifying_mutation: M8, create the rare series at their first increment: red
+      vacuity_guard: the configured fleet has at least two accounts of two agents, and the series count per family equals the sum over accounts of (the account provider's allow-listed ids + 1)
+    - test_name: test_usage_rare_series_of_a_new_account_are_zero_born
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: S2 review fix (RUM-AREQ5): an account the proxy had not seeded gets, with its first exchange, the rare series of every other model of that exchange's provider at 0; the counted one reads 1.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M8c, drop the seeding in UsageCounters::add (keep the scrape-time seeding): red
+      vacuity_guard: the provider has more allow-listed models than the one counted
+    - test_name: test_usage_ratelimit_headroom_gauges
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: RUM-T-4 (S3): a recorded API-key response with the anthropic-ratelimit-* headers, and one with the x-ratelimit-* headers, set limit, remaining and reset_timestamp_seconds per resource (an RFC 3339 reset and a duration reset both as Unix timestamps); a subscription response sets none of them.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M4a, drop the reset conversion (export the raw duration or 0): red; M4b, set the gauges from a subscription response: red
+      vacuity_guard: both header families and both reset formats are present in the fixtures, and the subscription response carries the usage-window headers the account_window_* families read; the end-to-end test_usage_counting_never_changes_the_relayed_response sees the gauges set through the replay loop's response hook
+
+*** Notes
+    - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch =selmetrics=, assigned
+      2026-11-23. Slices: S1 (tokens, coverage, labels), S2 (dollars, unpriced, zero-born), S3 (rate-limit
+      gauges); one reviewed commit each, the mutations run by an independent review agent; this docs slice
+      lands first.
+    - *Gemini thinking (manager, 2026-11-23).* The spec's table assumed =UsageBreakdown= counted
+      =thoughtsTokenCount= as output; it did not, so Gemini thinking was never priced. Fixed in =ah-llm-cost= in
+      a commit of its own before S1
+      (issues/2026-11-23-gemini-thinking-tokens-are-left-out-of-the-usage-breakdown-so-gemini-thinking-is-never-priced.org),
+      which also corrects the session viewer's Gemini cost; Gemini thoughts count in
+      =usage_reasoning_tokens_total= too.
+    - *The account label.* The usage series write =account= as the =account_*= families do (EWS11, decision A);
+      the spec says the same since 4ca2587178.
+    - *The model allow-list and the series bound (manager, 2026-11-23).* The whole builtin price table, not the
+      spec's estimate of 6 models, created at 0 for the rare families because lazy creation loses each new
+      pair's first event to =increase()= (the defect 153a462e9a fixed for the loss counters). Allowed on every
+      account, the token family could reach 21 x 54 x 6 = 6,804 series, over the manager's limit of 5,000 per
+      family; each id is therefore allowed under its own provider only. On the fleet of 2026-11-21 (16 Claude,
+      3 Codex, 2 agy accounts) the bounds are: each rare family 16 x 19 + 3 x 27 + 2 x 10 = 405 series at 0;
+      =usage_tokens_total= 1,904 (each dialect carries only its own types: 5, 4 and 3); =usage_exchanges_total=
+      1,215; the dollar counter 810; the reasoning counter 405. The spec's RUM-AREQ5 is amended with this
+      entry.
+    - *Open questions of the spec.* RUM-Q1 (a provider dollar field): =provider_reported= reads =usage.cost=
+      only, as =reported_cost_usd= does; xAI's =cost_in_usd_ticks= is not read. RUM-Q2 (other entry points):
+      =serve-remote= only, as the spec's "Where it is produced" says until the owner confirms. RUM-Q3: answered
+      by S1.
+    - *The S1 review (independent agent, 2026-11-24).* 10 of the 12 listed mutations red; M1c and M2b survived
+      (no untiered-write fixture, no non-2xx-with-usage fixture), now red with the fixtures added to RUM-T-1 and
+      RUM-T-2. Its probes found three defects, fixed in the review-fix commit: a fault the replay decision answered
+      by switching the session was counted under the new account (the attempt's account is now read before the
+      decision, =UpstreamRequestHooks::attempt_account=); a non-inference request's fault (=count_tokens=) was
+      counted (the hook call is now guarded as =publish_usage= is); a cut Gemini stream counted =reported=
+      (=stream_usage= knows only Anthropic's stream; a Gemini answer whose last chunk has no =finishReason= is now
+      =estimated=). The switch's locally synthesized answer was counted as an exchange of the new account; it is
+      now marked (=MitmCapture::local_answer=, the manager's decision of 2026-11-24) and skipped. ah-status-row's
+      M2e (the usage feed) is not pushed and its working tree does not touch =MitmCapture= or the replay loop.
+    - *The S2 and S3 review (independent agent, 2026-11-24).* Every named mutation red except M7 on a rate-limit
+      family (RUM-T-7 checked only the usage families' # TYPE lines and carried no gauge sample; it now does). Fixed
+      in the review-fix commit: RUM-T-8 checked the increment as a sum over account and model only (now the whole
+      label set, and that nothing else moved); nothing checked a newly seen account's other models (new test, M8c);
+      two huge provider dollar figures made the counter infinite (a sum leaving the finite range is now not added);
+      a rate-limit field missing from a response kept an older response's value (each resource's reading is now
+      replaced whole). Spec wording amended: the rare series exist from the first scrape, not "at start".
+    - *Honest limits.* An account served through another provider's host (a Claude account on Vertex) is seeded
+      under its agent's provider and counted under the host's: its first exchange there seeds that provider's
+      series, and that first increment is lost to =increase()=. The rate-limit gauges of an account that stops
+      sending the headers keep its last response's values. The Codex overload retries (=send_upstream_absorbing_overload=) are upstream responses
+      the metrics do not count (issues/2026-11-24-the-remote-proxy-usage-metrics-do-not-count-the-codex-overload-retries.org;
+      the manager kept that loop out of EWS12). Proxy-hosted traffic only; a stream cut before any usage event, or an OpenAI stream cut
+      before =response.completed=, carries no usage object and counts =absent=. Counters restart at 0 with the
+      proxy.
+    - *Deploy.* No configuration and no new endpoint: the families appear on =/metrics= of =serve-remote= with the
+      next Agent Harbor pin agent-upgrades rolls out to the proxy host; OBS-M12's dashboard reads "no data" until
+      then.
 
 * Decisions that shape later campaigns
 

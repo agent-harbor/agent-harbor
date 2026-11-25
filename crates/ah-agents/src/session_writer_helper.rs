@@ -122,7 +122,12 @@ pub fn process_helper() -> Option<&'static SessionWriterHelper> {
 /// Whether `agent`'s production writer parses SQLite databases it did not
 /// create, and so runs in the helper in a process that installed one.
 pub fn writer_parses_foreign_sqlite(agent: &AgentType) -> bool {
-    matches!(agent, AgentType::Goose | AgentType::OpenCode)
+    match agent {
+        AgentType::Goose | AgentType::OpenCode => true,
+        // The ZCode writer opens a recorded ZCode store (`trim_session_file`).
+        AgentType::Zcode => cfg!(feature = "zcode"),
+        _ => false,
+    }
 }
 
 /// A session file's content on the wire.
@@ -217,6 +222,8 @@ fn in_process_writer(agent: &AgentType) -> Result<Box<dyn AgentSessionWriter>, S
     match agent {
         AgentType::Goose => Ok(Box::new(GooseSessionWriter::new())),
         AgentType::OpenCode => Ok(Box::new(OpenCodeSessionWriter::new())),
+        #[cfg(feature = "zcode")]
+        AgentType::Zcode => Ok(Box::new(crate::zcode_session::ZcodeSessionWriter::new())),
         other => Err(format!(
             "the session writer helper has no writer for {other:?}"
         )),
@@ -468,6 +475,10 @@ mod tests {
     fn only_the_sqlite_writers_run_in_the_helper() {
         assert!(writer_parses_foreign_sqlite(&AgentType::Goose));
         assert!(writer_parses_foreign_sqlite(&AgentType::OpenCode));
+        assert_eq!(
+            writer_parses_foreign_sqlite(&AgentType::Zcode),
+            cfg!(feature = "zcode")
+        );
         assert!(!writer_parses_foreign_sqlite(&AgentType::ClaudeCode));
         assert!(!writer_parses_foreign_sqlite(&AgentType::Codex));
     }

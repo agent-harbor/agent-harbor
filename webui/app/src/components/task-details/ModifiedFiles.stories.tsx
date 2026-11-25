@@ -12,8 +12,8 @@
 import type { Meta } from 'storybook-solidjs-vite';
 import { createSignal } from 'solid-js';
 
-import { ModifiedFiles } from './ModifiedFiles';
-import type { ModifiedFile } from './file-types';
+import { ModifiedFiles } from '@agent-harbor/webui-shared/components/task-details/ModifiedFiles';
+import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 
 const mockFiles: ModifiedFile[] = [
   { id: '1', path: 'src/auth/oauth2.ts', status: 'modified', linesAdded: 25, linesRemoved: 3 },

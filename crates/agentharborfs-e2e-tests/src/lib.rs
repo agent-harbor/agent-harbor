@@ -226,6 +226,8 @@ fn query_daemon_state_structured(
             crate_version: b"1.0.0".to_vec(),
             features: vec![b"query".to_vec()],
         },
+        // The daemon identifies a local client by the kernel's peer pid, not
+        // this claimed one, so the query registers as this test process.
         process: handshake::ProcessInfo {
             pid: 12345,
             ppid: 0,
@@ -812,7 +814,7 @@ mod tests {
                 DaemonStateResponse::Processes(processes) => {
                     info!(process_count = processes.len(), "Daemon processes state");
                     assert!(
-                        processes.iter().any(|p| p.os_pid == 12345),
+                        processes.iter().any(|p| p.os_pid == std::process::id()),
                         "Daemon should have registered the test process"
                     );
                 }
@@ -931,7 +933,7 @@ mod tests {
                 DaemonStateResponse::Processes(processes) => {
                     info!(process_count = processes.len(), "Daemon processes state");
                     assert!(
-                        processes.iter().any(|p| p.os_pid == 12345),
+                        processes.iter().any(|p| p.os_pid == std::process::id()),
                         "Daemon should have registered the test process"
                     );
                 }
@@ -1052,7 +1054,7 @@ mod tests {
                 DaemonStateResponse::Processes(processes) => {
                     info!(process_count = processes.len(), "Daemon processes state");
                     assert!(
-                        processes.iter().any(|p| p.os_pid == 12345),
+                        processes.iter().any(|p| p.os_pid == std::process::id()),
                         "Daemon should have registered the test process"
                     );
                 }
@@ -1144,7 +1146,7 @@ mod tests {
                 DaemonStateResponse::Processes(processes) => {
                     info!(process_count = processes.len(), "Daemon processes state");
                     assert!(
-                        processes.iter().any(|p| p.os_pid == 12345),
+                        processes.iter().any(|p| p.os_pid == std::process::id()),
                         "Daemon should have registered the test process"
                     );
                 }
@@ -1229,7 +1231,7 @@ mod tests {
                 DaemonStateResponse::Processes(processes) => {
                     info!(process_count = processes.len(), "Daemon processes state");
                     assert!(
-                        processes.iter().any(|p| p.os_pid == 12345),
+                        processes.iter().any(|p| p.os_pid == std::process::id()),
                         "Daemon should have registered the test process"
                     );
                 }
@@ -1566,7 +1568,12 @@ cat lower.txt
                 .env("AGENTHARBORFS_INTERPOSE_ALLOWLIST", "*")
                 .env("AGENTHARBORFS_INTERPOSE_FAIL_FAST", "1");
             if mode == BackstoreMode::HostFs {
-                shell.env("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT", &upper);
+                // The upper the shim names is beside the content blobs,
+                // under the root the daemon was given.
+                shell.env(
+                    "AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT",
+                    agentharborfs_core::storage::path_mirrored_upper(&upper),
+                );
             }
         }
         let output = shell.reliable_output().expect("run a shell in the branch");
@@ -1587,9 +1594,13 @@ cat lower.txt
     /// The mutation suite: edits, create, `rm`, `mv` (of a file and of a
     /// directory), `mkdir`, `rmdir`, `rm -r`, hard and symbolic links,
     /// `chmod`, `utimes` (`touch -d`), and `exec` of a branch-made script and
-    /// of a baseline one, on baseline and branch-made objects alike; then
-    /// what the branch shows, and a write through a new hard link to a
-    /// baseline file in a subdirectory.
+    /// of a baseline one, on baseline and branch-made objects alike; a write
+    /// through a new hard link to a baseline file in a subdirectory, read
+    /// back through both names after both were looked up (so a transport
+    /// that caches a name's size would report the old one); then what the
+    /// branch shows. The link comes before the listing of the root, so the
+    /// listing would show anything a backstore keeps beside the
+    /// path-mirrored upper (its content blobs).
     #[cfg(target_os = "linux")]
     const MUTATION_SCRIPT: &str = r#"set -e
 echo edited >> base.txt
@@ -1613,13 +1624,15 @@ printf '#!/bin/sh\necho ran\n' > run.sh
 chmod +x run.sh
 ./run.sh
 ./tool.sh
+ln .git/description desc-link
+stat -c %s .git/description desc-link >/dev/null
+echo linked >> desc-link
+tail -n 1 desc-link
+tail -n 1 .git/description
 echo listing $(ls -A | sort | tr '\n' ' ')
 echo sub $(ls -A sub | tr '\n' ' ')
 echo newdir $(ls -A newdir | tr '\n' ' ')
 [ -L soft.txt ] && echo "soft.txt is a link"
-ln .git/description desc-link
-echo linked >> desc-link
-tail -n 1 desc-link
 cat base.txt hard.txt soft.txt sub/moved.txt dir2-renamed/inner.txt newdir/f.txt created.txt
 stat -c '%a %n' sub/moved.txt base.txt run.sh
 stat -c '%Y %n' created.txt dir2-renamed/inner.txt
@@ -1627,11 +1640,12 @@ stat -c '%Y %n' created.txt dir2-renamed/inner.txt
 
     #[cfg(target_os = "linux")]
     const MUTATION_SCRIPT_OUTPUT: &str = "ran\ntool\n\
-         listing .git base.txt created.txt dir2-renamed hard.txt newdir run.sh soft.txt sub tool.sh\n\
+         linked\n\
+         linked\n\
+         listing .git base.txt created.txt desc-link dir2-renamed hard.txt newdir run.sh soft.txt sub tool.sh\n\
          sub moved.txt\n\
          newdir f.txt\n\
          soft.txt is a link\n\
-         linked\n\
          base\nedited\nbase\nedited\nbase\nedited\nkeep\nappended\ninner\ninner\ncreated\n\
          600 sub/moved.txt\n640 base.txt\n755 run.sh\n\
          978307200 created.txt\n1012608000 dir2-renamed/inner.txt\n";

@@ -57,10 +57,11 @@ import {
   HistoryReadRefused,
   type ChatHistorySessionItemDto,
 } from '../../pages/task-details/history-types';
-import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm';
+import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import { staleMessage } from '../../viewmodel/session-list-state-vm';
 import type { ConversationSummary, Initiative, TreeSession } from '../../pages/home/types';
 import type { SessionCardServicesOverride } from '../../contexts/SessionCardServicesContext';
+import { createFleetPulseVM } from '../fleet-pulse/fleet-pulse-vm';
 import type { ProgressTarget, WorkspaceSidebarServices } from './workspace-sidebar-services';
 import {
   flattenSessions,
@@ -122,6 +123,43 @@ const HISTORY_MAX_AGE_MS = 60_000;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+/**
+ * A failed tree read, as the sidebar says it (LSB-26): what could not be read
+ * (`title`), the reason in words (`summary`: "Server error 500") and the raw
+ * failure (`detail`: the request and its status, for a tooltip).
+ */
+export interface TreeReadError {
+  title: string;
+  summary: string;
+  detail: string;
+  /** The lists that could not be read. */
+  failed: ReadonlySet<'conversations' | 'initiatives' | 'sessions'>;
+}
+
+const TREE_READS = ['conversations', 'initiatives', 'sessions'] as const;
+const TREE_READ_NAMES = {
+  conversations: 'conversations',
+  initiatives: 'active branches',
+  sessions: 'sessions',
+} as const;
+
+function treeReadError(results: PromiseSettledResult<unknown>[]): TreeReadError | undefined {
+  const failed = TREE_READS.filter((_, i) => results[i]?.status === 'rejected');
+  if (failed.length === 0) return undefined;
+  const reasons = results.flatMap(r => (r.status === 'rejected' ? [message(r.reason)] : []));
+  const detail = reasons.join('\n');
+  const status = /\b([45]\d\d)\b/.exec(reasons[0] ?? '')?.[1];
+  return {
+    title:
+      failed.length === TREE_READS.length
+        ? "Couldn't load the sidebar"
+        : `Couldn't load ${failed.map(name => TREE_READ_NAMES[name]).join(' or ')}`,
+    summary: status ? `Server error ${status}` : 'The server did not answer.',
+    detail,
+    failed: new Set(failed),
+  };
+}
+
 export function createWorkspaceSidebarVM(
   services: WorkspaceSidebarServices,
   options: WorkspaceSidebarOptions,
@@ -134,6 +172,8 @@ export function createWorkspaceSidebarVM(
   const [notice, setNotice] = createSignal<{ kind: 'success' | 'error'; message: string } | null>(
     null,
   );
+  /** The fleet pulse (the top row's strip and its dialog), when the page wires it. */
+  const fleet = services.fleet ? createFleetPulseVM(services.fleet) : undefined;
   const cardServices: SessionCardServicesOverride = {
     subscribe: services.cards.events,
     diffSession: services.cards.diffSession,
@@ -144,7 +184,7 @@ export function createWorkspaceSidebarVM(
   const [initiatives, setInitiatives] = createSignal<Initiative[]>();
   const [sessions, setSessions] = createSignal<TreeSession[]>();
   const [loaded, setLoaded] = createSignal(false);
-  const [error, setError] = createSignal<string>();
+  const [error, setError] = createSignal<TreeReadError>();
 
   // The rows whose sub-tree is collapsed (every row starts expanded).
   const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(
@@ -179,10 +219,7 @@ export function createWorkspaceSidebarVM(
     if (c.status === 'fulfilled') setConversations(c.value);
     if (i.status === 'fulfilled') setInitiatives(i.value);
     if (s.status === 'fulfilled') setSessions(s.value);
-    const failed = [c, i, s].find(r => r.status === 'rejected') as
-      | PromiseRejectedResult
-      | undefined;
-    setError(failed ? message(failed.reason) : undefined);
+    setError(treeReadError([c, i, s]));
   };
 
   // Reads run in the browser only, and only while the page is on screen.
@@ -371,8 +408,6 @@ export function createWorkspaceSidebarVM(
     loaded,
     /** A tree read failed: the last good tree stays. */
     error,
-    /** The tree's reads a fixture serves. */
-    mocked: () => services.mocked?.() ?? [],
     /** Re-reads the tree now. */
     refresh,
 
@@ -398,6 +433,8 @@ export function createWorkspaceSidebarVM(
     /** The History group is open: toggled, or a query is typed. */
     historyOpen: () => historyOpen() || query() !== '',
     toggleHistory: () => setHistoryOpen(v => !v),
+    /** The clock the History rows' relative dates read (`services.now`, else the system's). */
+    now: () => new Date((services.now ?? Date.now)()),
     query,
     setQuery,
     facets,
@@ -438,6 +475,7 @@ export function createWorkspaceSidebarVM(
     notify: (kind: 'success' | 'error', text: string) => setNotice({ kind, message: text }),
     dismissNotice: () => setNotice(null),
 
+    fleet,
     newConversation: () => services.navigate(withQuery(HOME_PATH)),
     openConversation: (id: string) => services.navigate(withQuery(conversationPath(id))),
     openSession: (id: string) => {

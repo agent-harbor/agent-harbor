@@ -23,14 +23,14 @@ import { MemoryRouter, Route, createMemoryHistory, useParams } from '@solidjs/ro
 import { Suspense, createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
+import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { InboxContext, type InboxContextValue } from '../../contexts/InboxContext';
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
 import { StorybookProviders } from '../../stories/MockProviders';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
+} from '../../stand-ins/task-details';
 import { TaskDetailsServicesProvider } from '../task-details/services-context';
 import type { TaskDetailsServices } from '../task-details/services';
 
@@ -108,14 +108,30 @@ async function renderRoute() {
   // The sidebar's history list store is app-wide: record every READ it makes of the hub
   // (not every request for one: a fresh list is not read again).
   const listReads: Array<Record<string, unknown>> = [];
+  // ...and every query any page asks it for, read or not (a fresh list is not read again).
+  const listRequests: Array<Record<string, string>> = [];
+  const sidebar = createStandInWorkspaceSidebarServices({
+    readHistory: async params => {
+      listReads.push({ ...params });
+      return { ok: true, items: [] };
+    },
+  });
+  const list = sidebar.history.list;
   const services: TaskDetailsServices = {
     ...counted,
-    sidebar: createStandInWorkspaceSidebarServices({
-      readHistory: async params => {
-        listReads.push({ ...params });
-        return { ok: true, items: [] };
+    sidebar: {
+      ...sidebar,
+      history: {
+        ...sidebar.history,
+        list: {
+          ...list,
+          refresh: (params, options) => {
+            listRequests.push({ ...params });
+            return list.refresh(params, options);
+          },
+        },
       },
-    }),
+    },
   };
   const [nextId, setNextId] = createSignal<string | null>(NEXT);
   const [prevId, setPrevId] = createSignal<string | null>(null);
@@ -166,7 +182,7 @@ async function renderRoute() {
       'data validation module',
     ),
   );
-  return { history, navigated, shows, calls, listReads, pressNext };
+  return { history, navigated, shows, calls, listReads, listRequests, pressNext };
 }
 
 const item = (id: string) =>
@@ -191,21 +207,33 @@ describe('task details: the next item is warm', () => {
   });
 
   it('tdp_areq12_a_warm_page_never_rewrites_the_shared_sessions_list_query', async () => {
-    const { listReads } = await renderRoute();
+    const { listReads, listRequests } = await renderRoute();
     await waitFor(() => expect(listReads.length).toBeGreaterThan(0));
+    const searchOf = (id: string) =>
+      item(id).querySelector<HTMLInputElement>('[data-testid="left-sidebar"] input')!;
+    // The warm page's own search is typed into first: were it to read, its query would reach
+    // the shared store before the shown page's (both settle after the same debounce).
+    fireEvent.input(searchOf(NEXT), { target: { value: 'warmquery' } });
     // The shown page's sidebar searches its history.
-    const search = item(SHOWN).querySelector<HTMLInputElement>(
-      '[data-testid="left-sidebar"] input',
-    )!;
-    fireEvent.input(search, { target: { value: 'oauth' } });
-    await waitFor(() =>
-      expect(listReads.at(-1)).toMatchObject({ q: expect.stringContaining('oauth') }),
+    fireEvent.input(searchOf(SHOWN), { target: { value: 'oauth' } });
+    // The shown page's query lands (a debounce and a render: slow on a loaded machine).
+    await waitFor(
+      () => expect(listReads.at(-1)).toMatchObject({ q: expect.stringContaining('oauth') }),
+      { timeout: 10_000 },
     );
     await new Promise(resolve => setTimeout(resolve, 50));
-    // Every read of the shared store since is the shown page's query: the warm page reads nothing.
-    const first = listReads.findIndex(read => typeof read['q'] === 'string');
-    for (const read of listReads.slice(first))
-      expect(read).toMatchObject({ q: expect.stringContaining('oauth') });
+    // Across the whole sequence, no page asked the shared store for the warm page's query...
+    expect(listRequests.length).toBeGreaterThan(0);
+    for (const request of [...listRequests, ...listReads])
+      expect(String(request['q'] ?? '')).not.toContain('warmquery');
+    // ...and every request and read since the search is the shown page's query: the warm
+    // page never put its own (empty) query back either.
+    for (const log of [listRequests, listReads] as Array<Array<Record<string, unknown>>>) {
+      const first = log.findIndex(entry => typeof entry['q'] === 'string');
+      expect(first).toBeGreaterThanOrEqual(0);
+      for (const entry of log.slice(first))
+        expect(entry).toMatchObject({ q: expect.stringContaining('oauth') });
+    }
   });
 
   it('plb_history_budget_pressing_next_makes_no_further_history_read', async () => {

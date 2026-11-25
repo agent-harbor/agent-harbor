@@ -19,7 +19,7 @@ import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { InboxProvider } from '../../../contexts/InboxContext';
-import { InboxNavigation, indexingText, readStatusText } from '../InboxNavigation';
+import { StatusBarInbox, indexingText, readStatusText } from '../InboxNavigation';
 
 const reads = vi.hoisted(() => ({ next: [] as Array<() => Promise<unknown>>, count: 0 }));
 
@@ -61,7 +61,7 @@ function mount() {
         path="*"
         component={() => (
           <InboxProvider>
-            <InboxNavigation />
+            <StatusBarInbox />
           </InboxProvider>
         )}
       />

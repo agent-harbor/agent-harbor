@@ -13,11 +13,17 @@
  * - MultipleWorkspaces: 3 workspaces with one current
  * - CreateNew: with create workspace option visible
  * - WithTemplatePicker: "Create Workspace" opens the template picker modal
+ * - WithIndexCounters: each row's live issues and outstanding AREQs
+ *   (specs/Workspace-Index.md), from this repository's own files, with a
+ *   row whose counts load and one whose counts cannot be had
+ * - IndexCountersLoading: every row's skeleton
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 import type { Workspace } from '@agent-harbor/rest-client';
 import { templateCatalog } from '~/test/fixtures/org-chart';
+import { standInIndexSummary } from '~/stand-ins/workspace-index';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 
 // =============================================================================
@@ -51,6 +57,37 @@ const openSource: Workspace = {
   isDefault: false,
 };
 
+/** This repository and its platform submodule, whose counts the generator computed. */
+const agentHarborRepo: Workspace = {
+  id: 'ws-agent-harbor',
+  name: 'agent-harbor',
+  slug: 'agent-harbor',
+  repoCount: 2,
+  createdAt: '2026-01-15T09:00:00Z',
+  isDefault: true,
+};
+
+const platformRepo: Workspace = {
+  id: 'ws-platform',
+  name: 'platform',
+  slug: 'platform',
+  repoCount: 1,
+  createdAt: '2026-02-01T09:00:00Z',
+  isDefault: false,
+};
+
+const never = <T,>() => new Promise<T>(() => {});
+
+/** Opens the popup once the story has mounted. */
+const openOnMount = (Story: () => any) => {
+  setTimeout(() => {
+    document
+      .querySelector<HTMLButtonElement>('[data-testid="workspace-switcher-trigger"]')
+      ?.click();
+  }, 100);
+  return <Story />;
+};
+
 // =============================================================================
 // Meta
 // =============================================================================
@@ -69,11 +106,6 @@ export default {
 
   parameters: {
     layout: 'padded',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {
@@ -136,15 +168,7 @@ export const DropdownOpen: Story = {
     onSwitch: workspace => console.log('Switch to:', workspace.name),
     onCreate: () => console.log('Create workspace clicked'),
   },
-  decorators: [
-    (Story: () => any) => {
-      setTimeout(() => {
-        const trigger = document.querySelector<HTMLButtonElement>('[aria-haspopup="listbox"]');
-        trigger?.click();
-      }, 100);
-      return <Story />;
-    },
-  ],
+  decorators: [openOnMount],
 };
 
 /**
@@ -163,5 +187,40 @@ export const WithTemplatePicker: Story = {
         notice: `Workspace "${request.name}" was created.`,
       }),
     },
+  }, // Open: the switcher, then Create Workspace, as the operator does.
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('workspace-switcher-trigger'));
+    await userEvent.click(await canvas.findByRole('button', { name: /Create Workspace/ }));
+    const body = within(canvasElement.ownerDocument.body);
+    await expect(await body.findByRole('dialog', { name: 'New Workspace' })).toBeVisible();
   },
+};
+
+/**
+ * The popup with each row's counters (WSIX-AREQ1 to WSIX-AREQ3): agent-harbor's
+ * and platform's counts as the generator computed them from their files,
+ * "Open Source" still loading (a skeleton), and "Client Projects" with no
+ * counters, as for a workspace whose checkout the server does not host.
+ */
+export const WithIndexCounters: Story = {
+  args: {
+    workspaces: [agentHarborRepo, platformRepo, clientProjects, openSource],
+    currentWorkspace: agentHarborRepo,
+    onSwitch: workspace => console.log('Switch to:', workspace.name),
+    onCreate: () => console.log('Create workspace clicked'),
+    loadIndexSummary: workspace =>
+      workspace.id === openSource.id ? never() : standInIndexSummary(workspace.id),
+  },
+  decorators: [openOnMount],
+};
+
+/** Every row's counters loading: the skeletons hold the counters' place. */
+export const IndexCountersLoading: Story = {
+  args: {
+    workspaces: [agentHarborRepo, platformRepo, clientProjects],
+    currentWorkspace: agentHarborRepo,
+    loadIndexSummary: () => never(),
+  },
+  decorators: [openOnMount],
 };

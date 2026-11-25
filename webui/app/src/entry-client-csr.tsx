@@ -19,6 +19,13 @@ import 'solid-devtools';
 import { render } from 'solid-js/web';
 import { StartClient } from '@solidjs/start/client';
 
+import { applyWindowControls } from './lib/window-controls';
+
+// The OS window controls' safe area (the desktop app on every OS: the
+// controls overlay a corner of the window), before the first render, so the
+// top bars never lay out under them.
+applyWindowControls();
+
 // Initialize _$HY to prevent hydration errors
 // This tells SolidJS that we're in CSR mode with no hydration data
 if (typeof globalThis._$HY === 'undefined') {

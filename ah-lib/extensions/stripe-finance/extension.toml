@@ -89,21 +89,21 @@ shield_patterns = [
   "crm_contact_pii",
 ]
 read_only_tools = [
-  "stripe.balance.get",
-  "stripe.balance_transactions.list",
-  "stripe.customers.get",
-  "stripe.invoices.list",
-  "stripe.invoices.get",
-  "stripe.subscriptions.list",
-  "stripe.disputes.list",
-  "stripe.events.list",
-  "stripe.payouts.list",
-  "stripe.radar.early_fraud_warnings.list",
+  { tool = "stripe.balance.get", capability = "payments.read" },
+  { tool = "stripe.balance_transactions.list", capability = "payments.read" },
+  { tool = "stripe.customers.get", capability = "payments.read" },
+  { tool = "stripe.invoices.list", capability = "payments.read" },
+  { tool = "stripe.invoices.get", capability = "payments.read" },
+  { tool = "stripe.subscriptions.list", capability = "payments.read" },
+  { tool = "stripe.disputes.list", capability = "payments.read" },
+  { tool = "stripe.events.list", capability = "payments.read" },
+  { tool = "stripe.payouts.list", capability = "payments.read" },
+  { tool = "stripe.radar.early_fraud_warnings.list", capability = "payments.read" },
 ]
 write_gated_tools = [
-  { tool = "stripe.refunds.create", approval_category = "spend.approve", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" },
-  { tool = "stripe.credit_notes.create", approval_category = "spend.approve", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/credit-notes" },
-  { tool = "stripe.disputes.submit_evidence", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/disputes" },
+  { tool = "stripe.refunds.create", capability = "payments.refund", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" },
+  { tool = "stripe.credit_notes.create", capability = "billing.credit_note.issue", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/credit-notes" },
+  { tool = "stripe.disputes.submit_evidence", capability = "disputes.evidence.submit", artifact_dir = "departments/finance/outbox/disputes" },
 ]
 forbidden_tools = [
   "stripe.payouts.create",

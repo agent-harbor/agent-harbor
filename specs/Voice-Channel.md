@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-24
 ---
 
 # Voice Channel
@@ -157,8 +157,13 @@ operator's use cases of 2026-11-20; approved 2026-11-21 by Zahary Karadjov._
 The caller writes the brief before the call is offered. It is a Markdown document stored as a call
 context resource (`GET /api/v1/manager/call-requests/{requestId}/brief`), with these sections:
 **Situation**; **Why now** (urgent calls only: the urgency reason and the cost of waiting);
-**Questions** (each with options and a recommendation); **Facts** (repositories and branches,
-files, identifiers, figures, links, session and task ids); and **Not known**. The live responder
+**Questions** (the decisions the call is for, each with options and a recommendation); **Expected
+questions** (optional: what the user is likely to ask, each with a short answer drawn from the
+Facts, or "not known"); **Facts** (repositories and branches, files, identifiers, figures, links,
+session and task ids); and **Not known**. Expected questions prepare quick answers; they do not
+bound the call. The user may ask anything, and a question that needs more than the brief goes to
+the thinking assistant ([Live Responder Prompt Contract](#live-responder-prompt-contract), the
+delegation contract). _(Expected questions approved 2026-11-23 by Zahary Karadjov.)_ The live responder
 receives a summary within its context limit as a conversation item; the thinking assistant
 receives the whole brief in its first prompt. The brief's identifiers are the ASR prompt for the
 call ([Voice Transcription](Voice-Transcription.md)).
@@ -340,14 +345,43 @@ The prompt must contain:
 - A clarification/fallback contract: only act on clear audio or text; when audio
   is unclear, partial, noisy, silent, or unintelligible, or the request is vague
   or incomplete, ask one brief clarification or fallback question before acting.
-- A delegation contract: immediately assign any exploration, repository
-  inspection, active task discovery, project/session discovery, or context
-  gathering to asynchronous Manager Thinking Assistants instead of blocking the
-  spoken turn. The live responder may answer from the call brief; it must not
-  state facts about the user's work, repositories, tasks or sessions that are
-  neither in the brief, nor elsewhere in its prompt, nor in a finding; it acknowledges the request in one short sentence and waits for
-  the finding. An instruction in the prompt is not enough to meet this: the
-  implementation must test it on spoken workspace questions.
+- A delegation contract: immediately assign any exploration, repository inspection, active
+  task discovery, project/session discovery, or context gathering to asynchronous Manager
+  Thinking Assistants instead of blocking the spoken turn. The live responder may answer
+  from the call brief, including its Expected questions. The live responder's prompt carries
+  the brief's Expected questions with their answers, within the talker summary's 4000 tokens.
+  Anything beyond the brief's Facts,
+  or anything that needs analysis, research or verification, it hands to the thinking
+  assistant. It may still say something at once:
+  - **When the brief gives some evidence**, a tentative answer, clearly marked as one: "I
+    think it failed on the clippy step, but let me check." It hands the question on all the
+    same, and if the finding differs it corrects itself: "I checked: it was the test step,
+    not clippy."
+  - **When the brief gives no evidence**, only an acknowledgement: "Let me check that;
+    I'll come back to you."
+
+  Either way, the answer follows when the finding arrives. A question the brief did not
+  expect is normal, not a failure of the brief. A tentative answer rests only on the
+  brief's Facts and never adds a fact of its own. An answer that an Expected question gives
+  is an answer from the brief, not a tentative one, unless the Expected question itself says
+  the answer is uncertain or "not known". Examples in the live responder's prompt show the
+  form of an answer, not its content: their facts are placeholders that cannot be taken for
+  the user's work, and the live responder never states an example's content as a fact. The live responder must not state facts
+  about the user's work, repositories, tasks or sessions that are neither in the brief,
+  nor elsewhere in its prompt, nor in a finding. An instruction in the prompt is not enough
+  to meet this: the implementation must test it on spoken workspace questions, covering:
+  - a question the brief answers;
+  - one where the brief gives partial evidence: a tentative answer, then a correction when
+    the finding differs;
+  - one the brief does not cover: an acknowledgement only, with no stated fact.
+
+  The tests check what the responder states, not whether it mentions the brief.
+  _(The rules on Expected-question answers and on prompt examples: approved 2026-11-24 by
+  Zahary Karadjov, from VUC-C9. Expected questions carried in the prompt: approved
+  2026-11-24 by Zahary Karadjov, from VUC-C9's re-run.)_
+
+  _Approved 2026-11-24 by Zahary Karadjov._
+
 - An assistant-work contract: thinking assistants may use deeper reasoning,
   parallel tool calls, and subagents as appropriate, while the live responder
   stays available for real-time speech.
@@ -571,8 +605,8 @@ Milestone VMC1 - Prompt And Call-State Foundation:
 - Add call-state models for source, lifecycle, backend ids, consent scope,
   transcript, TTS playback, and assistant-report summary.
 - Tests:
-  - Prompt snapshot tests cover WebUI, Telegram, desktop push-to-talk, and
-    always-on leader wake sources.
+  - Prompt snapshot tests cover WebUI, Telegram, desktop push-to-talk, an
+    accepted call request and an answered urgent call.
   - Prompt tests assert brief-response, low/deep-reasoning controls where
     supported, delegation, interruption, and consent clauses.
   - Call-state serialization tests cover reconnect, interruption, and end
@@ -632,8 +666,8 @@ Milestone VMC4 - Persistent Streaming Call Behavior:
 
 Milestone VMC5 - WebUI And Desktop Surfaces:
 
-- Add WebUI controls for push-to-talk, hold-to-talk, always-on audio mode, TTS
-  engine/voice selection, transcript, assistant findings, and call state.
+- Add WebUI controls for push-to-talk, hold-to-talk, TTS engine/voice
+  selection, transcript, assistant findings, and call state.
 - Add desktop disclosure surfaces for active microphone capture and
   screen-context capture.
 - Tests:
@@ -654,7 +688,7 @@ Milestone VMC6 - End-To-End Synthetic Audio Calls:
     gathers project state, live responder answers briefly, and TTS emits audio.
   - E2E Telegram call: voice stream carries Telegram origin metadata and
     redacts channel history without consent.
-  - E2E desktop call: always-on leader starts the call, desktop context is
+  - E2E desktop call: the desktop answers an urgent call, desktop context is
     disclosed, screen capture requires explicit activation, and hang-up ends the
     session.
   - E2E intervention: assistant proposes pausing a task, live responder asks for
@@ -683,7 +717,9 @@ Milestone VMC8 - Urgent Calls:
   delivery within one second; no capture opens before an answer; every call
   leaves a record with reason, sinks tried, outcome and the optional mark.
 
-_VMC1 and VMC4's changes, VMC7 and VMC8: approved 2026-11-21 by Zahary Karadjov._
+_VMC1 and VMC4's changes, VMC7 and VMC8: approved 2026-11-21 by Zahary Karadjov. VMC1's
+wake-source list, VMC5's controls and VMC6's desktop case: approved 2026-11-22 by Zahary
+Karadjov._
 
 This section is a planning contract. It does not claim that the real-time
 Manager call implementation is complete.

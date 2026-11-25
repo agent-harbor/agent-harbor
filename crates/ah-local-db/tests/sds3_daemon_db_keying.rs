@@ -3,7 +3,7 @@
 
 //! SDS3 cutover step 4: the daemon keys `daemon.sqlite`
 //! (`specs/Encrypted-Chat-History-Database.md` § "Encrypting `daemon.sqlite`
-//! (SDS3)", decisions 3b and 3c).
+//! (SDS3)", decision 3b, and § "Who loads the daemon key", decision 3c').
 //!
 //! - The plaintext file is converted only when no other process has it open
 //!   ([`Database::open_daemon_database`]): while another process holds it the
@@ -13,14 +13,31 @@
 //! - An opener without the key fails clearly and changes nothing.
 //! - A key the daemon installed keys every open of that file in the process,
 //!   and a child the daemon starts is handed it through an inherited pipe.
+//! - A process the daemon did not start loads the key itself when it opens
+//!   the encrypted daemon database (plan step 1), once; a process marked as
+//!   sandboxed never calls the loader; a plaintext file opens without a load
+//!   and is never converted by a loaded key; a file that is not the daemon
+//!   database is never loaded for; a daemon database created while keying is
+//!   on is created encrypted.
 //!
 //! CRITICAL SAFETY: every database is an invented fixture in a temporary
-//! directory and every key a fixed test constant passed directly; no test
-//! reaches the OS credential store. The "other process" is this test binary
-//! started again (the `holder_process_entry` and `handoff_child_entry`
-//! functions, which do nothing unless their variable is set), so the lock and
-//! the descriptor inheritance are the real ones between two processes. No
-//! mocks.
+//! directory and every key a fixed test constant, passed directly or written
+//! to a test-owned injected key directory (`AH_TEST_INJECTED_KEYS_DIR`,
+//! decision 3a); no test reaches the OS credential store. The "other process"
+//! is this test binary started again (the `holder_process_entry`,
+//! `handoff_child_entry` and `self_load_child_entry` functions, which do
+//! nothing unless their variable is set), so the lock, the descriptor
+//! inheritance and the environment a process reads are the real ones between
+//! two processes.
+//!
+//! One test double, justified: the self-loading child installs a counting
+//! loader factory (`counting_loader`, through the production hook
+//! `install_daemon_database_key_loader`). It is a spy, not a stand-in: it
+//! returns the production loader (`daemon_database_key_loader`) unchanged and
+//! only counts how often the opener asked for it, which is the one fact
+//! ("the loader is never called") no other observation proves; a sandboxed
+//! process that does not call the loader and one whose loader fails look the
+//! same from outside.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
@@ -258,12 +275,16 @@ async fn an_opener_without_the_key_fails_clearly_and_changes_nothing() {
         .await
         .expect_err("no key, no open");
     assert!(
-        matches!(&error, Error::EncryptedWithoutKey { path: refused } if refused == &path),
+        matches!(&error, Error::EncryptedWithoutKey { path: refused, .. } if refused == &path),
         "a clear refusal naming the file: {error}"
     );
     assert!(
-        error.to_string().contains("only the Agent Harbor daemon opens it"),
+        error.to_string().contains("the daemon key could not be loaded"),
         "{error}"
+    );
+    assert!(
+        error.to_string().contains("not this process's daemon database"),
+        "a fixture elsewhere is never loaded for: {error}"
     );
     let error = open_sqlite_read_only(&path).await.expect_err("no key, no read");
     assert!(
@@ -451,4 +472,342 @@ fn hand_daemon_database_key_to_child(
         fd.to_string(),
     );
     Ok(Some(reader))
+}
+
+// ---------------------------------------------------------------------------
+// Decision 3c': a process the daemon did not start loads the key itself.
+// ---------------------------------------------------------------------------
+
+const SELF_LOAD_ENV: &str = "AH_TEST_SDS3_SELF_LOAD_DATABASE";
+
+/// How often the child's openers asked for a daemon-key loader.
+static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The spy factory (see the module header): the production loader, counted.
+fn counting_loader(database: &Path) -> ah_local_db::ChatHistoryMasterKeyLoader {
+    LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ah_local_db::history::migration::daemon_database_key_loader(
+        ah_local_db::ChatHistoryKeyStorage::OsStore,
+        database,
+    )
+}
+
+/// The self-loading child: does nothing unless [`SELF_LOAD_ENV`] is set.
+/// Opens the file twice (read-write, then read-only) as an ordinary opener
+/// does, and reports what happened and how often the loader was asked for.
+#[tokio::test]
+async fn self_load_child_entry() {
+    let Some(path) = std::env::var_os(SELF_LOAD_ENV) else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    ah_local_db::daemon_db_key::install_daemon_database_key_loader(counting_loader);
+    let mut report = Vec::new();
+    match Database::open_sqlite_path(&path, &PoolConfig::default()).await {
+        Ok(db) => {
+            write_sentinel(&db).await;
+            report.push(format!("SENTINEL={}", read_sentinel(db.pool()).await));
+            db.close().await;
+            let reader = open_sqlite_read_only(&path).await.expect("the read-only open");
+            report.push(format!("READ_ONLY={}", read_sentinel(&reader).await));
+            reader.close().await;
+            report.push("RESULT=opened".to_string());
+        }
+        Err(Error::EncryptedWithoutKey { reason, .. }) => {
+            report.push("RESULT=encrypted-without-key".to_string());
+            report.push(format!("REASON={reason}"));
+        }
+        Err(other) => report.push(format!("RESULT=error {other}")),
+    }
+    report.push(format!(
+        "LOADS={}",
+        LOADS.load(std::sync::atomic::Ordering::SeqCst)
+    ));
+    let mut out = std::io::stdout().lock();
+    for line in report {
+        writeln!(out, "{line}").expect("write to the parent");
+    }
+}
+
+/// An injected key directory holding the daemon key [`DAEMON_KEY`], as a
+/// test harness provides it (decision 3a).
+#[cfg(unix)]
+fn injected_keys_with_daemon_key(dir: &Path) -> PathBuf {
+    let keys = dir.join("injected-keys");
+    std::fs::create_dir_all(&keys).expect("create the injected key directory");
+    let file = keys.join(ah_local_db::chat_history_keys::injected_key_file_name(
+        ah_local_db::history::migration::DAEMON_DB_KEYCHAIN_SERVICE,
+        ah_local_db::history::migration::DAEMON_DB_KEYCHAIN_ACCOUNT,
+    ));
+    ah_local_db::secret_file::create_secret_file(&file, &DAEMON_KEY)
+        .expect("write the injected daemon key");
+    keys
+}
+
+/// An encrypted daemon database under [`DAEMON_KEY`], with the sentinel.
+#[cfg(unix)]
+async fn encrypted_fixture(dir: &Path) -> PathBuf {
+    let path = plaintext_fixture(dir).await;
+    let (db, keying) = Database::open_daemon_database(&path, &PoolConfig::default(), key())
+        .await
+        .expect("convert");
+    assert_eq!(keying, DaemonDatabaseKeying::Keyed);
+    db.close().await;
+    path
+}
+
+/// What the self-loading child reported.
+#[cfg(unix)]
+struct ChildReport {
+    lines: Vec<String>,
+    raw: String,
+}
+
+#[cfg(unix)]
+impl ChildReport {
+    fn value(&self, name: &str) -> Option<&str> {
+        let prefix = format!("{name}=");
+        self.lines.iter().find_map(|line| {
+            // libtest prints `test self_load_child_entry ... ` before the
+            // test's own first line.
+            line.split_once(prefix.as_str()).map(|(_, value)| value)
+        })
+    }
+}
+
+/// Run the self-loading child on `database`, as a process the daemon did not
+/// start: no handed key, the test hook switching keying on, keys injected
+/// from `keys` (or none), `daemon_database` as its own daemon database
+/// (`AH_DAEMON_DB_PATH`), and `sandbox_marker` when given.
+#[cfg(unix)]
+fn run_self_load_child(
+    database: &Path,
+    daemon_database: &Path,
+    keys: Option<&Path>,
+    sandbox_marker: Option<(&str, &str)>,
+) -> ChildReport {
+    let mut child = this_binary("self_load_child_entry");
+    child
+        .env(SELF_LOAD_ENV, database)
+        .env("AH_DAEMON_DB_PATH", daemon_database)
+        .env(ah_local_db::daemon_db_key::TEST_DAEMON_DB_KEYING_ENV, "1")
+        .env_remove(DAEMON_DB_KEY_FD_ENV)
+        .env_remove(ah_local_db::daemon_db_key::AGENT_SANDBOX_ENV)
+        .env_remove("container")
+        .env_remove(ah_local_db::TEST_ISOLATED_OS_STORE_ENV);
+    match keys {
+        Some(keys) => child.env(ah_local_db::TEST_INJECTED_KEYS_DIR_ENV, keys),
+        None => child.env_remove(ah_local_db::TEST_INJECTED_KEYS_DIR_ENV),
+    };
+    if let Some((name, value)) = sandbox_marker {
+        child.env(name, value);
+    }
+    let output = child.reliable_output().expect("run the self-loading child");
+    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "the child failed: {raw}");
+    assert!(
+        !raw.contains(&hex::encode(DAEMON_KEY)),
+        "the key is not printed"
+    );
+    ChildReport {
+        lines: raw.lines().map(str::to_string).collect(),
+        raw,
+    }
+}
+
+/// Plan step 1: a process the daemon did not start, handed nothing, opens
+/// the encrypted daemon database by loading the daemon key itself through
+/// the daemon's loader (here from the injected key directory), once for
+/// both of its opens, and its writes stay encrypted.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_process_the_daemon_did_not_start_loads_the_key_itself() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = encrypted_fixture(dir.path()).await;
+    let keys = injected_keys_with_daemon_key(dir.path());
+
+    let report = run_self_load_child(&path, &path, Some(&keys), None);
+    assert_eq!(report.value("RESULT"), Some("opened"), "{}", report.raw);
+    assert_eq!(report.value("SENTINEL"), Some(SENTINEL), "{}", report.raw);
+    assert_eq!(report.value("READ_ONLY"), Some(SENTINEL), "{}", report.raw);
+    assert_eq!(
+        report.value("LOADS"),
+        Some("1"),
+        "one load serves every open: {}",
+        report.raw
+    );
+    assert!(
+        !sqlite_file_is_plaintext(&path).expect("header"),
+        "still encrypted"
+    );
+    assert!(
+        !on_disk(&path, SENTINEL),
+        "the child's writes are encrypted"
+    );
+
+    // Without a key to load, the same process is refused, naming why.
+    let empty = dir.path().join("no-keys");
+    std::fs::create_dir_all(&empty).expect("an empty key directory");
+    let report = run_self_load_child(&path, &path, Some(&empty), None);
+    assert_eq!(
+        report.value("RESULT"),
+        Some("encrypted-without-key"),
+        "{}",
+        report.raw
+    );
+    assert_eq!(report.value("LOADS"), Some("1"), "{}", report.raw);
+    assert!(
+        std::fs::read_dir(&empty).expect("list").next().is_none(),
+        "a refused load creates no key"
+    );
+}
+
+/// Plan step 1: a process marked as running in an agent's sandbox, by either
+/// marker, never calls the loader, even with a key it could load, and gets
+/// `EncryptedWithoutKey`; the file is unchanged.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sandboxed_process_never_calls_the_loader() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = encrypted_fixture(dir.path()).await;
+    let keys = injected_keys_with_daemon_key(dir.path());
+    let before = std::fs::read(&path).expect("read the keyed file");
+
+    for marker in [
+        (ah_local_db::daemon_db_key::AGENT_SANDBOX_ENV, "1"),
+        ("container", "agent-harbor-sandbox"),
+    ] {
+        let report = run_self_load_child(&path, &path, Some(&keys), Some(marker));
+        assert_eq!(
+            report.value("RESULT"),
+            Some("encrypted-without-key"),
+            "{marker:?}: {}",
+            report.raw
+        );
+        assert_eq!(
+            report.value("LOADS"),
+            Some("0"),
+            "{marker:?}: the loader is never called: {}",
+            report.raw
+        );
+        assert!(
+            report.value("REASON").is_some_and(|reason| reason.contains("sandbox")),
+            "{marker:?}: {}",
+            report.raw
+        );
+    }
+    assert_eq!(
+        std::fs::read(&path).expect("read again"),
+        before,
+        "nothing changed"
+    );
+}
+
+/// Plan step 1: a plaintext daemon database (not yet converted) opens
+/// without a key and without a load, with keying on, and stays plaintext:
+/// only the daemon converts.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plaintext_daemon_database_opens_without_a_key_load() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = plaintext_fixture(dir.path()).await;
+    let keys = injected_keys_with_daemon_key(dir.path());
+
+    let report = run_self_load_child(&path, &path, Some(&keys), None);
+    assert_eq!(report.value("RESULT"), Some("opened"), "{}", report.raw);
+    assert_eq!(report.value("SENTINEL"), Some(SENTINEL), "{}", report.raw);
+    assert_eq!(report.value("LOADS"), Some("0"), "no load: {}", report.raw);
+    assert!(
+        sqlite_file_is_plaintext(&path).expect("header"),
+        "not converted"
+    );
+}
+
+/// An encrypted file that is not this process's daemon database is refused
+/// without a keystore call, whatever its name: loading for it would reach
+/// for the user's real daemon key.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_is_not_the_daemon_database_is_never_loaded_for() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = encrypted_fixture(dir.path()).await;
+    let keys = injected_keys_with_daemon_key(dir.path());
+    let elsewhere = dir.path().join("elsewhere").join("daemon.sqlite");
+
+    let report = run_self_load_child(&path, &elsewhere, Some(&keys), None);
+    assert_eq!(
+        report.value("RESULT"),
+        Some("encrypted-without-key"),
+        "{}",
+        report.raw
+    );
+    assert_eq!(report.value("LOADS"), Some("0"), "{}", report.raw);
+}
+
+/// A daemon database a process creates while keying is on is created
+/// encrypted under the loaded daemon key, which the daemon then opens it with.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_daemon_database_created_while_keying_is_on_is_encrypted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("daemon.sqlite");
+    let keys = injected_keys_with_daemon_key(dir.path());
+
+    let report = run_self_load_child(&path, &path, Some(&keys), None);
+    assert_eq!(report.value("RESULT"), Some("opened"), "{}", report.raw);
+    assert_eq!(report.value("LOADS"), Some("1"), "{}", report.raw);
+    assert!(
+        !sqlite_file_is_plaintext(&path).expect("header"),
+        "created encrypted"
+    );
+    assert!(!on_disk(&path, SENTINEL), "no plaintext row");
+    let db = Database::open_sqlite_path_keyed(&path, &PoolConfig::default(), key())
+        .await
+        .expect("the daemon key opens it");
+    assert_eq!(read_sentinel(db.pool()).await, SENTINEL);
+    db.close().await;
+}
+
+/// A key installed for a file that is plaintext (not yet converted) is not
+/// used, so it never converts the file: only the daemon's explicit keyed
+/// open does.
+#[tokio::test]
+async fn an_installed_key_never_converts_a_plaintext_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = plaintext_fixture(dir.path()).await;
+    install_daemon_database_key(&path, key());
+    let db = Database::open_sqlite_path(&path, &PoolConfig::default())
+        .await
+        .expect("an ordinary open");
+    assert_eq!(read_sentinel(db.pool()).await, SENTINEL);
+    db.close().await;
+    let reader = open_sqlite_read_only(&path).await.expect("a read-only open");
+    assert_eq!(read_sentinel(&reader).await, SENTINEL);
+    reader.close().await;
+    forget_daemon_database_key(&path);
+    assert!(
+        sqlite_file_is_plaintext(&path).expect("header"),
+        "still plaintext"
+    );
+}
+
+/// The sandbox marker: either variable marks the process; an empty or `0`
+/// value of the dedicated variable does not, nor does another container's.
+#[test]
+fn the_sandbox_markers_are_recognized() {
+    use ah_local_db::daemon_db_key::{AGENT_SANDBOX_ENV, runs_in_agent_sandbox_in};
+    let with = |pairs: &'static [(&'static str, &'static str)]| {
+        move |name: &str| {
+            pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).into())
+        }
+    };
+    assert!(runs_in_agent_sandbox_in(with(&[(AGENT_SANDBOX_ENV, "1")])));
+    assert!(runs_in_agent_sandbox_in(with(&[(
+        "container",
+        "agent-harbor-sandbox"
+    )])));
+    assert!(!runs_in_agent_sandbox_in(with(&[])));
+    assert!(!runs_in_agent_sandbox_in(with(&[(AGENT_SANDBOX_ENV, "")])));
+    assert!(!runs_in_agent_sandbox_in(with(&[(AGENT_SANDBOX_ENV, "0")])));
+    assert!(!runs_in_agent_sandbox_in(with(&[("container", "podman")])));
 }

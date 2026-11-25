@@ -1,0 +1,45 @@
+#+TITLE: The agent-harbor package hard-depends on chromium, which on Ubuntu 24.04 is the snap transitional package
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor @ 4082e5b75c7 (origin/agents), =packaging/nfpm/agent-harbor.yaml=; the live =apt.agent-harbor.com= v0.6.17 =agent-harbor= (=Depends:= lists =chromium=); =ubuntu:24.04= and =debian:12= containers, 2026-11-21
+  :area: =packaging/nfpm/agent-harbor.yaml= (=depends:=); =specs/Packaging.md= § System Dependencies
+  :fix: BPP-M2p (=milestones/2026-11-02-Background-Process-Packaging.milestones.org=)
+  :END:
+
+* Observed
+
+  The nFPM =agent-harbor= package declares =chromium= as a hard dependency
+  in every format (=depends:=, "Browser-use hard dependency"). On Ubuntu
+  24.04 (noble) the name =chromium= resolves to =chromium-browser=, the snap
+  transitional package: =apt-get install --no-install-recommends -o
+  APT::Get::Assume-No=true chromium= in =ubuntu:24.04= lists
+  =chromium-browser=, =snapd= and =systemd= (about 130 MB), and its
+  =postinst= installs the Chromium snap. In a container, or on any host
+  without a running =snapd=, that step cannot succeed (inferred from the
+  package's maintainer script; not run). On Debian 12 the same name pulls
+  738 MB in 174 packages.
+
+  Agent Harbor's default browser is the bundled Electron app; a system
+  Chromium is driven only with =--browser chromium= and by interactive login
+  surfaces (=crates/ah-cli/src/browser_engine.rs=,
+  =crates/ah-cli/src/login_acquisition/mod.rs=). So the hard dependency
+  forces a snap onto every Ubuntu 24.04 host for an opt-in path.
+
+* Expected
+
+  =specs/Packaging.md= § System Dependencies (approved by Zahary Karadjov,
+  2026-11-21, bpp-answers-2026-11-21d.md): =chromium= is a soft dependency
+  (=Recommends:= in the =.deb= and =.rpm=; hard only on Arch, where nFPM
+  writes no optdepends), so =apt-get install --no-install-recommends
+  agent-harbor= installs no snap.
+
+* Related
+
+  - BPP-M2p moves =chromium= to =recommends:=
+    (=tests/nfpm_package_relations_test.py=,
+    =test_the_desktop_stack_is_soft_except_on_arch=). With recommends on, APT
+    still installs the snap transitional package on Ubuntu 24.04; whether to
+    recommend =chromium= there at all is not decided.

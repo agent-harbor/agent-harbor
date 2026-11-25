@@ -1,0 +1,86 @@
+#+TITLE: The hub's SDS3 cutover copied the history but never dropped 41 GB of legacy tables from daemon.sqlite
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: the fleet hub on macbook-2012 (=agent-harbor-fleet-server=, pin 24 / 24.1, based on d46e96568b); cutover first ran 2026-11-19 23:45–23:52 EET
+  :area: =crates/ah-local-db/src/history/open.rs= (=open_history_backend=, =migrate_on_first_open=), =crates/ah-local-db/src/history/migration.rs= (=drop_legacy_history_tables=)
+  :END:
+
+* Observed
+
+  The hub's =daemon.sqlite= is 43.9 GB. These sizes were measured with =dbstat= on a
+  read-only copy (the hub's own backup =db-backups/daemon-20261121T012015Z.sqlite=).
+  The page size is 4096, there are 10,712,539 pages, and the freelist is 0:
+
+  | object                                | MB     | rows        |
+  |---------------------------------------+--------+-------------|
+  | =idx_chat_blind_index_org_token=      | 13 798 |             |
+  | =chat_blind_index=                    | 12 263 | 125 205 251 |
+  | =sqlite_autoindex_chat_blind_index_1= |  8 773 |             |
+  | =idx_chat_blind_index_session=        |  6 134 |             |
+  | =chat_sessions=                       |    763 |       7 649 |
+  | everything else                       | < 20 each |          |
+
+  So about 41 GB of the 44 GB is the SDS8 session blind index and its indexes. On
+  2026-11-22 17:24Z, the live database still had 7,650 rows in =chat_sessions=.
+
+  The cutover did run:
+  - =daemon.sqlite.pre-sds3.bak= (43.8 GB) and =history.sqlite.migrate.lock= were
+    written on 2026-11-19 at 23:45–23:52 EET.
+  - =history.sqlite= exists. It was 11 GB on 2026-11-21 and is 27 GB on 2026-11-22.
+
+  The legacy tables were never dropped. =drop_legacy_history_tables= drops
+  =chat_blind_index= first, and that table is still full.
+
+  The hub logs to =~/.local/share/agent-harbor/acp-access-point.log=. That log
+  rotates after about 6 hours, and the journal gets only stdout. So the warning the
+  failed drop logs at each open ("the migrated tables of daemon.sqlite were not
+  dropped; the next open tries again") could not be found. In the 6 hours the log
+  covers, there is no "chat history:" line at all.
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md= § "Page-level encryption of the
+  history database (SDS2, SDS3)", item "The cutover (SDS3 step 3)": the
+  first open "backs =daemon.sqlite= up (=*.pre-sds3.bak=, once), copies (idempotent,
+  paged), and drops the legacy history tables and vacuums only after a completed
+  copy. A failed drop is logged and retried at the next open." After the cutover,
+  =daemon.sqlite= should be about 3 GB.
+
+* Why it matters
+
+  - Every backup of the hub database copies the 41 GB. Before infra #2438, the
+    pre-start backup held each hub restart back for about 9 minutes.
+    =/var/lib/agent-harbor-hub= holds three such backups plus the =pre-sds3.bak=,
+    about 175 GB in all.
+  - =has_legacy_history= stays true while =chat_sessions= has rows. Each
+    =open_history_backend= call therefore runs =migrate_on_first_open= again. The
+    session-index store opens once per process, but each chat-history route opens
+    it again. Each such call takes the migration flock, runs an idempotent copy of
+    every conversation and tries a =DROP TABLE= on 41 GB, which holds the SQLite
+    write lock for its whole duration, inside the serving process. Whether this
+    adds to the hub's pool stalls is unknown.
+
+* Not yet known
+
+  - Why the drop fails: a =SQLITE_BUSY= against the serving pool's writers, the
+    =VACUUM= (which needs temporary space about the size of the database), or
+    something else. The warning must be captured on the next hub start, before the
+    log rotates.
+  - Why =history.sqlite= grew from 11 to 27 GB in a day: normal index writes, or
+    repeated copies.
+
+* What would settle it
+
+  1. Capture the hub log from the first minutes after a start, and look for the
+     "were not dropped" warning and its error.
+  2. Reproduce on a copy of a large =daemon.sqlite= with the pool under load.
+  3. Make the drop (and the =VACUUM=) succeed, or run it as an offline step, and
+     test that a completed cutover leaves =daemon.sqlite= without the legacy tables.
+
+* Related
+
+  - The hub-launch investigation: =~/ah/hub-leak.md= (operator notes, not in the repo).
+  - infra #2438: the online hub backup.

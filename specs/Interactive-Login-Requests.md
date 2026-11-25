@@ -126,7 +126,8 @@ The feedback request record and REST resource are the template for the
 The WebUI already renders parked work as **Input-Required inbox** entries: the
 "AGENT QUESTION" blocked-bucket card and the Input-Required Modal
 ([WebUI-PRD](WebUI-PRD.md) §Input Required Modal / §Blocking Question Activity
-Card), backed by `FeedbackInbox.tsx`, routed through
+Card), backed by the inbox (`InboxContext`, the status bar's
+`InboxNavigation`; the older `FeedbackInbox.tsx` was removed), routed through
 [Notification-Routing](Notification-Routing.md)'s `webui_inbox` sink and its
 inbox state machine. The static feedback `content_dir` iframe is the direct
 precedent for embedding provider-supplied UI inside a card. A `LoginRequest`
@@ -490,9 +491,11 @@ cases of it.
 ### APR-AREQ1: An irreversible outward step needs a capability or a person's approval `[status:approved]`
 
 Before an agent takes a step whose effect outside Agent Harbor cannot be
-undone, Agent Harbor checks whether the session holds the capability for it
-(APR-AREQ4). If it does not, the agent raises an **approval request** and waits
-for the decision. Such steps include solving a site's captcha through a solver
+undone, Agent Harbor resolves the step's capability under the workspace policy
+and the session's grants (APR-AREQ4, APR-AREQ7 to APR-AREQ9). If the policy
+denies the step, it is refused. If neither the policy nor a grant lets the
+session take it alone, the agent raises an **approval request** and waits for
+the decision. Such steps include solving a site's captcha through a solver
 service, sending a message to a counterparty, accepting an offer, committing to
 a seller, accepting a hosting provider's server-transfer token, signing, and
 making a payment. The request shows exactly what will happen: the message and
@@ -532,32 +535,39 @@ each covering one kind of step of APR-AREQ1 (for example: solve captchas,
 message approved counterparties, message new counterparties, accept offers,
 accept transfer tokens, make payments). A grant carries its limits: amount
 caps per step and per period, counterparties or payees, sites, message
-templates, and an expiry. Nothing is granted by default. Two layers decide
-what a session holds: a workspace policy sets the ceiling and the defaults for
-its sessions, and each session can be narrowed, or raised up to the ceiling,
+templates, and an expiry. Nothing is granted to a session by default, and the
+default policy preset (APR-AREQ8) leaves every step of APR-AREQ1 waiting for a
+person. Two layers decide what a session holds: a workspace policy sets the
+effect of each capability (APR-AREQ7), the ceiling and the defaults for its
+sessions, and each session can be narrowed, or raised up to the ceiling,
 when it is launched or later, usually by naming a capability profile the
 operator defined (for example a procurement profile). A grant limited to
 message templates covers only messages Agent Harbor renders itself from an
 approved template and the field values the agent supplies; text the agent
 writes, even if it names a template, is not covered. Organization policy can
-cap what may be granted at all ([Organizational-Context](Organizational-Context.md)).
+cap what may be granted, or made unattended, at all
+([Organizational-Context](Organizational-Context.md), APR-AREQ9).
 Grants are listed where the person can revoke them, and each use is audited.
 
-A granted step is announced in the inbox and waits a cancel window before it
-happens; the person can cancel it there. The window is configurable per
-capability. A window of `0` is a valid setting, never the default: the step
-happens at once and is not announced in the inbox (it is still audited).
+A step a grant or the policy settles is announced in the inbox and waits a
+cancel window before it happens; the person can cancel it there. The window is
+configurable per capability. A window of `0` is a valid setting: the step
+happens at once and is not announced in the inbox (it is still audited). It is
+never the default for a capability that changes or sends something outside
+Agent Harbor; it is the default for a capability of class `read` or `local`
+(APR-AREQ9).
 
 ☐ _Proposed, approval pending (2026-11-16, Department SaaS Connectors decisions
-P and O):_ the list of capabilities also holds the connector capabilities of
+P and O; revised 2026-11-24 to APR-AREQ7 to APR-AREQ9):_ the list of
+capabilities also holds the connector capabilities of
 [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)
-(`cms.draft.create`, `contracts.send`, …), each with a bundle (the category a
-person needs) and a class. A session can be granted only a connector
-capability of class `draft`, and the policies and grant requests refuse the
-others. When such a grant covers a held connector call, the call is settled by
-the grant: it is announced, waits the cancel window and is audited as a use of
-the grant. Granting a capability, and approving a request whose step needs one,
-requires a person who holds the capability
+(`ledger.read`, `cms.draft.create`, `contracts.send`, …), each with a bundle
+(the category a person needs) and a class. A session can be granted a connector
+capability of any class, within the organization cap and the workspace ceiling
+(APR-AREQ9 item 4). When such a grant covers a held connector call, the call is
+settled by the grant: it is announced, waits the cancel window and is audited
+as a use of the grant. Granting a capability, and approving a request whose
+step needs one, requires a person who holds the capability
 ([Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed)),
 directly, through a grant bundle or through its category, rather than only
 the category.
@@ -588,6 +598,368 @@ the person's is at hand, the confirmation is a WebAuthn passkey assertion with
 user verification (Touch ID, Face ID, Windows Hello or the authenticator's PIN),
 bound to the request (operator, 2026-11-17). Until a deployment meets this
 requirement, the payment capability (APR-AREQ5) cannot be granted there.
+
+### APR-AREQ7: Every capability has an effect, set by the workspace admin `[status:approved]`
+
+Decided by the operator on 2026-11-24, after the operator's directive of
+2026-11-23: "We need to model everything as granular privileges/capabilities
+and the user operator (the workspace admin) can configure the system in any
+possible way, from everything requiring approval, to everything running fully
+unattended. This applies to any SaaS connector, not just QuickBooks." APR-AREQ7
+to APR-AREQ11 add a **policy layer** to the grants of APR-AREQ4; APR-AREQ1 and
+APR-AREQ4 were amended with them the same day.
+
+**Capabilities.** Every step an agent or a trigger can ask Agent Harbor to take
+outside it, whether it runs alone or waits for a person, has exactly one
+capability from one closed registry that Agent Harbor owns. The registry holds
+the step capabilities of APR-AREQ4 and the connector capabilities of
+[Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls),
+which that document lists, with their tools and trigger operations. Each entry
+has a name, a **family** (the first segment of a dotted name; the step
+capabilities form the family `step`), a **class**, a built-in bundle (one of
+`publication.approve`, `spend.approve` and `legal.approve`, as in
+[Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed)),
+an optional capability it refines, a default cancel window, and the limit
+fields that can apply to it (APR-AREQ9).
+
+The classes, from least to most consequential:
+
+| Class     | The step                                                                       |
+| --------- | ------------------------------------------------------------------------------ |
+| `read`    | reads an outside system's data into Agent Harbor and changes nothing there     |
+| `local`   | is computed inside Agent Harbor from its arguments and sends nothing out       |
+| `draft`   | creates something unpublished outside, which commits nothing                   |
+| `record`  | changes something outside that only the organization sees                      |
+| `outward` | reaches someone outside the organization (a message, a post, a solver service) |
+| `spend`   | commits money (an offer, a transfer, a payment)                                |
+| `binding` | binds the organization to a third party (a signature)                          |
+
+The step capabilities of APR-AREQ4 have these classes: `solve_captcha`,
+`message_approved` and `message_new` are `outward`; `accept_offer`,
+`accept_transfer_token` and `pay` are `spend`; `sign` is `binding`.
+
+A message step is `message_approved` when its counterparty is approved, and
+`message_new` otherwise. As
+[Communication-Channels.md EML-AREQ2](Communication-Channels.md) puts it, the
+first message to a counterparty the person has not approved waits on an
+approval request; so a counterparty is approved when a person approved it:
+(i) a person approved a message to that address (the thread it started is
+bound), or (ii) the address is on the `counterparties` limit of a grant or of a
+policy entry, which a person set. A message the policy or a grant settled on
+its own does not make its address approved; only a person does (manager,
+2026-11-24, settled from EML-AREQ2).
+
+**Operations.** The policy resolves an **operation**: the capability of the
+step plus the attributes Agent Harbor knows about it. Today the only attribute
+is the **tier** of a connector tool, which says where the call runs. One
+capability can cover tools in different tiers (one connector's reads run in the
+session, another connector's reads of the same kind only through the executor),
+so the tier must take part in the resolution. Department-SaaS-Connectors.md
+defines the tier values and the tier of each connector operation. A step
+capability of APR-AREQ4 has no attributes.
+
+**Effects.** The workspace policy gives each operation one of three effects:
+
+- `unattended`: the step is taken without a person, within the entry's limits
+  (APR-AREQ9);
+- `approval`: the step waits for a person, as APR-AREQ1 describes, unless a
+  session grant covers it (APR-AREQ4);
+- `denied`: the step is refused. No request is raised, and no grant or person
+  can let it through. Only a change of the policy can.
+
+**Contexts.** An effect is set for two contexts, separately or together:
+`session`, a step an agent session asks for (whatever started the session), and
+`trigger`, an operation the server performs itself for a trigger with no session
+(defined for connectors in Department-SaaS-Connectors.md: a webhook's dispatch
+and one poll's read). A session that a trigger starts makes its own steps in the
+`session` context. In the `trigger` context no agent chooses the step or its
+arguments, so its risk differs. A `trigger` value is accepted on every key and
+has no effect on capabilities that have no trigger operation.
+
+**Keys.** An entry of the policy is keyed by one of:
+
+| Key                 | Matches                                                       |
+| ------------------- | ------------------------------------------------------------- |
+| `<capability>`      | every operation of that capability                            |
+| `family:<family>`   | every operation of a capability of that family                |
+| `class:<class>`     | every operation of a capability of that class                 |
+| `bundle:<category>` | every operation of a capability of that built-in bundle       |
+| `tier:<tier>`       | every operation whose tier is `<tier>` (connector tools only) |
+| `*`                 | every operation                                               |
+
+`family:`, `class:`, `bundle:` and `tier:` are the **shorthand** keys. A new
+operation attribute would need a change of this requirement, not only of a
+connector manifest. An organization bundle (`[[org.bundles]]`) is not a key,
+because one capability can be in several of them.
+
+An entry's value is one effect for both contexts, or the effect for each
+context. It may also carry `limits` (the limits of a grant:
+`CapabilityLimits`, amounts in minor units of a named currency, as APR-AREQ4
+grants have) and a `cancelWindowSeconds`.
+
+**Precedence.** For an operation O of capability C in context X, the workspace
+effect is the first of:
+
+1. the entry keyed by C, if it sets X;
+2. the strictest of the shorthand entries that match O and set X (a `tier:`
+   entry ranks with the `family:`, `class:` and `bundle:` entries, not above
+   or below them);
+3. the `*` entry, if it sets X;
+4. the effect the preset (APR-AREQ8) gives O in X, found by rules 1 to 3 over
+   the preset's own entries;
+5. `approval`.
+
+`denied` is stricter than `approval`, which is stricter than `unattended`. When
+two shorthands disagree, the safer one wins, and an admin who means otherwise
+writes the entry for the capability, which always wins over every shorthand,
+`tier:` included. So two operations of one capability can have two effects only
+through shorthands or the preset; an entry for the capability gives all its
+operations the same effect. An operation of a capability R that refines P, when
+R has no entry of its own, takes the stricter of its own effect by rules 2 to 5
+and the effect of the same operation (same tier) under P, so a refinement can
+only make a step stricter.
+
+**Reserved decisions.** Some decisions are not capabilities, and no policy makes
+them unattended: deciding a request (APR-AREQ6), changing a policy or granting a
+capability (APR-AREQ10), and the site-pack trust gates of
+[Extensions.md SITE-AREQ2 and SITE-AREQ3](Extensions.md) (running a pack version
+that is not signed, promoting it, publishing it).
+
+### APR-AREQ8: Presets span the range, and the default keeps today's behaviour `[status:approved]`
+
+A workspace policy names one **preset** and adds entries to it. Agent Harbor
+owns the presets. Each is a fixed set of entries, resolved by the precedence of
+APR-AREQ7 below the admin's own entries, and applies to both contexts:
+
+| Preset                | Entries                                                          | In words                                                                                                                                                              |
+| --------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `approve-all`         | `*` = `approval`                                                 | Every step waits for a person: every read, draft, message, payment, poll and webhook dispatch                                                                         |
+| `standard`            | `tier:read_only` = `unattended`; `tier:write_gated` = `approval` | What Agent Harbor did before the policy layer                                                                                                                         |
+| `unattended-reads`    | `class:read` and `class:local` = `unattended`; `*` = `approval`  | Every read runs alone; every change outside waits                                                                                                                     |
+| `unattended-drafts`   | as `unattended-reads`, plus `class:draft` = `unattended`         | Also unpublished drafts                                                                                                                                               |
+| `unattended-internal` | as `unattended-drafts`, plus `class:record` = `unattended`       | Also changes only the organization sees                                                                                                                               |
+| `unattended-all`      | `*` = `unattended`                                               | Fully unattended: every step runs without a person, including messages, offers, payments and signatures; each change outside is announced and waits its cancel window |
+
+Each preset leaves unattended everything the one before it does. The
+organization cap (APR-AREQ9) bounds every preset, and an admin can make any
+capability stricter or looser than its preset with an entry.
+
+`standard` reproduces what Agent Harbor does today. Its entries are
+`tier:read_only` = `unattended` and `tier:write_gated` = `approval`, and
+everything else falls to `approval`: every step capability of APR-AREQ4 waits
+for a person unless a session grant covers it, a connector tool in the read
+tier runs alone, and a write-gated connector tool (including the reads of a
+connector whose reads are write-gated) is held. Which operations are in which
+tier (a webhook dispatch counts as `read_only`, a poll takes its tool's tier)
+is Department-SaaS-Connectors.md's. That document also keeps the invariant the
+presets rely on to nest: every operation in the read tier has a capability of
+class `read` or `local`, and every trigger operation one of class `read`. A
+new workspace, and every existing one, starts with `standard` and no entries,
+so the policy layer changes nothing that runs until an admin changes a
+policy.
+
+### APR-AREQ9: How the policy composes with the other layers, and what it records `[status:approved]`
+
+**Order.** For every step, Agent Harbor resolves, in this order:
+
+1. **Refusals no policy changes.** A connector tool that is forbidden or not
+   classified is refused (Department-SaaS-Connectors.md), with no lookup.
+2. **The organization cap.** The organization policy of APR-AREQ4, and the cap
+   that the trusted layers of the workspace's org configuration (tenant, team,
+   user) set in `[org.capability_policy.cap]`, give per key the loosest
+   effect a workspace may set, and optionally bounds on `limits` and a minimum cancel window. A cap takes the same keys,
+   `tier:` included, and resolves by the same precedence, without a preset; an
+   operation no cap entry matches is not capped. When both caps match, the stricter applies. This is how an
+   organization keeps a hard rule, such as "every signature needs a person"
+   (`sign` = `approval`), for all its workspaces.
+3. **The workspace effect** (APR-AREQ7), made no looser than the cap.
+4. **Session grants** (APR-AREQ4), in the `session` context only. The
+   workspace ceiling keeps its meaning, what one session may be granted beyond
+   the workspace effect, and the workspace defaults and profiles keep theirs:
+   - under `approval`, a grant in force that covers the step settles it, as
+     today;
+   - under `unattended`, a `deny` spec of the session (APR-AREQ4's narrowing)
+     makes the step `approval` for that session, so a session can be launched
+     stricter than its workspace;
+   - under `denied`, no grant raises the step.
+     The organization cap and the workspace ceiling, not a capability's class,
+     limit what may be granted; this replaces the class restriction of the
+     2026-11-16 paragraph in APR-AREQ4.
+5. **Limits.** An `unattended` entry with `limits` covers a step only within
+   them: the caps per step and per period, the counterparties or payees, the
+   sites and the templates, exactly as a grant's limits cover a step. A period
+   cap counts the uses recorded on the entry, across all the workspace's
+   sessions. A step outside the limits is `approval` and is routed to a person.
+   A step in another currency than the limits' is outside them; it is not
+   converted. Limits bind only steps the server settles, so a capability of
+   class `read` or `local` takes no limit fields. A limit field that no
+   operation the entry's key matches can take (per the registry, for example
+   `templates` on a payment, or an amount on a capability with no amount) is
+   refused with `400` when the policy is written, never ignored. Limits name
+   no provider, extension or tool: a capability's limits cover all its
+   providers alike. A capability of class `spend` is `unattended` only with a
+   per-step cap and a period cap, in a named currency, on the entry that makes
+   it so: a policy write after which any `spend` capability would resolve to
+   `unattended` in either context through an entry or preset without both caps
+   is refused with `400`, naming the capability and the key. So choosing
+   `unattended-all` needs an entry with those caps for the `spend` class. An
+   `unattended` entry of another class with no limits is uncapped, and the
+   WebUI says so before it is saved.
+6. **Spend envelopes** (`[org.spend]`) stay a person's: they apply when a person
+   approves. A step the policy settles has no person, so the entry's limits
+   bound it instead.
+7. **Escalation** is unchanged for steps that wait for a person: the chain for
+   the capability, then its bundle category's, then `default`. A denied step is
+   not routed.
+8. **The cancel window** (below).
+
+**Requirements the policy does not lift.** An `unattended` payment still pays
+only with a vault payment method the agent never sees (APR-AREQ5), and only
+where APR-AREQ6 is met. A step the agent cannot take itself is still performed
+on a prepared surface (APR-AREQ3), by Agent Harbor when the step is settled. A
+message under a template limit is still covered only when Agent Harbor renders
+it (APR-AREQ4).
+
+**Cancel windows.** A step the policy settles waits the entry's
+`cancelWindowSeconds`, or, when the entry names none, the capability's default,
+raised to the cap's minimum. The default is `600` seconds for every class except
+`read` and `local`, whose default is `0`. During the window the step is
+announced in the inbox to the people who could have decided it (the chain and
+the holders of the capability), and any of them, or a policy admin, may cancel
+it; a cancelled step is rejected with the note "cancelled in the cancel window"
+and its use on the entry is given back. A window of `0` runs the step at once
+without an inbox announcement, and still records it.
+
+**The settlement record.** Every request and connector proposal records who
+settled it: `decision.kind` is `person`, `grant` or `policy`. A policy
+settlement records `subject = "policy:<policy id>@<revision>"`, no person, the
+time, and `policy = { scope, workspace, revision, key, context, effect }`, the
+entry that decided. A use is recorded on that entry (time, request id, amount),
+which a period cap counts and a cancellation gives back. The request's audit
+trail, and for a connector proposal its artifact's `## Decision` section, says
+"Settled by workspace policy revision N, key K, context X", followed by the
+execution receipt. With a non-zero window, the announcement and any
+cancellation are recorded too. A step that runs inside the session without a
+request (a connector read under `unattended`) is still recorded, naming the
+session, the capability, the context, the effect and the policy revision.
+Department-SaaS-Connectors.md says where (the gateway's call log, which the
+server collects), so a read needs no extra call to the server. No credential or payment detail is
+in any of these records.
+
+### APR-AREQ10: Only a person changes the policy, every change is audited, and held steps follow the policy in force `[status:approved]`
+
+**Who.** A workspace policy is changed by a person who holds `org.change` in
+that workspace's merged org configuration (in a solo workspace, the local
+owner), presenting the person credential of APR-AREQ6. The organization policy
+needs `org.change` at the organization's own level. An agent's credential
+changes neither, and neither does a file the agent can write: a workspace or
+repository configuration file may only make an effect stricter, and a looser
+value there is ignored with a warning. A change that makes a capability of
+class `spend` or `binding` `unattended`, by any key, also needs the person's
+confirmation of APR-AREQ6 (the operating system's prompt locally, a passkey
+with user verification on a hosted deployment), as making `pay` a workspace
+default does today, and is refused where APR-AREQ6 is not met.
+
+**Audit trail.** Each change appends a `policy_changed` entry to the policy
+record's audit trail with: the person, the credential presented, the revision
+before and after, the preset and every entry changed with its old and new
+values, and the list of capabilities whose effective effect changed in each
+context. Each change increases the revision by one.
+
+**Held steps.** A change applies to steps held after it. A request already
+waiting for a person is not settled by a later loosening; a person decides it.
+After a loosening, the WebUI offers the admin "settle the N pending requests
+the new policy would settle". Each is recorded as that admin's own approval
+(`decision.kind` `person`), and needs everything approving it one by one needs:
+the capability, the spend envelope and the person credential of APR-AREQ6.
+A tightening applies to every step not yet run: when a settled step's cancel
+window ends, and before the step is handed to whatever runs it, Agent Harbor
+selects the step's capability and resolves the effect again. If it is no longer
+`unattended`, the step returns to `Pending` and is routed to a person; if it is
+`denied`, it is rejected with the note "denied by policy, revision N". A
+pending request whose capability becomes `denied` is rejected the same way.
+Nothing is sent in either case.
+
+### APR-AREQ11: One policy record per workspace, readable by the gateway, changed field by field `[status:approved]`
+
+**Per workspace.** The workspace policy is kept per workspace: the workspace a
+session runs in, the same one a connector proposal of that session is held in
+(Department-SaaS-Connectors.md § Approval Proposals). A workspace with no policy
+of its own uses its tenant's, and the policy record each tenant has today
+becomes that tenant default. Granting, settling and routing a step all read the
+policy of the step's workspace, and `org.change` for a workspace policy is
+checked against that workspace's org configuration.
+
+**An agent reads its own effective policy.** The full policy, with its profiles,
+templates, limits and audit trail, is read only by people. A session's own
+agent credential, and the Connector Tool Gateway acting for it, may read the
+session's **effective** policy: for each step capability, and for each
+capability and tier of the session's connector tools, the effect in the
+`session` context, where it came from (entry, preset or cap) and the policy
+revision. It shows no remaining budget, no other session's grants and no audit
+entries. Every server answer to the gateway, the effective-policy read and the
+answers about held steps, carries the current policy revision, so a gateway
+notices a change at its next exchange with the server. The server's own
+resolution decides every step it holds or settles; a gateway's copy decides
+only steps that run inside the session.
+
+**Changes never erase what the client did not send.** Setting a policy replaces
+only the fields the request names; a field the request leaves out keeps its
+value, so a client that predates a field cannot erase it. An entry is changed
+or removed one at a time with a merge patch, and every write may name the
+revision it was based on; a write based on an older revision is refused with
+`409 Conflict`, so two admins cannot overwrite each other unseen.
+
+**Surfaces.**
+
+- REST, additive under [REST-Service/API.md](REST-Service/API.md) HCC-AREQ3,
+  with the server capability `capability-policy.effects` (HCC-AREQ2):
+  - `GET /api/v1/capability-policy` gains `?workspace=<id>`, and per scope
+    `preset`, `effects` and `revision` (`cap` for the organization scope);
+  - `PUT /api/v1/capability-policy/{scope}` keeps every field the body leaves
+    out, and accepts `If-Match` with the revision;
+  - `PATCH /api/v1/capability-policy/{scope}` takes a JSON merge patch
+    (`application/merge-patch+json`), in which `null` removes an entry;
+  - `GET /api/v1/capability-policy/presets` lists the presets and their
+    entries;
+  - `GET /api/v1/capabilities` lists the registry (name, family, class, bundle,
+    refines, default cancel window, the limit fields that apply), and with
+    `?workspace=<id>` each capability's effective effect per context and tier
+    and its source;
+  - `GET /api/v1/sessions/{id}/capability-policy` serves the session's
+    effective policy, to the session's own agent credential or a person;
+  - `POST /api/v1/capability-policy/{scope}/preview` takes a merge patch and
+    changes nothing: it answers the effects the change would alter, computed by
+    the server's own resolution, and whether saving it needs the APR-AREQ6
+    confirmation; the WebUI's review step before a save shows this;
+  - `GET /api/v1/capability-policy/{scope}/pending-settlements` lists the
+    pending requests the policy in force would settle, and `POST` settles only
+    those the caller selects, each taking exactly what approving that request by
+    hand takes (the capability, the spend envelope and the APR-AREQ6
+    confirmation for that request) and recorded as the caller's own approval
+    (APR-AREQ10's "settle the N pending requests");
+  - the preview and the pending settlements need the person credential and
+    refuse an agent credential (manager, 2026-11-24);
+  - a step refused by `denied` is `403` with problem type `capability-denied`,
+    naming the capability and the key.
+- CLI: `ah capabilities list [--family F] [--class K] [--json]` and
+  `ah capabilities policy show [--scope org|workspace] [--workspace ID]
+[--json]`, which shows the preset, the entries, the cap and each capability's
+  effect with its source. The CLI shows who settled each request (`person`,
+  `grant:<id>` or `policy:<id>@<revision>`). The CLI only reads the policy; it
+  has no command that changes it, and points to the WebUI page instead.
+- WebUI, **Settings → Capability policy**: the preset picker; a table by family
+  with one row per capability (one per tier where its tiers' effects differ)
+  and `Session` and `Trigger` columns showing the effective effect and its
+  source, with the workspace `defaults` of APR-AREQ4 shown in the same table;
+  changing the policy, which is done here and not from the CLI; editing an entry, its limits and its cancel
+  window; a review step that lists every capability whose effect would change
+  before the save; the APR-AREQ6 confirmation when a `spend` or `binding`
+  capability would become `unattended`; and the audit trail. Request and
+  proposal cards show "Settled by policy" with the revision and key, or
+  "Settled by grant", the countdown of the cancel window and a Cancel action
+  during it. Department-SaaS-Connectors.md adds the connector-specific columns
+  and badges.
 
 ## Cross-References
 

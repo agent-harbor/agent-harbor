@@ -1,0 +1,289 @@
+#+TITLE: Vault Passphrase Handling Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @fleet-proxy
+  :next_steps: VP1 (no-echo secret prompts, CRED-AREQ11), then VP2, VP3, VP4
+  :last_updated: 2026-11-25
+  :current_milestone: VP1
+  :executive_summary: Passphrase prompts stop echoing; a command changes the vault passphrase; the remote LLM proxy's store gets the passphrase from an infra secret; adding back a removed account seals it like any other.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The operator never sees a typed passphrase on the screen, can change the vault passphrase to one they remember, and never types it to add an account to the remote LLM proxy.
+  :related_specs: [[file:../specs/Credential-Automation.md][Credential-Automation.md]] (CRED-AREQs), [[file:../specs/CLI/credentials.md][CLI/credentials.md]] (§ ah credentials unlock / lock, VAULT UNLOCK ORDER; § mint; § push), [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]] (pending removals), [[file:../specs/Remote-LLM-Proxy-Held-Login-Custody.md][Remote-LLM-Proxy-Held-Login-Custody.md]] (§ The proxy host's vault device)
+  :END:
+
+  The specs define the behaviour; this file only plans the work. The
+  operator's decisions of 2026-11-25 are below in their own words; VP0
+  turns them into authoritative requirements in the specs, and the later
+  milestones implement those requirements, not this text.
+
+** The operator's decisions (2026-11-25), verbatim where quoted
+
+   1. Passphrase echo. On 2026-11-24 the operator ran
+      =ah credentials mint --provider claude --account simeon-paunov= on
+      the proxy's store in a terminal; at the =Vault passphrase:= prompt
+      the typed passphrase was echoed in clear. The operator: "when agent
+      harbor or the script that you called asked me for the vault
+      credentials, my password was echoed back in the terminal. This should
+      be fixed." Cause found by the manager: =prompt_passphrase= in
+      =crates/ah-cli/src/credentials/vault_unlock.rs= reads a plain line
+      from stdin, and =maybe_prompt_passphrase= in
+      =crates/ah-cli/src/credentials/commands.rs= is its sibling for the
+      legacy encrypted accounts; no crate in the repository turns off
+      terminal echo.
+   2. Changing the passphrase. "Is there a command for changing the vault
+      credentials? I'd like to change them to something I remember." There
+      is none (=unlock-method set|rotate=, =recovery rotate= and =init= do
+      other things). The operator chose to specify and build one.
+   3. The proxy's store. "If they are used automatically when consuming the
+      accounts, I think they should be also used when storing them." The
+      passphrase is applied automatically for the operator's own user (the
+      dotfiles age secret =~/.local/share/agent-harbor/vault-passphrase=,
+      read when =AH_HOME= is unset), but the proxy's store belongs to the
+      system user =ah-llm-proxy= (=AH_HOME=/var/lib/agent-harbor-llm-proxy/ah-home=)
+      and has no passphrase. The operator chose: infra hands the passphrase
+      to that store as an agenix secret, so =mint=, =add= and =push= there
+      seal without a prompt. infra already gives every other vault device
+      (the fleet executors) a random passphrase of its own this way, so the
+      proxy's store gets its own random one too, not the operator's (VP4),
+      and is re-wrapped to it with VP2's command.
+   4. Landing: agent-harbor work lands on =agents= without a pull request
+      (metacraft-dev-guidelines =policies/branching-policy.md=); infra work
+      goes to =live= through its usual pull request, merged only with the
+      operator's approval.
+
+** Executor table
+
+   | Host              | Queue                    | Workspace                                                                 |
+   |-------------------+--------------------------+---------------------------------------------------------------------------|
+   | nixos-ci-bare-002 | VP0, VP1, VP2, VP3, VP4  | =~/ah/fixes/vault-pass= (agent-harbor); a worktree =~/m/infra-wt-vault-pass= of =~/m/infra= for VP4 |
+
+** External steps, named in advance
+
+   - VP0 ends in a stop: the driver prints =VP0 DONE= and waits; the
+     manager reviews the spec diff and sets the next goal.
+   - VP4's infra pull request is merged by the operator (or with their
+     approval); the deploy to macbook-2012 is the infra deploy agent's.
+     The driver never touches macbook-2012, never restarts the proxy, and
+     never reads, prints or copies any vault passphrase; VP4's new random
+     one goes from the generator straight into =agenix=.
+   - After VP4 is deployed and a pin with VP2 is on macbook-2012, the
+     manager re-wraps the proxy's store from its current passphrase to the
+     new secret with VP2's command (the operator types the current one in
+     an =ask-creds= pane if no file holds it).
+   - The passphrase rollout after VP2 (the operator picks the new
+     passphrase in an =ask-creds= pane; every enrolled device and the
+     proxy's store re-wrapped; the dotfiles age secrets and the infra
+     agenix copies replaced) is the manager's, with the operator, after
+     the campaign. The driver does not change the real passphrase.
+
+* Milestones
+
+** VP0: The decisions are requirements in the specs
+   :PROPERTIES:
+   :status: done
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Goal
+    Each of decisions 1-3 is an authoritative requirement in
+    =specs/Credential-Automation.md= (next free IDs after =CRED-AREQ10=),
+    stated as an outcome, with its detail in the CLI and sync specs, so
+    VP1-VP4 can be reviewed against the specs alone.
+
+*** Deliverables
+    - [x] An AREQ: a passphrase or secret typed at any =ah= prompt on a
+          terminal is never echoed; a non-terminal stdin is read as today.
+          CLI/credentials.md says so where it describes prompts.
+    - [x] An AREQ and a CLI section for a passphrase-change command (name it
+          in the spec, e.g. =ah credentials passphrase change=): re-wraps
+          this device's vault key (and every other passphrase-wrapped item
+          of this store, such as the 2FA factor store) under a new
+          passphrase; the current passphrase comes by the VAULT UNLOCK
+          ORDER (flag, =AH_VAULT_PASSPHRASE=, =AH_VAULT_PASSPHRASE_FILE=,
+          the default file, prompt); the new one from a no-echo prompt
+          asked twice, or a file / stdin for unattended use, never a flag;
+          the write is atomic and a failure leaves the old passphrase
+          working; it works on a store named by =AH_HOME=; it says that
+          every other device (and any shared =umk.json= copy) keeps its
+          own wrapping and must be changed there too, and what happens to a
+          device left on the old one.
+    - [x] An AREQ (or a clause of an existing one) that a store run by a
+          service account, such as the remote LLM proxy's, can be given
+          the passphrase non-interactively (=AH_VAULT_PASSPHRASE_FILE=,
+          already read by =vault_unlock.rs=) so =mint=, =add=, =import=
+          and =push= on it seal without a prompt; and that the default
+          file =~/.local/share/agent-harbor/vault-passphrase= is still
+          not read when =AH_HOME= is set (say why, or change it and say
+          why).
+    - [x] VP3's three defects recorded in =issues/= (Recording-Issues.md),
+          each with the reproduction below.
+
+*** Spec Changes
+    - spec: specs/Credential-Automation.md
+      sections: Overview; Implementation Status; Authoritative Requirements (CRED-AREQ11, CRED-AREQ12, CRED-AREQ13); The Vault Passphrase on a Device
+      summary: Adds CRED-AREQ11 (no echo of a secret typed at a prompt), CRED-AREQ12 (a per-device vault passphrase change, all or nothing) and CRED-AREQ13 (a service account's store gets its passphrase from AH_VAULT_PASSPHRASE_FILE; the default file is never read under AH_HOME), and the design that serves them: the shared prompt, the items re-wrapped, the staged change with its two-state journal (rolled back before the commit, finished after it), other devices.
+      commits: a939cf184f
+      approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
+    - spec: specs/CLI/credentials.md
+      sections: Secret prompts; ah credentials mint; ah credentials unlock / lock (VAULT UNLOCK ORDER); ah credentials passphrase change; ah credentials sync / push / pull; Operational Notes; Planned Changes
+      summary: Specifies the no-echo prompt and the new command ah credentials passphrase change (sources of the current and new passphrase, atomicity, JSON, errors, exit codes); the VAULT UNLOCK ORDER now lists the steps the code already takes (AH_VAULT_PASSPHRASE_FILE, the systemd credential, the default file only without AH_HOME); push --dry-run --account limits the conflicts it shows too.
+      commits: a939cf184f
+      approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
+    - spec: specs/Credential-Minting-and-Sync.md
+      sections: Deleting an account across devices
+      summary: The mint, add or import that re-adds a name removed while the vault was locked drops its pending removal at once, locked vault or not.
+      commits: a939cf184f
+      approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
+    - spec: specs/Remote-LLM-Proxy-Held-Login-Custody.md
+      sections: The proxy host's vault device; The store's passphrase
+      summary: The proxy's store has a random passphrase of its own, handed over by the deployment as a file named by AH_VAULT_PASSPHRASE_FILE, with one operator command that runs ah credentials against the store; how the store is moved onto it with passphrase change.
+      commits: a939cf184f
+      approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
+    - spec: specs/Platform-Login-and-Credential-Sync.md
+      sections: Unlock Paths
+      summary: One sentence and a link: each device changes its own passphrase without rotating the UMK (CRED-AREQ12).
+      commits: a939cf184f
+      approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
+
+*** Implementation Details
+    Decisions VP0 took where the plan left the spec open, for the manager's review:
+    - The command is =ah credentials passphrase change= (noun group and verb, like =unlock-method set= and =recovery rotate=).
+    - Current passphrase: steps 1-3 and 5 of the VAULT UNLOCK ORDER (the systemd credential included; not the OS keystore, which yields no passphrase). A wrong one from the flag, the environment or the systemd credential is an error, as in the order; a wrong default file falls through to the prompt.
+    - New passphrase: =--new-passphrase-file= or =--new-passphrase-stdin= (refused on a terminal, and when the current one would also come from stdin), else the prompt asked twice. No minimum besides non-empty UTF-8; one equal to the current one is =unchanged=, exit 0.
+    - Atomicity is staged files and a journal in two states: =prepared= is rolled back, =committed= (written after every item is in place) is finished, so an interruption before the commit leaves the old passphrase only and one after it leaves no old-passphrase wrapping behind. A single rename cannot do it: =umk.json= and =this-device.json= are both wrapped under the Root Unlock Key and must change together, and the factors and =.enc= files are separate files. An OS file lock (released when the process ends) excludes concurrent changes; a reader stats the journal and takes the lock only when one exists, so ordinary opens pay one =stat=. The recovery runs before a vault open, a 2FA factor read and a passphrase-encrypted registry credential read, since the last two do not always open the vault.
+    - Re-wrapped items: =umk.json= (fresh Argon2id salt; Secret Key and costs kept), =this-device.json=, the 2FA factors, and the =.enc= registry credentials that the current passphrase opens (others are left and reported). A posted enrollment (=pending-enrollment.json=) refuses the change.
+    - The command never writes a passphrase source; it names the one that supplied the old passphrase (=stale_source=).
+    - The default file stays unread under =AH_HOME= (kept, with the reasons now in the spec: it is the default store's own passphrase, and AH_HOME is the isolation tests rely on, CRED-AREQ10).
+    - The VAULT UNLOCK ORDER in CLI/credentials.md did not list =AH_VAULT_PASSPHRASE_FILE=, the systemd credential (Q75) or the default file; it now lists them as =vault_unlock.rs= applies them.
+    - Defect 2 has a third candidate cause found from reading: =--dry-run= never prompts, the proxy store has no non-interactive passphrase, and a locked vault withholds every agent login under the "rotating logins" wording.
+    - Review (2026-11-25), changes made to the implementer's draft: the journal gained the =committed= state (the draft's =.passphrase-old= files outlived a crash between the commit and their removal, leaving the old passphrase able to open a copy of the UMK, and needed a directory scan by every opener to find); openers no longer take the lock on every open; the recovery also guards the factor store and =.enc= reads; the spec now says a running daemon holds the old passphrase and is restarted; CRED-AREQ11 no longer promises piped input is read "as before" (the encrypted-account prompt trimmed all trailing whitespace; the shared prompt removes only the line terminator); a Planned Changes entry marks the new CLI behaviour unimplemented. The other decisions above were kept.
+
+*** Verification
+    - The manager reviews the spec diff before VP1 starts.
+
+** VP1: Passphrase prompts do not echo
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VP0
+   :complexity: small
+   :END:
+
+*** Goal
+    The no-echo AREQ of VP0, at every prompt in =ah= that reads a
+    passphrase, password or secret from a terminal.
+
+*** Deliverables
+    - [ ] One shared prompt function that turns echo off (and restores it on
+          every exit path, Ctrl-C included) when stdin is a terminal, used
+          by =prompt_passphrase=, =maybe_prompt_passphrase= and every other
+          such prompt found by searching the workspace (=add --secret=,
+          =2fa=, =device enroll|approve=, =init=, =recovery=, ...).
+    - [ ] Prompts still go to stderr / the terminal, not stdout.
+
+*** Verification
+    - A PTY test (=expectrl= or the repository's existing PTY harness)
+      that types a passphrase at the vault prompt and asserts it does not
+      appear in the terminal output, and that the command still unlocks.
+    - A test that piped stdin is still accepted.
+
+** VP2: A command changes the vault passphrase
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VP1
+   :complexity: medium
+   :END:
+
+*** Goal
+    The passphrase-change AREQ and CLI section of VP0.
+
+*** Deliverables
+    - [ ] The command as specified, with =--json= output if the CLI
+          section asks for it.
+    - [ ] The old passphrase no longer unlocks this store; the new one does;
+          the vault's identity (=ed25519_public=) and every sealed object are
+          unchanged and still open.
+
+*** Verification
+    - Tests on a temporary =AH_HOME=: change, then unlock with the new
+      passphrase and open a sealed object; the old passphrase is refused;
+      a wrong current passphrase changes nothing; an interrupted write
+      (simulated failure before the rename) leaves the old passphrase
+      working; the new passphrase from a file and from stdin.
+    - The 2FA factor store (if VP0 includes it) opens with the new passphrase.
+
+** VP3: Adding back a removed account seals it
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VP0
+   :complexity: medium
+   :END:
+
+*** Goal
+    Fix the three defects seen on the proxy's store on 2026-11-24/25, each
+    first reproduced in a test on a temporary store.
+
+*** Deliverables
+    - [ ] =ah credentials mint= into a name that has a pending removal
+          (=pending-removals.json=, written by a removal while the vault
+          was locked) drops that pending entry, as the spec already says a
+          re-added name does. Seen: =simeon-paunov= was removed 2026-11-08
+          with the vault locked; the mint of 2026-11-24 left the entry.
+    - [ ] A Claude setup token minted by =mint --provider claude= (kind
+          long-lived issued token) is sealed by =push=, not skipped as a
+          rotating login. Seen: =push --dry-run --account simeon-paunov=
+          reported "not uploaded (rotating logins are never uploaded for
+          every device): acct_simeon-paunov_claude"; the account's older
+          vault objects from before the removal were still in
+          =vault/objects/=. Find which of the two is the cause.
+    - [ ] =push --account <NAME>= limits the push (and its =--dry-run=
+          report) to that account. Seen: the same dry-run reported 126
+          conflicts across every account, to be resolved last-writer-wins.
+          If the spec says otherwise, follow the spec and say so in the
+          issue.
+
+*** Verification
+    - One test per defect, failing before the fix.
+
+** VP4: The proxy's store seals without a prompt (infra)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VP2
+   :complexity: small
+   :END:
+
+*** Goal
+    Decision 3, following infra's existing rule for vault devices
+    (=services/ah-fleet-executor.nix= § THE VAULT PASSPHRASE: each device
+    has a random passphrase of its own, held as an agenix secret and handed
+    over as =AH_VAULT_PASSPHRASE_FILE=; no two devices share one): the
+    proxy's store on macbook-2012 gets such a passphrase, and the operator
+    has one command to run =ah credentials= against that store.
+
+*** Deliverables
+    - [ ] infra: a new agenix secret (next to =ah-llm-proxy/service-token=
+          and =ah-llm-proxy/hub-api-key=) holding a random passphrase
+          generated for this store only, encrypted straight from the
+          generator into =agenix= / =age= (never printed, never written in
+          clear outside a =mktemp -d= directory removed afterwards),
+          decrypted owned by =ah-llm-proxy=, mode 0400.
+    - [ ] infra: a command on macbook-2012's PATH (name it, e.g.
+          =ah-llm-proxy-credentials=) that runs the pinned =ah credentials
+          <args>= as =ah-llm-proxy= with =HOME=, =AH_HOME= and
+          =AH_VAULT_PASSPHRASE_FILE= set for the proxy's store and a
+          =claude= binary on =PATH= (for =mint --provider claude=); the
+          macbook-2012 dossier and the proxy docs name it.
+    - [ ] The store is still wrapped under its current passphrase until the
+          manager re-wraps it after the deploy (External steps); the PR says
+          so, and the wrapper works either way (an unlock failure is the
+          ordinary error).
+    - [ ] The pull request to =live=, CI green. The driver does not merge.
+
+*** Verification
+    - =nix build= / the repository's checks of the macbook-2012 system pass.
+    - The PR description shows, from the evaluated configuration, the
+      secret's owner and mode and the wrapper's environment.

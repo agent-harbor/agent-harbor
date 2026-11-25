@@ -2,12 +2,88 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (fix proposed for WA3b on Linux and macOS and WA3d on Windows; both milestones await operator approval)
+  :status: resolved for the Unix daemon (2026-11-25): the four defects in =d2c29f77c01= and the related gaps in the WA3b A2 slice, verified on Linux (macOS built from the same code, not run); Windows remains with WA3d, and a launcher that hands a hosted session its scoped endpoint remains with WA3b's composition deliverables
   :recorded: 2026-11-20
   :observed_in: agent-harbor =agents= @ =27357b347cf= (code reading; nothing built or run)
   :area: =crates/agentharborfs-daemon/src/daemon.rs= (connection handshake and request dispatch); =crates/agentharborfs-core/src/vfs.rs= (snapshot and branch records)
   :severity: high, security-relevant (under interpose, a hosted session can reach the baseline that F2 hides)
   :END:
+
+* Resolution (2026-11-23)
+
+  The operator (Zahary Karadjov, 2026-11-23) directed that the four defects
+  be fixed first, test-first, ahead of the rest of WA3b. Fixed in
+  =d2c29f77c01= with the minimum of A2 they need
+  (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Security and
+  Access Control, "Interpose daemon: connections from bound processes"):
+
+  1. =snapshot.create= snapshots the branch it names, or the caller's own
+     (its binding; the default branch only for an unbound caller), and a
+     bound caller only within its scope.
+     Test: =a2_bound_snapshot_captures_the_callers_branch=.
+  2. =branch.bind= on a bound connection only to a branch in its scope and
+     only of the caller or its descendant (kernel parent links);
+     =branch.unbind= refused (=bound_connection_rebind=).
+     Test: =e2e_a2_hosted_session_cannot_rebind=.
+  3. =branch.create= on a bound connection refuses an empty =from= and a
+     snapshot outside its scope (=outside_branch_scope=) and a policy or
+     prefix of its own (=branch_policy_inherited=); the child takes its
+     parent's. =snapshot.list=, =branch.list=, =snapshot.export= and
+     =snapshot.info= answer within the scope only.
+     Test: =e2e_a2_hosted_session_cannot_branch_from_the_baseline=.
+  4. The Unix daemon takes the client's pid and parent pid from the kernel
+     (=SO_PEERCRED=, =LOCAL_PEERPID=, =/proc/<pid>/stat=, =proc_pidinfo=)
+     and refuses a peer the kernel does not name.
+     Test: =a2_scope_comes_from_the_kernel_pid=.
+
+  The tests are in =crates/agentharborfs-daemon/tests/bound_connections.rs=;
+  each was red on =origin/agents= @ =9aa60129dbf= for the defect named and
+  passes on Linux. They are daemon-level (the real daemon binary and
+  separate processes bound as =ah sandbox= binds them), not full hosted
+  =ah sandbox= launches. Not run on macOS.
+
+  Still open (WA3b A2, awaiting the operator's approval of v5 D2, and
+  WA3d): the scoped endpoint per hosted session (a process that is
+  reparented before it first connects is not bound); =close_session= is
+  checked only by its token; daemon-wide requests (=daemon_state.*=,
+  =interpose.set=) and =branch.delete=; the handshake's uid and gid are
+  still taken as claimed, for permission identity; on Windows the gate uses
+  the handshake pid.
+
+* Resolution of the related gaps (2026-11-25)
+
+  The operator approved the full rule on 2026-11-25 (WA3b v5, D2;
+  =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Bound control
+  channels). The WA3b A2 slice closes the gaps the first resolution left
+  open, each with a test in =crates/agentharborfs-daemon/tests/bound_connections.rs=
+  that was red before and passes on Linux:
+
+  - The scoped endpoint: =branch.endpoint= opens a socket beside the
+    daemon's on which every connection is bound to the branch's scope, also
+    one from a process reparented before it connected. On the unbound
+    endpoint a process that is not bound takes its nearest bound ancestor's
+    binding by the kernel's parent links, also when a process between them
+    never connected. Test: =a2_scope_comes_from_the_scoped_endpoint=.
+  - Daemon-wide requests (=interpose.set=, =snapshot.export= and its
+    release, =daemon_state.*=, =backstore.status=) are
+    =daemon_scope_refused= on a bound channel; an in-scope
+    =snapshot.export= is no longer served. Test:
+    =a2_daemon_wide_operations_are_refused_on_a_bound_channel=.
+  - =branch.delete= is served, and on a bound channel it and
+    =close_session= reach only a strict descendant of the caller's branch
+    (=own_branch_immutable=, =outside_branch_scope=); deleting a branch
+    leaves its children. Test:
+    =a2_a_parent_may_delete_its_child_but_not_the_reverse=.
+  - The uid and gid come from the kernel (=SO_PEERCRED=, =getpeereid=).
+    Test: =a2_permission_identity_comes_from_the_kernel=.
+
+  Found on the way and fixed: a process that a launcher bound before it
+  first connected lost that binding when it registered, because the
+  registration overwrote it with its parent's (=FsCore::register_process_with_groups=).
+
+  Not done here: on Windows the gate still uses the handshake pid (WA3d);
+  no launcher starts a hosted interpose session yet, so none hands one its
+  scoped endpoint (WA3b's composition deliverables, then WA3c).
 
 * Why this is security-relevant
 

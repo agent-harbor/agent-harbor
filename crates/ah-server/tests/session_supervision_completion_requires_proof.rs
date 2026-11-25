@@ -5,7 +5,11 @@
 //! entry `test_session_supervision_completion_requires_proof`: a zero exit,
 //! a closed PTY, the end of a recorder's stream, a lost recorder and a daemon
 //! restart do not complete an active supervised session, while each
-//! capability-specific proof and an authorized terminal action do.
+//! capability-specific proof and an authorized terminal action do. An ACP
+//! session has no self-completion path (SS-16): only an authorized terminal
+//! action closes it. A supervised ACP session's exit 0 without a completion
+//! proof is a wait for the manager (SS-15): the bridge parks it awaiting
+//! input with that reason and publishes it `interrupted`, never `completed`.
 //!
 //! Real boundaries:
 //! - the production recovery capability registry, every entry of it;
@@ -39,7 +43,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ah_core::task_manager_wire::{RegisterSessionPayload, TaskManagerMessage};
 use ah_domain_types::session_supervision::{
-    ProcessTermination, RecoveryEvidenceClass, TerminalObservation,
+    ProcessTermination, RecoveryEvidenceClass, TerminalObservation, ZERO_EXIT_WITHOUT_PROOF_REASON,
+    ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
 };
 use ah_domain_types::{
     ActivationPayloadIdentity, ActivationPayloadSource, AgentSoftware, AhrImportMode,
@@ -219,8 +224,12 @@ fn admission(session_id: &str, capability_revision: &str) -> NewSessionObligatio
         integration_kind: "native-cli".to_string(),
         agent_version_constraint: "=fixture-1".to_string(),
         capability_revision: capability_revision.to_string(),
+        // The identities the proofs below name: `commit_terminal` refuses a
+        // proof that names no identity the obligation recorded (SS-14).
         native_identities: NativeSessionIdentities {
             native_session_id: Some(format!("native:{session_id}")),
+            acp_session_id: Some(format!("acp:{session_id}")),
+            provider_job_id: Some(format!("job:{session_id}")),
             ..Default::default()
         },
         launch_capsule: RedactedLaunchCapsule {
@@ -472,19 +481,34 @@ impl RecordedEvents {
             .collect()
     }
 
-    /// Whether the bridge parked the session on a turn end: the legacy park
-    /// and its `TurnEnded` kind (`SessionEvent::awaiting_input_pair`).
-    fn parked_on_turn_end(&self) -> bool {
+    /// Whether the bridge parked the session under `request`: the legacy
+    /// park and its `TurnEnded` kind (`SessionEvent::awaiting_input_pair`).
+    fn parked_under(&self, request: &str) -> bool {
         let events = self.snapshot();
-        events
-            .iter()
-            .any(|event| matches!(event, SessionEvent::SessionAwaitingInput(_)))
-            && events.iter().any(|event| {
-                matches!(
-                    event,
-                    SessionEvent::SessionAwaitingInputKind(kind)
-                        if kind.kind == ah_rest_api_contract::AwaitingInputKind::TurnEnded
-                )
+        events.iter().any(|event| {
+            matches!(event, SessionEvent::SessionAwaitingInput(park) if park.request == request.as_bytes())
+        }) && events.iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::SessionAwaitingInputKind(kind)
+                    if kind.kind == ah_rest_api_contract::AwaitingInputKind::TurnEnded
+                        && kind.request == request.as_bytes()
+            )
+        })
+    }
+
+    /// Whether the bridge parked the session on a turn end (SS-11).
+    fn parked_on_turn_end(&self) -> bool {
+        self.parked_under(ah_rest_server::acp_bridge::ACP_TURN_END_REQUEST)
+    }
+
+    /// Whether the bridge parked the session on an exit 0 without a
+    /// completion proof (SS-15), with the reason as the session's error.
+    fn parked_on_exit_without_proof(&self) -> bool {
+        self.parked_under(ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST)
+            && self.snapshot().iter().any(|event| {
+                matches!(event, SessionEvent::Error(error)
+                    if error.message == ZERO_EXIT_WITHOUT_PROOF_REASON.as_bytes())
             })
     }
 }
@@ -635,16 +659,33 @@ async fn test_session_supervision_completion_requires_proof() {
         registry.entries().len()
     ));
     // Vacuity guard: the registry's proof kinds are all exercised, and they
-    // are the three the §6 baseline declares (ACP protocol terminal, cloud
-    // provider terminal job, authorized decision on every entry).
+    // are the two the §6 baseline declares (cloud provider terminal job,
+    // authorized decision on every entry). Since 2026-11-23 no entry accepts
+    // a protocol terminal proof: an ACP session has no self-completion path
+    // (SS-16).
     log.check(
         kinds_used
             == BTreeSet::from([
-                CompletionProofKind::ProtocolTerminal,
                 CompletionProofKind::ProviderTerminalJob,
                 CompletionProofKind::AuthorizedTerminalDecision,
             ]),
         format!("the registry's proof kinds are {kinds_used:?}"),
+    );
+    let acp_entries: Vec<_> = registry
+        .entries()
+        .iter()
+        .filter(|entry| entry.key.backend == Backend::AcpAdapter)
+        .collect();
+    log.check(
+        !acp_entries.is_empty()
+            && acp_entries.iter().all(|entry| {
+                entry.completion.accepted_proofs
+                    == vec![CompletionProofKind::AuthorizedTerminalDecision]
+            }),
+        format!(
+            "every one of the {} ACP entries completes only by an authorized terminal action",
+            acp_entries.len()
+        ),
     );
     log.check(
         accepted >= registry.entries().len() && refused_kinds > 0,
@@ -693,14 +734,11 @@ async fn test_session_supervision_completion_requires_proof() {
     let cloud = entry(AgentSoftware::CloudCodex, Backend::Cloud);
     let native = entry(AgentSoftware::Claude, Backend::NativeCli);
     let mut committed = 0usize;
-    for (session_id, capability, kind) in [
-        ("ledger-acp", acp, CompletionProofKind::ProtocolTerminal),
-        (
-            "ledger-cloud",
-            cloud,
-            CompletionProofKind::ProviderTerminalJob,
-        ),
-    ] {
+    for (session_id, capability, kind) in [(
+        "ledger-cloud",
+        cloud,
+        CompletionProofKind::ProviderTerminalJob,
+    )] {
         let revision = capability.revision_id();
         open_session(&db, &tenant, session_id, Some(&revision)).await;
         let proof = proof_of(kind, session_id).expect("a proof kind");
@@ -763,6 +801,68 @@ async fn test_session_supervision_completion_requires_proof() {
             .await
             .expect("commit the authorized cancellation");
         log.check(ok, "the authorized cancellation commits");
+        committed += usize::from(ok);
+    }
+    // SS-16: the ACP entry refuses a protocol terminal proof naming its own
+    // ACP session, and `commit_terminal` judges it again and refuses it even
+    // when the acceptance claims the revision accepts it (SS-14). Only an
+    // authorized terminal action closes the ACP obligation.
+    {
+        let session_id = "ledger-acp";
+        let revision = acp.revision_id();
+        open_session(&db, &tenant, session_id, Some(&revision)).await;
+        let proof = proof_of(CompletionProofKind::ProtocolTerminal, session_id).expect("proof");
+        let verdict = judge_execution_end(
+            registry,
+            &revision,
+            TerminalObservation::CompletionProof {
+                proof: proof.clone(),
+            },
+        )
+        .verdict;
+        log.check(
+            matches!(
+                &verdict,
+                CompletionVerdict::Refused {
+                    refusal: CompletionRefusal::ProofKindNotAccepted {
+                        kind: CompletionProofKind::ProtocolTerminal,
+                        ..
+                    }
+                }
+            ),
+            format!("the ACP entry refuses a protocol terminal proof ({verdict:?})"),
+        );
+        let claimed = CompletionVerdict::Accepted {
+            kind: CompletionProofKind::ProtocolTerminal,
+            capability_revision: revision.clone(),
+        };
+        let state = completion_state(session_id, proof, &claimed, &revision)
+            .expect("a claimed acceptance builds terminal state");
+        let refused = obligations.commit_terminal(&state, 0).await;
+        log.check(
+            matches!(refused, Err(ah_local_db::Error::Conflict(_))),
+            format!(
+                "commit_terminal refuses the ACP protocol proof whatever the acceptance claims \
+                 ({refused:?})"
+            ),
+        );
+        log.check(
+            desired_progress(&db, &tenant, session_id).await == DesiredProgress::Progressing,
+            "the ACP obligation stays open",
+        );
+        let verdict = judge_execution_end(
+            registry,
+            &revision,
+            TerminalObservation::AuthorizedTerminalAction {
+                action: cancel_action(session_id),
+            },
+        )
+        .verdict;
+        let ok = obligations
+            .commit_terminal(&authorized_state(session_id, &verdict), 0)
+            .await
+            .expect("commit the authorized cancellation of the ACP session");
+        log.check(ok, "the authorized cancellation closes the ACP session");
         committed += usize::from(ok);
     }
     log.check(
@@ -832,17 +932,20 @@ async fn test_session_supervision_completion_requires_proof() {
         "no recorder observation may close the obligation",
     );
     // Exit 0 without proof is not completion (above) and not OOM or crash
-    // evidence; how it is recovered is an open decision of the specification
-    // (M3 Outstanding Tasks), so its evidence is its own class with no cause.
+    // evidence; it is a wait for the manager (SS-15), so its evidence is its
+    // own class, with no cause, that waits for the operator.
     for (index, what) in [(0, "exit 0"), (1, "PTY closed with status 0")] {
         let evidence = ends.get(index).and_then(|end| end.evidence.as_ref());
         log.check(
             evidence.map(|e| e.class()) == Some(RecoveryEvidenceClass::ZeroExitWithoutProof)
-                && evidence
-                    .is_some_and(|e| e.recovery_cause().is_none() && e.oom_source().is_none()),
+                && evidence.is_some_and(|e| {
+                    e.recovery_cause().is_none()
+                        && e.oom_source().is_none()
+                        && e.class().waits_for_operator()
+                }),
             format!(
-                "{what} without proof is a zero exit with no recovery cause, not OOM or crash \
-                 ({:?})",
+                "{what} without proof is a zero exit that waits for the operator, with no \
+                 recovery cause, not OOM or crash ({:?})",
                 evidence.map(|e| (e.class(), e.recovery_cause()))
             ),
         );
@@ -907,9 +1010,11 @@ async fn test_session_supervision_completion_requires_proof() {
 
     // ---------------------------------------------------------------------
     // 4. The ACP bridge: a turn end is a wait for the operator (SS-11): it
-    //    parks the session and publishes no status; an exit 0 publishes
-    //    `completed` as before; neither closes a supervised obligation; the
-    //    ACP entry's protocol proof does (part 1).
+    //    parks the session and publishes no status; a supervised session's
+    //    exit 0 is a wait for the manager (SS-15): it parks the session with
+    //    that reason and publishes `interrupted`, never `completed`; neither
+    //    closes a supervised obligation, and nothing an ACP session observes
+    //    completes it (SS-16, part 2).
     // ---------------------------------------------------------------------
     let script = tmp.path().join("acp-agent.sh");
     std::fs::write(&script, ACP_AGENT_SCRIPT).expect("write the ACP agent script");
@@ -982,15 +1087,34 @@ async fn test_session_supervision_completion_requires_proof() {
     )
     .await;
     let stopped = &run.end;
-    log.line(format!("ACP turn end then exit 0: {stopped:?}"));
+    log.line(format!(
+        "ACP turn end then exit 0: {stopped:?}; events: {:?}",
+        run.events.snapshot()
+    ));
     log.check(
         run.events.parked_on_turn_end()
-            && stopped.wire_status == SessionStatus::Completed
-            && run.events.statuses() == vec![SessionStatus::Running, SessionStatus::Completed],
+            && run.events.parked_on_exit_without_proof()
+            && stopped.waits_for_manager
+            && stopped.wire_status == SessionStatus::Interrupted
+            && run.events.statuses() == vec![SessionStatus::Running, SessionStatus::Interrupted],
         format!(
-            "the turn end parks the session and the agent's own exit 0 then publishes completed \
-             by the exit rule: {:?}",
+            "the turn end parks the session, and the agent's own exit 0 then parks it awaiting \
+             the manager with its reason and publishes interrupted, never completed: {:?}",
             run.events.statuses()
+        ),
+    );
+    let after_exit = WaitFold::of(run.events.snapshot().iter())
+        .waiting_in(Some(&SessionStatus::Interrupted))
+        .map(|waiting| (format!("{:?}", waiting.kind), waiting.request_id.clone()));
+    log.check(
+        after_exit
+            == Some((
+                "EndedTurn".to_string(),
+                Some(ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST.to_string()),
+            )),
+        format!(
+            "the inbox fold keeps the exit 0 as a wait for the operator under its reason: \
+             {after_exit:?}"
         ),
     );
     log.check(
@@ -1028,8 +1152,9 @@ async fn test_session_supervision_completion_requires_proof() {
             .is_some_and(|e| {
                 e.class() == RecoveryEvidenceClass::ZeroExitWithoutProof
                     && e.recovery_cause().is_none()
+                    && e.class().waits_for_operator()
             }),
-        "the ACP agent's exit 0 is a zero exit with no recovery cause",
+        "the ACP agent's exit 0 is a zero exit that waits for the operator, with no cause",
     );
     // A turn end not followed by a stop: the agent ends its turn, then its
     // execution ends on its own with exit 3. The turn end is a wait and never
@@ -1091,20 +1216,24 @@ async fn test_session_supervision_completion_requires_proof() {
     )
     .await;
     log.check(
-        !exited_run.events.parked_on_turn_end(),
-        "an exit without a turn end parks nothing",
+        !exited_run.events.parked_on_turn_end() && exited_run.events.parked_on_exit_without_proof(),
+        "an exit 0 without a turn end parks no turn end, and parks the session awaiting the \
+         manager",
     );
     let exited = exited_run.end;
     log.line(format!("ACP exit 0 without a turn end: {exited:?}"));
     log.check(
-        exited.wire_status == SessionStatus::Completed
+        exited.wire_status == SessionStatus::Interrupted
+            && exited.waits_for_manager
+            && exited_run.events.statuses()
+                == vec![SessionStatus::Running, SessionStatus::Interrupted]
             && exited.observations
                 == vec![TerminalObservation::ProcessExited {
                     termination: ProcessTermination::Exited { code: 0 },
                 }]
             && exited.supervised.len() == 1
             && !exited.obligation_may_close(),
-        "an ACP agent's bare exit 0 does not close the obligation",
+        "an ACP agent's bare exit 0 is published interrupted and does not close the obligation",
     );
     // Negative control: an unsupervised ACP session keeps its legacy
     // classification and is judged against no capability.
@@ -1112,8 +1241,10 @@ async fn test_session_supervision_completion_requires_proof() {
     let legacy = &legacy_run.end;
     log.check(
         legacy.wire_status == SessionStatus::Completed
+            && !legacy.waits_for_manager
             && legacy.supervised.is_empty()
-            && legacy_run.events.parked_on_turn_end(),
+            && legacy_run.events.parked_on_turn_end()
+            && !legacy_run.events.parked_on_exit_without_proof(),
         format!(
             "an unsupervised ACP session is not judged, and its turn end is a wait too \
              ({legacy:?})"

@@ -139,6 +139,40 @@ for conversation replay.
   the note. In `commit` mode the note comes before the audio item, as
   before.
 
+### Extension: text decoding (`session.x_text_decoding`)
+
+`session.update` takes `"x_text_decoding": "sample"` (default) or
+`"greedy"`, echoed in `session.created/updated`. It is per session: it
+applies to that connection's next reply and to no other connection. Any
+other value is an `error` event, and the update changes nothing (an
+`x_prefill` in the same update is not applied either). `GET /health`
+reports `"text_decoding": {"default": "sample", "supported": [...],
+"sessions": {"sample": N, "greedy": M}}`, the open sessions per value.
+
+- `sample` is the behaviour from before the setting existed: a session that
+  never sets it calls the model with exactly the same arguments
+  (`../latency/tests/test_talker_decoding.py` checks this).
+- `greedy` picks the most likely text token at every step. MiniCPM-o:
+  `streaming_generate(do_sample=False)`. Read in the remote code at the
+  pinned revision (`modeling_minicpmo.py` `MiniCPMO.streaming_generate`,
+  `utils.py`): `do_sample` reaches **only the text LLM**. It goes to
+  `ChunkPrefillChunkGenerate.chunk_generate`, which then takes the
+  highest-scoring token instead of top-k 100 / top-p 0.8 sampling. The forbidden tokens,
+  repetition penalty 1.02, `length_penalty` 1.1 and temperature 0.7 are
+  applied before the choice in both modes; the temperature cannot change
+  which token scores highest. The speech tokens are drawn by
+  `TTSStreamingGenerator.generate_with_buffer`, which never sees
+  `do_sample`. It always draws them at random with
+  `streaming_generate`'s separate `tts_sampling_params` (`TTSSamplingParams`:
+  temperature 0.8, top-p 0.85, top-k 25, repetition penalty 1.05), which the
+  talker does not pass in either mode. So `greedy` means greedy text and
+  unchanged audio decoding. The speech still differs from a sampled reply's,
+  because it is conditioned on different text tokens and their hidden
+  states, and because the text loop no longer draws from the CUDA random
+  generator the TTS draws from.
+- LFM2.5-Audio (MLX) implements `sample` only. `greedy` is an `error` there,
+  as is any value a backend does not list in its `text_decodings`.
+
 ### Extension: `x.talker.timing` events
 
 Durations only (seconds, server clock): the conductor runs on another host.
@@ -195,14 +229,16 @@ know whether it had the talker to itself:
 - `GET /health` on the same port (plain HTTP, answered before any WebSocket
   handshake, so it opens no session and does not touch the model) returns
   `{"status": "ok", "model": "minicpm-o-4.5", "clients": N, "started": …,
-"sources": {…}, "settings": {…}, "gpu_memory": {…}, "conversations": {…}}`:
+"sources": {…}, "settings": {…}, "gpu_memory": {…}, "conversations": {…},
+"text_decoding": {…}}`:
   besides the client count, the deploy (when the server started, the sha256
   of its sources, first 12 digits) and the settings it runs with, so a
   measurement records which deploy it used (the latency bench keeps it with
   every run). `gpu_memory` is the CUDA caching allocator's `allocated`,
   `reserved` and `peak_allocated` bytes (null for a backend without one);
   `conversations` says whether the model holds a conversation's state
-  (`held`) and how many are parked. Reading them does not touch the model.
+  (`held`) and how many are parked. `text_decoding` is described under
+  "Extension: text decoding". Reading them does not touch the model.
 
 The conductor records the most clients it saw (`meta.talker_clients_max` in
 its report), and the latency bench rejects a run that was not alone

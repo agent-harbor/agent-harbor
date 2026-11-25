@@ -91,7 +91,7 @@ copy_evidence_snapshot() {
   cp "$ACTIVATION_STORE/current.json" "$EVIDENCE_DIR/current-${label}.json" 2>/dev/null || true
   cp "$PID_FILE" "$EVIDENCE_DIR/daemon-${label}.pid.json" 2>/dev/null || true
   run_logged "dpkg-query-${label}" dpkg-query -W 'agent-harbor*' || true
-  run_logged "dpkg-status-${label}" dpkg -s agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools || true
+  run_logged "dpkg-status-${label}" dpkg -s agent-harbor-fs agent-harbor-ai-tools agent-harbor || true
   if [ -d "$ACTIVATION_STORE/live-references" ]; then
     mkdir -p "$EVIDENCE_DIR/live-references-${label}"
     cp "$ACTIVATION_STORE"/live-references/*.json "$EVIDENCE_DIR/live-references-${label}/" 2>/dev/null || true
@@ -332,7 +332,7 @@ apt_install_version() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     apt-get install -y --no-install-recommends \
     "$PACKAGES_DIR/$version"/agent-harbor-fs_*.deb \
-    "$PACKAGES_DIR/$version"/agent-harbor-cli_*.deb \
+    "$PACKAGES_DIR/$version"/agent-harbor_*.deb \
     "$PACKAGES_DIR/$version"/agent-harbor-ai-tools_*.deb
 }
 
@@ -346,7 +346,7 @@ apt_upgrade_with_fault_expect_failure_or_incomplete_config() {
       AH_DAEMON_UPGRADE_FAULT=before-adoption \
       apt-get install -y --no-install-recommends \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs_*.deb \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli_*.deb \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor_*.deb \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools_*.deb \
       >"$EVIDENCE_DIR/apt-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/apt-upgrade-fault.stderr.log"
@@ -358,7 +358,7 @@ apt_upgrade_with_fault_expect_failure_or_incomplete_config() {
       AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication \
       apt-get install -y --no-install-recommends \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs_*.deb \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli_*.deb \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor_*.deb \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools_*.deb \
       >"$EVIDENCE_DIR/apt-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/apt-upgrade-fault.stderr.log"
@@ -505,7 +505,7 @@ assert_dir "$ACTIVATION_STORE/versions/$VERSION_N"
 assert_file "$ACTIVATION_STORE/versions/$VERSION_N/bin/ah"
 assert_ai_tools_present "$VERSION_N"
 assert_dpkg_configured_version agent-harbor-fs "$VERSION_N"
-assert_dpkg_configured_version agent-harbor-cli "$VERSION_N"
+assert_dpkg_configured_version agent-harbor "$VERSION_N"
 assert_dpkg_configured_version agent-harbor-ai-tools "$VERSION_N"
 run_logged ah-version-n /usr/bin/ah --version
 run_logged codex-direct-n /usr/bin/codex
@@ -571,7 +571,7 @@ copy_evidence_snapshot before-repair
 retry_configuration_without_fault
 assert_configure_order_recorded after-repair
 assert_dpkg_configured_version agent-harbor-fs "$VERSION_N_PLUS_ONE"
-assert_dpkg_configured_version agent-harbor-cli "$VERSION_N_PLUS_ONE"
+assert_dpkg_configured_version agent-harbor "$VERSION_N_PLUS_ONE"
 assert_dpkg_configured_version agent-harbor-ai-tools "$VERSION_N_PLUS_ONE"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
 assert_ai_tools_present "$VERSION_N_PLUS_ONE"

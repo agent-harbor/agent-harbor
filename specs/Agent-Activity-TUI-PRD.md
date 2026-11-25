@@ -13,6 +13,13 @@ The TUI leverages the same **Ratatui** ecosystem as the main dashboard:
 
 See [`TUI-PRD.md`](TUI-PRD.md) for the main dashboard design, [`ah-agent-record.md`](ah-agent-record.md) for the SessionViewer UI, and [`TUI-Color-Theme.md`](TUI-Color-Theme.md) for the shared color theme and semantic definitions. The choice of UI (SessionViewer vs Agent Activity TUI vs json-normalized) does **not** change how recording works: `ah agent record` always captures stdout/stderr plus shim streams; UIs simply notify the recorder about snapshots and forward shim data.
 
+> **Presentation (2026-11-19).** The Agent Activity view hides, coalesces and
+> merges events, and offers a verbosity knob, by the rules it shares with the
+> WebUI's GUI view: [Activity-Feed-Presentation.md](Activity-Feed-Presentation.md).
+> Since 2026-11-23 the knob is the four GUI styles, and Executive renders a
+> turn's executive summary as text
+> ([Executive-Turn-Summary.md → ETS-AREQ13](Executive-Turn-Summary.md#ets-areq13-executive-in-the-tui)).
+
 ## Implementation Notes
 
 The Agent Activity TUI has two runtime implementations:
@@ -132,8 +139,8 @@ The Agent Activity interface moves beyond a simple log stream to a structured **
            - **Failure**: `color:failure` (red) if the command's exit code is non-zero.
            - **Skipped**: `color:muted` (gray) if the command was not executed (pipe broken by prior failure).
            - **Running**: `color:accent` with pulse animation if the command is currently executing.
-         - **Pipeline Byte Indicators**: For pipelines (`cmd1 |1.2K| cmd2`), byte count labels are rendered inline between doubled pipe characters (e.g., `|1.2K|`), showing how much data flowed through each pipe. This inline placement works correctly with multi-line pipelines.
-           - **Content**: Shows the output size in **bytes** (e.g., `213B`, `1.2K`).
+         - **Pipeline Byte Indicators**: For pipelines (`cmd1 | 1.2 KB cmd2`), the pipe symbol `|` is drawn normally and is immediately followed by the byte count as a dim inlay hint (as IDEs inject inlay hints into code: smaller or dimmer than the command, at most a subtle background, no border, no doubled pipes), then the next command follows with normal spacing. This inline placement works correctly with multi-line pipelines. The operator (2026-11-23): "It was drawing the pipe symbol normally followed by a relatively dim text for the byte count (in human-friendly notation that rounds it to a reasonable unit and approximation when necessary). After the counter, the next command follows naturally. It looks a bit like the inlay hints that some IDE inject in code."
+           - **Content**: Shows the output size in human-friendly units rounded to about two significant digits, marked `~` when rounded (e.g., `213 B`, `~1.2 KB`, `~14 KB`, `~3.4 MB`); the exact count is in the tooltip.
            - **Tooltip**: On mouse hover, displays detailed counts for **bytes**, **tokens**, and **lines**.
            - **Interaction**: Clicking the indicator opens the **Output Inspection Modal** (see [Output Inspection Modal](#output-inspection-modal)).
          - **Stop Button**: A stop button `■` is displayed for running commands.
@@ -249,9 +256,10 @@ session, `keys:toggle-changes-pane` shows the changes sidebar on the
 right, as the WebUI's
 ([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-requirements-are-a-tab-of-their-own-and-come-first)
 own its content): the Requirements, Specs, Implementation Details, Tests and
-Code tabs (`Tab` / `Shift+Tab`), in the scope of the session. On the
-Requirements tab, `keys:approve-areq`, `keys:reword-areq` (an inline edit in the
-Task Entry text area), `keys:reject-areq` and `keys:comment-areq` act on the selected
+Code tabs (`Tab` / `Shift+Tab`; renamed and reordered and the "Needs you" strip
+removed on 2026-11-18/19, RS-AREQ9 and RS-AREQ12), in the scope of the session.
+On the Requirements tab, `keys:approve-areq`, `keys:reword-areq` (an inline edit
+in the Task Entry text area), `keys:reject-areq` and `keys:comment-areq` act on the selected
 proposed AREQ, and `keys:cycle-changes-grouping` cycles the grouping (per
 milestone, per commit) in a branch session; the keys are assigned in
 [TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md) (the **Conversations and
@@ -454,18 +462,22 @@ Approved as written by the operator (operator decision, 2026-11-10; proposed
 equivalent of the WebUI task-details page, and offers the same means to decide
 (FM-AREQ17 in [Manager-Agent.md](Manager-Agent.md#fm-areq17-the-session-window-is-the-task-details-page-of-the-terminal)):
 
-- **Inbox controls.** A status-bar segment (placed per
-  [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)):
-  `‹ N ›` — the count of inbox items waiting for the
-  operator, between Prev and Next. They walk the server's inbox order with the user's
+- **Inbox controls.** Two widgets at the start of the status row's left group
+  (the global shortcuts, placed per
+  [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments),
+  SVSB-AREQ14): the bell with its count, `🔔 N`, the count of inbox items
+  waiting for the operator, then `Alt+] Next in inbox`. They walk the server's
+  inbox order with the user's
   default cursor ([Inbox-Prioritization.md → CLI and Streaming](Inbox-Prioritization.md#cli-and-streaming));
   the count takes the blocked accent while any item's agent is stopped. Keys:
-  `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`). `‹` and `›` are
-  click targets doing what the keys do, and in the live recorder's native view
-  these two keys are the only Agent Harbor keys that need no leader; the
-  segment, its keys and its buttons are present only while inbox navigation is
-  available ([`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
-  LRK-AREQ7).
+  `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`). `Next in inbox`
+  is a click target doing what its key does; Prev stays a key, with no button.
+  In the live recorder's native view these two keys are the only Agent Harbor
+  keys that need no leader; the widgets and their keys are present only while
+  inbox navigation is available ([`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
+  LRK-AREQ7). Under an external multiplexer, Next focuses the target's own
+  pane and this window keeps its session (the 2026-11-19 amendment under **What Next does to the screen**,
+  below).
 - **Progress trackers.** For a session working on a plan, `M4/9` with the current
   milestone's deliverables done/total, as the WebUI breadcrumb's progress bar.
   Activating it opens the **progress popup** — an `ah-mux-ah` overlay with the
@@ -492,6 +504,29 @@ Agent Harbor's multiplexer abstraction (FM-AREQ18), in this order:
    workspace and no SSH. `Alt+[` returns to the previous one.
 3. With `inbox.navigation = "open"`, step 2 instead opens a new window or pane for
    the target per the launch split mode.
+
+☐ Amended (operator, 2026-11-19): "Under an external multiplexer, moving to the
+next input focuses the external multiplexer instead of switching the current
+window. Perhaps the external multiplexer configuration should be flexible
+enough to be able to express my current fleet setup with the bastion, the
+focus pane operation, etc. Agent Harbor should clearly not ship anything
+that's coupled with my personal setup, but it can feature configuration knobs
+such as multiplexer switching commands that can allow my custom setup to be
+properly integrated."
+
+- **An external multiplexer focuses, and the window stays.** When the session
+  TUI runs inside an external multiplexer, Next brings the target's own pane
+  to the front. This window keeps showing its session. Step 2 (following the
+  target in this window) applies only when no pane can be focused: no
+  external multiplexer, or step 1 and the focus command below both fail.
+- **A focus command for setups Agent Harbor cannot see.** A pane on another
+  host, or on another multiplexer server behind nested clients, is invisible
+  to step 1. Between steps 1 and 2 Agent Harbor runs the user's
+  `focus-command`
+  ([TUI-Multiplexers-Overview.md → External focus commands](Terminal-Multiplexers/TUI-Multiplexers-Overview.md#external-focus-commands)),
+  with the target's host, window and pane as recorded when the session was
+  launched. Agent Harbor ships no such command and nothing specific to one
+  person's layout. It ships only the setting and the placeholders it fills.
 
 The tree of live work and the inbox groups that navigation walks are provided per the
 multiplexer's tier
@@ -640,8 +675,10 @@ same conventions as `MODAL_NAVIGATION_MODE`.
 
 ## Footer Shortcuts (`?` help modal)
 
-The shortcut hints are **not** shown inline in the status bar (see
-[Footer](#footer)).
+The status bar shows only its shortcut widgets: the global shortcuts at the
+left and the contextual ones at the right
+([Session-Viewer-Status-Bar.md → SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14);
+see [Footer](#footer)).
 Pressing `?` opens the keyboard-shortcut help modal, which lists the
 context-sensitive shortcuts with key labels sourced from the live keymap:
 
@@ -655,7 +692,7 @@ context-sensitive shortcuts with key labels sourced from the live keymap:
   editor in the task's workspace (leader `t`, `g`, `e`); the command palette's
   "Open another …" commands open a second one instead of focusing the open one ([TUI-PRD.md § Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)).
   These are also listed in the status row (Session-Viewer-Status-Bar.md
-  SVSB-AREQ13), the one exception to keeping shortcut hints out of it.
+  SVSB-AREQ13), as contextual shortcuts.
 - **Search Mode** footer: `keys:incremental-search-forward` Next •
   `keys:incremental-search-backward` Prev • `keys:activate-current-item` Select •
   `keys:dismiss-overlay` Cancel

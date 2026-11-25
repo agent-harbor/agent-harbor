@@ -303,7 +303,9 @@ shell. It exits 0 when it ran, including when there was nothing to do; 78 on a
 host with no holder backend; 75 when it kept everything because it could not
 see the holders this time (a listing it cannot trust, `/proc` unreadable or
 namespaced, no `flock`), so a timer tells "could not look" from "nothing to
-do"; and another non-zero status when a step failed.
+do"; and another non-zero status when a step failed, among them the LRU
+sweep's and the pruner's 124 (cut off by the run bound) and 75 (a lock held
+past its holder's bound), CTL-AREQ11.
 
 _Rationale:_ the existing sweeps ran only on dev-shell entry and around test
 suites, so a host where nobody built kept everything. Agent Harbor's dev
@@ -347,6 +349,75 @@ _Observed by:_ `a_live_process_in_the_checkout_holds_its_targets`,
 `scripts/sweep-cargo-target-lru.sh`, `scripts/lib/cargo-target-root.sh`,
 `scripts/lib/cargo-target-holders.sh` (`ah_process_cwds`) and
 `nix/devshell.nix` (CTL-M3).
+
+### CTL-AREQ11: A sweep or prune never holds its locks for ever
+
+Both deleting scripts run one at a time behind an flock, and a run that finds
+it taken skips: the LRU sweep per root (`<root>/.lru-sweep/lock`), the unit
+pruner per target directory (`<target>/.unit-prune/lock`). The pruner also
+holds each profile's `.cargo-lock` while it prunes that profile (CTL-AREQ2),
+and every build into the target waits for that lock. So a run that hangs must
+not keep any of them:
+
+- **A bound on the run.** The run proper is the script again under
+  `timeout(1)`, which after `--max-run-seconds` sends SIGTERM, then SIGKILL
+  30 s later, to the run's whole process group. The default is 7200 for the
+  sweep and 3600 for the pruner (the longest run measured, a dry run over a
+  root with a 945 GiB directory, took about 11 minutes); 0 turns the bound
+  off. A lock taken with flock is held by an open file description that every
+  subshell and child inherits, so stopping the script alone would not free
+  it. The run then exits 124 and says that it was
+  cut off and whether its lock is free. Stopping either at any point is safe:
+  the sweep renames a directory out of the namespace before deleting it, and
+  the next sweep removes what a stopped one left (`.evicting-*`); the pruner
+  removes a unit's fingerprint before the rest of it, so Cargo trusts nothing
+  a stopped prune half-removed. The pruner's use-stamp and record
+  (`--suite-start`, `--suite-end`) are written before the bounded run starts,
+  by the process the suite called, so the stamp's owner is never the
+  `timeout`. Without `timeout(1)` the run says it is not bounded.
+- **A record of the holder.** The run that takes the run lock writes
+  `lock-holder` beside it: its pid, its start identity (so a reused pid is not
+  taken for it), when it took the lock, and its bound (the run bound plus the
+  kill grace and 60 s; 6 h for a run that is not bounded). A run that finds
+  the lock taken within that bound skips as before, naming the holder. Past
+  it, it reports the lock as stale on stderr — the holder still running, or
+  gone while something it started still holds the lock, with that process's
+  pid — and exits 75. It never stops the holder: what a hung run needs is for
+  someone to look at it. A holder that is gone has released the lock already,
+  so its record is history and the next holder overwrites it. A
+  `.cargo-lock` gets no record, because Cargo takes it too; the bound is what
+  frees it.
+- **No self-feeding input.** Neither script, nor the libraries they share,
+  feeds a listing to a loop through a here-string. Bash (5.1 on) writes such a
+  text of up to 64 KiB into a pipe that the same process reads only
+  afterwards. When the kernel does not let that pipe hold all of it (a macOS
+  pipe starts at 16 KiB and grows only while kernel pipe memory allows; a Linux
+  user over `fs.pipe-user-pages-soft` gets pipes of one or two pages), the
+  write blocks for ever. A loop walks the text in memory instead (`ah_split_lines`).
+
+_Rationale:_ on m3 a sweep started on 2026-11-15 held the lock for six days,
+until it was killed by hand on 2026-11-21, and every sweep in between only
+logged "another sweep holds … lock; skipping" while the root grew. The stuck
+process was a command substitution of the holder scan, not the sweep itself:
+no children, no CPU time, both ends of a 16 KiB pipe open, and the lock fd
+inherited, right after the sweep had measured its 123 GiB root — the third
+point's mechanism. The pruner fed the same holder listing to itself the same
+way, while holding a `.cargo-lock`.
+_Observed by:_ `no_here_string_in_the_sweep_the_pruner_or_their_libraries`,
+`the_splitters_parse_large_and_awkward_input_like_read`,
+`a_holder_listing_larger_than_a_pipe_buffer_is_read_whole`,
+`a_hung_sweep_is_stopped_within_its_bound_and_releases_the_lock`,
+`the_run_after_a_stopped_one_sweeps`,
+`a_lock_within_its_bound_is_an_ordinary_skip`,
+`a_live_holder_past_its_bound_is_reported_and_left_alone`,
+`a_lock_held_after_its_recorded_holder_exited_is_reported`,
+`a_record_left_by_a_holder_that_is_gone_does_not_block`,
+`a_hung_pruner_is_stopped_within_its_bound_and_releases_the_cargo_lock`,
+`the_prune_after_a_stopped_one_prunes` and
+`a_pruner_lock_held_past_its_bound_is_reported_and_left_alone` in
+`tests/cargo-target-run-bound-test`. Implemented in
+`scripts/lib/cargo-target-run-bound.sh`, `scripts/lib/cargo-target-holders.sh`,
+`scripts/sweep-cargo-target-lru.sh` and `scripts/prune-cargo-target-units.sh`.
 
 ## Out of scope
 

@@ -502,12 +502,12 @@ sequence number, which join the recorder's recording.
 the `AH_DAEMON_*` coordinates from its environment (`INTERNAL_ENV_VARS`), and
 hands the wrapper what the route needs:
 
-| Route                             | When                                                                                                 | What the wrapper is handed                                                                                                                                                                                                               |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Direct, as requested              | The caller set `AH_TASK_MANAGER_DIRECT_SOCKET=1` (the REST executor, a harness that owns the socket) | Nothing more; the caller owns the socket                                                                                                                                                                                                 |
-| Direct to the daemon              | The recorder's task-manager socket is the daemon's own                                               | `AH_TASK_MANAGER_DIRECT_SOCKET=1` and the daemon's PID file (`AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE`), so it waits for a socket the daemon is still binding                                                                      |
-| Direct to the daemon's own socket | The recorder's socket is another one, e.g. the short-lived one of a local `ah task create`           | The same two variables, and the daemon's own socket as its `--task-manager-socket` in place of the recorder's: the one the daemon's PID file publishes, or, while no daemon has published one, the one the recorder's daemon start binds |
-| Daemon-client                     | The daemon runs and publishes no task-manager socket                                                 | The daemon's PID file and control socket (`AH_ACP_CLIENT_DAEMON_PID_FILE`, `AH_ACP_CLIENT_DAEMON_CONTROL_SOCK`), which the wrapper's daemon discovery uses instead of its own environment                                                |
+| Route                             | When                                                                                                                                                          | What the wrapper is handed                                                                                                                                                                                                                                                   |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Direct, as requested              | The caller set `AH_TASK_MANAGER_DIRECT_SOCKET=1` (the REST executor, a harness that owns the socket)                                                          | Nothing more; the caller owns the socket                                                                                                                                                                                                                                     |
+| Direct to the daemon              | The recorder's task-manager socket is the daemon's own                                                                                                        | `AH_TASK_MANAGER_DIRECT_SOCKET=1` and the daemon's PID file (`AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE`), so it waits for a socket the daemon is still binding, and `AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED=1` when the launch could observe that daemon's state |
+| Direct to the daemon's own socket | The recorder's socket is another one, e.g. the short-lived one of a local `ah task create`, and a daemon is running or being started at the launch's PID file | The same variables, and the daemon's own socket as its `--task-manager-socket` in place of the recorder's: the one the daemon's PID file publishes, or, while the daemon has not published one, the one the recorder's daemon start binds                                    |
+| Daemon-client                     | The daemon runs and publishes no task-manager socket, or the recorder's socket is not the daemon's and no daemon is running or being started                  | The daemon's PID file and control socket (`AH_ACP_CLIENT_DAEMON_PID_FILE`, `AH_ACP_CLIENT_DAEMON_CONTROL_SOCK`), which the wrapper's daemon discovery uses instead of its own environment                                                                                    |
 
 Requirements:
 
@@ -525,6 +525,19 @@ Requirements:
 - **The wrapper never starts a daemon on a direct route.** It waits for the
   daemon's socket only while the named daemon is running or being started,
   and fails promptly, naming the daemon, once it is gone.
+- **Running or being started is observed, not assumed.** A daemon is
+  running when it holds its instance lock (or, predating the lock, its PID
+  file's process is alive), and being started when a client holds the spawn
+  lock beside its PID file (`ah_server::client::observe_daemon_start`).
+  `ah agent start` hands the daemon's own socket in place of another
+  recorder socket only on that evidence; whether a socket exists is not
+  consulted, since a daemon being started has not bound it yet. Neither lock
+  file beside the PID file means no daemon has run or been started there:
+  the wrapper treats that as no daemon running or being started, waiting
+  only the short absence grace in which a recorder takes the spawn lock,
+  unless the launch observed the daemon's state
+  (`AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED`). Then the wrapper's own
+  view is one its sandbox hides, and it waits as for a daemon being started.
 - **Daemon-client: both or neither.** A wrapper given one coordinate without
   the other uses its own discovery, which is what an unrecorded wrapper
   does. If the launch's daemon is not running when the wrapper's first event
@@ -541,14 +554,27 @@ wrapper on the daemon-client route with nothing handed to it: it resolved a
 daemon from the environment left after the scrub, the platform default of
 its `HOME`. A launch under an isolated `AH_HOME` had the wrapper report to,
 and start, a second daemon at that default. In a local task window, whose
-`HOME` is the user's real one (`GenericLocalTaskManager::build_pane_env_vars`
-resolves it past `HOME`), that daemon ran in the user's own state root with
+`HOME` is the user's real one outside the test harness
+(`GenericLocalTaskManager::build_pane_env_vars` resolves it past `HOME`; under
+the harness it is the test's own, see
+[Auto-Daemonization.md § Test-run binding](Auto-Daemonization.md#test-run-binding)),
+that daemon ran in the user's own state root with
 the user's configuration, its sync servers included; started from inside the
 agent's supervised tree, it was retired with the session only when the tree
 walk found it. A launch without `AH_HOME` resolved the same default as its
 recorder, and there the wrapper was the second sequenced producer described
-above. Tests: `recorded_acp_event_route_reports_an_explicit_direct_route_as_direct`
+above. From 2026-11-22 to 2026-11-24 the direct route to the daemon's own
+socket was chosen whenever no daemon had published a socket, whether or not
+one was running or being started: a launch whose recorder reports to no
+daemon (the real-agent cells of `remote_agent_matrix`, whose harness owns the
+recorder's socket) had its wrapper wait for a socket nothing would bind, and
+since no lock file was visible it waited until the ACP client's watchdog.
+Tests: `recorded_acp_event_route_reports_an_explicit_direct_route_as_direct`
+and `recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves_it`
 (`crates/ah-cli/src/agent/start_tests.rs`),
+`direct_socket_wait_gives_up_on_a_daemon_nobody_ever_started` and
+`direct_socket_forwarder_fails_promptly_for_a_daemon_nobody_started`
+(`crates/ah-tui/src/acp_client.rs`),
 `acp_wrapper_is_handed_the_daemon_of_its_launch_on_the_daemon_client_route`
 (`crates/ah-agents/src/acp.rs`),
 `the_daemon_client_route_reports_to_the_daemon_its_launch_named`

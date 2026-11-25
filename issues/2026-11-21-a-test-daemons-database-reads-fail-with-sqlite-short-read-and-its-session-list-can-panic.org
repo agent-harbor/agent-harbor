@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open -- mode 3 fixed (2026-11-24); modes 1, 2 and 4 handed to SDS3's owner (see "Hand-over")
   :recorded: 2026-11-21
   :observed_in: agent-harbor =0bd3050c547= (=session-migration=), with and without the ACP daemon-route fix; m3 (macOS) and =nixos-ci-bare-001= (Linux), =launcher-commands-e2e::launcher_session_priority=
   :area: =crates/ah-rest-server/src/handlers/sessions.rs= (=list_sessions=, the page slice); the daemon's SQLite access (=recording_summaries=, =wait_state=, =recorder= =recordings_index=)
@@ -85,6 +85,52 @@
   replaces the file it has open, or when an interposed =pread= returns
   less than asked.
 
+  *Found 2026-11-23 (a cause of modes 1 and 4, and of the corruption in
+  mode 2; not the only one, see "Still observed").* Since =0b0ab693916= (SDS3 step 4, 2026-11-19: after the passing
+  =2a3e099= runs, before =0bd3050c547=) every unkeyed =Database::open= and
+  =open_sqlite_read_only= looked at the file's header first
+  (=refuse_unkeyed_open_of_encrypted_file= -> =sqlite_file_is_plaintext=),
+  opening it with =std::fs::File= and closing it again. SQLite's Unix locks
+  are POSIX =fcntl= locks, owned by the process: that =close= dropped every
+  lock the process's own connections held on the file
+  ([[https://www.sqlite.org/howtocorrupt.html][howtocorrupt]] § 2.2). A WAL
+  connection keeps a shared lock on the database file for as long as it is
+  open (=pager_unlock= keeps it in WAL mode). The daemon opens
+  =daemon.sqlite= many times in one process, so after its second open it held
+  no lock; the next other process to close its last connection (=ah task
+  create=, a recorder, a test reading the file) got the exclusive lock in
+  =sqlite3WalClose=, took itself for the last user, checkpointed, and deleted
+  =-wal= and =-shm= under the daemon. Measured on m3 by
+  =crates/ah-local-db/tests/in_process_open_keeps_sqlite_locks.rs= (a real
+  child process): the shared-lock range is held before the second open and
+  free after it, and once the child has written and closed, =-wal= and =-shm=
+  are gone; the daemon's next commit is invisible to other processes, and
+  the child's next commit is invisible to the daemon (mode 4), each in its
+  own log under the same rowid, which a checkpoint then merges into one file
+  (=SQLITE_CORRUPT=). A daemon connection opened afterwards pairs a new
+  =-wal= with the old wal-index, reading frames past its end: the short read
+  of mode 1.
+
+  Ruled out: two SQLite libraries in one process (=Cargo.lock= has one
+  =libsqlite3-sys=, =links = "sqlite3"=, and sqlx and rusqlite share it); the
+  SDS3 in-place encryption (it replaces the file, but runs only with
+  =AH_TEST_DAEMON_DB_KEYING=1=, which only the SDS3 tests set); legacy
+  recreation (=delete_legacy_sqlite_database= runs under the migration lock
+  for files of the retired migration chain only); a count/row mismatch
+  inside =list_filtered_prefix= (both queries run in one transaction). The
+  command-trace shim is not needed to reproduce the in-process lock loss
+  (the test runs without it); whether it plays a part in what remains (see
+  "Still observed") is open, though its Linux =fcntl= hook forwards the
+  lock argument whole.
+
+  *Mode 3, separately.* =DatabaseSessionStore::list_session_prefix_for_team=
+  counted as "cache-only" every listed session that was cached and absent
+  from an existence read made in a separate, earlier transaction than the
+  page's. A row committed between the two reads (a create racing the list,
+  or the stale and fresh snapshots of the broken state above) was counted
+  twice, once as a row and once as a cache entry: =total= 2 for 1 collected,
+  the panic's numbers.
+
 * Expected
 
   A daemon's own database does not return short reads under a test load, and
@@ -114,3 +160,154 @@
   daemon's database through the command-trace shim (a short read is what a
   truncated =pread= looks like; compare the fixed
   [[file:2026-11-07-the-command-trace-shim-truncates-fcntl-pointer-arguments.org][fcntl truncation]]).
+
+* SDS3 part of the fix (2026-11-23)
+
+  - =ah-local-db=: =sqlite_file_is_plaintext= and the SDS3 WAL-mode check
+    read the header through SQLite's default VFS
+    (=connection::read_sqlite_file_prefix=), whose =unixClose= keeps a
+    descriptor open while the process holds locks on the file, instead of a
+    =std::fs::File=. The VFS is given the name its =xFullPathname= makes, as
+    SQLite's pager gives it (its =xOpen= uses =O_NOFOLLOW=, so a
+    =daemon.sqlite= reached through a symbolic link would otherwise fail to
+    open). The chat-history migration's =*.pre-sds3.bak= backup, which the
+    daemon makes with its own pool open, had the same defect
+    (=std::fs::copy= of the file, its =-wal= and its =-shm=): it now reads
+    the main file through the VFS (=connection::copy_sqlite_main_file=),
+    copies the =-wal= (SQLite locks nothing on it) and leaves the =-shm= to
+    be rebuilt. Test: =tests/in_process_open_keeps_sqlite_locks.rs=, real
+    child process; on m3 its =Database::open= and =open_sqlite_read_only=
+    cases failed before the fix and pass after, and its backup case failed
+    with =std::fs::copy= (=FREE=) and passes with the VFS copy.
+  - =specs/Encrypted-Chat-History-Database.md= says how the header is read
+    and how the migration backup is made, and why.
+
+
+* Still observed with this fix (2026-11-23)
+
+  =launcher_session_priority= (whole file), base =fd4eb1ff02f= plus this fix and the
+  session-list total fix:
+
+  - m3, two runs (a CI runner's workspace test ran on the host during the
+    second): the first passed 22/22; the second failed 6 of 22. Four of
+    those daemons logged =SQLITE_CORRUPT= (=malformed=):
+    =e2e_cli_local_task_priority_is_stored_and_changeable= (with
+    =code: 522= first; =ah session list= answered HTTP 500 on it),
+    =e2e_cli_recorder_wrapped_agent_start_ctrl_c_interrupts_its_agent=,
+    =…_ctrl_c_reaches_the_agent_once= and
+    =…_sighup_to_the_launch_alone_settles_interrupted=. The other two,
+    =…_recorder_sigterm_reaches_the_agent_once= (its launch printed
+    "joining the daemon this launch's recorder reports to did not finish
+    within 30s") and =…_sigterm_keeps_an_operators_stop=, logged no
+    database error.
+  - =nixos-ci-bare-001=, three runs (=a2rev-sp1..3=): 3, 2 and 1 failures
+    of 29. Mode 1 and the corruption are *not* gone:
+    =e2e_cli_local_task_priority_is_stored_and_changeable= (=sp2=) logged
+    =code: 522= right after its second task session completed
+    (21:16:36.97Z), then =malformed= and "the session list counted more
+    sessions than it collected", and failed with =ah session list= exiting
+    1; =e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrupted=
+    (=sp1=) logged =SQLITE_CORRUPT= 1.4 s after its recorder reported the
+    session =failed= and left the row =running=.
+  - =e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop=
+    failed 3/3 with the row =running= after the stop, with no database
+    error in its logs: the recorder stop issue
+    (the kept-recorder-stop issue, fixed and landed in =4df3c8ab083=),
+    not this one, by its evidence. It failed in the base's whole-package
+    run too (=nsrev-launcher=, 2026-11-23).
+  - =e2e_cli_local_task_priority_is_stored_and_changeable= (=sp1=) failed
+    with =("normal", "completed")= for the task created with
+    =AH_PRIORITY=low=, with no database error: the environment's priority
+    did not reach the session. Not this issue's modes; unrecorded so far.
+
+  So another process in the session tree (the task window's =ah task
+  create=, recorder or =ah agent start=, or a sandboxed child) still
+  releases or bypasses SQLite's locks on =daemon.sqlite=, on both hosts. Next:
+  trace =fcntl=/=close= on the fixture's =daemon.sqlite= (=strace -f -e
+  trace=fcntl,close,openat,unlink= on the daemon and the task window) in a
+  failing run, and find the process that unlinks =-wal=/=-shm= while the
+  daemon is up (on macOS, =fs_usage= or =dtruss= on the same calls).
+
+* Fixed: mode 3 (2026-11-24)
+
+  - =ah-rest-server=: the prefix total is =session_prefix_total=, derived
+    from the page's own rows and the sessions listed (rows the in-memory
+    filters dropped are subtracted, cache entries not in the page added),
+    so an unbounded page totals exactly the sessions listed. The handler's
+    clamp stays as a guard.
+  - Tests: =ah-rest-server= =models::tests=
+    (=a_listed_row_is_counted_once_even_when_it_was_cached=,
+    =the_prefix_total_follows_the_sessions_listed=, and a case over every
+    combination of in-memory filters and cache entries).
+
+* Hand-over: modes 1, 2 and 4 (2026-11-24)
+
+  The investigation of 2026-11-23 found one cause of modes 1 and 4 and of
+  the corruption in mode 2 in SDS3 code (=ah-local-db=: the header check
+  =sqlite_file_is_plaintext= of SDS3 step 4, =0b0ab693916=, opened and
+  closed =daemon.sqlite= with a plain file handle, which drops the
+  process's POSIX locks on it). SDS3 belongs to the Fleet-Session-Archive
+  campaign, which is still changing that code, so the fix, its test and the
+  evidence are on the branch =session-migration-sds3-handover= for that
+  campaign to land or replace; it records them in this file there. With
+  that fix applied the launcher end-to-end tests still showed short reads
+  and =SQLITE_CORRUPT= on m3 and on Linux, so a second cause remains; it
+  is that campaign's to chase too. The next step proposed: trace =fcntl=,
+  =close=, =openat= and =unlink= on the fixture's =daemon.sqlite= during a
+  failing run (=strace -f= on Linux, =fs_usage= on macOS) and find the
+  process that removes =-wal= and =-shm= while the daemon is up.
+
+  Taken over 2026-11-24 by the Fleet-Session-Archive campaign
+  (gpu-server-002, =session-archive=): the branch's fix is merged as is,
+  and the second cause is being traced there.
+
+* Traced on gpu-server-002 (2026-11-24)
+
+  Base: =agents= at =6e51234fec2b= (and, for the last three runs, its merge
+  with =agents= of the same day), plus the fix above. Four whole-file runs
+  of =launcher_session_priority=, 29 tests each: two plain (29/29 and
+  29/29) and two under =strace -f -y -e
+  trace=openat,close,fcntl,unlink,unlinkat,rename,renameat,renameat2,truncate,ftruncate=,
+  with every line that names =daemon.sqlite= kept (68 k and 76 k lines).
+  The first traced run passed 29/29. The second failed one test,
+  =e2e_cli_recorder_wrapped_agent_start_sigterm_stops_agent_and_settles_row=
+  ("the row … is still running with nothing left to settle it"). Its
+  daemon log has no database error.
+
+  No run logged =code: 522=, =SQLITE_CORRUPT= or =malformed=: not the 117
+  kept test logs, not the four runs' own output, not the daemon log of the
+  failing test. The traces show no lock loss either:
+  - Every =openat= of a fixture's =daemon.sqlite=, =-wal= or =-shm= carries
+    =O_NOFOLLOW=, as SQLite's Unix VFS opens files; no plain handle (a
+    =std::fs::File= opens without it) touched the files.
+  - Replaying each trace in order, every unlink of a =-shm= was made
+    while its unlinker held the exclusive lock, which the kernel grants
+    only when no other process holds a lock. The few unlinks made while
+    another pid still had the =-shm= open (7 and 11) were all made after
+    that pid's last system call: it had exited, and the kernel had
+    released its locks. That is SQLite's normal cleanup by the last
+    connection to close, not a live connection losing its locks.
+
+  So on this host the second cause does not reproduce with the fix, and
+  the one failure seen belongs to mode 2's lock-free variant, which the
+  previous section attributes to
+  the kept-recorder-stop issue (landed in =4df3c8ab083=).
+  The issue stays open for the failures seen on m3 and
+  =nixos-ci-bare-001= after the fix: they need the same trace on one of
+  those hosts in a run that logs =522= or =SQLITE_CORRUPT= (on macOS,
+  =fs_usage -w -f filesys= filtered to the fixture's =daemon.sqlite=). The
+  check that matters in such a trace: a pid that unlinks =-wal=/=-shm=
+  while another pid that still has =-shm= open goes on to make system
+  calls on the database.
+
+  Found in the same runs and recorded elsewhere: the operator's stop left
+  =running= (=e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop=,
+  3 of 3 on Linux, no database error) was attributed to
+  the kept-recorder-stop issue (landed in =4df3c8ab083=),
+  but measured on 2026-11-24 it is this issue's mode 2: the daemon had lost
+  its lock on =daemon.sqlite= and wrote the stop into a =-wal= another
+  process had already deleted (no error is logged for that); the evidence is
+  in that issue's "Observed (2026-11-24)" (deleted on landing; read it with
+  =git show 4df3c8ab083:issues/2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution.org=); a
+  task created with =AH_PRIORITY=low= stored as =normal= is
+  [[file:2026-11-24-a-local-task-created-with-ah-priority-low-is-intermittently-stored-as-normal-on-linux.org]].

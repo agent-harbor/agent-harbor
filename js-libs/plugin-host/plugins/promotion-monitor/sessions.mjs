@@ -23,11 +23,11 @@
  *   - Session ids are kept whole (promotion-status prints 8 characters, though
  *     its JSON keeps them whole) and idle hours unrounded (it rounds to 0.1 h).
  *
- * The plugin has no sessions source yet: reading the server's session list
- * needs a plugin read the Plugin Framework does not specify (`data.read` serves
- * the analytics rollup only; milestones/2026-11-04-Promotion-Monitor.milestones.org
- * PMON-M3, operator decision pending). This module is the join over a plain
- * session array, so once a source exists only the read is missing.
+ * The sessions come from the `sessions.read` capability (`ctx.sessions.list`,
+ * protocol 1.3; the operator's decision of 2026-11-22,
+ * milestones/2026-11-04-Promotion-Monitor.milestones.org PMON-M3), whose
+ * sessions carry exactly the fields {@link PlainSession} names; `index.mjs`
+ * reads them each refresh and this module joins them.
  *
  * Pure: no I/O, the current time passed in.
  */

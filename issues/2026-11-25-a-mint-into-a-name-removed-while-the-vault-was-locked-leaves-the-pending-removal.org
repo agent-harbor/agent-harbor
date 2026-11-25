@@ -1,0 +1,77 @@
+#+TITLE: A mint into a name removed while the vault was locked leaves the pending removal in place
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ 453dad93af (code read here; the run was the remote LLM proxy host's pinned ah, whose commit was not recorded)
+  :area: crates/ah-cli/src/credentials/vault_bridge.rs (apply_pending_removals), crates/ah-cli/src/credentials/mint.rs, specs/Credential-Minting-and-Sync.md (Deleting an account across devices)
+  :plan: milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org, VP3 (defect 1)
+  :END:
+
+* Observed
+
+  On the remote LLM proxy's credential store (=AH_HOME=/var/lib/agent-harbor-llm-proxy/ah-home=):
+
+  - =ah credentials remove simeon-paunov= ran on 2026-11-08 while the vault
+    was locked, so the removal was written to =pending-removals.json= in the
+    credentials directory instead of being sealed as a tombstone.
+  - =ah credentials mint --provider claude --account simeon-paunov= ran on
+    2026-11-24 and stored the account again.
+  - Afterwards =pending-removals.json= still held the 2026-11-08 entry for
+    =simeon-paunov= (seen by the manager on 2026-11-25).
+
+* Expected
+
+  [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
+  § "Deleting an account across devices", bullet "A locked vault":
+
+  #+begin_quote
+  If the vault cannot be unlocked without a prompt, the removal is written to
+  =pending-removals.json= in the credentials directory (registry metadata and
+  the removal time, no credential) and sealed by the next unlocked =push=,
+  =sync= or background pass; a name re-added in the meantime drops the pending
+  entry.
+  #+end_quote
+
+  The mint re-added the name, so the entry should be gone. VP0 of the plan made
+  the bullet say when: "the =mint=, =add= or =import= that stores the name under
+  the same agent removes its entry from =pending-removals.json= as it stores the
+  account, whether or not the vault is unlocked".
+
+* Evidence
+
+  Reproduction (VP3 turns it into the regression test): on a temporary store
+  (=AH_HOME= in a =mktemp -d= directory, a vault created with =ah credentials
+  init=), add a Claude account =acct-a=, then with the vault locked (no
+  passphrase source, stdin not a terminal) run =ah credentials remove acct-a=:
+  the report is =pending= and =pending-removals.json= lists =acct-a=. Then run
+  =ah credentials mint --provider claude --account acct-a --from-stdin= with a
+  token on stdin. Today =pending-removals.json= still lists =acct-a=.
+
+  Inferred from reading, not run: the only code that drops an entry is
+  =apply_pending_removals= (=vault_bridge.rs=), called at the start of an
+  unlocked push reconcile and of a background pass. It seals a tombstone unless
+  the registry's account of that name has =created= later than the removal's
+  =deleted_at=. So the entry is dropped only by a later unlocked pass, and only
+  if the re-added account carries a new =created=. An account that comes back
+  with its old =created= (for example a metadata entry recomputed from a vault
+  object the locked removal never tombstoned, then minted into as an existing
+  account) would get a tombstone sealed over the fresh credential at that pass,
+  removing it on every device. On the proxy store no pass is ever unlocked
+  without a prompt today (it has no non-interactive passphrase source; see
+  CRED-AREQ13), so the entry stays indefinitely.
+
+* Suggested direction
+
+  Drop the pending entry (name and agent) in the store path shared by =mint=,
+  =add= and =import=, under the same lock that writes the registry, as the
+  amended spec says. Keeping the =created > deleted_at= check in
+  =apply_pending_removals= as a second guard costs nothing.
+
+* Related
+
+  - [[file:2026-11-25-push-withholds-a-minted-claude-setup-token-as-a-rotating-login.org][push withholds a minted Claude setup token as a rotating login]]
+    (same account, same store; the stale pre-removal vault objects are one of
+    its candidate causes).
+  - CRED-AREQ13 in [[file:../specs/Credential-Automation.md][Credential-Automation.md]].

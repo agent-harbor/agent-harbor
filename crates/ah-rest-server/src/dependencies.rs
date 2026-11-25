@@ -180,6 +180,11 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
 /// statements, so a small pool serves it.
 const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 
+/// How often the hub checkpoints its SQLite WAL passively
+/// (`Database::spawn_wal_checkpointer`). At production's ingest rate (tens of
+/// KB/s) the WAL gains well under a MB between two checkpoints.
+const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Genesis tenant relations that no hosted serving path touches: the
 /// base-local `agents` and `runtimes` (SQLite local-mode stores only) and the
 /// durable-HA control plane `operations`, `shards`, `org_cell_routes`,
@@ -224,11 +229,16 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// server keeps (a multi-tenant one answers `404` on every proposal route),
 /// and the persisted per-session wait state
 /// (`20261120000200_session_wait_state`), which only a single-user server
-/// keeps. The feed log itself has hosted
+/// keeps, the cloud-session registry
+/// (`20261125000100_cloud_sessions`), whose routes the open server alone
+/// mounts, and the recorded workspace circuit-breaker states
+/// (`20261123000100_workspace_breaker_states`), which the dispatch gate
+/// writes beside the spend ledger and no hosted path reads or writes yet. The
+/// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
     "agents",
     "runtimes",
     "operations",
@@ -250,7 +260,9 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
     "account_limit_sync_devices",
     "account_limit_device_rosters",
     "account_limit_device_status",
+    "account_limit_latest_bindings",
     "account_standings",
+    "cloud_sessions",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -268,6 +280,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
+    "workspace_breaker_states",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -671,6 +684,34 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
+    /// Hand the Manager's answer to the question `session_id`'s recorder
+    /// parked (a native TUI session), as `DeliverManagerQuestionAnswer`. The
+    /// recorder's question pipe drives it into the agent's question.
+    ///
+    /// Like [`Self::inject_message`], it is fire-and-forget: success means
+    /// the recorder was handed the answer. The default errors: a controller
+    /// with no recorder must not report a delivery it did not make.
+    async fn deliver_manager_question_answer(
+        &self,
+        session_id: &str,
+        _answer: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is reachable for session {session_id}")
+    }
+
+    /// Deliver a person's answer to the question `session_id`'s recorder has
+    /// parked (a native TUI's question, AQA-AREQ1): the recorder's question
+    /// pipe recognizes the question on screen, drives `answer` (an option's
+    /// label, or the text) into it, marks the session attended and resumes it
+    /// as `Human`. A successful return means the recorder received the frame,
+    /// not that the agent took the answer.
+    ///
+    /// The default errors: a controller with no recorder must not report a
+    /// delivery it did not make.
+    async fn deliver_question_answer(&self, session_id: &str, _answer: &str) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is available to take an answer for session {session_id}")
+    }
+
     /// Snapshot whether a dedicated structured-prompt consumer is registered.
     /// [`Self::send_prompt`] revalidates this at the write boundary.
     async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
@@ -940,6 +981,18 @@ impl TaskController for TaskExecutor {
 
     async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
         self.inject_message(session_id, message).await
+    }
+
+    async fn deliver_manager_question_answer(
+        &self,
+        session_id: &str,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::deliver_manager_question_answer(self, session_id, answer).await
+    }
+
+    async fn deliver_question_answer(&self, session_id: &str, answer: &str) -> anyhow::Result<()> {
+        TaskExecutor::deliver_question_answer(self, session_id, answer).await
     }
 
     async fn structured_prompt_ready(&self, session_id: &str) -> bool {
@@ -4770,7 +4823,10 @@ impl DefaultServerDependencies {
     ///
     /// This wires the same database and session-store stack as `new()`, but does
     /// not start the task executor. Historical replay servers must not pick up
-    /// queued persisted sessions and execute them as fresh work.
+    /// queued persisted sessions and execute them as fresh work. Nor does it
+    /// start background workers: it catches the recordings index up inline
+    /// before returning, and runs no wait-state backfill and no delivery
+    /// projection recovery.
     pub fn new_read_only(config: ServerConfig) -> BuildFuture {
         Self::build_boxed(config, BuildOptions::read_only())
     }
@@ -4918,8 +4974,20 @@ impl DefaultServerDependencies {
             } else {
                 format!("sqlite:{}", config.database_path)
             };
-            Arc::new(Database::open(&db_url, &Default::default()).await?)
+            // HHP-M1: opening the database, its migrations included, is timed
+            // as the `migration` job (logged when over 1 s).
+            Arc::new(
+                ah_hub_metrics::time_job(
+                    ah_hub_metrics::Job::Migration,
+                    Database::open(&db_url, &Default::default()),
+                )
+                .await?,
+            )
         };
+        // The WAL is checkpointed off the request path (HHP-M5, audit row
+        // X3); `wal_autocheckpoint` only bounds it should this fall behind.
+        // Nothing on PostgreSQL or in-memory SQLite.
+        let _wal_checkpointer = db.spawn_wal_checkpointer(HUB_WAL_CHECKPOINT_INTERVAL);
         if real_hosted {
             let names = config
                 .hosted_pg_names
@@ -5174,11 +5242,13 @@ impl DefaultServerDependencies {
         }
 
         // Create AHR event writer registry if recordings directory is configured
+        // The hub keeps a writer open per active session: its cap follows
+        // its open-file limit rather than the daemon's 64 (HHP-M5, I5).
         let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
-            Arc::new(AhrEventWriterRegistry::new(
-                recordings_dir.clone(),
-                config.event_storage_policy,
-            ))
+            Arc::new(
+                AhrEventWriterRegistry::new(recordings_dir.clone(), config.event_storage_policy)
+                    .with_max_cached_writers(crate::ahr_events::writer_cap_for_this_process()),
+            )
         });
 
         let session_store = match (real_hosted, ahr_event_writers.as_ref()) {
@@ -6151,7 +6221,7 @@ impl DefaultServerDependencies {
             // presence-poll step.  The `ah server start` wiring swaps
             // this for a real Tart-backed launcher.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -6164,6 +6234,9 @@ impl DefaultServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
+            capability_registry: std::sync::Arc::new(
+                ah_rest_api_contract::CapabilityRegistry::default(),
+            ),
         };
 
         // Best-effort: pick up adapter manifests from
@@ -6179,9 +6252,13 @@ impl DefaultServerDependencies {
         crate::recording_summaries::start(&state);
         // The rows of the sessions that have none yet, or an incomplete or
         // outdated one (Session-Activity-States.md § "The wait state is kept
-        // per session", "Backfill").
-        if let Some(backfill) = crate::wait_state::start_backfill(&state) {
-            background_abort_handles.push(backfill.abort_handle());
+        // per session", "Backfill"). A read-only server runs no backfill,
+        // like the executor and the other background workers it does not
+        // start: it starts no background task and reads the rows it finds.
+        if start_executor {
+            if let Some(backfill) = crate::wait_state::start_backfill(&state) {
+                background_abort_handles.push(backfill.abort_handle());
+            }
         }
 
         if state.config.platform.byo_executor_enabled {

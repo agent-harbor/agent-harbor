@@ -52,14 +52,14 @@ args = ["stripe"]
 department = "finance"
 allowed_egress_hosts = ["api.stripe.com", "files.stripe.com"]
 read_only_tools = [
-  "stripe.balance.get",
-  "stripe.invoices.list",
-  "stripe.customers.get",
+  { tool = "stripe.balance.get", capability = "payments.read" },
+  { tool = "stripe.invoices.list", capability = "payments.read" },
+  { tool = "stripe.customers.get", capability = "payments.read" },
 ]
 write_gated_tools = [
-  { tool = "stripe.refunds.create", approval_category = "spend.approve", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" },
-  { tool = "stripe.credit_notes.create", approval_category = "spend.approve", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/credit-notes" },
-  { tool = "stripe.disputes.submit_evidence", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/disputes" },
+  { tool = "stripe.refunds.create", capability = "payments.refund", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" },
+  { tool = "stripe.credit_notes.create", capability = "billing.credit_note.issue", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/credit-notes" },
+  { tool = "stripe.disputes.submit_evidence", capability = "disputes.evidence.submit", artifact_dir = "departments/finance/outbox/disputes" },
 ]
 forbidden_tools = [
   "stripe.payouts.create",
@@ -79,7 +79,10 @@ categories = ["saas-connector"]
 [connector_policy]
 department = "finance"
 allowed_egress_hosts = ["api.mercury.com"]
-read_only_tools = ["mercury.accounts.list", "mercury.transactions.list"]
+read_only_tools = [
+  { tool = "mercury.accounts.list", capability = "treasury.read" },
+  { tool = "mercury.transactions.list", capability = "treasury.read" },
+]
 forbidden_tools = ["*"]
 "#;
 
@@ -94,9 +97,9 @@ categories = ["saas-connector"]
 [connector_policy]
 department = "marketing"
 allowed_egress_hosts = ["admin.example-cms.com"]
-read_only_tools = ["cms.posts.list"]
+read_only_tools = [{ tool = "cms.posts.list", capability = "cms.read" }]
 write_gated_tools = [
-  { tool = "cms.publish_post", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/posts" },
+  { tool = "cms.publish_post", capability = "cms.publish.public", artifact_dir = "departments/marketing/outbox/posts" },
 ]
 forbidden_tools = ["cms.site.delete"]
 "#;
@@ -112,9 +115,9 @@ categories = ["saas-connector"]
 [connector_policy]
 department = "legal"
 allowed_egress_hosts = ["api.docusign.net"]
-read_only_tools = ["esign.envelopes.get"]
+read_only_tools = [{ tool = "esign.envelopes.get", capability = "contracts.read" }]
 write_gated_tools = [
-  { tool = "esign.envelopes.send", approval_category = "legal.approve", artifact_dir = "departments/legal/outbox/envelopes" },
+  { tool = "esign.envelopes.send", capability = "contracts.send", artifact_dir = "departments/legal/outbox/envelopes" },
 ]
 forbidden_tools = []
 "#;

@@ -100,7 +100,11 @@ test.describe('AQA M6 — inbox-on-stop', () => {
           .join(''),
       }),
     );
-    await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`, {
+    // The task page's status bar shows the inbox place ("1 of 1") in its
+    // start group, which the frame's footer shows from the 2xl breakpoint
+    // (1536 px; PageStatusBar), so the window is that wide.
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`/dashboard?${new URLSearchParams(context.getQueryParams())}`, {
       waitUntil: 'domcontentloaded',
     });
     await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');
@@ -112,9 +116,12 @@ test.describe('AQA M6 — inbox-on-stop', () => {
 
     // Next opens the item on its own page; no modal exists any more.
     // The access gate may re-render the shell once after hydration, so the
-    // first click is retried until it lands on the settled header.
+    // first click is retried until it lands on the settled header. A click
+    // that landed disables Next (the item is the place now) while the dev
+    // server may still be compiling the task page, so it is not clicked again.
+    const next = page.locator('[data-testid="inbox-next"]:visible');
     await expect(async () => {
-      await page.locator('[data-testid="inbox-next"]:visible').click();
+      if (await next.isEnabled()) await next.click();
       await expect(page).toHaveURL(new RegExp(`/tasks/${SESSION_ID}`), { timeout: 2000 });
     }).toPass();
     await expect(page.locator('[data-testid="input-required-modal"]:visible')).toHaveCount(0);

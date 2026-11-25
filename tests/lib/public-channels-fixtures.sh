@@ -39,6 +39,7 @@ ARCH_TGZ_HEAD="$(key "$PC_ARCH_URL/x86_64/agent-harbor.db.tar.gz").head"
 APK_BODY="$(key "$PC_APK_URL/v3.19/main/x86_64/APKINDEX.tar.gz").body"
 TAP_HEAD="$(key "$PC_TAP_RELEASES_URL").head"
 FORMULA_BODY="$(key "$PC_TAP_RAW_URL/Formula/agent-harbor.rb").body"
+FORMULA_HEAD="$(key "$PC_TAP_RAW_URL/Formula/agent-harbor.rb").head"
 CASK_URL="$PC_TAP_RAW_URL/Casks/agent-harbor.rb"
 CASK_BODY="$(key "$CASK_URL").body"
 CASK_HEAD="$(key "$CASK_URL").head"
@@ -95,4 +96,45 @@ repair_all() {
   sub "$INSTALL_BODY" 's/x86_64-darwin/unsupported-macos-arch/g'
   # nixpkgs package at the release
   sub "$NIX_BODY" 's/^\([[:space:]]*version = "\)0\.6\.16";/\10.6.17";/'
+  # PKG-AREQ10 (BPP-M2p): no repository carries the retired agent-harbor-cli,
+  # and the tap has no CLI-only formula (raw.githubusercontent.com answers 404)
+  drop_retired_cli
+  rm -f "${W:?}/${FORMULA_BODY:?}"
+  printf 'HTTP/2 404 \ncontent-type: text/plain; charset=utf-8\n' >"${W}/${FORMULA_HEAD}"
+}
+
+# drop_retired_cli [INDEX...]: remove agent-harbor-cli from the recorded
+# repository indexes in $W (all four when none is named): the APT `Packages`
+# paragraph, the YUM primary `<package>` element, the Arch `<name>-<ver>/`
+# directory and the apk `P:` paragraph.
+drop_retired_cli() {
+  local which="${*:-apt yum arch apk}" d
+  case " $which " in *" apt "*)
+    awk 'BEGIN { RS = ""; ORS = "\n\n" } $0 !~ /(^|\n)Package: agent-harbor-cli(\n|$)/' "${W}/${APT_BODY}" >"${W}/apt.tmp" &&
+      mv "${W}/apt.tmp" "${W}/${APT_BODY}"
+    ;;
+  esac
+  case " $which " in *" yum "*)
+    zstd -dc -- "${W}/${YUM_PRIMARY}" | awk '
+      /<package[ >]/ { block = $0; inside = 1; next }
+      inside { block = block "\n" $0; if (/<\/package>/) { inside = 0; if (block !~ /<name>agent-harbor-cli<\/name>/) print block }; next }
+      { print }' | zstd -q -f -o "${W}/${YUM_PRIMARY}"
+    ;;
+  esac
+  case " $which " in *" arch "*)
+    d="$(mktemp -d "${work}/retar.XXXXXX")"
+    (cd "$d" && tar -xzf "${W}/${ARCH_TGZ_BODY}" && rm -rf -- ./agent-harbor-cli-[0-9]* &&
+      find . -mindepth 1 -maxdepth 1 -printf '%P\0' | xargs -0 tar -czf "${W}/${ARCH_TGZ_BODY}")
+    rm -rf "${d:?}"
+    cp "${W}/${ARCH_TGZ_BODY}" "${W}/${ARCH_BODY}"
+    ;;
+  esac
+  case " $which " in *" apk "*)
+    d="$(mktemp -d "${work}/retar.XXXXXX")"
+    (cd "$d" && tar -xzf "${W}/${APK_BODY}" &&
+      awk 'BEGIN { RS = ""; ORS = "\n\n" } $0 !~ /(^|\n)P:agent-harbor-cli(\n|$)/' APKINDEX >APKINDEX.tmp &&
+      mv APKINDEX.tmp APKINDEX && find . -mindepth 1 -maxdepth 1 -printf '%P\0' | xargs -0 tar -czf "${W}/${APK_BODY}")
+    rm -rf "${d:?}"
+    ;;
+  esac
 }

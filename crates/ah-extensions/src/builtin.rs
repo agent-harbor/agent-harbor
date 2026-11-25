@@ -1679,13 +1679,15 @@ mod finance_connector_tests {
             "{:?}",
             policy.read_only_tools
         );
+        // (The capability of each QuickBooks read, `ledger.read`, is held by
+        // `test_every_builtin_operation_has_the_sections_capability_and_tier`.)
         for tool in QUICKBOOKS_READS {
             let rule = policy
                 .write_gated_tools
                 .iter()
                 .find(|rule| rule.tool == tool)
                 .unwrap_or_else(|| panic!("{tool} is write-gated"));
-            assert_eq!(rule.approval_category, "spend.approve", "{tool}");
+            assert_eq!(rule.approval_category(), Some("spend.approve"), "{tool}");
             assert_eq!(rule.amount_field, None, "{tool}");
             assert_eq!(
                 rule.artifact_dir, "departments/finance/inbox/quickbooks/reads",
@@ -1766,10 +1768,11 @@ mod finance_connector_tests {
             .write_gated_tools
             .push(WriteGatedToolRule {
                 tool: "mercury.transfers.create".into(),
-                approval_category: "spend.approve".into(),
+                capability: "payments.refund".into(),
                 amount_field: Some("$.amount_usd".into()),
                 artifact_dir: "departments/finance/outbox/transfers".into(),
                 idempotent: false,
+                escalate: Vec::new(),
             });
         let error = widened.validate().expect_err("a write tier beside the catch-all").to_string();
         assert!(error.contains("write_gated_tools must be empty"), "{error}");
@@ -1828,7 +1831,8 @@ mod finance_connector_tests {
             assert_eq!(actual, tools, "{name}");
             for rule in &policy.write_gated_tools {
                 assert_eq!(
-                    rule.approval_category, "spend.approve",
+                    rule.approval_category(),
+                    Some("spend.approve"),
                     "{name}: {}",
                     rule.tool
                 );
@@ -2065,6 +2069,11 @@ mod marketing_connector_tests {
         ("cms-social-publisher", "cms-social"),
     ];
 
+    /// `cms-social-publisher`'s one WordPress.com read (it also reads the
+    /// scheduled queue, as `status: future`), write-gated under operator
+    /// option 2.
+    const WORDPRESS_READ: &str = "wordpress.posts.list";
+
     fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
         let cache = tempfile::tempdir().unwrap();
         let catalog = BuiltinCatalog::discover(&AhLib::embedded())
@@ -2205,16 +2214,18 @@ mod marketing_connector_tests {
                 ],
                 &[],
             ),
+            // WordPress.com's read is write-gated (operator option 2): the
+            // session holds no WordPress.com credential.
             (
                 "cms-social-publisher",
                 &[
-                    "wordpress.posts.list",
                     "webflow.items.list",
                     "x.posts.list",
                     "linkedin.posts.list",
                     "cms.preview.render",
                 ],
                 &[
+                    "wordpress.posts.list",
                     "wordpress.posts.publish",
                     "webflow.items.publish",
                     "x.posts.create",
@@ -2224,14 +2235,18 @@ mod marketing_connector_tests {
         ];
         for (name, read, write) in expected {
             let policy = policy(&catalog, name);
-            assert_eq!(policy.read_only_tools, read, "{name}");
+            assert_eq!(
+                policy.read_only_tool_names().collect::<Vec<_>>(),
+                read,
+                "{name}"
+            );
             let writes: Vec<&str> =
                 policy.write_gated_tools.iter().map(|rule| rule.tool.as_str()).collect();
             assert_eq!(writes, write, "{name}");
             for tool in read {
                 assert_eq!(
-                    evaluate_connector_tool(policy, tool),
-                    ConnectorToolDecision::ReadOnly,
+                    evaluate_connector_tool(policy, tool).tier(),
+                    Some(crate::connector_capability::ConnectorTier::ReadOnly),
                     "{name}: {tool}"
                 );
             }
@@ -2273,10 +2288,11 @@ mod marketing_connector_tests {
             .write_gated_tools
             .push(WriteGatedToolRule {
                 tool: "gsc.sitemaps.submit".into(),
-                approval_category: "publication.approve".into(),
+                capability: "cms.publish.public".into(),
                 amount_field: None,
                 artifact_dir: "departments/marketing/outbox/sitemaps".into(),
                 idempotent: false,
+                escalate: Vec::new(),
             });
         let error = widened.validate().expect_err("a write tier beside the catch-all").to_string();
         assert!(error.contains("write_gated_tools must be empty"), "{error}");
@@ -2288,6 +2304,9 @@ mod marketing_connector_tests {
     /// under the marketing outbox, and the gateway decision for each is a
     /// hold under exactly that rule; the forbidden destructive tools (bulk
     /// contact purges, record and post deletion) are refused by name.
+    /// WordPress.com's read is write-gated too (operator option 2), under
+    /// `publication.approve` with no amount, its proposals in the marketing
+    /// inbox.
     #[test]
     fn test_marketing_write_tools_route_to_publication_approve() {
         let (catalog, _cache) = catalog();
@@ -2296,7 +2315,8 @@ mod marketing_connector_tests {
             assert!(!policy.write_gated_tools.is_empty(), "{name}");
             for rule in &policy.write_gated_tools {
                 assert_eq!(
-                    rule.approval_category, "publication.approve",
+                    rule.approval_category(),
+                    Some("publication.approve"),
                     "{name}: {}",
                     rule.tool
                 );
@@ -2305,9 +2325,15 @@ mod marketing_connector_tests {
                     "{name}: {} moves no money",
                     rule.tool
                 );
+                let expected_dir = if rule.tool == WORDPRESS_READ {
+                    "departments/marketing/inbox/wordpress/reads"
+                } else {
+                    "departments/marketing/outbox/"
+                };
                 assert!(
-                    rule.artifact_dir.starts_with("departments/marketing/outbox/"),
-                    "{name}: {}",
+                    rule.artifact_dir.starts_with(expected_dir),
+                    "{name}: {}: {}",
+                    rule.tool,
                     rule.artifact_dir
                 );
                 match evaluate_connector_tool(policy, &rule.tool) {
@@ -2347,6 +2373,113 @@ mod marketing_connector_tests {
         );
     }
 
+    /// Operator option 2 on the WordPress.com question (2026-11-23;
+    /// `specs/Department-SaaS-Connectors.md` § "WordPress.com gives the
+    /// session no credential" and § Marketing and CRM connector handlers,
+    /// "WordPress.com: every call is an approved call"):
+    /// `cms-social-publisher` declares no WordPress.com session credential,
+    /// so a launch has nothing to materialize or broker for `wordpress-com`;
+    /// its only WordPress.com credential is the executor's
+    /// `wordpress-com-write-oauth` (scope `posts`, in
+    /// `WORDPRESS_COM_ACCESS_TOKEN`). Webflow, X and LinkedIn keep their
+    /// read-scoped session credentials. `wordpress.posts.list` (the posts and
+    /// the scheduled queue) is a `publication.approve` rule with no amount,
+    /// first in the write tier, its proposals under
+    /// `departments/marketing/inbox/wordpress/reads`, declared `idempotent`,
+    /// and the gateway's decision for it is "hold"; the other providers'
+    /// reads stay read-only. The `access_mode` option stays: the other
+    /// providers' reads are served in `read-only` mode too.
+    #[test]
+    fn test_cms_social_gives_the_session_no_wordpress_credential_and_holds_its_read() {
+        let (catalog, _cache) = catalog();
+        let manifest = manifest(&catalog, "cms-social-publisher");
+        let session: Vec<(&str, Option<&str>, &[String])> = manifest
+            .credentials
+            .iter()
+            .map(|c| (c.name.as_str(), c.service.as_deref(), c.scopes.as_slice()))
+            .collect();
+        assert_eq!(
+            session,
+            [
+                (
+                    "webflow-site-token",
+                    Some("webflow"),
+                    &["cms:read".to_string()][..]
+                ),
+                (
+                    "x-oauth",
+                    Some("x"),
+                    &["tweet.read".to_string(), "users.read".to_string()][..]
+                ),
+                (
+                    "linkedin-oauth",
+                    Some("linkedin"),
+                    &["r_organization_social".to_string()][..]
+                ),
+            ],
+            "the session gets no WordPress.com credential"
+        );
+        assert!(
+            manifest
+                .credentials
+                .iter()
+                .all(|c| c.service.as_deref() != Some("wordpress-com")
+                    && c.inject_as
+                        != crate::schema::InjectTarget::Env("WORDPRESS_COM_ACCESS_TOKEN".into())),
+            "{:?}",
+            manifest.credentials
+        );
+        let wordpress: Vec<_> = manifest
+            .executor_credentials
+            .iter()
+            .filter(|c| c.service.as_deref() == Some("wordpress-com"))
+            .collect();
+        assert_eq!(wordpress.len(), 1, "{wordpress:?}");
+        assert_eq!(wordpress[0].name, "wordpress-com-write-oauth");
+        assert_eq!(wordpress[0].scopes, ["posts"]);
+        assert_eq!(
+            wordpress[0].inject_as,
+            crate::schema::InjectTarget::Env("WORDPRESS_COM_ACCESS_TOKEN".into())
+        );
+
+        let policy = policy(&catalog, "cms-social-publisher");
+        assert!(
+            !policy.read_only_tool_names().any(|tool| tool.starts_with("wordpress.")),
+            "{:?}",
+            policy.read_only_tools
+        );
+        let rule = &policy.write_gated_tools[0];
+        assert_eq!(rule.tool, WORDPRESS_READ, "the read rule comes first");
+        assert_eq!(rule.approval_category(), Some("publication.approve"));
+        assert_eq!(rule.amount_field, None);
+        assert_eq!(
+            rule.artifact_dir,
+            "departments/marketing/inbox/wordpress/reads"
+        );
+        assert!(rule.idempotent);
+        assert_eq!(
+            evaluate_connector_tool(policy, WORDPRESS_READ),
+            ConnectorToolDecision::WriteGated(rule)
+        );
+        for tool in ["webflow.items.list", "x.posts.list", "linkedin.posts.list"] {
+            assert_eq!(
+                evaluate_connector_tool(policy, tool).tier(),
+                Some(crate::connector_capability::ConnectorTier::ReadOnly),
+                "{tool}"
+            );
+        }
+        // The publications keep their rules and are not declared idempotent.
+        let idempotent: Vec<&str> = policy
+            .write_gated_tools
+            .iter()
+            .filter(|rule| rule.idempotent)
+            .map(|rule| rule.tool.as_str())
+            .collect();
+        assert_eq!(idempotent, [WORDPRESS_READ]);
+        assert!(manifest.option("access_mode").is_some());
+        assert!(manifest.requires.credentials);
+    }
+
     /// The staging-draft tools (a draft created on HubSpot, WordPress.com or
     /// Webflow) wait on operator decision P, which settles whether such a
     /// draft is read-only, write-gated or a tier of its own. No tier names
@@ -2362,7 +2495,7 @@ mod marketing_connector_tests {
         ] {
             let policy = policy(&catalog, name);
             assert!(
-                !policy.read_only_tools.iter().any(|t| t == tool)
+                !policy.read_only_tool_names().any(|t| t == tool)
                     && !policy.write_gated_tools.iter().any(|rule| rule.tool == tool)
                     && !policy.forbidden_tools.iter().any(|t| t == tool),
                 "{name} classifies {tool}"
@@ -2379,8 +2512,9 @@ mod marketing_connector_tests {
             evaluate_connector_tool(
                 policy(&catalog, "cms-social-publisher"),
                 "cms.preview.render"
-            ),
-            ConnectorToolDecision::ReadOnly
+            )
+            .tier(),
+            Some(crate::connector_capability::ConnectorTier::ReadOnly)
         );
     }
 
@@ -2543,7 +2677,9 @@ mod marketing_connector_tests {
         for (name, credential) in [
             ("hubspot-crm", "hubspot-oauth"),
             ("salesforce-crm", "sf-oauth"),
-            ("cms-social-publisher", "wordpress-com-oauth"),
+            // WordPress.com has no session credential (operator option 2):
+            // the first one is Webflow's.
+            ("cms-social-publisher", "webflow-site-token"),
         ] {
             assert_eq!(
                 refuse_cleartext_write_gated_credentials(
@@ -2764,7 +2900,11 @@ mod legal_connector_tests {
         ];
         for (name, read, forbidden) in expected {
             let policy = policy(&catalog, name);
-            assert_eq!(policy.read_only_tools, read, "{name}");
+            assert_eq!(
+                policy.read_only_tool_names().collect::<Vec<_>>(),
+                read,
+                "{name}"
+            );
             assert!(
                 policy.write_gated_tools.is_empty(),
                 "{name} has no write tier while decision O is open"
@@ -2776,8 +2916,8 @@ mod legal_connector_tests {
             );
             for tool in read {
                 assert_eq!(
-                    evaluate_connector_tool(policy, tool),
-                    ConnectorToolDecision::ReadOnly,
+                    evaluate_connector_tool(policy, tool).tier(),
+                    Some(crate::connector_capability::ConnectorTier::ReadOnly),
                     "{name}: {tool}"
                 );
             }
@@ -2814,7 +2954,7 @@ mod legal_connector_tests {
             let policy = policy(&catalog, name);
             for tool in tools {
                 assert!(
-                    !policy.read_only_tools.iter().any(|t| t == tool)
+                    !policy.read_only_tool_names().any(|t| t == *tool)
                         && !policy.write_gated_tools.iter().any(|rule| rule.tool == *tool)
                         && !policy.forbidden_tools.iter().any(|t| t == tool),
                     "{name} classifies {tool}"
@@ -2832,8 +2972,9 @@ mod legal_connector_tests {
             evaluate_connector_tool(
                 policy(&catalog, "docusign-pandadoc-legal"),
                 "legal.clauses.diff"
-            ),
-            ConnectorToolDecision::ReadOnly
+            )
+            .tier(),
+            Some(crate::connector_capability::ConnectorTier::ReadOnly)
         );
     }
 
@@ -2973,5 +3114,293 @@ mod legal_connector_tests {
             ),
             Ok(())
         );
+    }
+}
+
+#[cfg(test)]
+mod connector_capability_registry_tests {
+    //! The registry test of `specs/Department-SaaS-Connectors.md` §
+    //! "Capabilities and Grant Bundles for Connector Tool Calls": over every
+    //! built-in `saas-connector`, the invariant the presets rely on, the
+    //! capability and tier of each tool exactly as the section's tables give
+    //! them, and the routing of each rule unchanged. It reads the real
+    //! embedded manifests through the real catalog; no test double is used.
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::*;
+    use crate::capability::evaluate_connector_tool;
+    use crate::connector_capability::{ConnectorCapabilityClass, ConnectorTier};
+    use crate::schema::SAAS_CONNECTOR_CATEGORY;
+
+    const R: Option<ConnectorTier> = Some(ConnectorTier::ReadOnly);
+    const W: Option<ConnectorTier> = Some(ConnectorTier::WriteGated);
+
+    /// `(connector, tool, capability, tier)` from the section's two tables.
+    /// A tool whose tier is `None` is one of the tools that wait on decisions
+    /// P and O: the section gives it a capability, and this slice keeps it in
+    /// no tier.
+    #[rustfmt::skip]
+    const SECTION: &[(&str, &str, &str, Option<ConnectorTier>)] = &[
+        // Read and local capabilities.
+        ("stripe-finance", "stripe.balance.get", "payments.read", R),
+        ("stripe-finance", "stripe.balance_transactions.list", "payments.read", R),
+        ("stripe-finance", "stripe.customers.get", "payments.read", R),
+        ("stripe-finance", "stripe.invoices.list", "payments.read", R),
+        ("stripe-finance", "stripe.invoices.get", "payments.read", R),
+        ("stripe-finance", "stripe.subscriptions.list", "payments.read", R),
+        ("stripe-finance", "stripe.disputes.list", "payments.read", R),
+        ("stripe-finance", "stripe.events.list", "payments.read", R),
+        ("stripe-finance", "stripe.payouts.list", "payments.read", R),
+        ("stripe-finance", "stripe.radar.early_fraud_warnings.list", "payments.read", R),
+        ("quickbooks-accounting", "quickbooks.accounts.list", "ledger.read", W),
+        ("quickbooks-accounting", "quickbooks.bills.list", "ledger.read", W),
+        ("quickbooks-accounting", "quickbooks.reports.balance_sheet", "ledger.read", W),
+        ("quickbooks-accounting", "quickbooks.reports.profit_and_loss", "ledger.read", W),
+        ("quickbooks-accounting", "quickbooks.reports.general_ledger", "ledger.read", W),
+        ("quickbooks-accounting", "quickbooks.reports.trial_balance", "ledger.read", W),
+        ("xero-accounting", "xero.connections.list", "ledger.read", R),
+        ("xero-accounting", "xero.bank_transactions.list", "ledger.read", R),
+        ("xero-accounting", "xero.invoices.list", "ledger.read", R),
+        ("xero-accounting", "xero.currencies.list", "ledger.read", R),
+        ("xero-accounting", "xero.tracking_categories.list", "ledger.read", R),
+        ("xero-accounting", "xero.reports.aged_payables", "ledger.read", R),
+        ("xero-accounting", "xero.reports.aged_receivables", "ledger.read", R),
+        ("xero-accounting", "xero.reports.profit_and_loss", "ledger.read", R),
+        ("xero-accounting", "xero.reports.balance_sheet", "ledger.read", R),
+        ("mercury-brex-treasury", "mercury.accounts.list", "treasury.read", R),
+        ("mercury-brex-treasury", "mercury.accounts.get", "treasury.read", R),
+        ("mercury-brex-treasury", "mercury.transactions.list", "treasury.read", R),
+        ("mercury-brex-treasury", "brex.cash_accounts.list", "treasury.read", R),
+        ("mercury-brex-treasury", "brex.cash_transactions.list", "treasury.read", R),
+        ("mercury-brex-treasury", "brex.card_accounts.list", "treasury.read", R),
+        ("mercury-brex-treasury", "brex.card_transactions.list", "treasury.read", R),
+        ("hubspot-crm", "hubspot.contacts.list", "crm.read", R),
+        ("hubspot-crm", "hubspot.companies.list", "crm.read", R),
+        ("hubspot-crm", "hubspot.deals.list", "crm.read", R),
+        ("hubspot-crm", "hubspot.pipelines.list", "crm.read", R),
+        ("hubspot-crm", "hubspot.deals.search", "crm.read", R),
+        ("hubspot-crm", "hubspot.pipelines.summary", "crm.read", R),
+        ("salesforce-crm", "salesforce.soql.query", "crm.read", R),
+        ("salesforce-crm", "salesforce.pipeline.hygiene", "crm.read", R),
+        ("hubspot-crm", "hubspot.marketing_emails.list", "email.read", R),
+        ("google-analytics-search-console", "ga4.reports.run", "analytics.read", R),
+        ("google-analytics-search-console", "ga4.reports.landing_pages", "analytics.read", R),
+        ("google-analytics-search-console", "gsc.sites.list", "analytics.read", R),
+        ("google-analytics-search-console", "gsc.search_analytics.query", "analytics.read", R),
+        ("google-analytics-search-console", "gsc.url_inspection.inspect", "analytics.read", R),
+        ("google-analytics-search-console", "gsc.ctr_anomalies.detect", "analytics.read", R),
+        ("cms-social-publisher", "webflow.items.list", "cms.read", R),
+        ("cms-social-publisher", "wordpress.posts.list", "cms.read", W),
+        ("cms-social-publisher", "x.posts.list", "social.read", R),
+        ("cms-social-publisher", "linkedin.posts.list", "social.read", R),
+        ("cms-social-publisher", "cms.preview.render", "cms.preview", R),
+        ("google-workspace-docs", "gdrive.files.list", "docs.read", R),
+        ("google-workspace-docs", "gdocs.documents.markdown", "docs.read", R),
+        ("google-workspace-docs", "gdocs.comments.list", "docs.read", R),
+        ("google-workspace-docs", "gsheets.values.get", "docs.read", R),
+        ("notion-knowledge", "notion.search", "knowledge.read", R),
+        ("notion-knowledge", "notion.pages.get", "knowledge.read", R),
+        ("notion-knowledge", "notion.pages.markdown", "knowledge.read", R),
+        ("notion-knowledge", "notion.databases.query", "knowledge.read", R),
+        ("docusign-pandadoc-legal", "pandadoc.documents.list", "contracts.read", R),
+        ("docusign-pandadoc-legal", "pandadoc.documents.details", "contracts.read", R),
+        ("docusign-pandadoc-legal", "docusign.envelopes.list", "contracts.read", R),
+        ("docusign-pandadoc-legal", "legal.clauses.diff", "contracts.diff", R),
+        // Write capabilities.
+        ("stripe-finance", "stripe.refunds.create", "payments.refund", W),
+        ("stripe-finance", "stripe.credit_notes.create", "billing.credit_note.issue", W),
+        ("xero-accounting", "xero.bills.create_draft", "billing.draft.create", W),
+        ("xero-accounting", "xero.credit_notes.create_draft", "billing.draft.create", W),
+        ("quickbooks-accounting", "quickbooks.invoices.create", "billing.invoice.create", W),
+        ("quickbooks-accounting", "quickbooks.journal_entries.create", "ledger.journal_entry.post", W),
+        ("quickbooks-accounting", "quickbooks.bills.categorize", "ledger.categorize", W),
+        ("stripe-finance", "stripe.disputes.submit_evidence", "disputes.evidence.submit", W),
+        ("cms-social-publisher", "wordpress.posts.create_draft", "cms.draft.create", None),
+        ("cms-social-publisher", "webflow.items.create_draft", "cms.draft.create", None),
+        ("cms-social-publisher", "wordpress.posts.publish", "cms.publish.public", W),
+        ("cms-social-publisher", "webflow.items.publish", "cms.publish.public", W),
+        ("cms-social-publisher", "x.posts.create", "social.post.public", W),
+        ("cms-social-publisher", "linkedin.posts.create", "social.post.public", W),
+        ("hubspot-crm", "hubspot.marketing_emails.create_draft", "email.draft.create", None),
+        ("hubspot-crm", "hubspot.sequences.enroll", "email.sequence.enroll", W),
+        ("hubspot-crm", "hubspot.deals.update_stage", "crm.record.update", W),
+        ("hubspot-crm", "hubspot.notes.create", "crm.record.update", W),
+        ("hubspot-crm", "hubspot.tasks.create", "crm.record.update", W),
+        ("salesforce-crm", "salesforce.opportunities.update_stage", "crm.record.update", W),
+        ("salesforce-crm", "salesforce.notes.create", "crm.record.update", W),
+        ("google-workspace-docs", "gdocs.suggestions.create", "docs.suggest", None),
+        ("google-workspace-docs", "gdocs.comments.reply", "docs.suggest", None),
+        ("docusign-pandadoc-legal", "pandadoc.documents.create_from_template", "contracts.draft", None),
+        ("docusign-pandadoc-legal", "docusign.envelopes.create_draft", "contracts.draft", None),
+        ("docusign-pandadoc-legal", "pandadoc.documents.send", "contracts.send", None),
+        ("docusign-pandadoc-legal", "docusign.envelopes.send", "contracts.send", None),
+        ("notion-knowledge", "notion.pages.update", "knowledge.write", None),
+        ("notion-knowledge", "notion.databases.create_row", "knowledge.write", None),
+    ];
+
+    /// The request category each connector's `write_gated_tools` rules
+    /// named before capabilities replaced `approval_category`. Only these six
+    /// connectors had rules.
+    const CATEGORY_BEFORE: &[(&str, &str)] = &[
+        ("stripe-finance", "spend.approve"),
+        ("quickbooks-accounting", "spend.approve"),
+        ("xero-accounting", "spend.approve"),
+        ("hubspot-crm", "publication.approve"),
+        ("salesforce-crm", "publication.approve"),
+        ("cms-social-publisher", "publication.approve"),
+    ];
+
+    const CONNECTORS: [&str; 11] = [
+        "stripe-finance",
+        "quickbooks-accounting",
+        "xero-accounting",
+        "mercury-brex-treasury",
+        "hubspot-crm",
+        "salesforce-crm",
+        "google-analytics-search-console",
+        "cms-social-publisher",
+        "google-workspace-docs",
+        "notion-knowledge",
+        "docusign-pandadoc-legal",
+    ];
+
+    fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
+        let cache = tempfile::tempdir().unwrap();
+        let catalog = BuiltinCatalog::discover(&AhLib::embedded())
+            .with_cache_root(cache.path().to_path_buf());
+        (catalog, cache)
+    }
+
+    /// Every operation of every built-in connector has exactly the
+    /// capability and tier the section gives it; the P and O tools stay in
+    /// no tier; the invariant holds; and there are 64 read and local
+    /// operations.
+    #[test]
+    fn test_every_builtin_operation_has_the_sections_capability_and_tier() {
+        let (catalog, _cache) = catalog();
+        let connectors: BTreeSet<&str> = catalog
+            .entries()
+            .filter(|entry| entry.manifest.has_category(SAAS_CONNECTOR_CATEGORY))
+            .map(|entry| entry.manifest.name.as_str())
+            .collect();
+        assert_eq!(connectors, CONNECTORS.into_iter().collect::<BTreeSet<_>>());
+
+        // What the manifests declare: (connector, tool) -> (capability, tier).
+        let mut declared: BTreeMap<(&str, &str), (&str, ConnectorTier)> = BTreeMap::new();
+        let mut read_or_local = 0;
+        for name in CONNECTORS {
+            let manifest = &catalog.get(name).unwrap().manifest;
+            manifest.validate().unwrap_or_else(|error| panic!("{name}: {error}"));
+            let policy = manifest.connector_policy.as_ref().unwrap();
+            for entry in &policy.read_only_tools {
+                let capability = entry.capability_entry().expect("registered");
+                // The invariant: the read tier holds only read and local.
+                assert!(
+                    capability.class.is_read_tier_class(),
+                    "{name}: {}",
+                    entry.tool
+                );
+                read_or_local += 1;
+                declared.insert(
+                    (name, entry.tool.as_str()),
+                    (entry.capability.as_str(), ConnectorTier::ReadOnly),
+                );
+            }
+            for rule in &policy.write_gated_tools {
+                let capability = rule.capability_entry().expect("registered");
+                if capability.class.is_read_tier_class() {
+                    read_or_local += 1;
+                }
+                assert!(rule.escalate.is_empty(), "{name}: {}", rule.tool);
+                declared.insert(
+                    (name, rule.tool.as_str()),
+                    (rule.capability.as_str(), ConnectorTier::WriteGated),
+                );
+            }
+            for adapter in &manifest.trigger_adapters {
+                assert_eq!(
+                    adapter.capability_entry().map(|c| c.class),
+                    Some(ConnectorCapabilityClass::Read),
+                    "{name}: {}",
+                    adapter.id
+                );
+            }
+            // The decision of the gateway yields the same capability and tier.
+            for ((connector, tool), (capability, tier)) in &declared {
+                if *connector != name {
+                    continue;
+                }
+                let decision = evaluate_connector_tool(policy, tool);
+                assert_eq!(decision.tier(), Some(*tier), "{name}: {tool}");
+                assert_eq!(
+                    decision.capability().map(|c| c.name),
+                    Some(*capability),
+                    "{name}: {tool}"
+                );
+            }
+        }
+        assert_eq!(read_or_local, 64);
+
+        let expected: BTreeMap<(&str, &str), (&str, ConnectorTier)> = SECTION
+            .iter()
+            .filter_map(|(c, t, cap, tier)| tier.map(|tier| ((*c, *t), (*cap, tier))))
+            .collect();
+        assert_eq!(declared, expected);
+        // The tools waiting on P and O are in no tier: the gateway refuses
+        // them, and none of them has a capability.
+        for (connector, tool, _, tier) in SECTION {
+            if tier.is_none() {
+                let policy =
+                    catalog.get(connector).unwrap().manifest.connector_policy.as_ref().unwrap();
+                let decision = evaluate_connector_tool(policy, tool);
+                assert_eq!(decision.tier(), None, "{connector}: {tool}");
+                assert_eq!(decision.capability(), None, "{connector}: {tool}");
+            }
+        }
+        // Every capability of the registry appears in the section's table.
+        let named: BTreeSet<&str> = SECTION.iter().map(|(_, _, cap, _)| *cap).collect();
+        let registry: BTreeSet<&str> = crate::connector_capability::CONNECTOR_CAPABILITIES
+            .iter()
+            .map(|c| c.name)
+            .filter(|name| *name != "docs.suggest.legal")
+            .collect();
+        assert_eq!(
+            named, registry,
+            "docs.suggest.legal is selected by an escalate condition only"
+        );
+    }
+
+    /// Every rule routes, through its capability's bundle, to the request
+    /// category it named before, so proposal routing is unchanged; and every
+    /// rule whose capability takes amount limits has its `amount_field`.
+    #[test]
+    fn test_every_builtin_rule_routes_to_the_category_it_routed_to_before() {
+        let (catalog, _cache) = catalog();
+        let before: BTreeMap<&str, &str> = CATEGORY_BEFORE.iter().copied().collect();
+        for name in CONNECTORS {
+            let policy = catalog.get(name).unwrap().manifest.connector_policy.as_ref().unwrap();
+            match before.get(name) {
+                None => assert!(policy.write_gated_tools.is_empty(), "{name}"),
+                Some(category) => {
+                    assert!(!policy.write_gated_tools.is_empty(), "{name}");
+                    for rule in &policy.write_gated_tools {
+                        assert_eq!(
+                            rule.approval_category(),
+                            Some(*category),
+                            "{name}: {}",
+                            rule.tool
+                        );
+                        let capability = rule.capability_entry().unwrap();
+                        assert_eq!(
+                            capability.amount_limits,
+                            rule.amount_field.is_some(),
+                            "{name}: {}",
+                            rule.tool
+                        );
+                    }
+                }
+            }
+        }
     }
 }

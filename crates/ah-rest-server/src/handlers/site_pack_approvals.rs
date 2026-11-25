@@ -431,6 +431,7 @@ async fn raise(
         decision: None,
         covered_by: None,
         pending_grant: None,
+        pending_policy: None,
         also_requires: Vec::new(),
         also_covered_by: Vec::new(),
         order: None,
@@ -444,6 +445,7 @@ async fn raise(
                 "{why} site pack {} needs a person's approval of version {}",
                 subject.pack, subject.pack_hash
             )),
+            policy_change: None,
         }],
     };
     let approval = serde_json::to_value(&document)
@@ -854,6 +856,7 @@ mod tests {
             decision: None,
             covered_by: None,
             pending_grant: None,
+            pending_policy: None,
             also_requires: Vec::new(),
             also_covered_by: Vec::new(),
             order: None,
@@ -886,6 +889,7 @@ mod tests {
             decision: None,
             covered_by: None,
             pending_grant: None,
+            pending_policy: None,
             also_requires: Vec::new(),
             also_covered_by: Vec::new(),
             order: None,

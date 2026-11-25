@@ -1,0 +1,45 @@
+#+TITLE: The landing queue holds a ready candidate for hours with no landing and no bounce while it reports itself healthy
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: landing queue on nixos-ci-bare-004, candidate =cloud-launchers@ca6a734b161=, agents at =cb16f1ccf09=
+  :area: =scripts/land_queue.py= (candidate selection, gating, status output)
+  :END:
+
+* Observed
+
+  - The branch =cloud-launchers= pushed =ca6a734b161b= at about
+    2026-11-22T09:21Z (the push itself succeeded: the remote branch read
+    =ca6a734b161b= right after).
+  - Until 2026-11-22T11:19Z, four hours later, =python3 scripts/land_queue.py status=
+    printed =depth 1 ready candidate(s)=, no landing and no bounce record
+    for that snapshot (=landing/agent-harbor/bounces/cloud-launchers/= has no
+    file for it), and the branch's =last_landed_*= unchanged
+    (=9d1f41bb424a=, 2026-11-22T01:32:48Z).
+  - The queue's health line was fine throughout: running since
+    2026-11-22T02:49:43Z on =nixos-ci-bare-004=, heartbeat 0 to 3 minutes.
+  - The queue's last landing was =nsp-pickup@7831d6258f42= as
+    =d5682cdb09ca= at 2026-11-22T02:23:56Z, eight hours earlier.
+    Meanwhile =agents= advanced by direct pushes (=6efaec2ca87= at 06:32Z,
+    =921fb52e3ad= at 10:27Z, =cb16f1ccf09= at 11:18Z).
+  - A previous push of the same branch (=859c756f0f71=) was gated and
+    bounced =red= at 05:41:25Z, nine minutes after its gate log started
+    (=20261122T053220Z=; see the 2026-11-19 issue about green gates reported
+    as red), so the queue was able to gate this branch earlier that day.
+
+* Expected
+
+  - A candidate is landed or bounced within the pilot's target (about 45
+    minutes), or =land-status= says why it waits: the branch interval, the
+    batch it is waiting for, a direct push holding =agents=, or a gate in
+    progress with its start time.
+
+* Notes
+
+  - Not investigated further: the gate host's journal and logs are not
+    readable from this checkout, and the service must not be restarted or
+    signalled from here.
+  - The branch's owner did not push again, because a second push of a
+    registered branch replaces the candidate.

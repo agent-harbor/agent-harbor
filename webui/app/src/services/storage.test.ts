@@ -15,7 +15,12 @@
 
 import { describe, it, expect } from 'vitest';
 import { Effect } from 'effect';
-import { Storage, TestStorage, getJSON, setJSON } from './storage';
+import {
+  Storage,
+  TestStorage,
+  getJSON,
+  setJSON,
+} from '@agent-harbor/webui-shared/services/storage';
 
 describe('Storage Service', () => {
   describe('M7 Verification Tests', () => {

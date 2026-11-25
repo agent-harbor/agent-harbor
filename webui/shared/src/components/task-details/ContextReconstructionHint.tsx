@@ -24,7 +24,7 @@ export function ContextReconstructionHint(props: ContextReconstructionHintProps)
         <div
           class={`
             inline-flex max-w-full min-w-0 items-center gap-1.5 rounded border
-            border-amber-500/25 bg-amber-500/10 px-2 py-1 text-[11px]
+            border-status-waiting/25 bg-status-waiting/10 px-2 py-1 text-[11px]
             leading-none text-status-warning
             ${props.class ?? ''}
           `}

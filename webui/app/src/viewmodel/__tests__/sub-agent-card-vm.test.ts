@@ -20,7 +20,7 @@ import {
   summarizeLatestActivity,
   formatActivityLines,
   SubAgentCardVM,
-} from '../sub-agent-card-vm';
+} from '@agent-harbor/webui-shared/viewmodel/sub-agent-card-vm';
 
 // =============================================================================
 // Test Fixtures

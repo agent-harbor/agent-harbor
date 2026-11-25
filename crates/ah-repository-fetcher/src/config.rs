@@ -13,11 +13,33 @@
 //! dormant ones on a user's machine; a server keeps the workspace feed's one
 //! minute.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::fetcher::FetcherSettings;
-use crate::mirror::MirrorFilter;
+use crate::mirror::{DaemonMirrors, MirrorFilter, MirrorLocation};
+use crate::reprobuild::{ReprobuildClones, resolve_clones_root};
+
+/// `mirror-location`: where remotes are fetched to
+/// (`specs/Repository-State-Fetcher.md` § "Where it fetches").
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MirrorLocationChoice {
+    /// `daemon`: daemon-owned bare mirrors (the default).
+    #[default]
+    Daemon,
+    /// `reprobuild-clones`: the remote's existing Reprobuild clone cache,
+    /// with a daemon-owned mirror for every remote that has none. `root` is
+    /// `reprobuild-clones-root`; unset, it is resolved in Reprobuild's order
+    /// from the daemon's environment ([`resolve_clones_root`]). Only a
+    /// single-tenant daemon or server, running as the user who owns the
+    /// pools, may use it.
+    ReprobuildClones {
+        /// `reprobuild-clones-root`.
+        root: Option<PathBuf>,
+    },
+}
 
 /// The `[repository-fetcher]` settings, plus the scheduler's internal
 /// cadences (which are not configuration keys).
@@ -46,6 +68,8 @@ pub struct FetcherConfig {
     pub max_backoff: Duration,
     /// `filter`: the partial-clone filter of daemon-owned mirrors.
     pub filter: MirrorFilter,
+    /// `mirror-location` (and `reprobuild-clones-root`).
+    pub mirror_location: MirrorLocationChoice,
     /// `exclude`: globs over remotes' canonical forms and local paths that
     /// are never fetched ([`crate::set::Exclusions`]).
     pub exclude: Vec<String>,
@@ -83,6 +107,7 @@ impl FetcherConfig {
             fetch_timeout: Duration::from_secs(10 * 60),
             max_backoff: Duration::from_secs(60 * 60),
             filter: MirrorFilter::BlobNone,
+            mirror_location: MirrorLocationChoice::Daemon,
             exclude: Vec::new(),
             mirror_retention: Duration::from_secs(30 * 24 * 60 * 60),
             pass_interval: Duration::from_secs(10),
@@ -99,6 +124,44 @@ impl FetcherConfig {
             interval: Duration::from_secs(60),
             filter: MirrorFilter::None,
             ..Self::daemon()
+        }
+    }
+
+    /// The mirror location `mirror_location` names, with daemon-owned mirrors
+    /// under `root` (`<state dir>/repository-fetcher`). An unset clones root
+    /// is resolved from `environment` (the daemon's start-up environment;
+    /// `None` reads the process's own). Fails when the clones root cannot be
+    /// resolved or the fetcher id cannot be kept.
+    pub fn mirror_location(
+        &self,
+        root: &Path,
+        environment: Option<&[(OsString, OsString)]>,
+    ) -> anyhow::Result<Arc<dyn MirrorLocation>> {
+        let daemon = DaemonMirrors::new(root, self.filter);
+        match &self.mirror_location {
+            MirrorLocationChoice::Daemon => Ok(Arc::new(daemon)),
+            MirrorLocationChoice::ReprobuildClones { root: clones } => {
+                let clones = match clones {
+                    Some(clones) => clones.clone(),
+                    None => resolve_clones_root(
+                        |name| match environment {
+                            Some(environment) => environment
+                                .iter()
+                                .find(|(key, _)| key.as_os_str() == std::ffi::OsStr::new(name))
+                                .map(|(_, value)| value.clone()),
+                            None => std::env::var_os(name),
+                        },
+                        cfg!(windows),
+                    )
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no Reprobuild clones root: set reprobuild-clones-root, or start the \
+                             daemon with HOME, XDG_CACHE_HOME or REPRO_WORKSPACE_CLONES set"
+                        )
+                    })?,
+                };
+                Ok(Arc::new(ReprobuildClones::new(clones, daemon)?))
+            }
         }
     }
 

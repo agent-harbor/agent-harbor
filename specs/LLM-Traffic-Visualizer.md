@@ -1,10 +1,12 @@
 ---
 title: LLM Traffic Visualizer
 status: Draft — details decided under delegation
-last_updated: 2026-11-06
+last_updated: 2026-11-19
 ---
 
 # LLM Traffic Visualizer
+
+<!-- cspell:words Braintrust colouring Gantt konghq mitmweb neighbours screenful seeked Timi wireshark Wireshark zoomable llmt taskdetails -->
 
 ## Status and authority
 
@@ -382,6 +384,221 @@ header links to it, labelled "LLM traffic".
 - **Export.** HAR and JSONL buttons.
 - **No capture.** When `captured` is false, a banner explains that only call
   metadata is shown, and names `[monitoring] record-llm-traffic-in-ahr`.
+
+### WebUI redesign: the LLM view (2026-11-19)
+
+☐ Proposed (operator, 2026-11-19): "The LLM traffic design is not
+particularly good. You need to research the common ways to build this sort
+of designs. The browser dev tools, wireshark, postman, etc are all relevant
+tools from which we can draw lessons from." The research and its sources:
+[docs/research/2026-11-19-LLM-Traffic-View-Design-Research.md](../docs/research/2026-11-19-LLM-Traffic-View-Design-Research.md).
+This replaces the [WebUI page](#webui-page) layout above wherever they
+differ. The view is the task page's LLM centre view
+([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
+and the `/traffic/{id}` page, one component.
+
+- **LTV-AREQ1: Master/detail sized by its container.** The view lays itself
+  out by its container's width, measured with a `ResizeObserver`:
+  - narrow (under about 900 px, the usual centre column): the list on top
+    and the detail below, with a splitter;
+  - wide: side by side.
+
+  `z` maximizes the detail and leaves a `◀ #7 of 23 ▶` strip, so `j`/`k`
+  still step through the exchanges. The list's scanning columns stay
+  visible at every width.
+
+- **LTV-AREQ2: A dense list that answers the agent-loop questions.**
+  - One line of 24 px per row.
+  - Columns, highest priority first:
+    1. the lane gutter;
+    2. `#`;
+    3. relative time (absolute on toggle);
+    4. thread, shown only when it changes or is not `main`;
+    5. model, short name;
+    6. status;
+    7. prompt tokens with a cache-hit bar;
+    8. **Δ**, the prompt growth since the previous exchange of the same
+       thread;
+    9. output tokens;
+    10. cost, API-equivalent, from `ah_llm_cost`;
+    11. duration, drawn as a bar with the wait before the first byte
+        shaded;
+    12. a summary of tool chips and the preview.
+  - Low-priority columns drop first as the view narrows. A column chooser is
+    available.
+  - Click a header to sort.
+  - A sticky footer gives the totals of the visible rows, so a filter is
+    also an aggregation.
+  - Rows are tinted: errors in the danger tint, partial or incomplete
+    exchanges in the warning tint.
+  - Badges mark:
+    - a slow first byte;
+    - a `max_tokens` stop;
+    - a cache miss on the main thread;
+    - a retried call.
+  - Selecting a row marks the related rows: the exchange that carries this
+    row's tool results, and the one whose tools it answers.
+- **LTV-AREQ3: One filter box in the sidebars' filter language**
+  ([Encrypted-Chat-History-Database.md → filter language](Encrypted-Chat-History-Database.md#filter-language-shortcuts)).
+  It replaces the search box, the selects and the checkboxes.
+  - Sigils: `#thread`, `@model` and `!state`. The model, not the account,
+    takes `@`, so account names stay out of the box.
+  - Keys: `tool:`, `status:`, `stop:`, `api:`, `has:`, `kind:` and `body:`
+    (a server-side body search). Numeric comparisons: `prompt:>100k`,
+    `dur:>10s`, `cost:>0.05`. A leading `-` negates a term.
+  - Two quick chips toggle terms of the same query: `!error` and
+    `kind:other`.
+  - Export (HAR, JSONL) and the columns live in an overflow menu on the
+    shared popup surface.
+  - The query is kept in the URL.
+- **LTV-AREQ4: The detail answers "what did this turn do" first.**
+  - A header line shows the number, thread, model, status, duration and the
+    wait before the first byte, prompt tokens with the cached share and Δ,
+    output tokens and cost.
+  - The header's button: **Copy** (cURL with redacted headers, request,
+    response, id, link). It has no GUI or TUI buttons (operator amendment,
+    2026-11-21: "There are two buttons for switching back to GUI and TUI
+    appearing within the header of the details view itself. I don't
+    understand their purpose. They seem redundant with the controls that
+    already appear at the bottom of the central column."). The feed or the
+    terminal at an exchange's moment is the row's context menu (right click,
+    or the menu key / `Shift+F10` on the selected row: **Show in GUI feed**,
+    **Show in TUI at this moment**) and the `g` / `T` keys (LTV-AREQ6).
+  - `◀ ▶` step within the same thread (as `K` / `J`); their tooltips name
+    the exchange they open. At the thread's first or last exchange the
+    arrow is disabled and looks it (faint, no hover). The operator,
+    2026-11-21: "The details view also have some buttons for prev/next which
+    doesn't seem to be working" — they must work wherever the view is shown
+    (the task page keeps the selection in its URL, LTV-AREQ7).
+  - Every cell of a row selects it on click, the lane gutter included; rows
+    show a pointer and a hover tint (the operator, 2026-11-21: "It's
+    surprising that I cannot click on the rows within the list").
+  - The tabs, keyed `1`–`7`:
+    1. **Turn** (the default) shows only what was added to the prompt
+       since the previous request of the thread, then the response as
+       chat blocks. A tool call links to the exchange carrying its result,
+       and a result links back to its call. When the prompt was
+       **rewritten** rather than grown (system prompt, tools or earlier
+       messages changed), a banner says so: this is the cache-miss
+       explanation.
+    2. **Conversation** is the full transcript:
+       - a role-coloured rule marks each message;
+       - the system prompt and tools start collapsed, with their sizes;
+       - each call is paired with its result;
+       - earlier messages collapse in groups that expand in place;
+       - long blocks are clamped, with "show all".
+    3. **Request** and 4. **Response** each show a JSON tree with a
+       Tree | Pretty | Raw toggle and find-in-body. The headers are
+       collapsed above the body, with redacted values marked. A streamed
+       response has an **Assembled | Events** toggle. Events is an SSE
+       table (`# · +ms · type · index · data`) in which runs of deltas
+       collapse and `ping` can be hidden.
+    4. **Timing** shows a bar running from sent to waiting to streaming to
+       end, a mini waterfall of the neighbouring exchanges, and the usage
+       and cost table.
+    5. **Diff** compares the request with the previous request of the
+       thread, or with any exchange picked with "Compare with…". It is a
+       structural diff over messages, with a text diff inside a changed
+       block.
+    6. ☐ **Events** (key `7`; operator, 2026-11-23) lists the session
+       events between this exchange and the next of its thread, each with
+       its facts and its raw event as JSON. It is the only place the feed's
+       former details and raw-event steps are shown, and with no captured
+       traffic the view lists the events alone
+       ([Activity-Feed-Presentation.md → AFP-AREQ1](Activity-Feed-Presentation.md#afp-areq1-nothing-is-lost-everything-collapsed-or-hidden-can-be-expanded)).
+  - The Terminal tab is gone: the TUI button is the live seek.
+- **LTV-AREQ5: Huge bodies never render eagerly.**
+  - The list is virtualized past about 200 rows.
+  - The detail is fetched on selection, with an LRU cache and neighbour
+    prefetch.
+  - The JSON tree builds its children on expand. Strings over 2 KB are
+    clamped, and arrays are paged by 100.
+  - Text is shown in a virtualized line viewer past 200 KB. Past 5 MB the
+    viewer offers "Download / Open raw" instead (default limits).
+- **LTV-AREQ6: Keyboard first, shared with the TUI** ([Terminal UI and
+  command](#terminal-ui-and-command)):
+  - `j`/`k` and `J`/`K` step through all exchanges and through the same
+    thread;
+  - `n`/`N` step through errors;
+  - `Enter` and `Esc` move between list and detail;
+  - `1`–`6` pick a tab;
+  - `/` opens the filter;
+  - `e`, `a` and `t` toggle the quick filters;
+  - `f` follows the live session;
+  - `g` and `T` jump to the GUI and the TUI;
+  - the menu key or `Shift+F10` opens the selected row's context menu;
+  - `c` opens the copy menu;
+  - `z` maximizes the detail.
+
+  They are listed in All shortcuts.
+
+- **LTV-AREQ7: Linked to the other views.**
+  - LLM to GUI or TUI switches the centre view and focuses or seeks the
+    moment, without navigating.
+  - The feed's LLM-request card offers "Open in LLM".
+  - From the TUI's playback time, the view selects the last exchange started
+    at or before it.
+  - The view, the exchange and the query are kept in the URL
+    (`?view=raw-llm&x=…&q=…`).
+- **LTV-AREQ8: States.**
+  - First load shows skeleton rows. A detail that is loading keeps the
+    previous detail, dimmed, under a progress line.
+  - An empty capture keeps today's explanation, with the config line as a
+    copyable chip.
+  - An empty filter result says which filter matched nothing and offers
+    "Clear filter".
+  - A metadata-only capture shows a slim strip.
+  - Errors show Retry.
+  - Live sessions show `● live`, a Follow toggle and an "N new" pill.
+- **LTV-AREQ9: One look with the rest of the WebUI.** No native selects,
+  checkboxes or underlined links. The tab strip is the page's own, every menu
+  uses the shared popup surface, and the background is the one shared
+  background.
+- **LTV-AREQ10: The provider's prompt cache is visible.** The operator,
+  2026-11-21: "It would be nice to visualize somehow what was cached and
+  what wasn't (I mean the caching used by the LLM providers which affects the
+  pricing)". Each place shows what the provider served from its prompt cache
+  (cache read), what it wrote to it (cache write) and what it billed
+  uncached:
+  - the list's prompt column draws the prompt as a stacked bar, cache read /
+    cache write / uncached, in theme colours that stay apart for colour-blind
+    viewers (read: the brand colour, solid; write: the active colour,
+    hatched; uncached: neutral, lighter); its tooltip gives each part's
+    tokens, share and cost;
+  - the footer's totals add the cached share as a bar and the money the
+    cache saved over the visible rows (their cost had nothing been cached,
+    less their cost);
+  - the detail's Timing tab has a **Cost** section: tokens × rate per
+    category (from the `ah_llm_cost` rates the cost uses), the total, the
+    cost without the cache and what the cache saved;
+  - the Conversation tab marks the cached prefix: the messages the cache
+    served ride a quiet rail, and a divider `— cached above (12.3k tokens)
+—` sits where the cache stopped matching. For Anthropic it is the
+    `cache_control` breakpoint whose prefix matches the cache read; for
+    OpenAI the leading `cached_tokens` of the prompt, estimated from the
+    messages' sizes (`≈`);
+  - the Turn tab's "prompt rewritten" banner says how many prompt tokens
+    were billed uncached (and their cost).
+
+  The server sends `costBreakdown` on each priced exchange summary:
+  `uncachedInput`, `cacheRead`, `cacheWrite` and `output`, each with its
+  tokens, its rate (USD per million tokens) and their cost, and
+  `withoutCacheUsd`. The recorded scenarios' mock
+  LLM reports no cached tokens; the stories `ProviderCacheAnthropic` and
+  `ProviderCacheOpenAI` give a recording realistic cache usage.
+
+- **Server support.** For the TUI to share the Turn view, `ah-llm-traffic`
+  computes `promptDelta {addedFromMessage, changedPrefix}` and `costUsd`
+  per exchange. The recorded Storybook fixtures carry the parsed
+  `conversation` and `responseContent`, produced by the real assembler at
+  record time, so the Turn and Conversation tabs can be reviewed in
+  Storybook.
+- _Observed by:_
+  - stories at container widths of 550 and 1100 px, with an error row, a
+    partial row, a 500 KB body and a live session;
+  - unit tests of `turnDelta`, `messageDiff`, `sseEvents`,
+    `visibleTotals` and the traffic filter spec;
+  - a keyboard test.
 
 ### Terminal UI and command
 

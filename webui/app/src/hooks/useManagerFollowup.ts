@@ -18,7 +18,7 @@ import {
   deriveActiveAgents,
   type ManagerSubmissionState,
 } from '~/viewmodel/manager-followup-vm';
-import type { ActiveAgent } from '~/components/task-details/agent-roles';
+import type { ActiveAgent } from '@agent-harbor/webui-shared/components/task-details/agent-roles';
 
 export interface UseManagerFollowupOptions {
   /**

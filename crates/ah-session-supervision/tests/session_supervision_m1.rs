@@ -431,8 +431,12 @@ fn admission(
         agent_software: AgentSoftware::Codex,
         integration_kind: "native-cli".to_string(),
         agent_version_constraint: "=fixture".to_string(),
-        capability_revision: "recovery-r1".to_string(),
-        native_identities: NativeSessionIdentities::default(),
+        capability_revision: completing_revision(),
+        native_identities: NativeSessionIdentities {
+            native_session_id: Some(format!("native:{session_id}")),
+            provider_job_id: Some(format!("job:{session_id}")),
+            ..NativeSessionIdentities::default()
+        },
         launch_capsule: capsule(&format!("capsule:{session_id}"), payloads),
         start_effect_root_id: format!("start:{session_id}"),
         prerequisite: None,
@@ -440,19 +444,34 @@ fn admission(
     }
 }
 
+/// The revision of a real registry entry whose completion predicate accepts a
+/// completion proof: the Cloud Codex entry, which accepts a provider terminal
+/// job (no ACP entry accepts a completion proof since 2026-11-23, SS-16).
+/// `commit_terminal` judges a completion proof again against the revision the
+/// obligation recorded (Agent Session Supervision SS-14).
+fn completing_revision() -> String {
+    ah_recovery_capability::registry()
+        .classification(
+            AgentSoftware::CloudCodex,
+            ah_recovery_capability::Backend::Cloud,
+        )
+        .expect("the registry classifies Cloud Codex")
+        .revision_id()
+}
+
 fn completion_acceptance(session_id: &str, epoch: u64) -> CompletionAcceptance {
     let proof_id = format!("proof:{session_id}:{epoch}");
     CompletionAcceptance {
         ah_session_id: session_id.to_string(),
         accepted_execution_epoch: epoch,
-        proof: CompletionProof::ProtocolTerminal {
+        proof: CompletionProof::ProviderTerminalJob {
             proof_id: proof_id.clone(),
-            session_identity: format!("native:{session_id}"),
+            job_identity: format!("job:{session_id}"),
             execution_epoch: epoch,
         },
-        capability_revision: "recovery-r1".to_string(),
+        capability_revision: completing_revision(),
         capability_acceptance_id: format!("capability:{session_id}"),
-        accepted_capability_revision: "recovery-r1".to_string(),
+        accepted_capability_revision: completing_revision(),
         accepted_proof_id: proof_id,
         capability_accepts_proof: true,
         durable_acceptance_event_id: format!("event:{session_id}"),

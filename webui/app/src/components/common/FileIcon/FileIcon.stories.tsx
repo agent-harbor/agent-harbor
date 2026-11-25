@@ -17,7 +17,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { FileIcon } from './FileIcon';
+import { FileIcon } from '@agent-harbor/webui-shared/components/common/FileIcon/FileIcon';
 
 // =============================================================================
 // Meta
@@ -37,11 +37,6 @@ export default {
 
   parameters: {
     layout: 'centered',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {

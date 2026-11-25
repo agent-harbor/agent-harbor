@@ -60,7 +60,6 @@ export default defineConfig(
           // tsconfig.test.json via project references in webui/app/tsconfig.json.
           // See: https://typescript-eslint.io/blog/project-service/
           allowDefaultProject: [
-            '.commitlintrc.mjs',
             'eslint.config.mjs',
             'packages/*/tests/*.ts',
             'packages/*/vitest.config.ts',

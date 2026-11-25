@@ -1,0 +1,118 @@
+{
+  "at": "2026-11-24T11:15:00.000Z",
+  "horizon_hours": 5,
+  "sample_interval_seconds": 60,
+  "pools": [
+    {
+      "pool": "any",
+      "label": "Any",
+      "compute": 34.2,
+      "inference": 30,
+      "backlog": 32,
+      "operator": 12.6,
+      "throughput": 12.6,
+      "state": "operator",
+      "deficit_sessions": 17.4,
+      "waiting_on_operator": {
+        "specs": 1,
+        "plans": 2,
+        "initiatives": 0,
+        "inbox": 15,
+        "issues": 0
+      },
+      "unknown": {
+        "executors": 0,
+        "accounts": 0,
+        "operator": 0
+      }
+    }
+  ],
+  "total": {
+    "compute": 34.2,
+    "inference": 30,
+    "backlog": 32,
+    "operator": 12.6,
+    "throughput": 12.6,
+    "waiting_on_operator": {
+      "specs": 1,
+      "plans": 2,
+      "initiatives": 0,
+      "inbox": 15,
+      "issues": 0
+    },
+    "unknown": {
+      "executors": 0,
+      "accounts": 0
+    }
+  },
+  "perishable": [
+    {
+      "kind": "quota_resetting_unused",
+      "account": "team-pool-b",
+      "window": "weekly",
+      "session_hours": 59.3,
+      "resets_at": "2026-11-25T07:00:00.000Z"
+    }
+  ],
+  "inference": {
+    "acquisition": "open",
+    "reason": null
+  },
+  "operator": {
+    "verdict": "overwhelmed",
+    "basis": "measured",
+    "attention_per_session_minutes": 1.2,
+    "attention_available_minutes_per_hour": 28,
+    "present_latency_p50_seconds": 659,
+    "target_response_seconds": 900,
+    "oldest_wait_seconds": 2266,
+    "capped": false,
+    "near_limit": "near-practical-limit"
+  },
+  "fleet": {
+    "machines": {
+      "room": 0,
+      "ok": 6,
+      "full": 0,
+      "unknown": 0,
+      "offline": 0,
+      "executors": [
+        {
+          "name": "build-01",
+          "status": "ok"
+        },
+        {
+          "name": "build-02",
+          "status": "ok"
+        },
+        {
+          "name": "build-03",
+          "status": "ok"
+        },
+        {
+          "name": "mac-01",
+          "status": "ok"
+        },
+        {
+          "name": "gpu-01",
+          "status": "ok"
+        },
+        {
+          "name": "rent-01",
+          "status": "ok"
+        }
+      ]
+    },
+    "accounts": {
+      "in_rotation": 5,
+      "exhausted": 1,
+      "soonest_reset_at": "2026-11-24T11:20:46.274Z",
+      "needs_login": 0
+    },
+    "work": {
+      "running": 20,
+      "ready": 12,
+      "waiting_on_operator": 15
+    }
+  }
+}

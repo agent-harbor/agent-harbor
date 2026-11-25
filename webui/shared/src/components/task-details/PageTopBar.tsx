@@ -71,7 +71,10 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
   // as on a task page (WHOME-AREQ7, the operator 2026-11-19).
   const edge = () => (
     <div
-      class={`relative ${edgeAt() === 'top' ? 'sm:min-h-2.5' : ''}`}
+      // The activity strip is a control (its marks open popups), not part of
+      // the window's drag area (TOP-58). The Windows/Linux controls span the
+      // bar's full height, so the strip stops short of them too (TOP-57).
+      class={`relative window-inset:ml-[var(--window-controls-inset-start)] window-inset:mr-[var(--window-controls-inset-end)] ${edgeAt() === 'top' ? 'sm:min-h-2.5' : ''} ${edgeContent() ? 'window-no-drag' : ''}`}
       data-testid={`${testId()}-edge`}
       data-placement={edgeAt()}
     >
@@ -79,23 +82,43 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
     </div>
   );
   return (
+    // `window-titlebar`: in the desktop app the bar is the window's drag area
+    // and leaves room for the OS window controls at either end (TOP-57..TOP-59,
+    // src/lib/window-controls.ts in the app): the macOS lights at the start,
+    // the Windows/Linux buttons at the end, wherever the overlay reports them.
     <header
-      class={`relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${props.class ?? ''}`}
+      // With the strip under the row there is no top edge: under the window
+      // controls the bar keeps its 10 px above the row, so the row stays where
+      // it is with the strip on top (the macOS lights' axis, y = 32, TOP-57).
+      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-chrome ${
+        edgeAt() === 'bottom' ? 'window-inset:pt-2.5' : ''
+      } ${props.class ?? ''}`}
       data-testid={testId()}
     >
       <Show when={edgeAt() === 'top'}>{edge()}</Show>
       <div
-        class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3"
+        class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3 window-inset:pl-[max(var(--window-controls-inset-start),0.5rem)] window-inset:pr-[max(var(--window-controls-inset-end),0.5rem)] sm:window-inset:pl-[max(var(--window-controls-inset-start),0.75rem)] sm:window-inset:pr-[max(var(--window-controls-inset-end),0.75rem)]"
         data-testid={`${testId()}-main`}
       >
-        <Show when={left()}>
-          <div class="flex flex-none items-center gap-0.5">{left()}</div>
-        </Show>
-        <div class="flex min-w-0 flex-1 items-center gap-1" data-testid={`${testId()}-crumbs`}>
-          {crumbs()}
+        {/* The leading controls (`topbar-toggle` between them) and the crumbs
+            (`topbar-leading` before them) are spaced so the menu's glyph sits
+            evenly between the sidebar toggle and the workspace crumb's ▾, as
+            the eye sees them (TOP-68). */}
+        <div
+          class="flex min-w-0 flex-1 items-center gap-topbar-leading"
+          data-testid={`${testId()}-leading`}
+        >
+          <Show when={left()}>
+            <div class="flex flex-none items-center gap-topbar-toggle">{left()}</div>
+          </Show>
+          <div class="flex min-w-0 flex-1 items-center gap-1" data-testid={`${testId()}-crumbs`}>
+            {crumbs()}
+          </div>
         </div>
         <Show when={actions()}>
-          <div class="flex flex-none items-center gap-0.5" data-testid={`${testId()}-controls`}>
+          {/* 8 px between the bar's controls (a bordered button and the bordered
+              search box never sit 2 px apart: the border rule, TOP-67). */}
+          <div class="flex flex-none items-center gap-2" data-testid={`${testId()}-controls`}>
             {actions()}
           </div>
         </Show>
@@ -161,7 +184,7 @@ export interface TopBarSearchProps {
   title?: string;
   /** How long typing pauses before a query is sent, in ms (default 150). */
   debounceMs?: number;
-  /** A query typed in when it mounts, its list open (a story's). */
+  /** A query typed in when it mounts, its list open and the box focused (a story's). */
   initialQuery?: string;
   testId?: string;
 }
@@ -261,6 +284,8 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
   onMount(() => {
     if (props.initialQuery) {
       setQuery(props.initialQuery);
+      // Typed in means focused: the box shows its focus ring with the list.
+      input?.focus({ preventScroll: true });
       setOpen(true);
       run(props.initialQuery);
     }
@@ -296,7 +321,13 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
       data-testid={props.testId ?? 'top-bar-search'}
       title={props.title}
     >
-      <label class="group flex h-7 w-40 items-center gap-2 rounded-md border border-bdr-subtle bg-surface-input px-2 text-secondary transition-colors focus-within:border-brand/50 hover:border-bdr-interactive has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72">
+      {/* Below 1024 px the box is a 28 px search button that opens into a 14rem
+          box while focused, so the title keeps its room (TOP-37). Focused it
+          has the 2 px brand ring (border + ring). */}
+      <label
+        class="group flex h-7 w-7 cursor-text items-center justify-center gap-0 rounded-md border border-bdr-interactive bg-surface-input text-secondary transition-[width,border-color] focus-within:w-56 focus-within:justify-start focus-within:gap-2 focus-within:border-brand focus-within:px-2 focus-within:ring-1 focus-within:ring-brand has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72 lg:justify-start lg:gap-2 lg:px-2 lg:focus-within:w-72"
+        title={props.title ?? `Search (${isMac() ? '⌘K' : 'Ctrl K'})`}
+      >
         <svg
           class="h-3.5 w-3.5 flex-none"
           fill="none"
@@ -314,7 +345,7 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
         <input
           ref={input}
           type="search"
-          class="min-w-0 flex-1 bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:outline-none disabled:cursor-not-allowed [&::-webkit-search-cancel-button]:hidden"
+          class="w-0 min-w-0 flex-none text-ellipsis bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:flex-1 focus:outline-none disabled:cursor-not-allowed lg:flex-1 [&::-webkit-search-cancel-button]:hidden"
           placeholder={placeholder()}
           aria-label="Search"
           role="combobox"
@@ -341,32 +372,30 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
           onKeyDown={onKeyDown}
           data-testid={`${props.testId ?? 'top-bar-search'}-input`}
         />
-        <kbd class="hidden flex-none rounded border border-bdr bg-surface-hover px-1 font-mono text-[10px] leading-4 text-muted lg:inline">
-          {isMac() ? '⌘K' : 'Ctrl K'}
-        </kbd>
+        <kbd class="kbd hidden lg:inline-flex">{isMac() ? '⌘K' : 'Ctrl K'}</kbd>
       </label>
       <Show when={showList()}>
         <div
           id={listId}
-          class="popup-surface absolute right-0 top-full z-50 mt-1 max-h-[60vh] w-[28rem] max-w-[calc(100vw-1rem)] overflow-y-auto p-1"
+          class="popup-surface popup-list absolute right-0 top-full z-50 mt-1 max-h-[60vh] w-[28rem] max-w-[calc(100vw-1rem)] overflow-y-auto"
           role="listbox"
           aria-label="Search results"
           data-testid={`${props.testId ?? 'top-bar-search'}-results`}
         >
           <Show when={state().kind === 'loading'}>
-            <div class="px-3 py-2 text-xs text-muted" role="status">
+            <div class="popup-item-meta px-2.5 py-1.5" role="status">
               Searching…
             </div>
           </Show>
           <Show when={state().kind === 'error' && (state() as { message: string }).message}>
             {message => (
-              <div class="px-3 py-2 text-xs text-status-error" role="alert">
+              <div class="px-2.5 py-1.5 text-xs text-status-error-text" role="alert">
                 The search failed: {message()}
               </div>
             )}
           </Show>
           <Show when={state().kind === 'results' && items().length === 0}>
-            <div class="px-3 py-2 text-xs text-muted">No matches</div>
+            <div class="popup-item-meta px-2.5 py-1.5">No matches</div>
           </Show>
           <For each={items()}>
             {(item, index) => (
@@ -374,22 +403,21 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
                 id={`${listId}-${index()}`}
                 role="option"
                 aria-selected={index() === active()}
-                class={`flex cursor-pointer items-start gap-2 rounded px-3 py-1.5 ${
-                  index() === active() ? 'bg-surface-hover' : 'hover:bg-surface-hover/60'
-                }`}
+                class="popup-item cursor-pointer items-start"
+                data-highlighted={index() === active() ? '' : undefined}
                 onPointerMove={() => setActive(index())}
                 onPointerDown={event => event.preventDefault()}
                 onClick={() => choose(item)}
                 data-testid="top-bar-search-result"
               >
                 <div class="min-w-0 flex-1">
-                  <div class="truncate text-xs text-primary">{item.title}</div>
+                  <div class="truncate">{item.title}</div>
                   <Show when={item.detail}>
-                    <div class="truncate font-mono text-[10px] text-muted">{item.detail}</div>
+                    <div class="popup-item-meta truncate font-mono">{item.detail}</div>
                   </Show>
                 </div>
                 <Show when={item.kind}>
-                  <span class="mt-0.5 flex-none rounded border border-bdr-subtle px-1 text-[9px] tracking-wide text-muted uppercase">
+                  <span class="mt-0.5 flex-none rounded border border-bdr-subtle px-1 text-[11px] font-medium text-secondary">
                     {item.kind}
                   </span>
                 </Show>

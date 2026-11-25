@@ -8,7 +8,7 @@ set -euo pipefail
 # This script builds the client bundle and packages it into dist/client/
 
 echo "🏗️  Building CSR client bundle..."
-# For CSR builds, temporarily disable the wrapper index.tsx and use index.csr.tsx directly
+# For CSR builds, temporarily disable the dashboard's wrapper dashboard.tsx and use dashboard.csr.tsx directly
 # This prevents SolidStart from including both CSR and SSR versions in the bundle
 # The files are in src/routes/(app)/ directory
 ROUTES_DIR="src/routes/(app)"
@@ -29,9 +29,9 @@ release_lock() {
 }
 
 restore_sources() {
-  if [ -f "${ROUTES_DIR}/index.tsx.disabled" ]; then
-    rm -f "${ROUTES_DIR}/index.tsx"
-    mv "${ROUTES_DIR}/index.tsx.disabled" "${ROUTES_DIR}/index.tsx"
+  if [ -f "${ROUTES_DIR}/dashboard.tsx.disabled" ]; then
+    rm -f "${ROUTES_DIR}/dashboard.tsx"
+    mv "${ROUTES_DIR}/dashboard.tsx.disabled" "${ROUTES_DIR}/dashboard.tsx"
   fi
   if [ -f "${ENTRY_CLIENT}.disabled" ]; then
     rm -f "${ENTRY_CLIENT}"
@@ -41,11 +41,11 @@ restore_sources() {
 
 trap 'restore_sources; release_lock' EXIT
 
-if [ -f "${ROUTES_DIR}/index.tsx" ]; then
-  mv "${ROUTES_DIR}/index.tsx" "${ROUTES_DIR}/index.tsx.disabled"
+if [ -f "${ROUTES_DIR}/dashboard.tsx" ]; then
+  mv "${ROUTES_DIR}/dashboard.tsx" "${ROUTES_DIR}/dashboard.tsx.disabled"
 fi
-if [ -f "${ROUTES_DIR}/index.csr.tsx" ]; then
-  cp "${ROUTES_DIR}/index.csr.tsx" "${ROUTES_DIR}/index.tsx"
+if [ -f "${ROUTES_DIR}/dashboard.csr.tsx" ]; then
+  cp "${ROUTES_DIR}/dashboard.csr.tsx" "${ROUTES_DIR}/dashboard.tsx"
 fi
 if [ -f "${ENTRY_CLIENT}" ]; then
   mv "${ENTRY_CLIENT}" "${ENTRY_CLIENT}.disabled"

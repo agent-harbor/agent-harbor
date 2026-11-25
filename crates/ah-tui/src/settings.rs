@@ -167,6 +167,13 @@ pub enum KeyboardOperation {
 
     // Application Actions
     DraftNewTask,
+    /// New conversation in the session viewer
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ14; operator decision Q3
+    /// of 2026-11-21: "New conversation key in the TUI is `n` only"). Default
+    /// `n`: bare in the post-record viewer when no text field has focus, after
+    /// the leader in the live recorder. `Ctrl+N` stays the dashboard's
+    /// [`Self::DraftNewTask`].
+    NewConversation,
     ShowLaunchOptions,
     LaunchAndFocus,
     LaunchInSplitView,
@@ -401,6 +408,7 @@ impl KeyboardOperation {
             KeyboardOperation::NavigateLeft => "shortcut-navigate-left",
             KeyboardOperation::NavigateRight => "shortcut-navigate-right",
             KeyboardOperation::DraftNewTask => "shortcut-draft-new-task",
+            KeyboardOperation::NewConversation => "shortcut-new-conversation",
             KeyboardOperation::ShowLaunchOptions => "shortcut-show-launch-options",
             KeyboardOperation::LaunchAndFocus => "shortcut-launch-and-focus",
             KeyboardOperation::LaunchInSplitView => "shortcut-launch-in-split-view",
@@ -537,6 +545,7 @@ impl KeyboardOperation {
             KeyboardOperation::NavigateLeft => "Navigate left",
             KeyboardOperation::NavigateRight => "Navigate right",
             KeyboardOperation::DraftNewTask => "New task",
+            KeyboardOperation::NewConversation => "New conversation",
             KeyboardOperation::ShowLaunchOptions => "Launch options",
             KeyboardOperation::LaunchAndFocus => "Launch task and focus",
             KeyboardOperation::LaunchInSplitView => "Launch task in split view",
@@ -1058,6 +1067,7 @@ pub struct KeymapConfig {
     pub navigate_right: Option<Vec<KeyMatcher>>,
     // Task Operations
     pub draft_new_task: Option<Vec<KeyMatcher>>,
+    pub new_conversation: Option<Vec<KeyMatcher>>,
     pub show_launch_options: Option<Vec<KeyMatcher>>,
     pub launch_and_focus: Option<Vec<KeyMatcher>>,
     pub launch_in_split_view: Option<Vec<KeyMatcher>>,
@@ -1478,6 +1488,10 @@ impl KeymapConfig {
                 vec!["Ctrl+N".to_string(), "Cmd+N".to_string()],
             ),
             KeyboardOperationDefinition::new(
+                KeyboardOperation::NewConversation,
+                vec!["n".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
                 KeyboardOperation::ShowLaunchOptions,
                 vec!["Ctrl+Enter".to_string()],
             ),
@@ -1740,6 +1754,7 @@ impl KeymapConfig {
             KeyboardOperation::DismissOverlay => &self.dismiss_overlay,
             KeyboardOperation::SelectWordUnderCursor => &self.select_word_under_cursor,
             KeyboardOperation::DraftNewTask => &self.draft_new_task,
+            KeyboardOperation::NewConversation => &self.new_conversation,
             KeyboardOperation::ShowLaunchOptions => &self.show_launch_options,
             KeyboardOperation::LaunchAndFocus => &self.launch_and_focus,
             KeyboardOperation::LaunchInSplitView => &self.launch_in_split_view,
@@ -1898,6 +1913,7 @@ impl KeymapConfig {
                 self.select_word_under_cursor.clone().unwrap_or_default()
             }
             KeyboardOperation::DraftNewTask => self.draft_new_task.clone().unwrap_or_default(),
+            KeyboardOperation::NewConversation => self.new_conversation.clone().unwrap_or_default(),
             KeyboardOperation::ShowLaunchOptions => {
                 self.show_launch_options.clone().unwrap_or_default()
             }
@@ -2241,6 +2257,7 @@ impl Default for KeymapConfig {
             navigate_left: None,
             navigate_right: None,
             draft_new_task: None,
+            new_conversation: None,
             show_launch_options: None,
             launch_and_focus: None,
             launch_in_split_view: None,
@@ -2337,6 +2354,7 @@ impl Default for KeymapConfig {
                         config.select_word_under_cursor = Some(matchers)
                     }
                     KeyboardOperation::DraftNewTask => config.draft_new_task = Some(matchers),
+                    KeyboardOperation::NewConversation => config.new_conversation = Some(matchers),
                     KeyboardOperation::ShowLaunchOptions => {
                         config.show_launch_options = Some(matchers)
                     }

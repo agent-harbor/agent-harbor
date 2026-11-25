@@ -29,15 +29,19 @@ OPTIONS
 ```text
 ah fleet balance [OPTIONS]
 
-DESCRIPTION: The balance of inference, compute and backlog per capacity pool:
-             sustainable sessions of each resource, throughput, the binding
-             resource and the deficit, work waiting on the operator, and the
+DESCRIPTION: The balance of inference, compute, backlog and operator
+             capacity per capacity pool: sustainable sessions of each
+             resource, throughput, the binding resource and the deficit,
+             work waiting on the operator, the operator verdict, and the
              largest perishable surplus.
 
 OPTIONS:
   --pool <POOL>           Only this pool (e.g. any, macos-arm64)
   --accounts              Add one row per account (its sustainable sessions)
   --executors             Add one row per executor (its sustainable sessions)
+  --operator              Add the operator block: verdict, basis, attention per
+                          session-hour, attention available, median present
+                          latency against the target, oldest wait
   --history <RANGE>       Samples and waste events over RANGE (e.g. 7d, 2026-10)
   --step <DURATION>       Sample step for --history (default: 1h)
   --watch                 Stay attached and reprint on every balance event
@@ -46,14 +50,17 @@ OPTIONS:
 Default output:
 
 ```text
-POOL          INFERENCE  COMPUTE  BACKLOG  THROUGHPUT  STATE     DEFICIT  ON YOU
-any                  22       14        6           6  backlog         8  6
-macos-arm64          18        2        5           2  compute         3  0
+POOL          INFERENCE  COMPUTE  BACKLOG  OPERATOR  THROUGHPUT  STATE     DEFICIT  ON YOU
+any                  22       14        6        16           6  backlog         8  6
+macos-arm64          18        2        5         8           2  compute         3  0
 
+Operator: ok · answers in 6m50s (median, present; target 15m) · oldest wait 21m
 Perishable: 31.5 session-hours of quota on acc_01H… reset unused at 2026-11-10 07:00
 ```
 
-Sessions are shown rounded to whole numbers.
+Sessions are shown rounded to whole numbers. The `OPERATOR` column and the
+`Operator:` line are proposed (2026-11-24,
+[Operator-Capacity.md](../Fleet-Balance/Operator-Capacity.md)).
 
 ## `ah fleet remedy`
 
@@ -79,7 +86,7 @@ SUBCOMMANDS:
 OPTIONS (list):
   --status <STATUS>       offered (default), accepted, in_progress,
                           waiting_on_person, done, all
-  --kind <KIND>           inference, compute, backlog, release
+  --kind <KIND>           inference, compute, backlog, operator, release
 ```
 
 Exit status: 0 on success, 2 for usage errors, 3 when a remedy is not found or
@@ -89,6 +96,37 @@ for lack of authority. The refusal message names the missing grant.
 Automatic renting is not a remedy subcommand. It is a configuration policy,
 for example `ah config set fleet.remedies.rent.policy automatic --scope user`
 ([Compute-Remedies.md → Rental policy](../Fleet-Balance/Compute-Remedies.md#rental-policy)).
+
+## `ah fleet away`
+
+☐ Proposed 2026-11-25 ([Away-Hours.md](../Fleet-Balance/Away-Hours.md)).
+
+```text
+ah fleet away [OPTIONS]
+
+DESCRIPTION: Capacity while the operator is away: the away condition now
+             (fleet.away_spare) and the away-capacity-unused evidence over a
+             span: away hours, compute and inference offered and unused, the
+             session-hours worked by origin, ready work that waited, quota
+             reset unused, and whether the evidence holds.
+
+OPTIONS:
+  --span <DURATION>       The evidence's span (default: fleet.balance.away.span, 7d)
+  --windows               Add one row per away window of the span
+  --now                   Only the away condition now
+```
+
+Default output:
+
+```text
+Away now: no (present since 08:05)
+Last 7d: 71.5 h away · unused: compute 82 % (331 sh), inference 64 % (121 sh), both 41 sh
+Worked while away: operator 60 sh, manager 3.5 sh · quota reset unused 12 sh
+Evidence: holds (raise at 50 %, clear under 30 %) · remedy rem_01J… offered
+```
+
+`sh` is session-hours. The data is `GET /api/v1/fleet/away` and
+`GET /api/v1/fleet/away/evidence`.
 
 ## `ah fleet hunt`
 

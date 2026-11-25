@@ -9,8 +9,11 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { SpecSuggestionsPanel, type SpecSuggestionsPanelProps } from './SpecSuggestionsPanel';
-import type { SpecSuggestionItem } from '../../../viewmodel/spec-suggestions-vm';
+import {
+  SpecSuggestionsPanel,
+  type SpecSuggestionsPanelProps,
+} from '@agent-harbor/webui-shared/components/task-feed/draft/SpecSuggestionsPanel';
+import type { SpecSuggestionItem } from '@agent-harbor/webui-shared/viewmodel/spec-suggestions-vm';
 
 // =============================================================================
 // Helpers
@@ -67,7 +70,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="w-[560px] p-4 bg-[#0d1117] font-mono">
+      <div class="w-[560px] p-4 bg-surface-page font-mono">
         <Story />
       </div>
     ),
@@ -77,7 +80,7 @@ export default {
     layout: 'centered',
     backgrounds: {
       options: {
-        dark: { name: 'dark', value: '#0d1117' },
+        dark: { name: 'dark', value: 'var(--surface-page)' },
       },
     },
   },

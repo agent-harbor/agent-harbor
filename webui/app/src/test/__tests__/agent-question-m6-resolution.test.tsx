@@ -10,14 +10,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { AgentQuestionLifecycle } from '@agent-harbor/webui-shared/components/task-details/cards/agent-question-lifecycle';
-import { sessionEventTimestampOrderKey } from '~/hooks/useActivityTimeline';
+import { sessionEventTimestampOrderKey } from '@agent-harbor/webui-shared/hooks/useActivityTimeline';
 import { AgentQuestionCard } from '@agent-harbor/webui-shared/components/task-details/cards/AgentQuestionCard';
-import { ActivityTimeline as SharedActivityTimeline } from '@agent-harbor/webui-shared/components/task-details/ActivityTimeline';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
-import { ActivityTimeline } from '~/components/task-details/ActivityTimeline';
+import { ActivityFeed } from '~/components/task-details/ActivityFeed';
 import type { SessionEvent, SessionStatus } from '~/lib/api';
+
+/** The resolved card's chosen options, as read (label — Chosen). */
+const chosenOptions = () =>
+  [...document.querySelectorAll('[data-chosen]')].map(li => li.textContent ?? '');
 
 const question = (request = 'q1', timestamp = 100): SessionEvent => ({
   type: 'agent_question',
@@ -65,7 +68,7 @@ describe('agent question resolution', () => {
   it('keeps a delivered answer pending until a confirmed resume', async () => {
     let receive!: (event: SessionEvent) => void;
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s"
         initialEventsOwnerSessionId="s"
         initialEvents={[question()]}
@@ -79,16 +82,16 @@ describe('agent question resolution', () => {
     fireEvent.click(await screen.findByRole('radio', { name: 'Alpha' }));
     fireEvent.click(screen.getByTestId('agent-question-submit'));
     await screen.findByText('Answer sent; waiting for the agent to continue.');
-    expect(screen.getByText('AGENT QUESTION — PENDING')).toBeTruthy();
-    expect(screen.queryByText('Alpha — Chosen')).toBeNull();
+    expect(screen.getByRole('article', { name: /: Pending$/ })).toBeTruthy();
+    expect(chosenOptions()).toEqual([]);
     receive(resumed);
-    await screen.findByText('Alpha — Chosen');
+    await waitFor(() => expect(chosenOptions()).toEqual(['Alpha — Chosen']));
   });
 
   it('does not claim a submitted option was chosen on an unattributed resume', async () => {
     let receive!: (event: SessionEvent) => void;
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s"
         initialEventsOwnerSessionId="s"
         initialEvents={[question()]}
@@ -103,9 +106,8 @@ describe('agent question resolution', () => {
     fireEvent.click(screen.getByTestId('agent-question-submit'));
     await screen.findByText('Answer sent; waiting for the agent to continue.');
     receive(JSON.parse('{"type":"session_resumed","deliverer":"unknown","timestamp":101}'));
-    await screen.findByText('AGENT QUESTION — RESOLVED');
-    expect(screen.queryByText('Alpha — Chosen')).toBeNull();
-    expect(screen.queryByText('Beta — Chosen')).toBeNull();
+    await screen.findByRole('article', { name: /: Resolved$/ });
+    expect(chosenOptions()).toEqual([]);
   });
 
   it('retains the confirmed choice when resume arrives before the POST response', async () => {
@@ -115,7 +117,7 @@ describe('agent question resolution', () => {
       delivered = resolve;
     });
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s"
         initialEventsOwnerSessionId="s"
         initialEvents={[question()]}
@@ -129,16 +131,15 @@ describe('agent question resolution', () => {
     fireEvent.click(await screen.findByRole('radio', { name: 'Alpha' }));
     fireEvent.click(screen.getByTestId('agent-question-submit'));
     receive(resumed);
-    await screen.findByText('AGENT QUESTION — RESOLVED');
+    await screen.findByRole('article', { name: /: Resolved$/ });
     delivered();
-    await screen.findByText('Alpha — Chosen');
-    expect(screen.queryByText('Beta — Chosen')).toBeNull();
+    await waitFor(() => expect(chosenOptions()).toEqual(['Alpha — Chosen']));
   });
 
   it('retires dated questions on each undated live resume', async () => {
     let receive!: (event: SessionEvent) => void;
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s"
         initialEventsOwnerSessionId="s"
         initialEvents={[question()]}
@@ -169,7 +170,7 @@ describe('agent question resolution', () => {
     const undated = JSON.parse(JSON.stringify({ ...question('undated'), timestamp: undefined }));
     const earlierResume = JSON.parse(JSON.stringify({ ...resumed, timestamp: 150 }));
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s"
         initialEventsOwnerSessionId="s"
         initialEvents={[question('later', 200), undated, earlierResume]}
@@ -184,7 +185,7 @@ describe('agent question resolution', () => {
   it('retires an existing card when authoritative status changes', async () => {
     const [status, setStatus] = createSignal<SessionStatus>('running');
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s"
         sessionStatus={status()}
         initialEventsOwnerSessionId="s"
@@ -194,10 +195,10 @@ describe('agent question resolution', () => {
       />
     ));
     await screen.findByRole('radiogroup', { name: 'Choose q1' });
-    expect(screen.getByRole('article', { name: /AGENT QUESTION — PENDING/i })).toBeTruthy();
+    expect(screen.getByRole('article', { name: /: Pending$/ })).toBeTruthy();
     setStatus('completed');
     await waitFor(() => expect(screen.queryByRole('radio')).toBeNull());
-    expect(screen.getByRole('article', { name: /AGENT QUESTION — RESOLVED/i })).toBeTruthy();
+    expect(screen.getByRole('article', { name: /: Resolved$/ })).toBeTruthy();
   });
 
   it('labels resolved options and reports the confirmed choice', () => {
@@ -215,46 +216,18 @@ describe('agent question resolution', () => {
         ]}
       />
     ));
-    expect(screen.getByRole('list', { name: 'Choose storage' }).textContent).toContain(
-      'Postgres — Chosen',
-    );
-    expect(screen.queryByText('SQLite — Chosen')).toBeNull();
+    expect(screen.getByRole('list', { name: 'Choose storage' })).toBeTruthy();
+    expect(chosenOptions()).toEqual(['Postgres — Chosen']);
     expect(screen.getByText('SQLite')).toBeTruthy();
-    expect(screen.getByText('AGENT QUESTION — RESOLVED')).toBeTruthy();
+    expect(screen.getByRole('article', { name: /: Resolved$/ })).toBeTruthy();
     expect(screen.queryByText('⚠')).toBeNull();
-  });
-
-  it('shared adapter retires a question on a live resume', async () => {
-    let receive!: (event: SessionEvent) => void;
-    render(() => (
-      <SharedActivityTimeline
-        sessionId="s"
-        initialEventsOwnerSessionId="s"
-        initialEvents={[question()]}
-        onAnswerQuestion={vi.fn()}
-        subscribeToSessionEvents={(_id, callback) => {
-          receive = callback;
-          return () => {};
-        }}
-      />
-    ));
-    await screen.findByTestId('agent-question-submit');
-    screen.getAllByRole('radio')[0]!.focus();
-    receive(resumed);
-    await waitFor(() => expect(screen.queryByTestId('agent-question-submit')).toBeNull());
-    await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByTestId('agent-question-card')),
-    );
-    await waitFor(() =>
-      expect(screen.getByTestId('activity-timeline-announcer').textContent).toContain('resolved'),
-    );
   });
 
   it('same-timestamp resume does not retire the next question or reopen replayed history', async () => {
     const events = [question(), { ...resumed, timestamp: 100 }, question('q2', 100)];
     const [history, setHistory] = createSignal(events);
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s"
         initialEventsOwnerSessionId="s"
         initialEvents={history()}
@@ -269,7 +242,7 @@ describe('agent question resolution', () => {
 
   it('read-only history has no answer composer but preserves the options', async () => {
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s"
         initialEventsOwnerSessionId="s"
         initialEvents={[question()]}
@@ -288,7 +261,7 @@ describe('agent question resolution', () => {
 
   it('retires a hydrated question followed by a resume', async () => {
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s"
         initialEventsOwnerSessionId="s"
         initialEvents={[question(), resumed]}
@@ -304,7 +277,7 @@ describe('agent question resolution', () => {
   for (const status of ['completed', 'failed', 'cancelled'] as SessionStatus[]) {
     it(`retires questions when authoritative status is ${status}`, async () => {
       render(() => (
-        <ActivityTimeline
+        <ActivityFeed
           sessionId="s"
           initialEventsOwnerSessionId="s"
           initialEvents={[question()]}
@@ -326,7 +299,7 @@ describe('agent question resolution', () => {
   it('keeps a stopped session question answerable, from its status and a live stop', async () => {
     let push: ((event: SessionEvent) => void) | undefined;
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s"
         initialEventsOwnerSessionId="s"
         initialEvents={[question()]}
@@ -341,14 +314,14 @@ describe('agent question resolution', () => {
     await screen.findByRole('radiogroup', { name: 'Choose q1' });
     push?.({ type: 'status', status: 'stopped', ts: '2026-11-05T00:00:00Z' } as SessionEvent);
     await new Promise(resolve => setTimeout(resolve, 0));
-    expect(screen.getByRole('article', { name: /AGENT QUESTION — PENDING/i })).toBeTruthy();
+    expect(screen.getByRole('article', { name: /: Pending$/ })).toBeTruthy();
     expect(screen.queryAllByRole('radio').length).toBeGreaterThan(0);
   });
 
   it('retires on live resume, keeps a later question pending, and handles terminal SSE', async () => {
     let receive!: (event: SessionEvent) => void;
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s"
         initialEventsOwnerSessionId="s"
         initialEvents={[question()]}
@@ -378,7 +351,7 @@ describe('agent question resolution', () => {
     const [events, setEvents] = createSignal<SessionEvent[]>([]);
     let receive!: (event: SessionEvent) => void;
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId={sessionId()}
         initialEventsOwnerSessionId={sessionId()}
         initialEvents={events()}

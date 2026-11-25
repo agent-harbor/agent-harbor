@@ -104,8 +104,11 @@ test-github-secret-manifest`, and in this repository with
 ### Step 3: Prove signing with a dry run
 
 Dispatch `release.yml` with `dry_run: true` on the release branch. With
-`AZURE_CODE_SIGNING_ENDPOINT` present, "Sign Windows installers (Azure
-Artifact Signing)" runs (`scripts/sign-windows-local.sh --x64 --skip-build`).
+`AZURE_CODE_SIGNING_ENDPOINT` present, the build step signs every binary
+inside electron-builder (`build-resources/customSign.cjs`, which runs
+`scripts/sign-windows-local.sh --sign-file`), and "Verify the installers and
+the binaries inside them are signed" checks the installers and every PE file
+they install.
 A dry run takes about 12 hours on one of the two Windows slots, so schedule
 it; do not repeat it to confirm a result you already have.
 

@@ -239,10 +239,13 @@
     and the last step removes the directory only when it is the hold
     step's own path under the checkout. =tests/nix_gc_roots_test.py= pins
     both.
-  - Not changed: =oq= still builds from the workspace source, so a commit
-    that touches the Rust workspace still needs a new =oq= in its dev shell
-    (operator question, see Suggested direction). Nix's automatic GC is
-    untouched.
+  - =oq= and =oq-musl= build from oq's pinned upstream revision with oq's
+    own lock (=nix/oq-Cargo.lock=), under the same registry policy (operator
+    decision OQ1 (a), Zahary Karadjov, 2026-11-23). Their derivations no
+    longer depend on the workspace source, so a commit that touches the
+    Rust workspace reuses the published =oq= until the =org-query= pin
+    moves. =tests/cargo_registry_contract.py= requires it. Nix's automatic
+    GC is untouched.
   - Confirm on the next macOS release job: Setup Nix should substitute
-    =packer= and build at most =oq=, and "Package CLI tarball" should not
+    =packer= and =oq=, and "Package CLI tarball" should not
     build =onnxruntime-portable=.

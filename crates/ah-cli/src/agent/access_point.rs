@@ -2309,6 +2309,14 @@ pub struct AccessPointArgs {
     #[arg(long = "fleet-listen")]
     pub fleet_listen: Option<String>,
 
+    /// Serve the hub's Prometheus metrics at `GET /metrics` on this address
+    /// (e.g. "127.0.0.1:39031"), on a listener of its own. Off by default.
+    /// The endpoint has no authentication and carries no credential or
+    /// per-session label: bind it to loopback or to a network only the
+    /// metrics collector reaches.
+    #[arg(long = "metrics-listen", value_name = "ADDR:PORT")]
+    pub metrics_listen: Option<std::net::SocketAddr>,
+
     /// Fleet name for this access point (used in inventory responses).
     #[arg(long = "fleet-name")]
     pub fleet_name: Option<String>,
@@ -2508,6 +2516,10 @@ pub struct AccessPointArgs {
     /// Target tokens-per-second value reported in the tray feed.
     #[arg(long = "target-tokens-per-sec", hide = true)]
     pub target_tokens_per_sec: Option<f64>,
+
+    /// How long the Manager's event forks live (`[manager]` Section).
+    #[command(flatten)]
+    pub manager_forks: crate::manager_session_agent::ManagerForkFlags,
 
     /// The signer of enrolled executors' recording-upload tokens, resolved
     /// once ([`Self::recording_upload_tokens`]) and shared by this process's
@@ -2732,10 +2744,18 @@ impl AccessPointArgs {
             // No shared in-process peer needs the CA in this mode —
             // pass `None` so the REST stack keeps its existing
             // fresh-CA-per-process default.
-            let config = self.unified_server_config_for_daemon_mode(None, None, None, None).await?;
+            let mut config =
+                self.unified_server_config_for_daemon_mode(None, None, None, None).await?;
+            // The per-user daemon: every listener it owns is one an in-place
+            // exec passes, so it takes in-place hand-overs
+            // (`crate::daemon::exec_in_place`).
+            config.exec_in_place = true;
             return crate::daemon::runtime::run_unified_server(config).await;
         }
 
+        // SDS3 item 11: key `daemon.sqlite` before the fleet service below
+        // opens it (`run_daemon_mode_with_fleet` says why).
+        crate::daemon::runtime::key_daemon_database_before_opening().await?;
         let uds = self.acp_uds.clone().unwrap_or_else(default_uds_path);
         ensure_uds_parent(&uds)?;
         #[cfg(unix)]
@@ -3108,6 +3128,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
+            manager_forks: self.manager_forks.clone(),
             idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
@@ -3124,6 +3145,9 @@ impl AccessPointArgs {
             fleet_server_leaf: Default::default(),
             // Set by the caller that runs a fleet listener beside it.
             pid_file_written: None,
+            // Set by the per-user daemon mode only (no fleet listener).
+            exec_in_place: false,
+            metrics_listen: self.metrics_listen,
         })
     }
 
@@ -3232,6 +3256,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
+            manager_forks: self.manager_forks.clone(),
             idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
@@ -3249,6 +3274,9 @@ impl AccessPointArgs {
             fleet_server_leaf: Default::default(),
             // Set by the caller that runs a fleet listener beside it.
             pid_file_written: None,
+            // Set by the per-user daemon mode only (no fleet listener).
+            exec_in_place: false,
+            metrics_listen: self.metrics_listen,
         })
     }
 
@@ -3261,6 +3289,11 @@ impl AccessPointArgs {
     /// executor-presence registry, and executor router between REST and
     /// fleet.
     async fn run_daemon_mode_with_fleet(&self, fleet_listen_addr: String) -> Result<()> {
+        // SDS3 item 11: key `daemon.sqlite` before anything here opens it —
+        // the fleet service's database below is `--db-path`'s file on a SQLite
+        // hub — so the unified server's start-time conversion does not find it
+        // held by this very process.
+        crate::daemon::runtime::key_daemon_database_before_opening().await?;
         info!(
             fleet_listen = %fleet_listen_addr,
             fleet_name = ?self.fleet_name,
@@ -4314,7 +4347,7 @@ async fn handle_http_connect(
         (exec.connection.clone(), exec.executor_id.clone())
     };
 
-    info!(
+    debug!(
         peer = %peer_addr,
         executor_id = %executor_id,
         target_port = connect_req.port,
@@ -4327,6 +4360,7 @@ async fn handle_http_connect(
 
     // Send OpenTunnel request to the executor
     let open_tunnel = OpenTunnel::new("127.0.0.1", connect_req.port).with_reason("ssh");
+    let tunnel_reason = open_tunnel.reason.clone().unwrap_or_else(|| "not reported".to_string());
     let tunnel_msg = ControlMessage::OpenTunnel(open_tunnel);
     let tunnel_json = serde_json::to_vec(&tunnel_msg).context("serialize OpenTunnel")?;
 
@@ -4338,28 +4372,52 @@ async fn handle_http_connect(
 
     match response_msg {
         ControlMessage::TunnelReady(ready) => {
-            debug!(
-                peer = %peer_addr,
-                executor_id = %executor_id,
-                connected_to = %ready.connected_to,
-                "tunnel established"
-            );
-
-            // Send HTTP 200 Connection Established to the client
-            let response = "HTTP/1.1 200 Connection Established\r\n\r\n";
-            stream.write_all(response.as_bytes()).await.context("send 200 response")?;
-
-            // Bridge the TCP stream and QUIC stream bidirectionally
-            let (tcp_read, tcp_write) = stream.into_split();
-            let (quic_read, quic_write) = (quic_recv, quic_send);
-
-            bridge_streams(tcp_read, tcp_write, quic_read, quic_write, &executor_id).await?;
-
+            // specs/Fleet-Observability.md § 3.4: the relay's tunnel carries no
+            // session, so the executor it reaches names it.
             info!(
-                peer = %peer_addr,
+                event = "session_tunnel_opened",
                 executor_id = %executor_id,
-                "tunnel closed"
+                peer = %peer_addr,
+                reason = %tunnel_reason,
+                target_port = connect_req.port,
+                "tunnel to the executor opened"
             );
+            debug!(connected_to = %ready.connected_to, "the executor connected the tunnel");
+            let opened_at = std::time::Instant::now();
+
+            // The close is logged however the tunnel ends, so every opened
+            // tunnel has its closed line.
+            let bridged = async {
+                // Send HTTP 200 Connection Established to the client
+                let response = "HTTP/1.1 200 Connection Established\r\n\r\n";
+                stream.write_all(response.as_bytes()).await.context("send 200 response")?;
+
+                // Bridge the TCP stream and QUIC stream bidirectionally
+                let (tcp_read, tcp_write) = stream.into_split();
+                let (quic_read, quic_write) = (quic_recv, quic_send);
+
+                bridge_streams(tcp_read, tcp_write, quic_read, quic_write, &executor_id).await
+            }
+            .await;
+
+            // `reason` is the tunnel's purpose, as on `_opened`; `outcome` says
+            // whether it ended or failed, and `error` why it failed.
+            let outcome = if bridged.is_ok() { "ended" } else { "failed" };
+            let error = bridged
+                .as_ref()
+                .err()
+                .map_or_else(|| "none".to_string(), |error| format!("{error:#}"));
+            info!(
+                event = "session_tunnel_closed",
+                executor_id = %executor_id,
+                peer = %peer_addr,
+                reason = %tunnel_reason,
+                outcome,
+                error = %error,
+                duration_ms = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "tunnel to the executor closed"
+            );
+            bridged?;
         }
         ControlMessage::TunnelError(err) => {
             warn!(
@@ -5133,7 +5191,7 @@ pub struct ExecutorConnectionContext {
 /// if one is set. A value that does not decode is an error, never a silently
 /// absent key.
 pub fn executor_credential_key_from_env() -> Result<Option<ah_local_db::ExecutorCredentialKey>> {
-    match std::env::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV) {
+    match ah_proc_contain::server_secrets::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV) {
         Ok(raw) if !raw.trim().is_empty() => {
             ah_local_db::ExecutorCredentialKey::decode(&raw).map(Some).with_context(|| {
                 format!(
@@ -9022,6 +9080,7 @@ mod tests {
             acp_standard_agents: true,
             account: None,
             fleet_listen: None,
+            metrics_listen: None,
             fleet_name: None,
             fleet_config: None,
             db_path: None,
@@ -9062,6 +9121,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            manager_forks: Default::default(),
             recording_upload_signer: RecordingUploadSignerCell::default(),
             server_llm_proxy: None,
         };
@@ -9081,6 +9141,7 @@ mod tests {
             acp_standard_agents: true,
             account: None,
             fleet_listen: None,
+            metrics_listen: None,
             fleet_name: None,
             fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),
             db_path: None,
@@ -9121,6 +9182,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            manager_forks: Default::default(),
             recording_upload_signer: RecordingUploadSignerCell::default(),
             server_llm_proxy: None,
         };
@@ -9640,6 +9702,119 @@ mod tests {
             !response.contains("org-a-secret") && !response.contains("org-b-secret"),
             "the refusal must not name an organization; see {}",
             log.display()
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct TunnelLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TunnelLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TunnelLog {
+        type Writer = TunnelLog;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// specs/Fleet-Observability.md § 3.4: a tunnel the CONNECT relay opens to
+    /// an executor logs `session_tunnel_opened` once the executor has connected
+    /// it, and `session_tunnel_closed` when the client ends it, each naming the
+    /// executor, the client and the tunnel's reason. The executor's end is
+    /// played over a real loopback QUIC connection: it answers `TunnelReady`
+    /// and echoes, which is all the relay sees of an executor's sshd.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_relayed_tunnel_logs_its_open_and_its_close() {
+        let log = TunnelLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (access_point_side, executor_side, _endpoints) = loopback_executor_connection().await;
+        let registry = ExecutorRegistry::new();
+        registry.add(enrolled_executor("i-tunnel", "org-t", access_point_side)).await;
+        let executor = tokio::spawn(async move {
+            let (mut send, mut recv) = executor_side.accept_bi().await.expect("the relay's stream");
+            let mut request = vec![0u8; 4096];
+            let n = recv.read(&mut request).await.expect("read").expect("an OpenTunnel");
+            let open: ControlMessage =
+                serde_json::from_slice(&request[..n]).expect("an OpenTunnel message");
+            assert!(matches!(open, ControlMessage::OpenTunnel(_)), "{open:?}");
+            let ready = ControlMessage::TunnelReady(TunnelReady::new("127.0.0.1:22"));
+            send.write_all(&serde_json::to_vec(&ready).expect("ready"))
+                .await
+                .expect("ready");
+            // Echo until the client half-closes, then close our half.
+            let mut buf = [0u8; 64];
+            while let Ok(Some(n)) = recv.read(&mut buf).await {
+                send.write_all(&buf[..n]).await.expect("echo");
+            }
+            let _ = send.finish();
+            // Keep the connection up until the relay has seen the close.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let relay = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("client");
+            handle_http_connect(stream, registry, Arc::from("tunnel-token")).await
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        client
+            .write_all(
+                b"CONNECT i-tunnel:22 HTTP/1.1\r\nHost: i-tunnel:22\r\n\
+                  Proxy-Authorization: Bearer tunnel-token\r\n\r\n",
+            )
+            .await
+            .expect("request");
+        let mut head = vec![0u8; 39];
+        client.read_exact(&mut head).await.expect("the 200 response");
+        assert_eq!(&head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        client.write_all(b"ping").await.expect("ping");
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.expect("echo");
+        assert_eq!(&echoed, b"ping");
+        client.shutdown().await.expect("half-close");
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest).await;
+        tokio::time::timeout(Duration::from_secs(10), relay)
+            .await
+            .expect("the relay ends with the tunnel")
+            .expect("the relay task")
+            .expect("the tunnel ends cleanly");
+        executor.await.expect("the executor task");
+
+        let text = String::from_utf8_lossy(&log.0.lock().expect("log lock")).into_owned();
+        let line = |event: &str| {
+            let needle = format!("event=\"{event}\"");
+            let lines: Vec<String> =
+                text.lines().filter(|line| line.contains(&needle)).map(str::to_string).collect();
+            assert_eq!(lines.len(), 1, "{event} is logged once:\n{text}");
+            lines.into_iter().next().expect("one line")
+        };
+        for line in [line("session_tunnel_opened"), line("session_tunnel_closed")] {
+            assert!(line.contains(" INFO "), "{line}");
+            assert!(line.contains("executor_id=i-tunnel"), "{line}");
+            assert!(line.contains("peer=127.0.0.1:"), "{line}");
+            assert!(line.contains("reason=ssh"), "{line}");
+            assert!(!line.contains("tunnel-token"), "{line}");
+        }
+        assert!(
+            line("session_tunnel_closed").contains("outcome=\"ended\""),
+            "a tunnel the client ended is not a failure"
         );
     }
 

@@ -104,7 +104,7 @@ function renderAdmin(pathname = '/admin') {
 }
 
 function renderApp() {
-  routerState.pathname = '/';
+  routerState.pathname = '/dashboard';
   const App = AppLayout as unknown as Component<{ children: JSX.Element }>;
 
   return render(() => (
@@ -163,14 +163,17 @@ describe('hosted auth route boundary', () => {
     expect(await screen.findByTestId('app-content')).toBeTruthy();
     expect(screen.getByTestId('app-navbar')).toBeTruthy();
     expect(screen.getByTestId('app-footer')).toBeTruthy();
-    // The capabilities, whether the server requires sign-in (WSIGN-AREQ1), and
-    // the header's inbox (Inbox Prioritization M5); never the user session.
+    // The capabilities, whether the server requires sign-in (WSIGN-AREQ1), the
+    // header's inbox (Inbox Prioritization M5), and the left sidebar's tree,
+    // open on every page (WUI-SH-10: conversations, initiatives, sessions,
+    // history, the fleet pulse, whose "N/M executors" reads the executor
+    // summary that a local server serves too); never the user session.
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     const urls = fetchMock.mock.calls.map(call => String(call[0]));
     expect(urls.filter(url => url.includes('/api/v1/user/me'))).toEqual([]);
-    expect(urls.every(url => /\/api\/v1\/(platform|inbox|auth\/webui\/sign-in)/.test(url))).toBe(
-      true,
-    );
+    const allowed =
+      /\/api\/v1\/(platform|inbox|auth\/webui\/sign-in|manager\/conversations|initiatives|sessions|chat-history|metrics\/tokens|fleet|executors\/summary(\?|$))/;
+    expect(urls.filter(url => !allowed.test(url))).toEqual([]);
   });
 
   it('blocks hosted unauthenticated sessions from rendering admin content or navigation', async () => {

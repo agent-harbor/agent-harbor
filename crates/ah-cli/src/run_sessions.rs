@@ -185,6 +185,12 @@ pub struct LaunchRunDescriptor<'a> {
     /// session's handle in the same transaction as the row. `None` gives the
     /// session a generated name.
     pub name: Option<&'a RequestedName>,
+    /// The session's consent to the Manager (`--auto-answer`,
+    /// `--auto-answer-timing`), stored in the row's runtime configuration
+    /// under the key a task's is (`manager_request`), where the server reads
+    /// it back and the evaluation scheduler enforces it. `None` (no consent)
+    /// stores nothing: the Manager drafts only.
+    pub manager: Option<&'a ah_rest_api_contract::ManagerRequest>,
 }
 
 /// How long a launch waits for another process's migration of the daemon
@@ -211,6 +217,39 @@ const WRITE_SUSPENSION: std::time::Duration = std::time::Duration::from_secs(30)
 /// its `--name`) until a daemon restart, so it gets [`LAUNCH_DATABASE_LOCK_WAIT`]
 /// this many times over.
 const TERMINAL_WRITE_ATTEMPTS: usize = 3;
+
+/// How long the session's end Git capture runs before the operator is told
+/// that the command is still recording it (SESSEND-AREQ1): a quick capture,
+/// the common case, prints nothing.
+const END_CAPTURE_NOTICE_AFTER: Duration = Duration::from_secs(2);
+
+/// A duration for an operator message, in whole seconds (at least one).
+fn seconds(duration: Duration) -> String {
+    format!(
+        "{} s",
+        duration.as_secs().max(u64::from(!duration.is_zero()))
+    )
+}
+
+/// The repositories `named` (the first few of `total`), for an operator
+/// message: `a, b and 3 more`.
+fn named_paths(named: &[std::path::PathBuf], total: usize) -> String {
+    let mut text = named
+        .iter()
+        .map(|path| {
+            if path.as_os_str().is_empty() {
+                ".".to_owned()
+            } else {
+                path.display().to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if total > named.len() {
+        text.push_str(&format!(" and {} more", total - named.len()));
+    }
+    text
+}
 
 /// How long a launch waits for the local daemon to start or accept it before it
 /// goes on without it. The underlying waits (spawn lock, readiness, connect
@@ -450,6 +489,7 @@ impl RunSessions {
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
             name: None,
+            manager: None,
         })
         .await;
     }
@@ -1479,12 +1519,20 @@ impl RunSessions {
     /// Record the session's Git end (`session_git::record_end`) and its badge
     /// attribution, after finishing a launch baseline this handle stopped
     /// waiting for: the end is diffed against that baseline.
+    ///
+    /// Both waits share one end bound (`specs/CLI/session.md` SESSEND-AREQ1,
+    /// "Bounded exit"): when it runs out, the step still running is
+    /// abandoned, what was captured is recorded, the operator is told on
+    /// stderr, and the session's end goes on.
     async fn freeze_git_inspection(
         &self,
         tenant: &TenantContext,
         store: &ah_local_db::SessionStore,
         session_id: &str,
     ) {
+        use ah_rest_server::session_git;
+        let end = session_git::EndDeadline::from_env();
+        let started = std::time::Instant::now();
         let pending = self
             .pending_baselines
             .lock()
@@ -1493,17 +1541,23 @@ impl RunSessions {
         if let Some(pending) = pending {
             tracing::info!(
                 session_id,
+                bound_ms = end.bound().as_millis() as u64,
                 "waiting for the session's Git launch baseline before recording its end"
             );
             // The agent has exited; say why the command has not returned yet.
-            let _ = std::io::Write::write_fmt(
-                &mut std::io::stderr(),
-                format_args!(
-                    "ah: finishing this session's Git baseline before recording its changes \
-                     (a workspace of many repositories can take minutes)\n"
-                ),
-            );
-            if let Err(error) = pending.finish().await {
+            Self::tell_operator(format_args!(
+                "ah: finishing this session's Git baseline before recording its changes \
+                 (at most {}; AH_SESSION_END_GIT_TIMEOUT_MS sets the bound)",
+                seconds(end.bound())
+            ));
+            if let Err(error) = pending.finish_by(end).await {
+                if session_git::is_abandoned(&error) {
+                    Self::tell_operator(format_args!(
+                        "ah: stopped waiting for this session's Git baseline after {}; the \
+                         session ends without a Git diff",
+                        seconds(started.elapsed())
+                    ));
+                }
                 Self::complain(format_args!(
                     "could not record the session's Git baseline: {error:#}"
                 ));
@@ -1511,20 +1565,63 @@ impl RunSessions {
         }
         if let Ok(Some(record)) = store.get(session_id).await {
             if let Some(workspace) = record.workspace_path.as_deref() {
-                match ah_rest_server::session_git::record_end(
-                    store,
-                    Path::new(workspace),
-                    session_id,
-                )
-                .await
-                {
-                    Ok(events) => self.record_badge_attribution(tenant, session_id, events).await,
-                    Err(error) => Self::complain(format_args!(
-                        "could not freeze the session's Git diff: {error:#}"
-                    )),
+                let recording =
+                    session_git::record_end_by(store, Path::new(workspace), session_id, end);
+                tokio::pin!(recording);
+                // A capture that ends quickly says nothing; one that does not
+                // says why the command has not returned, and for how long.
+                let recorded =
+                    match tokio::time::timeout(END_CAPTURE_NOTICE_AFTER, &mut recording).await {
+                        Ok(recorded) => recorded,
+                        Err(_) => {
+                            Self::tell_operator(format_args!(
+                                "ah: recording this session's Git changes (at most {} more)",
+                                seconds(end.remaining())
+                            ));
+                            recording.await
+                        }
+                    };
+                match recorded {
+                    Ok(recorded) => {
+                        if recorded.abandoned > 0 {
+                            Self::tell_operator(format_args!(
+                                "ah: stopped recording this session's Git changes after {}; {} \
+                                 repositories were not captured by then ({}); the others are \
+                                 recorded",
+                                seconds(started.elapsed()),
+                                recorded.abandoned,
+                                named_paths(&recorded.abandoned_paths, recorded.abandoned)
+                            ));
+                        }
+                        if recorded.attribution_abandoned {
+                            Self::tell_operator(format_args!(
+                                "ah: stopped attributing this session's commits after {}; its Git \
+                                 changes are recorded",
+                                seconds(started.elapsed())
+                            ));
+                        }
+                        self.record_badge_attribution(tenant, session_id, recorded.events).await;
+                    }
+                    Err(error) => {
+                        if session_git::is_abandoned(&error) {
+                            Self::tell_operator(format_args!(
+                                "ah: stopped recording this session's Git changes after {}",
+                                seconds(started.elapsed())
+                            ));
+                        }
+                        Self::complain(format_args!(
+                            "could not freeze the session's Git diff: {error:#}"
+                        ));
+                    }
                 }
             }
         }
+    }
+
+    /// One line on stderr for the operator at the terminal the session ran
+    /// in, while the command has not returned yet.
+    fn tell_operator(message: std::fmt::Arguments<'_>) {
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{message}\n"));
     }
 
     /// For a session whose terminal status someone else wrote (an operator's
@@ -1798,6 +1895,17 @@ fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
     if let Some(requested) = descriptor.name {
         insert_requested_name(&mut map, requested);
     }
+    if let Some(manager) = descriptor.manager {
+        // Under the key a task's Manager settings are persisted under, so the
+        // server reads it back and the evaluation scheduler enforces it the
+        // same way (`specs/Manager-Agent.md` FM-AREQ8).
+        if let Ok(value) = serde_json::to_value(manager) {
+            map.insert(
+                ah_rest_server::models::PERSISTED_MANAGER_REQUEST_KEY.to_string(),
+                value,
+            );
+        }
+    }
     if let Some(provider) = descriptor.workspace_provider {
         // The shape `parse_persisted_runtime_config` reads back as the REST
         // session's `WorkspaceInfo` (`snapshotProvider`, `mountPath`).
@@ -1927,6 +2035,18 @@ pub const DETACHED_CHILD_GRACE: Duration = Duration::from_millis(250);
 mod tests {
     use super::*;
     use ah_process_output::ReliableOutput;
+
+    /// The abandoned-repositories message names the first few and counts the
+    /// rest; the workspace root's own repository reads as `.`.
+    #[test]
+    fn named_paths_names_the_first_repositories_and_counts_the_rest() {
+        let named = [
+            std::path::PathBuf::new(),
+            std::path::PathBuf::from("ws/nixpkgs"),
+        ];
+        assert_eq!(named_paths(&named, 2), "., ws/nixpkgs");
+        assert_eq!(named_paths(&named, 7), "., ws/nixpkgs and 5 more");
+    }
 
     /// Set in the child [`a_complaint_to_a_hung_up_terminal_does_not_panic`]
     /// re-runs itself as, whose stderr is the hung-up terminal.
@@ -2350,6 +2470,7 @@ mod tests {
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
             name: None,
+            manager: None,
         })
         .await;
         let registered_in = started.elapsed();
@@ -2468,6 +2589,7 @@ mod tests {
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
             name: None,
+            manager: None,
         })
         .await;
         use ah_local_db::session_git_state::Store;
@@ -2568,6 +2690,7 @@ mod tests {
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
             name: None,
+            manager: None,
         })
         .await;
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -3214,6 +3337,7 @@ mod tests {
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
             name: Some(requested),
+            manager: None,
         }
     }
 

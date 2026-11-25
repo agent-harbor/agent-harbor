@@ -14,6 +14,11 @@
 #   __AH_TLS_MODE__                auto | acme | internal-ca | custom
 #   __AH_PUBLIC_DOMAIN__, __AH_ACME_EMAIL__, __AH_CUSTOM_CERTIFICATE_FILE__,
 #   __AH_CUSTOM_KEY_FILE__         empty unless used
+#   __AH_DATABASE_BACKEND__        sqlite | postgresql (the hub's database).
+#                                  PostgreSQL needs an instance with at least
+#                                  8 GiB of RAM (the default settings); on a
+#                                  smaller instance PostgreSQL and the hub
+#                                  fail to start.
 # The server needs the data Volume attached at creation (automount off) and a
 # firewall for TCP 22/80/443 and UDP 9443; ah-hub-volume-mount.service finds the
 # Volume, formats it only when blank and mounts it at /var/lib/ah. Kept in step
@@ -38,6 +43,7 @@ write_files:
       AH_ACME_EMAIL=__AH_ACME_EMAIL__
       AH_TLS_CUSTOM_CERT_FILE=__AH_CUSTOM_CERTIFICATE_FILE__
       AH_TLS_CUSTOM_KEY_FILE=__AH_CUSTOM_KEY_FILE__
+      AH_DATABASE_BACKEND=__AH_DATABASE_BACKEND__
   - path: /etc/ah/ah-hub-volume-mount.sh
     permissions: '0755'
     owner: root:root

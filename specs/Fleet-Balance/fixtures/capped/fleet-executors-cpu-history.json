@@ -1,0 +1,544 @@
+{
+  "steps": [
+    {
+      "at": "2026-11-24T10:30:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.33,
+      "min": 0.059,
+      "max": 0.671,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:31:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.326,
+      "min": 0.058,
+      "max": 0.677,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:32:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.296,
+      "min": 0.051,
+      "max": 0.495,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:33:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.344,
+      "min": 0.221,
+      "max": 0.479,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:34:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.331,
+      "min": 0.295,
+      "max": 0.369,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:35:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.327,
+      "min": 0.294,
+      "max": 0.351,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:36:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.336,
+      "min": 0.272,
+      "max": 0.355,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:37:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.34,
+      "min": 0.272,
+      "max": 0.37,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:38:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.336,
+      "min": 0.289,
+      "max": 0.36,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:39:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.337,
+      "min": 0.287,
+      "max": 0.365,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:40:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.335,
+      "min": 0.322,
+      "max": 0.345,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:41:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.287,
+      "min": 0.077,
+      "max": 0.349,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:42:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.331,
+      "min": 0.288,
+      "max": 0.358,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:43:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.332,
+      "min": 0.285,
+      "max": 0.363,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:44:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.308,
+      "min": 0.208,
+      "max": 0.341,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:45:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.317,
+      "min": 0.3,
+      "max": 0.332,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:46:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.282,
+      "min": 0.089,
+      "max": 0.35,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:47:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.32,
+      "min": 0.262,
+      "max": 0.358,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:48:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.327,
+      "min": 0.286,
+      "max": 0.35,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:49:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.332,
+      "min": 0.306,
+      "max": 0.36,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:50:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.313,
+      "min": 0.262,
+      "max": 0.342,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:51:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.332,
+      "min": 0.268,
+      "max": 0.356,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:52:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.339,
+      "min": 0.281,
+      "max": 0.369,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:53:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.332,
+      "min": 0.275,
+      "max": 0.359,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:54:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.307,
+      "min": 0.196,
+      "max": 0.352,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:55:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.326,
+      "min": 0.287,
+      "max": 0.351,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:56:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.331,
+      "min": 0.281,
+      "max": 0.355,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:57:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.301,
+      "min": 0.057,
+      "max": 0.38,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:58:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.276,
+      "min": 0.07,
+      "max": 0.367,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T10:59:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.237,
+      "min": 0.059,
+      "max": 0.352,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:00:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.273,
+      "min": 0.082,
+      "max": 0.359,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:01:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.309,
+      "min": 0.203,
+      "max": 0.361,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:02:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.332,
+      "min": 0.28,
+      "max": 0.347,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:03:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.307,
+      "min": 0.212,
+      "max": 0.345,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:04:01Z",
+      "online": 5,
+      "total": 6,
+      "mean": 0.359,
+      "min": 0.288,
+      "max": 0.474,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:05:01Z",
+      "online": 5,
+      "total": 6,
+      "mean": 0.365,
+      "min": 0.318,
+      "max": 0.497,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:06:01Z",
+      "online": 5,
+      "total": 6,
+      "mean": 0.374,
+      "min": 0.334,
+      "max": 0.487,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:07:01Z",
+      "online": 5,
+      "total": 6,
+      "mean": 0.383,
+      "min": 0.335,
+      "max": 0.508,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:08:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.331,
+      "min": 0.086,
+      "max": 0.507,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:09:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.334,
+      "min": 0.078,
+      "max": 0.52,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:10:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.331,
+      "min": 0.077,
+      "max": 0.52,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:11:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.295,
+      "min": 0.078,
+      "max": 0.487,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:12:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.337,
+      "min": 0.194,
+      "max": 0.49,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:13:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.341,
+      "min": 0.206,
+      "max": 0.482,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:14:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.33,
+      "min": 0.277,
+      "max": 0.355,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:15:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.323,
+      "min": 0.276,
+      "max": 0.348,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:16:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.305,
+      "min": 0.214,
+      "max": 0.35,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:17:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.337,
+      "min": 0.302,
+      "max": 0.364,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:18:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.337,
+      "min": 0.315,
+      "max": 0.351,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:19:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.315,
+      "min": 0.213,
+      "max": 0.358,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:20:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.271,
+      "min": 0.054,
+      "max": 0.345,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:21:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.266,
+      "min": 0.081,
+      "max": 0.35,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:22:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.254,
+      "min": 0.083,
+      "max": 0.353,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:23:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.256,
+      "min": 0.059,
+      "max": 0.348,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:24:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.25,
+      "min": 0.084,
+      "max": 0.346,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:25:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.245,
+      "min": 0.07,
+      "max": 0.349,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:26:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.252,
+      "min": 0.073,
+      "max": 0.368,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:27:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.252,
+      "min": 0.078,
+      "max": 0.362,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:28:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.248,
+      "min": 0.064,
+      "max": 0.361,
+      "overloaded": 0
+    },
+    {
+      "at": "2026-11-24T11:29:01Z",
+      "online": 6,
+      "total": 6,
+      "mean": 0.253,
+      "min": 0.067,
+      "max": 0.361,
+      "overloaded": 0
+    }
+  ]
+}

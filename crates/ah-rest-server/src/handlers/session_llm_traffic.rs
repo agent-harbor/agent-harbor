@@ -45,7 +45,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::sessions::{
     SessionSseStream, history_has_terminal_status, load_session_events_with_ahr,
-    require_tenant_session,
+    require_tenant_session_row,
 };
 use crate::state::AppState;
 
@@ -86,7 +86,7 @@ async fn owned_view(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<(TrafficView, Vec<SessionEvent>, Option<std::path::PathBuf>)> {
-    require_tenant_session(state, tenant_ctx, session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, session_id).await?;
     let loaded = load_session_events_with_ahr(state, session_id).await;
     let mut view = TrafficView::from_event_list(&loaded.events);
     view.set_session_ended(history_has_terminal_status(&loaded.events));
@@ -119,7 +119,7 @@ pub async fn get_llm_traffic_availability(
     if let Some(refusal) = shared_scope_refusal(&scope) {
         return Ok(refusal);
     }
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let loaded = load_session_events_with_ahr(&state, &session_id).await;
     let report = ah_llm_traffic::sources::SourceTally::of_events(&loaded.events).report(
         history_has_terminal_status(&loaded.events),
@@ -345,7 +345,7 @@ pub async fn stream_llm_traffic(
     if let Some(refusal) = shared_scope_refusal(&scope) {
         return Ok(refusal);
     }
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     // Subscribe before reading the history, as the session events stream
     // does, so nothing broadcast in between is lost.
     let live = state.session_store.subscribe_session_events(&session_id).await;

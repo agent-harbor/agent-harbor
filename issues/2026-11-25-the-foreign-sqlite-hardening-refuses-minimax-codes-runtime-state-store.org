@@ -1,0 +1,59 @@
+#+TITLE: The foreign-SQLite hardening refuses MiniMax Code's runtime-state store, so a MiniMax Code session cannot be forked under a new id
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: minimax-impl-wip on nixos-ci-bare-001 (MiniMax Code 0.7.6; SQLCipher 4.5.3 = SQLite 3.39.4)
+  :area: crates/ah-foreign-sqlite (=open_foreign_sqlite_read_write=), crates/ah-agents/src/minimax_code_session.rs (=fork_session=, not landed)
+  :END:
+
+* Observed
+
+  =fork_session= (MiniMax Code campaign M10) must register a forked session
+  in =<data-dir>/v2/sqlite/runtime-state.sqlite=: a =local_runtime_sessions=
+  row and a =local_runtime_pi_history_file_migrations= marker
+  (=docs/research/MiniMax-Code-Session-File-Format.md= § "Writing a
+  session"). Opening that store with
+  =ah_foreign_sqlite::open_foreign_sqlite_read_write= fails before anything
+  is written:
+
+  #+begin_example
+  foreign SQLite database …/.minimax/v2/sqlite/runtime-state.sqlite failed PRAGMA quick_check:
+  malformed database schema (local_runtime_v2_scheduler_jobs) - unsafe use of json_valid()
+  #+end_example
+
+  MiniMax Code's own schema has a =CHECK (… AND json_valid(schedule_json))=
+  constraint on =local_runtime_v2_scheduler_jobs=. Under =PRAGMA
+  trusted_schema = OFF=, which every foreign open applies
+  (=specs/Encrypted-Chat-History-Database.md= §2.1), SQLite 3.39.4 refuses
+  a schema expression calling a function not marked =SQLITE_INNOCUOUS=, and
+  =json_valid= is not in this build. The same writes succeed through an
+  unhardened connection (measured in the M10 PoC).
+
+* Expected
+
+  Agent Harbor can register a MiniMax Code fork in the agent's own store
+  without giving up the untrusted-database hardening.
+
+* Impact
+
+  - M10 lands the session writer (generate, trim in place, inject), which
+    needs no database: a trimmed =messages.jsonl= is what a resumed turn
+    sends. Forking under a *new* id, and so the =SessionForker= registration
+    (M19), wait for a decision.
+  - Read-only use is unaffected: the session watcher reads =messages.jsonl=,
+    not the database.
+
+* Options (a decision for the owners of the Encrypted-Chat-History-Database spec)
+
+  1. In =ah-foreign-sqlite=, register replacements for the JSON validation
+     functions a known agent schema uses (=json_valid=) as deterministic,
+     =SQLITE_INNOCUOUS= application functions before =quick_check=, so the
+     schema parses while =trusted_schema= stays =OFF=. Narrow, but it widens
+     the hardened surface by one function and needs a spec amendment.
+  2. Fork by trimming in place only: restore the agent home from its
+     snapshot, then trim the parent session's =messages.jsonl=. No database
+     write, but a fork keeps the parent's session id.
+  3. Revisit the SDS2 engine downgrade, if a newer SQLite marks the JSON
+     functions innocuous (not verified here).

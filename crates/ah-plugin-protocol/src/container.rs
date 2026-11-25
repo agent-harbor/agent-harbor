@@ -125,6 +125,8 @@ impl PanelContainer {
             scope: Some(self.scope.as_str().to_string()),
             time_range: Some(self.time_range.clone()),
             theme: Some(self.theme.clone()),
+            session: None,
+            view: None,
             extra: Map::new(),
         }
     }

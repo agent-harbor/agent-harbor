@@ -267,8 +267,9 @@ jobs:
       # =======================================================================
       # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
       # These are smaller (~15-20MB) and use system dynamic linker.
-      # Dependencies: agent-harbor-cli -> agent-harbor-fs -> fuse3; agent-harbor ->
-      # agent-harbor-ai-tools. agent-harbor and agent-harbor-cli conflict (IS-M9).
+      # Dependencies: agent-harbor -> agent-harbor-fs (-> fuse3) and
+      # agent-harbor-ai-tools, both at its own version. The CLI-only
+      # agent-harbor-cli is retired (BPP-M2p, specs/Packaging.md PKG-AREQ10).
       # M20: agent-harbor-ai-tools is built separately for modular AI tool installation
       # =======================================================================
       - name: Build lightweight agent-harbor-fs .deb package
@@ -276,12 +277,6 @@ jobs:
 
       - name: Build lightweight agent-harbor-fs .rpm package
         run: just bundle-rpm-fs
-
-      - name: Build lightweight agent-harbor-cli .deb package
-        run: just bundle-deb-cli
-
-      - name: Build lightweight agent-harbor-cli .rpm package
-        run: just bundle-rpm-cli
 
       # M20: Build AI tools package before agent-harbor (which depends on it)
       - name: Build lightweight agent-harbor-ai-tools .deb package
@@ -299,9 +294,6 @@ jobs:
       - name: Build lightweight agent-harbor-fs .apk package
         run: just bundle-apk-fs
 
-      - name: Build lightweight agent-harbor-cli .apk package
-        run: just bundle-apk-cli
-
       # M20: Build AI tools Alpine package
       - name: Build lightweight agent-harbor-ai-tools .apk package
         run: just bundle-ai-tools-apk
@@ -311,9 +303,6 @@ jobs:
 
       - name: Build lightweight agent-harbor-fs Arch package
         run: just bundle-archlinux-fs
-
-      - name: Build lightweight agent-harbor-cli Arch package
-        run: just bundle-archlinux-cli
 
       # M20: Build AI tools Arch package
       - name: Build lightweight agent-harbor-ai-tools Arch package
@@ -325,19 +314,28 @@ jobs:
       # The four unified packages above (.deb, .rpm, .apk, Arch) must carry the
       # app build-electron-linux-x64 built: each one's
       # usr/lib/agent-harbor/pkg/<version>/opt/agent-harbor/electron/ tree must
-      # have the manifest's content digest (BPP-M2m).
+      # have the manifest's content digest (BPP-M2m). The app's CLI is a link
+      # into the package's bin/ (BPP-M2p), read as the file it resolves to, so
+      # the payload's binaries must be the bytes the app was built with.
       - name: Check the unified packages carry the Electron x64 app
         run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
 
-      # IS-M9: the sixteen nFPM packages themselves, before anything uploads
+      # IS-M9: the twelve nFPM packages themselves, before anything uploads
       # them: each package in all four formats with identical files (G3),
-      # /usr/bin/ah and /usr/bin/oq with their payloads in agent-harbor and
-      # agent-harbor-cli (G5), the Arch and apk upgrade hooks that activate
-      # the new version (G2), and an `ah` that reports the release channel.
+      # /usr/bin/ah and /usr/bin/oq with their payloads in agent-harbor (G5),
+      # the Arch and apk upgrade hooks that activate the new version (G2), and
+      # an `ah` that reports the release channel; BPP-M2p: no path in two
+      # packages, the Electron app in agent-harbor, no other package name.
+      # --electron-libraries: every library the shipped Electron executable
+      # links (its ELF NEEDED entries) is a hard dependency of agent-harbor in
+      # the .deb, .rpm and Arch package (BPP-M2p), read from the real binary.
+      # BPP-M2p size follow-ups: the app's resources/cli/ copies of the CLI are
+      # links to the payload's bin/ (always checked), and --stripped-ah: the
+      # `ah` payload has no symbol table.
       # Reads the files with dpkg-deb, rpm and bsdtar from the release shell;
       # tests/check_nfpm_packages_test.py checks each refusal.
       - name: Check the nFPM packages agree across formats and activate on upgrade
-        run: just check-nfpm-packages dist --ah-channel=release
+        run: just check-nfpm-packages dist --ah-channel=release --electron-libraries --stripped-ah
 
       # Build portable binaries for distribution without package managers.
       # These are fully static musl builds with libseccomp and OpenSSL
@@ -649,6 +647,15 @@ jobs:
       - name: Check the tarball's ah is a release-channel build
         run: just check-tarball-ah-channel release "agent-harbor-portable-${GITHUB_REF_NAME#v}-aarch64-linux.tar.gz"
 
+      # As in build-linux: prove the `ah` this tarball ships serves the WebUI
+      # from its embedded CSR bundle, not the "WebUI not available" fallback.
+      # That embed is the WebUI Nix builds itself (nix/packages.nix
+      # webuiClientDir), here on aarch64-linux, so this is the only check that
+      # an aarch64 build of it reached the shipped binary. Pinned by
+      # tests/lightweight_packages_release_channel_test.py.
+      - name: Verify portable ah serves the embedded WebUI
+        run: ./scripts/assert-ah-webui-embedded.sh result-ah-portable/bin/ah
+
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4
         with:
@@ -660,19 +667,18 @@ jobs:
   # Electron Linux Packages (AppImage, .deb, .rpm)
   #
   # Builds cross-platform Electron desktop application for Linux.
-  # Each architecture (x64, arm64) produces:
-  #   - AppImage: Portable application bundle
-  #   - .deb: Debian/Ubuntu package
-  #   - .rpm: Fedora/RHEL package
+  # Each architecture (x64, arm64) produces the AppImage, the portable
+  # application bundle and electron-builder's only Linux output (BPP-M2p,
+  # specs/Packaging.md PKG-AREQ10). The .deb, .rpm, Arch and .apk
+  # `agent-harbor` packages are nFPM's: build-linux packs the x64 app this job
+  # hands over (electron-linux-x64-app) into them.
   #
   # Output naming (electron-builder 26.18.1; the AppImage carries the
   # productName, and only the arm64 one an architecture):
   #   Agent Harbor-<version>.AppImage, Agent Harbor-<version>-arm64.AppImage
-  #   agent-harbor-gui_<version>_<amd64|arm64>.deb
-  #   agent-harbor-gui-<version>.<x86_64|aarch64>.rpm
   # GitHub publishes the AppImage as `Agent.Harbor-<version>[-arm64].AppImage`
   # (it replaces the space). `just collect-electron-artifacts <arch>` copies
-  # exactly one of each format into dist/, or fails
+  # exactly one AppImage into dist/, or fails
   # (tests/collect_electron_artifacts_test.py).
   #
   # The x64 build runs on x86-64-v3 runner, arm64 on aarch64 runner.
@@ -738,13 +744,23 @@ jobs:
 
       # The release CLI derivations the app will carry, for build-linux to
       # check against its own evaluation (BPP-M2m). Recorded before the build:
-      # the release outputs refuse a dirty tree at evaluation, and the build
-      # rewrites a tracked file (`yarn generate-build-info`).
+      # the release outputs refuse a dirty tree at evaluation, so they are
+      # evaluated on the clean checkout.
       - name: Record the release CLI derivations of the Electron x64 app
         run: just record-electron-linux-x64-derivations "${RUNNER_TEMP}/electron-linux-x64-derivations.tsv"
 
-      - name: Build Electron Linux x64 packages
+      - name: Build the Electron Linux x64 AppImage
         run: just build-electron-linux-x64
+
+      # The packaged app reports the tag's version (in a dry run, the version
+      # the job built at) and this job's commit (specs/Packaging.md § "Version
+      # and revision stamp", "Checked"; scripts/check-electron-app-stamp.py).
+      - name: Check the app's version and revision stamp
+        run: |
+          VERSION="$(python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          python3 -I scripts/check-electron-app-stamp.py \
+            --app "electron-app/release/${VERSION}/linux-unpacked" \
+            --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
 
       - name: Collect x64 artifacts
         run: just collect-electron-artifacts x64
@@ -858,8 +874,18 @@ jobs:
           fi
           yarn install --inline-builds
 
-      - name: Build Electron Linux arm64 packages
+      - name: Build the Electron Linux arm64 AppImage
         run: just build-electron-linux-arm64
+
+      # The packaged app reports the tag's version (in a dry run, the version
+      # the job built at) and this job's commit (specs/Packaging.md § "Version
+      # and revision stamp", "Checked"; scripts/check-electron-app-stamp.py).
+      - name: Check the app's version and revision stamp
+        run: |
+          VERSION="$(python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          python3 -I scripts/check-electron-app-stamp.py \
+            --app "electron-app/release/${VERSION}/linux-arm64-unpacked" \
+            --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
 
       - name: Collect arm64 artifacts
         run: just collect-electron-artifacts arm64
@@ -872,14 +898,15 @@ jobs:
           retention-days: 7
 
   # --------------------------------------------------------------------------
-  # Verify Electron Linux Packages
+  # Verify the Electron Linux AppImage
   #
-  # After building both architectures, verify the x64 packages in containers.
-  # This runs the same container-based tests as verify-linux-packages but for
-  # Electron GUI packages.
+  # After building both architectures, verify the x64 AppImage in a container.
+  # The AppImage is electron-builder's only Linux output (BPP-M2p,
+  # specs/Packaging.md PKG-AREQ10): the nFPM agent-harbor .deb and .rpm, which
+  # carry the same app, are installed and started by verify-linux-packages.
   # --------------------------------------------------------------------------
   verify-electron-linux:
-    name: Verify Electron Linux packages
+    name: Verify the Electron Linux AppImage
     needs: [build-electron-linux-x64]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
@@ -899,21 +926,25 @@ jobs:
       # verify-electron-linux.sh skips a format it cannot find, so on its own
       # it passed v0.6.17's artifact, which had no AppImage
       # (issues/2026-11-18-collect-electron-artifacts-misses-the-x64-appimage-so-no-release-carries-it.org).
-      # Run by tests/collect_electron_artifacts_test.py.
-      - name: Require the x64 AppImage, deb and rpm
+      # An electron-builder .deb or .rpm in the artifact fails too: it would be
+      # a second `agent-harbor` package (BPP-M2p). Run by
+      # tests/collect_electron_artifacts_test.py.
+      - name: Require the x64 AppImage
         run: |
-          missing=0
-          for pattern in '*.AppImage' '*_amd64.deb' '*.x86_64.rpm'; do
-            count="$(find dist -maxdepth 1 -type f -name "$pattern" | wc -l)"
-            if [[ "$count" -ne 1 ]]; then
-              echo "Error: expected one ${pattern} in the electron-linux-x64 artifact, found ${count}" >&2
-              missing=1
-            fi
-          done
-          exit "$missing"
+          count="$(find dist -maxdepth 1 -type f -name '*.AppImage' | wc -l)"
+          if [[ "$count" -ne 1 ]]; then
+            echo "Error: expected one *.AppImage in the electron-linux-x64 artifact, found ${count}" >&2
+            exit 1
+          fi
+          retired="$(find dist -maxdepth 1 -type f \( -name '*.deb' -o -name '*.rpm' \) -printf '%f\n')"
+          if [[ -n "$retired" ]]; then
+            echo "Error: electron-builder builds no Linux .deb or .rpm (the nFPM agent-harbor is the package); found:" >&2
+            echo "$retired" >&2
+            exit 1
+          fi
 
-      - name: Verify Electron packages
-        run: ./scripts/verify-electron-linux.sh --all --skip-launch dist/
+      - name: Verify the AppImage
+        run: ./scripts/verify-electron-linux.sh --appimage --skip-launch dist/
 
   # --------------------------------------------------------------------------
   # macOS Electron App Bundle (Agent Harbor.app)
@@ -1031,156 +1062,21 @@ jobs:
           roots="$(cd "$roots" && pwd -P)"
           echo "AH_NIX_JOB_GC_ROOTS_DIR=$roots" >> "$GITHUB_ENV"
 
-      # Prepare the Developer ID Application certificate in two forms:
-      #   - a PEM bundle for rcodesign (used for the host app and DMG)
-      #   - a temporary keychain entry for Apple's codesign (used for the
-      #     ExtensionKit .appex bundle that rcodesign does not recognize)
-      # Note: Uses /bin/bash explicitly to ensure access to macOS system tools
-      # like 'security' which aren't available inside the Nix shell.
-      # Reference: https://gregoryszorc.com/docs/apple-codesign/stable/
-      - name: Prepare Code Signing Certificate
-        shell: /bin/bash -eo pipefail {0}
-        env:
-          CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
-          CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
-        run: |
-          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
-          mkdir -p "$CERT_DIR"
-          KEYCHAIN_PATH="$CERT_DIR/app-signing.keychain-db"
-          KEYCHAIN_PASSWORD="$(/usr/bin/openssl rand -hex 12)"
-
-          echo "$CERTIFICATE" | base64 --decode > "$CERT_DIR/cert-modern.p12"
-
-          # The .p12 in GitHub Secrets uses modern AES-256 encryption.
-          # rcodesign's PFX parser may not handle modern formats, so we
-          # extract to PEM using macOS LibreSSL (/usr/bin/openssl) which
-          # reads modern PKCS12 natively.
-          /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
-              -out "$CERT_DIR/cert-and-key.pem" \
-              -nodes -passin pass:"$CERTIFICATE_PWD"
-
-          # Split the bundle into leaf cert, private key, and chain certs, then
-          # re-export a normalized PKCS#12 bundle for Apple's `security import`.
-          # The secret blob can be read by `openssl pkcs12`, but `security import`
-          # rejects it on the macOS runner with a PKCS#12 MAC verification error.
-          # Preserving the certificate chain avoids "no valid identity" after
-          # import when macOS evaluates the code-signing trust chain.
-          /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
-              -clcerts -nokeys \
-              -out "$CERT_DIR/leaf-cert.pem" \
-              -passin pass:"$CERTIFICATE_PWD"
-          /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
-              -nocerts -nodes \
-              -out "$CERT_DIR/private-key.pem" \
-              -passin pass:"$CERTIFICATE_PWD"
-          if ! /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
-              -cacerts -nokeys \
-              -out "$CERT_DIR/chain.pem" \
-              -passin pass:"$CERTIFICATE_PWD"; then
-            : > "$CERT_DIR/chain.pem"
-          fi
-
-          if [[ -s "$CERT_DIR/chain.pem" ]]; then
-            /usr/bin/openssl pkcs12 -export \
-                -inkey "$CERT_DIR/private-key.pem" \
-                -in "$CERT_DIR/leaf-cert.pem" \
-                -certfile "$CERT_DIR/chain.pem" \
-                -out "$CERT_DIR/cert-keychain.p12" \
-                -passout pass:"$KEYCHAIN_PASSWORD"
-          else
-            /usr/bin/openssl pkcs12 -export \
-                -inkey "$CERT_DIR/private-key.pem" \
-                -in "$CERT_DIR/leaf-cert.pem" \
-                -out "$CERT_DIR/cert-keychain.p12" \
-                -passout pass:"$KEYCHAIN_PASSWORD"
-          fi
-
-          /usr/bin/security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          /usr/bin/security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          EXISTING_KEYCHAINS=$(
-            /usr/bin/security list-keychains -d user \
-              | /usr/bin/sed 's/^[[:space:]]*"//; s/"$//'
-          )
-          /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" $EXISTING_KEYCHAINS
-          /usr/bin/security import "$CERT_DIR/cert-keychain.p12" \
-              -k "$KEYCHAIN_PATH" \
-              -P "$KEYCHAIN_PASSWORD" \
-              -T /usr/bin/codesign \
-              -T /usr/bin/security
-          if [[ -s "$CERT_DIR/chain.pem" ]]; then
-            /usr/bin/security import "$CERT_DIR/chain.pem" \
-                -k "$KEYCHAIN_PATH" \
-                -T /usr/bin/codesign \
-                -T /usr/bin/security || true
-          fi
-          /usr/bin/security set-key-partition-list \
-              -S apple-tool:,apple:,codesign: \
-              -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-
-          IDENTITY_OUTPUT="$(
-            /usr/bin/security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
-          )"
-          echo "$IDENTITY_OUTPUT"
-          SIGNING_IDENTITY=$(
-            printf '%s\n' "$IDENTITY_OUTPUT" \
-              | /usr/bin/sed -n 's/.*"\([^"]*\)".*/\1/p' \
-              | /usr/bin/head -1
-          )
-          if [[ -z "$SIGNING_IDENTITY" ]]; then
-            echo "::error::No macOS code signing identity was imported into $KEYCHAIN_PATH"
-            exit 1
-          fi
-
-          # The app is signed with rcodesign --pem-source (keychain-free), so the
-          # keychain identity below is not used for signing on the headless
-          # runner; we still surface the path/identity for any diagnostics.
-          {
-            echo "MACOS_KEYCHAIN_PATH=$KEYCHAIN_PATH"
-            echo "MACOS_SIGNING_IDENTITY=$SIGNING_IDENTITY"
-          } >> "$GITHUB_ENV"
-
-          echo "PEM certificate extracted to $CERT_DIR/"
-          echo "Imported signing identity: $SIGNING_IDENTITY"
-
-      # Provisioning profiles are placed in the Xcode 16+ standard directory.
-      # (The legacy ~/Library/MobileDevice/Provisioning Profiles/ is deprecated.)
-      # The profiles are optional - if secrets are not configured, the build
-      # will succeed but without embedded provisioning profiles (development mode).
-      - name: Install Provisioning Profiles
-        env:
-          PROFILE_APP: ${{ secrets.PROVISION_PROFILE_APP }}
-          PROFILE_EXT: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
-        run: |
-          PROFILE_DIR=~/Library/Developer/Xcode/UserData/Provisioning\ Profiles
-          mkdir -p "$PROFILE_DIR"
-
-          # Install host app profile if secret is configured
-          if [[ -n "$PROFILE_APP" ]]; then
-            echo "$PROFILE_APP" | base64 --decode \
-                > "$PROFILE_DIR"/AgentHarbor.provisionprofile
-            echo "Installed host app provisioning profile"
-          else
-            echo "Skipping host app profile (PROVISION_PROFILE_APP secret not configured)"
-          fi
-
-          # Install extension profile if secret is configured
-          if [[ -n "$PROFILE_EXT" ]]; then
-            echo "$PROFILE_EXT" | base64 --decode \
-                > "$PROFILE_DIR"/AgentHarborFS.provisionprofile
-            echo "Installed FSKit extension provisioning profile"
-          else
-            echo "Skipping extension profile (PROVISION_PROFILE_EXTENSION secret not configured)"
-          fi
-
-      # The App Store Connect API key authenticates notarytool without
-      # requiring an Apple ID password or interactive login.
-      - name: Prepare Notarization Key
-        env:
-          API_KEY: ${{ secrets.NOTARY_API_KEY }}
-        run: |
-          mkdir -p ~/private_keys
-          echo "$API_KEY" | base64 --decode > ~/private_keys/AuthKey.p8
+      # The Developer ID certificate (a PEM bundle for rcodesign and a
+      # temporary keychain, in the runner's temporary directory), the provisioning
+      # profiles in the Xcode 16+ directory (each skipped when its secret is
+      # not configured: the build then embeds none, development mode) and the
+      # App Store Connect key at ~/private_keys/AuthKey.p8. The steps live in
+      # the composite action, which fleet-pin-sign-macos.yml shares
+      # (specs/Packaging.md PKG-AREQ9); "Clean Up Credentials" removes them.
+      - name: Prepare signing credentials
+        uses: ./.github/actions/macos-signing-credentials
+        with:
+          certificate: ${{ secrets.PROD_MACOS_CERTIFICATE }}
+          certificate-password: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
+          profile-app: ${{ secrets.PROVISION_PROFILE_APP }}
+          profile-extension: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
+          notary-api-key: ${{ secrets.NOTARY_API_KEY }}
 
       - name: Install dependencies
         run: yarn install
@@ -1270,6 +1166,16 @@ jobs:
           PROVISION_PROFILE_EXTENSION: ~/Library/Developer/Xcode/UserData/Provisioning Profiles/AgentHarborFS.provisionprofile
         run: just build-macos-electron-app "${MAC_VERSION}"
 
+      # The packaged app reports the tag's version (in a dry run, the version
+      # the job built at) and this job's commit (specs/Packaging.md § "Version
+      # and revision stamp", "Checked"; scripts/check-electron-app-stamp.py).
+      - name: Check the app's version and revision stamp
+        run: |
+          VERSION="${MAC_VERSION}"
+          python3 -I scripts/check-electron-app-stamp.py \
+            --app "electron-app/release/${VERSION}/mac-arm64/Agent Harbor.app" \
+            --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${MAC_VERSION}"
+
       # Sign the Electron app bundle inside-out per Apple TN2206:
       #   1. Sign the ExtensionKit .appex with Apple's codesign.
       #   2. Sign the host app with rcodesign.
@@ -1332,6 +1238,10 @@ jobs:
           # does not carry entitlements into nested bundles, so it gets its own
           # (audio input for hold-to-talk) the same way; without them the
           # hardened runtime denies it the microphone.
+          # The bundled Claude Code (claude-code-acp-runtime/claude) loses
+          # Anthropic's signature here, so it is given the entitlements that
+          # signature carried (entitlements.mac.claude-code.plist); without the
+          # JIT pair its JavaScriptCore cannot run under the hardened runtime.
           #
           # We deliberately do NOT use Apple `codesign` + a temporary keychain
           # here: the agent-harbor macOS runner is headless (no Aqua login
@@ -1368,6 +1278,7 @@ jobs:
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
               --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
               --entitlements-xml-file "Contents/Library/LoginItems/Agent Harbor Background Process.app:crates/ah-background/macos/entitlements.plist" \
+              --entitlements-xml-file "Contents/Resources/cli/claude-code-acp-runtime/claude:electron-app/build-resources/entitlements.mac.claude-code.plist" \
               "$APP"
 
       # Fail the release when the signed app lacks the Background Process
@@ -1388,6 +1299,26 @@ jobs:
           nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
               "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
 
+      # The bundled claude-code-acp (K1 (a), specs/Packaging.md "Bundled AI
+      # agents") runs from the signed app without Nix: the app's executable
+      # started as Node.js under the hardened runtime loads the adapter, and
+      # the adapter runs the bundled Claude Code, which must be the pinned
+      # claude-code-default. Every earlier step would let a broken launcher,
+      # a missing npm tree or a Claude Code signed without its entitlements
+      # through.
+      - name: Check bundled claude-code-acp (app)
+        run: |
+          case "$(uname -m)" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $(uname -m)"; exit 1 ;;
+          esac
+          CLAUDE_CODE_DEFAULT="$(sed -n 's/^ *claude-code-default = "\([^"]*\)";$/\1/p' nix/agent-versions.nix)"
+          [[ -n "$CLAUDE_CODE_DEFAULT" ]] || { echo "::error::no claude-code-default in nix/agent-versions.nix"; exit 1; }
+          ./scripts/check-macos-claude-code-acp.sh \
+              --expect-claude-version "$CLAUDE_CODE_DEFAULT" \
+              "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
+
       # Build the standalone CLI tarball (Homebrew, direct downloads). The CLI is
       # also bundled inside the Electron .app above, but we provide a separate
       # tarball for users who only want the CLI. Apple Silicon (arm64) only — see
@@ -1403,11 +1334,29 @@ jobs:
       # embedded WebUI rather than the "WebUI not available" fallback. The
       # Electron build above runs the CSR build before compiling `ah`, but
       # nothing else asserted the embed reached the shipped binary.
+      #
+      # On macOS the check also captures the unified log (syspolicyd, XProtect,
+      # amfid) of the binary's first launch, the evidence NT1 waits on
+      # (issues/2026-11-22-the-macos-release-webui-check-counts-a-slow-first-launch-and-hides-the-servers-log.org).
+      # It prints it in this log and saves it for the artifact below.
       - name: Verify macOS ah serves the embedded WebUI
+        env:
+          AH_WEBUI_FIRST_LAUNCH_LOG_FILE: macos-first-launch-unified-log.txt
         run: |
           AH_BIN="ah-macos-arm64/ah"
           [[ -x "$AH_BIN" ]] || AH_BIN="target/aarch64-apple-darwin/release/ah"
           ./scripts/assert-ah-webui-embedded.sh "$AH_BIN"
+
+      # Kept also when the check fails: a slow or failed first launch is the
+      # case the capture explains.
+      - name: Upload the first launch's unified log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-first-launch-unified-log
+          path: macos-first-launch-unified-log.txt
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Upload CLI tarball
         uses: actions/upload-artifact@v4
@@ -1564,13 +1513,7 @@ jobs:
       # This prevents credentials from persisting on the self-hosted runner.
       - name: Clean Up Credentials
         if: always()
-        run: |
-          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
-          rm -rf "$CERT_DIR" || true
-          rm -f ~/private_keys/AuthKey.p8 || true
-          # Remove provisioning profiles (may not exist if secrets weren't configured)
-          rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
-          rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/AgentHarborFS.provisionprofile || true
+        uses: ./.github/actions/macos-signing-cleanup
 
       # Drop the roots "Hold Nix GC roots for the job" made, so the outputs are
       # collectable once the job is over. Always, so a failed or cancelled job
@@ -1592,22 +1535,29 @@ jobs:
           rm -rf -- "${roots:?}"
 
   # --------------------------------------------------------------------------
-  # Windows Electron installers (.exe NSIS + .msi)
+  # Windows Electron installer (.msi)
   #
   # Builds the Windows desktop app via the DIY toolchain (no Nix), producing
-  # the NSIS one-click-disabled installer and the MSI. The bundled CLI
+  # the MSI, the only Windows installer (MSI1 (b), Zahary Karadjov,
+  # 2026-11-25; specs/Packaging.md § Windows Packaging). The bundled CLI
   # payload (ah.exe, llm-api-proxy.exe, agentharborfs-winfsp-host.exe,
   # ah_sandbox_interpose_shim.dll) is built by `just build-cli-windows-x64`,
   # which `build-electron-windows-x64` depends on.
   #
   # Code signing (step "Decide Windows signing", scripts/windows-signing-gate.sh):
   #   - A release tag with the six Azure secrets signs, then verifies every
-  #     installer Valid and timestamped, or fails; with only some of them it
-  #     fails at once. Without any (today: no certificate exists yet) the
-  #     installers are unsigned and `publish` keeps them off channel 3.
-  #   - Dry runs sign when AZURE_CODE_SIGNING_ENDPOINT is set, as before.
-  # The hook is never hard-wired into electron-builder.yml — see
-  # specs/Packaging.md §Code Signing.
+  #     installer, and every binary inside it, Valid and timestamped, or
+  #     fails; with only some of them it fails at once. Without any (today:
+  #     no certificate exists yet) the installers are unsigned and `publish`
+  #     keeps them off channel 3.
+  #   - Dry runs sign when AZURE_CODE_SIGNING_ENDPOINT is set, as before, and
+  #     verify whatever they signed.
+  # Signing happens inside electron-builder, during the build step, through
+  # the hook electron-builder.yml wires (build-resources/customSign.cjs), so
+  # every binary is signed before it is packed and the update metadata hashes
+  # the signed installer. No step signs after the build (specs/Packaging.md
+  # § "Code Signing"; MSI4 (a), Zahary Karadjov, 2026-11-25;
+  # tests/windows_signing_contract_test.py).
   # --------------------------------------------------------------------------
   build-windows-x64:
     name: Build Windows installers (x64)
@@ -1620,7 +1570,8 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Without this the job gets GitHub's default 360 minutes, and the 0.6.2 dry
     # run (37703648951) used all of them on an uncached build: 2h40 for
-    # `yarn install` alone, then 3h in the NSIS/MSI build when it was cut off.
+    # `yarn install` alone, then 3h in the NSIS/MSI build when it was cut off
+    # (it built both installers then).
     # 1080, not 720: v0.6.12 attempt 1 (run 38876245798) spent 2h21m in
     # `yarn install` and was cut off after 9h20m in the NSIS/MSI build, which
     # took 4h12m in v0.6.11 and 6h06m in v0.6.10.
@@ -1628,9 +1579,8 @@ jobs:
     outputs:
       # 'true' only when every installer was signed and verified (IS-M11).
       signed: ${{ steps.verify-signatures.outputs.signed }}
-    # Surface the Azure signing endpoint as a job-level env var so the
-    # post-build signing step can gate on it. Secrets cannot be referenced
-    # from a step's own `if:` against its own `env:` block.
+    # The Azure signing endpoint is job-level env: the signing gate reads it,
+    # and the build step's signing hook selects Azure Artifact Signing by it.
     env:
       AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
@@ -1709,7 +1659,7 @@ jobs:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
         with:
           env-flavor: reprobuild
           repro-version: v0.2.10
@@ -1793,9 +1743,42 @@ jobs:
           dev-exec which nmake || echo "nmake not in PATH"
           dev-exec which link.exe || echo "link.exe not in PATH"
 
-      - name: Build Windows Electron installers (NSIS + MSI)
+      # electron-builder signs every binary as it packages it, and then the
+      # MSI, through build-resources/customSign.cjs, which runs
+      # scripts/sign-windows-local.sh --sign-file with these secrets (Azure
+      # Artifact Signing). Without the endpoint the files stay unsigned; on a
+      # release tag that must sign (the gate's `required`) that fails the
+      # build instead.
+      - name: Build the Windows Electron installer (MSI)
         shell: bash
+        env:
+          AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+          AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AH_WINDOWS_SIGNING_REQUIRED: ${{ steps.signing-gate.outputs.required }}
         run: dev-exec just build-electron-windows-x64
+
+      # Any update metadata beside the installers (SHA256SUMS, latest.yml, a
+      # .blockmap) must describe the bytes electron-builder left on disk,
+      # which are the signed ones; anything that changed an installer after
+      # it was hashed fails here. A build that writes no metadata has nothing
+      # to check (scripts/check-windows-update-metadata.py; MSI4 (a)).
+      - name: Check the update metadata covers the installers' bytes
+        shell: bash
+        run: dev-exec python3 scripts/check-windows-update-metadata.py
+
+      # The packaged app reports the tag's version (in a dry run, the version
+      # the job built at) and this job's commit (specs/Packaging.md § "Version
+      # and revision stamp", "Checked"; scripts/check-electron-app-stamp.py).
+      - name: Check the app's version and revision stamp
+        shell: bash
+        run: |
+          VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          dev-exec python3 -I scripts/check-electron-app-stamp.py \
+            --app "electron-app/release/${VERSION}/win-unpacked" \
+            --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
 
       # Prove the freshly built ah.exe (the binary the Windows Electron app spawns
       # as `ah webui`) actually serves the embedded WebUI rather than the "WebUI
@@ -1806,42 +1789,30 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-embedded.ps1 -AhBin target\x86_64-pc-windows-msvc\release\ah.exe
 
-      # Stronger packaging proof: install the generated NSIS package into a
+      # Stronger packaging proof: install the generated MSI (per user) into a
       # temporary directory, then smoke the installed resources\cli\ah.exe. This
       # catches installer extraction/layout regressions that the direct build
       # output smoke above cannot.
-      - name: Verify Windows NSIS install serves the embedded WebUI
+      - name: Verify the Windows MSI install serves the embedded WebUI
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-installed-windows.ps1
-
-      # Post-build Authenticode signing. `sign-windows-local.sh` auto-selects
-      # Azure Artifact Signing mode when AZURE_CODE_SIGNING_ENDPOINT is set
-      # (it signs the already-built .exe/.msi via signtool + the Azure dlib).
-      # Skipped on dry-runs and forks where the secret is absent — the
-      # installers are still produced, just unsigned.
-      - name: Sign Windows installers (Azure Artifact Signing)
-        if: ${{ steps.signing-gate.outputs.sign == 'true' }}
-        shell: bash
-        env:
-          AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
-          AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: dev-exec bash scripts/sign-windows-local.sh --x64 --skip-build
 
       - name: Collect Windows artifacts
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
 
       # A release tag that signs publishes only installers whose signature
-      # is Valid and timestamped (W10); `signed` tells `publish` it may put
-      # the MSIs on channel 3.
-      - name: Verify the installers are signed and timestamped
+      # is Valid and timestamped (W10), and whose contents are too: -Contents
+      # expands each MSI (an administrative install, msiexec /a) and checks
+      # every PE file in it, so the gate cannot pass on the outer file alone
+      # (MSI4 (a)). Any run that
+      # signed is verified, dry runs included; `signed` tells `publish` (tag
+      # runs only) it may put the MSIs on channel 3.
+      - name: Verify the installers and the binaries inside them are signed
         id: verify-signatures
-        if: ${{ steps.signing-gate.outputs.required == 'true' }}
+        if: ${{ steps.signing-gate.outputs.sign == 'true' }}
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist -Contents
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -1938,7 +1909,7 @@ jobs:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
         with:
           env-flavor: reprobuild
           repro-version: v0.2.10
@@ -2028,22 +1999,13 @@ jobs:
           dev-exec which nmake || echo "nmake not in PATH"
           dev-exec which link.exe || echo "link.exe not in PATH"
 
-      - name: Build Windows Electron installers (NSIS + MSI)
-        shell: bash
-        run: dev-exec just build-electron-windows-arm64
-
-      # Prove the freshly built ah.exe serves the embedded WebUI.
-      - name: Verify Windows ah.exe serves the embedded WebUI
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-embedded.ps1 -AhBin target\aarch64-pc-windows-msvc\release\ah.exe
-
-      # Verify NSIS installation on Windows ARM64.
-      - name: Verify Windows NSIS install serves the embedded WebUI
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-installed-windows.ps1
-
-      - name: Sign Windows installers (Azure Artifact Signing)
-        if: ${{ steps.signing-gate.outputs.sign == 'true' }}
+      # electron-builder signs every binary as it packages it, and then the
+      # MSI, through build-resources/customSign.cjs, which runs
+      # scripts/sign-windows-local.sh --sign-file with these secrets (Azure
+      # Artifact Signing). Without the endpoint the files stay unsigned; on a
+      # release tag that must sign (the gate's `required`) that fails the
+      # build instead.
+      - name: Build the Windows Electron installer (MSI)
         shell: bash
         env:
           AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
@@ -2051,20 +2013,55 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: dev-exec bash scripts/sign-windows-local.sh --arm64 --skip-build
+          AH_WINDOWS_SIGNING_REQUIRED: ${{ steps.signing-gate.outputs.required }}
+        run: dev-exec just build-electron-windows-arm64
+
+      # Any update metadata beside the installers (SHA256SUMS, latest.yml, a
+      # .blockmap) must describe the bytes electron-builder left on disk,
+      # which are the signed ones; anything that changed an installer after
+      # it was hashed fails here. A build that writes no metadata has nothing
+      # to check (scripts/check-windows-update-metadata.py; MSI4 (a)).
+      - name: Check the update metadata covers the installers' bytes
+        shell: bash
+        run: dev-exec python3 scripts/check-windows-update-metadata.py
+
+      # The packaged app reports the tag's version (in a dry run, the version
+      # the job built at) and this job's commit (specs/Packaging.md § "Version
+      # and revision stamp", "Checked"; scripts/check-electron-app-stamp.py).
+      - name: Check the app's version and revision stamp
+        shell: bash
+        run: |
+          VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          dev-exec python3 -I scripts/check-electron-app-stamp.py \
+            --app "electron-app/release/${VERSION}/win-arm64-unpacked" \
+            --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
+
+      # Prove the freshly built ah.exe serves the embedded WebUI.
+      - name: Verify Windows ah.exe serves the embedded WebUI
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-embedded.ps1 -AhBin target\aarch64-pc-windows-msvc\release\ah.exe
+
+      # Verify the MSI installation on Windows ARM64.
+      - name: Verify the Windows MSI install serves the embedded WebUI
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-installed-windows.ps1
 
       - name: Collect Windows artifacts
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
 
       # A release tag that signs publishes only installers whose signature
-      # is Valid and timestamped (W10); `signed` tells `publish` it may put
-      # the MSIs on channel 3.
-      - name: Verify the installers are signed and timestamped
+      # is Valid and timestamped (W10), and whose contents are too: -Contents
+      # expands each MSI (an administrative install, msiexec /a) and checks
+      # every PE file in it, so the gate cannot pass on the outer file alone
+      # (MSI4 (a)). Any run that
+      # signed is verified, dry runs included; `signed` tells `publish` (tag
+      # runs only) it may put the MSIs on channel 3.
+      - name: Verify the installers and the binaries inside them are signed
         id: verify-signatures
-        if: ${{ steps.signing-gate.outputs.required == 'true' }}
+        if: ${{ steps.signing-gate.outputs.sign == 'true' }}
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist -Contents
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -2080,6 +2077,9 @@ jobs:
   # to verify each package format works correctly:
   #   - .deb in Ubuntu 24.04: install, ah --version, ah webui, uninstall
   #   - .rpm in Fedora 40: install, ah --version, ah webui, uninstall
+  #   - the nFPM agent-harbor .deb and .rpm with their components: the
+  #     desktop integration, and the app started under a headless sway
+  #     (scripts/verify-electron-linux.sh --deb/--rpm)
   #
   # The Electron AppImage is checked by verify-electron-linux, and its runtime
   # by `verify-release` in the Electron build jobs.
@@ -2094,7 +2094,9 @@ jobs:
     # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
     # buildx build/save/load, --privileged --network host with /dev/fuse).
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 60
+    # 90, not 60: the agent-harbor app checks (BPP-M2p) install the package
+    # with its Electron libraries and sway in two more containers.
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v5
@@ -2154,6 +2156,19 @@ jobs:
       - name: Verify .rpm package (Fedora 40)
         run: ./scripts/verify-rpm-install.sh "${{ steps.find-packages.outputs.rpm_file }}"
 
+      # The one Agent Harbor package carries the Electron app and installs its
+      # desktop integration (BPP-M2p, specs/Packaging.md § Package Hierarchy):
+      # install agent-harbor with its two components, check the desktop entry,
+      # icons, scheme handler, the chrome-sandbox mode this container's user
+      # namespaces call for, and start the app under a headless sway from the
+      # activated payload as an ordinary user. electron-builder builds no
+      # Linux .deb or .rpm any more, so this is the only check of them.
+      - name: Install and start the agent-harbor app (.deb, Ubuntu 24.04)
+        run: ./scripts/verify-electron-linux.sh --deb dist/
+
+      - name: Install and start the agent-harbor app (.rpm, Fedora 40)
+        run: ./scripts/verify-electron-linux.sh --rpm dist/
+
   # --------------------------------------------------------------------------
   # Build and Upload APT/YUM Repositories
   #
@@ -2171,11 +2186,12 @@ jobs:
     name: Build and upload package repositories
     needs:
       [build-linux, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
-    # The repositories carry both architectures' Electron packages, so both
-    # are required, like the publish job's Linux arm64 builds: a failed arm64
-    # job must not leave x64-only repositories behind a release that never
-    # publishes. With `republish_tag` every build job is skipped and the
-    # packages come from the release's own files instead.
+    # The repositories carry only the nFPM packages build-linux uploaded as
+    # linux-repo-packages (BPP-M2p, PKG-AREQ10: electron-builder builds no
+    # Linux .deb or .rpm). The Electron jobs are still required, like the
+    # publish job requires them: the repositories must not move to a release
+    # whose publish job cannot run. With `republish_tag` every build job is
+    # skipped and the packages come from the release's own files instead.
     if: >-
       ${{ always() && !inputs.dry_run
       && (inputs.republish_tag != ''
@@ -2246,23 +2262,14 @@ jobs:
           name: linux-repo-packages
           path: dist/packages/
 
-      - name: Download Electron Linux x64 packages
-        if: inputs.republish_tag == ''
-        uses: actions/download-artifact@v4
-        with:
-          name: electron-linux-x64
-          path: dist/packages/
-
-      - name: Download Electron Linux arm64 packages
-        if: inputs.republish_tag == ''
-        uses: actions/download-artifact@v4
-        with:
-          name: electron-linux-arm64
-          path: dist/packages/
-
       # Republish: take the repository input from the release itself, only the
       # files named for this version, so a bundle or test package attached to
-      # the release can not become repository content.
+      # the release can not become repository content. The patterns are nFPM's
+      # names (<name>_<ver>-<rel>_<arch>.deb, <name>-<ver>-<rel>.<arch>.rpm,
+      # <name>_<ver>-r<rel>_<arch>.apk, <name>-<ver>-<rel>-<arch>.pkg.tar.zst):
+      # none matches electron-builder's agent-harbor-gui_<ver>_<arch>.deb or
+      # agent-harbor-gui-<ver>.<arch>.rpm, which an earlier release carries
+      # (BPP-M2p).
       - name: Download the release's package files
         if: inputs.republish_tag != ''
         env:
@@ -2273,8 +2280,8 @@ jobs:
           set -euo pipefail
           mkdir -p dist/packages
           gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist/packages \
-            --pattern "*_${RELEASE_VERSION}-*_*.deb" --pattern "*_${RELEASE_VERSION}_*.deb" \
-            --pattern "*-${RELEASE_VERSION}-*.rpm" --pattern "*-${RELEASE_VERSION}.*.rpm" \
+            --pattern "*_${RELEASE_VERSION}-*_*.deb" \
+            --pattern "*-${RELEASE_VERSION}-*.rpm" \
             --pattern "*_${RELEASE_VERSION}-r*.apk" \
             --pattern "*-${RELEASE_VERSION}-*.pkg.tar.zst"
 
@@ -2287,6 +2294,15 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: ./scripts/check-repo-package-versions.sh dist/packages "${RELEASE_VERSION}"
+
+      # One package file per format, name, version and architecture, and only
+      # the names packaging/nfpm/*.yaml declares (BPP-M2p, PKG-AREQ10): v0.6.17's
+      # YUM repository served two `agent-harbor` 0.6.17 x86_64 packages, and
+      # the retired agent-harbor-cli must not come back. Reads each header with
+      # dpkg-deb, rpm and bsdtar from the release shell; runs on the build input
+      # and on a republish's input alike.
+      - name: Check that every package name is declared and unique
+        run: just check-repo-package-names dist/packages
 
       - name: Import GPG signing key
         env:
@@ -2354,20 +2370,20 @@ jobs:
 
       # Install from the Arch and Alpine repositories as a user would, and run
       # `ah --version` and `oq --version` from the installed package
-      # (specs/Packaging.md, PKG-AREQ1, channels 6 and 7). agent-harbor-cli is
-      # the variant installed: it ships the same /usr/bin/ah and /usr/bin/oq
-      # as agent-harbor and also pulls agent-harbor-fs from the repository,
-      # without agent-harbor's desktop dependencies (chromium, sway, ffmpeg,
-      # ...); the two conflict, so only one is installed.
+      # (specs/Packaging.md, PKG-AREQ1, channels 6 and 7): agent-harbor, the
+      # one Agent Harbor package, which pulls agent-harbor-fs and
+      # agent-harbor-ai-tools from the repository (BPP-M2p). On Arch its
+      # desktop stack is hard (nFPM writes no optdepends); the .apk declares
+      # none.
       - name: Verify Arch Linux repository installation
         # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
         # is fixed (IS-M4): with no gpg-key.asc the script sets SigLevel = Never.
-        run: ./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor-cli dist/arch-repo
+        run: ./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor dist/arch-repo
 
       - name: Verify Alpine APK repository installation
         # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
         # is fixed (IS-M4): with no keys/agent-harbor.rsa.pub the script uses --allow-untrusted.
-        run: ./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor-cli dist/apk-repo
+        run: ./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor dist/apk-repo
 
       - name: Verify APT repository structure
         run: |
@@ -2967,6 +2983,24 @@ jobs:
     uses: ./.github/workflows/public-channels-gate.yml
     with:
       tag: ${{ inputs.republish_tag || github.ref_name }}
+
+  # --------------------------------------------------------------------------
+  # The install script on each distribution, on a dry run only (operator
+  # decision H2 (a), Zahary Karadjov, 2026-11-25): the reusable
+  # install-script-distro-test.yml, which also runs nightly. It installs the
+  # full agent-harbor from the production repositories with this commit's
+  # install script, so it needs nothing this run builds. Pinned by
+  # tests/install_script_distro_schedule_contract.py.
+  # --------------------------------------------------------------------------
+  test-distro-install:
+    name: Install script on each distribution (dry run)
+    needs: release-ref-check
+    if: ${{ inputs.dry_run }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/install-script-distro-test.yml
+    with:
+      distros: all
 
   # --------------------------------------------------------------------------
   # Dry-Run Summary (M5)

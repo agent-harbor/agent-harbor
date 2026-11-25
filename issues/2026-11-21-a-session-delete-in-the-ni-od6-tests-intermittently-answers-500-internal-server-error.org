@@ -2,7 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-23
+  :resolved_in: 02ee70a7be
   :recorded: 2026-11-21
   :observed_in: agent-harbor origin/agents @ 43cd90f38ce and @ 55d105819ed (cause measured), and spend-otel @ da78fdda4c6 (the same code merged)
   :area: crates/ah-rest-server/src/handlers/sessions.rs (delete_session, delete_held_session; tests::ChannelHub::delete_in_team and the test_ni_od6_* tests), crates/ah-rest-server/src/session_deletion.rs
@@ -34,6 +36,12 @@
   Spend-Circuit-Breakers did not cause it: it fails the same way on
   =origin/agents= without that campaign's changes, and the spend tables have
   no foreign key to =sessions=.
+
+  Also seen on 2026-11-23 on a loaded macOS host, in =ah-server='s lib test
+  =direct_upstream::tests::test_ni_m7_6_the_origins_deletion_is_the_local_delete_without_a_parent_notice=,
+  which drives the same =delete_session=: "failed to cancel session: Database
+  error: ... (code: 5) database is locked". It failed alone on a clean
+  =origin/agents= worktree (ee6edcef36) as well as with the AQ7 change.
 
 * Expected
 
@@ -108,3 +116,28 @@
   - =issues/2026-10-16-a-channel-update-fails-with-busy-snapshot-under-concurrent-writes.org=
     (the read-then-write window).
   - =specs/Session-Activity-States.md= § "Abandoning a session is deleting it".
+
+* Resolution
+
+  Fixed in =02ee70a7be=, for the row delete. The logged text "failed to cancel
+  session: ... database is locked" is =maybe_safety_fallback_stop='s with op
+  "cancel session", and =delete_held_session= passes that same op for a failed
+  =add_session_event= and for a failed =session_store.delete_session=, so the
+  measurement above does not tell the two apart. =SessionStore::delete= read the
+  session's placement before its =DELETE= wrote, in a deferred SQLite
+  transaction; a concurrent commit then made the promotion to a writer fail with
+  =SQLITE_BUSY= / =SQLITE_BUSY_SNAPSHOT=, whatever the busy timeout. It now
+  starts with a no-op =UPDATE= of the session row ("A transaction that will
+  write must write first", =specs/State-Persistence.md=).
+
+  Regression tests: =crates/ah-local-db/tests/session_delete_write_first.rs=
+  holds the SQLite writer lock while the delete starts; both tests failed with
+  "database is locked" before the change and pass after. The =test_ni_od6_*=
+  group passed 20 of 20 runs after it.
+
+  Not shown: the group's failure rate on the unfixed tree in this session, and
+  that the delete (not the event append) was the failing statement in the
+  original captures. =SessionEventStore::append= is a single =INSERT ... SELECT=
+  and takes the write lock at its start, so it is not a read-then-write
+  transaction; the issue's suggestion about it was not acted on. If the 500
+  recurs, capture which call fails.

@@ -53,6 +53,13 @@ Checked here:
    tarballs are packaged a step runs scripts/check_tarball_ah_channel.py on
    each, which refuses a tarball whose `ah --version` does not report
    `channel release`. That check is run here on real tarballs.
+6. Every job that packages a Linux portable tarball runs
+   scripts/assert-ah-webui-embedded.sh on the `ah` that tarball ships (the
+   `result-*` link the tarball script copies `ah` from), after the step that
+   builds it and before upload. The release `ah` embeds the WebUI Nix builds
+   itself, so a broken or fallback embed on one architecture (aarch64-linux
+   had no such check) would otherwise ship unnoticed. TARBALL_JOBS is itself
+   checked against the jobs that package a tarball.
 
 Mock justification: in point 5 the tarballs' `ah` is a script that prints a
 version line, because the real one needs the multi-hour Nix build; the
@@ -85,9 +92,9 @@ UNCHANNELLED = {
     "ah-mcp-connector": "ah-mcp-connector-portable",
     "ai-coding-agents": "ai-coding-agents-portable",
 }
-# The steps that build an nFPM package: `just bundle-<format>[-fs|-cli]` and
+# The steps that build an nFPM package: `just bundle-<format>[-fs]` and
 # `just bundle-ai-tools-<format>`, not the Nix bundler's `bundle-*-nix`.
-NFPM_STEP = re.compile(r"\bjust bundle-(?:(?:deb|rpm|apk|archlinux)(?:-fs|-cli)?|ai-tools-(?:deb|rpm|apk|arch))\s*$",
+NFPM_STEP = re.compile(r"\bjust bundle-(?:(?:deb|rpm|apk|archlinux)(?:-fs)?|ai-tools-(?:deb|rpm|apk|arch))\s*$",
                        re.M)
 EMBED_STEP = re.compile(r"\bjust build-webui-csr-embed\s*$", re.M)
 CHANNEL_OUTPUT_SCRIPT = ROOT / "scripts/build-channel-output.sh"
@@ -121,6 +128,21 @@ def job_steps(job: str) -> tuple[str, list[str]]:
     body = match.group("body")
     header, _, steps = body.partition("\n    steps:\n")
     return header, re.split(r"^      - ", steps, flags=re.M)[1:]
+
+
+def tarball_job_names() -> set[str]:
+    """The release.yml jobs that package Linux portable tarballs."""
+    text = WORKFLOW.read_text()
+    jobs = re.split(r"^  ([a-z0-9-]+):\n", text.partition("\njobs:\n")[2], flags=re.M)[1:]
+    return {name for name, body in zip(jobs[::2], jobs[1::2]) if "just package-portable-linux-tarballs" in body}
+
+
+def portable_tarball_ah() -> str:
+    """The path of the `ah` the portable tarball ships, as the tarball script copies it."""
+    copies = re.findall(r'^cp -L (result-[a-z0-9-]+)/bin/ah "\$\{portable_dir\}/bin/"$', TARBALL_SCRIPT.read_text(),
+                        re.M)
+    assert len(copies) == 1, copies
+    return f"{copies[0]}/bin/ah"
 
 
 def build_linux_steps() -> tuple[str, list[str]]:
@@ -193,8 +215,9 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertRegex(header, r"(?m)^      AH_BUILD_CHANNEL: release$")
         nfpm = [index for index, step in enumerate(steps) if NFPM_STEP.search(step)]
         embed = [index for index, step in enumerate(steps) if EMBED_STEP.search(step)]
-        # Vacuity guard: 4 packages (fs, cli, ai-tools, unified) x 4 formats.
-        self.assertEqual(len(nfpm), 16, nfpm)
+        # Vacuity guard: 3 packages (fs, ai-tools, agent-harbor) x 4 formats;
+        # the CLI-only agent-harbor-cli is retired (BPP-M2p).
+        self.assertEqual(len(nfpm), 12, nfpm)
         self.assertEqual(len(embed), 1, embed)
         late = [steps[index].splitlines()[0] for index in nfpm if index > embed[0]]
         self.assertEqual(late, [], "nFPM package steps after the WebUI embed evaluate the release outputs "
@@ -204,9 +227,36 @@ class ReleaseWorkflowTest(unittest.TestCase):
         justfile = (ROOT / "Justfile").read_text()
         recipes = re.findall(r"^(bundle-[a-z-]+):\n((?:    .*\n)+)", justfile, re.M)
         lightweight = {name: body for name, body in recipes if "build-lightweight-packages.sh" in body}
-        self.assertGreaterEqual(len(lightweight), 16, sorted(lightweight))
+        self.assertGreaterEqual(len(lightweight), 12, sorted(lightweight))
         for name, body in lightweight.items():
             self.assertNotIn("AH_BUILD_CHANNEL", body, name)
+
+
+class MacosFirstLaunchLogTest(unittest.TestCase):
+    """NT1: the macOS WebUI check keeps the unified log of the first launch.
+
+    scripts/assert-ah-webui-embedded.sh captures it on macOS (tests/assert-
+    webui-sh-test cases 9-12); the release job must also keep it as an
+    artifact, uploaded even when the check fails, because a failing first
+    launch is the case it explains
+    (issues/2026-11-22-the-macos-release-webui-check-counts-a-slow-first-launch-and-hides-the-servers-log.org).
+    """
+
+    def test_the_macos_webui_step_saves_and_uploads_the_first_launch_log(self) -> None:
+        _, steps = job_steps("build-macos")
+        checks = [index for index, step in enumerate(steps)
+                  if step.startswith("name: Verify macOS ah serves the embedded WebUI")]
+        self.assertEqual(len(checks), 1, "vacuity guard: the macOS WebUI step is found")
+        step = steps[checks[0]]
+        self.assertIn("./scripts/assert-ah-webui-embedded.sh", step)
+        saved = re.search(r"AH_WEBUI_FIRST_LAUNCH_LOG_FILE: (\S+)", step)
+        self.assertIsNotNone(saved, "the step does not save the capture (AH_WEBUI_FIRST_LAUNCH_LOG_FILE)")
+        self.assertNotIn("AH_WEBUI_FIRST_LAUNCH_LOG: ", step, "the step overrides the macOS default capture")
+        uploads = [later for later in steps[checks[0] + 1:]
+                   if "actions/upload-artifact" in later and saved.group(1) in later]
+        self.assertEqual(len(uploads), 1, f"no upload-artifact step uploads {saved.group(1)}")
+        self.assertRegex(uploads[0], r"(?m)^        if: always\(\)$")
+        self.assertRegex(uploads[0], r"(?m)^          if-no-files-found: (warn|ignore)$")
 
 
 class TarballChannelTest(unittest.TestCase):
@@ -265,6 +315,27 @@ class TarballChannelTest(unittest.TestCase):
                 step = steps[checks[0]]
                 self.assertIn("agent-harbor-portable-", step)
                 self.assertEqual("agent-harbor-static-" in step, "result-ah-musl" in links, step)
+
+    def test_tarball_jobs_are_the_jobs_that_package_a_tarball(self) -> None:
+        self.assertEqual(tarball_job_names(), set(TARBALL_JOBS))
+
+    def test_tarball_jobs_verify_their_own_ah_serves_the_embedded_webui(self) -> None:
+        """Point 6: each job runs the WebUI check on the `ah` it ships, before upload."""
+        ah = portable_tarball_ah()
+        recipe, _ = producer(ah.partition("/")[0])
+        for job in sorted(tarball_job_names()):
+            with self.subTest(job=job):
+                _, steps = job_steps(job)
+                build = [index for index, step in enumerate(steps)
+                         if re.search(rf"\bjust {re.escape(recipe)}\s*$", step, re.M)]
+                upload = [index for index, step in enumerate(steps) if "actions/upload-artifact" in step]
+                checks = [(index, match.group(1)) for index, step in enumerate(steps)
+                          for match in re.finditer(r"\./scripts/assert-ah-webui-embedded\.sh (\S+)\s*$", step, re.M)]
+                self.assertEqual(len(build), 1, (job, recipe))
+                self.assertEqual(len(checks), 1, f"{job}: no `./scripts/assert-ah-webui-embedded.sh` step")
+                (index, binary), = checks
+                self.assertEqual(binary, ah, f"{job}: the WebUI check runs on {binary}, not the shipped {ah}")
+                self.assertTrue(upload and build[0] < index < min(upload), (job, build, index, upload))
 
 
 def tarball(directory: Path, name: str, ah: str | None) -> Path:

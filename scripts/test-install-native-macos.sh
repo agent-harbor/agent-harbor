@@ -84,7 +84,6 @@ uname() {
 }
 
 VERSION=latest
-PACKAGE_VARIANT=agent-harbor
 MACOS_DOWNLOADS_BASE_URL=https://github.com/agent-harbor/homebrew-tap/releases
 
 install_brew

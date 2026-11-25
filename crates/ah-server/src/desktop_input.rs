@@ -118,7 +118,7 @@ pub struct DesktopRefusal {
 }
 
 impl DesktopRefusal {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             grant: None,
@@ -209,6 +209,25 @@ pub trait DesktopBackend: Send + Sync {
     /// Perform one desktop verb and return its result: the line the CLI prints
     /// and, for the verbs that read, the data.
     async fn act(&self, op: &DesktopOp) -> Result<DesktopOutput, DesktopBackendError>;
+}
+
+/// Whether this daemon is the process a desktop request may be served by
+/// (DMI-AREQ1 decision D6: the daemon launchd started). Consulted after the
+/// caller is admitted and before the backend acts, and before a grant prompt.
+/// `crate::launchd_start::LaunchdIdentity` is the macOS implementation; a
+/// daemon without one (Linux, Windows, the test harness) serves as before.
+pub trait LaunchIdentity: Send + Sync {
+    /// `Ok` when this daemon may serve now; otherwise the refusal, the
+    /// hand-over retry hint or the hand-over failure.
+    fn ready(&self) -> Result<(), DesktopRefusal>;
+
+    /// The standing refusal of a daemon that cannot hold the grants at all
+    /// (`app-bundle-required`: it does not run the app bundle's daemon
+    /// binary), for the grant status the health check reads. `None` when it
+    /// can.
+    fn app_bundle_required(&self) -> Option<DesktopRefusal> {
+        None
+    }
 }
 
 /// The grant a verb needs.
@@ -327,8 +346,8 @@ impl DesktopBackend for FakeBackend {
             accessibility: *lock(&self.accessibility),
             screen_recording: *lock(&self.screen_recording),
             holder: "fake-agent-harbor".to_string(),
-            eligible: true,
             automating: false,
+            app_bundle_required: None,
         }
     }
 
@@ -776,6 +795,7 @@ pub struct DesktopService {
     indicator: Arc<dyn IndicatorSink>,
     rate: RateLimit,
     state: Mutex<State>,
+    launch: Option<Arc<dyn LaunchIdentity>>,
 }
 
 impl DesktopService {
@@ -789,6 +809,27 @@ impl DesktopService {
             indicator: options.indicator,
             rate: options.rate,
             state: Mutex::new(State::default()),
+            launch: None,
+        }
+    }
+
+    /// The service with `launch` deciding whether this daemon may serve a
+    /// desktop request or a grant prompt now (DMI-AREQ1 decision D6).
+    #[must_use]
+    pub fn with_launch_identity(mut self, launch: Option<Arc<dyn LaunchIdentity>>) -> Self {
+        self.launch = launch;
+        self
+    }
+
+    /// Whether this daemon may serve a desktop request or raise a grant prompt
+    /// now: always, unless its launch identity says it is handing over.
+    ///
+    /// # Errors
+    /// The hand-over retry hint, or the hand-over failure.
+    pub fn launch_ready(&self) -> Result<(), DesktopRefusal> {
+        match &self.launch {
+            Some(launch) => launch.ready(),
+            None => Ok(()),
         }
     }
 
@@ -797,6 +838,10 @@ impl DesktopService {
         let mut snapshot = self.backend.grants();
         let state = lock(&self.state);
         snapshot.automating = !state.killed && !state.consented.is_empty();
+        if let Some(refusal) = self.launch.as_ref().and_then(|launch| launch.app_bundle_required())
+        {
+            snapshot.app_bundle_required = Some(refusal.message);
+        }
         snapshot
     }
 
@@ -913,6 +958,13 @@ impl DesktopService {
         }
 
         if let Err(refusal) = self.admit_agent(caller, session_id, capability, &op).await {
+            self.audit(session_id, caller.label(), &op, Err(&refusal), facts.pid);
+            return Err(refusal);
+        }
+
+        // DMI-AREQ1 decision D6: a daemon launchd did not start hands over
+        // before it serves; only an admitted caller can set that off.
+        if let Err(refusal) = self.launch_ready() {
             self.audit(session_id, caller.label(), &op, Err(&refusal), facts.pid);
             return Err(refusal);
         }

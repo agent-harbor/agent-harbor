@@ -183,7 +183,7 @@ export default defineConfig({
         // context chips and popups of the task details page, over the mock's real usage-summary
         // routes with usage records pushed into a seeded session.
         '**/status-row-parity-cost-context.spec.ts',
-        // Status-Row-And-Cost-Meter M12a (WPAR-AREQ1, WUI-AREQ1 exception): the compact cost chip on
+        // Status-Row-And-Cost-Meter M12a (WPAR-AREQ1, WUI-AREQ1): the compact cost chip on
         // a dashboard task card, with usage pushed into one of two seeded sessions and the card's
         // watch-stream requests counted.
         '**/status-row-parity-card-chip.spec.ts',
@@ -194,6 +194,9 @@ export default defineConfig({
         // popup, Switch Account and the account picker with its confirm step, with the account
         // routes served by the mock control API and the switch bodies read from the mock's log.
         '**/status-row-parity-account-switch.spec.ts',
+        // M12c against a real hub: run only by the Rust launcher, which sets
+        // REAL_HUB_LOGIN_CODE (the spec skips otherwise).
+        '**/status-row-parity-account-switch.real-hub.spec.ts',
         // New Task form: no validation messages until an edit or a launch attempt.
         '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
