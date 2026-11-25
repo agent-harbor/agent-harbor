@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5-M7 land; next M4/M8 (session file format and watcher), M9 (output matcher), then M10-M12.
+  :next_steps: M5-M7 landed (ad39f17a01); M4/M8/M9 and the M10 writer land next; M10 forking waits on the foreign-SQLite decision; then M11 and M12.
   :last_updated: 2026-11-24
-  :current_milestone: M8
+  :current_milestone: M10
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard MiniMax's first-party agent MiniMax Code (`mcode`) as a native AgentSoftware::MinimaxCode adapter at tier-1 parity (ACP-first via `mcode acp`, plus Native TUI); close the OpenCode minimax mapping gaps alongside.
@@ -175,7 +175,7 @@
 
 ** M4: Session File Format Documentation
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M1
    :END:
 
@@ -183,9 +183,9 @@
    =ledger.jsonl=, =display.jsonl=) and the session index, per pinned version.
 
 *** Deliverables
-    - [ ] =docs/research/MiniMax-Code-Session-File-Format.md= with 3–5 real entries (message, tool call with id, error)
-    - [ ] Tool-call id field for AHR event-fusion correlation
-    - [ ] Whether a trimmed =messages.jsonl= is accepted, and what else must change
+    - [-] =docs/research/MiniMax-Code-Session-File-Format.md= with real 0.7.6 entries (user, tool call with id, tool result, final text); the error record is still to capture
+    - [X] Tool-call id field for AHR event-fusion correlation (=toolCall.id= / =toolResult.toolCallId= carry the provider =tool_use.id= unchanged)
+    - [-] Whether a trimmed =messages.jsonl= is accepted, and what else must change: the history is duplicated in =runtime-state.sqlite= (=local_runtime_message_rows=); the resume measurement is M10's
 
 *** Verification
     - Session format documented with captured examples for the pinned version
@@ -243,7 +243,7 @@
 
 ** M8: Session File Watcher
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M4
    :END:
 
@@ -251,28 +251,29 @@
    directory through the index.
 
 *** Deliverables
-    - [ ] Watcher plus path inference; =ah session-file= support
+    - [X] Watcher plus path inference; =ah session-file= support (=MinimaxCodeSessionWatcher= over =messages.jsonl=; session id from =manifest.json= or the base64url directory name; =SessionFileAgent::MinimaxCode=, read-only until M10)
 
 *** Verification
-    - Watcher unit tests over captured fixtures
+    - Watcher unit tests over captured fixtures: =test_minimax_code_session_watcher_converts_captured_tool_turn= (0.7.6 tool turn), UTF-16 prompt range, path/id inference, live-follow (ah-agents 30/30; ah-cli session-file/import/audit 142/142)
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1
    :END:
 
    =output_matchers/minimax_code.rs= from captured ANSI output.
 
 *** Deliverables
-    - [ ] Matcher plus =message_detector= wiring
+    - [X] Matcher plus =message_detector= wiring (=MinimaxCodeOutputMatcher= from a 0.7.6 PTY capture, =tests/fixtures/minimax-code/0.7.6/tui_lines.txt=)
 
 *** Verification
-    - Matcher unit tests over captured TUI output
+    - Matcher unit tests over captured TUI output: =test_minimax_code_matcher_reads_the_captured_turn=, chrome rejection (ah-agents matcher/detector selection 128/128)
 
 ** M10: Session Writer, Forking and Time Travel
    :PROPERTIES:
-   :status: planned
+   :status: blocked
+   :external_prereqs: issues/2026-11-25-the-foreign-sqlite-hardening-refuses-minimax-codes-runtime-state-store.org
    :depends_on: M8
    :END:
 
@@ -281,7 +282,7 @@
    travel.
 
 *** Deliverables
-    - [ ] Writer and forker registration
+    - [-] Writer and forker registration: =MinimaxCodeSessionWriter= (generate, trim in place, inject) lands and backs =ah session-file=; registering a fork under a new id needs two =runtime-state.sqlite= rows the foreign-SQLite hardening refuses to write (blocker), so no =SessionForker= registration yet
     - [ ] Time-travel hook plugin projected into the synthetic data dir
 
 *** Verification
