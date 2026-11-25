@@ -1109,7 +1109,7 @@ function ActiveAgentsSettings() {
         <For each={agents}>
           {agent => (
             <div
-              class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4 transition-all duration-200`}
+              class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4 transition-all duration-base`}
             >
               <div>
                 <p class="text-sm font-medium text-heading">{agent.name}</p>

@@ -197,7 +197,7 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
           stroke-linecap="round"
           stroke-dasharray={String(circumference)}
           stroke-dashoffset={strokeDashoffset()}
-          class={`${getColor()} transition-all duration-300`}
+          class={`${getColor()} transition-all duration-slow`}
         />
       </svg>
       <span class="font-mono text-[11px] tabular-nums text-secondary">{props.percent}%</span>
@@ -267,7 +267,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         @container relative
         ${props.flush ? 'bg-transparent' : 'bg-surface-input border rounded-lg'}
         text-xs leading-relaxed
-        transition-all duration-200
+        transition-all duration-base
         ${
           props.isForkMode
             ? props.flush

@@ -160,7 +160,7 @@ function Row(props: {
     <div
       // One row height for every kind (LSB-38): 32 px, whatever its trailing
       // control (a count pill, a pie, a date), unless it has a second line.
-      class={`relative flex min-h-8 w-full min-w-0 flex-col justify-center rounded-lg px-3 py-1.5 transition-colors duration-150 ${
+      class={`relative flex min-h-8 w-full min-w-0 flex-col justify-center rounded-lg px-3 py-1.5 transition-colors duration-fast ${
         props.selected
           ? ROW_SELECTED
           : props.holdsSelection
@@ -1075,7 +1075,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               onClick={() => vm.toggleHistory()}
             >
               <span
-                class={`text-[10px] text-secondary transition-transform duration-150 ${vm.historyOpen() ? 'rotate-90' : ''}`}
+                class={`text-[10px] text-secondary transition-transform duration-fast ${vm.historyOpen() ? 'rotate-90' : ''}`}
                 aria-hidden="true"
               >
                 ▶
