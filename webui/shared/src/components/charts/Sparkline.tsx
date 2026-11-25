@@ -4,7 +4,7 @@
  *
  * Sparkline -- a word-sized time series (specs/Fleet-Balance/Fleet-Summary.md
  * § Charts): one 1.5 px line (or a step line for counts) in the current text
- * colour, an optional faint area under it, an optional dashed reference line
+ * colour, an optional faint area under it, an optional thin solid reference line, further series on the same scale
  * (a target), and a 3 px dot on the latest sample. Gaps (`null` samples) break
  * the line. It stretches to its box (`preserveAspectRatio="none"` with
  * non-scaling strokes), so the caller sizes it with classes.
@@ -14,7 +14,7 @@
  * dialog's plots have a table).
  */
 
-import { Show, createMemo, type JSX } from 'solid-js';
+import { For, Show, createMemo, type JSX } from 'solid-js';
 
 import {
   seriesAreaPath,
@@ -31,8 +31,22 @@ export interface SparklineProps {
   points: readonly SeriesPoint[];
   /** The time span drawn; the first to the last sample when absent. */
   span?: { from: number; to: number };
-  /** A reference value drawn as a dashed line (a target), also lifting the domain. */
+  /**
+   * A reference value (a target), drawn as a solid thin line at a fixed
+   * scale: the domain reaches 1.5 × the reference, so the target sits at
+   * two thirds of the height and a rate above or below it reads at a glance.
+   */
   reference?: number | null;
+  /**
+   * Further series drawn on the same scale (the waiting sessions beside the
+   * working ones), each in its own colour class; dashed when `dashed`.
+   */
+  extra?: ReadonlyArray<{
+    points: readonly SeriesPoint[];
+    class: string;
+    dashed?: boolean;
+    testId?: string;
+  }>;
   /** A step line (counts that hold until the next sample). */
   step?: boolean;
   /** A faint fill under the line. */
@@ -57,16 +71,33 @@ export function Sparkline(props: SparklineProps): JSX.Element {
     const last = props.points[props.points.length - 1]?.t ?? first;
     return { from: first, to: last };
   });
-  const domain = createMemo(() => {
-    const base = valueDomain(props.points, props.reference ?? 0);
+  const allPoints = createMemo(() => [
+    ...props.points,
+    ...(props.extra ?? []).flatMap(e => e.points),
+  ]);
+  const rawDomain = () => {
+    const ref = props.reference ?? 0;
+    const base = valueDomain(allPoints(), ref > 0 ? (ref * 1.5) / 1.1 : 0);
     if (!props.fit) return base;
-    const values = props.points.flatMap(p => (p.v === null ? [] : [p.v]));
+    const values = allPoints().flatMap(p => (p.v === null ? [] : [p.v]));
     if (values.length === 0) return base;
     const lo = Math.min(...values);
     const hi = Math.max(...values);
     const pad = Math.max(1, (hi - lo) * 0.15);
     return { min: Math.max(0, lo - pad), max: hi + pad };
-  });
+  };
+  // The scale with hysteresis (Fleet-Summary.md § Updates in real time): it
+  // grows at once when the data outgrows it and shrinks only when the data
+  // has fallen well inside it, so a live plot's scale does not flicker.
+  type Domain = { min: number; max: number };
+  const domain = createMemo((prev: Domain | undefined): Domain => {
+    const next = rawDomain();
+    if (!prev) return next;
+    const span = prev.max - prev.min || 1;
+    const max = next.max > prev.max || next.max < prev.min + span * 0.7 ? next.max : prev.max;
+    const min = next.min < prev.min || next.min > prev.min + span * 0.3 ? next.min : prev.min;
+    return min === prev.min && max === prev.max ? prev : { min, max };
+  }, undefined);
   // Inset 1.5 units top and bottom so the stroke and the dot are not clipped.
   const box = { width: W, height: H - 3 };
   const line = createMemo(() =>
@@ -103,6 +134,7 @@ export function Sparkline(props: SparklineProps): JSX.Element {
       class={props.class}
       data-testid={props.testId}
       data-points={props.points.length}
+      data-max={domain().max.toFixed(2)}
     >
       <title>{props.label}</title>
       <Show when={refY() !== null}>
@@ -111,14 +143,30 @@ export function Sparkline(props: SparklineProps): JSX.Element {
           x2={W}
           y1={refY()!}
           y2={refY()!}
-          stroke="var(--text-muted)"
+          stroke="var(--text-secondary)"
+          stroke-opacity="0.75"
           stroke-width="1"
-          stroke-dasharray="2 2"
           vector-effect="non-scaling-stroke"
           data-testid={props.testId ? `${props.testId}-reference` : undefined}
         />
       </Show>
       <g transform="translate(0 1.5)">
+        <For each={props.extra ?? []}>
+          {e => (
+            <path
+              d={seriesPath(e.points, box, span(), domain(), { step: !!props.step })}
+              class={e.class}
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-dasharray={e.dashed ? '3 2' : undefined}
+              stroke-linejoin="round"
+              stroke-linecap="round"
+              vector-effect="non-scaling-stroke"
+              data-testid={e.testId}
+            />
+          )}
+        </For>
         <Show when={fill()}>
           <path d={fill()} fill="currentColor" opacity="0.14" stroke="none" />
         </Show>

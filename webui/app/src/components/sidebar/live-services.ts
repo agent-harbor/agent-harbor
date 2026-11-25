@@ -17,6 +17,7 @@ import { apiClient } from '../../lib/api.js';
 import { subscribeToSession } from '../../lib/sse-manager.js';
 import { createAuthAwareFetch } from '../../lib/auth-redirect';
 import { createLiveFleetPulseServices } from '../fleet-pulse/live-services';
+import type { ExecutorSummaryService } from '../../services/executor-summary';
 import {
   emptyHistoryFacets,
   normalizeHistoryFacets,
@@ -177,6 +178,7 @@ export function routerUrlQuery(
 export function createLiveWorkspaceSidebarServices(
   navigate: (path: string) => void,
   urlQuery?: SidebarUrlQuery,
+  executors?: ExecutorSummaryService,
 ): WorkspaceSidebarServices {
   const api = sharedHomeApi();
   // The inbox's order (GET /api/v1/inbox) orders the Active branches. Read in
@@ -196,7 +198,7 @@ export function createLiveWorkspaceSidebarServices(
       cancel: id => apiClient.cancelSession(id),
     },
     navigate,
-    fleet: createLiveFleetPulseServices(navigate),
+    fleet: createLiveFleetPulseServices(navigate, executors),
     pollMs: HOME_POLL_MS,
     ...(inbox
       ? { inboxPriority: (id: string) => inbox.itemFor(id)?.effectivePriority ?? undefined }

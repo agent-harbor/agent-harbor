@@ -21,7 +21,7 @@ import {
   type ToolConfigurationConfig,
   type Tool,
   type ToolCategory,
-} from '../tool-configuration-vm';
+} from '@agent-harbor/webui-shared/viewmodel/tool-configuration-vm';
 
 /**
  * Helper to create a test tool fixture

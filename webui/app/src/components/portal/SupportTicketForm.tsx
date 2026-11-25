@@ -17,8 +17,9 @@ import type {
   SupportTicketPriority,
   SupportTicketCategory,
 } from '~/services/portal/types';
-import { portalApiClient, PortalApiError } from '~/services/portal/api';
+import { PortalApiError } from '~/services/portal/api';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { usePortalApi } from '~/services/portal/context';
 
 export interface SupportTicketFormProps {
   /** Callback when ticket is successfully submitted */
@@ -48,6 +49,7 @@ const CATEGORY_OPTIONS: { value: SupportTicketCategory; label: string }[] = [
 ];
 
 export function SupportTicketForm(props: SupportTicketFormProps) {
+  const api = usePortalApi();
   const [subject, setSubject] = createSignal('');
   const [description, setDescription] = createSignal('');
   const [priority, setPriority] = createSignal<SupportTicketPriority>('medium');
@@ -92,7 +94,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
         request.contact_email = email;
       }
 
-      const response = await portalApiClient.submitSupportTicket(request);
+      const response = await api.submitSupportTicket(request);
 
       setSuccess(response);
       props.onSuccess?.(response);

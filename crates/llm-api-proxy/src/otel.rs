@@ -344,6 +344,18 @@ fn truncate_at_char_boundary(text: &str, max: usize) -> String {
     text[..end].to_string()
 }
 
+/// Remove from `agent`, the command a wrapper starts the agent with, every
+/// variable that can hold a telemetry vendor credential: the presets' defaults
+/// and each variable the inherited `[telemetry.otel]` table names
+/// (`ah_otel::vendor::credential_env_names_in`). The wrapper's exporter has
+/// read them already, and the agent exports nothing
+/// (specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle").
+pub fn withhold_telemetry_credentials_from_the_agent(agent: &mut std::process::Command) {
+    for name in ah_otel::vendor::credential_env_names_in(&|name| std::env::var(name).ok()) {
+        agent.env_remove(name);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The proxy's exporter installation from `AH_TELEMETRY_OTEL`.

@@ -141,10 +141,10 @@ describe('stand-in modules (fixtures)', () => {
 
 describe('production never reaches a stand-in (repository scan)', () => {
   it('the scan sees the routes and follows their imports', () => {
-    expect(routes.map(rel)).toContain('app/src/routes/(app)/home.tsx');
+    expect(routes.map(rel)).toContain('app/src/routes/(app)/index.tsx');
     // The walk reaches modules several imports away from a route.
     const reached = new Set<string>();
-    const queue = [join(SRC, 'routes/(app)/home.tsx')];
+    const queue = [join(SRC, 'routes/(app)/index.tsx')];
     while (queue.length > 0) {
       const file = queue.shift()!;
       if (reached.has(file)) continue;

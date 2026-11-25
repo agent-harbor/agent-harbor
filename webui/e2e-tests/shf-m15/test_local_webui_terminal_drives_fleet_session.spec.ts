@@ -117,7 +117,7 @@ test('test_local_webui_terminal_drives_fleet_session', async ({ page }) => {
 
     // --- the merged session list, with the origin badge -----------------
     await page.goto(await workstation.loginUrl());
-    await page.goto(`${workstation.restUrl}/`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${workstation.restUrl}/dashboard`, { waitUntil: 'domcontentloaded' });
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 120_000,
     });

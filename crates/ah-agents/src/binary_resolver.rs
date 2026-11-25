@@ -644,6 +644,9 @@ pub fn launch_resolution(agent: ah_domain_types::AgentSoftware) -> Option<Launch
         // Spelled out rather than taken from `crate::zcode`, which is behind
         // the `zcode` feature; the adapter's tests pin the two together.
         AgentSoftware::Zcode => preferred("zcode", "AH_ZCODE_BINARY"),
+        // Spelled out rather than taken from `crate::minimax_code` (behind the
+        // `minimax-code` feature); the adapter's tests pin the two together.
+        AgentSoftware::MinimaxCode => preferred("mcode", "AH_MCODE_BINARY"),
         // `AH_AGY_BINARY` names agy for its OAuth client only
         // (`antigravity::agy_binary_for_oauth`), not for the launch.
         AgentSoftware::AntiGravity => LaunchResolution {

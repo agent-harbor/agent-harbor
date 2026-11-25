@@ -2,1177 +2,733 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * M-ENH-3: Autocomplete ViewModel
+ * The composer's autocomplete: the one ViewModel behind every instructions
+ * composer of the WebUI (the new-conversation page, the task page's
+ * follow-up, the Manager popup), drawn by the one `AutocompleteMenu` view
+ * (specs/WebUI-PRD.md "Autocomplete System", WAC-AREQ1..WAC-AREQ8, which
+ * follows specs/Task-Entry-TUI-PRD.md §6.1 and the token rules of
+ * specs/CLI/completion.md "ah autocomplete").
  *
- * Manages file/workflow autocomplete state for the task description text area.
- * This ViewModel provides context-aware suggestions triggered by special characters
- * (@ for files, / for workflows) and supports ghost text inline completion previews.
+ * Framework-free: the composer reports its text and caret (`update`) and its
+ * keys (`keydown`); the VM finds the trigger token under the caret, asks the
+ * completion service (the server's `GET /api/v1/autocomplete`, WAC-AREQ6)
+ * and answers with the menu's state and the edits a key makes. Listeners are
+ * told of every change (`subscribe`), so a view can keep a signal of it.
  *
- * **Architecture Pattern**: This is a pure ViewModel with no framework dependencies.
- * All logic (trigger detection, fuzzy search, ghost text calculation, navigation)
- * is synchronous state management. External services (file system indexing, API calls)
- * are expected to be driven externally with results passed back into the ViewModel.
- *
- * **Architecture Principle**: ViewModels expose semantic state as enums, not
- * presentation values (colors, CSS classes). Display mapping belongs in the View
- * layer for i18n support and proper separation of concerns.
- *
- * **Autocomplete Behavior** (from PRD WebUI-Enhancements.md Section 1.3):
- * - Trigger: `@` for files, `/` for workflows
- * - Ghost text shows: shared continuation (dimmed) + shortest completion (brighter)
- * - Tab behavior: First press accepts shared continuation, second accepts shortest completion
- * - Navigation: Arrow keys move through suggestions
- *
- * **Usage**:
- * ```typescript
- * const autocomplete = new AutocompleteVM({
- *   onActivate: (type) => loadSuggestionsFor(type),
- *   onAccept: (suggestion) => insertSuggestion(suggestion),
- * });
- *
- * autocomplete.activate('file', { line: 1, column: 5 });   // User typed @
- * autocomplete.setQuery('src/');                           // User continues typing
- * autocomplete.setSuggestions(fileSuggestions);            // Backend provides results
- * autocomplete.selectNext();                               // User presses down arrow
- * autocomplete.acceptSuggestion();                         // User presses Enter
- * ```
+ * The composer's mode (`new-task` or `session`) decides which triggers are
+ * live and what the server completes against (WAC-AREQ2): a new task
+ * completes against the chosen repository's checkout; a running session
+ * against the session's own workspace, with the agent's slash commands.
  */
 
 // =============================================================================
-// Types and Interfaces
+// Types
 // =============================================================================
 
 /**
- * Type of autocomplete trigger.
+ * Where the composer sends what is typed (WAC-AREQ2): a new task or
+ * conversation (the new-conversation page, the dashboard's draft), or a
+ * running session (the task page's follow-up, the Manager popup).
+ */
+export type ComposerMode = 'new-task' | 'session';
+
+/**
+ * What a trigger completes (the server's `trigger` values, API.md
+ * "Composer Autocomplete"):
+ * - `at`: `@` workspace files (VCS-tracked, fuzzy, basename bonus);
+ * - `slash`: `/` the repository's workflows (a new task), or the session's
+ *   agent commands and then the workflows (a running session);
+ * - `backtick`: `` ` `` shell commands (a new task only: the dashboard's
+ *   command palette, specs/CLI/completion.md);
+ * - `term`: workspace terms for a plain word (the TUI's
+ *   `WorkspaceTermsEnumerator`; off unless the deployment turns it on).
  *
- * - file: Triggered by @ character, searches repository files
- * - workflow: Triggered by / character, searches available workflows
- * - workspace: Automatic suggestions from repository tokens
+ * The TUI's `/` and `~` filesystem paths complete the operator's own
+ * machine; the browser's composer has none, so they are the TUI's only
+ * (WAC-AREQ2).
  */
-export type TriggerType = 'file' | 'workflow' | 'workspace';
+export type TriggerKind = 'at' | 'slash' | 'backtick' | 'term';
 
-/**
- * Cursor position where autocomplete was triggered.
- */
-export interface TriggerPosition {
-  /** Line number (0-indexed) */
-  line: number;
-  /** Column position (0-indexed) */
-  column: number;
-}
+/** What kind of thing one completion is; the menu shows it as an icon and a word. */
+export type CompletionKind =
+  | 'workspace-file'
+  | 'file'
+  | 'directory'
+  | 'workflow'
+  | 'agent-command'
+  | 'command'
+  | 'term';
 
-/**
- * A suggestion item in the autocomplete popup.
- */
-export interface Suggestion {
-  /** Unique identifier for this suggestion */
-  id: string;
-  /** Display label for the suggestion */
+/** One row of the menu. */
+export interface CompletionItem {
+  /** What the row shows (a path, a workflow's name, a command). */
   label: string;
-  /** Optional detail text (e.g., file path, description) */
+  /**
+   * What replaces the token, the trigger included (`@src/main.rs`,
+   * `/review`): the server's contract (specs/CLI/completion.md).
+   */
+  replacement: string;
+  kind: CompletionKind;
+  /** A second line: a workflow's description, a command's summary. */
   detail?: string;
-  /** Type of suggestion */
-  type: TriggerType;
-  /** Text to insert when accepting this suggestion */
-  insertText: string;
-  /** Score used for ranking (higher = better match) */
-  sortScore: number;
+  /** Ranking, higher first; the server's order is kept. */
+  score: number;
+}
+
+/** What the composer completes against (WAC-AREQ2). */
+export interface CompletionContext {
+  mode: ComposerMode;
+  /** The repository a new task names (the draft's or the workspace's). */
+  repositoryId?: string;
+  /** The repository by its remote URL, when its id is not known (a session's `vcs.repo_url`). */
+  repositoryUrl?: string;
+  /** The branch a new task starts from. */
+  branch?: string;
+  /** The workspace a new conversation belongs to (WHOME-AREQ4 names no repository). */
+  workspaceId?: string;
+  /** The running session the follow-up goes to. */
+  sessionId?: string;
+}
+
+export interface CompletionRequest {
+  context: CompletionContext;
+  trigger: TriggerKind;
+  /** The text after the trigger up to the caret, the trigger excluded. */
+  needle: string;
+  limit: number;
 }
 
 /**
- * Tab acceptance state for ghost text behavior.
- *
- * The autocomplete supports progressive acceptance via Tab:
- * 1. First Tab accepts the shared continuation (common prefix among all suggestions)
- * 2. Second Tab accepts the shortest completion
- * 3. Third Tab (or if only one suggestion) accepts the full selected suggestion
+ * The service's answer: the candidates, or why there are none to ask for
+ * (no repository chosen, the server lacks the route, the request failed):
+ * the menu says so instead of staying silent (WAC-AREQ7).
  */
-export type TabAcceptanceState = 'none' | 'shared' | 'shortest' | 'full';
+export type CompletionResult =
+  | { status: 'ok'; items: CompletionItem[] }
+  | { status: 'unavailable'; reason: string };
 
-/**
- * Ghost text representation with semantic parts.
- *
- * Ghost text shows inline what would be inserted:
- * - sharedContinuation: The common prefix among all matching suggestions (dimmed)
- * - shortestCompletion: The remainder to complete the shortest match (slightly brighter)
- *
- * Example: If query is "src/" and suggestions are ["src/auth/", "src/api/", "src/utils/"]
- * - sharedContinuation might be empty (no common continuation after "src/")
- * - shortestCompletion would be "api/" (shortest remaining path)
- */
-export interface GhostText {
-  /** Common prefix continuation shared by all suggestions */
-  sharedContinuation: string;
-  /** Remainder to complete the shortest match */
-  shortestCompletion: string;
-  /** Full text that would be shown (shared + shortest) */
-  fullText: string;
+/** The completion service: live, the REST route; in stories, a stand-in. */
+export interface ComposerAutocompleteService {
+  complete(request: CompletionRequest, signal?: AbortSignal): Promise<CompletionResult>;
+  /**
+   * The operator's earlier prompts in this context, newest first (↑ in an
+   * empty composer, Task-Entry-TUI-PRD §3.1 `keys:history-prev`; WAC-AREQ5).
+   * Absent or unavailable: ↑ moves the caret only.
+   */
+  history?(context: CompletionContext, signal?: AbortSignal): Promise<HistoryResult>;
+}
+
+export type HistoryResult =
+  | { status: 'ok'; prompts: string[] }
+  | { status: 'unavailable'; reason: string };
+
+/** A trigger the mode offers (WAC-AREQ2's table). */
+export interface TriggerSpec {
+  kind: TriggerKind;
+  /** The character that opens it; none for `term`. */
+  char: string;
+  /** The fewest needle characters before the menu opens. */
+  minNeedle: number;
+  /** What the menu's header calls the source. */
+  title: string;
 }
 
 /**
- * Configuration for the autocomplete ViewModel.
+ * The triggers each mode offers (WAC-AREQ2; specs/Task-Entry-TUI-PRD.md §3.1
+ * and §6.1.1, specs/CLI/completion.md). `@` needs one character, as the TUI's
+ * dashboard; `/` opens on the trigger with the cached list. The backtick
+ * shell palette is the new task's only (a running agent is not a shell);
+ * workspace terms are added by `terms: true`.
  */
-export interface AutocompleteConfig {
-  /** Callback when autocomplete is activated */
-  onActivate?: (type: TriggerType, position: TriggerPosition) => void;
-  /** Callback when autocomplete is deactivated */
-  onDeactivate?: () => void;
-  /** Callback when query changes (for debounced search) */
-  onQueryChange?: (query: string, type: TriggerType) => void;
-  /** Callback when a suggestion is accepted */
-  onAccept?: (suggestion: Suggestion) => void;
-  /** Callback when ghost text is accepted (Tab key) */
-  onAcceptGhostText?: (text: string, state: TabAcceptanceState) => void;
-  /** Maximum number of suggestions to display (default: 10) */
-  maxSuggestions?: number;
-  /** Minimum query length before showing suggestions (default: 0) */
-  minQueryLength?: number;
+export function triggersFor(mode: ComposerMode, options: { terms?: boolean } = {}): TriggerSpec[] {
+  const common: TriggerSpec[] = [
+    { kind: 'at', char: '@', minNeedle: 1, title: 'Files' },
+    {
+      kind: 'slash',
+      char: '/',
+      minNeedle: 0,
+      title: mode === 'session' ? 'Agent commands and workflows' : 'Workflows',
+    },
+  ];
+  const shell: TriggerSpec[] =
+    mode === 'new-task'
+      ? [{ kind: 'backtick', char: '`', minNeedle: 0, title: 'Shell commands' }]
+      : [];
+  const terms: TriggerSpec[] = options.terms
+    ? [{ kind: 'term', char: '', minNeedle: 2, title: 'Workspace terms' }]
+    : [];
+  return [...common, ...shell, ...terms];
 }
 
-// =============================================================================
-// Pure Helper Functions (exported for unit testing)
-// =============================================================================
+/** The trigger token under the caret. */
+export interface ActiveToken {
+  trigger: TriggerSpec;
+  /** Offset of the trigger character (of the word, for `term`). */
+  start: number;
+  /** Offset just past the token: the end of its non-space run. */
+  end: number;
+  /** The text after the trigger up to the caret. */
+  needle: string;
+}
 
 /**
- * Detects trigger type from a character.
- *
- * @param char - Character to check
- * @returns Trigger type if character is a trigger, null otherwise
+ * Finds the trigger token under the caret (specs/CLI/completion.md "Token
+ * rules"): a trigger counts only at a token start (the line's start, or after
+ * whitespace, `"` or `'`), so `src/lib.rs` and `user@example.com` open
+ * nothing; the needle runs from the trigger to the caret and may hold `/` and
+ * `.`; `//` is no token.
  */
-export function detectTrigger(char: string): TriggerType | null {
-  if (char === '@') {
-    return 'file';
+export function findToken(
+  text: string,
+  caret: number,
+  triggers: TriggerSpec[],
+): ActiveToken | null {
+  if (caret < 0 || caret > text.length) return null;
+  let start = caret;
+  while (start > 0 && !/[\s"']/.test(text[start - 1]!)) start--;
+  let end = caret;
+  while (end < text.length && !/\s/.test(text[end]!)) end++;
+  const token = text.slice(start, caret);
+  if (token.length === 0) return null;
+  const char = token[0]!;
+  const trigger = triggers.find(t => t.char !== '' && t.char === char);
+  if (trigger) {
+    const needle = token.slice(1);
+    if (trigger.kind === 'slash' && needle.startsWith('/')) return null;
+    if (needle.length < trigger.minNeedle) return null;
+    return { trigger, start, end, needle };
   }
-  if (char === '/') {
-    return 'workflow';
+  const term = triggers.find(t => t.kind === 'term');
+  if (term && /^[A-Za-z_][\w-]*$/.test(token) && token.length >= term.minNeedle) {
+    return { trigger: term, start, end, needle: token };
   }
   return null;
 }
 
 /**
- * Gets the trigger character for a given type.
- *
- * @param type - Trigger type
- * @returns Trigger character
+ * A fuzzy score for stand-ins and tests (the server ranks the live rows): -1
+ * when the needle's characters do not appear in order; else higher for a
+ * prefix, a basename match and consecutive runs.
  */
-export function getTriggerChar(type: TriggerType): string {
-  switch (type) {
-    case 'file':
-      return '@';
-    case 'workflow':
-      return '/';
-    case 'workspace':
-      return '';
-  }
-}
-
-/**
- * Performs fuzzy matching of a query against a label.
- *
- * Simple fuzzy matching: checks if all characters in the query
- * appear in the label in order (case-insensitive).
- *
- * @param query - Search query
- * @param label - Label to match against
- * @returns True if query fuzzy matches label
- */
-export function fuzzyMatch(query: string, label: string): boolean {
-  if (query.length === 0) {
-    return true;
-  }
-
-  const queryLower = query.toLowerCase();
-  const labelLower = label.toLowerCase();
-
-  let queryIndex = 0;
-  for (let i = 0; i < labelLower.length && queryIndex < queryLower.length; i++) {
-    if (labelLower[i] === queryLower[queryIndex]) {
-      queryIndex++;
-    }
-  }
-
-  return queryIndex === queryLower.length;
-}
-
-/**
- * Calculates a fuzzy match score.
- *
- * Higher scores indicate better matches:
- * - Exact prefix match gets highest score
- * - Consecutive character matches boost score
- * - Earlier matches are preferred
- *
- * @param query - Search query
- * @param label - Label to score
- * @returns Score (higher is better), -1 if no match
- */
-export function calculateFuzzyScore(query: string, label: string): number {
-  if (query.length === 0) {
-    return 0;
-  }
-
-  const queryLower = query.toLowerCase();
-  const labelLower = label.toLowerCase();
-
-  // Check for exact prefix match (highest priority)
-  if (labelLower.startsWith(queryLower)) {
-    return 1000 + (1000 - label.length); // Prefer shorter matches
-  }
-
+export function fuzzyScore(needle: string, label: string): number {
+  const n = needle.toLowerCase();
+  const l = label.toLowerCase();
+  if (!n) return 0;
+  const base = l.slice(l.lastIndexOf('/') + 1);
   let score = 0;
-  let queryIndex = 0;
-  let consecutiveMatches = 0;
-  let lastMatchIndex = -1;
-
-  for (let i = 0; i < labelLower.length && queryIndex < queryLower.length; i++) {
-    if (labelLower[i] === queryLower[queryIndex]) {
-      // Earlier matches score higher
-      score += 100 - i;
-
-      // Consecutive matches get bonus
-      if (lastMatchIndex === i - 1) {
-        consecutiveMatches++;
-        score += consecutiveMatches * 50;
-      } else {
-        consecutiveMatches = 0;
-      }
-
-      // Match at word boundary (after / or _) gets bonus
-      if (
-        i === 0 ||
-        labelLower[i - 1] === '/' ||
-        labelLower[i - 1] === '_' ||
-        labelLower[i - 1] === '-'
-      ) {
-        score += 25;
-      }
-
-      lastMatchIndex = i;
-      queryIndex++;
-    }
+  let at = -1;
+  let run = 0;
+  for (const ch of n) {
+    const next = l.indexOf(ch, at + 1);
+    if (next < 0) return -1;
+    run = next === at + 1 ? run + 1 : 0;
+    score += 1 + run * 2;
+    at = next;
   }
-
-  // No match if not all query characters found
-  if (queryIndex < queryLower.length) {
-    return -1;
-  }
-
-  // Prefer shorter labels
-  score += Math.max(0, 100 - label.length);
-
+  if (l.startsWith(n)) score += 40;
+  if (base.startsWith(n)) score += 32;
+  else if (base.includes(n)) score += 16;
   return score;
 }
 
-/**
- * Filters and ranks suggestions based on query.
- *
- * @param suggestions - All available suggestions
- * @param query - Current search query
- * @param maxResults - Maximum results to return
- * @returns Filtered and ranked suggestions
- */
-export function filterAndRankSuggestions(
-  suggestions: Suggestion[],
-  query: string,
-  maxResults: number,
-): Suggestion[] {
-  // Score all suggestions
-  const scored = suggestions
-    .map(suggestion => ({
-      suggestion,
-      score: calculateFuzzyScore(query, suggestion.label),
-    }))
-    .filter(({ score }) => score >= 0);
-
-  // Sort by score (descending), then by original sortScore
-  scored.sort((a, b) => {
-    if (b.score !== a.score) {
-      return b.score - a.score;
-    }
-    return b.suggestion.sortScore - a.suggestion.sortScore;
-  });
-
-  // Return top results with updated scores
-  return scored.slice(0, maxResults).map(({ suggestion, score }) => ({
-    ...suggestion,
-    sortScore: score,
-  }));
-}
-
-/**
- * Calculates the shared continuation among all suggestions.
- *
- * This is the longest common prefix of all suggestion insertTexts
- * after the current query.
- *
- * @param suggestions - Suggestions to analyze
- * @param query - Current query (to exclude from comparison)
- * @returns Shared continuation string (may be empty)
- */
-export function calculateSharedContinuation(suggestions: Suggestion[], query: string): string {
-  if (suggestions.length === 0) {
-    return '';
-  }
-
-  // Get remaining text after query for each suggestion
-  const remainingTexts = suggestions.map(s => {
-    const insertLower = s.insertText.toLowerCase();
-    const queryLower = query.toLowerCase();
-
-    if (insertLower.startsWith(queryLower)) {
-      return s.insertText.slice(query.length);
-    }
-    return s.insertText;
-  });
-
-  if (remainingTexts.length === 0 || remainingTexts[0]!.length === 0) {
-    return '';
-  }
-
-  // Find longest common prefix
-  let commonPrefix = remainingTexts[0]!;
-
-  for (let i = 1; i < remainingTexts.length; i++) {
-    const text = remainingTexts[i]!;
-    let j = 0;
+/** The longest common prefix of `values`, compared case-insensitively. */
+function commonPrefix(values: string[]): string {
+  if (values.length === 0) return '';
+  let prefix = values[0]!;
+  for (const value of values.slice(1)) {
+    let i = 0;
     while (
-      j < commonPrefix.length &&
-      j < text.length &&
-      commonPrefix[j]!.toLowerCase() === text[j]!.toLowerCase()
-    ) {
-      j++;
-    }
-    commonPrefix = commonPrefix.slice(0, j);
-    if (commonPrefix.length === 0) {
-      break;
-    }
+      i < prefix.length &&
+      i < value.length &&
+      prefix[i]!.toLowerCase() === value[i]!.toLowerCase()
+    )
+      i++;
+    prefix = prefix.slice(0, i);
+    if (!prefix) break;
   }
-
-  return commonPrefix;
+  return prefix;
 }
 
 /**
- * Calculates the shortest completion among all suggestions.
- *
- * Returns the insertText of the shortest suggestion, minus the query.
- *
- * @param suggestions - Suggestions to analyze
- * @param query - Current query
- * @returns Shortest completion string
+ * The ghost text after the typed token (Task-Entry-TUI-PRD §6.1.2): the
+ * continuation every candidate shares, then the rest of the shortest
+ * candidate. Only candidates that extend what was typed count. While a row
+ * is selected by the arrows, the ghost mirrors that row.
  */
-export function calculateShortestCompletion(suggestions: Suggestion[], query: string): string {
-  if (suggestions.length === 0) {
-    return '';
-  }
-
-  // Find suggestion with shortest insertText
-  let shortest = suggestions[0]!;
-  for (const suggestion of suggestions) {
-    if (suggestion.insertText.length < shortest.insertText.length) {
-      shortest = suggestion;
-    }
-  }
-
-  // Return remaining text after query
-  const insertLower = shortest.insertText.toLowerCase();
-  const queryLower = query.toLowerCase();
-
-  if (insertLower.startsWith(queryLower)) {
-    return shortest.insertText.slice(query.length);
-  }
-
-  return shortest.insertText;
+export interface GhostText {
+  shared: string;
+  shortest: string;
 }
 
-/**
- * Calculates complete ghost text structure.
- *
- * @param suggestions - Ranked suggestions
- * @param query - Current query
- * @returns Ghost text structure with shared continuation and shortest completion
- */
-export function calculateGhostText(suggestions: Suggestion[], query: string): GhostText | null {
-  if (suggestions.length === 0) {
-    return null;
-  }
-
-  const sharedContinuation = calculateSharedContinuation(suggestions, query);
-  const shortestFull = calculateShortestCompletion(suggestions, query);
-
-  // The shortest completion is the part after the shared continuation
-  let shortestCompletion = '';
-  if (shortestFull.length > sharedContinuation.length) {
-    shortestCompletion = shortestFull.slice(sharedContinuation.length);
-  }
-
-  const fullText = sharedContinuation + shortestCompletion;
-
-  // Don't show empty ghost text
-  if (fullText.length === 0) {
-    return null;
-  }
-
-  return {
-    sharedContinuation,
-    shortestCompletion,
-    fullText,
-  };
-}
-
-/**
- * Determines if a character should deactivate autocomplete.
- *
- * @param char - Character to check
- * @param query - Current query
- * @returns True if autocomplete should deactivate
- */
-export function shouldDeactivateOnChar(char: string, query: string): boolean {
-  // Escape always deactivates (handled separately in ViewModel)
-  // Space deactivates if query is empty
-  if (char === ' ' && query.length === 0) {
-    return true;
-  }
-
-  // Tab and Enter are handled separately for acceptance
-  return false;
+export function ghostTextFor(typed: string, replacements: string[]): GhostText | null {
+  const lower = typed.toLowerCase();
+  const rests = replacements
+    .filter(r => r.toLowerCase().startsWith(lower) && r.length > typed.length)
+    .map(r => r.slice(typed.length));
+  if (rests.length === 0) return null;
+  const shared = commonPrefix(rests);
+  const shortestRest = rests.reduce((a, b) => (b.length < a.length ? b : a));
+  const shortest = shortestRest.slice(shared.length);
+  return shared || shortest ? { shared, shortest } : null;
 }
 
 // =============================================================================
-// ViewModel Class
+// State
 // =============================================================================
 
-/**
- * ViewModel for Autocomplete.
- *
- * Manages state for file/workflow autocomplete in task description:
- * - Activation/deactivation based on trigger characters
- * - Query management and fuzzy filtering
- * - Suggestion ranking and selection
- * - Ghost text calculation for inline completion
- * - Keyboard navigation (up/down/tab/enter/escape)
- * - Loading state for background searches
- * - Trigger position tracking for popup placement
- *
- * This ViewModel exposes semantic state (enums, booleans) rather than
- * presentation values. The View layer handles mapping to colors, CSS classes,
- * and icons.
- */
+export type MenuStatus = 'closed' | 'loading' | 'ready' | 'empty' | 'unavailable';
+
+export interface AutocompleteState {
+  status: MenuStatus;
+  /** The token the menu completes; null while closed. */
+  token: ActiveToken | null;
+  items: CompletionItem[];
+  /** The highlighted row; -1 before the arrows moved. */
+  selected: number;
+  /** Why nothing can be offered (`unavailable`). */
+  reason: string | null;
+  ghost: GhostText | null;
+}
+
+/** A change to the composer's text the VM asks for (an accepted completion). */
+export interface TextEdit {
+  text: string;
+  caret: number;
+}
+
+/** What `keydown` did with a key. */
+export interface KeyResult {
+  /** The VM took the key: the composer must not act on it (preventDefault). */
+  handled: boolean;
+  edit?: TextEdit;
+}
+
+export interface KeyInput {
+  key: string;
+  shiftKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  isComposing?: boolean;
+}
+
+export interface AutocompleteConfig {
+  service: ComposerAutocompleteService;
+  /** What to complete against, read on each request (it may change). */
+  context: () => CompletionContext;
+  /** Offer workspace terms for plain words (the TUI's `workspace-terms-menu`). */
+  terms?: boolean;
+  /** Rows per request (the server caps at 50). */
+  limit?: number;
+  /** Wait after a keystroke before asking (the TUI's ~30 ms file refinement). */
+  debounceMs?: number;
+  /** Timer seam for tests. */
+  schedule?: (fn: () => void, ms: number) => () => void;
+}
+
+const CLOSED: AutocompleteState = {
+  status: 'closed',
+  token: null,
+  items: [],
+  selected: -1,
+  reason: null,
+  ghost: null,
+};
+
+const defaultSchedule = (fn: () => void, ms: number) => {
+  const handle = setTimeout(fn, ms);
+  return () => clearTimeout(handle);
+};
+
+// =============================================================================
+// ViewModel
+// =============================================================================
+
 export class AutocompleteVM {
-  private config: AutocompleteConfig;
-  private _isActive: boolean = false;
-  private _triggerType: TriggerType | null = null;
-  private _query: string = '';
-  private _allSuggestions: Suggestion[] = [];
-  private _filteredSuggestions: Suggestion[] = [];
-  private _selectedIndex: number = 0;
-  private _isLoading: boolean = false;
-  private _triggerPosition: TriggerPosition | null = null;
-  private _tabAcceptanceState: TabAcceptanceState = 'none';
-  private readonly _maxSuggestions: number;
-  private readonly _minQueryLength: number;
+  private readonly config: AutocompleteConfig;
+  private _state: AutocompleteState = CLOSED;
+  private text = '';
+  private caret = 0;
+  /** Escape hid the menu until the text changes (WebUI-PRD "Auto-complete"). */
+  private suppressedFor: string | null = null;
+  /** Tab's progress through the ghost: shared, then shortest. */
+  private cancelPending: (() => void) | null = null;
+  private abort: AbortController | null = null;
+  private requestSeq = 0;
+  /** Results per context, trigger and needle: the menu opens at once on a repeat. */
+  private readonly cache = new Map<string, CompletionResult>();
+  private readonly listeners = new Set<() => void>();
 
-  /**
-   * Creates a new AutocompleteVM instance.
-   *
-   * @param config - Configuration with callbacks and limits
-   */
-  constructor(config: AutocompleteConfig = {}) {
+  constructor(config: AutocompleteConfig) {
     this.config = config;
-    this._maxSuggestions = config.maxSuggestions ?? 10;
-    this._minQueryLength = config.minQueryLength ?? 0;
   }
 
-  // ---------------------------------------------------------------------------
-  // Activation State
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Gets whether autocomplete is currently active.
-   */
-  get isActive(): boolean {
-    return this._isActive;
+  get state(): AutocompleteState {
+    return this._state;
   }
 
-  /**
-   * Gets the current trigger type.
-   *
-   * Returns null if autocomplete is not active.
-   */
-  get triggerType(): TriggerType | null {
-    return this._triggerType;
+  get mode(): ComposerMode {
+    return this.config.context().mode;
   }
 
-  /**
-   * Activates autocomplete with a specific trigger type.
-   *
-   * @param type - Type of autocomplete to activate
-   * @param position - Cursor position where triggered
-   */
-  activate(type: TriggerType, position: TriggerPosition): void {
-    if (this._isActive && this._triggerType === type) {
-      return; // Already active with same type
+  get triggers(): TriggerSpec[] {
+    return triggersFor(this.mode, { terms: this.config.terms ?? false });
+  }
+
+  get isOpen(): boolean {
+    return this._state.status !== 'closed';
+  }
+
+  /** The id of the selected row, for `aria-activedescendant`. */
+  get selectedItem(): CompletionItem | null {
+    return this._state.items[this._state.selected] ?? null;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private set(next: AutocompleteState) {
+    this._state = next;
+    for (const listener of this.listeners) listener();
+  }
+
+  private cacheKey(token: ActiveToken): string {
+    const ctx = this.config.context();
+    return [
+      ctx.mode,
+      ctx.repositoryId ?? ctx.repositoryUrl ?? '',
+      ctx.branch ?? '',
+      ctx.sessionId ?? '',
+      ctx.workspaceId ?? '',
+      token.trigger.kind,
+      token.needle,
+    ].join('\u0000');
+  }
+
+  /** The composer's text or caret changed: re-evaluate the token under the caret. */
+  update(text: string, caret: number): void {
+    const textChanged = text !== this.text;
+    this.text = text;
+    this.caret = caret;
+    if (textChanged) {
+      this.suppressedFor = null;
+      const showing = this.historyIndex >= 0 ? this.history?.[this.historyIndex] : undefined;
+      if (text !== showing) this.historyIndex = -1;
     }
-
-    this._isActive = true;
-    this._triggerType = type;
-    this._triggerPosition = { ...position };
-    this._query = '';
-    this._selectedIndex = 0;
-    this._tabAcceptanceState = 'none';
-    this._filteredSuggestions = this.filterCurrentSuggestions();
-
-    if (this.config.onActivate) {
-      this.config.onActivate(type, position);
-    }
-  }
-
-  /**
-   * Deactivates autocomplete and resets state.
-   */
-  deactivate(): void {
-    if (!this._isActive) {
+    const token = findToken(text, caret, this.triggers);
+    if (!token || this.suppressedFor !== null) {
+      this.close();
       return;
     }
-
-    this._isActive = false;
-    this._triggerType = null;
-    this._query = '';
-    this._selectedIndex = 0;
-    this._isLoading = false;
-    this._triggerPosition = null;
-    this._tabAcceptanceState = 'none';
-    this._filteredSuggestions = [];
-
-    if (this.config.onDeactivate) {
-      this.config.onDeactivate();
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Query Management
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Gets the current search query (after trigger character).
-   */
-  get query(): string {
-    return this._query;
-  }
-
-  /**
-   * Sets the current search query.
-   *
-   * Updates filtered suggestions and resets selection to first item.
-   *
-   * @param query - New query string
-   */
-  setQuery(query: string): void {
-    if (this._query === query) {
+    const prev = this._state.token;
+    const same =
+      prev &&
+      prev.start === token.start &&
+      prev.needle === token.needle &&
+      prev.trigger.kind === token.trigger.kind;
+    if (same && this._state.status !== 'closed') {
+      this.set({ ...this._state, token });
       return;
     }
-
-    this._query = query;
-    this._selectedIndex = 0;
-    this._tabAcceptanceState = 'none';
-    this._filteredSuggestions = this.filterCurrentSuggestions();
-
-    if (this.config.onQueryChange && this._triggerType) {
-      this.config.onQueryChange(query, this._triggerType);
-    }
-  }
-
-  /**
-   * Appends a character to the current query.
-   *
-   * @param char - Character to append
-   */
-  appendToQuery(char: string): void {
-    this.setQuery(this._query + char);
-  }
-
-  /**
-   * Removes the last character from the query.
-   *
-   * If query becomes empty, may deactivate depending on context.
-   */
-  backspace(): void {
-    if (this._query.length > 0) {
-      this.setQuery(this._query.slice(0, -1));
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Suggestions Management
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Gets the current filtered and ranked suggestions.
-   */
-  get suggestions(): Suggestion[] {
-    return this._filteredSuggestions;
-  }
-
-  /**
-   * Gets the currently selected suggestion index.
-   */
-  get selectedIndex(): number {
-    return this._selectedIndex;
-  }
-
-  /**
-   * Gets the currently selected suggestion, if any.
-   */
-  get selectedSuggestion(): Suggestion | null {
-    if (this._selectedIndex >= 0 && this._selectedIndex < this._filteredSuggestions.length) {
-      return this._filteredSuggestions[this._selectedIndex]!;
-    }
-    return null;
-  }
-
-  /**
-   * Sets all available suggestions (typically from external source).
-   *
-   * Re-filters based on current query.
-   *
-   * @param suggestions - New suggestion list
-   */
-  setSuggestions(suggestions: Suggestion[]): void {
-    this._allSuggestions = [...suggestions];
-    this._filteredSuggestions = this.filterCurrentSuggestions();
-
-    // Reset selection if out of bounds
-    if (this._selectedIndex >= this._filteredSuggestions.length) {
-      this._selectedIndex = Math.max(0, this._filteredSuggestions.length - 1);
-    }
-
-    this._isLoading = false;
-  }
-
-  /**
-   * Clears all suggestions.
-   */
-  clearSuggestions(): void {
-    this._allSuggestions = [];
-    this._filteredSuggestions = [];
-    this._selectedIndex = 0;
-  }
-
-  /**
-   * Whether there are any suggestions to display.
-   */
-  get hasSuggestions(): boolean {
-    return this._filteredSuggestions.length > 0;
-  }
-
-  /**
-   * Number of filtered suggestions.
-   */
-  get suggestionCount(): number {
-    return this._filteredSuggestions.length;
-  }
-
-  /**
-   * Whether there is exactly one suggestion.
-   *
-   * Used for immediate full completion behavior.
-   */
-  get hasSingleSuggestion(): boolean {
-    return this._filteredSuggestions.length === 1;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Navigation
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Selects the next suggestion in the list.
-   *
-   * Wraps around to the first suggestion when at the end.
-   */
-  selectNext(): void {
-    if (this._filteredSuggestions.length === 0) {
-      return;
-    }
-
-    this._selectedIndex = (this._selectedIndex + 1) % this._filteredSuggestions.length;
-    this._tabAcceptanceState = 'none';
-  }
-
-  /**
-   * Selects the previous suggestion in the list.
-   *
-   * Wraps around to the last suggestion when at the beginning.
-   */
-  selectPrevious(): void {
-    if (this._filteredSuggestions.length === 0) {
-      return;
-    }
-
-    this._selectedIndex =
-      (this._selectedIndex - 1 + this._filteredSuggestions.length) %
-      this._filteredSuggestions.length;
-    this._tabAcceptanceState = 'none';
-  }
-
-  /**
-   * Selects a suggestion at a specific index.
-   *
-   * @param index - Index to select
-   * @returns True if selection was valid
-   */
-  selectAt(index: number): boolean {
-    if (index < 0 || index >= this._filteredSuggestions.length) {
-      return false;
-    }
-
-    this._selectedIndex = index;
-    this._tabAcceptanceState = 'none';
-    return true;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Ghost Text
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Gets the current ghost text for inline completion preview.
-   *
-   * Returns null if no ghost text should be shown.
-   */
-  get ghostText(): GhostText | null {
-    if (!this._isActive || this._filteredSuggestions.length === 0) {
-      return null;
-    }
-
-    return calculateGhostText(this._filteredSuggestions, this._query);
-  }
-
-  /**
-   * Gets the ghost text as a simple string for display.
-   *
-   * Returns null if no ghost text available.
-   */
-  get ghostTextString(): string | null {
-    const gt = this.ghostText;
-    return gt ? gt.fullText : null;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Tab Acceptance State
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Gets the current tab acceptance state.
-   *
-   * Tracks progression through shared -> shortest -> full acceptance.
-   */
-  get tabAcceptanceState(): TabAcceptanceState {
-    return this._tabAcceptanceState;
-  }
-
-  /**
-   * Gets the text that would be accepted on the next Tab press.
-   *
-   * @returns Text to accept, or null if nothing to accept
-   */
-  getNextTabAcceptText(): string | null {
-    if (!this._isActive || this._filteredSuggestions.length === 0) {
-      return null;
-    }
-
-    const ghost = this.ghostText;
-    const selected = this.selectedSuggestion;
-
-    // Single suggestion: always accept full
-    if (this.hasSingleSuggestion && selected) {
-      return selected.insertText.slice(this._query.length);
-    }
-
-    switch (this._tabAcceptanceState) {
-      case 'none':
-        // First Tab: accept shared continuation if available, otherwise shortest
-        if (ghost && ghost.sharedContinuation.length > 0) {
-          return ghost.sharedContinuation;
-        }
-        // Fall through to shortest
-        if (ghost && ghost.fullText.length > 0) {
-          return ghost.fullText;
-        }
-        return null;
-
-      case 'shared':
-        // Second Tab: accept shortest completion
-        if (ghost && ghost.shortestCompletion.length > 0) {
-          return ghost.shortestCompletion;
-        }
-        // If no shortest, accept selected
-        if (selected) {
-          return selected.insertText.slice(this._query.length);
-        }
-        return null;
-
-      case 'shortest':
-      case 'full':
-        // Third+ Tab: accept full selected suggestion
-        if (selected) {
-          const remaining = selected.insertText.slice(this._query.length);
-          // Subtract already accepted ghost text
-          if (ghost) {
-            const accepted = ghost.fullText;
-            if (remaining.startsWith(accepted)) {
-              return remaining.slice(accepted.length);
-            }
-          }
-          return remaining;
-        }
-        return null;
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Acceptance Actions
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Accepts the currently selected suggestion.
-   *
-   * Deactivates autocomplete after acceptance.
-   *
-   * @returns The accepted suggestion, or null if none selected
-   */
-  acceptSuggestion(): Suggestion | null {
-    const suggestion = this.selectedSuggestion;
-    if (!suggestion) {
-      return null;
-    }
-
-    if (this.config.onAccept) {
-      this.config.onAccept(suggestion);
-    }
-
-    this.deactivate();
-    return suggestion;
-  }
-
-  /**
-   * Accepts ghost text based on current Tab acceptance state.
-   *
-   * Progresses through: shared -> shortest -> full
-   *
-   * @returns The accepted text, or null if nothing to accept
-   */
-  acceptGhostText(): string | null {
-    const text = this.getNextTabAcceptText();
-    if (!text) {
-      return null;
-    }
-
-    const ghost = this.ghostText;
-    let nextState = this._tabAcceptanceState;
-
-    // Determine next state
-    if (this.hasSingleSuggestion) {
-      // Single suggestion: accept full and deactivate
-      nextState = 'full';
+    const cached = this.cache.get(this.cacheKey(token));
+    if (cached) {
+      this.apply(token, cached, prev?.start === token.start);
     } else {
-      switch (this._tabAcceptanceState) {
-        case 'none':
-          if (ghost && ghost.sharedContinuation.length > 0) {
-            nextState = 'shared';
-          } else {
-            nextState = 'shortest';
-          }
-          break;
-        case 'shared':
-          nextState = 'shortest';
-          break;
-        case 'shortest':
-        case 'full':
-          nextState = 'full';
-          break;
+      this.set({
+        ...this._state,
+        status: this._state.status === 'closed' ? 'loading' : this._state.status,
+        token,
+        ...(this._state.status === 'closed' ? { items: [], selected: -1, ghost: null } : {}),
+        reason: null,
+      });
+    }
+    this.request(token);
+  }
+
+  private request(token: ActiveToken) {
+    this.cancelPending?.();
+    this.abort?.abort();
+    const seq = ++this.requestSeq;
+    const run = () => {
+      this.cancelPending = null;
+      const abort = new AbortController();
+      this.abort = abort;
+      const key = this.cacheKey(token);
+      this.config.service
+        .complete(
+          {
+            context: this.config.context(),
+            trigger: token.trigger.kind,
+            needle: token.needle,
+            limit: this.config.limit ?? 25,
+          },
+          abort.signal,
+        )
+        .then(
+          result => {
+            if (result.status === 'ok') this.cache.set(key, result);
+            if (seq !== this.requestSeq) return;
+            this.apply(token, result, true);
+          },
+          (error: unknown) => {
+            if (seq !== this.requestSeq || abort.signal.aborted) return;
+            this.apply(
+              token,
+              {
+                status: 'unavailable',
+                reason: error instanceof Error ? error.message : String(error),
+              },
+              true,
+            );
+          },
+        );
+    };
+    const delay = this.config.debounceMs ?? 30;
+    if (delay <= 0) run();
+    else this.cancelPending = (this.config.schedule ?? defaultSchedule)(run, delay);
+  }
+
+  private apply(token: ActiveToken, result: CompletionResult, keepSelection: boolean) {
+    if (result.status === 'unavailable') {
+      this.set({ ...CLOSED, status: 'unavailable', token, reason: result.reason });
+      return;
+    }
+    const typed = this.typed(token);
+    const items = result.items;
+    // Nothing to offer, or the one match is what is typed: no menu (WebUI-PRD
+    // "the only match equals the typed token").
+    if (items.length === 0) {
+      this.set({ ...CLOSED, status: 'empty', token });
+      return;
+    }
+    if (items.length === 1 && items[0]!.replacement === typed) {
+      this.set(CLOSED);
+      return;
+    }
+    const previous = this.selectedItem;
+    let selected = -1;
+    if (keepSelection && previous) {
+      selected = items.findIndex(i => i.replacement === previous.replacement);
+    }
+    this.set({
+      status: 'ready',
+      token,
+      items,
+      selected,
+      reason: null,
+      ghost: this.ghostFor(token, items, selected),
+    });
+  }
+
+  /** The token as typed so far (trigger and needle), up to the caret. */
+  private typed(token: ActiveToken): string {
+    return this.text.slice(token.start, this.caret);
+  }
+
+  private ghostFor(
+    token: ActiveToken,
+    items: CompletionItem[],
+    selected: number,
+  ): GhostText | null {
+    const typed = this.typed(token);
+    if (selected >= 0) {
+      const item = items[selected]!;
+      return item.replacement.toLowerCase().startsWith(typed.toLowerCase())
+        ? { shared: '', shortest: item.replacement.slice(typed.length) }
+        : null;
+    }
+    return ghostTextFor(
+      typed,
+      items.map(i => i.replacement),
+    );
+  }
+
+  /** Closes the menu (the token stays; a later keystroke may reopen it). */
+  close(): void {
+    this.cancelPending?.();
+    this.cancelPending = null;
+    this.abort?.abort();
+    this.requestSeq++;
+    if (this._state !== CLOSED) this.set(CLOSED);
+  }
+
+  /** Escape: hide the menu until another character is typed. */
+  dismiss(): void {
+    this.suppressedFor = this.text;
+    this.close();
+  }
+
+  /** Highlights row `index` (the pointer's hover). */
+  select(index: number): void {
+    if (this._state.status !== 'ready' || !this._state.token) return;
+    const selected = Math.max(-1, Math.min(index, this._state.items.length - 1));
+    this.set({
+      ...this._state,
+      selected,
+      ghost: this.ghostFor(this._state.token, this._state.items, selected),
+    });
+  }
+
+  private move(delta: number) {
+    const count = this._state.items.length;
+    if (count === 0) return;
+    const current = this._state.selected;
+    // No wrap, as the TUI's menu: the ends stop the highlight.
+    const next = current < 0 ? (delta > 0 ? 0 : count - 1) : current + delta;
+    this.select(Math.max(0, Math.min(count - 1, next)));
+  }
+
+  /** Replaces the token with `insert`; a directory keeps the menu open to descend. */
+  private replaceToken(insert: string, final: boolean): TextEdit {
+    const token = this._state.token!;
+    const end = final ? token.end : this.caret;
+    const trailing = final && !insert.endsWith('/') && this.text[end] !== ' ' ? ' ' : '';
+    const text = this.text.slice(0, token.start) + insert + trailing + this.text.slice(end);
+    const caret = token.start + insert.length + trailing.length;
+    this.update(text, caret);
+    return { text, caret };
+  }
+
+  /** Accepts row `index` (default: the selected one, else the first). */
+  accept(index?: number): TextEdit | null {
+    if (this._state.status !== 'ready' || !this._state.token) return null;
+    const at = index ?? (this._state.selected >= 0 ? this._state.selected : 0);
+    const item = this._state.items[at];
+    if (!item) return null;
+    return this.replaceToken(item.replacement, true);
+  }
+
+  /**
+   * Tab (Task-Entry-TUI-PRD §6.1.3): with one candidate, accept it; else
+   * insert the shared continuation, then the shortest completion; with a
+   * row selected, accept that row. Nothing to insert: not handled (Tab moves
+   * the focus on).
+   */
+  private tab(): TextEdit | null {
+    const { items, selected, ghost, token } = this._state;
+    if (!token) return null;
+    if (items.length === 1 || selected >= 0) return this.accept();
+    if (!ghost) return null;
+    const typed = this.typed(token);
+    const insert = ghost.shared ? typed + ghost.shared : typed + ghost.shortest;
+    const exact = items.find(i => i.replacement === insert);
+    return this.replaceToken(insert, Boolean(exact) && !insert.endsWith('/'));
+  }
+
+  /**
+   * A key in the composer while the menu may be open. Returns whether the VM
+   * took it and the edit it made. Keys while closed pass through, except none.
+   */
+  keydown(event: KeyInput): KeyResult {
+    if (event.isComposing) return { handled: false };
+    const status = this._state.status;
+    if (status === 'closed' || status === 'empty') {
+      if (status === 'empty' && event.key === 'Escape') {
+        this.dismiss();
+        return { handled: true };
       }
+      return this.historyKey(event);
     }
-
-    // Append accepted text to query
-    this._query += text;
-    this._tabAcceptanceState = nextState;
-
-    if (this.config.onAcceptGhostText) {
-      this.config.onAcceptGhostText(text, nextState);
+    if (event.key === 'Escape') {
+      this.dismiss();
+      return { handled: true };
     }
-
-    // Re-filter with new query
-    this._filteredSuggestions = this.filterCurrentSuggestions();
-
-    // If full acceptance or no more suggestions, deactivate
-    if (nextState === 'full' || this._filteredSuggestions.length === 0) {
-      this.deactivate();
-    }
-
-    return text;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Loading State
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Gets whether a background search is in progress.
-   */
-  get isLoading(): boolean {
-    return this._isLoading;
-  }
-
-  /**
-   * Sets the loading state.
-   *
-   * @param loading - Whether loading is in progress
-   */
-  setLoading(loading: boolean): void {
-    this._isLoading = loading;
-  }
-
-  /**
-   * Starts a loading operation.
-   */
-  startLoading(): void {
-    this._isLoading = true;
-  }
-
-  /**
-   * Completes a loading operation.
-   */
-  completeLoading(): void {
-    this._isLoading = false;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Trigger Position
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Gets the cursor position where autocomplete was triggered.
-   *
-   * Useful for positioning the popup near the trigger character.
-   */
-  get triggerPosition(): TriggerPosition | null {
-    if (!this._isActive) {
-      return null;
-    }
-    return this._triggerPosition ? { ...this._triggerPosition } : null;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Keyboard Handling Helpers
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Handles a character input.
-   *
-   * If autocomplete is not active, checks for trigger characters.
-   * If active, appends to query or deactivates based on character.
-   *
-   * @param char - Character that was typed
-   * @param position - Current cursor position
-   * @returns True if the character was handled by autocomplete
-   */
-  handleChar(char: string, position: TriggerPosition): boolean {
-    if (!this._isActive) {
-      // Check for trigger
-      const trigger = detectTrigger(char);
-      if (trigger) {
-        this.activate(trigger, position);
-        return true;
+    if (status !== 'ready') return { handled: false };
+    const modified = event.ctrlKey || event.metaKey || event.altKey;
+    switch (event.key) {
+      case 'ArrowDown':
+        if (modified) return { handled: false };
+        this.move(1);
+        return { handled: true };
+      case 'ArrowUp':
+        if (modified) return { handled: false };
+        this.move(-1);
+        return { handled: true };
+      case 'Enter': {
+        // Ctrl/⌘+Enter and Shift+Enter keep their meaning (send and stay, a
+        // new line); Enter takes the highlighted row, or the first.
+        if (modified || event.shiftKey) return { handled: false };
+        const edit = this.accept();
+        return edit ? { handled: true, edit } : { handled: false };
       }
-      return false;
+      case 'Tab': {
+        if (modified || event.shiftKey) return { handled: false };
+        const edit = this.tab();
+        return edit ? { handled: true, edit } : { handled: false };
+      }
+      default:
+        return { handled: false };
     }
-
-    // Check for deactivation
-    if (shouldDeactivateOnChar(char, this._query)) {
-      this.deactivate();
-      return false;
-    }
-
-    // Append to query
-    this.appendToQuery(char);
-    return true;
-  }
-
-  /**
-   * Handles the Escape key.
-   *
-   * Always deactivates if active.
-   *
-   * @returns True if escape was handled (autocomplete was active)
-   */
-  handleEscape(): boolean {
-    if (this._isActive) {
-      this.deactivate();
-      return true;
-    }
-    return false;
-  }
-
-  /**
-   * Handles the Tab key.
-   *
-   * Accepts ghost text progressively.
-   *
-   * @returns True if tab was handled
-   */
-  handleTab(): boolean {
-    if (!this._isActive) {
-      return false;
-    }
-
-    const result = this.acceptGhostText();
-    return result !== null;
-  }
-
-  /**
-   * Handles the Enter key.
-   *
-   * Accepts the selected suggestion.
-   *
-   * @returns True if enter was handled
-   */
-  handleEnter(): boolean {
-    if (!this._isActive || this._filteredSuggestions.length === 0) {
-      return false;
-    }
-
-    this.acceptSuggestion();
-    return true;
-  }
-
-  /**
-   * Handles the ArrowDown key.
-   *
-   * Selects next suggestion.
-   *
-   * @returns True if arrow was handled
-   */
-  handleArrowDown(): boolean {
-    if (!this._isActive) {
-      return false;
-    }
-
-    this.selectNext();
-    return true;
-  }
-
-  /**
-   * Handles the ArrowUp key.
-   *
-   * Selects previous suggestion.
-   *
-   * @returns True if arrow was handled
-   */
-  handleArrowUp(): boolean {
-    if (!this._isActive) {
-      return false;
-    }
-
-    this.selectPrevious();
-    return true;
-  }
-
-  /**
-   * Handles the Backspace key.
-   *
-   * Removes last character from query, or deactivates if query is empty.
-   *
-   * @returns True if backspace was handled
-   */
-  handleBackspace(): boolean {
-    if (!this._isActive) {
-      return false;
-    }
-
-    if (this._query.length === 0) {
-      this.deactivate();
-      return true;
-    }
-
-    this.backspace();
-    return true;
   }
 
   // ---------------------------------------------------------------------------
-  // Configuration
+  // Prompt history (↑/↓ in an empty composer, WAC-AREQ5)
   // ---------------------------------------------------------------------------
 
-  /**
-   * Gets the maximum number of suggestions to display.
-   */
-  get maxSuggestions(): number {
-    return this._maxSuggestions;
-  }
+  private history: string[] | null = null;
+  private historyLoading: Promise<void> | null = null;
+  /** The recalled entry's index; -1 when none is shown. */
+  private historyIndex = -1;
 
-  /**
-   * Gets the minimum query length before filtering.
-   */
-  get minQueryLength(): number {
-    return this._minQueryLength;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Computed Properties
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Whether the popup should be shown.
-   *
-   * True when active and either loading or has suggestions.
-   */
-  get shouldShowPopup(): boolean {
-    return this._isActive && (this._isLoading || this._filteredSuggestions.length > 0);
-  }
-
-  /**
-   * Whether ghost text should be shown.
-   *
-   * True when active and ghost text is available.
-   */
-  get shouldShowGhostText(): boolean {
-    return this._isActive && this.ghostText !== null;
-  }
-
-  /**
-   * Summary of current autocomplete state for debugging/display.
-   */
-  get stateSummary(): string {
-    if (!this._isActive) {
-      return 'inactive';
+  /** Reads the history ahead of the first ↑ (on focus). */
+  prefetchHistory(): Promise<void> {
+    const service = this.config.service;
+    if (this.history || this.historyLoading || !service.history) {
+      return this.historyLoading ?? Promise.resolve();
     }
-
-    const parts = [this._triggerType ?? 'unknown'];
-
-    if (this._query) {
-      parts.push(`query: "${this._query}"`);
-    }
-
-    parts.push(`${this._filteredSuggestions.length} suggestions`);
-
-    if (this._isLoading) {
-      parts.push('loading');
-    }
-
-    return parts.join(' / ');
+    this.historyLoading = service.history(this.config.context()).then(
+      result => {
+        this.history = result.status === 'ok' ? result.prompts : [];
+        this.historyLoading = null;
+      },
+      () => {
+        this.history = [];
+        this.historyLoading = null;
+      },
+    );
+    return this.historyLoading;
   }
 
-  // ---------------------------------------------------------------------------
-  // Private Methods
-  // ---------------------------------------------------------------------------
+  /** Adds a sent prompt to the front of the history (the server records it too). */
+  remember(prompt: string): void {
+    if (!prompt.trim()) return;
+    this.history = [prompt, ...(this.history ?? []).filter(p => p !== prompt)];
+    this.historyIndex = -1;
+  }
 
-  /**
-   * Filters and ranks suggestions based on current query.
-   */
-  private filterCurrentSuggestions(): Suggestion[] {
-    if (this._query.length < this._minQueryLength) {
-      return this._allSuggestions.slice(0, this._maxSuggestions);
+  private historyKey(event: KeyInput): KeyResult {
+    const plain = !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+    if (!plain || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return { handled: false };
+    const showing = this.historyIndex >= 0 ? this.history?.[this.historyIndex] : undefined;
+    // Only an empty composer, or one still showing the recalled entry unedited.
+    if (this.text !== '' && this.text !== showing) return { handled: false };
+    if (!this.history) {
+      void this.prefetchHistory();
+      return { handled: false };
     }
+    const next = this.historyIndex + (event.key === 'ArrowUp' ? 1 : -1);
+    if (next >= this.history.length || (next < 0 && this.historyIndex < 0)) {
+      return { handled: false };
+    }
+    this.historyIndex = next;
+    const text = next < 0 ? '' : this.history[next]!;
+    this.text = text;
+    this.caret = text.length;
+    return { handled: true, edit: { text, caret: text.length } };
+  }
 
-    return filterAndRankSuggestions(this._allSuggestions, this._query, this._maxSuggestions);
+  /** Forgets the cached results (the workspace changed). */
+  invalidate(): void {
+    this.cache.clear();
+  }
+
+  dispose(): void {
+    this.close();
+    this.listeners.clear();
   }
 }
+
+/** A row's DOM id inside menu `menuId`, for `aria-activedescendant`. */
+export const completionOptionId = (menuId: string, index: number) => `${menuId}-option-${index}`;

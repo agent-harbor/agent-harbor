@@ -19,17 +19,13 @@
  * and the toggle's double click hides it completely.
  */
 
-import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 
 import type { SessionPriority } from '@agent-harbor/rest-client';
 
-import { TaskDetailsShell, TaskDetailsSidebarToggleButton } from '../task-details/TaskDetailsShell';
-import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
-import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
-
 import { StorybookProviders } from '../../stories/MockProviders';
+import { page as homePage } from '../../stories/pages/home-page';
 import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { WorkspaceSidebar } from './WorkspaceSidebar';
 import { createWorkspaceSidebarVM, type SidebarSelection } from './workspace-sidebar-vm';
@@ -46,14 +42,14 @@ type Story = StoryObj<typeof meta>;
 
 /**
  * The one stand-in setup: the sidebar over the stand-in services, `width` px
- * wide (as a page's column), or in the pages' resizable shell (`'shell'`),
- * widened from the start when `expanded`.
+ * wide (as a page's column), widened from the start when `expanded`. In a
+ * page's resizable shell, the sidebar is the home page's (`homePage`).
  */
 function sidebar(
   selection: SidebarSelection,
   options: {
     tree?: WorkspaceTreeApi;
-    width?: number | 'shell';
+    width?: number;
     expanded?: boolean;
     /** The inbox's effective priority of waiting sessions (orders Active branches). */
     inboxPriorities?: Record<string, SessionPriority>;
@@ -65,9 +61,7 @@ function sidebar(
     now?: number;
   } = {},
 ) {
-  const [expanded, setExpanded] = createSignal<'left' | 'right' | null>(
-    options.expanded ? 'left' : null,
-  );
+  const expanded = () => (options.expanded ? 'left' : null);
   const vm = createWorkspaceSidebarVM(
     createStandInWorkspaceSidebarServices({
       ...(options.tree ? { tree: options.tree } : {}),
@@ -81,50 +75,15 @@ function sidebar(
     },
   );
   if (options.historyOpen) vm.toggleHistory();
-  const [visible, setVisible] = createSignal(true);
   const width = options.width ?? 288;
   return (
     <StorybookProviders>
-      {width === 'shell' ? (
-        <div class="flex h-screen flex-col">
-          <PageTopBar
-            testId="story-top-bar"
-            left={
-              <TaskDetailsSidebarToggleButton
-                side="left"
-                label="Toggle the conversations and branches sidebar"
-                active={visible()}
-                onClick={() => setVisible(v => !v)}
-                maximized={expanded() === 'left'}
-                onMaximizedChange={maximized => setExpanded(maximized ? 'left' : null)}
-              />
-            }
-          />
-          <TaskDetailsShell
-            class="min-h-0 flex-1"
-            layout={
-              new TaskDetailsLayoutVM({
-                initialTaskListVisible: visible(),
-                initialFilesVisible: false,
-              })
-            }
-            taskListAlwaysVisible
-            resizable
-            expanded={expanded()}
-            onExpandedChange={setExpanded}
-            taskList={<WorkspaceSidebar vm={vm} />}
-            center={<div class="p-6 text-xs text-muted">The page's centre column.</div>}
-            files={<div />}
-          />
-        </div>
-      ) : (
-        <div
-          class="@container flex h-screen flex-col border-r border-bdr-subtle bg-surface-overlay"
-          style={{ width: `${width}px` }}
-        >
-          <WorkspaceSidebar vm={vm} />
-        </div>
-      )}
+      <div
+        class="@container flex h-screen flex-col border-r border-bdr-subtle bg-surface-overlay"
+        style={{ width: `${width}px` }}
+      >
+        <WorkspaceSidebar vm={vm} />
+      </div>
     </StorybookProviders>
   );
 }
@@ -228,13 +187,12 @@ export const Width1280: Story = {
  * reflow into cards), double-click the edge, or double-click the top bar's toggle.
  */
 export const InPage: Story = {
-  render: () => sidebar({ kind: 'conversation', id: 'conv-areq-ledger' }, { width: 'shell' }),
+  render: () => homePage({ conversationId: 'conv-areq-ledger' }),
 };
 
 /** Maximized in place (Escape, or the toggle's double click, restores it). */
 export const FullScreen: Story = {
-  render: () =>
-    sidebar({ kind: 'conversation', id: 'conv-areq-ledger' }, { width: 'shell', expanded: true }),
+  render: () => homePage({ conversationId: 'conv-areq-ledger', expanded: 'left' }),
 };
 
 /** A row's progress pie pressed: the progress popup (milestones) opens beside it. */

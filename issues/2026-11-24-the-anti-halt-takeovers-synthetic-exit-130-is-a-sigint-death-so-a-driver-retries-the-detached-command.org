@@ -1,0 +1,197 @@
+#+TITLE: The anti-halt takeover returns synthetic exit =130=, which is what a Ctrl-C death produces, so a driver reads a detached command as interrupted and re-runs it: three pre-push gates of one =git push= ran at once
+
+* Issue
+  :PROPERTIES:
+  :status: fixed on branch halt-discovery (see Fix)
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor @ =263f9bd0f8= (origin/agents); reported by the operator from agent-upgrades, seen on nixos-ci-bare-001 and xps-nixos
+  :area: crates/ah-background-proc/src/block.rs (=SYNTHETIC_EXIT_CODE=, =AntiHaltBlock::render=), crates/ah-command-relay/src/relay.rs (=release=), specs/Agent-Anti-Halting.md (§ "Interactive Process Background Management")
+  :END:
+
+* Observed
+
+  Operator report, 2026-11-24. On nixos-ci-bare-001 and xps-nixos a long
+  =git push= pre-push gate was classified as a stall and taken over by
+  =auto_background=. The driver waiting on that command saw exit =130=, took
+  it for a failure, and retried the push -- so **three gates of the same push
+  ran concurrently**.
+
+  The takeover's synthetic status is =128 + SIGINT=:
+
+  #+begin_example
+  crates/ah-background-proc/src/block.rs:61
+  pub const SYNTHETIC_EXIT_CODE: i32 = 130;
+  #+end_example
+
+  It is carried as data from the monitor to the agent's direct child --
+  =relay_takeover.rs:114= returns =(block.render(), SYNTHETIC_EXIT_CODE)=, the
+  keeper forwards it as =RecorderMessage::Commit { block, exit_code }=, and the
+  relay ends with =libc::_exit(exit_code)= (=relay.rs:613=) -- so whatever a
+  caller reads, it reads 130.
+
+  Both of the block's own statements about the outcome are compatible with
+  failure and neither says the command is still running:
+
+  #+begin_example
+  crates/ah-background-proc/src/block.rs:105
+  [AH-ANTI-HALT] Process moved to background
+
+  crates/ah-background-proc/src/block.rs:180
+  Exit code: 130 (synthetic - process backgrounded)
+  #+end_example
+
+  Nothing in the block tells a reader not to re-run the command.
+
+* Expected
+
+  A detach must be distinguishable from a failure by **every** reader of the
+  command's result, because there are three and they read different things:
+
+  1. **A shell driver or wrapper reads the numeric status.** =130= is the
+     canonical "interrupted by Ctrl-C" -- =128 + SIGINT= -- and an interrupted
+     command is the textbook retryable outcome. A driver that retries an
+     interrupt retries this, which is what happened.
+
+     The spec's own transport contract makes this sharper. Requirement 1 of §
+     "What each harness waits for" (=specs/Agent-Anti-Halting.md:1664=) is:
+
+     #+begin_quote
+     *The agent's direct child must exit normally with status 130*, and must
+     not die by a signal: a signal death is reported differently by every
+     harness [...] and leaves opencode waiting for its timeout.
+     #+end_quote
+
+     The relay honours that -- it exits normally -- but the value it exits
+     *with* is exactly the value a =SIGINT= death produces. The contract's one
+     guarantee is therefore invisible in the number that carries it: a reader
+     cannot tell the relay's deliberate, normal exit from the uncaught Ctrl-C
+     the contract promises it is not.
+
+  2. **A model reads the block's text.** Requirement 4 of the same section
+     (=:1679=) already states that this is all it can rely on:
+
+     #+begin_quote
+     *No harness special-cases 130*, and opencode shows its model no exit code
+     at all, so the block's text has to carry the whole message.
+     #+end_quote
+
+     So the text must say, in its own words, that the command is still
+     running, that this is not a failure, and that re-running it is wrong.
+     Today it says "moved to background", which a model can read as "stopped
+     and set aside", and the exit line calls 130 "synthetic" without saying
+     synthetic *of what*.
+
+  3. **The harness renders the number as text** (=Exit code 130=,
+     =Process exited with code 130=, =Exit Code: 130=,
+     =Command exited with code 130=; opencode, nothing), so the number is
+     also part of what the model sees, in four of the five.
+
+  Not acceptable: **exit 0**. The command has not finished. A zero would make
+  every =&&= chain proceed as though the gate had passed and would tell a
+  harness the work is done, which is a worse lie than the present one.
+
+* Evidence
+
+  - =crates/ah-background-proc/src/block.rs=: =SYNTHETIC_EXIT_CODE= (line 61),
+    the banner (line 105), the exit line (line 180), and the module docs
+    (lines 14, 56-61) which already record that no harness special-cases the
+    value.
+  - =crates/ah-agents/src/command_trace_bridge/relay_takeover.rs:114=:
+    =Ok(((), block.render(), SYNTHETIC_EXIT_CODE))= -- the code enters the
+    transport here.
+  - =crates/ah-command-relay/src/protocol.rs:117,180= (=Commit= and =Release=
+    both carry =exit_code=) and =crates/ah-command-relay/src/relay.rs:590,613=
+    (=release= ends in =libc::_exit(exit_code)=): the status is data all the
+    way to the exit, so one constant decides it.
+  - The harness table and its five requirements:
+    =specs/Agent-Anti-Halting.md:1652-1684=.
+  - The relay already uses the shell's own conventional codes for its own
+    failures -- =126= for "cannot execute" and =127= for "not found"
+    (=relay.rs:98,397=) -- so the free band for an Agent Harbor status is
+    whatever those and the signal encodings leave.
+
+* Suggested direction
+
+  1. Give the detach a dedicated, non-zero status outside every band a reader
+     already has a meaning for: not =0=; not =1=/=2= (generic failure); not
+     =64=-=78= (BSD =sysexits.h=, where =75= =EX_TEMPFAIL= *invites* a retry);
+     not =123=-=127= (=xargs=, =git bisect=, =timeout=, and the shell's
+     "cannot execute"/"not found"); not =128+N= (a signal death, the band
+     =130= is in). That leaves =79=-=122=.
+  2. Rewrite the block's status so it cannot be read as a failure by a model
+     that sees no number at all: say *detached, still running*, name the id
+     and the pid, say *do not re-run*, and name =ah agent list-background= and
+     =ah agent pty-snapshot <id>= as what to do instead. Put it high in the
+     block -- a reader that sees only the first lines must get the whole
+     message -- and repeat it on the exit line, which is the last thing a
+     renderer that truncates the middle keeps.
+  3. Keep the wording clear of the two harnesses' denial keyword lists (§
+     "Wording constraints"): Codex's =SANDBOX_DENIED_KEYWORDS= and Gemini
+     CLI's file/network denial lists. "detached", "still running", "not a
+     failure" and "do not re-run" are in neither.
+  4. Write the contract into the spec rather than only into the code, since
+     the number is load-bearing for callers outside this repo (a gate driver
+     is not an agent harness).
+
+* Fix
+
+  Specified in =specs/Agent-Anti-Halting.md= § "The detach exit code" (new) and
+  implemented on the branch =halt-discovery=.
+
+  - *The status is 119.* Non-zero, because the command has not finished;
+    outside the signal band, so it can no longer be read as a Ctrl-C; and
+    outside =1=/=2=, =64=-=78= and =123=-=127=, the bands a caller already
+    reads a meaning into. =ah_background_proc::SYNTHETIC_EXIT_CODE= is the one
+    place that decides it -- the relay carries it as data all the way to
+    =libc::_exit= -- so moving it took one constant.
+  - *The block says in words what the number cannot*, three times over,
+    because four harnesses render a status as text and opencode renders none:
+
+    #+begin_example
+    [AH-ANTI-HALT] Command detached - still running, not a failure
+    ...
+    STATUS: detached, still running as cmd-456 (pid 12345); do not re-run it
+    ...
+    Exit code: 119 (detached - still running, not a failure; do not re-run)
+    #+end_example
+
+    The repetition is deliberate: a renderer that keeps only the head of a long
+    result, or only its tail, still delivers the whole message. The body
+    paragraph also says the command is still running, that nothing interrupted
+    it and nothing failed, and that re-running it starts a second copy beside
+    the one still running.
+
+  Tests:
+
+  - =the_detach_exit_code_is_neither_success_nor_a_recognised_failure=
+    (=ah-background-proc=) asserts the *bands*, not the value, so a future move
+    that lands back in the signal band fails.
+  - =head_status_and_tail_each_say_the_command_is_still_running= asserts each of
+    the three places on its own.
+  - =avoids_sandbox_denial_keywords= already bounded the wording and passes
+    unchanged with the new text.
+  - =test_parse_the_current_detached_feedback= (=llm-api-proxy=) pins the
+    proxy's block parser to what the renderer emits. Its =is_backgrounded=
+    rested on the words "backgrounded" and "moved to background", and the new
+    banner contains neither (the paragraph says "moved to *the* background"), so
+    the detection gained "Command detached". Found by looking for consumers of
+    the banner text, not by a failing test.
+
+  Deliberately left alone: the recorded v1 fixtures that still carry the old
+  banner with its "- waiting for input" suffix
+  (=tests/scenarios/stuck-commands/*.yaml=, =tests/anti-halting-v1-acceptance=,
+  =llm-api-proxy='s own v1 sample, and the OpenAI-format sample in
+  =codex_stuck_commands.rs=). They are simulations of the v1 block, already
+  unlike anything the renderer emits, and they are inputs to a replay rather
+  than assertions on the renderer.
+
+* Related
+
+  - =specs/Agent-Anti-Halting.md= § "Interactive Process Background
+    Management" specifies the block and the exit code; § "Wording constraints"
+    bounds the text.
+  - =specs/3rd-Party-Agents/Claude-Code.md:726= and
+    =specs/Live-Upgrades.md:1089= record a *verified observation* of this
+    mechanism at exit 130 (Claude Code reporting an auto-backgrounded task as
+    ended while the keeper kept the process running for 8 minutes). Those are
+    dated records of what was seen, not statements of the intended contract.

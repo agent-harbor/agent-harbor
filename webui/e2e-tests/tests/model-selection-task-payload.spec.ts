@@ -112,7 +112,7 @@ test.describe('Model selection task payload', () => {
       updatedAt: expect.any(String),
     });
 
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 15_000,
     });
@@ -408,7 +408,7 @@ test.describe('Draft prompt post-create refresh', () => {
       rejectRefreshCompleted = reject;
     });
 
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 15_000,
     });

@@ -23,11 +23,14 @@
  *                       (dark,light) or `all` (every theme)
  *   --wait-for <css>    Also wait for this selector to be visible before each shot
  *   --max-png-kb <n>    PNGs above this also get a JPEG review copy (default 400)
- *   --window-controls <none|macos>
- *                       Render with the Storybook `windowControls` global: `macos`
- *                       draws the macOS app's traffic lights over full-page stories
- *                       with the production safe area applied (WUI-SH-9). Its
- *                       screenshots end in -wc-macos; the manifest records it.
+ *   --window-controls <none|macos|windows|linux-right|linux-left>
+ *                       Render with the Storybook `windowControls` global: draws
+ *                       the desktop app's OS window controls (the macOS traffic
+ *                       lights, the Windows buttons, Electron's Linux buttons at
+ *                       the right or the left) over full-page stories with the
+ *                       production safe area applied from a simulated overlay
+ *                       (WUI-SH-9). Screenshots end in -wc-<value>; the manifest
+ *                       records it.
  *   --no-reuse          Re-shoot everything. By default a (story, size, theme,
  *                       window controls) already captured in this round, by this
  *                       run or an earlier one (manifest.json), is not shot again:
@@ -142,7 +145,7 @@ interface Options {
   themes: string[];
   waitFor?: string;
   maxPngKb: number;
-  /** The `windowControls` Storybook global (`none` | `macos`); unset leaves Storybook's default. */
+  /** The `windowControls` Storybook global (WINDOW_CONTROLS); unset leaves Storybook's default. */
   windowControls?: string;
   reuse: boolean;
   /** `--chunk i/n`: the 1-based slice index and the slice count. */
@@ -150,7 +153,7 @@ interface Options {
 }
 
 /** The values of the Storybook `windowControls` global (.storybook/window-controls.tsx). */
-const WINDOW_CONTROLS = ['none', 'macos'];
+const WINDOW_CONTROLS = ['none', 'macos', 'windows', 'linux-right', 'linux-left'];
 
 /** One screenshot to take. */
 interface Shot {

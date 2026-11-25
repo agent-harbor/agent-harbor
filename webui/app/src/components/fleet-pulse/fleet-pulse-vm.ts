@@ -29,8 +29,15 @@ import {
   type BurnGrade,
   type BurnPosition,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/burn-grade';
+import { formatExecutorCount } from '@agent-harbor/webui-shared/viewmodel/executor-summary-vm';
+import {
+  fleetCpuSummary,
+  type ExecutorCpu,
+  type FleetCpuSummary,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 import {
   LOADING,
+  fmtDuration,
   RANGE_MS,
   balanceHeadline,
   poolAny,
@@ -42,7 +49,9 @@ import {
   type ExecutorCpuSeries,
   type Factor,
   type Feed,
+  type OperatorHistory,
   type RemedySummary,
+  type ResponseTimes,
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
@@ -101,6 +110,22 @@ export interface FleetPulseVM {
   remedies: Accessor<Feed<RemedySummary[]>>;
   accounts: Accessor<Feed<AccountsSummary>>;
   waitingOnYou: Accessor<number | null>;
+  /** Sessions waiting for input over the strip's hour (recorded with the frames). */
+  waitingSeries: Accessor<SeriesPoint[]>;
+  /** How long the longest-waiting session has waited (s), `null` with none. */
+  oldestWaitSeconds: Accessor<number | null>;
+  /** How quickly the operator answers (G6). */
+  responseTimes: Accessor<Feed<ResponseTimes>>;
+  /** The response stat: the duration ("4m"), whether it is the median answer or the oldest wait now, and words. */
+  responseStat: Accessor<{ text: string; kind: 'median' | 'oldest'; detail: string } | null>;
+  /** Each executor's latest CPU sample (G4). */
+  executorCpu: Accessor<Feed<ExecutorCpu[]>>;
+  /** Executors available and in all (the executor summary), else from the CPU samples; `null` unknown. */
+  executorCounts: Accessor<{ online: number; total: number } | null>;
+  /** "4/6 executors", the label above the CPU profile; `null` unknown. */
+  executorLabel: Accessor<string | null>;
+  /** The fleet's CPU numbers, `null` until the CPU samples are ready. */
+  cpu: Accessor<FleetCpuSummary | null>;
 
   // The dialog.
   isOpen: Accessor<boolean>;
@@ -113,6 +138,8 @@ export interface FleetPulseVM {
   history: Accessor<Feed<BalanceHistory>>;
   executorHistory: Accessor<Feed<ExecutorCpuSeries[]>>;
   accountHistory: Accessor<Feed<AccountUsageSeries[]>>;
+  /** The operator response latency and who answered over the range (G7). */
+  operatorHistory: Accessor<Feed<OperatorHistory>>;
   /** The drill-down's span for the range, ending now. */
   rangeSpan: Accessor<{ from: number; to: number }>;
   /** Runs a remedy's action: its page, or the inbox for an inline one. */
@@ -140,23 +167,46 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const [balance, setBalance] = createSignal<Feed<BalanceSnapshot>>(LOADING);
   const [remedies, setRemedies] = createSignal<Feed<RemedySummary[]>>(LOADING);
   const [accounts, setAccounts] = createSignal<Feed<AccountsSummary>>(LOADING);
+  const [responseTimes, setResponseTimes] = createSignal<Feed<ResponseTimes>>(LOADING);
+  const [executorCpu, setExecutorCpu] = createSignal<Feed<ExecutorCpu[]>>(LOADING);
+  const [executorCount, setExecutorCount] =
+    createSignal<Feed<{ available: number; total: number }>>(LOADING);
   const [isOpen, setOpen] = createSignal(false);
   const [view, setView] = createSignal<DialogView>('overview');
   const [range, setRangeSignal] = createSignal<SummaryRange>('24h');
   const [history, setHistory] = createSignal<Feed<BalanceHistory>>(LOADING);
   const [executorHistory, setExecutorHistory] = createSignal<Feed<ExecutorCpuSeries[]>>(LOADING);
   const [accountHistory, setAccountHistory] = createSignal<Feed<AccountUsageSeries[]>>(LOADING);
+  const [operatorHistory, setOperatorHistory] = createSignal<Feed<OperatorHistory>>(LOADING);
+
+  // Updates in real time (Fleet-Summary.md § Updates in real time): every
+  // frame is recorded, but the page is redrawn only while it is visible; a
+  // hidden tab keeps recording and redraws once when it shows again.
+  const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  let pending: { frame: ActivityFrame; at: number } | null = null;
+  const publish = (frame: ActivityFrame, at: number) => {
+    pending = null;
+    batch(() => {
+      setLatest(frame);
+      setActivityState('live');
+      setClock(at);
+      setVersion(v => v + 1);
+    });
+  };
+  if (typeof document !== 'undefined') {
+    const onVisibility = () => {
+      if (!hidden() && pending) publish(pending.frame, pending.at);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    onCleanup(() => document.removeEventListener('visibilitychange', onVisibility));
+  }
 
   const unsubscribe = services.subscribeActivity({
     frame(frame) {
       const at = now();
-      buffer.push(frame, at);
-      batch(() => {
-        setLatest(frame);
-        setActivityState('live');
-        setClock(at);
-        setVersion(v => v + 1);
-      });
+      buffer.push(frame, at, services.waiting()?.sessions ?? null);
+      if (hidden()) pending = { frame, at };
+      else publish(frame, at);
     },
     unavailable() {
       setActivityState('unavailable');
@@ -274,9 +324,51 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     parts.push(`${formatRate(f.tokensPerSec)} tok/s`);
     const b = burn();
     if (b?.percent != null) parts.push(`${b.percent}% of target`);
+    const w = services.waiting();
+    if (w && w.sessions > 0) parts.push(`${w.sessions} waiting on you`);
     let line = parts.join(' · ');
     if (f.degraded) line += ' · this machine only (fleet reporting unavailable)';
     return line;
+  });
+
+  const waitingSeries = createMemo(() => sampleSeries(samples(), 'waiting'));
+  const oldestWaitSeconds = createMemo(() => {
+    const w = services.waiting();
+    return w && w.oldestEnteredAt !== null
+      ? Math.max(0, (clock() - w.oldestEnteredAt) / 1000)
+      : null;
+  });
+  const responseStat = createMemo(() => {
+    const t = responseTimes();
+    if (t.state === 'ready' && t.value.median_seconds !== null) {
+      const text = fmtDuration(t.value.median_seconds);
+      return {
+        text,
+        kind: 'median' as const,
+        detail: `you answer in ${text} (median of ${t.value.count} in ${Math.round(t.value.window_seconds / 3600)} h)`,
+      };
+    }
+    const oldest = oldestWaitSeconds();
+    if (oldest !== null) {
+      const text = fmtDuration(oldest);
+      return { text, kind: 'oldest' as const, detail: `the longest has waited ${text}` };
+    }
+    return null;
+  });
+  const cpu = createMemo(() => {
+    const c = executorCpu();
+    return c.state === 'ready' ? fleetCpuSummary(c.value) : null;
+  });
+
+  const executorCounts = createMemo(() => {
+    const n = executorCount();
+    if (n.state === 'ready') return { online: n.value.available, total: n.value.total };
+    const c = cpu();
+    return c ? { online: c.online, total: c.online + c.offline } : null;
+  });
+  const executorLabel = createMemo(() => {
+    const n = executorCounts();
+    return n ? formatExecutorCount(n.online, n.total) : null;
   });
 
   const stripLabel = createMemo(() => {
@@ -286,30 +378,51 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     if (!f)
       parts.push(state === 'unavailable' ? 'fleet activity unavailable' : 'fleet activity loading');
     else {
-      parts.push(`${f.activeAgents} active session${f.activeAgents === 1 ? '' : 's'}`);
+      parts.push(`${f.activeAgents} working session${f.activeAgents === 1 ? '' : 's'}`);
+      const w = services.waiting();
+      if (w) parts.push(`${w.sessions} waiting for your input`);
+      const r = responseStat();
+      if (r) parts.push(r.detail);
       const b = burn();
       if (b) parts.push(`burning ${b.rateText} tokens per second, ${b.detail}`);
       if (state === 'disconnected') parts.push('feed reconnecting');
     }
-    const h = headline();
+    const count = executorLabel();
+    if (count) parts.push(count);
+    const c = cpu();
     parts.push(
-      h ?? (balance().state === 'unavailable' ? 'balance not reported' : 'balance loading'),
+      c
+        ? `fleet CPU ${Math.round(c.meanUtil * 100)}% on ${c.online} machine${c.online === 1 ? '' : 's'}${
+            c.overloaded > 0 ? `, ${c.overloaded} overloaded` : ''
+          }${c.underused > 0 ? `, ${c.underused} under-used` : ''}`
+        : executorCpu().state === 'loading'
+          ? 'fleet CPU loading'
+          : 'fleet CPU not reported',
     );
     return `Fleet: ${parts.join('; ')}. Open the fleet overview`;
   });
 
   const readBalance = async () => {
-    const [b, r] = await Promise.all([
-      services.balance().catch(e => ({ state: 'error', message: String(e) }) as const),
-      services.remedies().catch(e => ({ state: 'error', message: String(e) }) as const),
+    const fail = (e: unknown) => ({ state: 'error', message: String(e) }) as const;
+    const [b, r, c, t, n] = await Promise.all([
+      services.balance().catch(fail),
+      services.remedies().catch(fail),
+      services.executorCpu().catch(fail),
+      services.responseTimes().catch(fail),
+      services.executorCount().catch(fail),
     ]);
+    setExecutorCount(prev => (n.state === 'error' && prev.state === 'ready' ? prev : n));
     // A failed re-read keeps the last good value (TDP-AREQ12's rule).
     setBalance(prev => (b.state === 'error' && prev.state === 'ready' ? prev : b));
     setRemedies(prev => (r.state === 'error' && prev.state === 'ready' ? prev : r));
+    setExecutorCpu(prev => (c.state === 'error' && prev.state === 'ready' ? prev : c));
+    setResponseTimes(prev => (t.state === 'error' && prev.state === 'ready' ? prev : t));
   };
   void readBalance();
   if (services.pollMs > 0) {
     const timer = setInterval(() => {
+      // Nothing is re-read for a hidden page.
+      if (hidden()) return;
       setClock(now());
       void readBalance();
     }, services.pollMs);
@@ -329,6 +442,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
       setHistory(LOADING);
       setExecutorHistory(LOADING);
       setAccountHistory(LOADING);
+      setOperatorHistory(LOADING);
     });
     const guard =
       <T>(set: (f: Feed<T>) => void) =>
@@ -339,6 +453,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     void services.balanceHistory(r).catch(fail).then(guard(setHistory));
     void services.executorHistory(r).catch(fail).then(guard(setExecutorHistory));
     void services.accountHistory(r).catch(fail).then(guard(setAccountHistory));
+    void services.operatorHistory(r).catch(fail).then(guard(setOperatorHistory));
   };
 
   return {
@@ -363,7 +478,15 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     stripLabel,
     remedies,
     accounts,
-    waitingOnYou: () => services.waitingOnYou(),
+    waitingOnYou: () => services.waiting()?.sessions ?? null,
+    waitingSeries,
+    oldestWaitSeconds,
+    responseTimes,
+    responseStat,
+    executorCpu,
+    executorCounts,
+    executorLabel,
+    cpu,
     isOpen,
     open(next: DialogView = 'overview') {
       batch(() => {
@@ -395,6 +518,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     history,
     executorHistory,
     accountHistory,
+    operatorHistory,
     rangeSpan,
     runRemedy(remedy) {
       setOpen(false);

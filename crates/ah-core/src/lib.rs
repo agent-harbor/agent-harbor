@@ -61,6 +61,7 @@ pub mod resident;
 pub mod rest_task_manager;
 pub mod server_lifecycle;
 pub mod session;
+pub mod session_control;
 pub mod session_forker;
 pub mod session_workspace_cleanup;
 pub mod structured_prompt;

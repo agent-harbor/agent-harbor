@@ -1628,6 +1628,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `process::exit`, which runs no destructor, so the file gets their last
     // records.
     let logging_guard = init_logging(&cli);
+    // SDS3: this proxy runs outside an agent's sandbox and opens the daemon's
+    // `daemon.sqlite` (limit observations, the account ledger, the session
+    // queue). The `ah_local_db` openers load the daemon key themselves when
+    // the file is encrypted (an existing key only: this binary does not read
+    // `[history] key-storage`); the notification store's own pool is keyed
+    // the same way through its connect hook.
+    ah_notification_routing::store::install_sqlite_connect_hook(
+        ah_local_db::daemon_db_key::key_sqlite_connect_options_or_log,
+    );
 
     match cli.command {
         Commands::Proxy {
@@ -4367,6 +4376,10 @@ async fn run_raw_tls_mitm_launch(
         // Account Limits AL22: so is the breakage outbox token.
         .env_remove(llm_api_proxy::breakage_outbox::BREAKAGE_OUTBOX_URL_ENV)
         .env_remove(llm_api_proxy::breakage_outbox::BREAKAGE_OUTBOX_TOKEN_ENV);
+    // The telemetry vendors' credentials are this wrapper's, whose exporter has
+    // read them, and the agent exports nothing: it inherits none of them
+    // (specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle").
+    llm_api_proxy::otel::withhold_telemetry_credentials_from_the_agent(child.as_std_mut());
     // An Agent Harbor launcher started this process to run the agent (it
     // marked it, `ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`): the agent
     // this starts is marked as started by this process, the agent's actual

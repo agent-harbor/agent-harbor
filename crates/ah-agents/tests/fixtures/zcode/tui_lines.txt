@@ -1,0 +1,42 @@
+# ZCode 0.18.0 TUI (tag v4.0.0), 160x60 tmux pane, TERM=xterm-256color, --mode yolo,
+# captured 2026-11-24 against a scripted Anthropic Messages responder (Bash, Read, Edit,
+# a Read of a missing file, then a markdown reply). Trailing blanks trimmed, the
+# working directory shortened to /workspace. The right-hand 42 columns are the sidebar.
+# Transient lines seen mid-turn: `   Tool Bash running`, `  ⠙ esc to interrupt`.
+
+                                                                                                                       ZCode 0.18.0
+
+   tidy notes.txt                                                                                                      Status
+                                                                                                                       Model request failed: Model request f...
+                                                                                                                       Last      model network status
+                                                                                                                       File does not exist. Note: your curre...
+   Tool Bash completed
+     command: ls -la                                                                                                   ▼ Subagents (0)
+                                                                                                                       No subagents yet.
+
+   Read notes.txt                                                                                                      ▼ MCP
+                                                                                                                       Servers   6/6 connected
+                                                                                                                       connected    node_repl stdio 1 tool
+   Edit notes.txt                                                                                                      connected    plugin:doc... stdio 15 t...
+        1 - The code word is marigold.                                                                                 connected    plugin:pdf... stdio 15 t...
+        1 + The code word is tulip.                                                                                    connected    plugin:pre... stdio 15 t...
+                                                                                                                       connected    plugin:spr... stdio 15 t...
+                                                                                                                       +1 more
+   Read missing.txt
+   File does not exist. Note: your current working directory is /workspace.                                            ▼ Modified Files
+                                                                                                                       notes.txt                      +1     -1
+
+   I listed the workspace, read notes.txt and changed its code word.                                                   ▼ Todos
+                                                                                                                       Progress  0/0
+   - The word was marigold.                                                                                            No todos yet.
+   - It is now tulip.
+
+   The second file does not exist.
+
+ ╭─ Yolo ──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ Type a prompt                                                                                                   │
+ │                                                                                                                 │
+ │                                                                                                                 │
+ │ glm-5.3 agent-harbor | max                                                                                      │
+ ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+                                                                                                              6 (0%)   /workspace

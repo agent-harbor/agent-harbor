@@ -64,19 +64,20 @@ export const SESSION_CARD_FRAME =
 export const CARD_GRID = 'columns-[20rem] gap-2 *:mb-2 *:break-inside-avoid';
 
 /**
- * The frame's surface for a card in no particular state: the raised surface
- * inside a boundary of at least 3:1 in both themes (DASH-54/56/66).
+ * The one card surface (session, AREQ, settings, portal and admin cards): the
+ * raised fill inside the structural hairline (`border-bdr`, 1.2-1.7:1), not
+ * the control edge, so the bordered controls a card holds stay the only strong
+ * edges in it (Design-System.md, "Borders"; DASH-54/56/66).
  */
-export const SESSION_CARD_SURFACE = 'border-bdr-interactive bg-surface-elevated';
+export const SESSION_CARD_SURFACE = 'border-bdr bg-surface-elevated';
 
 /**
- * The selected card's cue, the selected sidebar row's (LSB-20): a 3 px brand
- * bar on the left edge over a faint brand tint, with the brand edge (DASH-24).
- * No ring: a ring is keyboard focus (`CARD_FOCUS`), so the two never look
- * alike.
+ * The selected card's cue, the selected sidebar row's (LSB-20): a brand tint
+ * with the brand edge (DASH-24), no left-edge bar (Design-System.md, "No
+ * left-edge accent bars"). No ring: a ring is keyboard focus (`CARD_FOCUS`),
+ * so the two never look alike.
  */
-export const SESSION_CARD_SELECTED =
-  'border-brand bg-brand/[0.06] shadow-[inset_3px_0_0_var(--brand-primary)]';
+export const SESSION_CARD_SELECTED = 'border-brand bg-brand/[0.06]';
 
 /** A card's keyboard focus: the 2 px brand ring, only on `:focus-visible`. */
 export const CARD_FOCUS =
@@ -85,11 +86,11 @@ export const CARD_FOCUS =
 /**
  * The frame's surface by what the person has to do about the card, shared
  * with the `TaskCard`, the draft card and the left sidebar's cards: selected
- * (`SESSION_CARD_SELECTED`), waiting on the person (an amber left accent),
- * failed (a red left accent), else `SESSION_CARD_SURFACE`. A waiting, paused
- * or done card keeps the neutral surface: its status pill and the "Needs
- * input" banner say so; a page-coloured card read as a hole, an amber-filled
- * one as an alert.
+ * (`SESSION_CARD_SELECTED`), else `SESSION_CARD_SURFACE`. A waiting, failed,
+ * paused or done card keeps the neutral surface: its status pill (and the
+ * "Needs input" banner of a waiting card) say so, never a left-edge bar
+ * (Design-System.md, "No left-edge accent bars"); a page-coloured card read
+ * as a hole, an amber-filled one as an alert.
  */
 export function sessionCardSurface(state: {
   selected?: boolean;
@@ -97,8 +98,6 @@ export function sessionCardSurface(state: {
   status?: string;
 }): string {
   if (state.selected) return SESSION_CARD_SELECTED;
-  if (state.waiting) return `${SESSION_CARD_SURFACE} border-l-2 border-l-status-waiting`;
-  if (state.status === 'failed') return `${SESSION_CARD_SURFACE} border-l-2 border-l-status-error`;
   return SESSION_CARD_SURFACE;
 }
 

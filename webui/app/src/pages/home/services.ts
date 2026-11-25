@@ -12,7 +12,16 @@
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
 import type { NavSection } from '../../lib/nav-registry';
+import type { ComposerAutocompleteService } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
+
+import type { CreateTaskRequest, FeedbackResponseItem } from '@agent-harbor/rest-client';
+import type {
+  LaunchCodingTaskSource,
+  LaunchFleetSource,
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
+import type { ValidateScheduleFn } from '@agent-harbor/webui-shared/viewmodel/scheduling-vm';
+import type { CreateScheduledTaskBody } from '@agent-harbor/webui-shared/viewmodel/scheduled-launch';
 
 import type { Conversation, ConversationSummary, Initiative, TreeSession, Turn } from './types';
 
@@ -42,6 +51,32 @@ export interface HomeApi {
   listInitiatives(): Promise<Initiative[]>;
   /** `GET /api/v1/sessions`, as tree nodes. */
   listSessions(): Promise<TreeSession[]>;
+  /**
+   * `GET /api/v1/manager/conversations/{id}/feedback?status=pending`: the open
+   * questions (feedback requests) of the conversation's forks, the strip at the
+   * top of the centre column (FB-8, HOME-21). A server without the route answers
+   * 404, which reads as {@link HomeQuestionsUnavailable}.
+   */
+  listConversationQuestions(id: string): Promise<FeedbackResponseItem[]>;
+  /** `POST /api/v1/tasks/{taskId}/feedback/{id}/respond`: a question's answer. */
+  answerQuestion(item: FeedbackResponseItem, response: unknown): Promise<void>;
+}
+
+/**
+ * The Advanced Launch dialog's coding task (WHOME-AREQ4) and its Account, Fleet
+ * and Scheduling sections (POP-29), over the real routes.
+ */
+export interface HomeLaunchServices {
+  /** The agents (type and the version a launch names) and repositories; undefined until read. */
+  catalog: () => { source: LaunchCodingTaskSource; versions: Record<string, string> } | undefined;
+  /** The connected servers (Self-Hosted-Fleet M14); undefined until read. */
+  fleet: () => LaunchFleetSource | undefined;
+  /** `POST /api/v1/tasks`. */
+  createTask: (request: CreateTaskRequest) => Promise<{ session_ids: string[] }>;
+  /** `POST /api/v1/scheduled-tasks/validate-schedule`, the Scheduling preview. */
+  validateSchedule: ValidateScheduleFn;
+  /** `POST /api/v1/scheduled-tasks`; resolves to the created task. */
+  createScheduledTask: (body: CreateScheduledTaskBody) => Promise<Record<string, unknown>>;
 }
 
 /** The changes sidebar's scope on this page (RS-AREQ10). */
@@ -61,6 +96,11 @@ export interface HomeServices {
   navigate: (path: string, state?: Record<string, unknown>) => void;
   /** How often the open conversation is re-read; 0 never (the sidebar polls on its own). */
   pollMs: number;
+  /**
+   * The composer's completion (WAC-AREQ6): production, the REST routes;
+   * stories, the stand-in. Absent: no completion.
+   */
+  autocomplete?: ComposerAutocompleteService;
   /** Models the Advanced Launch Task dialog offers. */
   models?: () => string[];
   /**
@@ -77,4 +117,6 @@ export interface HomeServices {
   menuSections?: () => NavSection[];
   /** The workspace switcher, the top bar's first crumb; absent: the default workspace alone. */
   workspaceSwitcher?: WorkspaceSwitcherServices;
+  /** A coding task's launch from the input (WHOME-AREQ4, POP-29); absent: not offered. */
+  launch?: HomeLaunchServices;
 }

@@ -606,7 +606,9 @@ pub enum ProcessEnvironmentPolicy {
     #[default]
     Inherit,
     /// Remove the supervisor environment immediately before `exec` and install
-    /// only `ProcessConfig::env` plus the sandbox identity marker.
+    /// only `ProcessConfig::env` plus the sandbox identity markers
+    /// (`container=agent-harbor-sandbox`, and the agent-sandbox marker
+    /// `ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV`).
     Clear,
 }
 
@@ -4402,6 +4404,10 @@ impl ProcessManager {
         if self.environment_policy == ProcessEnvironmentPolicy::Clear {
             // Keep the identity marker authoritative, matching exec_as_pid1().
             cmd.env("container", "agent-harbor-sandbox");
+            cmd.env(
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV,
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE,
+            );
         }
 
         let _child = cmd

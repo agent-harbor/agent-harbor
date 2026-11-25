@@ -522,16 +522,7 @@ impl FrameSink {
     fn write_all(&self, session_id: &str, records: Vec<Record>) -> (usize, Option<anyhow::Error>) {
         match self {
             Self::Live(registry) => registry.write_raw_records(session_id, records),
-            Self::Held(guard) => {
-                let mut written = 0;
-                for record in records {
-                    if let Err(error) = guard.write_raw_record(record) {
-                        return (written, Some(error));
-                    }
-                    written += 1;
-                }
-                (written, None)
-            }
+            Self::Held(guard) => guard.write_raw_records(records),
         }
     }
 }

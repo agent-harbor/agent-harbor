@@ -43,6 +43,13 @@
 //!   database) and relays its answer. It is the only way to see the bytes
 //!   the daemon sends and to make one delivery fail without breaking the
 //!   real server. The ledger write and the answers are the real route's.
+//!   Its delivery's routing (which servers hold the request's sessions) is
+//!   a closure that says the upload server holds every session: the
+//!   routing is the daemon's (`ah-server`'s `badge_delivery`, over the
+//!   upload records the daemon keeps), and
+//!   `ah-server/tests/badge_observations_reach_streamed_servers.rs` drives it
+//!   against real servers the daemon streamed to; this test is about the
+//!   bytes sent.
 //!
 //! The fetcher's Git runs with a private home and global configuration, so
 //! it reads none of the developer's. Each test's log is a file under its
@@ -309,6 +316,17 @@ impl World {
         service: &Arc<FetcherService>,
         delivery: &BadgeObservationDeliverySlot,
     ) -> PeriodicMergeDetector {
+        Self::detector_with(state, store, service, delivery, DetectorSettings::default())
+    }
+
+    /// [`Self::detector_over`] with `settings` (the `[badges]` keys).
+    fn detector_with(
+        state: &AppState,
+        store: &Arc<DatabaseSessionStore>,
+        service: &Arc<FetcherService>,
+        delivery: &BadgeObservationDeliverySlot,
+        settings: DetectorSettings,
+    ) -> PeriodicMergeDetector {
         let sessions: Arc<dyn SessionStore> = store.clone();
         PeriodicMergeDetector::new(
             Arc::clone(&state.db),
@@ -317,7 +335,7 @@ impl World {
             Arc::clone(service),
             DeploymentMode::SingleUser,
             delivery.clone(),
-            DetectorSettings::default(),
+            settings,
         )
     }
 
@@ -1487,7 +1505,16 @@ async fn periodic_detection_sends_only_blinded_fields() {
     let client =
         ah_rest_client::RestClient::from_url(&relay_base, ah_rest_client::AuthConfig::default())
             .expect("client");
-    w.delivery.install(Arc::new(RestObservationDelivery::new(client)));
+    // The routing stand-in (module documentation): the upload server holds
+    // every session.
+    w.delivery.install(
+        "remote-server",
+        Arc::new(RestObservationDelivery::new(
+            "remote-server",
+            client,
+            Arc::new(|_: &str| true),
+        )),
+    );
 
     let bare = w.forge("forge", FORGE_URL, "main");
     let checkout = w.clone_of(&bare, FORGE_URL, "checkout");
@@ -1635,4 +1662,88 @@ async fn periodic_detection_sends_only_blinded_fields() {
     }
     relay_serve.abort();
     upload_serve.abort();
+}
+
+/// The `[badges]` keys (D7) set the detector's lookback and cadence: with a
+/// 10-day lookback a request opened 20 days ago is not watched while one of
+/// an hour ago is (the default 90 days watches both); and a running
+/// detector folds a request a session opened after it started within its
+/// configured cadence, not the default minute.
+#[tokio::test(flavor = "multi_thread")]
+async fn periodic_detection_follows_the_configured_cadence_and_lookback() {
+    let w = World::new("periodic_detection_follows_the_configured_cadence_and_lookback").await;
+    let bare = w.forge("forge", FORGE_URL, "main");
+    let checkout = w.clone_of(&bare, FORGE_URL, "checkout");
+    let recent = w.branch(&checkout, "feature/81", "main", &[("r.rs", "fn r() {}\n")]);
+    let older = w.branch(&checkout, "feature/82", "main", &[("o.rs", "fn o() {}\n")]);
+    let later = w.branch(&checkout, "feature/83", "main", &[("l.rs", "fn l() {}\n")]);
+    for branch in ["feature/81", "feature/82", "feature/83"] {
+        w.git(&checkout, &["push", "-q", "origin", branch]);
+    }
+    let fingerprint = RepoFingerprints::of(&checkout, None).expect("fingerprints").repo;
+    let day = 24 * 60 * 60;
+    w.opened_at(&fingerprint, 81, &recent, None, unix_now() - 3_600).await;
+    w.opened_at(&fingerprint, 82, &older, None, unix_now() - 20 * day).await;
+    let remote = w.register(&checkout).await;
+    w.round(&remote).await;
+
+    // The lookback, through the same mapping the daemon's reader uses.
+    let lookback = DetectorSettings::default().with_badges_settings(
+        &ah_config_types::badges::BadgesSettings {
+            merge_detector_lookback: Some(Duration::from_secs(10 * day)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(lookback.max_age, Duration::from_secs(10 * day));
+    let short = World::detector_with(&w.state, &w.store, &w.service, &w.delivery, lookback);
+    let report = short.pass().await.expect("pass");
+    w.log.line(format!("short lookback pass: {report:?}"));
+    assert_eq!(
+        (report.candidates, report.watched),
+        (1, 1),
+        "only the request of the last 10 days; {}",
+        w.log.hint()
+    );
+    let report = w.pass().await;
+    assert_eq!(
+        (report.candidates, report.watched),
+        (2, 2),
+        "the default lookback watches both; {}",
+        w.log.hint()
+    );
+
+    // The cadence: a running detector with a short interval folds a request
+    // opened after its first pass without any fetcher event.
+    let cadence = DetectorSettings {
+        candidate_refresh: Duration::from_millis(300),
+        ..DetectorSettings::default()
+    };
+    let running = Arc::new(World::detector_with(
+        &w.state,
+        &w.store,
+        &w.service,
+        &w.delivery,
+        cadence,
+    ));
+    let task = Arc::clone(&running).spawn();
+    // The detector's first pass runs at once; the request below is opened
+    // after it (a pass over this database takes milliseconds), so only a
+    // later tick can fold it: within 10 s at the configured 300 ms, never at
+    // the default minute.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = w.retained(&remote).await;
+    w.opened_at(&fingerprint, 83, &later, None, unix_now() - 60).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut kept = before.0.clone();
+    while std::time::Instant::now() < deadline && !kept.contains(&later) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        kept = w.retained(&remote).await.0;
+    }
+    task.abort();
+    assert!(
+        kept.contains(&later),
+        "the request opened after the detector started is watched within its cadence \
+         (kept {kept:?}); {}",
+        w.log.hint()
+    );
 }

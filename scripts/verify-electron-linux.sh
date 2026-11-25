@@ -127,7 +127,8 @@ check_docker() {
 }
 
 # The guest half of the nFPM agent-harbor check, run as root in the container
-# with the package directory at /pkg: install agent-harbor with its two
+# with the package directory at /pkg and the packages named as arguments
+# (`guest <format> /pkg/<file>...`): install agent-harbor with its two
 # components (BPP-M2p: the one package that carries the app), then check the
 # desktop integration packaging/nfpm/scripts/postinstall.sh installs and start
 # the app under a headless sway. Recommends are off, and the desktop pieces the
@@ -139,20 +140,32 @@ check_docker() {
 NFPM_GUEST_SCRIPT='
 set -euo pipefail
 format="$1"
+shift
 fail() { echo "      FAILED: $*" >&2; exit 1; }
 
 echo "[1/5] Installing agent-harbor, agent-harbor-fs and agent-harbor-ai-tools..."
+# The host names each package, so nothing here depends on a glob: a /pkg the
+# container user cannot list would leave `/pkg/*.deb` literal, and apt reports
+# that only as "Unsupported file /pkg/*.deb given on commandline" (release dry
+# run 45414257822). Check every named file is readable here, and say why not.
+[ "$#" -eq 3 ] || fail "expected the three staged packages as arguments, got $#: $*"
+for pkg in "$@"; do
+  if [ ! -f "$pkg" ] || [ ! -r "$pkg" ]; then
+    ls -la /pkg >&2 || true
+    fail "${pkg} is not a file that uid $(id -u) can read in the container; the staged directory and packages must be readable by it"
+  fi
+done
 case "$format" in
 deb)
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends sway xdg-utils desktop-file-utils ca-certificates >/dev/null
-  apt-get install -y -qq --no-install-recommends /pkg/*.deb
+  apt-get install -y -qq --no-install-recommends "$@"
   owner="$(dpkg-query -S /usr/bin/agent-harbor-gui | cut -d: -f1)"
   ;;
 rpm)
   dnf install -y -q --setopt=install_weak_deps=False sway xdg-utils desktop-file-utils util-linux >/dev/null
-  dnf install -y -q --setopt=install_weak_deps=False /pkg/*.rpm
+  dnf install -y -q --setopt=install_weak_deps=False "$@"
   owner="$(rpm -qf --qf "%{NAME}" /usr/bin/agent-harbor-gui)"
   ;;
 esac
@@ -241,6 +254,23 @@ done
 echo "      The app runs from ${app}."
 '
 
+# The container paths of the packages staged in a directory, one per line, in
+# the order the directory lists them. The host can always list its own staging
+# directory, so the guest gets explicit file names instead of a glob.
+# $1: the staged directory, $2: deb or rpm.
+staged_container_packages() {
+  local dir="$1" format="$2" file count=0
+  for file in "${dir}"/*."${format}"; do
+    [[ -f "$file" ]] || continue
+    printf '/pkg/%s\n' "$(basename -- "$file")"
+    count=$((count + 1))
+  done
+  if [[ $count -eq 0 ]]; then
+    echo "Error: no .${format} package staged in ${dir}" >&2
+    return 1
+  fi
+}
+
 # Copy agent-harbor, agent-harbor-fs and agent-harbor-ai-tools of one format
 # from a directory into a new one (the container sees only these three).
 # $1: deb or rpm, $2: the package directory, or the agent-harbor package file
@@ -250,6 +280,15 @@ stage_nfpm_packages() {
   local -a found
   [[ -f "$source" ]] && source="$(dirname "$source")"
   dir="$(mktemp -d)"
+  # The packages are public build outputs, and the container that mounts this
+  # directory is not always the runner's own user: with a user-namespaced or
+  # rootless Docker its root maps to another uid. mktemp creates the directory
+  # 0700 and cp creates each copy with the source mode masked by the umask
+  # (0600 under a runner's umask 077), so that container sees nothing
+  # (release dry runs 45320467851 and 45414257822: apt answered "Unsupported
+  # file /pkg/*.deb given on commandline"). Make the directory and files
+  # readable; the guest also refuses a package it cannot read.
+  chmod 755 "$dir"
   for name in agent-harbor agent-harbor-fs agent-harbor-ai-tools; do
     found=()
     if [[ "$format" == deb ]]; then
@@ -263,13 +302,15 @@ stage_nfpm_packages() {
       return 1
     fi
     cp -- "${found[0]}" "${dir}/"
+    chmod 644 "${dir}/$(basename -- "${found[0]}")"
   done
   printf '%s\n' "$dir"
 }
 
 # The nFPM agent-harbor .deb in Ubuntu 24.04, or the .rpm in Fedora 40.
 test_nfpm_package() {
-  local format="$1" source="$2" image dir status=0
+  local format="$1" source="$2" image dir packages status=0
+  local -a container_packages
   case "$format" in
   deb) image=ubuntu:24.04 ;;
   rpm) image=fedora:40 ;;
@@ -277,6 +318,11 @@ test_nfpm_package() {
   dir="$(stage_nfpm_packages "$format" "$source")" || return 1
   echo "=== Verifying the nFPM agent-harbor .${format} in ${image} ==="
   ls -la "$dir"
+  if ! packages="$(staged_container_packages "$dir" "$format")"; then
+    rm -rf "${dir:?}"
+    return 1
+  fi
+  mapfile -t container_packages <<<"$packages"
   # seccomp=unconfined: Docker's default seccomp profile refuses unshare(2)
   # of a user namespace, and its root has no CAP_SYS_ADMIN, so neither of
   # Chromium's sandboxes can start (the setuid helper fails with "Failed to
@@ -291,7 +337,7 @@ test_nfpm_package() {
     --security-opt seccomp=unconfined --cap-add SYS_NICE \
     -v "${dir}:/pkg:ro" \
     -e SKIP_LAUNCH="${SKIP_LAUNCH}" \
-    "$image" bash -c "$NFPM_GUEST_SCRIPT" guest "$format" || status=$?
+    "$image" bash -c "$NFPM_GUEST_SCRIPT" guest "$format" "${container_packages[@]}" || status=$?
   rm -rf "${dir:?}"
   if [[ $status -ne 0 ]]; then
     echo "FAILED: the nFPM agent-harbor .${format} verification" >&2

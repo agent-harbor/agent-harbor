@@ -1104,10 +1104,10 @@ dependencies = [
 name = "ah-areq-ledger"
 version = "0.6.17"
 dependencies = [
+ "ah-domain-types",
  "ah-process-output",
  "ah-rest-api-contract",
  "chrono",
- "fs2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1475,6 +1475,7 @@ dependencies = [
  "ah-git-remote-identity",
  "ah-hang-diag",
  "ah-history-adapters",
+ "ah-hub-metrics",
  "ah-identity-provider",
  "ah-ipc",
  "ah-key-custody",
@@ -2899,6 +2900,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-hub-metrics"
+version = "0.6.17"
+dependencies = [
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ah-identifiers"
 version = "0.6.17"
 dependencies = [
@@ -3072,6 +3082,7 @@ dependencies = [
  "ah-domain-types",
  "ah-foreign-sqlite",
  "ah-llm-cost",
+ "ah-proc-contain",
  "ah-process-output",
  "ah-recorder",
  "ah-recovery-capability",
@@ -3113,6 +3124,7 @@ name = "ah-logging"
 version = "0.6.17"
 dependencies = [
  "ah-domain-types",
+ "ah-hub-metrics",
  "ah-process-output",
  "ah-rest-api-contract",
  "anyhow",
@@ -3501,6 +3513,7 @@ dependencies = [
  "ah-db-migrations",
  "ah-domain-types",
  "ah-hang-diag",
+ "ah-proc-contain",
  "ah-rest-api-contract",
  "anyhow",
  "async-trait",
@@ -3708,6 +3721,7 @@ dependencies = [
  "ah-process-output",
  "ci-skip-tracker",
  "libc",
+ "libtest-mimic",
  "nix 0.30.1",
  "serde",
  "serde_json",
@@ -3787,6 +3801,7 @@ name = "ah-proxy-ca-custody"
 version = "0.6.17"
 dependencies = [
  "ah-macos-keychain",
+ "ah-proc-contain",
  "ah-vault",
  "hex",
  "keyring-core",
@@ -3888,6 +3903,7 @@ name = "ah-remote-exec"
 version = "0.6.17"
 dependencies = [
  "ah-domain-types",
+ "ah-proc-contain",
  "ah-process-output",
  "anyhow",
  "async-trait",
@@ -4236,6 +4252,7 @@ dependencies = [
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-history-adapters",
+ "ah-hub-metrics",
  "ah-inbox",
  "ah-ipc",
  "ah-lib-loader",
@@ -4317,6 +4334,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac",
+ "http-body 1.0.1",
  "httpdate",
  "hyper 1.10.1",
  "iana-time-zone",
@@ -4668,6 +4686,7 @@ name = "ah-server"
 version = "0.6.17"
 dependencies = [
  "ah-activation-store",
+ "ah-badge-attribution",
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
@@ -4684,6 +4703,7 @@ dependencies = [
  "ah-process-output",
  "ah-recorder",
  "ah-recovery-capability",
+ "ah-repository-fetcher",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-server",
@@ -5142,6 +5162,7 @@ dependencies = [
 name = "ah-vault"
 version = "0.6.17"
 dependencies = [
+ "ah-proc-contain",
  "ah-process-output",
  "ah-vault-crypto",
  "apple-native-keyring-store",
@@ -7186,6 +7207,7 @@ dependencies = [
  "ah-credentials",
  "ah-foreign-helper",
  "ah-foreign-sqlite",
+ "ah-proc-contain",
  "ah-process-output",
  "cbc",
  "chrono",

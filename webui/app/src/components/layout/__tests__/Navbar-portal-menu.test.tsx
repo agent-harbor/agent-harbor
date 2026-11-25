@@ -12,8 +12,8 @@
  * capabilities from `GET /api/v1/platform/capabilities` as in the app; the
  * test answers that request (and `/api/v1/user/me` for the hosted mode) by
  * stubbing `fetch`, the only way to choose a deployment mode without a server.
- * `ExecutorSummary` is replaced by an empty element because it polls the
- * executors API, which has nothing to do with the menu. The capability sets
+ * The bar's executor button reads the stand-in executor-summary service. The
+ * capability sets
  * and the user are invented fixtures.
  */
 
@@ -27,10 +27,7 @@ import { PlatformProvider, type PlatformCapabilities } from '../../../contexts/P
 import { resetLoginRedirectLatch } from '../../../lib/auth-redirect';
 import { getAllPortalNavItems, getPortalNavSections } from '../../../lib/nav-registry';
 import { Navbar } from '../Navbar';
-
-vi.mock('../ExecutorSummary', () => ({
-  ExecutorSummary: () => <div data-testid="executor-summary" />,
-}));
+import { createStandInExecutorSummary } from '../../../stand-ins/executors';
 
 const LOCAL: PlatformCapabilities = {
   mode: 'local',
@@ -88,7 +85,7 @@ async function renderHome(capabilities: PlatformCapabilities) {
   history.set({ value: '/' });
   const Shell = (props: { marker: string }) => (
     <BreadcrumbProvider>
-      <Navbar />
+      <Navbar executors={createStandInExecutorSummary()} />
       <p data-testid="route-marker">{props.marker}</p>
     </BreadcrumbProvider>
   );
@@ -260,7 +257,7 @@ describe('Hamburger menu portal pages (AL47, TDP-AREQ6)', () => {
     history.set({ value: '/' });
     const Layout = (props: { children?: JSX.Element }) => (
       <BreadcrumbProvider>
-        <Navbar />
+        <Navbar executors={createStandInExecutorSummary()} />
         {props.children}
       </BreadcrumbProvider>
     );

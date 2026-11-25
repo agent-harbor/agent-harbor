@@ -2,74 +2,29 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Storybook stories for ExecutorSummary.
- *
- * Demonstrates the executor fleet status badge in various states:
- * empty, single OS, multi-OS, partial availability, all unavailable.
+ * Storybook stories for ExecutorSummary: the production badge over the
+ * stand-in executor-summary service (`stand-ins/executors.ts`) in various
+ * states (empty, single OS, multi-OS, partial availability, all
+ * unavailable), and its popup opened.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { For, Show } from 'solid-js';
+import { userEvent, within } from 'storybook/test';
 
 import type { ExecutorSummaryResponse } from '~/lib/api';
-import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
+import { createStandInExecutorSummary } from '~/stand-ins/executors';
+import { ExecutorSummary } from './ExecutorSummary';
 
-// =============================================================================
-// Standalone story component (does not call the real API)
-// =============================================================================
+/** The production badge over the stand-in executor-summary service answering `data`. */
+const ExecutorSummaryStory = (props: { data: ExecutorSummaryResponse }) => (
+  <ExecutorSummary read={createStandInExecutorSummary(props.data)} />
+);
 
-/**
- * A self-contained rendering of the ExecutorSummary badge + dropdown,
- * driven by a static data prop instead of a live API call.
- */
-const ExecutorSummaryStory = (props: { data: ExecutorSummaryResponse | null }) => {
-  const vm = () => new ExecutorSummaryVM(props.data);
-
-  return (
-    <div class="flex flex-col items-start gap-4">
-      {/* Badge */}
-      <div class="flex items-center gap-2 rounded-lg bg-surface-section px-3 py-1.5 font-mono text-sm">
-        <span class={`text-base ${vm().statusColor}`} aria-hidden="true">
-          {vm().isEmpty ? '\u25CB' : '\u25CF'}
-        </span>
-        <span class="text-primary">{vm().hasData ? vm().countText : 'Loading...'}</span>
-      </div>
-
-      {/* Dropdown (always visible in stories) */}
-      <div class="min-w-[200px] rounded-lg popup-surface p-3">
-        <h3 class="mb-2 font-mono text-xs font-semibold uppercase tracking-wider text-secondary">
-          Executor Fleet
-        </h3>
-
-        <Show
-          when={vm().hasData && !vm().isEmpty}
-          fallback={<p class="py-2 text-center font-mono text-sm text-muted">No executors</p>}
-        >
-          <div class="space-y-1.5">
-            <For each={vm().osBadges}>
-              {badge => (
-                <div class="flex items-center justify-between rounded px-2 py-1 hover:bg-surface-hover">
-                  <span class="font-mono text-sm text-primary">{badge.label}</span>
-                  <span class={`font-mono text-sm font-medium ${badge.color}`}>
-                    {badge.countText}
-                  </span>
-                </div>
-              )}
-            </For>
-
-            <div class="mt-2 border-t border-bdr pt-2">
-              <div class="flex items-center justify-between px-2">
-                <span class="font-mono text-sm font-semibold text-primary">Total</span>
-                <span class={`font-mono text-sm font-bold ${vm().statusColor}`}>
-                  {vm().countText}
-                </span>
-              </div>
-            </div>
-          </div>
-        </Show>
-      </div>
-    </div>
-  );
+/** Opens the fleet popup, as clicking the badge does. */
+const openPopup = async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+  const canvas = within(canvasElement);
+  await userEvent.click(await canvas.findByRole('button', { name: /Executor fleet: \d/ }));
+  await canvas.findByText('Executor Fleet');
 };
 
 // =============================================================================
@@ -86,7 +41,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="bg-surface-page p-8 rounded-xl">
+      <div class="bg-surface-page p-8 pb-64 pl-56 rounded-xl">
         <Story />
       </div>
     ),
@@ -179,3 +134,9 @@ export const AllUnavailable: Story = {
     },
   },
 };
+
+/** The multi-OS fleet with its popup open: a row per OS, then the total. */
+export const MultiOsOpen: Story = { ...MultiOs, play: openPopup };
+
+/** No executor available, popup open. */
+export const AllUnavailableOpen: Story = { ...AllUnavailable, play: openPopup };

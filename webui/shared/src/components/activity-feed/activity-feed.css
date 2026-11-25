@@ -763,11 +763,6 @@
 
 .af-strip[data-sub] {
   margin-left: 14px;
-  border-left-color: color-mix(in oklch, var(--author-subagent) 55%, transparent);
-}
-
-.af-strip[data-sub-call] {
-  border-left-color: color-mix(in oklch, var(--author-subagent) 70%, transparent);
 }
 
 /* A line row: a 24 px header, then what it shows. */
@@ -1422,12 +1417,12 @@ button.af-divider-label:hover {
 
 /* ---- Executive (FST-B-19): the turn summary, then one quiet row ---------- */
 
-/* The summary: its own quiet surface on the agent's rail (FST-B-19). */
+/* The summary: its own quiet surface, framed by the one hairline (FST-B-19;
+   no coloured left rail: Design-System.md, "No left-edge accent bars"). */
 .af-exec-body {
   padding: 10px 14px 10px 12px;
   border: 1px solid var(--af-edge);
-  border-left: 2px solid color-mix(in oklch, var(--author-agent) 75%, transparent);
-  border-radius: 0 8px 8px 0;
+  border-radius: 8px;
 }
 
 /* The avatar on the heading's first line (17 px / 24 px, 10 px in). */
@@ -1682,21 +1677,54 @@ button.af-divider-label:hover {
   }
 }
 
-/* Jump to latest, over the feed's bottom edge while the reader is scrolled up. */
+/* Jump to latest (FEED-51), while the reader is scrolled up: a 32 px round
+   button in the feed's bottom-right corner, clear of the scrollbar (10 px),
+   small so it covers little of the rows (the operator, 2026-11-23). Opaque on
+   the popup surface; the count of events that arrived since is a badge on
+   its corner. */
 .af-jump {
   position: absolute;
+  right: 20px;
   bottom: 12px;
-  left: 50%;
   z-index: 10;
-  transform: translateX(-50%);
-  height: 28px;
-  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
   border-radius: 999px;
   border: 1px solid var(--border-popup);
   background: var(--surface-popup);
-  color: var(--text-primary);
-  font-size: 12px;
+  color: var(--brand-primary);
   box-shadow: var(--shadow-popup);
+  cursor: pointer;
+}
+
+.af-jump:hover {
+  border-color: var(--brand-primary);
+}
+
+.af-jump:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+
+.af-jump-count {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--brand-primary);
+  color: var(--text-inverse);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
 /* The row a seek brought to the top, outlined briefly (TDP-AREQ7). */

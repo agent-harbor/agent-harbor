@@ -482,3 +482,115 @@ async fn the_replay_viewer_draws_the_widget_and_a_hidden_one_takes_no_space() {
     }
     supervisor.shutdown().await;
 }
+
+/// Two viewers of different sessions each draw the content the plugin sent
+/// for their own session and view (protocol 1.4, `specs/Plugin-Framework.md`
+/// § Per-viewer slot content; `specs/Session-Viewer-Status-Bar.md`
+/// § Contributed widgets). Each viewer names its session; its feed opens the
+/// widget with the session and the view; the fixture plugin answers each open
+/// with `CI <session> <view>` addressed to that viewer; the server routes it to
+/// that viewer's stream alone. A view change reaches the plugin and changes
+/// that viewer's content only.
+///
+/// Negative control: at every frame drawn, neither viewer shows the other
+/// session's content.
+#[tokio::test]
+async fn two_viewers_of_different_sessions_each_draw_their_own_content() {
+    std::env::set_var("AH_EXPERIMENTAL_PLUGINS", "1");
+    let addr = spawn_routes().await;
+    let supervisor = PluginHostSupervisor::spawn_if_enabled(host_config()).expect("spawned");
+    let width = 120;
+
+    let viewer = |session_id: &str| {
+        let mut viewer = session(TEMPLATE, width);
+        viewer.set_status_widgets(StatusWidgetHost::with_feed(StatusWidgetFeed::connect(
+            addr, None,
+        )));
+        viewer.set_viewed_session(Some(session_id.to_string()));
+        viewer
+    };
+    let mut alpha = viewer("s-alpha");
+    let mut beta = viewer("s-beta");
+    let switch = alpha.native().switch_affordance_label.clone();
+
+    // Draw both until `done` holds, checking at every frame that neither
+    // shows the other's session.
+    async fn both_until(
+        alpha: &mut SwitchableSession,
+        beta: &mut SwitchableSession,
+        width: u16,
+        what: &str,
+        done: impl Fn(&[String], &[String]) -> bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            let (a, b) = (screen(alpha, width), screen(beta, width));
+            assert!(
+                a.iter().all(|row| !row.contains("s-beta")),
+                "the s-alpha viewer drew the s-beta content:\n{}",
+                a.join("\n")
+            );
+            assert!(
+                b.iter().all(|row| !row.contains("s-alpha")),
+                "the s-beta viewer drew the s-alpha content:\n{}",
+                b.join("\n")
+            );
+            if done(&a, &b) {
+                return (a, b);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{what} never happened; the screens:\n{}\n---\n{}",
+                a.join("\n"),
+                b.join("\n")
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // Each viewer draws its own session's content, in the post-record view.
+    let alpha_row = laid_out(width, &[HALTS, "CI s-alpha post-record"].join(DOT), &switch);
+    let beta_row = laid_out(width, &[HALTS, "CI s-beta post-record"].join(DOT), &switch);
+    both_until(
+        &mut alpha,
+        &mut beta,
+        width,
+        "each viewer's own content",
+        |a, b| a.last().unwrap() == &alpha_row && b.last().unwrap() == &beta_row,
+    )
+    .await;
+
+    // The s-alpha viewer switches to the Agent Activity view: the plugin is
+    // told, and only that viewer's content changes.
+    alpha.toggle(&mut NoSwitch).unwrap();
+    assert_eq!(alpha.active(), ActiveUi::Activity);
+    let (a, b) = both_until(
+        &mut alpha,
+        &mut beta,
+        width,
+        "the Activity view's content",
+        |a, _| a.last().unwrap().contains("CI s-alpha activity"),
+    )
+    .await;
+    assert_eq!(
+        b.last().unwrap(),
+        &beta_row,
+        "the other viewer's row is unchanged"
+    );
+    assert!(!a.last().unwrap().contains("post-record"));
+
+    // Unaddressed content still reaches both: the fixture's `advance` updates
+    // the widget for every viewer, and then each viewer draws that.
+    post_event(addr, "advance").await;
+    let everyone = "CI 4 passed, 0 running";
+    both_until(
+        &mut alpha,
+        &mut beta,
+        width,
+        "the unaddressed update",
+        |a, b| a.last().unwrap().contains(everyone) && b.last().unwrap().contains(everyone),
+    )
+    .await;
+
+    supervisor.shutdown().await;
+}

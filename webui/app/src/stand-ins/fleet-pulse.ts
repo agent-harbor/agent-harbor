@@ -20,6 +20,7 @@
  * - `loading`: nothing has answered yet.
  */
 
+import type { ExecutorSummaryService } from '../services/executor-summary';
 import type { AccountsSummary } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
 import {
   RANGE_MS,
@@ -36,6 +37,9 @@ import {
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
+import type { SeriesPoint } from '@agent-harbor/webui-shared/lib/charts/series-geometry';
+import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+
 import type {
   ActivitySink,
   FleetPulseServices,
@@ -50,8 +54,136 @@ export interface StandInFleetOptions {
   /** Emit a frame every 2 s like the real stream (default: one frame on subscribe). */
   live?: boolean;
   navigate?: (path: string) => void;
-  /** The inbox's item count. */
+  /** The sessions waiting for input now (the inbox's distinct sessions). */
   waitingOnYou?: number | null;
+  /**
+   * The executors' CPU: `healthy` (near the ideal everywhere), `under`
+   * (half the fleet idle), `overloaded` (CPU pressure past the ideal),
+   * `many` (500 machines, a pixel per several, a tenth offline), `few` (3
+   * machines, none offline), `allOffline` (every machine offline), or
+   * `unavailable` (the server does not report it). Default: by scenario.
+   */
+  cpu?: StandInCpu;
+  /** The median answer time is not recorded (only the oldest wait shows). */
+  noResponseTimes?: boolean;
+  /** The balance square's shape (balanced, operator-bound, …), overriding the scenario's. */
+  balance?: StandInBalanceShape;
+  /**
+   * The shell's executor-summary service (`stand-ins/executors.ts`): when
+   * given, the executor count reads it, as the live fleet pulse reads the
+   * shell's. Default: the count of the CPU scenario's machines.
+   */
+  executors?: ExecutorSummaryService;
+}
+
+export type StandInCpu =
+  | 'healthy'
+  | 'under'
+  | 'overloaded'
+  | 'many'
+  | 'few'
+  | 'allOffline'
+  | 'unavailable';
+
+/** A deterministic pseudo-random number in [0, 1) for index `i`. */
+function hash01(i: number, seed: number): number {
+  const x = Math.sin(i * 12.9898 + seed * 78.233) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+/** The stand-in executors' latest CPU samples for a CPU scenario. */
+export function standInExecutorCpu(kind: Exclude<StandInCpu, 'unavailable'>): ExecutorCpu[] {
+  const linux = (
+    executor: string,
+    cores: number,
+    util: number,
+    psi: number,
+    extra: Partial<ExecutorCpu> = {},
+  ): ExecutorCpu => ({
+    executor,
+    cores,
+    cpu_util: util,
+    load1: Math.round(cores * (util + psi) * 10) / 10,
+    psi_cpu_some: psi,
+    steal: null,
+    online: true,
+    ...extra,
+  });
+  switch (kind) {
+    case 'healthy':
+      return [
+        linux('build-01', 16, 0.78, 0.04),
+        linux('build-02', 16, 0.74, 0.02),
+        linux('build-03', 16, 0.72, 0.01),
+        // macOS: no PSI; load per core is the pressure.
+        {
+          executor: 'mac-01',
+          cores: 10,
+          cpu_util: 0.7,
+          load1: 7.4,
+          psi_cpu_some: null,
+          steal: null,
+          online: true,
+        },
+        linux('gpu-01', 32, 0.69, 0, { steal: 0.01 }),
+        linux('build-04', 16, 0.0, 0, { online: false }),
+      ];
+    case 'under':
+      return [
+        linux('build-01', 16, 0.71, 0.02),
+        linux('build-02', 16, 0.52, 0),
+        linux('build-03', 16, 0.21, 0),
+        {
+          executor: 'mac-01',
+          cores: 10,
+          cpu_util: 0.12,
+          load1: 1.3,
+          psi_cpu_some: null,
+          steal: null,
+          online: true,
+        },
+        linux('gpu-01', 32, 0.04, 0),
+        linux('rent-01', 8, 0.02, 0, { steal: 0 }),
+      ];
+    case 'overloaded':
+      return [
+        linux('build-01', 16, 0.99, 0.46),
+        linux('build-02', 16, 0.98, 0.31),
+        // A VM whose host takes its cores: steal.
+        linux('rent-01', 8, 0.93, 0.05, { steal: 0.18 }),
+        {
+          executor: 'mac-01',
+          cores: 10,
+          cpu_util: 0.97,
+          load1: 17.5,
+          psi_cpu_some: null,
+          steal: null,
+          online: true,
+        },
+        linux('build-03', 16, 0.81, 0.06),
+        linux('gpu-01', 32, 0.64, 0),
+      ];
+    case 'allOffline':
+      return standInExecutorCpu('healthy').map(e => ({ ...e, online: false }));
+    case 'few':
+      return [
+        linux('build-01', 16, 0.83, 0.07),
+        linux('build-02', 16, 0.71, 0.01),
+        linux('mac-mini', 8, 0.38, 0),
+      ];
+    case 'many':
+      return Array.from({ length: 500 }, (_, i) => {
+        const r = hash01(i, 3);
+        // Most near the ideal, a loaded tail, an idle tail.
+        const util =
+          r < 0.08 ? 0.97 : r < 0.8 ? 0.6 + 0.2 * hash01(i, 5) : 0.05 + 0.4 * hash01(i, 7);
+        const psi = r < 0.08 ? 0.2 + 0.3 * hash01(i, 9) : r < 0.15 ? 0.05 : 0;
+        return linux(`node-${String(i + 1).padStart(3, '0')}`, i % 5 === 0 ? 32 : 16, util, psi, {
+          // About one in ten offline: their share of the width is empty slots.
+          online: hash01(i, 11) > 0.1,
+        });
+      });
+  }
 }
 
 /** 2026-11-24 10:15 UTC: the stand-in's fixed "now". */
@@ -85,8 +217,54 @@ interface Shape {
   rate: number;
   target: number;
   state: string;
-  supply: { compute: number; inference: number; backlog: number };
+  supply: { compute: number; inference: number; backlog: number; operator: number | null };
 }
+
+/**
+ * The balance square's stories (Fleet-Summary.md § The balance square): the
+ * four supplies and the state, overriding the scenario's.
+ */
+export type StandInBalanceShape =
+  | 'balanced'
+  | 'operatorBound'
+  | 'twoBinding'
+  | 'unknownOperator'
+  | 'zero'
+  | 'overEdge';
+
+const BALANCE_SHAPES: Record<
+  StandInBalanceShape,
+  { state: string; supply: Shape['supply']; capped?: boolean }
+> = {
+  // Every supply within the 25 % tolerance of 9: the dashed square itself.
+  balanced: {
+    state: 'balanced',
+    supply: { compute: 9, inference: 9.5, backlog: 9, operator: 10.5 },
+  },
+  // The operator binds, the rest reach out: a kite pinned at the top left.
+  operatorBound: {
+    state: 'operator',
+    supply: { compute: 14, inference: 20, backlog: 12, operator: 4 },
+  },
+  // Backlog and compute bind together: the bottom side pinned.
+  twoBinding: {
+    state: 'backlog+compute',
+    supply: { compute: 6, inference: 18, backlog: 6.2, operator: 15 },
+  },
+  // The operator is not measured: a hollow "?" corner, its sides dashed.
+  unknownOperator: {
+    state: 'unknown',
+    supply: { compute: 14, inference: 22, backlog: 6, operator: null },
+  },
+  // No ready work: T = 0, nothing can run.
+  zero: { state: 'backlog', supply: { compute: 14, inference: 22, backlog: 0, operator: 16 } },
+  // Inference and a capped operator past the 2.5 T edge.
+  overEdge: {
+    state: 'backlog',
+    supply: { compute: 14, inference: 40, backlog: 6, operator: 1000 },
+    capped: true,
+  },
+};
 
 const SHAPES: Record<'onTarget' | 'above' | 'below', Shape> = {
   onTarget: {
@@ -94,21 +272,21 @@ const SHAPES: Record<'onTarget' | 'above' | 'below', Shape> = {
     rate: 3400,
     target: 3900,
     state: 'backlog',
-    supply: { compute: 14, inference: 22, backlog: 6 },
+    supply: { compute: 14, inference: 22, backlog: 6, operator: 16 },
   },
   above: {
     sessions: 16,
     rate: 6100,
     target: 3900,
     state: 'compute',
-    supply: { compute: 9, inference: 24, backlog: 19 },
+    supply: { compute: 9, inference: 24, backlog: 19, operator: 20 },
   },
   below: {
     sessions: 5,
     rate: 1150,
     target: 3900,
     state: 'inference',
-    supply: { compute: 18, inference: 5, backlog: 15 },
+    supply: { compute: 18, inference: 5, backlog: 15, operator: 11 },
   },
 };
 
@@ -140,12 +318,27 @@ function frameAt(shape: Shape, t: number): ActivityFrame {
   };
 }
 
+/** Sessions waiting for input at `t`: a few, rising when the fleet is starved of answers. */
+function waitingAt(scenario: StandInScenario, t: number): number {
+  const base = scenario === 'below' ? 5 : scenario === 'above' ? 2 : 3;
+  return Math.max(0, Math.round(base + 1.8 * wobble(t, 6)));
+}
+
 /** The stand-in's synthetic balance snapshot for a scenario. */
-export function standInBalance(scenario: StandInScenario, now = STAND_IN_NOW): BalanceSnapshot {
-  const shape = shapeOf(scenario);
-  const { compute, inference, backlog } = shape.supply;
-  const throughput = Math.min(compute, inference, backlog);
-  const sorted = [compute, inference, backlog].sort((a, b) => a - b);
+export function standInBalance(
+  scenario: StandInScenario,
+  now = STAND_IN_NOW,
+  balance?: StandInBalanceShape,
+): BalanceSnapshot {
+  const base = shapeOf(scenario);
+  const override = balance ? BALANCE_SHAPES[balance] : undefined;
+  const shape = override ? { ...base, state: override.state, supply: override.supply } : base;
+  const { compute, inference, backlog, operator } = shape.supply;
+  const known = [compute, inference, backlog, ...(operator === null ? [] : [operator])];
+  const throughput = Math.min(...known);
+  const sorted = [...known].sort((a, b) => a - b);
+  const bindingCount =
+    shape.state === 'balanced' || shape.state === 'unknown' ? 0 : shape.state.split('+').length;
   const waiting = { specs: 1, plans: 2, initiatives: 0, inbox: 3, issues: 0 };
   return {
     at: new Date(now).toISOString(),
@@ -158,11 +351,17 @@ export function standInBalance(scenario: StandInScenario, now = STAND_IN_NOW): B
         compute,
         inference,
         backlog,
+        operator,
         throughput,
         state: shape.state,
-        deficit_sessions: sorted[1]! - throughput,
+        deficit_sessions:
+          bindingCount === 0 ? null : (sorted[bindingCount] ?? throughput) - throughput,
         waiting_on_operator: waiting,
-        unknown: { executors: 1, accounts: scenario === 'below' ? 0 : 1 },
+        unknown: {
+          executors: 1,
+          accounts: scenario === 'below' ? 0 : 1,
+          operator: operator === null ? 1 : 0,
+        },
       },
       {
         pool: 'macos-arm64',
@@ -170,6 +369,7 @@ export function standInBalance(scenario: StandInScenario, now = STAND_IN_NOW): B
         compute: 2,
         inference: 18,
         backlog: 5,
+        operator: 7.5,
         throughput: 2,
         state: 'compute',
         deficit_sessions: 3,
@@ -181,6 +381,7 @@ export function standInBalance(scenario: StandInScenario, now = STAND_IN_NOW): B
       compute: compute + 2,
       inference,
       backlog: backlog + 5,
+      operator: operator === null ? null : operator + 7.5,
       throughput: throughput + 2,
       waiting_on_operator: waiting,
       unknown: { executors: 1, accounts: 1 },
@@ -197,6 +398,17 @@ export function standInBalance(scenario: StandInScenario, now = STAND_IN_NOW): B
               resets_at: new Date(now + 21 * 3_600_000).toISOString(),
             },
           ],
+    operator: {
+      verdict:
+        operator === null ? 'unknown' : shape.state.includes('operator') ? 'overwhelmed' : 'ok',
+      basis: operator === null ? 'priors' : 'measured',
+      attention_per_session_minutes: operator === null ? null : 1.2,
+      attention_available_minutes_per_hour: operator === null ? null : 28.2,
+      present_latency_p50_seconds: shape.state.includes('operator') ? 1_480 : 410,
+      target_response_seconds: 900,
+      oldest_wait_seconds: 1_260,
+      capped: override?.capped === true,
+    },
     fleet: {
       machines: {
         room: scenario === 'above' ? 0 : 3,
@@ -240,7 +452,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Review 2 plans waiting on you',
       runs_inline: true,
-      href: '/home',
+      href: '/',
     },
     {
       id: 'rem_hunt',
@@ -249,7 +461,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Start a spec-review hunt in agent-harbor',
       runs_inline: false,
-      href: '/home',
+      href: '/',
     },
     {
       id: 'rem_intake',
@@ -258,7 +470,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Import 14 untriaged issues from the tracker',
       runs_inline: false,
-      href: '/home',
+      href: '/',
     },
   ],
   above: [
@@ -269,7 +481,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Reclaim 180 GiB of build caches on build-02',
       runs_inline: true,
-      href: '/home',
+      href: '/',
     },
     {
       id: 'rem_rent',
@@ -278,7 +490,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Rent a managed 16-core executor (adds about 4 sessions)',
       runs_inline: false,
-      href: '/home',
+      href: '/',
     },
   ],
   below: [
@@ -298,7 +510,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Upgrade team-pool-a to the next tier (adds about 6 sessions)',
       runs_inline: false,
-      href: '/home',
+      href: '/',
     },
   ],
 };
@@ -318,15 +530,18 @@ export function standInHistory(
     const c = Math.max(1, shape.supply.compute * (1 + 0.25 * drift(t, 2)));
     const i = Math.max(0, shape.supply.inference * (1 + 0.35 * drift(t, 5) + 0.15 * day));
     const b = Math.max(0, shape.supply.backlog * (1 + 0.3 * drift(t, 8)));
-    const T = Math.min(c, i, b);
-    const binding = T === c ? 'compute' : T === i ? 'inference' : 'backlog';
-    const others = [c, i, b].filter(v => v !== T);
+    // The operator follows the day: lower overnight, when they are away.
+    const o = Math.max(0.5, (shape.supply.operator ?? 12) * (1 + 0.5 * day + 0.15 * drift(t, 11)));
+    const T = Math.min(c, i, b, o);
+    const binding = T === c ? 'compute' : T === i ? 'inference' : T === b ? 'backlog' : 'operator';
+    const others = [c, i, b, o].filter(v => v !== T);
     const state = Math.max(...others) <= T * 1.25 ? 'balanced' : binding;
     samples.push({
       t,
       compute: round1(c),
       inference: round1(i),
       backlog: round1(b),
+      operator: round1(o),
       throughput: round1(T),
       state,
       running: Math.round(T),
@@ -441,6 +656,15 @@ export function createStandInFleetPulseServices(
   const ready = <T>(value: T): Promise<Feed<T>> =>
     Promise.resolve({ state: 'ready', value, asOf: now() });
   const synthetic = scenario === 'onTarget' || scenario === 'above' || scenario === 'below';
+  const cpuKind = (): StandInCpu =>
+    options.cpu ??
+    (scenario === 'above'
+      ? 'overloaded'
+      : scenario === 'below'
+        ? 'under'
+        : synthetic
+          ? 'healthy'
+          : 'unavailable');
 
   return {
     subscribeActivity(sink: ActivitySink) {
@@ -466,6 +690,7 @@ export function createStandInFleetPulseServices(
           activeAgents: f.activeAgents,
           tokensPerSec: f.tokensPerSec,
           targetTokensPerSec: f.targetTokensPerSec,
+          waiting: waitingAt(scenario, t),
         });
       }
       return ready(samples);
@@ -474,7 +699,7 @@ export function createStandInFleetPulseServices(
       scenario === 'loading'
         ? pending()
         : synthetic
-          ? ready(standInBalance(scenario, now()))
+          ? ready(standInBalance(scenario, now(), options.balance))
           : gap('balance'),
     remedies: () =>
       scenario === 'loading'
@@ -500,6 +725,49 @@ export function createStandInFleetPulseServices(
         : scenario === 'unavailable'
           ? gap('accounts')
           : ready(standInAccounts(scenario, now())),
+    operatorHistory: range => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('operator-history');
+      const to = now();
+      const from = to - RANGE_MS[range];
+      const step = range === '1h' ? 300_000 : range === '24h' ? 3_600_000 : 6 * 3_600_000;
+      const slow = scenario === 'below' || options.balance === 'operatorBound';
+      const count: SeriesPoint[] = [];
+      const p50: SeriesPoint[] = [];
+      const p90: SeriesPoint[] = [];
+      const present: SeriesPoint[] = [];
+      const byResponder: Array<{
+        t: number;
+        operator: number;
+        manager: number;
+        auto_answer: number;
+      }> = [];
+      for (let t = from; t <= to; t += step) {
+        const hour = new Date(t).getUTCHours();
+        // Away overnight: answers wait for the morning; present latency stays short.
+        const away = hour < 6 || hour >= 22;
+        const base = (slow ? 900 : 260) * (1 + 0.3 * drift(t, 13));
+        const answered = away ? 1 : slow ? 6 : 4;
+        count.push({ t, v: answered });
+        p50.push({ t, v: Math.round(away ? base * 6 : base) });
+        p90.push({ t, v: Math.round(away ? base * 14 : base * 3.2) });
+        present.push({ t, v: away ? null : Math.round(base * 0.85) });
+        byResponder.push({
+          t,
+          operator: answered,
+          manager: away ? 2 : slow ? 1 : 3,
+          auto_answer: 1,
+        });
+      }
+      return ready({
+        count,
+        p50,
+        p90,
+        present_p50: present,
+        by_responder: byResponder,
+        target_seconds: null,
+      });
+    },
     accountHistory: range =>
       scenario === 'loading'
         ? pending()
@@ -508,8 +776,49 @@ export function createStandInFleetPulseServices(
           : ready(
               standInAccountHistory(scenario === 'today' ? 'onTarget' : scenario, range, now()),
             ),
-    waitingOnYou: () =>
-      options.waitingOnYou !== undefined ? options.waitingOnYou : scenario === 'loading' ? null : 3,
+    waiting: () => {
+      const n =
+        options.waitingOnYou !== undefined
+          ? options.waitingOnYou
+          : scenario === 'loading'
+            ? null
+            : waitingAt(scenario, now());
+      return n === null
+        ? null
+        : { sessions: n, oldestEnteredAt: n > 0 ? now() - 12 * 60_000 : null };
+    },
+    responseTimes: () =>
+      scenario === 'loading'
+        ? pending()
+        : !synthetic || options.noResponseTimes
+          ? gap('response-times')
+          : ready({
+              window_seconds: 86_400,
+              count: 37,
+              median_seconds: scenario === 'below' ? 1_140 : 250,
+              p90_seconds: scenario === 'below' ? 5_400 : 1_320,
+            }),
+    executorCount: () => {
+      if (scenario === 'loading') return pending();
+      if (scenario === 'unavailable') return gap('executor-cpu');
+      if (options.executors) {
+        return options.executors(undefined).then(summary => ({
+          state: 'ready' as const,
+          value: { available: summary.available, total: summary.total },
+          asOf: now(),
+        }));
+      }
+      const kind = cpuKind();
+      // The summary is served today even where CPU is not: 4 of 5 then.
+      if (kind === 'unavailable') return ready({ available: 4, total: 5 });
+      const rows = standInExecutorCpu(kind);
+      return ready({ available: rows.filter(r => r.online).length, total: rows.length });
+    },
+    executorCpu: () => {
+      if (scenario === 'loading') return pending();
+      const kind = cpuKind();
+      return kind === 'unavailable' ? gap('executor-cpu') : ready(standInExecutorCpu(kind));
+    },
     navigate: options.navigate ?? (() => {}),
     now,
     pollMs: 0,

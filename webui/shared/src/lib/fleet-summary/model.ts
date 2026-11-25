@@ -37,7 +37,15 @@ export type FleetGap =
   /** `GET /api/v1/metrics/tokens/history`: activity before the page opened. */
   | 'activity-history'
   /** `GET /api/v1/metrics/tokens` itself (a server without tray metrics: 501). */
-  | 'activity';
+  | 'activity'
+  /** `GET /api/v1/fleet/executors/cpu`: each executor's latest CPU sample (G4). */
+  | 'executor-cpu'
+  /** `GET /api/v1/inbox/response-times`: how quickly the operator answers (G6). */
+  | 'response-times'
+  /** The operator response latency and who answered, over time (G7). */
+  | 'operator-history'
+  /** The operator's attention store on their own daemon (G8). */
+  | 'attention';
 
 /** One read of the summary's data. */
 export type Feed<T> =
@@ -71,11 +79,71 @@ export interface ActivitySample {
   activeAgents: number;
   tokensPerSec: number;
   targetTokensPerSec: number;
+  /** Sessions waiting for the operator's input (the inbox's distinct sessions); absent when unknown. */
+  waiting?: number;
+}
+
+/**
+ * How quickly the operator answers sessions that need input
+ * (Fleet-Summary.md § Vital signs → Response time), over `window_seconds`.
+ */
+export interface ResponseTimes {
+  window_seconds: number;
+  /** Answered requests in the window. */
+  count: number;
+  /** Median and 90th percentile seconds from entering the inbox to the answer; `null` with no answer. */
+  median_seconds: number | null;
+  p90_seconds: number | null;
+}
+
+/**
+ * The operator drill-down's series (Fleet-Summary.md § Drill-downs → Operator),
+ * read from G7, `GET /api/v1/inbox/response-times/history?from=&to=&step=`:
+ * per step the answered requests' `count`, `median_seconds`, `p90_seconds`,
+ * `present_median_seconds` and `by_responder`.
+ */
+export interface OperatorHistory {
+  /** Answered requests per step. */
+  count: SeriesPoint[];
+  /** Median, 90th percentile and present median answer time per step, in seconds. */
+  p50: SeriesPoint[];
+  p90: SeriesPoint[];
+  present_p50: SeriesPoint[];
+  /** Who answered, per step: the operator, the fleet manager, automatic answers. */
+  by_responder: Array<{ t: number; operator: number; manager: number; auto_answer: number }>;
+  /** The response target (s) when the history carries it; else the snapshot's operator block gives it. */
+  target_seconds: number | null;
+}
+
+/** Compact duration for the strip: 45s, 4m, 1h12, 3d. */
+export function fmtDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '–';
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
+  if (seconds < 86_400) {
+    const h = Math.floor(seconds / 3600);
+    const m = Math.round((seconds % 3600) / 60);
+    return m > 0 && h < 10 ? `${h}h${String(m).padStart(2, '0')}` : `${h}h`;
+  }
+  return `${Math.round(seconds / 86_400)}d`;
 }
 
 /** The three resources of the balance (Balance-Model.md). */
-export type Factor = 'inference' | 'compute' | 'backlog';
-export const FACTORS: readonly Factor[] = ['inference', 'compute', 'backlog'];
+/** The four capacities of the balance (Balance-Model.md; operator since 2026-11-24). */
+export type Factor = 'inference' | 'compute' | 'backlog' | 'operator';
+export const FACTORS: readonly Factor[] = ['operator', 'inference', 'compute', 'backlog'];
+
+/** The operator block of the snapshot (Balance-Model.md § Snapshot additions). */
+export interface OperatorBlock {
+  verdict: string;
+  basis: string;
+  attention_per_session_minutes: number | null;
+  attention_available_minutes_per_hour: number | null;
+  present_latency_p50_seconds: number | null;
+  target_response_seconds: number | null;
+  oldest_wait_seconds: number | null;
+  capped: boolean;
+}
 
 export interface WaitingOnOperator {
   specs: number;
@@ -92,12 +160,14 @@ export interface BalancePool {
   compute: number;
   inference: number;
   backlog: number;
+  /** The operator supply; `null` (or absent, from an older server) when unknown. */
+  operator?: number | null;
   throughput: number;
   /** `balanced`, a resource, two joined by `+` in alphabetical order, or `unknown`. */
   state: string;
   deficit_sessions: number | null;
   waiting_on_operator: WaitingOnOperator;
-  unknown: { executors: number; accounts: number };
+  unknown: { executors: number; accounts: number; operator?: number };
 }
 
 export type PerishableEntry =
@@ -128,11 +198,14 @@ export interface BalanceSnapshot {
     compute: number;
     inference: number;
     backlog: number;
+    operator?: number | null;
     throughput: number;
     waiting_on_operator: WaitingOnOperator;
     unknown: { executors: number; accounts: number };
   };
   perishable: PerishableEntry[];
+  /** The operator capacity's block (absent from a server before 2026-11-24). */
+  operator?: OperatorBlock;
   fleet: {
     machines: {
       room: number;
@@ -175,6 +248,8 @@ export interface BalanceSample {
   compute: number;
   inference: number;
   backlog: number;
+  /** The operator supply; absent from a history without it. */
+  operator?: number;
   throughput: number;
   state: string;
   /** Running work (Fleet-Summary.md adds it to the sample). */
@@ -250,8 +325,15 @@ export function poolAny(snapshot: BalanceSnapshot): BalancePool | undefined {
  * unknown: 3 accounts not checked".
  */
 export function balanceHeadline(pool: BalancePool): string {
+  if (pool.throughput === 0 && pool.state !== 'unknown') {
+    const names =
+      pool.state === 'balanced' ? 'every capacity' : pool.state.split('+').join(' and ');
+    return `Nothing can run: limited by ${names}`;
+  }
   if (pool.state === 'unknown') {
     const parts: string[] = [];
+    if (pool.operator === null || (pool.unknown.operator ?? 0) > 0)
+      parts.push('operator not measured');
     if (pool.unknown.accounts > 0)
       parts.push(
         `${pool.unknown.accounts} account${pool.unknown.accounts === 1 ? '' : 's'} not checked`,
@@ -285,10 +367,20 @@ export function fmtSessions(n: number): string {
  */
 export function lossSeries(samples: readonly BalanceSample[], factor: Factor): SeriesPoint[] {
   return samples.map(s => {
+    const own = s[factor];
+    if (own === undefined) return { t: s.t, v: null };
     if (!binds(s.state, factor)) return { t: s.t, v: 0 };
-    const others = FACTORS.filter(f => f !== factor).map(f => s[f]);
-    return { t: s.t, v: Math.max(0, Math.min(...others) - s[factor]) };
+    // A history without the operator compares the three it has.
+    const others = FACTORS.filter(f => f !== factor)
+      .map(f => s[f])
+      .filter((v): v is number => v !== undefined);
+    return { t: s.t, v: Math.max(0, Math.min(...others) - own) };
   });
+}
+
+/** A pool's operator supply: `null` when unknown or not reported. */
+export function operatorSupply(pool: BalancePool): number | null {
+  return typeof pool.operator === 'number' && Number.isFinite(pool.operator) ? pool.operator : null;
 }
 
 /** The session-hours under a loss series sampled every `stepSeconds`. */
@@ -316,6 +408,14 @@ export const GAP_NEEDS: Record<FleetGap, string> = {
   'account-history':
     'The account limits history is not available (GET /api/v1/account-limits/{account}/history).',
   remedies: 'The server does not offer remedies yet (GET /api/v1/fleet/remedies).',
+  'executor-cpu':
+    'Executors do not report CPU use yet: the heartbeat carries load and free slots only (GET /api/v1/fleet/executors/cpu).',
+  'operator-history':
+    'Needs the server to keep the operator response latency and who answered over time (G7).',
+  attention:
+    'Needs the attention store on your own daemon (active time by surface, input volume, reading estimate; G8).',
+  'response-times':
+    'The server does not record when requests are answered yet (GET /api/v1/inbox/response-times).',
 };
 
 function finite(value: unknown, field: string): number {

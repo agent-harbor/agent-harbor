@@ -21,6 +21,8 @@ pub mod drop_privs_exec;
 pub mod hub_select;
 #[cfg(unix)]
 pub mod hub_selection;
+#[cfg(unix)]
+pub mod hub_status;
 // M13 — the Windows counterpart of `drop-privs-exec`: obtain a primary
 // token for the resolved user (no stored credential), load their
 // profile, and `CreateProcessAsUserW` the agent.

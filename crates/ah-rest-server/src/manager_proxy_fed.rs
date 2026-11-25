@@ -397,6 +397,12 @@ impl ManagerSessionHost for ProxyFedBaselineHost {
         self.launcher.end(session).await;
     }
 
+    /// A fork is a session of its own, launched through the launcher, so a
+    /// further turn is delivered to it the way the launcher delivers one.
+    async fn continue_turn(&self, session: &str, prompt: &str) -> anyhow::Result<()> {
+        self.launcher.continue_turn(session, prompt).await
+    }
+
     /// The fork session's own events. A fork must not replay the
     /// baseline's feed turns into them, or a fed turn's end would be read as
     /// the evaluation's reply. ☐ Assumed, not yet shown: that a

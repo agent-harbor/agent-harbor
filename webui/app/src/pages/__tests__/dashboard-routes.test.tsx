@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * WTA-AREQ9 (specs/WebUI-Testing-Architecture.md), slice 1: the dashboard has
- * three route modules (`index.tsx`, `index.csr.tsx`, `index.ssr.tsx`) and they
+ * three route modules (`dashboard.tsx`, `dashboard.csr.tsx`, `dashboard.ssr.tsx`) and they
  * render the same page. Each is rendered for real over the same fake services,
  * supplied through the provider the routes read, and the structure of what each
  * renders must be equal. The negative control renders a page whose services
@@ -23,9 +23,9 @@ vi.mock('../../components/task-feed/TaskFeed', () => ({
   TaskFeed: () => <div data-testid="task-feed" />,
 }));
 
-import DashboardDefault from '../../routes/(app)/index';
-import DashboardCsr from '../../routes/(app)/index.csr';
-import DashboardSsr from '../../routes/(app)/index.ssr';
+import DashboardDefault from '../../routes/(app)/dashboard';
+import DashboardCsr from '../../routes/(app)/dashboard.csr';
+import DashboardSsr from '../../routes/(app)/dashboard.ssr';
 import { DashboardServicesProvider } from '../dashboard/services-context';
 import type { DashboardServices } from '../dashboard/services';
 import { firstDifference, structuralSignature } from '../structural-signature';

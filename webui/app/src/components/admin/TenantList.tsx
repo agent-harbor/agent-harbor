@@ -13,8 +13,8 @@
 import { createSignal, createMemo, For, Show, onMount } from 'solid-js';
 import { A } from '@solidjs/router';
 import type { Tenant, TenantStatus, TenantListResponse } from '~/services/admin/types';
-import { adminApiClient } from '~/services/admin/api';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { useAdminApi } from '~/services/admin/context';
 
 export interface TenantListProps {
   /** Initial tenants data (for SSR) */
@@ -34,6 +34,7 @@ export const TENANT_STATUS_CHIP: Record<TenantStatus, string> = {
 };
 
 export function TenantList(props: TenantListProps) {
+  const api = useAdminApi();
   // State for tenant data
   const [tenants, setTenants] = createSignal<Tenant[]>(props.initialData?.tenants ?? []);
   const [total, setTotal] = createSignal(props.initialData?.total ?? 0);
@@ -59,13 +60,13 @@ export function TenantList(props: TenantListProps) {
 
     try {
       // Build pagination query conditionally to satisfy exactOptionalPropertyTypes
-      const paginationQuery: Parameters<typeof adminApiClient.listTenants>[0] = {
+      const paginationQuery: Parameters<typeof api.listTenants>[0] = {
         limit: 20,
       };
       if (cursor !== undefined) {
         paginationQuery.cursor = cursor;
       }
-      const response = await adminApiClient.listTenants(paginationQuery);
+      const response = await api.listTenants(paginationQuery);
 
       setTenants(response.tenants);
       setTotal(response.total);

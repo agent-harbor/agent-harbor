@@ -273,6 +273,104 @@ fn ah_managed_state_root_treats_empty_ah_home_as_unset() {
     );
 }
 
+/// The `[telemetry.otel]` table a launcher hands on, as `AH_TELEMETRY_OTEL`,
+/// naming credential variables of its own beside the presets' defaults.
+fn telemetry_table_naming_its_own_credentials() -> String {
+    let table: ah_config_types::telemetry::OtelConfig = serde_json::from_value(serde_json::json!({
+        "enabled": false,
+        "preset": "custom",
+        "endpoint": "http://127.0.0.1:9",
+        "api_key_env": "OUR_TABLE_API_KEY",
+        "headers_env": { "x-our-team": "OUR_TABLE_HEADER" },
+    }))
+    .expect("a [telemetry.otel] table");
+    serde_json::to_string(&table).expect("serialize the table")
+}
+
+/// The telemetry vendors' credentials stop at the processes that export
+/// (OpenTelemetry export M8, specs/OpenTelemetry-Observability-Export.md
+/// § "Exporter Lifecycle"). Two of `ah agent start`'s launch paths, each read
+/// from what the agent really gets:
+///
+/// - every arm but the Linux sandbox's starts the agent with this process's
+///   environment: after the launch's scrub (`scrub_internal_env_vars`) a real
+///   child's `/proc/self/environ` holds none of them, and the exporting
+///   wrapper still gets them (`withheld_vendor_credentials`);
+/// - the Linux sandbox arm builds the agent's environment
+///   (`build_sandbox_process_environment`): none gets in, from the parent or
+///   from a command entry.
+///
+/// The `raw-tls-mitm-launch` child and the recorder's child have their own
+/// tests (`llm-api-proxy`'s `telemetry_credentials_stop_at_the_wrapper`,
+/// `ah-recorder`'s `a_recorded_agent_inherits_no_telemetry_vendor_credential`).
+#[test]
+#[serial_test::serial(env)]
+fn test_an_agent_inherits_no_telemetry_vendor_credential() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let table = telemetry_table_naming_its_own_credentials();
+    let credentials = [
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+        "DD_API_KEY",
+        "HONEYCOMB_API_KEY",
+        "OUR_TABLE_API_KEY",
+        "OUR_TABLE_HEADER",
+    ];
+    const VALUE: &str = "telemetry-vendor-credential-value";
+
+    // The arms that start the agent with this process's environment.
+    std::env::set_var(ah_otel::TELEMETRY_OTEL_ENV, &table);
+    for name in credentials {
+        std::env::set_var(name, VALUE);
+    }
+    std::env::set_var("AH_M8_KEPT_MARKER", "kept-marker");
+    scrub_internal_env_vars();
+    let child = std::process::Command::new("cat")
+        .arg("/proc/self/environ")
+        .reliable_output()
+        .expect("run a child");
+    let seen = String::from_utf8_lossy(&child.stdout).replace('\0', "\n");
+    assert!(
+        seen.contains("AH_M8_KEPT_MARKER=kept-marker"),
+        "vacuity guard: {seen}"
+    );
+    assert!(
+        !seen.contains(VALUE),
+        "the agent inherits a vendor credential:\n{seen}"
+    );
+    let withheld = crate::telemetry::withheld_vendor_credentials();
+    for name in credentials {
+        assert!(
+            withheld.iter().any(|(held, value)| held == name && value == VALUE),
+            "the exporting wrapper would not get {name}: {withheld:?}"
+        );
+    }
+
+    // The Linux sandbox arm.
+    #[cfg(target_os = "linux")]
+    {
+        let mut parent = vec![
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            (ah_otel::TELEMETRY_OTEL_ENV.to_string(), table.clone()),
+        ];
+        parent.extend(credentials.iter().map(|name| (name.to_string(), VALUE.to_string())));
+        let command: Vec<(String, Option<String>)> = credentials
+            .iter()
+            .map(|name| (name.to_string(), Some(VALUE.to_string())))
+            .collect();
+        let environment = build_sandbox_process_environment(parent, command);
+        assert!(
+            environment.iter().any(|(key, value)| key == "PATH" && value == "/usr/bin:/bin"),
+            "vacuity guard: {environment:?}"
+        );
+        let leaked: Vec<_> = environment.iter().filter(|(_, value)| value == VALUE).collect();
+        assert!(
+            leaked.is_empty(),
+            "the sandboxed agent would get {leaked:?}"
+        );
+    }
+}
+
 // ==================================================================
 // EG3 — the base egress allowlist always includes the agent's LLM
 // endpoint so a sandboxed agent can reach its model.
@@ -7494,6 +7592,43 @@ fn preserve_native_session_files_env_suppresses_cleanup_targeting() {
     );
 }
 
+/// MiniMax Code campaign M5: a supervised run's session histories go
+/// together with the SQLite index that lists them; the login, the config
+/// (custom providers) and the MCP list stay.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn prunes_minimax_code_sessions_with_their_index_without_removing_auth() {
+    let _log = create_test_log("minimax-code-session-artifact-prune");
+    let home = tempfile::TempDir::new().expect("temp agent home should be created");
+    let kept = [
+        home.path().join(".minimax/auth/prod/global/client/auth.json"),
+        home.path().join(".minimax/config.yaml"),
+        home.path().join(".minimax/mcp.json"),
+    ];
+    let pruned = [
+        home.path()
+            .join(".minimax/v2/sessions/2026/11/24/05-53-53-951-session_bXZz/messages.jsonl"),
+        home.path().join(".minimax/v2/sqlite/session-index.sqlite"),
+    ];
+    for path in kept.iter().chain(&pruned) {
+        tokio::fs::create_dir_all(path.parent().unwrap()).await.expect("parent");
+        tokio::fs::write(path, "{}").await.expect("fixture file");
+    }
+
+    let report =
+        AgentStartArgs::prune_agent_home_session_artifacts(AgentSoftware::MinimaxCode, home.path())
+            .await;
+
+    assert_eq!(report.failed_paths, 0);
+    assert_eq!(report.removed_paths, 2, "v2/sessions/ and v2/sqlite/");
+    for path in &kept {
+        assert!(path.exists(), "{} must be preserved", path.display());
+    }
+    for path in &pruned {
+        assert!(!path.exists(), "{} should be pruned", path.display());
+    }
+}
+
 /// Muse campaign M5: a supervised Muse run's session logs go together with
 /// the index that lists them; the credential, settings and installed
 /// plugins stay.
@@ -8176,6 +8311,8 @@ async fn test_mcp_config_tilde_expansion() {
         gemini_model: None,
         grok_model: None,
         muse_model: None,
+        zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -8185,6 +8322,7 @@ async fn test_mcp_config_tilde_expansion() {
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
@@ -8329,6 +8467,8 @@ async fn test_mcp_config_absolute_path() {
         gemini_model: None,
         grok_model: None,
         muse_model: None,
+        zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -8338,6 +8478,7 @@ async fn test_mcp_config_absolute_path() {
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
@@ -9290,7 +9431,11 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
             adds_route,
             pid_file.clone(),
             control_sock.clone(),
-            known_socket.then(|| daemon_socket.clone()),
+            &DaemonTaskManagerSockets {
+                candidates: vec![daemon_socket.clone()],
+                own_socket: known_socket.then(|| daemon_socket.clone()),
+                observed: true,
+            },
         )
     };
     let mut lines = Vec::new();
@@ -9322,7 +9467,8 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
         assert_eq!(
             route(false, true, known_socket),
             RecordedAcpEventRoute::DirectToDaemon {
-                daemon_pid_file: pid_file.clone()
+                daemon_pid_file: pid_file.clone(),
+                daemon_observed: true,
             },
             "log: {}",
             log.display()
@@ -9333,6 +9479,7 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
         RecordedAcpEventRoute::DirectToDaemonSocket {
             daemon_pid_file: pid_file.clone(),
             daemon_socket: daemon_socket.clone(),
+            daemon_observed: true,
         },
         "a recorder socket that is not the daemon's is replaced by the daemon's own; log: {}",
         log.display()
@@ -9349,6 +9496,139 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
          log: {}",
         log.display()
     );
+}
+
+/// A recorded ACP launch whose recorder's socket is not the daemon's is
+/// handed the direct route to the daemon's own socket only while a daemon is
+/// running or being started at the launch's PID file; with none — no lock
+/// file beside the PID file, or a stale one — nothing will bind that socket,
+/// and the daemon-client route to the launch's daemon serves it instead. A
+/// recorder handed the cold-start socket keeps the direct route to it
+/// whatever the daemon's state (its own daemon start binds it), naming
+/// whether the launch could see that daemon.
+///
+/// Before this the cold-start socket was offered as the daemon's own whenever
+/// no daemon had published one, so a launch whose recorder reports to no
+/// daemon (`remote_agent_matrix`'s real-agent cells) had its wrapper wait for
+/// a socket nothing binds until the ACP client's watchdog
+/// (the resolved issue `2026-11-24-a-recorded-real-acp-cells-agent-start-waits-on-a-daemon-socket-nothing-serves`);
+/// the first assertion failed on that code.
+///
+/// @tag acp
+/// @tag recorder
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+#[test]
+#[serial_test::parallel(env)]
+fn recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves_it() {
+    use ah_server::client::DaemonStartState::{Absent, Running, Starting, Unobservable};
+    let log = create_test_log("recorded-acp-daemon-own-socket");
+    let pid_file = PathBuf::from("/run/ah/server.pid");
+    let control_sock = PathBuf::from("/run/ah/control.sock");
+    let cold_start = PathBuf::from("/run/ah/task-manager.sock");
+    let custom = PathBuf::from("/run/ah/custom-daemon.sock");
+    let recorder_own = PathBuf::from("/tmp/ah-m12-tm-qwen-4242.sock");
+    let published = |served: Option<&PathBuf>| {
+        Some(Box::new(ah_server::pidfile::DaemonPidFile {
+            pid: 4242,
+            version: "test".into(),
+            started_at: "now".into(),
+            control_sock: control_sock.clone(),
+            task_manager_sock: served.cloned(),
+            ..Default::default()
+        }))
+    };
+    let mut lines = Vec::new();
+    let mut route = |state: ah_server::client::DaemonStartState, recorder_socket: &Path| {
+        let sockets = daemon_task_manager_sockets(&state, cold_start.clone());
+        let route = recorded_acp_event_route(
+            false,
+            recorded_acp_requests_direct_route(
+                AgentSoftware::Acp,
+                true,
+                Some(recorder_socket),
+                &sockets.candidates,
+            ),
+            pid_file.clone(),
+            control_sock.clone(),
+            &sockets,
+        );
+        lines.push(format!(
+            "{state:?} recorder={} -> {sockets:?} -> {route:?}",
+            recorder_socket.display()
+        ));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        route
+    };
+    let daemon_client = RecordedAcpEventRoute::DaemonClient {
+        daemon: ah_core::task_manager_wire::AcpClientDaemon {
+            pid_file: pid_file.clone(),
+            control_sock: control_sock.clone(),
+        },
+    };
+    let own = |socket: &PathBuf| RecordedAcpEventRoute::DirectToDaemonSocket {
+        daemon_pid_file: pid_file.clone(),
+        daemon_socket: socket.clone(),
+        daemon_observed: true,
+    };
+
+    // No daemon running or being started: no lock file at all (nobody ever
+    // started one there), or lock files nobody holds (a stale PID file).
+    for state in [Unobservable, Absent] {
+        assert_eq!(
+            route(state.clone(), &recorder_own),
+            daemon_client,
+            "{state:?}: nothing will bind the daemon's socket, so the wrapper is not sent to \
+             wait for it; log: {}",
+            log.display()
+        );
+    }
+
+    // A daemon running or being started serves the launch over its own
+    // socket (the regression guard for the route's purpose).
+    for state in [Starting, Running { published: None }] {
+        assert_eq!(
+            route(state.clone(), &recorder_own),
+            own(&cold_start),
+            "{state:?}: the daemon being started binds the cold-start socket; log: {}",
+            log.display()
+        );
+    }
+    assert_eq!(
+        route(
+            Running {
+                published: published(Some(&custom))
+            },
+            &recorder_own
+        ),
+        own(&custom),
+        "a running daemon's published socket; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        route(
+            Running {
+                published: published(None)
+            },
+            &recorder_own
+        ),
+        daemon_client,
+        "a running daemon that serves no task-manager socket; log: {}",
+        log.display()
+    );
+
+    // A recorder handed the daemon's cold-start socket reports over it and
+    // keeps the direct route to it, as on a cold start.
+    for (state, observed) in [(Unobservable, false), (Absent, true), (Starting, true)] {
+        assert_eq!(
+            route(state.clone(), &cold_start),
+            RecordedAcpEventRoute::DirectToDaemon {
+                daemon_pid_file: pid_file.clone(),
+                daemon_observed: observed,
+            },
+            "{state:?}; log: {}",
+            log.display()
+        );
+    }
 }
 
 /// The daemon sockets a recorded ACP launch weighs come from the daemon that
@@ -9384,29 +9664,29 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         ..Default::default()
     };
     let observe = |label: &str| {
-        let candidates = daemon_task_manager_socket_candidates(&pid_file, cold_start.clone());
+        let sockets = observe_daemon_task_manager_sockets(&pid_file, cold_start.clone());
+        let candidates = &sockets.candidates;
         let direct_for_cold_start = recorded_acp_requests_direct_route(
             AgentSoftware::Acp,
             true,
             Some(&cold_start),
-            &candidates,
+            candidates,
         );
-        let direct_for_custom = recorded_acp_requests_direct_route(
-            AgentSoftware::Acp,
-            true,
-            Some(&custom),
-            &candidates,
-        );
+        let direct_for_custom =
+            recorded_acp_requests_direct_route(AgentSoftware::Acp, true, Some(&custom), candidates);
         std::fs::write(
             &log,
             format!(
-                "{}{label}: candidates={candidates:?} direct(cold_start)={direct_for_cold_start} \
+                "{}{label}: sockets={sockets:?} direct(cold_start)={direct_for_cold_start} \
                  direct(custom)={direct_for_custom}\n",
                 std::fs::read_to_string(&log).unwrap_or_default()
             ),
         )
         .expect("write the test log");
-        (direct_for_cold_start, direct_for_custom)
+        (
+            (direct_for_cold_start, direct_for_custom),
+            sockets.own_socket,
+        )
     };
 
     // A running daemon (it holds its instance lock) published a custom socket.
@@ -9421,7 +9701,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         .expect("publish the PID file");
     assert_eq!(
         observe("running daemon on a custom socket"),
-        (false, true),
+        ((false, true), Some(custom.clone())),
         "the running daemon owns only the socket it publishes: a recorder handed the default \
          socket gets no direct route to it; log: {}",
         log.display()
@@ -9432,8 +9712,9 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
     drop(daemon);
     assert_eq!(
         observe("stale PID file"),
-        (true, false),
-        "a stale PID file's socket belongs to no daemon; log: {}",
+        ((true, false), None),
+        "a stale PID file's socket belongs to no daemon, and with no daemon running or being \
+         started no socket is the daemon's own to hand a wrapper; log: {}",
         log.display()
     );
 
@@ -9441,7 +9722,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
     std::fs::remove_file(&pid_file).expect("remove the PID file");
     assert_eq!(
         observe("cold start"),
-        (true, false),
+        ((true, false), None),
         "log: {}",
         log.display()
     );
@@ -9457,7 +9738,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
     .expect("no other daemon holds it");
     assert_eq!(
         observe("starting daemon"),
-        (true, false),
+        ((true, false), Some(cold_start.clone())),
         "log: {}",
         log.display()
     );
@@ -11696,6 +11977,8 @@ fn vm_orch_test_args(
         gemini_model: None,
         grok_model: None,
         muse_model: None,
+        zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -11705,6 +11988,7 @@ fn vm_orch_test_args(
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: vm_orchestrator.to_string(),
         vm_guest_os: vm_guest_os.to_string(),
