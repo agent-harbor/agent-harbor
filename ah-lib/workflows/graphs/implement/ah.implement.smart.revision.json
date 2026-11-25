@@ -2,11 +2,11 @@
   "contractVersion": 1,
   "name": "ah.implement.smart",
   "revision": "1",
-  "definitionDigest": "sha256:ae2133aebb253b3f5ed2b71cf937e40bd01a8f5d5acd11591680acf2efbedb83",
+  "definitionDigest": "sha256:7cec7cae07f622616d14d6a3333f87948fffb42203d849f7cf933088877cf31b",
   "definition": {
     "assets": [
       {
-        "digest": "sha256:f2ee5c8821f02a87ae9fff0c9a9102a8cd547f2768b2ed6fb87c3066421e710d",
+        "digest": "sha256:f8c09aa7be5fdbde20b6189245df2dc568af783c5dea071316d8de17abd14932",
         "path": "implement-steps.mjs"
       }
     ],

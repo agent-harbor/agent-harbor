@@ -800,7 +800,8 @@ OPTIONS
                         (native loop driver), and before anything starts with
                         `--timeout`, `--working-copy` other than `in-place`, or
                         `--max-retries` above 100 — the script loop remains the
-                        adapter for those.
+                        adapter for those. (GW5; proposed 2026-10-31, pending
+                        the operator's approval.)
   --detach              Start the campaign in a detached child, print its
                         coordinates and return immediately. The printed id is a
                         session id: `ah session show|report|timeline <id>` and

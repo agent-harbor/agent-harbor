@@ -580,6 +580,72 @@ fn graph_selects_the_shipped_graph_adapter_of_a_fixed_loop_only() {
     }
 }
 
+/// The plan `ah implement` reads in
+/// [`graph_is_refused_by_ah_implement_on_the_native_driver`]: one pending
+/// milestone, which is all either driver needs to have a campaign to run.
+const NATIVE_DRIVER_PLAN: &str = r#"#+TITLE: Native Driver Probe
+
+* Milestones
+
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Initialize repository
+"#;
+
+/// `ah implement --graph` on an invocation the native loop driver keeps
+/// (`--mode transparent`, or the curated-backlog `--milestone-strategy`) is
+/// refused by the real binary — never run on the native driver with `--graph`
+/// silently dropped, since that driver has no shipped graph
+/// (`specs/CLI/ai-workflow.md` `--graph`).
+///
+/// `--dry-run` keeps both sides hermetic: without the refusal the native
+/// driver would print its plan and succeed, so the control below (the same
+/// invocation without `--graph` does exactly that) is what makes a missing
+/// refusal visible here as a success instead of an agent launch.
+#[test]
+fn graph_is_refused_by_ah_implement_on_the_native_driver() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plan = dir.path().join("plan.milestones.org");
+    std::fs::write(&plan, NATIVE_DRIVER_PLAN).expect("write plan");
+    let plan_arg = format!("--file={}", plan.display());
+    let implement = |extra: &[&str]| {
+        let profile = dir.path().join("profile");
+        let out = Command::new(ah_bin())
+            .envs(user_profile::user_profile_env(&profile))
+            .args(["implement", &plan_arg, "--loop=rigid", "--agent=codex", "--dry-run"])
+            .args(extra)
+            .current_dir(dir.path())
+            .reliable_output()
+            .expect("run ah implement");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for native in [
+        &["--mode=transparent"][..],
+        &["--milestone-strategy=backlog"][..],
+    ] {
+        let (ok, stdout, stderr) = implement(native);
+        assert!(
+            ok && stdout.contains("M0"),
+            "control: {native:?} without --graph is a native-driver dry run: {stdout}{stderr}"
+        );
+        let (ok, stdout, stderr) = implement(&[native, &["--graph"][..]].concat());
+        assert!(!ok, "{native:?} --graph must be refused: {stdout}");
+        assert!(
+            stderr.contains("native loop driver") && !stdout.contains("M0"),
+            "{native:?} --graph must be refused before the driver runs: {stdout}{stderr}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Prompts live in ah-lib
 // ---------------------------------------------------------------------------

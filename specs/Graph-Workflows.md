@@ -11,7 +11,8 @@
 > scheduler's versioned node union over those operations, with run-time
 > budgets, completion gates and a nested-workflow depth bound (GW4), and the
 > rigid and smart implementation loops as versioned shipped graph templates
-> run as workflow runs beside their retained script adapters (GW5);
+> run as workflow runs beside their retained script adapters (GW5, its
+> specification proposed and pending the operator's approval);
 > authoring workspaces, the registry and the WebUI are proposed.
 
 ## Overview
@@ -69,7 +70,8 @@ judgment occurs only at its existing decision points. Choice of representation
 must not change default behavior or add LLM cost. Expose both high-level graph
 and materialized round/instance state in the WebUI.
 
-[status:implemented] (GW5) `ah implement --loop rigid|smart --graph` runs the
+[status:implemented] (GW5; proposed 2026-10-31, pending the operator's
+approval) `ah implement --loop rigid|smart --graph` runs the
 mode's shipped graph; without `--graph` the script loop runs as before, and
 both command adapters are retained. Each template is committed as a registry
 revision document (`WorkflowRevision`: `name` `ah.implement.rigid` /
@@ -648,7 +650,8 @@ await writeGraph(graph, '.ah/graph-authoring', await sdk.negotiateWorkflowGraph(
   builder's `schemaVersion` and returns the server's validation context: the
   node kinds and operators it reads and its `graphNodes`/`graphDepth` limits.
 
-[status:implemented] (GW5) A session node's `prompt` is a fixed string or an
+[status:implemented] (GW5; proposed 2026-10-31, pending the operator's
+approval) A session node's `prompt` is a fixed string or an
 expression of type string (`SessionPrompt`), evaluated when the node is
 admitted as its `input` bindings are: an unknown prompt blocks the node
 (`condition_unknown`) and launches nothing, a value that is not a non-empty
@@ -937,7 +940,8 @@ SDKs negotiate it (`startWorkflowRun`, `readWorkflowRun`, `listWorkflowRuns`,
 `start_workflow_run`, …) and validate a definition with their port of the
 validator before sending it.
 
-[status:implemented] (GW5) A run may name the `agent` (a bare agent name, as
+[status:implemented] (GW5; proposed 2026-10-31, pending the operator's
+approval) A run may name the `agent` (a bare agent name, as
 `spawnSession` takes it) its session nodes launch when a node names no
 `tier`: a definition names no agent, and a task that names none of its own —
 an `ah exec` workflow task — leaves its sessions nothing to inherit. The run

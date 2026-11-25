@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement GW6 (custom authoring and program-mode integration): `--loop=custom` authors a graph in `.ah/graph-authoring/` with the program-mode protections and runs it as a GW4 workflow run, reusing the GW5 shipped implement graphs as worked examples.
-  :last_updated: 2026-10-31
-  :current_milestone: GW6
+  :next_steps: Have the operator approve GW5's four pending Spec Changes entries (specs/Graph-Workflows.md, specs/Task-Orchestration-SDK.md, specs/CLI/ai-workflow.md, specs/CLI/milestone.md), then close GW5 with `ah milestone complete GW5`; then implement GW6 (custom authoring and program-mode integration), reusing the GW5 shipped implement graphs as worked examples.
+  :last_updated: 2026-11-22
+  :current_milestone: GW5
   :executive_summary: Proposed shared operations, visual rigid/smart/custom graphs, external triggers, and WebUI workflow inspection.
   :END:
 
@@ -14,7 +14,9 @@
   :related_specs: [[file:../specs/Graph-Workflows.md][Graph Workflows]], [[file:../specs/Trigger-Bindings.md][Trigger Bindings]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration SDK]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:2026-10-06-Workspace-and-Execution-Profiles.milestones.org][Workspace and Execution Profiles (WA6, WA7)]]
   :END:
 
-  GW1, GW2, GW3, GW4 and GW5 are implemented and their verifications pass; tests of later milestones are
+  GW1 to GW4 are implemented and their verifications pass. GW5 is implemented
+  and its verifications pass; its specification changes await the operator's
+  approval. Tests of later milestones are
   planned, not existing coverage. Reuse the existing engine, SDK, session
   supervision, placement, and scheduler. Enabled-Practices runs promotion from a
   practice-owned schedule (EP5, EP9) and owns the persistent-agent lifecycle
@@ -125,7 +127,7 @@
 
 ** GW5: Visual shipped rigid/smart loops
    :PROPERTIES:
-   :status: done
+   :status: partially_completed
    :depends_on: GW4
    :complexity: large
    :END:
@@ -143,7 +145,34 @@
       description: Run existing fixtures through old and graph-backed adapters; compare ordered operations, prompts, gates, outputs, and decision-agent invocation counts.
       status: passing
       file: tests/e2e-tests/loop-modes/tests/gw_rigid_smart_parity.rs
-      supporting: =a_runs_agent_launches_its_session_nodes_and_is_part_of_its_identity= ([[file:../crates/ah-rest-server/tests/gw_structured_execution.rs][gw_structured_execution.rs]], real server: unknown agent refused with nothing recorded, the named agent launched and part of the run's identity, no agent refused at admission), =a_computed_prompt_is_evaluated_when_its_session_is_admitted=, =an_unknown_computed_prompt_blocks_the_session_and_launches_nothing=, =a_computed_prompt_that_is_not_a_non_empty_string_fails_its_session=, =a_runs_agent_is_named_on_its_session_operations_unless_the_node_names_a_tier= ([[file:../crates/ah-rest-server/src/workflow_run_tests.rs][workflow_run_tests.rs]]), =workflow_graph_fixtures_agree_with_the_canonical_validator= with fixtures =valid-computed-prompt=, =session-prompts-malformed=, =session-prompts-references= (also run by both SDKs, =just test-sdk=), =record_appends_the_sdk_routes_entry_under_the_milestone= (milestone.rs), =graph_selects_the_shipped_graph_adapter_of_a_fixed_loop_only= ([[file:../crates/ah-cli/tests/workflow_engine.rs][workflow_engine.rs]]), the ah-lib suites [[file:../ah-lib/tests/shipped-graphs.test.ts][shipped-graphs.test.ts]] (committed files equal what the sources build, revision immutability, tamper refusal, the graphs' shape), [[file:../ah-lib/tests/graph-implement-steps.test.ts][graph-implement-steps.test.ts]] (each step against real files, prompts byte-equal to the script loop's, the committed bundle run standalone) and [[file:../ah-lib/tests/graph-run-follower.test.ts][graph-run-follower.test.ts]] (=just test-ah-lib=), and the builder and SDK cases for computed prompts and the run's agent (=just test-workflow-sdk=, =just test-sdk=).
+      supporting: =a_runs_agent_launches_its_session_nodes_and_is_part_of_its_identity= ([[file:../crates/ah-rest-server/tests/gw_structured_execution.rs][gw_structured_execution.rs]], real server: unknown agent refused with nothing recorded, the named agent launched and part of the run's identity, no agent refused at admission), =a_computed_prompt_is_evaluated_when_its_session_is_admitted=, =an_unknown_computed_prompt_blocks_the_session_and_launches_nothing=, =a_computed_prompt_that_is_not_a_non_empty_string_fails_its_session=, =a_runs_agent_is_named_on_its_session_operations_unless_the_node_names_a_tier= ([[file:../crates/ah-rest-server/src/workflow_run_tests.rs][workflow_run_tests.rs]]), =workflow_graph_fixtures_agree_with_the_canonical_validator= with fixtures =valid-computed-prompt=, =session-prompts-malformed=, =session-prompts-references= (also run by both SDKs, =just test-sdk=), =record_appends_the_sdk_routes_entry_under_the_milestone= (milestone.rs), =graph_selects_the_shipped_graph_adapter_of_a_fixed_loop_only= and =graph_is_refused_by_ah_implement_on_the_native_driver= ([[file:../crates/ah-cli/tests/workflow_engine.rs][workflow_engine.rs]], the real =ah= binary: =--graph= refused with =--mode transparent= and the curated-backlog strategy, whose control without =--graph= is a native-driver dry run), =graph_is_forwarded_and_refused_on_the_native_driver= ([[file:../crates/ah-cli/src/implement.rs][implement.rs]]), the ah-lib suites [[file:../ah-lib/tests/shipped-graphs.test.ts][shipped-graphs.test.ts]] (committed files equal what the sources build, revision immutability, tamper refusal, the graphs' shape), [[file:../ah-lib/tests/graph-implement-steps.test.ts][graph-implement-steps.test.ts]] (each step against real files, prompts byte-equal to the script loop's, the committed bundle run standalone) and [[file:../ah-lib/tests/graph-run-follower.test.ts][graph-run-follower.test.ts]] (=just test-ah-lib=), and the builder and SDK cases for computed prompts and the run's agent (=just test-workflow-sdk=, =just test-sdk=).
+
+*** Spec Changes
+    - spec: specs/Graph-Workflows.md
+      sections: Loop modes and shipped graphs; Graph definition and builder; Workflow runs; Implementation; Key Integration Tests
+      summary: Specifies the rigid and smart loops as versioned shipped graph templates (registry revision documents, append-only revisions) that `ah implement --graph` runs as one workflow run beside the retained script adapters; a session node's prompt may be a string expression evaluated at admission; a run may name the agent its session nodes launch, which is part of its identity.
+      commits: fdbf30ffea
+      approval: pending
+    - spec: specs/Task-Orchestration-SDK.md
+      sections: Planned Changes: Shared Operations and Visual Workflows
+      summary: `startWorkflowRun` takes an optional `agent` that names the agent the run's session nodes launch when a node names no tier, and is part of the run's identity.
+      commits: fdbf30ffea
+      approval: pending
+    - spec: specs/CLI/ai-workflow.md
+      sections: ah implement (milestone execution)
+      summary: Adds `ah implement --graph`, which runs `--loop rigid|smart` as its shipped graph template and refuses the modes, strategies and options the template has no form for before anything starts.
+      commits: fdbf30ffea
+      approval: pending
+    - spec: specs/CLI/milestone.md
+      sections: ah milestone record
+      summary: Adds `ah milestone record <ID> --type <TYPE> [--payload <JSON>]`, which appends one typed milestone log entry with the SDK route's writer and format, for a program that holds no SDK credential.
+      commits: fdbf30ffea
+      approval: pending
+
+*** Outstanding Tasks
+    - The operator's approval of the four Spec Changes entries above. The
+      implementation and every Verification entry are done; GW5 closes with
+      =ah milestone complete GW5= once each entry reads =approved=.
 
 ** GW6: Custom authoring and program-mode integration
    :PROPERTIES:

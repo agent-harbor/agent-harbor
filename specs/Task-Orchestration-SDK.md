@@ -1947,7 +1947,8 @@ an effect, enforce their concurrency, iteration, time and token budgets
 `review` gate counts only distinct reviewers that succeeded clean — and nest
 under the run whose registered command or router started them (its
 execution's operation-bound SDK token), at most `graphDepth` deep. A run's
-projections declare `graphSchemaVersion`. `agent` (GW5) names the agent the
+projections declare `graphSchemaVersion`. `agent` (GW5; proposed 2026-10-31, pending the
+operator's approval) names the agent the
 run's session nodes launch when a node names no tier — what a loop on a task
 that names no agent of its own (an `ah exec` workflow task) needs, as it
 names `agent` on each `spawnSession` — and is part of the run's identity. See

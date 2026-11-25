@@ -182,6 +182,8 @@ EXIT CODES
 
 ### ah milestone record
 
+☐ Proposed (2026-10-31, Graph-Workflows GW5; pending the operator's approval).
+
 ```text
 ah milestone record <ID> --type <TYPE> [--payload <JSON>]
 
