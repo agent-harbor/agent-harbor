@@ -2697,7 +2697,9 @@ def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_s
     return lines
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The command line ``main`` parses; separate so a unit file's ``ExecStart`` can be checked without running."""
+
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("register", "close", "status"):
@@ -2759,7 +2761,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--app-key", type=Path, default=_default_app_key(),
                      help="the landing-queue GitHub App's private key (default: $CREDENTIALS_DIRECTORY/github-app.pem)")
     sub.add_parser("pre-push-check")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     try:
         if args.command == "pre-push-check":
