@@ -140,6 +140,8 @@ pub struct RecordingSummaryMaintainer {
     wait_changed: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Told when [`Self::folding`] empties, for [`Self::settle`].
     settled: tokio::sync::Notify,
+    /// How many transactions wrote fold rows ([`Self::fold_commits`]).
+    fold_commits: std::sync::atomic::AtomicU64,
     /// Told when the maintainer is dropped, which ends the backfill task.
     dropped: Arc<tokio::sync::Notify>,
     /// The usage ledgers of the sessions folded lately, each at the file
@@ -498,6 +500,7 @@ impl RecordingSummaryMaintainer {
             fail_wait_state: std::sync::atomic::AtomicBool::new(false),
             wait_changed: Mutex::new(None),
             settled: tokio::sync::Notify::new(),
+            fold_commits: std::sync::atomic::AtomicU64::new(0),
             dropped: Arc::new(tokio::sync::Notify::new()),
             usage_ledgers: Mutex::new(UsageLedgers::default()),
             usage_fill: Mutex::new(UsageFillQueue::default()),
@@ -670,6 +673,14 @@ impl RecordingSummaryMaintainer {
     #[cfg(test)]
     pub(crate) fn fail_wait_state_writes(&self, fail: bool) {
         self.fail_wait_state.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many transactions have written fold rows so far: each is one
+    /// SQLite commit (an fsync under `synchronous=FULL`) that the writers of
+    /// the recordings' high-water marks queue behind (Hub Hot-Path
+    /// Performance HHP-M5, audit row I10).
+    pub fn fold_commits(&self) -> u64 {
+        self.fold_commits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Wake `signal` after each fold that changes what a session waits on.
@@ -889,6 +900,7 @@ impl RecordingSummaryMaintainer {
                 let wait_changed = match advanced {
                     Ok(Some(wait_changed)) => {
                         tx.commit().await?;
+                        self.fold_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         rebuild_delivered = wait.untrusted;
                         wait_changed
                     }
@@ -922,6 +934,7 @@ impl RecordingSummaryMaintainer {
                         ah_local_db::SessionWaitStateStore::mark_partial_in_tx(&mut tx, session_id)
                             .await?;
                         tx.commit().await?;
+                        self.fold_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         true
                     }
                 };
@@ -2191,6 +2204,7 @@ mod tests {
         registry.flush_session("sess");
         maintainer.settle().await;
         let row = get().await;
+        assert!(maintainer.fold_commits() >= 1, "the row was committed");
         assert_eq!(row.recording_seq, 3, "the third agent event of the file");
         assert_eq!(
             row.origin,
