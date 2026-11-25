@@ -2128,6 +2128,55 @@ previous build's version. Cold starts and fallback images migrate as
 before. Spec: =specs/Daemon-Hot-Upgrades.md= § In-place hand-over
 (macOS), step 6, "The database".
 
+*** Status (2026-11-24, review agent: verified, committed and rebased onto =origin/agents=; NEEDS-LIVE pending)
+
+AQ7 stays =in_progress=: the NEEDS-LIVE operator run (with the Local
+Network observations of its step 5) is still to do.
+
+The 2026-11-24 implementation round was reviewed claim by claim, committed
+as two commits (code; specs, issue and this file) and rebased with the
+earlier AQ7 commits onto =origin/agents= (only this file's =:PROPERTIES:=
+conflicted; =origin/agents='s newer header kept). =specs/Live-Upgrades.md=
+has no diff. No =AQ7_MUT_*= switch is left in the code.
+
+Defect found in review and fixed: the answer-first background steps (the
+VM launchers, the sandbox-job manager) started at once, so in the image
+started as the new build they ran before the commit, against the schema
+the previous build left; a new migration they depend on would fail them
+and leave their capability off (unconfigured launcher, =501=) until the
+next restart, with no fallback. They now start only once the commit has
+applied the held-back migrations (=ready_or_deferred= awaits
+=database_ready=). That alone would deadlock: the cloud-lease reconciler's
+startup pass, awaited before the commit, waited for the sandbox-job
+manager on a sandbox-job lease. =SandboxJobLiveness= no longer waits: while
+the manager is still opening, a sandbox-job lease counts as live (not
+reaped) and a later pass decides; regression test
+=a_sandbox_job_lease_is_live_without_waiting_while_the_manager_opens=
+(=ah-cli= unit test, =sandbox_jobs_cloud_vm=). Spec updated (§ In-place
+hand-over (macOS), step 4, "Answering first"). The test-only cleanup delay
+(=AH_TEST_EXEC_HANDOVER_SLOW_CLEANUP_MS=) is now capped at 10 s, so a stray
+value in a daemon's environment only delays the =serving= record.
+
+Runs on the rebased tree (m3, =just test-rust-package*=, own target
+directory):
+- =daemon_exec_in_place=, whole binary: 8/8 (exit 0), the answer-first,
+  environment and database tests included.
+- =daemon_hot_upgrade_m3= in-place tests: 5/5; =daemon_hot_upgrade_handover=
+  in-place tests: 2/2 (exit 0).
+- =ah-server= =exec_handover=: 9/9 (exit 0), the ordering test included.
+- =ah-local-db= =deferred_migrations_leave_an_existing_schema_until_applied=: 1/1.
+- clippy =-D warnings= on all targets of =ah-cli=, =ah-rest-server=,
+  =ah-server= and =ah-local-db=: exit 0.
+- =just test-rust-package ah-local-db=: 921/921; =just test-rust-package
+  ah-server=: 409/409 (=federated_session_sync= and =session_routing=
+  included, all passed on this run).
+- Paused overnight by the campaign's disk rule (free space fell to 50 GB
+  from other workloads on the host), then resumed after 02:00: the
+  remaining runs (=ah-rest-server=, the other =ah-cli= test files AQ7
+  touched, the new liveness test and its revert check) follow on the tree
+  merged with a fresh =origin/agents=; AQ7 lands through the landing queue
+  on =acq-gaps/aq7=.
+
 ** AQ8: Compute purchase remedy
 :PROPERTIES:
 :status: completed
