@@ -172,9 +172,54 @@ the data dir is.
 ### Final assistant message
 
 `content: [{ "type": "text", "text": "done after tool" }]` with
-`stopReason: "stop"`. An error turn has not been captured yet. The `exec`
-result reports a failure as `status` other than `succeeded` (see the adapter's
-`parse_output`).
+`stopReason: "stop"`.
+
+### Thinking block
+
+Measured 2026-11-25 with a responder that streams a `thinking` block (with
+`signature_delta`) before the text. The assistant message keeps both blocks,
+in order, and renames the signature:
+
+```json
+{ "role": "assistant", "api": "anthropic-messages", "provider": "custom_provider:agent-harbor",
+  "model": "poc-model", "stopReason": "stop", "responseId": "msg_t",
+  "content": [
+    { "type": "thinking", "thinking": "M4 probe reasoning", "thinkingSignature": "sig-m4" },
+    { "type": "text", "text": "after thinking" }
+  ] }
+```
+
+The `exec.result` `output` carries the text only (`"after thinking"`).
+
+### Error turn
+
+Measured 2026-11-25 with a responder that answers every `/v1/messages` with an
+Anthropic error body: HTTP 500 `api_error`, and HTTP 400
+`invalid_request_error`. Both behave the same:
+
+- `mcode` **retries** the request (five `/v1/messages` requests after one
+  `count_tokens` for the 500), even for the 400, for about 20–27 s in all.
+- **`messages.jsonl` records nothing of the failure.** It holds the user
+  message only: no assistant message and no error record. A reader that
+  needs to know that the turn failed cannot learn it from the history.
+- The failure is in `runtime-state.sqlite`: the session's
+  `local_runtime_sessions.status` becomes `Error`;
+  `local_runtime_session_agent_state` holds the turn with the terminal
+  outcome `failed` (event `evt_<turn>_coding_failed_status_<n>`); and
+  `local_runtime_turn_ingress` marks the turn `failed`.
+  `local_runtime_message_rows` keeps the one user row.
+- The `exec` result reports it (`--output-format json`):
+
+  ```json
+  { "type": "exec.result", "status": "failed",
+    "error": { "category": "runtime",
+               "message": "BYOK provider custom_provider:agent-harbor upstream error: 500 M4 probe: internal error",
+               "retryable": true },
+    "usageSource": "unavailable", "usageIncomplete": true }
+  ```
+
+  with `retryable: true` for the 400 as well; the adapter's `parse_output`
+  turns a `status` other than `succeeded` into an error event.
 
 ## `runtime-state.sqlite`
 
@@ -229,8 +274,9 @@ resuming them with `mcode exec --session <id>` against a local responder:
 
 
 - Whether TUI and ACP sessions write `ledger.jsonl`, `display.jsonl`, `snapshot.json` and `reports/`.
-- Whether a trimmed `messages.jsonl` resumes without matching
-  `local_runtime_message_rows` and `local_runtime_session_agent_state`
-  changes.
-- The record shape of an error turn, and of a thinking block (`#thinking`
-  model variants).
+- The thinking block of MiniMax's own `#thinking` model variants (the shape
+  above is the Anthropic-compatible stream's).
+
+(A trimmed `messages.jsonl` resumes with `local_runtime_message_rows`
+unchanged — § Writing a session — and the error and thinking records are
+above.)

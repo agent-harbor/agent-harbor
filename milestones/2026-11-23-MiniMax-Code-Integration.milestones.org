@@ -176,7 +176,7 @@
 
 ** M4: Session File Format Documentation
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: M1
    :END:
 
@@ -184,9 +184,9 @@
    =ledger.jsonl=, =display.jsonl=) and the session index, per pinned version.
 
 *** Deliverables
-    - [-] =docs/research/MiniMax-Code-Session-File-Format.md= with real 0.7.6 entries (user, tool call with id, tool result, final text); the error record is still to capture
+    - [X] =docs/research/MiniMax-Code-Session-File-Format.md= with real 0.7.6 entries (user, tool call with id, tool result, final text, thinking block); an error turn writes no record to =messages.jsonl= (only the user message); the failure is in =runtime-state.sqlite= (session =Error=, agent state =failed=) and the =exec.result=
     - [X] Tool-call id field for AHR event-fusion correlation (=toolCall.id= / =toolResult.toolCallId= carry the provider =tool_use.id= unchanged)
-    - [-] Whether a trimmed =messages.jsonl= is accepted, and what else must change: the history is duplicated in =runtime-state.sqlite= (=local_runtime_message_rows=); the resume measurement is M10's
+    - [X] Whether a trimmed =messages.jsonl= is accepted, and what else must change: it is, and it is authoritative for the model; =local_runtime_message_rows= keeps the trimmed turn for display only; a new session id needs two =runtime-state.sqlite= rows (measured in M10, doc § Writing a session)
 
 *** Verification
     - Session format documented with captured examples for the pinned version
