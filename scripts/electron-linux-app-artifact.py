@@ -14,8 +14,8 @@ hand-over:
   the app's bundled CLI is: what `just stage-electron-linux-portable-cli-x64
   --print-derivations` and `scripts/stage-linux-cli-binaries.sh x64
   --print-derivation` print. The release outputs refuse a dirty tree at
-  evaluation, and the Electron build dirties it (`yarn generate-build-info`
-  rewrites a tracked file), so the producer records them before its build.
+  evaluation, so the producer records them on its clean checkout, before
+  its build writes anything.
 * `pack` writes `electron-app/release/<version>/linux-unpacked` as one tar
   archive (sorted names, numeric owners, modes and symlinks kept:
   `actions/upload-artifact` keeps neither) and a manifest naming the commit,
