@@ -1434,6 +1434,12 @@ fn source_layout(agent: SessionFileAgent, path: &Path) -> SourceLayout {
         // A line may be a transaction frame of several records; the reader
         // unwraps it ([`ah_agents::session_watchers::muse`]).
         SessionFileAgent::Muse => SourceLayout::Watcher,
+        // One SQLite store with OpenCode's message/part schema, read through
+        // the ZCode watcher ([`ah_agents::session_watchers::zcode`]).
+        SessionFileAgent::Zcode => SourceLayout::Watcher,
+        // One `messages.jsonl` per session, read through the MiniMax Code
+        // watcher ([`ah_agents::session_watchers::minimax_code`]).
+        SessionFileAgent::MinimaxCode => SourceLayout::Watcher,
     }
 }
 

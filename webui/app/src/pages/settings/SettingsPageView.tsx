@@ -25,9 +25,13 @@ import {
 import { buildDisabledCard } from '@agent-harbor/rest-client';
 import { ThemeList } from '~/components/common/ThemeList';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
-import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
+import {
+  VoicePanel,
+  type TranscriptSegment,
+} from '@agent-harbor/webui-shared/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
 import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
+import { CapabilityPolicySettings } from '~/components/settings/CapabilityPolicySettings';
 import type {
   ExtrasListResponse,
   ExtraDefaultsResponse,
@@ -54,7 +58,7 @@ import type {
   VoicePermissionState,
   VoiceScreenContextMode,
   VoiceTtsEngine,
-} from '~/viewmodel/voice-vm';
+} from '@agent-harbor/webui-shared/viewmodel/voice-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 import { SETTINGS_TABS as TABS, type SettingsPageVM } from './settings-page-vm';
@@ -262,6 +266,9 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
               <ExtrasSettings />
               <ExtrasDefaultEditors />
             </div>
+          </Show>
+          <Show when={activeTab() === 'capability-policy'}>
+            <CapabilityPolicySettings />
           </Show>
           <Show when={activeTab() === 'telemetry'}>
             <TelemetryHealthSettings />

@@ -10,7 +10,7 @@
 
 import { ModelSwitchDialog } from '../../components/task-details/ModelSwitchDialog';
 import { formatAttachmentSize } from './composer-attachments';
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
 import {
@@ -35,7 +35,7 @@ import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar'
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityFeed } from '../../components/task-details/ActivityFeed';
 import { GuiStyleMenuButton } from '../../components/task-details/GuiStyleControl';
-import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
+import { StartingPointCard } from '@agent-harbor/webui-shared/components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
@@ -48,7 +48,7 @@ import {
   TaskPriorityLight,
   createSessionPriority,
 } from '../../components/task-details/TaskPriorityLight';
-import { TaskProgressViewer } from '../../components/task-details/TaskProgressViewer';
+import { TaskProgressViewer } from '@agent-harbor/webui-shared/components/task-details/TaskProgressViewer';
 import {
   PageTopBar,
   TopBarSearch,
@@ -63,18 +63,21 @@ import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-de
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
-import { InstructionsCard } from '../../components/task-details/InstructionsCard';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 import { OpenQuestions } from '../../components/task-details/OpenQuestions';
-import { ContextFilesPanel } from '../../components/task-details/ContextFilesPanel';
+import { ContextFilesPanel } from '@agent-harbor/webui-shared/components/task-details/ContextFilesPanel';
 import {
   ActiveAgentsPill,
   SessionBreadcrumbs,
-} from '../../components/task-details/SessionBreadcrumbs';
-import { ProgressDot, progressDotTone } from '../../components/task-details/ProgressDot';
-import { ShareControl } from '../../components/task-details/ShareControl';
+} from '@agent-harbor/webui-shared/components/task-details/SessionBreadcrumbs';
+import {
+  ProgressDot,
+  progressDotTone,
+} from '@agent-harbor/webui-shared/components/task-details/ProgressDot';
+import { ShareControl } from '@agent-harbor/webui-shared/components/task-details/ShareControl';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
-import { ActivityStrip } from '../../components/task-details/ActivityStrip';
+import { ActivityStrip } from '@agent-harbor/webui-shared/components/task-details/ActivityStrip';
 import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
 import { LATEST_MOMENT_MS } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import { isVerbosityKey, nextVerbosity } from '../../components/task-details/VerbosityControl';
@@ -84,22 +87,22 @@ import {
 } from '@agent-harbor/webui-shared/lib/ui-settings';
 import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
-import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
-import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
-import { ContextReconstructionHint } from '../../components/task-details/ContextReconstructionHint';
-import { SessionUpgradeBadges } from '../../components/common/SessionUpgradeBadges';
+import { SnapshotBrowser } from '@agent-harbor/webui-shared/components/task-details/SnapshotBrowser';
+import { TaskHealthChips } from '@agent-harbor/webui-shared/components/task-details/TaskHealthChips';
+import { ContextReconstructionHint } from '@agent-harbor/webui-shared/components/task-details/ContextReconstructionHint';
+import { SessionUpgradeBadges } from '@agent-harbor/webui-shared/components/common/SessionUpgradeBadges';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
-} from '../../components/task-details/TaskDetailsShell';
+} from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
-import { SudoApprovalCard } from '../../components/task-details/cards/SudoApprovalCard';
-import { DomainApprovalCard } from '../../components/task-details/cards/DomainApprovalCard';
-import { SuggestionCard } from '../../components/task-details/cards/SuggestionCard';
-import { ApprovalRequestCard } from '../../components/task-details/cards/ApprovalRequestCard';
-import { LoginRequiredCard } from '../../components/task-details/cards/LoginRequiredCard';
-import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
+import { SudoApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/SudoApprovalCard';
+import { DomainApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/DomainApprovalCard';
+import { SuggestionCard } from '@agent-harbor/webui-shared/components/task-details/cards/SuggestionCard';
+import { ApprovalRequestCard } from '@agent-harbor/webui-shared/components/task-details/cards/ApprovalRequestCard';
+import { LoginRequiredCard } from '@agent-harbor/webui-shared/components/task-details/cards/LoginRequiredCard';
+import { promptDisplayTitle } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 import { forkDisplayTitle } from '../../viewmodel/fork-title';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
@@ -433,6 +436,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setShowSnapshotBrowser,
     setStreamTerminalSessionId,
     setTaskListVisible,
+    hideSidebar,
+    sidebarsFit,
     setTerminalGrid,
     setTerminalWatchOnly,
     sharingPolicy,
@@ -694,24 +699,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           aria-label="Center panel view"
           data-testid="center-view-tabs"
         >
-          {/* GUI and its GUI style (activity-feed-gui.md FST-B-25): the box beside
-              "GUI" opens the style menu; "GUI" itself switches views. */}
+          {/* GUI and its GUI style (activity-feed-gui.md FST-B-25), `[[E] GUI]`:
+              the style box in front of "GUI" opens the style menu; "GUI"
+              itself switches views. */}
           <span
             class={`${CENTER_TAB_CLASS} gap-0 p-0`}
             data-selected={centerView() === 'activity'}
             role="presentation"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={centerView() === 'activity'}
-              data-testid="center-view-tab-activity"
-              title="GUI: the conversation and the agent's activity, rendered"
-              onClick={() => switchCenterView('activity')}
-              class="self-stretch py-0.5 pl-2.5 pr-1"
-            >
-              GUI
-            </button>
             <GuiStyleMenuButton
               level={verbosity()}
               saved={savedVerbosity()}
@@ -723,6 +718,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               guiShown={centerView() === 'activity'}
               onShowGui={() => switchCenterView('activity')}
             />
+            <button
+              type="button"
+              role="tab"
+              aria-selected={centerView() === 'activity'}
+              data-testid="center-view-tab-activity"
+              title="GUI: the conversation and the agent's activity, rendered"
+              onClick={() => switchCenterView('activity')}
+              class="self-stretch py-0.5 pl-1 pr-2.5"
+            >
+              GUI
+            </button>
           </span>
           <button
             type="button"
@@ -1378,6 +1384,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           resizable
           expanded={expandedSidebar()}
           onExpandedChange={setExpandedSidebar}
+          onSidebarHide={hideSidebar}
+          onSidebarsFit={sidebarsFit}
+          sidebarLabels={{ right: 'Changes' }}
           taskList={<WorkspaceSidebar vm={sidebar} />}
           center={
             <Show

@@ -59,8 +59,6 @@
 
 use ah_core::task_manager_wire::TaskManagerMessage;
 use anyhow::{Context, Result, bail};
-#[cfg(unix)]
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -865,28 +863,13 @@ impl RecorderHandle {
     pub async fn inject_input(&mut self, input: &str) -> Result<()> {
         debug!("Injecting input via session socket: {:?}", input);
 
-        let mut socket = ah_ipc::connect(&self.session_socket).await.with_context(|| {
-            format!(
-                "Failed to connect to session socket; {}",
-                self.output_log_hint()
-            )
-        })?;
-
-        // Current protocol: length-prefixed SSZ TaskManagerMessage. The recorder
-        // reads these frames from the session socket (record.rs
+        // The recorder reads these frames from the session socket (record.rs
         // `setup_session_socket`) and forwards InjectInput bytes to the PTY.
-        let frame =
-            TaskManagerMessage::InjectInput(input.as_bytes().to_vec()).to_length_prefixed_bytes();
-        socket
-            .write_all(&frame)
-            .await
-            .with_context(|| format!("write InjectInput frame; {}", self.output_log_hint()))?;
-        socket
-            .flush()
-            .await
-            .with_context(|| format!("flush InjectInput frame; {}", self.output_log_hint()))?;
-
-        Ok(())
+        self.send_session_command(
+            TaskManagerMessage::InjectInput(input.as_bytes().to_vec()),
+            "InjectInput",
+        )
+        .await
     }
 
     /// Deliver a human answer (Agent-Question-Automation M14 human path) to the
@@ -903,60 +886,70 @@ impl RecorderHandle {
             "Delivering human question answer via session socket: {:?}",
             answer
         );
-        let mut socket = ah_ipc::connect(&self.session_socket).await.with_context(|| {
-            format!(
-                "Failed to connect to session socket; {}",
-                self.output_log_hint()
-            )
-        })?;
-        let frame = TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec())
-            .to_length_prefixed_bytes();
-        socket.write_all(&frame).await.with_context(|| {
-            format!(
-                "write DeliverQuestionAnswer frame; {}",
-                self.output_log_hint()
-            )
-        })?;
-        socket.flush().await.with_context(|| {
-            format!(
-                "flush DeliverQuestionAnswer frame; {}",
-                self.output_log_hint()
-            )
-        })?;
-        Ok(())
+        self.send_session_command(
+            TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec()),
+            "DeliverQuestionAnswer",
+        )
+        .await
     }
 
-    async fn signal_recorded_process_tree(&self, signal: u32) -> Result<()> {
+    /// Send one command frame over the recorder's session socket and keep the
+    /// connection until the recorder acknowledges it
+    /// ([`ah_core::session_control::send_acknowledged`]). A client that closed
+    /// right after its write could be refused on macOS, where the recorder
+    /// attests a peer by a pid the kernel stops reporting once the peer has
+    /// closed, and its frame was then dropped without a trace (`specs/Auto-Daemonization.md`, the session socket's steering rule;
+    /// `test_recorder_obeys_a_socket_stop_sent_while_it_cannot_accept` in
+    /// `tests/recorder_integration.rs`).
+    ///
+    /// A refused or unapplied frame is an error; an unconfirmed one (a recorder
+    /// binary that predates acknowledgements, or no answer in time) is logged
+    /// and accepted, as every frame was before acknowledgements.
+    pub async fn send_session_command(&self, frame: TaskManagerMessage, what: &str) -> Result<()> {
         let mut socket = ah_ipc::connect(&self.session_socket).await.with_context(|| {
             format!(
-                "connect to recorder session socket {} for signal {signal}; {}",
+                "connect to recorder session socket {} for {what}; {}",
                 self.session_socket.display(),
                 self.output_log_hint()
             )
         })?;
-        TaskManagerMessage::Signal(signal)
-            .write_to(&mut socket)
-            .await
-            .with_context(|| {
-                format!(
-                    "send signal {signal} to recorded process tree; {}",
-                    self.output_log_hint()
-                )
-            })?;
-        socket.flush().await.with_context(|| {
-            format!(
-                "flush recorded process tree signal; {}",
-                self.output_log_hint()
-            )
-        })?;
+        let outcome = ah_core::session_control::send_acknowledged(
+            &mut socket,
+            std::slice::from_ref(&frame),
+            ah_core::session_control::SESSION_CONTROL_ACK_TIMEOUT,
+        )
+        .await
+        .with_context(|| format!("send {what} frame; {}", self.output_log_hint()))?
+        .into_result()
+        .with_context(|| format!("{what} frame dropped; {}", self.output_log_hint()))?;
+        if let ah_core::session_control::SessionControlOutcome::Unconfirmed(reason) = outcome {
+            warn!(%reason, what, "recorder did not confirm a session-socket command");
+        }
         Ok(())
     }
 
+    async fn signal_recorded_process_tree(&self, signal: u32) -> Result<()> {
+        self.send_session_command(
+            TaskManagerMessage::Signal(signal),
+            &format!("Signal({signal})"),
+        )
+        .await
+    }
+
+    /// [`Self::signal_recorded_process_tree`] without an async runtime, for
+    /// `Drop`. Bounded like it: every read times out.
     #[cfg(unix)]
     fn signal_recorded_process_tree_sync(&self, signal: u32) -> std::io::Result<()> {
+        let timeout = ah_core::session_control::SESSION_CONTROL_ACK_TIMEOUT;
         let mut socket = std::os::unix::net::UnixStream::connect(&self.session_socket)?;
-        socket.write_all(&TaskManagerMessage::Signal(signal).to_length_prefixed_bytes())?;
-        socket.flush()
+        socket.set_read_timeout(Some(timeout))?;
+        socket.set_write_timeout(Some(timeout))?;
+        let outcome = ah_core::session_control::send_acknowledged_blocking(
+            &mut socket,
+            &[TaskManagerMessage::Signal(signal)],
+            timeout,
+        )?;
+        outcome.into_result().map(|_| ()).map_err(std::io::Error::other)
     }
 
     /// Send input directly via stdin (fallback if the session socket is unavailable).
@@ -1279,6 +1272,8 @@ impl RecorderBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::io::Write as _;
 
     /// The environment prefix and the argv must come out of ONE tokenization,
     /// and the split must stop at the executable — a later `key=value` ARGUMENT

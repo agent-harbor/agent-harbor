@@ -140,7 +140,14 @@ modals are where they configure something larger. Top workflows:
   popup is rendered and `followAnchor` has measured its height — the free
   edge, which grows by a few px (`min-height`) onto a row under it. The
   share menu and the session navigator are placed by it like every other
-  anchored popup (no `absolute` call-site offsets).
+  anchored popup (no `absolute` call-site offsets). An inline overlay
+  attached to a row (an open question's form, [feedback.md FB-26–FB-28](feedback.md))
+  follows the same rule without the helper: it is placed in its rows' own
+  box, so its sides are the rows' sides and its top edge the rows' bottom
+  edge (never a few px under the row with the container's padding and rule
+  between), and at full height its bottom edge lies on the edge it stops
+  at (the dock's top), covering whatever runs between instead of leaving a
+  sliver of it.
 - **POP-14** Hover-opened popups (the strip, tooltips) open after ≥ 300 ms
   (tooltips 400–500 ms), stay open while the pointer moves into them, and
   close ≤ 150 ms after it leaves both.
@@ -223,7 +230,8 @@ modals are where they configure something larger. Top workflows:
 - **POP-27** Toasts appear bottom-right above the status bar (or top-right
   **below** the 54 px top bar, never over it — today `top-4 right-4` covers
   the search box and the right toggle), 360 px wide, the popup surface with
-  a 3 px leading status rail and a 16 px status icon (not emoji glyphs),
+  the status tint and a 16 px status icon (not emoji glyphs; no leading
+  status rail (Design-System.md, "Borders", rule 7)),
   13 px message, an optional action button and a 24 px close; at most three
   stacked with 8 px gaps; info/success auto-dismiss after 5 s (paused on
   hover/focus), errors persist until dismissed; `role="status"` for info,
@@ -374,7 +382,7 @@ popup-open story (proposed id).
 | 36  | Arena mode picker                          | `ArenaModePicker`                                                                                               | radio group       | ✗                  | `components-arenamodepicker--default`, `components-arenamodepicker--balanced-selected`                                                                                                                                                                                                                                                                                                                                              |
 | 37  | Select (tom-select)                        | `TomSelect`                                                                                                     | listbox           | ✗                  | needs a story of an open select inside `task-feed-launchoptionsmodal--default`                                                                                                                                                                                                                                                                                                                                                      |
 | 38  | Dashboard filter dropdown                  | `TaskFeedHeader`                                                                                                | listbox           | ✓                  | needs `pages-dashboard--filter-open`                                                                                                                                                                                                                                                                                                                                                                                                |
-| 39  | Executor summary popover                   | `ExecutorSummary`                                                                                               | panel             | ✓                  | `components-layout-executorsummary--multi-os` etc. (closed); needs `components-layout-executorsummary--open`                                                                                                                                                                                                                                                                                                                        |
+| 39  | Executor summary popover                   | `ExecutorSummary`                                                                                               | panel             | ✓                  | `components-layout-executorsummary--multi-os-open`, `--all-unavailable-open` (open); `--multi-os` etc. (closed)                                                                                                                                                                                                                                                                                                                     |
 | 40  | Channel settings row menu                  | `ChannelSettings`                                                                                               | menu              | ✓ z-10             | needs `components-portal-channelsettings--row-menu-open`                                                                                                                                                                                                                                                                                                                                                                            |
 | 41  | Account menu (legacy, unmounted)           | `AccountMenu`                                                                                                   | menu              | ✓                  | `components-layout-accountmenu--local-mode`, `components-layout-accountmenu--platform-mode`, `components-layout-accountmenu--no-executors`                                                                                                                                                                                                                                                                                          |
 | 42  | Notification panel (removed)               | — (removed 2026-11-24; replaced by the status bar's inbox, #13)                                                 | drawer            | —                  | —                                                                                                                                                                                                                                                                                                                                                                                                                                   |

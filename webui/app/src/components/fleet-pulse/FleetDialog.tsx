@@ -448,7 +448,7 @@ function cpuDetail(vm: FleetPulseVM): string {
   const parts: string[] = [];
   if (c.overloaded > 0) parts.push(`▲ ${c.overloaded} overloaded`);
   if (c.underused > 0) parts.push(`${c.underused} under-used`);
-  if (c.offline > 0) parts.push(`${c.offline} offline (hatched)`);
+  if (c.offline > 0) parts.push(`${c.offline} offline (dotted, at the right)`);
   return parts.length > 0 ? parts.join(' · ') : 'At the ideal';
 }
 
@@ -825,7 +825,7 @@ function ComputeView(props: { vm: FleetPulseVM }): JSX.Element {
     <>
       <Plot
         title="Fleet CPU now"
-        blurb={`One bar per executor, most loaded first. The dashed rectangle is the ideal (${Math.round(CPU_TARGET * 100)}% of each machine's cores): a healthy fleet fills it; idle machines leave it incomplete; CPU demand the cores cannot serve (PSI CPU pressure, else load beyond the cores, or steal) rises above it, shaded toward red; offline machines are the hatched slots at the right, in proportion to their number.`}
+        blurb={`Each executor's CPU demand along the line, the most loaded at the left. The thin line is the ideal (${Math.round(CPU_TARGET * 100)}% of each machine's cores): a healthy fleet is a straight line on it; idle machines dip below it; CPU demand the cores cannot serve (PSI CPU pressure, else load beyond the cores, or steal) rises above it, shaded toward red; offline machines are the dotted right end, in proportion to their number.`}
         figure={cpuDetail(vm)}
         testId="fleet-plot-compute-profile"
       >
@@ -957,14 +957,22 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
     return h.state === 'ready' ? h.value : null;
   });
   const answeredTotal = () =>
-    (op()?.answered ?? []).reduce(
+    (op()?.by_responder ?? []).reduce(
       (acc, d) => ({
         operator: acc.operator + d.operator,
         manager: acc.manager + d.manager,
-        automatic: acc.automatic + d.automatic,
+        auto_answer: acc.auto_answer + d.auto_answer,
       }),
-      { operator: 0, manager: 0, automatic: 0 },
+      { operator: 0, manager: 0, auto_answer: 0 },
     );
+  // The history's target when it carries one, else the snapshot's operator block.
+  const target = () => {
+    const b = vm.balance();
+    return (
+      op()?.target_seconds ??
+      (b.state === 'ready' ? (b.value.operator?.target_response_seconds ?? null) : null)
+    );
+  };
   return (
     <>
       <SupplyPlot vm={vm} factor="operator" />
@@ -1000,12 +1008,7 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
             format={v => durationFmt(v * 60)}
             formatTime={timeFormat(vm.range())}
             reference={
-              op()!.target_seconds
-                ? {
-                    value: op()!.target_seconds! / 60,
-                    label: `Target ${durationFmt(op()!.target_seconds!)}`,
-                  }
-                : null
+              target() ? { value: target()! / 60, label: `Target ${durationFmt(target()!)}` } : null
             }
             testId="fleet-chart-operator-latency"
           />
@@ -1050,7 +1053,7 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
             </div>
             <div class="rounded-md bg-surface-inset px-2 py-1.5">
               <dt class="text-[11px] text-secondary">Automatic</dt>
-              <dd class="tabular-nums text-heading">{answeredTotal().automatic}</dd>
+              <dd class="tabular-nums text-heading">{answeredTotal().auto_answer}</dd>
             </div>
           </dl>
         </Show>

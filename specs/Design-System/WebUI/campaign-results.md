@@ -111,9 +111,21 @@ product").
   per separation, a structural hairline for cards and panels, strong edges only
   on controls and popups, shared inset and gutter tokens, popup edge snapping
   (POP-54). Border density and alignment: about 4 before, 7 after pass 1, 8
-  after pass 2; pass 3 (affordance regressions) in progress.
+  after pass 2, 8.5 after pass 3 (affordance regressions restored; overall
+  craft 8). The launcher's repository and branch selects hug their value with
+  the themed chevron right after the label (DASH-81).
 - **Activity feed**: every colour derives from the theme tokens; the jump to
   latest is the small round corner button again (FEED-51).
+- **No left-edge accent bars** (Design-System.md "Borders" rule 7): no card,
+  row, callout or selection carries a coloured left bar; state is the chip,
+  a tint or an icon, selection a brand tint with a brand edge all round.
+  Guarded by `no-left-accent-bars.test.ts`.
+- **`[[E] GUI]`** (FST-B-25, CARD-5, ETS-AREQ2): the GUI style box sits in
+  front of the GUI label.
+- **Neutral grey dark themes** (Themes.md THM-1..3, THM-7): Graphite (VS
+  Code Dark Modern), Charcoal (JetBrains New UI Dark), Dusk (GitHub Dark
+  Dimmed), each passing the theme-contrast test. Whether one replaces Neon
+  Cyan as the default dark theme is an open operator decision.
 
 ## Spec accuracy
 
@@ -183,4 +195,9 @@ send-and-stay shortcut are specified by the composer work that builds them.
 - Minor notes per group remain in the last review of each group
   (`~/.cache/claude-tmp/design-campaign/reviews/`), e.g. dashboard grid row
   gaps, raw backticks in question rows, the switcher's truncated repository
-  count, home text measure at 1920.
+  count, home text measure at 1920. From the last border review: the
+  feedback form's bottom edge sits 10 px above the composer; the composer's
+  model pill is outlined and divided, with a bright segment edge in dark; the
+  "Y" author square, the device-code box drawn as an input and the outlined
+  raw-LLM chips; an orphan model chevron; Portal tabs cut at "S…" in narrow
+  widths; the Settings theme grid's side margins.

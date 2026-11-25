@@ -29,7 +29,7 @@ import {
   detectDefaultBranch,
   sortBranchesWithDefaultFirst,
   isValidBranchName,
-} from '../branch-selector-vm';
+} from '@agent-harbor/webui-shared/viewmodel/branch-selector-vm';
 
 // =============================================================================
 // Test Fixtures

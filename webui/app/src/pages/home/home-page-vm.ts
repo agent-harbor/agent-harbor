@@ -11,12 +11,16 @@
 
 import { createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
-import { createSidebarPreference } from '@agent-harbor/webui-shared/lib/sidebar-preference';
+import {
+  createShownSidebars,
+  createSidebarPreference,
+} from '@agent-harbor/webui-shared/lib/sidebar-preference';
+import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
 
 import type {
   LaunchCodingTaskChoice,
   LaunchOptions,
-} from '../../components/task-feed/draft/LaunchOptionsModal';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 import {
   CODING_TASK_SEND_TO,
   NO_REPOSITORY_ID,
@@ -37,7 +41,7 @@ import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplet
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import { treeSearchCompletions } from '../../components/sidebar/tree-search';
 import { DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
-import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import type { HomeServices } from './services';
 import { HomeNotFoundError, HomeProblemError, HomeQuestionsUnavailable } from './types';
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
@@ -107,9 +111,19 @@ export function createHomePageVM(
 
   // The task page's layout (TaskDetailsLayoutVM): the sidebar is its task list,
   // the changes sidebar its files column.
-  // Open or closed as the user keeps them on every page (TOP-66, `ui.sidebar.*`).
-  const [treeVisible, setTreeVisible] = createSidebarPreference('left');
-  const [changesVisible, setChangesVisible] = createSidebarPreference('right');
+  // Open or closed as the user keeps them on every page (TOP-66, `ui.sidebar.*`);
+  // a window too narrow for both beside the centre starts with the page alone,
+  // and the width hides them without changing the choice (shell-layout.ts,
+  // WUI-SH-12).
+  const sidebars = createShownSidebars(
+    createSidebarPreference('left'),
+    createSidebarPreference('right'),
+    sidebarsStartHidden(),
+  );
+  const treeVisible = sidebars.left.shown;
+  const setTreeVisible = sidebars.left.set;
+  const changesVisible = sidebars.right.shown;
+  const setChangesVisible = sidebars.right.set;
   const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(params.expanded ?? null);
   const layout = () =>
     new TaskDetailsLayoutVM({
@@ -627,6 +641,10 @@ export function createHomePageVM(
     layout,
     toggleTree: () => setTreeVisible(v => !v),
     toggleChanges: () => setChangesVisible(v => !v),
+    /** The shell hid a sidebar for the width; the user's choice stays. */
+    hideSidebar: sidebars.onSidebarHide,
+    /** The window is wide enough again: what the width hid shows again. */
+    sidebarsFit: sidebars.onSidebarsFit,
 
     sendTo,
     sendToModel,

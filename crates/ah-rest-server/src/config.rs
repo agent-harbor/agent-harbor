@@ -489,6 +489,13 @@ pub struct ServerConfig {
     /// Launched sessions are told it as `AH_DAEMON_SESSION_URL`.
     pub session_listener_addr: Option<SocketAddr>,
 
+    /// Where to serve `GET /metrics` (Prometheus text format), on a listener
+    /// of its own; `None` (the default) serves no metrics. It carries no
+    /// credential and no per-session label, and has no authentication: bind
+    /// it to loopback or a network only the metrics collector reaches
+    /// (`specs/CLI/server.md` `--metrics-listen`, HHP-M1).
+    pub metrics_listen: Option<SocketAddr>,
+
     /// Path to SQLite database
     pub database_path: String,
 
@@ -838,6 +845,12 @@ pub struct ServerConfig {
     /// native TUI processes under the normal runner; `ah` runs them on the
     /// long-lived ACP host when the agent has an ACP command.
     pub manager_agent_ui_style: ah_domain_types::AgentUiStyle,
+
+    /// How long the Manager's sessions live: `manager.event-forking-ttl`,
+    /// `manager.max-tokens-in-fork`, `manager.busy-fork-policy` and
+    /// `conversation-stickiness-secs` (`specs/Manager-Agent.md` FM-AREQ25,
+    /// FM-AREQ27). The default is one fresh fork per event.
+    pub manager_event_forks: crate::manager_event_forks::EventForkSettings,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1213,6 +1226,16 @@ pub struct ServerConfig {
     /// blob-less mirrors) and the section of the user's own configuration.
     pub repository_fetcher: ah_repository_fetcher::FetcherConfig,
 
+    /// `[badges]`: the periodic badge merge detector's cadence and lookback
+    /// (`specs/Configuration.md` § "`[badges]` Section", badge M6, D7). The
+    /// default is the built-in one (one minute, 90 days), with the section of
+    /// the server's TOML file laid over it ([`Self::load_toml_file`]); the
+    /// per-user daemon and `ah server start` lay the section of the user's
+    /// own configuration over it instead. `None` when that section was
+    /// refused: the detector does not start, and the rest of the server
+    /// runs.
+    pub badge_merge_detector: Option<crate::badge_periodic_merge::DetectorSettings>,
+
     /// `[named-starting-points]`: keep the named starting points of enrolled
     /// workspaces prepared and current on this server
     /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
@@ -1538,6 +1561,7 @@ impl Default for ServerConfig {
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
             session_listener_addr: None,
+            metrics_listen: None,
             database_path,
             single_owner_postgres: false,
             enable_cors: false,
@@ -1594,6 +1618,7 @@ impl Default for ServerConfig {
             manager_account: None,
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),
+            manager_event_forks: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1665,6 +1690,7 @@ impl Default for ServerConfig {
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
+            badge_merge_detector: Some(Default::default()),
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
@@ -2110,10 +2136,23 @@ pub async fn resolve_session_org_context(
     org_id: &str,
     workspace_root: Option<&std::path::Path>,
 ) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
+    resolve_org_context_in_workspace(db, org_id, workspace_root, None).await
+}
+
+/// [`resolve_session_org_context`] with the DB workspace layer of catalog
+/// workspace `workspace_uid` (`ws_<ULID>`) merged too: the org configuration
+/// of that workspace, which decides who holds `org.change` for its capability
+/// policy (APR-AREQ11). `None` resolves the tenant's own configuration.
+pub async fn resolve_org_context_in_workspace(
+    db: &Database,
+    org_id: &str,
+    workspace_root: Option<&std::path::Path>,
+    workspace_uid: Option<&str>,
+) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
     let selectors = DbLayerSelectors {
         org_id,
         team_key: None,
-        workspace_key: None,
+        workspace_key: workspace_uid,
         repo_key: None,
     };
     let paths = config_core::paths::discover_paths(workspace_root);
@@ -2483,6 +2522,12 @@ pub struct TomlConfig {
     /// section type the daemon's configuration uses too, unknown keys refused.
     #[serde(default, rename = "repository-fetcher")]
     pub repository_fetcher: Option<ah_config_types::repository_fetcher::RepositoryFetcherConfig>,
+
+    /// `[badges]`: the periodic badge merge detector
+    /// (`specs/Configuration.md` § "`[badges]` Section"), the section type the
+    /// daemon's configuration uses too, unknown keys refused.
+    #[serde(default)]
+    pub badges: Option<ah_config_types::badges::BadgesConfig>,
 
     /// `[named-starting-points]`: named starting-point maintenance.
     #[serde(default, rename = "named-starting-points")]
@@ -3173,6 +3218,23 @@ impl ServerConfig {
                     &settings,
                 )
                 .map_err(invalid)?;
+        }
+        // `[badges]`: a malformed or out-of-range entry stops the server, as
+        // for `[repository-fetcher]` (`specs/Configuration.md` § "`[badges]`
+        // Section", "Refusal").
+        if let Some(section) = &toml_config.badges {
+            let settings = section.validate().map_err(|error| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key: error.key,
+                message: error.message,
+            })?;
+            config.badge_merge_detector = Some(
+                config
+                    .badge_merge_detector
+                    .clone()
+                    .unwrap_or_default()
+                    .with_badges_settings(&settings),
+            );
         }
         crate::repository_fetcher::check_repository_fetcher_deployment(
             &config.repository_fetcher,

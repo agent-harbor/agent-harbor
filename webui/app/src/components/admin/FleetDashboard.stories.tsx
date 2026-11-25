@@ -12,7 +12,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { FleetDashboard } from './FleetDashboard';
-import type { FleetStatus } from '~/viewmodel/fleet-vm';
+import type { FleetStatus } from '@agent-harbor/webui-shared/viewmodel/fleet-vm';
 
 // =============================================================================
 // Meta

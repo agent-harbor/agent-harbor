@@ -13,8 +13,11 @@ import { Title } from '@solidjs/meta';
 import { For, Show, createEffect, on, onCleanup, type JSX } from 'solid-js';
 import { createStickToBottom } from '@agent-harbor/webui-shared/lib/stick-to-bottom';
 
-import { InstructionsCard } from '../../components/task-details/InstructionsCard';
-import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
+import {
+  LaunchOptionsModal,
+  CODING_TASK_SEND_TO,
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sidebar/ChangesSidebar';
@@ -28,13 +31,12 @@ import {
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
-} from '../../components/task-details/TaskDetailsShell';
+} from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
 import { OpenQuestions } from '../../components/task-details/OpenQuestions';
 import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
 import type { Conversation, Turn as TurnRecord } from './types';
-import { CODING_TASK_SEND_TO } from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 
 const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
   operator: 'You',
@@ -523,11 +525,12 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         class="min-h-0 flex-1"
         layout={vm.layout()}
         testId="home-page"
-        taskListAlwaysVisible
-        filesAlwaysVisible
         resizable
         expanded={vm.fullWidth()}
         onExpandedChange={vm.setFullWidth}
+        onSidebarHide={vm.hideSidebar}
+        onSidebarsFit={vm.sidebarsFit}
+        sidebarLabels={{ right: 'Changes' }}
         taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={
           <section

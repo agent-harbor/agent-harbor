@@ -17,7 +17,10 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
-import { PlanCard, type PlanEntry } from '../PlanCard';
+import {
+  PlanCard,
+  type PlanEntry,
+} from '@agent-harbor/webui-shared/components/task-details/cards/PlanCard';
 
 describe('M0.6: PlanCard Component Tests', () => {
   afterEach(() => {

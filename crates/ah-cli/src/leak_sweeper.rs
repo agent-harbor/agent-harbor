@@ -127,8 +127,12 @@ pub fn spawn_periodic() -> Option<tokio::task::JoinHandle<()>> {
         loop {
             tick.tick().await;
             let ledger = if zfs { ledger_names().await } else { None };
-            if let Err(error) =
-                tokio::task::spawn_blocking(move || run_pass(ledger.as_ref(), zfs)).await
+            // HHP-M1: each pass is timed as the `gc` job.
+            if let Err(error) = ah_hub_metrics::time_job(
+                ah_hub_metrics::Job::Gc,
+                tokio::task::spawn_blocking(move || run_pass(ledger.as_ref(), zfs)),
+            )
+            .await
             {
                 tracing::warn!(target: "ah::leak_gc", error = %error, "leak GC pass panicked");
             }

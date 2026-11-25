@@ -17,7 +17,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent, within } from '@solidjs/testing-library';
 
-import { SessionBreadcrumbs } from '../SessionBreadcrumbs';
+import { SessionBreadcrumbs } from '@agent-harbor/webui-shared/components/task-details/SessionBreadcrumbs';
 
 describe('M0.6: SessionBreadcrumbs Component Tests', () => {
   afterEach(() => {

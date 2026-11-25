@@ -152,6 +152,16 @@
 #   PostgreSQL: refused likewise, the SQLite file untouched and no
 #   `postgresql/` created.
 #
+# Changing the choice on purpose (spec § 5, `ah server hub-select --reset`; at
+# the end of the `aws` machine's run, after its reboot): the command refuses
+# while the hub runs and leaves the record alone; with the hub stopped it
+# removes the record and nothing else (the SQLite file, the internal CA and
+# the launcher file stay) and a second run is a no-op; the next selection
+# resolves the edited input again, so PostgreSQL next to the SQLite data is
+# refused (no record, no `postgresql/`, the hub does not start); once the
+# database is corrected the new record holds the new input, `ah server status`
+# shows no drift, the CA's root is unchanged and the hub is healthy.
+#
 # The PostgreSQL profile's memory settings are sized for the specified 8 GiB
 # hosts; the test machines have 3 GiB, so the test lowers `sharedBuffers`,
 # `effectiveCacheSize` and `maxConnections` as ah-fleet-hub-volume-test.nix does
@@ -862,6 +872,26 @@ pkgs.testers.runNixOSTest {
           if failed:
               problems.append(f"[{machine.name}] failed units:\n{failed}")
 
+      def check_status(machine, wanted, forbidden=(), admin=False, exit_code=None):
+          """`ah server status` on the appliance (RUNTIME SELECTOR STAGE 6; spec
+          section 3): every regular expression of `wanted` matches a whole line of
+          its output and none of `forbidden` does. `admin` runs it the operator's
+          way, over ssh with sudo; otherwise as root on the console. `exit_code`
+          is the exit status the case needs (0 hub running and databases answer,
+          1 otherwise)."""
+          cmd = (ADMIN_SSH + "sudo -n ah server status") if admin else "ah server status"
+          status, output = machine.execute(cmd + " 2>&1", timeout=120)
+          lines = output.splitlines()
+          for pattern in wanted:
+              if not any(re.fullmatch(pattern, line) for line in lines):
+                  problems.append(f"[{machine.name}] `ah server status` has no line matching {pattern!r}:\n{output.strip()[-1200:]}")
+          for pattern in forbidden:
+              if any(re.fullmatch(pattern, line) for line in lines):
+                  problems.append(f"[{machine.name}] `ah server status` has a line matching {pattern!r}:\n{output.strip()[-1200:]}")
+          if exit_code is not None and status != exit_code:
+              problems.append(f"[{machine.name}] `ah server status` exited {status}, wanted {exit_code}:\n{output.strip()[-600:]}")
+          return output
+
       RUN = "/run/ah-hub/selection"
       RECORD = VOL + "/config/hub-selection.toml"
 
@@ -1221,6 +1251,25 @@ pkgs.testers.runNixOSTest {
       check_admin(hetzner)
       check_services(hetzner)
       check_selection(hetzner)
+      # RUNTIME SELECTOR STAGE 6: the operator's `sudo ah server status` shows the
+      # choice, the internal CA's root, the selected database's health, no drift.
+      check_status(
+          hetzner,
+          [
+              r"running",
+              r"tls: internal-ca",
+              r"tls root fingerprint: [0-9a-f]{64}",
+              r"tls root expires: \d{4}-\d\d-\d\dT\S+ \(in \d+ days\)",
+              r"tls certificate expires: \d{4}-\d\d-\d\dT\S+ \(in \d+ days\)",
+              r"database: sqlite",
+              r"database connectivity: ok \(.*\)",
+              r"selection: recorded \S+, from the launcher document",
+              r"selection drift: none",
+          ],
+          forbidden=[r"selection: refused", r"acme: .*", r"tls domain: .*", r"database connectivity: FAILED.*"],
+          admin=True,
+          exit_code=0,
+      )
       check_token(hetzner, root=f"{VOL}/identity/tls-internal/root-ca.crt")
       check_tls_chain(hetzner)
       finish(hetzner)
@@ -1240,6 +1289,16 @@ pkgs.testers.runNixOSTest {
       check_selection(aws)
       check_token(aws, root=f"{VOL}/identity/tls-internal/root-ca.crt")
       check_tls_chain(aws)
+      # Drift (spec section 5): the launcher file is edited after the first boot.
+      # `status` shows the keys and that the recorded choice stays in force; the
+      # edit stays through the reboot below, where the selection unit ignores it.
+      aws.succeed("cp -p /etc/ah/hub-launcher.env /root/hub-launcher.env.orig && sed -i 's/^AH_PUBLIC_DOMAIN=.*/AH_PUBLIC_DOMAIN=drifted.example.test/' /etc/ah/hub-launcher.env")
+      check_status(
+          aws,
+          [r"tls: internal-ca", r"database: sqlite", r"selection drift: changed AH_PUBLIC_DOMAIN; the recorded choice stays in force"],
+          forbidden=[r"selection drift: none", r"tls: acme"],
+          exit_code=0,
+      )
       # A reboot keeps the choice and does not rewrite the record (spec section 5).
       before_reboot = snapshot_record(aws)
       # The root is never replaced (spec section 5); the server certificate is
@@ -1252,7 +1311,12 @@ pkgs.testers.runNixOSTest {
       if snapshot_record(aws) != before_reboot:
           problems.append(f"[aws] the record changed across a reboot: {before_reboot!r} -> {snapshot_record(aws)!r}")
       expect(aws, "the second boot applied the record", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'from the record'")
+      expect(aws, "the second boot logged the drift", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'AH_PUBLIC_DOMAIN'")
       check_selection(aws)
+      expect(aws, "the hub runs again (its PID file is written a moment after the listeners are up)", poll_cmd("ah server status | grep -qx running", tries=30), timeout=180)
+      check_status(aws, [r"tls: internal-ca", r"selection drift: changed AH_PUBLIC_DOMAIN; the recorded choice stays in force"], exit_code=0)
+      aws.succeed("cp -p /root/hub-launcher.env.orig /etc/ah/hub-launcher.env")
+      check_status(aws, [r"selection drift: none"], forbidden=[r"selection drift: changed.*"], exit_code=0)
       expect(aws, "the hub is healthy after the reboot", poll_cmd("curl -fsS http://127.0.0.1:3001/api/v1/healthz"), timeout=180)
       expect(aws, "nginx serves TLS after the reboot", poll_cmd("curl -fsSk https://127.0.0.1/api/v1/healthz"), timeout=180)
       if aws.execute(f"sha256sum {VOL}/identity/tls-internal/root-ca.crt")[1] != root:
@@ -1261,6 +1325,51 @@ pkgs.testers.runNixOSTest {
       failed = aws.execute("systemctl --failed --no-legend --plain")[1].strip()
       if failed:
           problems.append(f"[aws] failed units after the reboot:\n{failed}")
+      # Changing the choice on purpose (spec section 5, `ah server hub-select
+      # --reset`; the hub's own PID file decides whether it may run). Every step
+      # is the operator's: the real command, as root on the console.
+      reset_record = snapshot_record(aws)
+      status, output = aws.execute("ah server hub-select --reset 2>&1")
+      if status == 0 or "the hub is running" not in output:
+          problems.append(f"[aws] --reset did not refuse while the hub runs (exit {status}): {output.strip()[-400:]}")
+      if snapshot_record(aws) != reset_record:
+          problems.append("[aws] a refused --reset changed the record")
+      # The operator edits the input (a domain and a database that the volume's
+      # SQLite data refuses), stops the hub and resets.
+      # A domain alone would make the automatic precedence ask for ACME, so the
+      # mode is forced to the internal CA and the domain is an ignored parameter.
+      aws.succeed("sed -i '/^AH_TLS_MODE=/d; s/^AH_PUBLIC_DOMAIN=.*/AH_PUBLIC_DOMAIN=reset.example.test/; s/^AH_DATABASE_BACKEND=.*/AH_DATABASE_BACKEND=postgresql/' /etc/ah/hub-launcher.env && echo AH_TLS_MODE=internal-ca >> /etc/ah/hub-launcher.env")
+      expect(aws, "the hub stops", "systemctl stop ah-fleet-hub.service")
+      status, output = aws.execute("ah server hub-select --reset 2>&1")
+      if status != 0 or "removed" not in output or "database sqlite" not in output:
+          problems.append(f"[aws] --reset of a stopped hub failed (exit {status}): {output.strip()[-400:]}")
+      expect(aws, "the record is gone and only the record", f"test ! -e {RECORD} && test -s {VOL}/db/daemon.sqlite && test -f {VOL}/identity/tls-internal/root-ca.crt && test ! -e {VOL}/postgresql")
+      status, output = aws.execute("ah server hub-select --reset 2>&1")
+      if status != 0 or "nothing to remove" not in output:
+          problems.append(f"[aws] a second --reset is not a no-op (exit {status}): {output.strip()[-400:]}")
+      # The next selection resolves the input again: PostgreSQL next to the
+      # SQLite data is refused (the database is never migrated), no record, the
+      # hub does not start.
+      aws.execute("systemctl restart ah-hub-selection.service")
+      expect(aws, "the selection of PostgreSQL next to SQLite data failed", "systemctl is-failed ah-hub-selection.service")
+      message = aws.execute("journalctl -b --no-pager -o cat -u ah-hub-selection.service")[1]
+      if "ah-hub-selection refused: AH_DATABASE_BACKEND:" not in message:
+          problems.append(f"[aws] the journal does not show the refusal naming AH_DATABASE_BACKEND: {message.strip()[-600:]}")
+      expect(aws, "a refused selection after a reset writes no record and creates no PostgreSQL directory", f"test ! -e {RECORD} && test ! -e {VOL}/postgresql")
+      expect(aws, "the hub did not start", "! systemctl is-active ah-fleet-hub.service")
+      # The operator corrects the database; the selection records the new input.
+      aws.succeed("sed -i 's/^AH_DATABASE_BACKEND=.*/AH_DATABASE_BACKEND=sqlite/' /etc/ah/hub-launcher.env")
+      expect(aws, "the selection succeeds after the correction", "systemctl restart ah-hub-selection.service")
+      expect(aws, "the new record holds the new input", f"grep -q 'reset.example.test' {RECORD}")
+      expect(aws, "the hub starts", "systemctl start ah-fleet-hub.service")
+      expect(aws, "the hub runs again", poll_cmd("ah server status | grep -qx running", tries=30), timeout=180)
+      check_status(aws, [r"tls: internal-ca", r"database: sqlite", r"selection drift: none"], forbidden=[r"selection drift: changed.*"], exit_code=0)
+      if aws.execute(f"sha256sum {VOL}/identity/tls-internal/root-ca.crt")[1] != root:
+          problems.append("[aws] the internal CA's root changed across a reset")
+      expect(aws, "the hub is healthy after the reset", poll_cmd("curl -fsS http://127.0.0.1:3001/api/v1/healthz"), timeout=180)
+      failed = aws.execute("systemctl --failed --no-legend --plain")[1].strip()
+      if failed:
+          problems.append(f"[aws] failed units after the reset:\n{failed}")
       finish(aws)
       aws.shutdown()
 
@@ -1283,6 +1392,13 @@ pkgs.testers.runNixOSTest {
       boot(refused)
       check_volume(refused)
       check_refused(refused, "AH_FUTURE_KEY")
+      # `ah server status` says why (spec section 6): the message, no choice.
+      check_status(
+          refused,
+          [r"not running", r"selection: refused", r"ah-hub-selection refused: AH_FUTURE_KEY: .*"],
+          forbidden=[r"tls: .*", r"database.*", r"selection drift.*"],
+          exit_code=1,
+      )
       refused.succeed("printf 'AH_TLS_MODE internal-ca\\n' > /etc/ah/hub-launcher.env")
       refused.execute("systemctl restart ah-hub-selection.service", timeout=120)
       check_refused(refused, "line 1")
@@ -1293,6 +1409,7 @@ pkgs.testers.runNixOSTest {
       check_volume(absent)
       expect(absent, "cloud-init wrote no hub-launcher.env", "test ! -e /etc/ah/hub-launcher.env")
       check_refused(absent, "/etc/ah/hub-launcher.env")
+      check_status(absent, [r"not running", r"selection: refused", r"ah-hub-selection refused: /etc/ah/hub-launcher.env: .*"], forbidden=[r"tls: .*"], exit_code=1)
       absent.shutdown()
 
       # ------------------------------------------------------------------- custom
@@ -1312,6 +1429,21 @@ pkgs.testers.runNixOSTest {
       check_admin(custom)
       check_services(custom)
       check_selection(custom, custom=True)
+      check_status(
+          custom,
+          [
+              r"running",
+              r"tls: custom",
+              r"tls certificate subject: .*CN=hub\.example\.test.*",
+              r"tls certificate expires: \d{4}-\d\d-\d\dT\S+ \(in \d+ days\)",
+              r"database: sqlite",
+              r"database connectivity: ok \(.*\)",
+              r"selection: recorded \S+, from the launcher document",
+              r"selection drift: none",
+          ],
+          forbidden=[r"tls root fingerprint: .*", r"acme: .*"],
+          exit_code=0,
+      )
       check_token(custom)
       check_serves_operator_chain(custom, f"{TLS_DIR}/server-chain.crt")
       check_custom_port_80(custom)
@@ -1367,6 +1499,21 @@ pkgs.testers.runNixOSTest {
       expect(pgsql, "the document asks for PostgreSQL", "grep -qx 'AH_DATABASE_BACKEND=postgresql' /etc/ah/hub-launcher.env")
       check_services(pgsql)
       check_selection(pgsql, database="postgresql")
+      # The PostgreSQL probe connects as the hub's role over the local socket
+      # (peer authentication), from `sudo`'s root, so it must drop to the account.
+      check_status(
+          pgsql,
+          [
+              r"running",
+              r"tls: internal-ca",
+              r"database: postgresql",
+              r"database connectivity: ok \(connected as ah over the local socket, PostgreSQL 16\..*\)",
+              r"selection drift: none",
+          ],
+          forbidden=[r"database connectivity: FAILED.*", r"database: sqlite"],
+          admin=True,
+          exit_code=0,
+      )
       check_token(pgsql, root=f"{VOL}/identity/tls-internal/root-ca.crt")
       check_tls_chain(pgsql)
       draft_id = check_postgres_hub(pgsql)
@@ -1608,6 +1755,19 @@ pkgs.testers.runNixOSTest {
       expect(acmehub, "nginx is up on the placeholder", poll_cmd("systemctl is-active nginx.service"), timeout=180)
       check_placeholder(acmehub)
       check_port_80(acmehub)
+      # The failed order is a state `status` reports, not a selection failure.
+      check_status(
+          acmehub,
+          [
+              r"tls: acme",
+              f"tls domain: {re.escape(ACME_DOMAIN)}",
+              r"tls certificate: none issued yet \(port 443 serves a placeholder\)",
+              f"acme: last run failed at \\S+: issuing the certificate for {re.escape(ACME_DOMAIN)} at https://acme\\.test/dir failed; .*",
+              r"database: sqlite",
+              r"selection: recorded \S+, from the launcher document",
+          ],
+          forbidden=[r"selection: refused", r"tls root fingerprint: .*"],
+      )
       nginx_before = unit_prop(acmehub, "nginx.service", "ExecMainStartTimestampMonotonic")
       # -- pebble is back: the next run issues
       acme.succeed("systemctl start pebble.service")
@@ -1635,6 +1795,17 @@ pkgs.testers.runNixOSTest {
       check_services(acmehub)
       check_token(acmehub)
       check_acme_selection(acmehub)
+      check_status(
+          acmehub,
+          [
+              r"tls: acme",
+              f"tls domain: {re.escape(ACME_DOMAIN)}",
+              r"tls certificate expires: \d{4}-\d\d-\d\dT\S+ \(in \d+ days\)",
+              f"acme: last run ok at \\S+: the certificate for {re.escape(ACME_DOMAIN)} is current",
+          ],
+          forbidden=[r"tls certificate: none issued yet.*", r"acme: last run failed.*"],
+          exit_code=0,
+      )
       # A client that trusts pebble's root (fetched from its management API, over
       # the test CA) verifies the certificate for the domain; the root is per run.
       acme.succeed(f"curl -fsS --cacert {ACME_CA} https://acme.test:15000/roots/0 -o /root/pebble-root.pem")

@@ -28,6 +28,7 @@ use ah_core::task_manager_wire::{
     TaskManagerMessage,
 };
 use ah_ipc::IpcListener;
+use ah_local_db::chat_history::EncryptedChatHistoryStore;
 use ah_local_db::{Database, SessionRecord, SessionStore, TenantContext};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
 use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
@@ -917,4 +918,170 @@ async fn a_live_runner_spares_only_its_own_session() {
         "a session whose runner is gone is interrupted"
     );
     assert_eq!(live_statuses.last(), Some(&SessionStatus::Interrupted));
+}
+
+/// A legacy chat history of `count` one-message conversations in `host`'s
+/// `daemon.sqlite`, as a daemon of a build before the SDS3 cutover left it
+/// (invented data under `example.invalid`; the history master key is a
+/// fixed test key, never the keyring). Returns the store over it.
+async fn legacy_history(host: &Host, count: usize) -> EncryptedChatHistoryStore {
+    // One distinct minute of one day each, so the listing order is total.
+    assert!(count <= 24 * 60, "one day of minutes at most");
+    use ah_local_db::history::conversation::{
+        Conversation, ConversationTranscript, ConversationUnit, HistoryAuthorRole, HistoryMessage,
+        InboundMessage, MESSAGES_SOURCE,
+    };
+    use ah_local_db::history::{EncryptedHistoryStore, HistoryStore as _, SyncAccount, SyncPage};
+
+    let store = EncryptedChatHistoryStore::open_with_master_key(
+        host.db.pool().clone(),
+        ah_local_db::SymmetricKey::from_bytes([0x5D; 32]),
+    )
+    .await
+    .unwrap();
+    let account = SyncAccount {
+        platform: "slack".to_string(),
+        account_id: "T0FIXTURE.U0FIXTURE".to_string(),
+        label: Some("fixture.ada@example.invalid".to_string()),
+    };
+    let conversations = (0..count)
+        .map(|n| {
+            let at = format!("2026-09-01T{:02}:{:02}:00.000Z", n / 60, n % 60);
+            ConversationTranscript {
+                conversation: Conversation {
+                    id: format!("slack:C0GEN/bulk-{n:05}"),
+                    source: MESSAGES_SOURCE.to_string(),
+                    partition: Some(account.partition()),
+                    platform: "slack".to_string(),
+                    platform_conversation_id: Some(format!("C0GEN/bulk-{n:05}")),
+                    unit: ConversationUnit::SlidingWindow,
+                    title: format!("bulk {n}"),
+                    participants: vec!["Fixture Ada".to_string()],
+                    first_activity: Some(at.clone()),
+                    last_activity: Some(at),
+                    message_count: 1,
+                    url: None,
+                },
+                messages: vec![HistoryMessage {
+                    message: InboundMessage {
+                        channel_type: "slack".to_string(),
+                        platform_message_id: "1.0".to_string(),
+                        platform_chat_id: "C0GEN".to_string(),
+                        platform_user_id: "U0ADA".to_string(),
+                        author_display: Some("Fixture Ada".to_string()),
+                        body: format!("bulk body {n}"),
+                        timestamp: 1_792_483_200,
+                        thread_ref: None,
+                    },
+                    role: HistoryAuthorRole::OtherHuman,
+                    platform_time: None,
+                    edited_at: None,
+                    reply_to: None,
+                    reactions: Vec::new(),
+                    attachments: Vec::new(),
+                    model: None,
+                }],
+            }
+        })
+        .collect();
+    EncryptedHistoryStore::new(store.clone())
+        .write_sync_page(SyncPage {
+            source: MESSAGES_SOURCE.to_string(),
+            partition: Some(account.partition()),
+            account: Some(account),
+            conversations,
+            position: Some("p1".to_string()),
+            complete: true,
+        })
+        .await
+        .unwrap();
+    store
+}
+
+/// A restart during a long first history open keeps a live runner's session
+/// running, and the daemon can write its database meanwhile. The hub's first
+/// open after the SDS3 cutover backed a 43.8 GB `daemon.sqlite` up and copied
+/// its history for hours, and its online DROP then held the database's write
+/// lock for over an hour, failing every write
+/// (issue `2026-11-22-the-hubs-sds3-cutover-copied-the-history-but-never-dropped-41-gb-of-legacy-tables-from-daemon-sqlite`;
+/// ff83cc5bcc). A per-user daemon of a build after the cutover meets the same
+/// first open (`open_history_backend`, which production runs in the
+/// background; this test runs it beside the restart). The open no longer
+/// takes `daemon.sqlite`'s write lock: the copy only reads it, in WAL mode,
+/// and there is no online DROP or VACUUM. So the restart's grace
+/// (`specs/Auto-Daemonization.md` § Adoption) spares the session as on any
+/// restart (`specs/Live-Upgrades.md` § Daemon replacement, "Restarts keep live
+/// sessions running"; milestone LU-M2, "Slow start"), and a session row the
+/// daemon writes during the copy lands within a bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_during_a_long_first_history_open_keeps_live_sessions_running() {
+    let mut log = TestLog::new("slow-first-open");
+    let host = Host::new().await;
+    // At least 250 ms after each record (`CopyPacing::BACKGROUND`): a copy of
+    // 15 s or more, longer than the grace and the checks below.
+    let store = legacy_history(&host, 60).await;
+    let session_id = "sess-slow-first-open";
+    host.previous_daemon_left(session_id, &[]).await;
+    // Its runner, which the previous daemon recorded: a process that runs on.
+    let runner = KillOnDrop(std::process::Command::new("sleep").arg("300").spawn().unwrap());
+    ah_server::session_adoption::record_recorder_process(
+        &host.recordings,
+        session_id,
+        runner.0.id(),
+    )
+    .unwrap();
+
+    // The first history open starts; the restart comes once the open has
+    // backed `daemon.sqlite` up and begun to copy.
+    let backup = ah_local_db::history::migration::backup_path_for(&host.root.join("daemon.sqlite"));
+    let first_open =
+        tokio::spawn(async move { ah_local_db::history::open_history_backend(store).await });
+    assert!(
+        wait_until(Duration::from_secs(60), || async { backup.exists() }).await,
+        "the first history open never backed daemon.sqlite up"
+    );
+    let _daemon = host.restart_daemon(Duration::from_secs(2)).await;
+
+    // Past the grace, during the copy: the session runs, and a new session's
+    // row is written well within the database's busy timeout.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let written = tokio::time::timeout(
+        Duration::from_secs(10),
+        host.sessions().insert(&SessionRecord::new(
+            "sess-during-copy",
+            "running",
+            "2026-11-24T10:00:00Z",
+        )),
+    )
+    .await;
+    let statuses = host.statuses(session_id);
+    let row = host.row(session_id).await;
+    log.write(format!(
+        "during the copy: written={written:?} statuses={statuses:?} row={row:?} copying={}",
+        !first_open.is_finished()
+    ));
+    assert!(
+        !first_open.is_finished(),
+        "the first history open finished before the checks, so this test no longer \
+         overlaps them; give the legacy history more records"
+    );
+    assert!(
+        matches!(written, Ok(Ok(_))),
+        "the daemon could not write its database during the first history open: {written:?}"
+    );
+    assert_eq!(
+        statuses,
+        vec![SessionStatus::Running],
+        "a live runner's session is not stopped while the first history open migrates"
+    );
+    assert_eq!(row, ("running".to_string(), None));
+
+    // The copy completes; the session still runs.
+    let opened = tokio::time::timeout(Duration::from_secs(600), first_open).await;
+    log.write(format!("first open: {opened:?}"));
+    assert!(
+        matches!(opened, Ok(Ok(Ok(_)))),
+        "the first history open migrates"
+    );
+    assert_eq!(host.row(session_id).await, ("running".to_string(), None));
 }

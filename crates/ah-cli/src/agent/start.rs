@@ -178,6 +178,7 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
         AgentSoftware::Amp => Box::new(ah_agents::amp()),
         AgentSoftware::Muse => Box::new(ah_agents::muse()),
         AgentSoftware::Zcode => Box::new(ah_agents::zcode()),
+        AgentSoftware::MinimaxCode => Box::new(ah_agents::minimax_code()),
         AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor
@@ -3763,6 +3764,17 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub muse_model: Option<String>,
 
+    /// Model to use specifically for ZCode (Z.ai) agent (overrides --model).
+    /// ZCode has no model flag; Agent Harbor selects it in the provider file
+    /// it writes for an `--llm-api` endpoint.
+    #[arg(long)]
+    pub zcode_model: Option<String>,
+
+    /// Model to use specifically for MiniMax Code agent, as `provider/model`
+    /// or a bare MiniMax model id (overrides --model)
+    #[arg(long)]
+    pub minimax_code_model: Option<String>,
+
     /// Additional writable paths to bind mount
     #[arg(long)]
     pub mount_rw: Vec<PathBuf>,
@@ -3863,6 +3875,15 @@ pub struct AgentStartArgs {
         value_name = "SET"
     )]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
+    /// When the Manager evaluates this session's waiting items: `elapsed`,
+    /// `cache-deadline` or `earliest`, as for `ah task`. Sent with the
+    /// session's Manager block, so it applies only when `--auto-answer` grants
+    /// something. Precedence-participating (no clap default):
+    /// `--auto-answer-timing` > `AH_AUTO_ANSWER_TIMING` > `[manager]
+    /// auto-answer-timing`; `elapsed` when none is set.
+    #[arg(long = "auto-answer-timing", value_enum, value_name = "MODE")]
+    pub auto_answer_timing: Option<ah_domain_types::AutoAnswerTiming>,
 
     /// Priority of the session this launch creates: urgent, high, normal or
     /// low. Precedence-participating (no clap default): `--priority` >
@@ -5085,6 +5106,7 @@ pub(crate) fn agent_needs_scoped_credentials(agent: AgentSoftware) -> bool {
             | AgentSoftware::Opencode
             | AgentSoftware::Grok
             | AgentSoftware::Muse
+            | AgentSoftware::MinimaxCode
             | AgentSoftware::AntiGravity
             | AgentSoftware::Copilot
             | AgentSoftware::CursorCli
@@ -7033,6 +7055,9 @@ impl AgentStartArgs {
             // Muse's endpoint is an argument (`--base-url`), not a variable;
             // its synthetic HOME is rebuilt by the adapter in the guest.
             AgentSoftware::Muse => &["META_API_KEY"],
+            // MiniMax Code's endpoint lives in config.yaml, which the adapter
+            // writes in the guest; only the Token Plan key is a variable.
+            AgentSoftware::MinimaxCode => &["MCODE_PROVIDER_API_KEY"],
             // agy has no API-key env surface; credentials are the stored OAuth
             // token, reached by relocating GEMINI_DIR.
             AgentSoftware::AntiGravity => &[],
@@ -7060,6 +7085,7 @@ impl AgentStartArgs {
             AgentSoftware::Goose => Some("OPENAI_API_KEY"),
             AgentSoftware::Grok => Some("XAI_API_KEY"),
             AgentSoftware::Muse => Some("META_API_KEY"),
+            AgentSoftware::MinimaxCode => Some("MCODE_PROVIDER_API_KEY"),
             AgentSoftware::AntiGravity => None,
             AgentSoftware::Copilot => Some("GITHUB_TOKEN"),
             AgentSoftware::CursorCli | AgentSoftware::Cursor => Some("CURSOR_API_KEY"),
@@ -7098,6 +7124,7 @@ impl AgentStartArgs {
             ],
             AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "api_key", "apiKey"],
             AgentSoftware::Muse => &["META_API_KEY"],
+            AgentSoftware::MinimaxCode => &["MCODE_PROVIDER_API_KEY"],
             AgentSoftware::Copilot => &[
                 "GITHUB_TOKEN",
                 "GITHUB_COPILOT_TOKEN",
@@ -7645,6 +7672,7 @@ impl AgentStartArgs {
             ],
             AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
             AgentSoftware::Muse => &["META_API_KEY"],
+            AgentSoftware::MinimaxCode => &["MCODE_PROVIDER_API_KEY"],
             // agy has no API-key env surface; credentials are the stored OAuth
             // token, reached by relocating GEMINI_DIR.
             AgentSoftware::AntiGravity => &[],
@@ -8327,13 +8355,19 @@ impl AgentStartArgs {
         if self.direct_remote_base_url().is_some() {
             return Ok(crate::session_priority::LaunchAdoption::default());
         }
+        let config =
+            crate::config::load_config(self.cwd.as_ref().and_then(|cwd| cwd.to_str()), None, None)?;
         let resolved = crate::session_priority::resolve_session_priority_with_source_from_config(
             self.priority,
-            &crate::config::load_config(
-                self.cwd.as_ref().and_then(|cwd| cwd.to_str()),
-                None,
-                None,
-            )?,
+            &config,
+        )?;
+        // The session's consent to the Manager (FM-AREQ8), recorded on the
+        // row this launch registers when nothing registered one for it.
+        let manager = crate::auto_answer::resolve_launch_manager_request(
+            self.auto_answer.clone(),
+            self.auto_answer_timing,
+            self.task_executor,
+            &config,
         )?;
         let launch = || crate::detach::LaunchSession {
             unit: "agent start",
@@ -8352,6 +8386,7 @@ impl AgentStartArgs {
             // (`crate::agent_launchers::AgentLaunch`), never through these
             // arguments.
             name: None,
+            manager: manager.clone(),
         };
         crate::session_priority::settle_unrecorded_launch_priority(
             &resolved,
@@ -8418,6 +8453,10 @@ impl AgentStartArgs {
             AgentSoftware::Gemini => self.gemini_model.clone().or_else(|| self.model.clone()),
             AgentSoftware::Grok => self.grok_model.clone().or_else(|| self.model.clone()),
             AgentSoftware::Muse => self.muse_model.clone().or_else(|| self.model.clone()),
+            AgentSoftware::Zcode => self.zcode_model.clone().or_else(|| self.model.clone()),
+            AgentSoftware::MinimaxCode => {
+                self.minimax_code_model.clone().or_else(|| self.model.clone())
+            }
             _ => self.model.clone(),
         };
         model.unwrap_or_else(|| "default".to_string())
@@ -8538,13 +8577,17 @@ impl AgentStartArgs {
 
         // `--priority` > `AH_PRIORITY` > `[inbox] default-priority` > normal,
         // resolved against the same configuration layers as every other launch.
-        let priority = crate::session_priority::resolve_session_priority_from_config(
-            self.priority,
-            &crate::config::load_config(
-                self.cwd.as_ref().and_then(|cwd| cwd.to_str()),
-                None,
-                None,
-            )?,
+        let config =
+            crate::config::load_config(self.cwd.as_ref().and_then(|cwd| cwd.to_str()), None, None)?;
+        let priority =
+            crate::session_priority::resolve_session_priority_from_config(self.priority, &config)?;
+        // The session's consent to the Manager (FM-AREQ8): none unless
+        // `--auto-answer` or its layers grant something.
+        let manager = crate::auto_answer::resolve_launch_manager_request(
+            self.auto_answer.clone(),
+            self.auto_answer_timing,
+            self.task_executor,
+            &config,
         )?;
 
         Ok(CreateTaskRequest {
@@ -8581,7 +8624,7 @@ impl AgentStartArgs {
             output,
             task_executor,
             extras: None,
-            manager: None,
+            manager,
             // Agentic-UX M9: `--executor <id>` rides the placement label the
             // hosted task path already reads
             // (`handlers::tasks::requested_hosted_executor_id`), so a session
@@ -14623,6 +14666,14 @@ impl AgentStartArgs {
                 // muse-model takes precedence over model
                 self.muse_model.clone().or_else(|| self.model.clone())
             }
+            AgentSoftware::Zcode => {
+                // zcode-model takes precedence over model
+                self.zcode_model.clone().or_else(|| self.model.clone())
+            }
+            AgentSoftware::MinimaxCode => {
+                // minimax-code-model takes precedence over model
+                self.minimax_code_model.clone().or_else(|| self.model.clone())
+            }
             AgentSoftware::AntiGravity => self.model.clone(),
             AgentSoftware::Acp => self.model.clone(),
             // For other agents, use the general model flag or None
@@ -16083,6 +16134,7 @@ impl AgentStartArgs {
             AgentSoftware::Grok => "grok",
             AgentSoftware::Muse => "muse",
             AgentSoftware::Zcode => "zcode",
+            AgentSoftware::MinimaxCode => "minimax-code",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
@@ -17424,6 +17476,15 @@ impl AgentStartArgs {
                     db.join("db.sqlite-shm"),
                 ]
             }
+            AgentSoftware::MinimaxCode => {
+                // MiniMax Code keeps each session's history in
+                // `v2/sessions/<dated>/<id>/` and indexes it in SQLite
+                // (specs/3rd-Party-Agents/MiniMax-Code.md § Where are chat
+                // sessions stored?); the directory tree and the index travel
+                // together.
+                let v2 = PathBuf::from(".minimax/v2");
+                vec![v2.join("sessions"), v2.join("sqlite")]
+            }
             _ => Vec::new(),
         }
     }
@@ -17747,6 +17808,8 @@ impl AgentStartArgs {
                 &self.gemini_model,
                 &self.grok_model,
                 &self.muse_model,
+                &self.zcode_model,
+                &self.minimax_code_model,
                 &self.copilot_model,
             ]
             .iter()

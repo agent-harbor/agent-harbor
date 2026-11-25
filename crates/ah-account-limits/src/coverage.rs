@@ -685,6 +685,13 @@ pub const AGENTS: &[AgentCoverage] = &[
         agent: AgentSoftware::Zcode,
         providers: &[LimitProvider::Unknown],
     },
+    // MiniMax Code's Token Plan limits reuse `MinimaxRemainsCollector` once
+    // MiniMax Code accounts are held (MiniMax Code campaign M18); until then
+    // `limit_provider_for` answers `Unknown`.
+    AgentCoverage {
+        agent: AgentSoftware::MinimaxCode,
+        providers: &[LimitProvider::Unknown],
+    },
     AgentCoverage {
         agent: AgentSoftware::AntiGravity,
         providers: &[LimitProvider::GoogleCodeAssist],
@@ -916,6 +923,7 @@ mod tests {
             | AgentSoftware::Amp
             | AgentSoftware::Muse
             | AgentSoftware::Zcode
+            | AgentSoftware::MinimaxCode
             | AgentSoftware::AntiGravity
             | AgentSoftware::Antigravity
             | AgentSoftware::Acp
@@ -1183,6 +1191,7 @@ mod tests {
             (AgentSoftware::Amp, None),
             (AgentSoftware::Muse, None),
             (AgentSoftware::Zcode, None),
+            (AgentSoftware::MinimaxCode, None),
         ] {
             assert_eq!(sources(agent, shape, None), Vec::new(), "{agent:?}");
         }

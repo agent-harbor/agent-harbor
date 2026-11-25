@@ -20,7 +20,7 @@ import {
   type RepositoryCatalog,
   type RepositoryCatalogClient,
   type RepositoryCatalogTimers,
-} from '~/state/repository-catalog';
+} from '@agent-harbor/webui-shared/state/repository-catalog';
 
 /** Repository fixture in the exact shape `GET /api/v1/repos` serves. */
 const repositoryFixture = (

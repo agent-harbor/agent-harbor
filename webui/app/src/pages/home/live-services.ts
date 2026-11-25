@@ -26,7 +26,7 @@ import { createHomeChangesApi } from './changes-slot';
 import type { RestHomeApi } from './rest-api';
 import type { HomeLaunchServices, HomeServices } from './services';
 import type { AgentType, FleetServer, RepositoryItem } from '@agent-harbor/rest-client';
-import { ScheduledTasksClient } from '../../services/scheduled-tasks-client';
+import { ScheduledTasksClient } from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 import { API_BASE_URL } from '../../lib/scheduled-tasks-base-url';
 
 interface Shared {

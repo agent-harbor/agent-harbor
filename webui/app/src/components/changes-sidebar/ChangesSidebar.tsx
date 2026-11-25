@@ -65,7 +65,7 @@ import {
   changesFilterValues,
   parseChangesQuery,
 } from './changes-query';
-import { HistorySearch } from '../task-details/HistorySearch';
+import { HistorySearch } from '@agent-harbor/webui-shared/components/task-details/HistorySearch';
 import {
   ADVANCED_PANEL_FRAME,
   AdvancedPanelClear,
@@ -74,6 +74,7 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/HistoryAdvancedSearchPanel';
 import { AreqCard, SIDEBAR_CARD, type AreqCardProps, type AreqField } from './AreqCard';
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
+import { ChangesTabBar, changesTabId } from './ChangesTabBar';
 import type { SelectedRange } from './SelectionComment';
 import { SIDEBAR_HEADING } from '../sidebar/sidebar-heading';
 import { hasSpecializedRenderer, rendererFor } from './spec-renderers/registry';
@@ -195,100 +196,9 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   );
 
   const tabs = sidebarTabs({ keepImplementationDetails: KEEP_IMPLEMENTATION_DETAILS_TAB });
-  // The tab row scrolls where even the short labels do not fit; a fade marks a clipped edge.
-  let tabList: HTMLDivElement | undefined;
-  const [tabOverflow, setTabOverflow] = createSignal({ start: false, end: false });
   // Below 420 px (the tab bar's short-label width) the filter box's placeholder
   // takes the short noun too, so "Type ? for help" is never clipped (RSB-6).
   const [narrow, setNarrow] = createSignal(false);
-  const updateTabOverflow = () => {
-    if (!tabList) return;
-    const bar = tabList.parentElement;
-    if (bar) setNarrow(bar.clientWidth < 420);
-    const { scrollLeft, scrollWidth, clientWidth } = tabList;
-    const next = { start: scrollLeft > 1, end: scrollLeft + clientWidth < scrollWidth - 1 };
-    const prev = tabOverflow();
-    if (prev.start !== next.start || prev.end !== next.end) setTabOverflow(next);
-    // Only whole tabs show: one cut by a chevron (its room) fades out whole,
-    // so no label is ever half-hidden and no count orphaned (RSB-3).
-    const from = scrollLeft + (next.start ? TAB_EDGE : 0) - 1;
-    const to = scrollLeft + clientWidth - (next.end ? TAB_EDGE : 0) + 1;
-    tabBoxes().forEach((b, i) => {
-      const tab = tabList!.children[i] as HTMLElement;
-      tab.toggleAttribute('data-clipped', b.left < from || b.right > to);
-    });
-  };
-  const tabListFade = (): JSX.CSSProperties | undefined => {
-    const { start, end } = tabOverflow();
-    if (!start && !end) return undefined;
-    // The chevron buttons (24 px) cover the ends; the text fades out under
-    // their last 8 px, so no tab is ever hard-cut at the edge.
-    const mask = `linear-gradient(to right, ${start ? 'transparent 20px, black 32px' : 'black'}, ${
-      end ? 'black calc(100% - 32px), transparent calc(100% - 20px)' : 'black'
-    })`;
-    return { 'mask-image': mask, '-webkit-mask-image': mask };
-  };
-  /** The tabs' boxes in the row's scroll coordinates. */
-  const tabBoxes = () =>
-    tabList
-      ? Array.from(tabList.children, el => {
-          const left = (el as HTMLElement).offsetLeft - tabList!.offsetLeft;
-          return { left, right: left + (el as HTMLElement).offsetWidth };
-        })
-      : [];
-  /**
-   * A scroll position where a whole tab starts right after the start chevron
-   * (never a count orphaned by a label under the chevron, RSB-3).
-   */
-  const snapTabs = (target: number): number => {
-    if (!tabList) return 0;
-    const max = tabList.scrollWidth - tabList.clientWidth;
-    if (target <= 0) return 0;
-    if (target >= max) return max;
-    const first = tabBoxes().find(b => b.left >= target + TAB_EDGE);
-    return first ? Math.min(max, Math.max(0, first.left - TAB_EDGE)) : max;
-  };
-  const scrollTabs = (direction: -1 | 1) => {
-    if (!tabList) return;
-    const { scrollLeft, clientWidth } = tabList;
-    const boxes = tabBoxes();
-    let target: number;
-    if (direction === 1) {
-      // The first tab clipped at the end starts the view.
-      const next = boxes.find(b => b.right > scrollLeft + clientWidth - TAB_EDGE);
-      target = next ? next.left - TAB_EDGE : scrollLeft + clientWidth;
-    } else {
-      // The last tab clipped at the start ends the view.
-      const prev = boxes.filter(b => b.left < scrollLeft + TAB_EDGE).at(-1);
-      target = prev ? prev.right + TAB_EDGE - clientWidth : 0;
-    }
-    tabList.scrollTo({ left: snapTabs(target), behavior: 'smooth' });
-  };
-  // Keep the selected tab in view in a scrolled row, clear of the chevrons;
-  // scroll only the row (scrollIntoView would also move the shell's clipped
-  // ancestors).
-  const revealSelectedTab = () => {
-    const el = tabList?.querySelector<HTMLElement>(`[data-testid="changes-tab-${currentTab()}"]`);
-    if (tabList && el) {
-      const left = el.offsetLeft - tabList.offsetLeft;
-      const right = left + el.offsetWidth;
-      if (left < tabList.scrollLeft + TAB_EDGE) tabList.scrollLeft = snapTabs(left - TAB_EDGE);
-      else if (right > tabList.scrollLeft + tabList.clientWidth - TAB_EDGE)
-        tabList.scrollLeft = snapTabs(right + TAB_EDGE - tabList.clientWidth);
-    }
-    updateTabOverflow();
-  };
-  onMount(() => {
-    if (!tabList || typeof ResizeObserver === 'undefined') return;
-    // The row and each tab: a label or count that changes width (a web font
-    // that loads, a count that appears) changes the overflow too.
-    const observer = new ResizeObserver(revealSelectedTab);
-    observer.observe(tabList);
-    for (const tab of Array.from(tabList.children)) observer.observe(tab);
-    void document.fonts?.ready.then(revealSelectedTab);
-    onCleanup(() => observer.disconnect());
-  });
-  createEffect(on(currentTab, revealSelectedTab));
   const ledgerFor = (text: string) => splitAreqs(filterAreqs(areqs, text));
   const groupsFor = (text: string): ScopeGroup[] => {
     const data = scopeData();
@@ -317,6 +227,21 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
     );
   });
   const shownMilestones = createMemo(() => milestonesFor(filter()));
+  // Each category counts under its own filter (the tab bar's badges).
+  const tabCounts = Object.fromEntries(
+    tabs.map(t => [
+      t.id,
+      createMemo(() => {
+        const text = filterFor(t.id);
+        return tabCount(
+          t.id,
+          ledgerFor(text).needsApproval.length,
+          groupsFor(text),
+          milestonesFor(text),
+        );
+      }),
+    ]),
+  ) as Partial<Record<SidebarTabId, () => number>>;
   /** The opened document, from its branch's whole record (every milestone's files of it). */
   const openedDocument = createMemo(() => {
     const open = openDoc();
@@ -454,90 +379,20 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       data-testid="changes-sidebar"
       data-scope={props.scope.kind}
     >
-      <Show when={error()}>
-        {message => (
-          <div
-            class="border-b border-bdr bg-status-error-bg px-3 py-1.5 text-xs text-status-error-text"
-            role="alert"
-          >
-            Changes unavailable: {message()}
-          </div>
-        )}
-      </Show>
-
-      {/* The tab bar's height puts the filter box below it at the height of the
-          left sidebar's (under its New Conversation button), so the two line up
-          (the operator, 2026-11-19). */}
-      <div
-        class="@container flex min-h-[42px] items-end border-b border-bdr px-inset-panel"
-        data-testid="changes-tab-bar"
-      >
-        {/* One row at every width (RSB-3): below 560 px the tabs take their short
-            labels, and where even those do not fit the row scrolls sideways:
-            each clipped edge is faded and carries a chevron button that
-            scrolls the row, in both themes; the selected tab is kept in
-            view. Tabs are as wide as their labels, not stretched across a
-            wide sidebar. */}
-        <div class="relative flex min-w-0 flex-1">
-          <TabScrollButton side="start" show={tabOverflow().start} onClick={() => scrollTabs(-1)} />
-          <TabScrollButton side="end" show={tabOverflow().end} onClick={() => scrollTabs(1)} />
-          <div
-            ref={tabList}
-            role="tablist"
-            class="-mb-px flex w-full flex-nowrap gap-x-0.5 overflow-x-auto [scrollbar-width:none] @[560px]:gap-x-1"
-            style={tabListFade()}
-            aria-label="Changes"
-            onScroll={updateTabOverflow}
-          >
-            <For each={tabs}>
-              {t => {
-                // Each category counts under its own filter.
-                const count = createMemo(() => {
-                  const text = filterFor(t.id);
-                  return tabCount(
-                    t.id,
-                    ledgerFor(text).needsApproval.length,
-                    groupsFor(text),
-                    milestonesFor(text),
-                  );
-                });
-                return (
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={currentTab() === t.id}
-                    aria-label={t.label}
-                    title={t.label}
-                    data-testid={`changes-tab-${t.id}`}
-                    class="tab px-1.5 data-clipped:opacity-0 @[560px]:px-2"
-                    onClick={() => {
-                      setUserPickedTab(true);
-                      setTab(t.id);
-                    }}
-                  >
-                    <Show when={t.short !== t.label} fallback={t.label}>
-                      <span class="hidden @[560px]:inline">{t.label}</span>
-                      <span class="@[560px]:hidden">{t.short}</span>
-                    </Show>
-                    <Show when={count() > 0}>
-                      {/* The Requirements count is what waits on the operator: brand-tinted. */}
-                      <span
-                        class={`rounded px-1 text-[11px] leading-4 font-medium tabular-nums ${
-                          t.id === 'areqs'
-                            ? 'bg-brand/15 text-brand'
-                            : 'bg-surface-hover text-secondary'
-                        }`}
-                      >
-                        {count()}
-                      </span>
-                    </Show>
-                  </button>
-                );
-              }}
-            </For>
-          </div>
-        </div>
-      </div>
+      {/* The tab bar is the header band's height (`h-sidebar-header`, as the
+          left sidebar's top row with its inset), so the filter box below it
+          lines up with the left sidebar's (RSB-1, the operator, 2026-11-19 and
+          2026-11-24). Nothing sits above it, not even the error notice. */}
+      <ChangesTabBar
+        tabs={tabs}
+        current={currentTab()}
+        count={id => tabCounts[id]?.() ?? 0}
+        onSelect={id => {
+          setUserPickedTab(true);
+          setTab(id);
+        }}
+        onNarrow={setNarrow}
+      />
 
       {/* The filter box under the tab bar, the current category's own (the
           operator, 2026-11-19), as the left sidebar's history search (the same
@@ -573,8 +428,25 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
         />
       </div>
 
+      {/* A failed read: under the filter box, so the header band stays the
+          left sidebar's height (RSB-1). */}
+      <Show when={error()}>
+        {message => (
+          <div
+            class="mx-inset-panel mb-inset-panel rounded-lg border border-status-error/60 bg-status-error/[0.08] px-3 py-2 text-xs text-primary"
+            role="alert"
+          >
+            Changes unavailable: {message()}
+          </div>
+        )}
+      </Show>
+
       {/* A CSS container: the content reflows by the sidebar's own width (1 → 2 → 3+ columns). */}
-      <div class="@container min-h-0 flex-1 overflow-y-auto px-inset-panel pb-inset-panel">
+      <div
+        class="@container min-h-0 flex-1 overflow-y-auto px-inset-panel pb-inset-panel"
+        role="tabpanel"
+        aria-labelledby={changesTabId(currentTab())}
+      >
         {/* The page's own Code view does not wait for the changes service. */}
         <Show
           when={loaded() || (currentTab() === 'code' && props.renderCode !== undefined)}
@@ -1275,40 +1147,3 @@ function FilesTab(props: {
 
 export type { BranchChanges };
 export default ChangesSidebar;
-
-/** A chevron over a clipped end of the tab row: it scrolls the row (RSB-3). */
-/** The room a tab-row chevron takes at an overflowing edge (24 px and a gap). */
-const TAB_EDGE = 32;
-
-function TabScrollButton(props: { side: 'start' | 'end'; show: boolean; onClick: () => void }) {
-  return (
-    <Show when={props.show}>
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-label={props.side === 'start' ? 'Scroll tabs left' : 'Scroll tabs right'}
-        title="More tabs"
-        data-testid={`changes-tab-scroll-${props.side}`}
-        class={`absolute bottom-1 z-10 flex h-6 w-6 items-center justify-center rounded-md border border-bdr-interactive bg-surface-section text-secondary hover:bg-surface-hover hover:text-heading ${
-          props.side === 'start' ? 'left-0' : 'right-0'
-        }`}
-        onClick={() => props.onClick()}
-      >
-        <svg
-          class="h-3.5 w-3.5"
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-          aria-hidden="true"
-        >
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            stroke-width="2"
-            d={props.side === 'start' ? 'M15 18l-6-6 6-6' : 'M9 6l6 6-6 6'}
-          />
-        </svg>
-      </button>
-    </Show>
-  );
-}

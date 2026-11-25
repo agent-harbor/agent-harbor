@@ -73,7 +73,8 @@ questions a header line (11 px) "Questions 7–9 of 12", ‹ › buttons of
   an `All N` button opening a popup list of every question (number, kind,
   asker, title; the open one marked). Choosing one opens it and pages the
   strip to it (story `…twelve-questions-seventh-open`: header 7–9 of 12).
-- **FB-5** Open row: visibly selected (stronger tint or accent edge, ▴),
+- **FB-5** Open row: visibly selected (the stronger tint, ▴; no accent
+  edge (Design-System.md, "Borders", rule 7)),
   `aria-expanded="true"`; the form drops down under the strip as an overlay.
 - **FB-6** A row whose answer was not recorded shows, on the row itself,
   "Not sent: <reason>" (`role="alert"`) and a **Retry** button beside it;
@@ -87,9 +88,8 @@ questions a header line (11 px) "Questions 7–9 of 12", ‹ › buttons of
   way ([Feedback Request UI](../../WebUI-PRD.md#feedback-request-ui)).
   Built (branch `ux-gaps`, 2026-11-24): `HomePageView` draws the task page's
   strip and form (one component, `OpenQuestions`) over the conversation's
-  questions (`GET /api/v1/manager/conversations/{id}/feedback`, ☐ planned on
-  the server, [API.md](../../REST-Service/API.md); the stories' stand-in serves
-  it). A server without the route gets one line where the strip would be:
+  questions (`GET /api/v1/manager/conversations/{id}/feedback`,
+  [API.md](../../REST-Service/API.md); the stories' stand-in serves it). A server without the route gets one line where the strip would be:
   how many questions wait (`waiting.feedbackRequests`), that they cannot be
   listed here, and to answer from the inbox. Stories:
   `pages-home--conversation-started-by-an-event`,
@@ -224,14 +224,20 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   132 px at any size.
 - **FB-26** The strip's rows share the feed's left and right content edges
   (the 12 px column gutter) and the overlay shares the rows' edges exactly
-  (current `inset-x-3`: holds; keep it).
-- **FB-27** The overlay's top edge sits on the strip's bottom edge with no
-  sliver of feed text visible between them (current 4 px gap shows a cut
-  line of the feed, e.g. "running 4 tests", in
-  `twelve-questions-seventh-open` — fails).
+  at every width: it is placed in the rows' own box (`inset-x-0`), not at a
+  fixed inset from the strip, whose padding grows with the capped centre
+  measure.
+- **FB-27** The overlay hangs from the rows' bottom edge (the open row's,
+  when it is the last one shown): its top edge lies on that edge, over the
+  strip's 6 px bottom padding and its bottom rule, so no gap, no second
+  edge and no sliver of feed text shows under the open row (POP-54; the old
+  overlay floated 6 px under the row, at the strip's bottom).
 - **FB-28** The overlay is as tall as its content up to the top of the
   column's bottom dock (the composer and the request cards, which it never
-  covers) minus 8 px, then scrolls inside; its actions (Submit / Approve /
+  covers): at full height its bottom edge lies on the dock's top, 8 px
+  above the composer's field (POP-54), so nothing of the feed under it (the
+  Working · Stop strip) shows as a sliver between the two; then it scrolls
+  inside; its actions (Submit / Approve /
   Acknowledge) stay visible: a sticky action row at the overlay's bottom when
   the content scrolls (current `feedback-mockups`: Submit is below the fold
   of a 1000 px viewport — fails).
@@ -275,11 +281,11 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
 - **FB-39** The chip text and the row text reach 4.5:1 against what is
   behind them in both themes. Current light: `amber-300` (#fcd34d) on the
   amber tint over white ≈ 1.3–1.4:1 — fails.
-- **FB-40** A row is the question tint with a 3 px accent edge
-  (`--question-edge`, ≥ 3:1) on its left and no other border: stacked rows
-  with a full frame each drew seven parallel lines in about 100 px (the
-  operator, 2026-11-24: "too heavy on high-contrast borders"; Design-System.md,
-  "Borders"). The open row is the stronger tint (`--question-bg-open`);
+- **FB-40** A row is the question tint with no border, its "Question" kind
+  chip first: stacked rows with a full frame each drew seven parallel lines
+  in about 100 px (the operator, 2026-11-24: "too heavy on high-contrast
+  borders"; Design-System.md, "Borders"), and the earlier 3 px accent edge on
+  the left is the cliché the operator asked to avoid (Design-System.md, "Borders", rule 7). The open row is the stronger tint (`--question-bg-open`);
   focus rings 3:1.
 - **FB-41** Errors use `--status-error` derived tokens; "Not sent: …" ≥ 4.5:1
   in both themes (current light: `red-300` on the red tint ≈ 1.7:1 —

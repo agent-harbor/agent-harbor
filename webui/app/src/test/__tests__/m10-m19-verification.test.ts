@@ -51,25 +51,25 @@ import {
   type ActivityTimelineConfig,
   type ActivityCard,
   type ActivityCardType,
-} from '../../viewmodel/activity-timeline-vm';
+} from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 
 import {
   FileContextSelectorVM,
   type FileContextConfig,
   type FileEntry,
-} from '../../viewmodel/file-context-selector-vm';
+} from '@agent-harbor/webui-shared/viewmodel/file-context-selector-vm';
 
 import {
   ToolConfigurationVM,
   type ToolConfigurationConfig,
   type Tool,
   type ToolCategory,
-} from '../../viewmodel/tool-configuration-vm';
+} from '@agent-harbor/webui-shared/viewmodel/tool-configuration-vm';
 
 import {
   AttachmentManagerVM,
   type AttachmentManagerConfig,
-} from '../../viewmodel/attachment-manager-vm';
+} from '@agent-harbor/webui-shared/viewmodel/attachment-manager-vm';
 
 // =============================================================================
 // Test Fixtures

@@ -9,7 +9,7 @@
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 import { AccountMenu } from './AccountMenu';
-import type { AccountMenuData } from '~/viewmodel/account-menu-vm';
+import type { AccountMenuData } from '@agent-harbor/webui-shared/viewmodel/account-menu-vm';
 
 const localData: AccountMenuData = {
   mode: 'local',

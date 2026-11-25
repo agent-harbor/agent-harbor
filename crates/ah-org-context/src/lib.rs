@@ -734,6 +734,7 @@ impl OrgContext {
             people,
             escalation,
             spend,
+            capability_policy: None,
         };
 
         // Nest the subtree under the `org` table so the output is a drop-in

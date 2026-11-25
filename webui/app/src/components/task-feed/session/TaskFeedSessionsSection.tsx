@@ -8,7 +8,7 @@ import type { Session } from '../../../lib/api.js';
 import type { SessionsResponse } from '../../../lib/server-data.js';
 
 import { SessionCard } from './SessionCard';
-import { CARD_GRID } from './SessionCardView';
+import { CARD_GRID } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { BLANK_DRAFT, useDrafts } from '../../../contexts/DraftContext';
 import { SESSIONS_MAX_LOADED, useSession } from '../../../contexts/SessionContext';
 import { useInbox } from '../../../contexts/InboxContext';

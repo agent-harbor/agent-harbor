@@ -26,6 +26,8 @@ import {
   TaskDetailsSidebarToggleButton,
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { readSidebarSetting, saveSidebarSetting } from '@agent-harbor/webui-shared/lib/ui-settings';
+import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
+import { createShownSidebars } from '@agent-harbor/webui-shared/lib/sidebar-preference';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 
 import { AppFrame } from './AppFrame';
@@ -38,6 +40,7 @@ import { InboxProvider } from '../../contexts/InboxContext';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { createLiveWorkspaceSidebarServices, sharedHomeApi } from '../sidebar/live-services';
 import { treeSearchCompletions } from '../sidebar/tree-search';
+import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
 
 export interface AppShellViewProps {
   /** False for a page that carries its own top bar (default: the shell's bar). */
@@ -49,6 +52,11 @@ export interface AppShellViewProps {
   /** The bar's search completion. */
   search: NonNullable<NavbarProps['search']>;
   /**
+   * The executor-summary service: the bar's executor button reads it, and so
+   * does the sidebar's fleet pulse when the shell builds its services.
+   */
+  executors: NavbarProps['executors'];
+  /**
    * The left sidebar's services: the workspace tree, open by default on every
    * page of the shell (WUI-SH-10). Absent: no left sidebar (its toggle stays,
    * disabled).
@@ -57,9 +65,9 @@ export interface AppShellViewProps {
   children: JSX.Element;
 }
 
-/** A phone-sized window starts with the sidebars hidden: the page alone (as the workspace index). */
-const isNarrow = () =>
-  typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 767px)').matches;
+/** A side panel's name as its full-screen overlay's title ("inspector" → "Inspector"). */
+const overlayName = (label: string | undefined) =>
+  label ? label.charAt(0).toUpperCase() + label.slice(1) : 'Side panel';
 
 /** The left sidebar's tree; built while the shell shows it, so it reads only then. */
 function ShellTree(props: {
@@ -87,14 +95,39 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   // The user's choice per sidebar, the same on every page (TOP-66): read again
   // whenever a page of the shell's bar opens, since a page with its own bar
   // (task, home, conversation) may have changed it meanwhile.
-  const [leftOpen, setLeftOpen] = createSignal(false);
-  const [rightOpen, setRightOpen] = createSignal(false);
+  const [leftWant, setLeftWant] = createSignal(false);
+  const [rightWant, setRightWant] = createSignal(false);
+  // What shows: the choices, unless the width hid a sidebar (WUI-SH-12); a
+  // toggle saves the choice, the width's hides do not.
+  const sidebars = createShownSidebars(
+    [
+      leftWant,
+      value => {
+        setLeftWant(value);
+        saveSidebarSetting('left', value);
+      },
+    ],
+    [
+      rightWant,
+      value => {
+        setRightWant(value);
+        saveSidebarSetting('right', value);
+      },
+    ],
+  );
+  const leftOpen = sidebars.left.shown;
+  const rightOpen = sidebars.right.shown;
   createEffect(
     on(shellBar, shown => {
       if (!shown) return;
-      const narrow = isNarrow();
-      setLeftOpen(!narrow && readSidebarSetting('left'));
-      setRightOpen(!narrow && readSidebarSetting('right'));
+      setLeftWant(readSidebarSetting('left'));
+      setRightWant(readSidebarSetting('right'));
+      // Too narrow for both sidebars beside the centre: the page alone, the
+      // choices kept for a wider window (WUI-SH-12).
+      if (sidebarsStartHidden()) {
+        sidebars.onSidebarHide('left');
+        sidebars.onSidebarHide('right');
+      } else sidebars.onSidebarsFit();
     }),
   );
   const [expanded, setExpanded] = createSignal<'left' | 'right' | null>(null);
@@ -108,7 +141,7 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
         if (expanded() === 'right') setExpanded(null);
       };
     },
-    reveal: () => setRightOpen(true),
+    reveal: () => sidebars.right.set(true),
   };
   const hasLeft = () => sidebar !== undefined;
   const leftShown = () => hasLeft() && leftOpen();
@@ -120,9 +153,7 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
     });
   const toggle = (side: 'left' | 'right') => {
     if (expanded() === side) setExpanded(null);
-    const next = !(side === 'left' ? leftOpen() : rightOpen());
-    (side === 'left' ? setLeftOpen : setRightOpen)(next);
-    saveSidebarSetting(side, next);
+    sidebars[side].set(shown => !shown);
   };
   const toggleButton = (side: 'left' | 'right') => {
     const available = () => (side === 'left' ? hasLeft() : panel() !== null);
@@ -153,6 +184,7 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
         navbar={
           <Show when={shellBar()}>
             <Navbar
+              executors={props.executors}
               workspaceSwitcher={props.workspaceSwitcher}
               search={props.search}
               title={props.title}
@@ -167,11 +199,14 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
             class="h-full"
             testId="app-shell-layout"
             layout={layout()}
-            taskListAlwaysVisible
-            filesAlwaysVisible
             resizable
             expanded={expanded()}
             onExpandedChange={setExpanded}
+            // The width hid a sidebar: hidden for now, the user's saved
+            // choice kept; it shows again once the window is wide enough.
+            onSidebarHide={sidebars.onSidebarHide}
+            onSidebarsFit={sidebars.onSidebarsFit}
+            sidebarLabels={{ right: overlayName(panel()?.label) }}
             taskList={
               <Show when={sidebar}>
                 {services => (
@@ -195,12 +230,16 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   );
 }
 
-export type AppShellProps = Omit<AppShellViewProps, 'workspaceSwitcher' | 'search' | 'sidebar'>;
+export type AppShellProps = Omit<
+  AppShellViewProps,
+  'workspaceSwitcher' | 'search' | 'sidebar' | 'executors'
+>;
 
 /** The running app's shell: {@link AppShellView} over the live services, in the live inbox. */
 export function AppShell(props: AppShellProps): JSX.Element {
   const navigate = useNavigate();
   const workspaceSwitcher = createLiveWorkspaceSwitcherServices();
+  const executors: ExecutorSummaryService = team => readExecutorSummary(team);
   // The shell bar's search, as on the home page: conversations and sessions.
   const search = {
     complete: (query: string) => treeSearchCompletions(sharedHomeApi(), query),
@@ -213,7 +252,8 @@ export function AppShell(props: AppShellProps): JSX.Element {
         title={props.title}
         workspaceSwitcher={workspaceSwitcher}
         search={search}
-        sidebar={createLiveWorkspaceSidebarServices(path => navigate(path))}
+        executors={executors}
+        sidebar={createLiveWorkspaceSidebarServices(path => navigate(path), undefined, executors)}
       >
         {props.children}
       </AppShellView>

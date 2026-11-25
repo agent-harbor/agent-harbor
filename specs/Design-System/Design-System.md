@@ -1,3 +1,5 @@
+<!-- cspell:words braket -->
+
 # Agent Harbor Design System
 
 ## Purpose
@@ -6,9 +8,11 @@ This document is the canonical design system reference for all Agent Harbor prod
 
 - [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (Neon Cyan, the default in a dark OS)
 - [Theme-Light-Figma.md](Theme-Light-Figma.md) — light theme (Figma Clean, the default in a light OS)
-- [Themes.md](Themes.md) — every WebUI theme: the six added ones inspired by
+- [Themes.md](Themes.md) — every WebUI theme: the nine added ones inspired by
   editor colour schemes (Nocturne/Dracula, Fjord/Nord, Onyx/One Dark, Solar
-  Dark and Solar Light/Solarized, Daylight/GitHub Light; all MIT), their token
+  Dark and Solar Light/Solarized, Daylight/GitHub Light, and the neutral grey
+  Graphite/VS Code Dark Modern, Charcoal/JetBrains New UI Dark, Dusk/GitHub
+  Dark Dimmed; MIT, Charcoal Apache-2.0), their token
   values, the `data-theme` mechanism, the `ui.theme` setting and the contrast
   rules every theme must pass
 
@@ -84,17 +88,60 @@ close to each other, but not aligned".
    panels, tables, grouped lists and section rules use `--border-default`
    (`border-bdr`, about 1.2–1.7:1), never the control edge. Chips, tags,
    badges and key caps (`.chip`, `.kbd`) are a fill without an edge. A
-   card's state (waiting, failed, proposed) is an accent bar or a chip, not a
-   full-colour frame. The one segmented control (`.segmented`: the composer's
+   card's state (waiting, failed, proposed) is a chip, not a full-colour
+   frame and not a left-edge bar (rule 7). The one segmented control (`.segmented`: the composer's
    GUI/TUI/LLM switch, Advanced Launch "Send to", the Share menu, the Arena
-   think levels, the raw-LLM view) has no edge at all: its track is an inset
-   fill and its selected segment a raised brand-tinted fill with heading
-   text and weight, no ring (a ring 2–3 px inside the track's edge drew two
-   edges side by side); keyboard focus shows the focus ring.
+   think levels, the raw-LLM view) reads as a switch with one edge: its
+   track is an edgeless fill (12 % of the primary text over the surface it
+   sits on, ≥ 1.2:1 against every surface in every theme), and its selected
+   segment is a brand-tinted fill with heading text and weight, edged by a
+   1 px brand hairline (≥ 3:1 against the track) with a soft shadow. The
+   track never has an edge of its own, so no two edges run side by side;
+   keyboard focus shows the focus ring.
 5. **Close edges align exactly, or one goes.** Two parallel edges within
    12 px of each other share the same coordinate, taken from the same inset
    or gutter token (see [Insets and gutters](#insets-and-gutters)); when they
    cannot, one of them is removed.
+6. **A ghost control keeps a ≥ 3:1 indicator.** A control drawn without an
+   edge (a ghost button, a borderless select inside a framed field such as
+   the launcher's Repository and Branch selects) is identified by its icon
+   or chevron and by a fill on hover and keyboard focus
+   (`bg-surface-hover`). Every select, native or TomSelect, draws the one
+   chevron in `--text-secondary` (a theme token, ≥ 4.5:1 on every surface),
+   never a fixed colour.
+7. **No left-edge accent bars.** The operator (2026-11-24): "I don't quite
+   like the braket-like left border highlight on the Areqs cards in the
+   right sidebar. This is very commonly used design techniques by agents
+   which is turning into a cliche. Can we avoid it?" (earlier the feature
+   catalog's left-edge brackets were removed too,
+   [Specialized-Spec-Renderers.md](../Specialized-Spec-Renderers.md)). No card, row,
+   callout, toast or selected item carries a coloured bar, rule, stripe or
+   inset shadow on its left edge, in any state. The cues are the ones the
+   system already has:
+   - a state or stage (proposed, waiting, failed, paused, running, a
+     question, an error) is the status or stage **chip** (or the status dot
+     and word), plus an **icon** where the chip alone is too quiet;
+   - an alert or error message is a **tinted fill** (`--status-<state>-bg`)
+     with its text in the state's text tone;
+   - **selection** is a brand-tinted fill (with heading-coloured text) edged
+     all round by the brand: a card's brand border (`SESSION_CARD_SELECTED`),
+     a list or table row's 1 px inset brand outline (≥ 3:1); a
+     collapsed row holding the selection is a fainter brand tint; a menu
+     row's keyboard highlight is the hover fill with a 1 px brand outline;
+     keyboard focus is the focus ring. A selected row is never marked by a
+     bar;
+   - who wrote a message (a role, an author) is told by its label, name or
+     avatar in that colour, not a coloured rail.
+
+   Allowed: **neutral structural lines** in the border tokens
+   (`--border-default`, `--border-subtle`, `--border-interactive`, the
+   feed's `--af-guide` / `--af-edge`): thread and tree guides, the rail of
+   nested or expanded content, column dividers and splitters, and the rule
+   of a **genuine quote** (a markdown `blockquote` in rendered content, a
+   quoted selection or excerpt). Data graphs (the LLM view's thread lanes,
+   timelines) are not accents. `webui/app/src/__tests__/no-left-accent-bars.test.ts`
+   fails on a coloured left border, an inset left shadow or a thin left
+   strip in the app and shared sources.
 
 WCAG 2.2 SC 1.4.11 (non-text contrast) asks 3:1 only for the visual
 information needed to _identify_ a component or its state. A container is
@@ -211,7 +258,9 @@ palette classes.
 - Secondary (`.btn-secondary`): no fill, so the control edge
   (`--border-interactive`, ≥ 3:1) is its affordance.
 - Ghost (`.btn-ghost`): no edge, a hover fill; for dense rows and for
-  actions inside a framed field.
+  actions inside a framed field. A ghost select (inside the launcher) is
+  the same: no edge, the `--text-secondary` chevron, the hover fill on hover
+  and focus.
 - Danger (`.btn-danger`): the error tone as edge and text.
 - Always: `cursor-pointer`, `disabled:opacity-50 disabled:cursor-not-allowed`
 
@@ -243,7 +292,12 @@ nearby parallel edge or 8 px from it (the shared popup helper,
 
 A tab bar starts its first tab's underline at the same gutter as the
 content under it. A nested block (a diff inside a changed-files panel, a
-select above it) uses one inset for both, so their edges coincide.
+select above it) uses one inset for both, so their edges coincide; a framed
+block inside a card keeps that inset under it too (the diff box sits 12 px
+inside the changed-files card on its sides and its bottom), never a second
+line a few px under its own. A view in the centre column (the raw-LLM
+toolbar and filter) takes the centre's 12 px gutter, the composer's, and a
+filter box has no rule of its own a few px under it.
 
 ## Responsive Breakpoints
 

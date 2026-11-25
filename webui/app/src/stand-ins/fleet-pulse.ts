@@ -20,6 +20,7 @@
  * - `loading`: nothing has answered yet.
  */
 
+import type { ExecutorSummaryService } from '../services/executor-summary';
 import type { AccountsSummary } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
 import {
   RANGE_MS,
@@ -67,6 +68,12 @@ export interface StandInFleetOptions {
   noResponseTimes?: boolean;
   /** The balance square's shape (balanced, operator-bound, …), overriding the scenario's. */
   balance?: StandInBalanceShape;
+  /**
+   * The shell's executor-summary service (`stand-ins/executors.ts`): when
+   * given, the executor count reads it, as the live fleet pulse reads the
+   * shell's. Default: the count of the CPU scenario's machines.
+   */
+  executors?: ExecutorSummaryService;
 }
 
 export type StandInCpu =
@@ -723,32 +730,42 @@ export function createStandInFleetPulseServices(
       if (!synthetic) return gap('operator-history');
       const to = now();
       const from = to - RANGE_MS[range];
-      const step = range === '1h' ? 300_000 : 3_600_000;
+      const step = range === '1h' ? 300_000 : range === '24h' ? 3_600_000 : 6 * 3_600_000;
       const slow = scenario === 'below' || options.balance === 'operatorBound';
+      const count: SeriesPoint[] = [];
       const p50: SeriesPoint[] = [];
       const p90: SeriesPoint[] = [];
       const present: SeriesPoint[] = [];
+      const byResponder: Array<{
+        t: number;
+        operator: number;
+        manager: number;
+        auto_answer: number;
+      }> = [];
       for (let t = from; t <= to; t += step) {
         const hour = new Date(t).getUTCHours();
         // Away overnight: answers wait for the morning; present latency stays short.
         const away = hour < 6 || hour >= 22;
         const base = (slow ? 900 : 260) * (1 + 0.3 * drift(t, 13));
+        const answered = away ? 1 : slow ? 6 : 4;
+        count.push({ t, v: answered });
         p50.push({ t, v: Math.round(away ? base * 6 : base) });
         p90.push({ t, v: Math.round(away ? base * 14 : base * 3.2) });
         present.push({ t, v: away ? null : Math.round(base * 0.85) });
+        byResponder.push({
+          t,
+          operator: answered,
+          manager: away ? 2 : slow ? 1 : 3,
+          auto_answer: 1,
+        });
       }
-      const days = Math.max(1, Math.round(RANGE_MS[range] / 86_400_000));
       return ready({
+        count,
         p50,
         p90,
         present_p50: present,
-        target_seconds: 900,
-        answered: Array.from({ length: days }, (_, d) => ({
-          day: to - (days - d) * 86_400_000,
-          operator: slow ? 41 : 28,
-          manager: slow ? 6 : 17,
-          automatic: 9,
-        })),
+        by_responder: byResponder,
+        target_seconds: null,
       });
     },
     accountHistory: range =>
@@ -784,6 +801,13 @@ export function createStandInFleetPulseServices(
     executorCount: () => {
       if (scenario === 'loading') return pending();
       if (scenario === 'unavailable') return gap('executor-cpu');
+      if (options.executors) {
+        return options.executors(undefined).then(summary => ({
+          state: 'ready' as const,
+          value: { available: summary.available, total: summary.total },
+          asOf: now(),
+        }));
+      }
       const kind = cpuKind();
       // The summary is served today even where CPU is not: 4 of 5 then.
       if (kind === 'unavailable') return ready({ available: 4, total: 5 });

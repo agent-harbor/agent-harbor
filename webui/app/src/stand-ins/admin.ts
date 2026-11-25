@@ -7,6 +7,13 @@
  * a story's edits (a status change, a key created or revoked) show.
  */
 
+import type {
+  AdminCustomer,
+  AdminCustomerDetail,
+  AdminExecutorFleetItem,
+} from '@agent-harbor/rest-client';
+
+import type { AdminPlatformApi } from '../pages/admin/platform-services';
 import type { AdminApi } from '../services/admin/context';
 import type {
   ApiKey,
@@ -113,6 +120,10 @@ export function createStandInAdminApi(): AdminApi {
     }),
     getTenant: async id => find(id),
     createTenant: async data => {
+      // The server refuses a slug that is taken (409).
+      if (tenants.some(t => t.slug === data.slug)) {
+        throw Object.assign(new Error(`Tenant slug '${data.slug}' is taken`), { status: 409 });
+      }
       const tenant: Tenant = {
         id: `tenant-${tenants.length + 1}`,
         name: data.name,
@@ -185,5 +196,190 @@ export function createStandInAdminApi(): AdminApi {
       );
     },
     queryAuditLogs: async () => STAND_IN_AUDIT_LOG,
+  };
+}
+
+/**
+ * The platform's admin pages' stand-in (customers, a customer, the executor
+ * fleet, revenue; `pages/admin/platform-services.ts`): four customer
+ * organizations (one suspended), Acme's members, subscription and invoices,
+ * five executors and the revenue they add up to.
+ */
+export const STAND_IN_CUSTOMERS: AdminCustomer[] = [
+  {
+    orgId: 'org-1',
+    orgName: 'Acme Corp',
+    slug: 'acme-corp',
+    plan: 'team',
+    seatsUsed: 5,
+    mrr: 7500,
+    executorSpend: 2000,
+    status: 'active',
+    createdAt: '2025-01-15T10:00:00Z',
+  },
+  {
+    orgId: 'org-2',
+    orgName: 'Beta Industries',
+    slug: 'beta-industries',
+    plan: 'enterprise',
+    seatsUsed: 20,
+    mrr: 50000,
+    executorSpend: 15000,
+    status: 'active',
+    createdAt: '2025-03-10T09:00:00Z',
+  },
+  {
+    orgId: 'org-3',
+    orgName: 'Gamma Labs',
+    slug: 'gamma-labs',
+    plan: 'free',
+    seatsUsed: 2,
+    mrr: 0,
+    executorSpend: 0,
+    status: 'suspended',
+    createdAt: '2025-02-20T14:00:00Z',
+  },
+  {
+    orgId: 'org-4',
+    orgName: 'Delta Dynamics',
+    slug: 'delta-dynamics',
+    plan: 'team',
+    seatsUsed: 8,
+    mrr: 12000,
+    executorSpend: 4500,
+    status: 'active',
+    createdAt: '2025-04-05T11:00:00Z',
+  },
+];
+
+export const STAND_IN_EXECUTOR_FLEET: AdminExecutorFleetItem[] = [
+  {
+    executorId: 'ex-101',
+    orgName: 'Acme Corp',
+    machineClass: 'small (2 vCPU)',
+    os: 'linux',
+    status: 'running',
+    region: 'eu-west',
+    uptime: '3d 12h',
+  },
+  {
+    executorId: 'ex-102',
+    orgName: 'Acme Corp',
+    machineClass: 'large (8 vCPU)',
+    os: 'linux',
+    status: 'idle',
+    region: 'eu-west',
+    uptime: '1d 2h',
+  },
+  {
+    executorId: 'ex-201',
+    orgName: 'Beta Industries',
+    machineClass: 'large (8 vCPU)',
+    os: 'macos',
+    status: 'running',
+    region: 'us-east',
+    uptime: '6h 40m',
+  },
+  {
+    executorId: 'ex-202',
+    orgName: 'Beta Industries',
+    machineClass: 'xlarge (16 vCPU)',
+    os: 'linux',
+    status: 'running',
+    region: 'us-east',
+    uptime: '12d 4h',
+  },
+  {
+    executorId: 'ex-401',
+    orgName: 'Delta Dynamics',
+    machineClass: 'small (2 vCPU)',
+    os: 'windows',
+    status: 'offline',
+    region: 'us-west',
+    uptime: '0m',
+  },
+];
+
+function customerDetail(customer: AdminCustomer): AdminCustomerDetail {
+  const paid = customer.plan !== 'free';
+  return {
+    ...customer,
+    members: [
+      {
+        userId: 'u-1',
+        email: `owner@${customer.slug}.test`,
+        name: 'Ada Lovelace',
+        role: 'owner',
+        joinedAt: customer.createdAt,
+      },
+      {
+        userId: 'u-2',
+        email: `billing@${customer.slug}.test`,
+        name: null,
+        role: 'billing_admin',
+        joinedAt: customer.createdAt,
+      },
+      {
+        userId: 'u-3',
+        email: `dev@${customer.slug}.test`,
+        name: 'Grace Hopper',
+        role: 'operator',
+        joinedAt: customer.createdAt,
+      },
+    ],
+    subscriptionInfo: paid
+      ? {
+          id: `sub-${customer.orgId}`,
+          plan: customer.plan as 'team' | 'enterprise',
+          status: 'active',
+          seatsUsed: customer.seatsUsed,
+          seatsLimit: customer.plan === 'enterprise' ? 50 : 10,
+          currentPeriodEnd: '2026-12-01T00:00:00Z',
+          cancelAtPeriodEnd: false,
+        }
+      : null,
+    recentInvoices: paid
+      ? ['2026-10', '2026-11'].map((month, i) => ({
+          id: `inv-${customer.orgId}-${i + 1}`,
+          number: `INV-00${i + 1}`,
+          amountDue: customer.mrr + customer.executorSpend,
+          amountPaid: i === 0 ? customer.mrr + customer.executorSpend : 0,
+          currency: 'usd',
+          status: i === 0 ? ('paid' as const) : ('open' as const),
+          periodStart: `${month}-01T00:00:00Z`,
+          periodEnd: `${month}-28T00:00:00Z`,
+          pdfUrl: null,
+          createdAt: `${month}-28T00:00:00Z`,
+        }))
+      : [],
+  };
+}
+
+export function createStandInAdminPlatformApi(): AdminPlatformApi {
+  return {
+    listAdminCustomers: async params =>
+      STAND_IN_CUSTOMERS.filter(
+        c =>
+          (!params?.plan || c.plan === params.plan) &&
+          (!params?.search || c.orgName.toLowerCase().includes(params.search.toLowerCase())),
+      ),
+    getAdminCustomerDetail: async orgId => {
+      const customer = STAND_IN_CUSTOMERS.find(c => c.orgId === orgId);
+      if (!customer) throw new Error(`No customer ${orgId} in the stand-in`);
+      return customerDetail(customer);
+    },
+    listAdminExecutorFleet: async () => STAND_IN_EXECUTOR_FLEET,
+    getRevenueMetrics: async () => {
+      const mrr = STAND_IN_CUSTOMERS.reduce((sum, c) => sum + c.mrr, 0);
+      const executorRevenue = STAND_IN_CUSTOMERS.reduce((sum, c) => sum + c.executorSpend, 0);
+      return {
+        mrr: mrr + executorRevenue,
+        totalCustomers: STAND_IN_CUSTOMERS.length,
+        paidCustomers: STAND_IN_CUSTOMERS.filter(c => c.plan !== 'free').length,
+        activeExecutors: STAND_IN_EXECUTOR_FLEET.filter(e => e.status !== 'offline').length,
+        seatRevenue: mrr,
+        executorRevenue,
+      };
+    },
   };
 }

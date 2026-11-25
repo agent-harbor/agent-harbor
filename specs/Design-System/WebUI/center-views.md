@@ -168,7 +168,11 @@ the tradition of browser DevTools' Network panel, Wireshark and Postman.
   (height, radius, placeholder style, `?` help), two quick chips `!error`
   and `kind:other` in the shared chip style with a visible on state, and an
   overflow `⋮` menu (Export HAR/JSONL, Columns) on the shared popup
-  surface. No native selects or checkboxes (LTV-AREQ9).
+  surface. No native selects or checkboxes (LTV-AREQ9). The chip bar and
+  the filter row take the centre column's 12 px gutter, so the filter box's
+  left edge is the composer's view switch's (no 4 px drift); the filter row
+  has no rule under it (the table's header row follows, and a rule 8 px
+  under the box doubled its edge).
 - **VIEW-22 List** (LTV-AREQ2): one line per exchange, 24 px rows; the lane
   gutter (rails ≥ 3:1, a dot per exchange, fork/join connectors with the
   thread's colour), `#`, relative time, thread chip (only when it changes
@@ -177,8 +181,8 @@ the tradition of browser DevTools' Network panel, Wireshark and Postman.
   tokens, cost, duration bar (first-byte wait shaded), tool chips and the
   preview. Columns drop by priority as the view narrows; every visible
   column has a header; numbers are right-aligned and tabular.
-- **VIEW-23 Row states:** selected (a filled row in a token and a 2 px
-  left accent, not only a hue change), related rows (the exchange carrying
+- **VIEW-23 Row states:** selected (a brand-tinted row edged all round by a
+  1 px brand outline, not only a hue change, never a left accent (Design-System.md, "Borders", rule 7)), related rows (the exchange carrying
   this row's tool results, and the one it answers) marked by a quieter
   tint or a link glyph in the gutter, errors in the danger tint **with** an
   error glyph or the status code in error colour, partial exchanges in the
@@ -269,7 +273,7 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
 ## 5. Colour and contrast
 
 - **VIEW-51** All text ≥ 4.5:1 in both themes; the lane rails, duration
-  and cache bars, splitter grips, selected-row accent and focus rings
+  and cache bars, splitter grips, selected-row outline and focus rings
   ≥ 3:1; error and partial tints paired with glyphs or words (colour is not
   the only signal).
 - **VIEW-52** Thread colours in the lane gutter come from one categorical
@@ -284,8 +288,8 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
 - **VIEW-54** LLM keyboard (LTV-AREQ6): `j`/`k`, `J`/`K`, `n`/`N`,
   Enter/Esc, `1`–`6`, `/`, `e`/`a`/`t`, `f`, `g`/`T`, `c`, `z`, listed in
   All shortcuts and as contextual hints in the status bar while the view
-  is shown (TDP-AREQ21); a focused list row is visibly focused (2 px ring or
-  accent ≥ 3:1), distinct from selected.
+  is shown (TDP-AREQ21); a focused list row is visibly focused (the 2 px
+  focus ring), distinct from selected.
 - **VIEW-55** Terminal keys go to the agent except the page's reserved
   chords (Ctrl+Shift+L, the leader); the status bar's contextual hints in
   TUI say so ("Keys go to the agent · Ctrl+Shift+L Links").

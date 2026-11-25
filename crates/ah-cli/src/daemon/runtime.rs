@@ -101,6 +101,9 @@ pub struct UnifiedServerConfig {
     pub remote_server: Option<String>,
     /// Target tokens-per-second value forwarded to the M8 tray feed.
     pub target_tokens_per_sec: f64,
+    /// The `--manager-*` flags of the Manager's event-fork lifetime, which
+    /// outrank the configuration layers.
+    pub manager_forks: crate::manager_session_agent::ManagerForkFlags,
     /// Whether this process idles out, and the `--idle-timeout` override of
     /// `daemon.idle-timeout-secs` when one was given
     /// (Auto-Daemonization.md §_Activity and idle shutdown_).
@@ -195,6 +198,9 @@ pub struct UnifiedServerConfig {
     /// recorder slows it by an order of magnitude) and the listener must not
     /// give up on its own process. `None` when nothing in the process waits.
     pub pid_file_written: Option<tokio::sync::watch::Sender<bool>>,
+    /// Where the REST server serves `GET /metrics` (`--metrics-listen`);
+    /// `None` serves no metrics (HHP-M1).
+    pub metrics_listen: Option<std::net::SocketAddr>,
 }
 
 /// Read through `server_secrets::var`: the daemon took its secrets out of its
@@ -779,8 +785,12 @@ fn reconcile_startup_image_artifacts(
         let image_gc_started_at = Utc::now();
         match crate::gc::ProductionImageGcBackend::with_default_backends_async(db, &tenant).await {
             Ok(backend) => {
-                match crate::gc::reconcile_image_artifacts(&starting_point_store, &backend, false)
-                    .await
+                // HHP-M1: timed as the `gc` job.
+                match ah_hub_metrics::time_job(
+                    ah_hub_metrics::Job::Gc,
+                    crate::gc::reconcile_image_artifacts(&starting_point_store, &backend, false),
+                )
+                .await
                 {
                     Ok(outcome) => {
                         let image_gc_finished_at = Utc::now();
@@ -1115,8 +1125,7 @@ async fn key_daemon_database() -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the directory of {}", path.display()))?;
     }
-    let storage = crate::chat_history_cmd::configured_history_key_storage();
-    let loader = ah_local_db::history::migration::daemon_database_key_loader(storage, &path);
+    let loader = crate::chat_history_cmd::host_daemon_database_key_loader(&path);
     let loaded = tokio::task::spawn_blocking(move || loader.load_or_provision())
         .await
         .context("the daemon key loader stopped unexpectedly")?;
@@ -1286,6 +1295,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recordings_dir,
         remote_server,
         target_tokens_per_sec,
+        manager_forks,
         idle_shutdown,
         upgrade_from,
         svid_issuer,
@@ -1298,6 +1308,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         llm_proxy,
         fleet_server_leaf,
         pid_file_written,
+        metrics_listen,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1317,10 +1328,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // after the REST server and is installed into this shared handle then.
     let fleet_upstream = ah_rest_server::fleet_upstream::FleetUpstreamSlot::default();
     // Badge milestone M6: where the periodic merge detector delivers the
-    // user's session-less merge observations (the server this daemon
-    // uploads its sessions' recordings to, under the user's `ah login`
-    // credential). Installed below with the AHR uploader; empty otherwise,
-    // and then the observations reach this daemon's own ledger only.
+    // user's session-less merge observations: each server that holds one of
+    // the request's sessions (D6), the `--remote-server` uploader's under the
+    // user's `ah login` credential and each catalog server over its pooled
+    // connection. Installed below with the AHR uploader and the direct
+    // upstream; empty otherwise, and then the observations reach this
+    // daemon's own ledger only.
     let badge_observation_delivery =
         ah_rest_server::badge_periodic_merge::BadgeObservationDeliverySlot::default();
 
@@ -1936,10 +1949,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
-        let manager = configured_manager();
+        let manager = configured_manager(&manager_forks);
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
+            metrics_listen,
             enable_webui: true,
             rendezvous_url: load_daemon_rendezvous_url(),
             recordings_dir: recordings_dir
@@ -1965,6 +1979,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             manager_account: manager.account,
             manager_acp_command: manager.acp_command,
             manager_agent_ui_style: manager.agent_ui_style,
+            manager_event_forks: manager.event_forks,
             inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
@@ -2042,6 +2057,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     ah_repository_fetcher::FetcherConfig::server()
                 },
             ),
+            // Badge M6 (D7): the `[badges]` section of the same host files,
+            // for the device daemon and `ah server start` alike (one set of
+            // defaults); `None`, the detector off, when it is refused.
+            badge_merge_detector: crate::badges_config::configured_detector_settings(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -3522,13 +3541,21 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     {
                         // Badge milestone M6: the same server, under the same
                         // user credential, receives the periodic detector's
-                        // observations (retried by the detector on failure).
+                        // observations of the requests whose sessions it
+                        // holds (D6; retried by the detector on failure).
                         match access.rest_client(ah_rest_client::AuthConfig::default()) {
-                            Ok(client) => badge_observation_delivery.install(Arc::new(
-                                ah_rest_server::badge_periodic_merge::RestObservationDelivery::new(
-                                    client,
+                            Ok(client) => badge_observation_delivery.install(
+                                ah_server::badge_delivery::REMOTE_SERVER_DELIVERY,
+                                Arc::new(
+                                    ah_rest_server::badge_periodic_merge::RestObservationDelivery::new(
+                                        ah_server::badge_delivery::REMOTE_SERVER_DELIVERY,
+                                        client,
+                                        ah_server::badge_delivery::uploaded_sessions(
+                                            recordings_dir.clone(),
+                                        ),
+                                    ),
                                 ),
-                            )),
+                            ),
                             Err(err) => warn!(
                                 remote = %url,
                                 error = %err,
@@ -3595,6 +3622,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             )
         });
         shutdown_direct_upstream = direct_upstream.clone();
+        // Badge milestone M6 (D6): each catalog server the sessions are
+        // streamed to receives the periodic detector's observations of the
+        // requests whose sessions it holds, over its pooled connection
+        // (the access those sessions are streamed with).
+        if direct_upstream.is_some() {
+            badge_observation_delivery.install(
+                ah_server::badge_delivery::POOL_DELIVERY,
+                Arc::new(ah_server::badge_delivery::PoolObservationDelivery::new(
+                    &server_pool,
+                    recordings_dir.clone(),
+                )),
+            );
+        }
         shutdown_uploader = uploader.clone();
         let aggregator =
             ah_server::recorder::RecordingAggregator::with_uploader_and_recordings_index(
@@ -5074,6 +5114,7 @@ mod tests {
             recordings_dir: None,
             remote_server: None,
             target_tokens_per_sec: 0.0,
+            manager_forks: Default::default(),
             idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
                 timeout_override_secs: Some(30),
             },
@@ -5088,6 +5129,7 @@ mod tests {
             llm_proxy: None,
             fleet_server_leaf: Default::default(),
             pid_file_written: None,
+            metrics_listen: None,
         };
 
         assert_send(run_unified_server(config));

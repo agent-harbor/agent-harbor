@@ -27,25 +27,29 @@ import { For, Match, Show, Switch, createSignal, onCleanup, onMount, type JSX } 
 
 import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
 import { FleetDialog } from '../fleet-pulse/FleetDialog';
-import { FleetPulseStrip, NewConversationButton } from '../fleet-pulse/FleetPulseStrip';
+import {
+  FleetPulseStrip,
+  NewConversationButton,
+  TOP_ROW_HEIGHT,
+} from '../fleet-pulse/FleetPulseStrip';
 import { StepUpPrompt } from '../data-access/StepUpPrompt';
 import { LiveSessionCard } from '../task-feed/session/LiveSessionCard';
 import {
   CARD_GRID,
   SESSION_CARD_FRAME,
   SESSION_CARD_SURFACE,
-} from '../task-feed/session/SessionCardView';
-import { HistorySearch } from '../task-details/HistorySearch';
+} from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { HistorySearch } from '@agent-harbor/webui-shared/components/task-details/HistorySearch';
 import {
   PROGRESS_DOT_TRACK,
   ProgressDot,
   progressDotTone,
   type ProgressDotTone,
-} from '../task-details/ProgressDot';
-import { TaskProgressViewer } from '../task-details/TaskProgressViewer';
+} from '@agent-harbor/webui-shared/components/task-details/ProgressDot';
+import { TaskProgressViewer } from '@agent-harbor/webui-shared/components/task-details/TaskProgressViewer';
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { formatRelativeAge } from '../../lib/chat-history-time';
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import type {
   CampaignNode,
   ConversationNode,
@@ -54,7 +58,11 @@ import type {
 } from '../../pages/home/home-tree';
 import { latestActivity } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
-import { progressFraction, progressText, type PlanProgress } from '../../viewmodel/milestone-vm';
+import {
+  progressFraction,
+  progressText,
+  type PlanProgress,
+} from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
 import type { WorkspaceSidebarVM } from './workspace-sidebar-vm';
 import { SIDEBAR_HEADING } from './sidebar-heading';
 import {
@@ -112,21 +120,16 @@ function Block(props: {
 }
 
 /**
- * The selected row's cue (LSB-20): a 3 px bar on the row's left edge, in
- * brand for the selected row (with a brand-tinted fill and the heading
- * colour for its title) and hollow for a collapsed row whose hidden sub-tree
- * holds the selection (LSB-21). Hover is the plain `--surface-hover` fill,
- * focus a 2 px brand ring round the row: the three never look alike.
+ * The selected row's cue (LSB-20): a brand-tinted fill edged all round by a
+ * 1 px brand outline (≥ 3:1), with the heading colour for its title, and a
+ * fainter brand tint for a collapsed row whose
+ * hidden sub-tree holds the selection (LSB-21); no left-edge bar
+ * (Design-System.md, "No left-edge accent bars"). Hover is the plain
+ * `--surface-hover` fill, focus a 2 px brand ring round the row: the three
+ * never look alike. The selected card has the same cue
+ * (`SESSION_CARD_SELECTED`), so the sidebar has one selection style.
  */
-const ROW_BAR =
-  'before:absolute before:top-1.5 before:bottom-1.5 before:left-0 before:w-[3px] before:rounded-full';
-
-/**
- * The selected row: the bar and the brand tint in the list and in the card
- * grid alike, the cue a selected card has too (`SESSION_CARD_SELECTED`), so
- * the sidebar has one selection style; a ring is only keyboard focus.
- */
-const ROW_SELECTED = `${ROW_BAR} bg-brand/12 before:bg-brand`;
+const ROW_SELECTED = 'bg-brand/12 shadow-[inset_0_0_0_1px_var(--brand-primary)]';
 
 /**
  * One row of the sidebar, whatever it shows. Its title is a button stretched
@@ -161,7 +164,7 @@ function Row(props: {
         props.selected
           ? ROW_SELECTED
           : props.holdsSelection
-            ? `${ROW_BAR} before:border before:border-brand hover:bg-surface-hover`
+            ? 'bg-brand/[0.05] hover:bg-surface-hover'
             : 'hover:bg-surface-hover'
       } ${props.class ?? ''}`}
       style={props.depth ? { 'padding-left': `calc(0.75rem + ${props.depth * INDENT_PX}px)` } : {}}
@@ -915,13 +918,20 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
         data-cards={vm.cards() ? '' : undefined}
       >
         {/* No rule under the header: the filter box's own edge ends it (one
-            boundary per separation, Design-System.md "Borders"). */}
-        <div class="space-y-2 p-inset-panel">
+            boundary per separation, Design-System.md "Borders"). The header
+            band is `--spacing-sidebar-header` tall, as the right sidebar's tab
+            bar, so both filter boxes below sit at the same height (LSB-52,
+            RSB-1). */}
+        <div class="flex h-sidebar-header flex-none px-inset-panel pt-inset-panel">
           {/* The top row (specs/Fleet-Balance/Fleet-Summary.md § WebUI
-              presentation): the fleet pulse strip, then + New at the right.
-              The row is the strip's container, so its cells follow the
-              sidebar's width. */}
-          <div class="@container/pulse flex items-stretch gap-2" data-testid="sidebar-top-row">
+              presentation): the fleet pulse strip's tiles, then + New at the
+              right, as tall as the band leaves (the band less its top inset,
+              `TOP_ROW_HEIGHT`). The row is the strip's container, so its
+              cells follow the sidebar's width. */}
+          <div
+            class={`@container/pulse flex ${TOP_ROW_HEIGHT} min-w-0 flex-1 items-stretch gap-pulse`}
+            data-testid="sidebar-top-row"
+          >
             <Show when={vm.fleet}>
               {fleet => (
                 <>
@@ -938,6 +948,8 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               wide={!vm.fleet}
             />
           </div>
+        </div>
+        <div class="p-inset-panel">
           <HistorySearch
             value={vm.query()}
             onChange={value => vm.setQuery(value)}

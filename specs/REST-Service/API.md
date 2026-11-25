@@ -2861,6 +2861,63 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   `?settled_by=`. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
+#### Capability policy (APR-AREQ7 to APR-AREQ11)
+
+Server capability: `capability-policy.effects` (HCC-AREQ2). All additive
+(HCC-AREQ3). Behaviour:
+[Interactive-Login-Requests.md](../Interactive-Login-Requests.md) APR-AREQ7 to
+APR-AREQ11.
+
+- `GET /api/v1/capability-policy[?workspace=<ws_ULID>]`: the organization's
+  policy and the workspace's, in that order; each has `revision` and, for a
+  workspace, `preset` and `effects` (`cap` for the organization). A workspace
+  with no policy of its own is answered the tenant default, marked
+  `inherited`. A person's only (`403` for an agent credential).
+- `PUT /api/v1/capability-policy/{scope}[?workspace=]`: sets the fields the
+  body names (`ceiling`, `defaults`, `profiles`, `templates`, `preset`,
+  `effects`, `cap`) and keeps every other; an empty list clears that field.
+  `If-Match` names the revision the change is based on; a stale one is `409`
+  and nothing changes. A workspace's first write starts from the tenant default
+  it used, at that default's revision. Needs the person credential and
+  `org.change` in that workspace's org configuration; making a `spend` or
+  `binding` capability `unattended` also needs the APR-AREQ6 confirmation.
+  `400` for an unknown key, limits no matched capability can take, limits on a
+  read or local capability, or a `spend` capability left `unattended` without
+  a per-step and a period cap (the message names the capability and the key).
+- `PATCH /api/v1/capability-policy/{scope}[?workspace=]`: a JSON merge patch
+  (`application/merge-patch+json`, RFC 7396), in which `null` removes an entry;
+  otherwise as `PUT`.
+- `POST /api/v1/capability-policy/{scope}/preview[?workspace=]`: a merge patch
+  checked as a write is and not written: `{ change, confirmation, uncapped }`,
+  the change as it would be audited (every effective change per capability,
+  tier and context), `os` or `passkey` when saving needs the person's
+  confirmation, and the unattended entries with no limits.
+- `GET /api/v1/capability-policy/presets`: the six presets and their entries.
+- `GET /api/v1/capabilities[?workspace=<ws_ULID>|default][&family=][&class=]`:
+  the registry (name, family, class, bundle, refines, default cancel window,
+  limit fields, tiers); with `workspace`, each operation's effect per context
+  and its source.
+- `GET /api/v1/sessions/{id}/capability-policy`: the session's effective
+  policy (each operation's effect in the `session` context, its source and the
+  revision; a `deny` spec of the session shows as `sessionDeny`), to the
+  session's own agent credential (an SDK token of its task, or minted for that
+  session) or a person. No budget, no other session's grant, no audit entry.
+- `GET|POST /api/v1/capability-policy/workspace/pending-settlements[?workspace=]`:
+  the pending requests the policy in force would settle, and whether the
+  caller may approve each; `POST { "requestIds": [...] }` approves only the
+  selected ones, each as the caller's own approval (`decision.kind = person`),
+  with the category, spend envelope and per-request person confirmation an
+  approval by hand needs. The WebUI's "settle the N pending requests" after a
+  loosening. Both, and the preview, refuse an agent credential.
+
+A step the policy denies is refused before any request exists: `403` with
+problem type `capability-denied`, naming the capability and the key. An
+approval request records who settled it (`decision.kind`: `person`, `grant`,
+`policy`; a policy settlement adds `subject = policy:<id>@<revision>` and
+`policy = { scope, workspace, revision, key, context, effect }`), serves
+`settledBy` and, during a policy settlement's cancel window, `pendingPolicy`
+(`runsAt`; `withdraw` cancels it, noted "cancelled in the cancel window").
+
 #### Send Prompt to Existing Session
 
 - `POST /api/v1/sessions/{id}/prompt`
@@ -3408,6 +3465,8 @@ them identically:
   `authMode` is optional: the authentication mode of the credentials account the launch picked, `subscription` or `api_key` (operator decision of 2026-11-10, [Auto-Daemonization.md](../Auto-Daemonization.md) AD-AREQ6). The server keys a session's cache-warmth surface on it ([Inbox-Prioritization.md](../Inbox-Prioritization.md) § Surface identification). A launch that picked no account omits it, and the server never infers a mode, so the session's warmth stays `unknown`. The registration carries no plan or plan state, and names no account: any account may serve the session, as the repository and resource access rules allow (operator decision of 2026-11-10). The server reads the plan and plan state from its account-limits ledger, for the account that served the session's latest recorded request; until a request is recorded the estimate uses the registered mode alone. Any other value is refused with `400`, naming the field. Like the agent's model, a re-registration that omits it keeps the stored value.
 
   `runnerBehind` and `agentUpgradePending` are the session's upgrade state as its daemon judges it ([Live-Upgrades.md § Display](../Live-Upgrades.md#display)): its runner is on an older Agent Harbor build than the one installed on its machine, and a new launch of its agent would run another executable. Both are optional booleans, sent only when true, and a daemon sends them only for a `running` session. A re-registration replaces them like the rest of the registration, so one that omits them clears them. The server shows them as the `Session`'s `runner_behind` and `agent_upgrade_pending` while the session is `running`, as reported rather than judged: it sees neither the origin's installed version nor its runners. A daemon from before them sends neither, and its sessions read unmarked.
+
+  `manager` is optional: the session's consent to the Manager, the block a task carries on `POST /api/v1/tasks` and an interactive session on `POST /api/v1/sessions` (`{"autoAnswer": ["questions"], "autoAnswerTiming": "earliest"}`), as its launch recorded it (`ah <agent> --auto-answer`, [CLI/direct-launchers.md](../CLI/direct-launchers.md)). The server stores it with the session, and its evaluation scheduler enforces it the same way ([Manager-Agent.md](../Manager-Agent.md) FM-AREQ8; operator decision 2026-11-24), so a Manager on this server may answer what the session consented to on its own machine. A launch that grants nothing records no block, and its daemon sends none. A re-registration replaces it like the rest of the registration, so one that omits it withdraws the consent. A daemon from before it sends none, and its sessions get drafts only.
 
   The server's `SessionView` of a direct session (`GET /api/v1/sessions/{id}`) carries an `origin` object with the same three fields, each absent when the daemon did not report it, and `{}` when it reported none. A session that is not a direct one has no `origin`, and neither has a direct session the server recorded before it kept the daemon, until its daemon registers it again.
 
@@ -4208,12 +4267,13 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
 
 ##### Answer a held question
 
-☐ Planned (implementation pending, 2026-11-24): `ah-rest-server` does not register the route
-yet, although the WebUI's `answerQuestion` already calls it, so today every answer from the
-question card is a `404`. The first implementation answers `accepted: true` once the
-recorder's session socket took the `DeliverQuestionAnswer` frame, with the reasons
-`question_not_held` and `no_recorder`; waiting for the recorder's `SessionResumed` and the
-remaining reasons follow (AQA-AREQ1).
+Registered (2026-11-24, branch `ux-gaps`;
+`crates/ah-rest-server/src/handlers/session_question_answer.rs`). ☐ Partial: `accepted: true`
+means the recorder took the `DeliverQuestionAnswer` frame; waiting for the
+recorder's `SessionResumed`, and the `answer_not_recognized` / `answer_not_confirmed` /
+`recorder_timeout` / `session_unreachable` reasons, are not built (AQA-AREQ1). Built reasons:
+`question_not_held` (no open `agent_question` with that request, or the feedback route's
+`409`) and `no_recorder`.
 Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Question-Automation.md#aqa-areq1).
 
 - `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`
@@ -5519,7 +5579,7 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "title": "AREQ ledger in the TUI",
   "origin": "operator" | "event" | "schedule" | "split",
   "originReason": null,                 // free text from the Manager for event/schedule
-  "originEvent": null,                  // ☐ planned: { kind, title, url?, at? } of an event origin (HOME-22)
+  "originEvent": null,                  // { kind, title, url?, at? } of an event origin (HOME-22)
   "splitFrom": null,                    // conversation id when origin = split
   "state": "active" | "settled" | "hidden",
   "createdAt": "...",
@@ -5532,7 +5592,7 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "lastTurn": { "seq": 4, "author": "manager", "preview": "First 200 chars...", "at": "..." },
   "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
   "summary": null,                      // written on expiry (FM-AREQ48), Markdown
-  "currentSessionId": null              // the live fork serving the current turn (null until delivery lands)
+  "currentSessionId": "s_01JD...",      // the session that answered the latest Manager turn, which takes the next message within conversation-stickiness-secs; null before one
 }
 ```
 
@@ -5572,7 +5632,7 @@ first message becomes a `manager` turn. `201` `Conversation` (=
 
 ###### `GET /api/v1/manager/conversations/{id}` → `200 Conversation` (all turns), `404`
 
-###### `originEvent` (☐ planned, 2026-11-24)
+###### `originEvent` (2026-11-24)
 
 Operator requirement (2026-11-24), verbatim: "You should build the gaps that were
 identified." The home page's event-started conversation opens with a row naming the event
@@ -5584,11 +5644,12 @@ naming it ("Release gate failed on macOS · 0.6.17"), the page of its source, an
 happened. The Manager sends it on `POST /api/v1/manager/conversations` with
 `origin: "event"`; it is `null` for other origins and absent from older servers, where the
 WebUI shows `originReason` instead (built: `webui/app/src/pages/home/HomePageView.tsx`
-`OriginEventRow`). ☐ Planned on the server (implementation pending): the contract type
-`ConversationOriginEvent`, kept by the conversation store, `400` for another origin or without
-`kind` or `title`; then `ah agent conversation start` sends it.
+`OriginEventRow`). Built on the server (`ux-gaps`): `ConversationOriginEvent` in
+`ah-rest-api-contract` `areq_ledger.rs`, kept by the conversation store; a `POST` with
+`originEvent` for another origin, or without `kind` or `title`, is `400`. ☐ `ah agent
+conversation start` does not send it yet.
 
-###### `GET /api/v1/manager/conversations/{id}/feedback?status=pending` (☐ planned, 2026-11-24)
+###### `GET /api/v1/manager/conversations/{id}/feedback?status=pending` (2026-11-24)
 
 Operator requirement (2026-11-24), verbatim: "You should build the gaps that were
 identified." The open questions of a conversation, for the question strip at the top of the
@@ -5603,9 +5664,11 @@ the WebUI shows as a failure (AQA-AREQ2/3). `waiting.feedbackRequests` counts th
 it; the WebUI then shows, where the strip would be, that the conversation's questions
 cannot be listed here and to answer from the inbox (built:
 `webui/app/src/pages/home/rest-api.ts` `listConversationQuestions`,
-`home-gaps.test.tsx`). ☐ Planned on the server (implementation pending): the forks are the
-ones the turns' `forkSessionId` name; `GET /manager/conversations/{id}` fills
-`waiting.feedbackRequests` the same way; an unknown `status` is `400`.
+`home-gaps.test.tsx`). Built on the server (`ux-gaps`):
+`handlers::manager_conversations::list_conversation_feedback` over the forks named by the
+turns' `forkSessionId` (`currentSessionId` is not filled yet); `GET
+/manager/conversations/{id}` fills `waiting.feedbackRequests` the same way (the list route
+still reports 0). An unknown `status` is `400`.
 
 ###### `GET /api/v1/manager/conversations/{id}/turns?last=<N>&since=<RFC3339>&afterSeq=<n>`
 
@@ -9063,7 +9126,7 @@ claims that an endpoint exists.
 | implemented | GET /api/v1/tasks/{id}/feedback                              | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                        | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond               | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
-| planned     | POST /api/v1/sessions/{id}/feedback/{rid}/respond            | - (WebUI question card; AQA-AREQ1)                                          | -                                                                                          |
+| partial     | POST /api/v1/sessions/{id}/feedback/{rid}/respond            | - (WebUI question card; AQA-AREQ1)                                          | -                                                                                          |
 | implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}                     | ah feedback withdraw <FEEDBACK_ID> --task <TASK_ID>                         | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content                | ah feedback content list <FEEDBACK_ID> --task <TASK_ID>                     | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content/{path}         | ah feedback content get <FEEDBACK_ID> <PATH> --task <TASK_ID>               | -                                                                                          |

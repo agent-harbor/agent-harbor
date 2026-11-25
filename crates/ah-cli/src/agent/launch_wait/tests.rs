@@ -1173,6 +1173,7 @@ async fn register_launch_row(
             priority: ah_domain_types::SessionPriority::High,
             description: None,
             name: None,
+            manager: None,
         })
         .await;
     crate::session_priority::AdoptedRowLocation::for_tests(session_id, path)

@@ -126,11 +126,16 @@ its vital signs at a glance. Top workflows:
 
 - **CARD-5** A segmented control of exactly three options, labelled
   **GUI**, **TUI**, **LLM** (TDP-AREQ24), in that order, as one
-  recognisable control (the shared `.segmented`): an inset track with a
-  hairline edge, the selected segment filled with a distinct brand-tinted
-  background, a brand edge and a text colour and weight change (not colour
-  alone), each segment ≥ 28 px high. The track is not drawn with the control
-  edge: a strong track around the ringed segment drew two edges 3 px apart.
+  recognisable control (the shared `.segmented`): an edgeless track fill
+  (≥ 1.2:1 against the surface under it), the selected segment filled with a
+  distinct brand-tinted background, edged by a 1 px brand hairline (≥ 3:1
+  against the track) and a text colour and weight change (not colour
+  alone), each segment ≥ 28 px high. The track has no edge of its own: a
+  track edge around the edged segment drew two edges 3 px apart. The GUI
+  segment reads `[[E] GUI]`: the GUI style box (its own target, opening the
+  GUI style menu from the box; activity-feed-gui.md FST-B-25, FST-B-43)
+  sits in front of the label (operator, 2026-11-24: "In the [GUI [C/E/etc]] button, let's move the [C/E/etc] part in front of the label"), and the segment's width does not
+  change between styles, so TUI and LLM never move.
 - **CARD-6** It is a real tablist: ←/→ move, the selected one has
   `aria-selected`, each has a tooltip naming the view ("GUI: the
   conversation and the agent's activity", "TUI: the agent's own terminal",

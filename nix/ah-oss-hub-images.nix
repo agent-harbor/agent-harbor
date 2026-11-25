@@ -8,19 +8,16 @@
 #
 # Exposes:
 #   - flake.nixosConfigurations.ah-oss-hub-<system>
-#       the appliance (nix/ah-oss-hub-appliance.nix) with the `sqlite` database
-#       profile, the spec's default; <system> is x86_64-linux or aarch64-linux.
-#   - flake.nixosConfigurations.ah-oss-hub-postgresql-<system>
-#       the same with `database.backend = "postgresql"`.
+#       the appliance (nix/ah-oss-hub-appliance.nix); <system> is x86_64-linux
+#       or aarch64-linux. It is the only image: the TLS mode and the database
+#       (SQLite or PostgreSQL) are chosen at boot from the launcher's document
+#       (specs/One-Click-Cloud-Launchers.md § Runtime Selection, section 7).
 #   - perSystem.packages.ah-oss-hub-image (Linux systems)
-#       the UEFI qcow2 disk image of this system's sqlite configuration, i.e.
+#       the UEFI qcow2 disk image of this system's configuration, i.e.
 #       `nix build .#ah-oss-hub-image` on x86_64-linux for the x86_64 image and
 #       on aarch64-linux for the arm64 image. From another host,
 #       `nix build .#nixosConfigurations.ah-oss-hub-<system>.config.system.build.image`
 #       builds a given architecture given a builder for it.
-#   - perSystem.packages.ah-oss-hub-image-postgresql
-#       the same for the postgresql profile.
-#
 #   - perSystem.packages.ah-oss-hub-image-{aws,azure,gce,oci,hetzner}
 #       the provider containers of that ONE built qcow2 (nix/image-formats.nix,
 #       which says where each format's contract comes from): AWS the raw disk,
@@ -59,7 +56,7 @@ let
   # release-channel build of a committed revision; it refuses a dirty tree) for
   # the release images.
   mkConfig =
-    system: ahPackage: profileModules:
+    system: ahPackage:
     withSystem system (
       { self', ... }:
       inputs.nixpkgs.lib.nixosSystem {
@@ -67,26 +64,13 @@ let
         modules = [
           ./ah-oss-hub-appliance.nix
           { nixpkgs.overlays = [ (_final: _prev: { ah = self'.packages.${ahPackage}; }) ]; }
-        ]
-        ++ profileModules;
+        ];
       }
     );
-  # The build-time PostgreSQL profile (retired by the runtime selection spec,
-  # whose stage 7 deletes it; the appliance now chooses PostgreSQL at boot): it
-  # keeps the build-time path, with runtime selection off.
-  postgresqlProfile = {
-    services.agent-harbor.fleet-hub = {
-      database.backend = "postgresql";
-      runtimeSelection.enable = false;
-    };
-  };
 in
 {
   flake.nixosConfigurations = lib.listToAttrs (
-    lib.concatMap (system: [
-      (lib.nameValuePair "ah-oss-hub-${system}" (mkConfig system "ah" [ ]))
-      (lib.nameValuePair "ah-oss-hub-postgresql-${system}" (mkConfig system "ah" [ postgresqlProfile ]))
-    ]) systems
+    map (system: lib.nameValuePair "ah-oss-hub-${system}" (mkConfig system "ah")) systems
   );
 
   perSystem =
@@ -102,7 +86,7 @@ in
       # The same appliance with the release-channel `ah`. It is not a flake
       # `nixosConfigurations` output, so `nix flake check` does not evaluate it
       # (and so does not trip over its dirty-tree refusal).
-      releaseConfig = (mkConfig system "ah-release" [ ]).config;
+      releaseConfig = (mkConfig system "ah-release").config;
       releaseFormats = imageFormats.mkFormats {
         inherit system;
         qcow2 = releaseConfig.system.build.image;
@@ -122,8 +106,6 @@ in
         # (.github/workflows/cloud-launcher-release.yml): the same five files
         # and SHA256SUMS, with the release-channel `ah` of the tagged commit.
         ah-oss-hub-images-channel-release = releaseFormats.release;
-        ah-oss-hub-image-postgresql =
-          self.nixosConfigurations."ah-oss-hub-postgresql-${system}".config.system.build.image;
       };
     };
 }
