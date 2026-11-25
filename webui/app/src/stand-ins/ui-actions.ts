@@ -18,14 +18,14 @@ import {
   type FeatureEditField,
 } from '@agent-harbor/webui-shared/viewmodel/feature-catalog-vm';
 
-import type { Areq } from '../components/changes-sidebar/changes-api';
+import type { Areq } from '../components/changes-sidebar/changes-api.js';
 import {
   contentVersion,
   type UiAction,
   type UiActionOutcome,
   type UiActionRequest,
   type UiActionsApi,
-} from '../components/changes-sidebar/ui-actions';
+} from '../components/changes-sidebar/ui-actions.js';
 
 export interface StandInUiActionsOptions {
   /**
