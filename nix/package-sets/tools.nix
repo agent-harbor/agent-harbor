@@ -1297,6 +1297,8 @@
         # cache instead of compiling pinned upstream agent flakes locally.
         aiCodingAgents =
           reviewCodingAgents
+          # MiniMax Code (`mcode`): nix/package-sets/rust-toolchain.nix builds it.
+          ++ [ pkgs.minimax-code ]
           ++ pkgs.lib.optional (!isDarwin) pkgs.crush
           ++ pkgs.lib.optionals (system != "aarch64-linux") [
             pkgs.windsurf

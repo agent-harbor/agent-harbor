@@ -67,10 +67,14 @@ model API.**
 
 - Open source and buildable (`pnpm install --frozen-lockfile && pnpm build`,
   pnpm `9.12.0`), but the published npm tarball is ahead of the public source.
-  Packaging plan (M15): a Nix derivation that installs the **npm tarball** for
-  each pinned version (`buildNpmPackage` / fixed-output fetch with
-  `better-sqlite3` rebuilt), and a `vendor/minimax-code` submodule of the
-  source for study and instrumentation only.
+- Packaged (M15): numtide's `llm-agents.nix` builds the **npm tarball**
+  (`buildNpmPackage` with `--ignore-scripts`, then `npm rebuild
+  better-sqlite3` for the native addon) from its own `package-lock.json`. The
+  dev shell takes that expression from the flake input
+  `llm-agents-minimax-code` (source only, pinned to a revision with 0.7.6) and
+  builds it with `nixpkgs-agents` (`nix/package-sets/rust-toolchain.nix`), so
+  `mcode` is on the dev-shell `PATH`. A `vendor/minimax-code` submodule of the
+  source, for study and instrumentation only, is not added yet.
 
 ## Integration Path Decision: native `AgentSoftware` adapter (plus the existing OpenCode provider mapping)
 
@@ -184,8 +188,12 @@ A plugin's `hooks/hooks.json` (Claude-Code-compatible reader,
 `SubagentStop`. Hooks run before the permission decision. Plugins come from the
 `official` marketplace or the `local` marketplace = `<data-dir>/plugins`.
 For Agent Time Travel, AH installs a local plugin with a `PostToolUse` hook
-into the synthetic data dir _(shape and enablement without a TUI step: measure
-in M1)_.
+into the synthetic data dir. Measured with 0.7.6 (§ Measured behaviour): a
+directory `<data-dir>/plugins/<name>/` holding `.claude-plugin/plugin.json`
+and `hooks/hooks.json` is listed as `<name>@local enabled` with no install or
+enablement step, and its hooks run in a headless `exec` turn as in the TUI.
+The adapter writes `plugins/agent-harbor/` for a launch with snapshot or
+activity commands (`crates/ah-agents/src/minimax_code.rs`, `AH_PLUGIN_DIR`).
 
 ## Path-triggered instruction rules
 
@@ -340,12 +348,15 @@ inputs for the probe:
   the key path, the variable / `config.yaml` entry.
 - Reaching the probe: `mcode` is Node; it honours `HTTP(S)_PROXY`,
   `ALL_PROXY`, `NO_PROXY` (localhost always bypassed) _(docs)_. CA trust via
-  `NODE_EXTRA_CA_CERTS` is _(measure in M1)_; the alternative is a
-  `custom_provider` base URL pointing at the proxy.
+  `NODE_EXTRA_CA_CERTS` (or `SSL_CERT_FILE`) works (measured, § Measured
+  behaviour); the alternative is a `custom_provider` base URL pointing at the
+  proxy.
 - Inference hosts _(source)_: `api.minimax.io` (global) and `api.minimaxi.com`
   (China), Anthropic-compatible paths (`/anthropic`, a `messages-api` compat
-  path) and `/v1`. Auth and account hosts for the OAuth flow are _(measure in
-  M1)_ and must be forwarded untouched.
+  path) and `/v1`. Auth and account hosts for the OAuth flow
+  (`account.minimax.io` / `account.minimax.cn`, `agent.minimax.io` /
+  `agent.minimax.cn`, per `MAVIS_REGION`; § Measured behaviour) must be
+  forwarded untouched.
 
 ## OpenCode provider-mapping path (existing; complementary)
 
@@ -456,6 +467,42 @@ pointing into a temporary directory).
   `llm-call.json`.
 - **Self-update**: the updater rewrites the npm install root it runs from;
   a Nix-store install is read-only, so it cannot stage an update.
+- **CA trust** (2026-11-25): against an HTTPS `custom_provider` endpoint
+  with a self-signed certificate, `mcode exec` fails with `Connection error`
+  by default and succeeds with `NODE_EXTRA_CA_CERTS=<cert>`, and also with
+  `SSL_CERT_FILE=<cert>` alone. So an AH MITM CA can be injected either way.
+- **Hosts** (2026-11-25, `HTTPS_PROXY` at a logging `CONNECT` proxy that
+  refuses every tunnel): the region comes from `MAVIS_REGION` (`en` or `cn`)
+  and is **`cn` when unset**, whatever `MCODE_REGION` says (that variable is
+  passed only to the bundled tool runtime). With the region unset, `exec`
+  (with a `custom_provider` endpoint or the built-in provider alike) opens
+  `agent.minimax.cn:443`, and the TUI also opens `data.hailuoai.com:443`,
+  the telemetry reporter (`/meerkat-reporter/api/report`), even with
+  `dataContribution.enabled: false`. With `MAVIS_REGION=en` the same `exec`
+  opens `agent.minimax.io:443` and `models.dev:443` instead. A refused tunnel
+  does not fail a `custom_provider` turn. No update host was contacted (a
+  Nix-store install cannot self-update, above). Hosts per region, from the bundle: agent services
+  `agent.minimax.io` / `agent.minimax.cn` (model catalog, skill hub
+  `/minimax-cloud/api/v1/skill-hub`, the account LLM gateway
+  `/mavis/api/v1/llm/v1`, OAuth client metadata
+  `/minimax-code/oauth/mcp-client.json`); accounts `account.minimax.io` /
+  `account.minimax.cn`; platform `platform.minimax.io` /
+  `www.minimaxi.com`; Token Plan inference `api.minimax.io/anthropic` /
+  `api.minimaxi.com/anthropic`; telemetry `data.hailuo.ai` /
+  `data.hailuoai.com`; model metadata `models.dev` /
+  `filecdn.minimax.chat/public/models-dev`. The built-in provider's turn
+  itself was not reached: without a reachable catalog it fails with `BYOK
+  model configuration "minimax_api/MiniMax-M3" is unavailable`, so the
+  inference path is confirmed only against a live account (M17).
+- **Plugin hooks** (2026-11-25): a plugin directory in the `local`
+  marketplace (`<data-dir>/plugins/<name>/` with `.claude-plugin/plugin.json`
+  and `hooks/hooks.json`) is enabled as found. In a headless `exec` turn its
+  `UserPromptSubmit`, `PostToolUse` and `Stop` hooks run, with Claude Code's
+  payload on stdin (`hook_event_name`, `tool_name` in Claude Code's naming —
+  `Bash`, `Write` —, `tool_input`, `tool_response`, `session_id`, `cwd`,
+  `permission_mode`, and a `transcript_path` under
+  `/tmp/minimax-plugin-hooks/transcripts/`). The matcher `Bash|Write|Edit`
+  selects `Write` calls.
 - **Teardown abort**: about a third of runs die with SIGABRT in
   better-sqlite3's teardown, in fresh and reused data dirs alike
   (`issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`).

@@ -5199,6 +5199,23 @@
         "type": "github"
       }
     },
+    "llm-agents-minimax-code": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794397294,
+        "narHash": "sha256-ldRd1UWymZ+B1ngo5vNM2WYUbUYE0p8yTY6XIZJoc7A=",
+        "owner": "numtide",
+        "repo": "llm-agents.nix",
+        "rev": "3c4f3e7ccf54c7279659536160f9c58de38073c1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "llm-agents.nix",
+        "rev": "3c4f3e7ccf54c7279659536160f9c58de38073c1",
+        "type": "github"
+      }
+    },
     "llm-agents_2": {
       "inputs": {
         "blueprint": "blueprint_2",
@@ -10003,6 +10020,7 @@
         ],
         "guiassert": "guiassert",
         "llm-agents": "llm-agents",
+        "llm-agents-minimax-code": "llm-agents-minimax-code",
         "nixos-modules": "nixos-modules",
         "nixpkgs": [
           "nixos-modules",
