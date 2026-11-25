@@ -122,8 +122,9 @@ other documents of the suite reason as if more inference can be had. It is
    covers actions 6 and 7 for the fleet.
 
 While capped, actions 5 to 7 are not offered, the free actions 1 to 4
-still are, and the bottleneck is named as one the workspace chose: "inference, at the
-workspace's limit". Quota is then a budget, and
+still are, and the bottleneck sentence says the workspace chose it: "The
+current bottleneck is inference: 18 sessions can run; 30 could without it.
+Inference is at the workspace's limit." (the operator, 2026-11-25). Quota is then a budget, and
 [Away-Hours.md](Away-Hours.md#inference-the-operators-hours-do-not-need)
 reserves the weekly windows the operator's own hours need. The snapshot
 reports `inference.acquisition = open | capped` with the reason
