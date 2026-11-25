@@ -138,7 +138,7 @@ When the Electron Desktop App launches (or the local WebUI initializes), it quer
 the GUI onboarding wizard before opening the main workspace view.
 
 The WebUI's part of first-run onboarding is the theme step, the page
-`/welcome` (`webui/app/src/routes/(app)/welcome.tsx`,
+`/welcome` (`webui/app/src/routes/welcome.tsx`,
 [Themes.md THM-9](Design-System/Themes.md#thm-9-the-theme-step-of-first-run-onboarding)):
 `OnboardingThemeStep` with one "Continue" that writes the choice to the
 account and goes to `?next=` (a path of this app; `/` otherwise). It goes
@@ -1546,7 +1546,11 @@ out of the plan.
 the wizard's own: the heading "Choose a theme", the description ("We'll use
 it everywhere you sign in to Agent Harbor." when signed in, "Saved on this
 computer." otherwise), the `ThemeList` grid of live preview cards with
-"System (dark/light)" first and the current choice checked, and the line
+"System (dark/light)" first and the current choice checked (on a fresh
+device `system`, which is Graphite on a dark OS and Figma Clean on a light
+one: [Themes.md THM-5a](Design-System/Themes.md#thm-5-choosing-a-theme);
+the operator, 2026-11-25: the default before a user picks, or when they
+skip the step, is Graphite, not Neon Cyan), and the line
 "You can change it any time from the menu or in Settings.". The footer is the
 wizard's: "Back" and "Continue".
 
@@ -1563,7 +1567,7 @@ wizard's: "Back" and "Continue".
   never holds the wizard. The main window's WebUI then reads the same
   preference when it opens (THM-8c), so it opens in the chosen theme.
 - The wizard document applies `themeSetting` (or the account's theme, or
-  `system`) before it renders any step, so every later step, and a resumed
+  `system`, i.e. Graphite on a dark OS) before it renders any step, so every later step, and a resumed
   wizard, is drawn in it.
 
 **State Persistence:**

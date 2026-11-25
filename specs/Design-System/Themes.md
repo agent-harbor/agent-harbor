@@ -149,10 +149,22 @@ dark theme is tinted (navy, purple, blue-grey, teal).
 
 ## THM-5 Choosing a theme
 
+- **THM-5a The default is Graphite on a dark OS.** `system`, and so the
+  theme of a user who has not chosen (a fresh device, an account with no
+  theme, a first run before the theme step), shows **Graphite** when the OS
+  prefers dark and **Figma Clean** when it prefers light. Neon Cyan stays a
+  theme to choose (`dark`), no longer the default. The operator,
+  2026-11-25: "System" in dark mode (and the default before a user picks,
+  or when they skip the onboarding theme step) is Graphite, not Neon Cyan.
+  The mapping is `SYSTEM_DARK_THEME` / `SYSTEM_LIGHT_THEME` in
+  `webui/shared/src/lib/themes.ts`; `resolveTheme` and the head script
+  (`themeBootScript`) both read it. The Desktop App's loading page, drawn
+  before the WebUI, uses Graphite's page colour (`#181818`).
+
 - The choice is the personal UI setting `ui.theme`: a theme id, or
   `system`, the default, "System (dark/light)", which follows
-  `prefers-color-scheme` between Neon Cyan and Figma Clean and follows a
-  change of it live. It is an **account preference** (THM-8): the account
+  `prefers-color-scheme` between Graphite and Figma Clean (THM-5a) and
+  follows a change of it live. It is an **account preference** (THM-8): the account
   holds it, every surface of the account shows it, and each device keeps a
   copy (key `ah.ui.theme` in the browser's store, next to
   `ui.activity.verbosity` and `ui.timeline.scrub`) so that it paints before
@@ -400,8 +412,10 @@ surface:
   second chooser, no select and no preview of its own: the page itself
   takes the theme at once, as in Settings, so the step is its own
   preview.
-- **THM-9b Default selection.** The theme in effect (THM-8b): `system` on a
-  fresh device, or the account's value.
+- **THM-9b Default selection.** The theme in effect (THM-8b): the
+  account's value, or `system` on a fresh device, which shows Graphite on a
+  dark OS (THM-5a). A user who leaves the step without choosing (closes the
+  wizard, leaves `/welcome`) keeps `system`, so Graphite on a dark OS.
 - **THM-9c Actions.** The host draws them: "Continue" (primary) and, in
   the wizard, "Back" (secondary). "Continue" writes the selection to the
   account even when it is the untouched default, so the step is not asked

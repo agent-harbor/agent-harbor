@@ -4,7 +4,7 @@
 # WebUI — Design Brief
 
 **Inherits**: [Design-System.md](Design-System.md) and the two themes,
-[Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) (default) and
+[Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) and
 [Theme-Light-Figma.md](Theme-Light-Figma.md). Every per-surface brief in
 [WebUI/](WebUI/README.md) inherits this one: it adds requirements, it never
 relaxes them.
