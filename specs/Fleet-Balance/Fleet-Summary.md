@@ -1330,7 +1330,8 @@ Top to bottom:
    whole count, on a scale from 0), the burn against its **target** (a
    dashed rule, "┄ target"), the CPU's three loads (the average thick, the
    highest thin, the lowest thin and dashed) against the **ideal** (a solid
-   rule, "— ideal 75%"). A chart with no line yet says why in its place:
+   rule, "— ideal 75%"). A chart with no line yet (its samples cover under
+   two minutes) says why at its foot, clear of its rule:
    "collecting since this page opened", or "not reported" while the feed is
    a gap. The CPU tile keeps its **dot pager** (● ○, "Over time" and
    "Each machine now", `ui.fleet.cpuView`); its machines view is the bars at

@@ -927,7 +927,7 @@ function IndicatorTile(props: {
           {props.chart}
           <Show when={props.empty}>
             <span
-              class="absolute inset-0 flex items-center justify-center text-center text-[10px] text-muted"
+              class="absolute inset-0 flex items-end justify-center text-center text-[10px] leading-tight text-muted"
               data-testid={`fleet-tile-empty-${props.id}`}
             >
               {props.empty}
@@ -968,10 +968,19 @@ function RuleSwatch(props: { dashed?: boolean }): JSX.Element {
   );
 }
 
-/** Why a tile's chart has no line yet: the feed not reported, or the page only just started recording. */
-function emptyChart(points: number, unavailable: boolean): string | null {
-  if (points >= 2) return null;
-  return unavailable ? 'not reported' : 'collecting since this page opened';
+/**
+ * Why a tile's chart has no line to read yet: the feed is not reported, or
+ * its samples cover less than two minutes (the page only just started
+ * recording); `null` once there is a line.
+ */
+function emptyChart(
+  points: ReadonlyArray<{ t: number; v: number | null }>,
+  unavailable: boolean,
+): string | null {
+  if (unavailable) return 'not reported';
+  const ts = points.filter(p => p.v !== null).map(p => p.t);
+  const covered = ts.length ? Math.max(...ts) - Math.min(...ts) : 0;
+  return covered >= 120_000 ? null : 'collecting since this page opened';
 }
 
 /**
@@ -1051,7 +1060,7 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
               testId="fleet-tile-chart-sessions"
             />
           }
-          empty={emptyChart(sessions().filter(p => p.v !== null).length, streamDown())}
+          empty={emptyChart(vm.sessionsSeries(), streamDown())}
         />
         <IndicatorTile
           vm={vm}
@@ -1089,7 +1098,7 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
               testId="fleet-tile-chart-burn"
             />
           }
-          empty={emptyChart(vm.burnSeries().filter(p => p.v !== null).length, streamDown())}
+          empty={emptyChart(vm.burnSeries(), streamDown())}
           rule={
             <Show when={(vm.burn()?.target ?? 0) > 0}>
               <RuleSwatch dashed />
@@ -1122,7 +1131,7 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
           empty={
             vm.cpuView() === 'series'
               ? emptyChart(
-                  vm.cpuStats().filter(c => c.mean !== null).length,
+                  vm.cpuStats().map(c => ({ t: c.t, v: c.mean })),
                   vm.executorCpu().state === 'unavailable',
                 )
               : null
