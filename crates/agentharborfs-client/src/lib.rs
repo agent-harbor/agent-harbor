@@ -599,6 +599,50 @@ impl AgentHarborFsClient {
         }
     }
 
+    /// Delete `branch` (`branch.delete`), returning the bytes reclaimed.
+    ///
+    /// Only that branch is deleted: branches made from its snapshots stay
+    /// (`specs/CLI/snapshot.md` § `delete`). Without `force` the daemon
+    /// refuses (`EBUSY`) while a live process is bound to it. On a bound
+    /// connection only a strict descendant of the caller's branch may be
+    /// deleted (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+    /// § Bound control channels).
+    pub fn branch_delete(&mut self, branch: &str, force: bool) -> Result<u64> {
+        let response = self.send_request(Request::branch_delete(branch.to_string(), force))?;
+        match response {
+            Response::BranchDelete(reply) => Ok(reply.bytes_reclaimed),
+            Response::Error(err) => Err(anyhow!(
+                "AgentHarborFS branch_delete failed: {}",
+                String::from_utf8_lossy(&err.error)
+            )),
+            other => Err(anyhow!(
+                "unexpected response for branch_delete: {:?}",
+                other
+            )),
+        }
+    }
+
+    /// The scoped endpoint of `branch` (`branch.endpoint`): a socket on
+    /// which every connection is bound to `branch`'s scope. A launcher asks
+    /// for it before it starts a hosted session and gives the session that
+    /// path as its daemon socket.
+    pub fn branch_endpoint(&mut self, branch: &str) -> Result<PathBuf> {
+        let response = self.send_request(Request::branch_endpoint(branch.to_string()))?;
+        match response {
+            Response::BranchEndpoint(reply) => Ok(PathBuf::from(
+                String::from_utf8_lossy(&reply.path).into_owned(),
+            )),
+            Response::Error(err) => Err(anyhow!(
+                "AgentHarborFS branch_endpoint failed: {}",
+                String::from_utf8_lossy(&err.error)
+            )),
+            other => Err(anyhow!(
+                "unexpected response for branch_endpoint: {:?}",
+                other
+            )),
+        }
+    }
+
     /// Close a sandbox session — tell the daemon to drop the
     /// session's branch and any per-session resources before the
     /// launcher unmounts the workspace (Milestone 1 — Stage-A
