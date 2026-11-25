@@ -4725,6 +4725,42 @@ are updated.
   - Fields that have never been set are omitted from the response.
   - `open_ide_preference`, when set, is one of `vscode`, `cursor`, or `windsurf`
     and is consumed by the client-side `agent-harbor://task/...` Open IDE flow.
+  - `theme`, when set, is the user's WebUI theme, the personal setting
+    `ui.theme` as an account preference
+    ([Themes.md THM-8](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)):
+    `system` or a theme id of
+    [Themes.md THM-1](../Design-System/Themes.md#thm-1-the-themes)
+    (`dark`, `light`, `nocturne`, `fjord`, ...). The server stores it as an
+    opaque string (`ah_rest_api_contract::UserPreferences.theme`); clients
+    validate it, treat an id they do not know (one a newer release added) as
+    unset, and never overwrite it except with the user's own new choice.
+    Every surface of the account (the WebUI on any hub, the Desktop App's
+    main window and its onboarding wizard) reads it when it starts and
+    writes `{ "theme": ... }` alone on every choice. A client that gets
+    `401`, `403`, `404`, `405` or `501` here treats the theme as local only
+    (no error is shown). ☐ Planned: the server refuses (`400`) a `theme`
+    that is not 1–64 characters of `[a-z0-9-]`.
+  - ☐ **Account mirror of `theme`** (planned; Themes.md THM-8a). On a local
+    single-user server the document above belongs to the machine, so a
+    theme chosen there would not reach the user's other machines or the
+    hosted app. When the local server holds a platform session (`ah login`,
+    the onboarding wizard's Connect Account step), it mirrors the `theme`
+    field (only that field) with the signed-in account's preferences on the
+    platform hub (`GET`/`PUT {platform}/api/v1/user/preferences` with the
+    session's credential):
+    - `GET` answers with the account's `theme` when the platform answers
+      within 2 s, writing it into the local file; otherwise with the local
+      file's value. The other fields always come from the local file.
+    - `PUT` with `theme` writes the local file first and answers from it,
+      then forwards `{ "theme": ... }` to the platform; a forward that fails
+      is retried on the next `GET` that reaches the platform (a
+      `theme_unsynced` flag in the local file marks it, and while it is set
+      the local value is pushed instead of pulled).
+    - On sign-in the account's value, when it has one, replaces the local
+      one; when the account has none and the local file has one, the local
+      one is pushed (Themes.md THM-8e).
+    - Without a platform session nothing changes: the local file is the
+      only store.
   - `show_real_cost` (boolean; approved by the operator on 2026-11-14;
     `ah_rest_api_contract::UserPreferences.show_real_cost`, merged like the other
     fields), when unset `true`, is the WebUI's **Show real cost** choice: the
