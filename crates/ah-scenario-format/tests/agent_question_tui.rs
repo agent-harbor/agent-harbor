@@ -91,6 +91,8 @@ fn parse_question(timeline_body: &str) -> AgentQuestionData {
 /// @spec specs/Agent-Question-Automation.md
 #[test]
 fn test_tui_question_recognizer_detects_and_drives() {
+    zcode_single_choice();
+    zcode_multi_choice();
     codex_single_choice();
     claude_single_choice();
     claude_multi_choice();
@@ -614,6 +616,116 @@ fn codex_single_choice() {
     assert!(!driver.confirm_landed(parser.screen(), 0));
 }
 
+/// ZCode single-select (real 0.18.0 capture, 80x24): the cursor is on `Teal`.
+/// The `Other` row is ZCode's own. Answering the last question opens
+/// `Review answers`, which a second Enter submits (measured: the tool result
+/// reaches the model only after it), so the drive ends with two Enters.
+fn zcode_single_choice() {
+    let parser = golden_parser("zcode_single_choice");
+    let recognized =
+        recognize(QuestionAgent::Zcode, parser.screen()).expect("zcode question detected");
+    assert_eq!(
+        recognized.prompt,
+        "Which colour should the invented widget be?"
+    );
+    assert!(recognized.review_step, "1/1 is the last question");
+    assert!(!recognized.gate);
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(!multi_select);
+            let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+            assert_eq!(labels, ["Teal", "Amber", "Other"]);
+            assert_eq!(recognized.focused_index(), Some(0));
+            assert!(options[0].selected && !options[1].selected);
+        }
+        other => panic!("expected choice, got {other:?}"),
+    }
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which colour should the invented widget be?"
+          kind: single_choice
+          options:
+            - label: "Teal"
+            - label: "Amber"
+          expectedAnswer:
+            optionLabels: ["Amber"]"#,
+    );
+    let keystrokes = drive(&recognized, &question.questions[0]);
+    assert_eq!(
+        keystrokes,
+        vec![Keystroke::Down, Keystroke::Enter, Keystroke::Enter]
+    );
+
+    // A question before the last one has no review step: its Enter moves on
+    // to the next question, which is recognized afresh.
+    let first_of_two = render_sized(
+        &std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/golden-screens/zcode_single_choice.screen"),
+        )
+        .expect("read golden")
+        .replace("Question 1/1", "Question 1/2"),
+        80,
+        24,
+    );
+    let first = recognize(QuestionAgent::Zcode, first_of_two.screen()).expect("detected");
+    assert!(!first.review_step);
+    assert_eq!(
+        drive(&first, &question.questions[0]),
+        vec![Keystroke::Down, Keystroke::Enter]
+    );
+
+    // The review panel and other agents' pickers are not ZCode questions.
+    let review = golden_parser("zcode_negative_review_answers");
+    assert_eq!(recognize(QuestionAgent::Zcode, review.screen()), None);
+    let claude = golden_parser("claude_single_choice");
+    assert_eq!(recognize(QuestionAgent::Zcode, claude.screen()), None);
+}
+
+/// ZCode multi-select (real capture after one Space): `[x] Teal` is checked
+/// and focused. Selecting Amber as well toggles it (Down, Space), then Enter
+/// reviews and Enter submits.
+fn zcode_multi_choice() {
+    let parser = golden_parser("zcode_multi_choice");
+    let recognized =
+        recognize(QuestionAgent::Zcode, parser.screen()).expect("zcode multi question detected");
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(multi_select);
+            assert!(options[0].selected && options[0].focused);
+            assert!(!options[1].selected);
+        }
+        other => panic!("expected choice, got {other:?}"),
+    }
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which colour should the invented widget be?"
+          kind: multi_choice
+          options:
+            - label: "Teal"
+            - label: "Amber"
+          expectedAnswer:
+            optionLabels: ["Amber"]"#,
+    );
+    assert_eq!(
+        drive(&recognized, &question.questions[0]),
+        vec![
+            Keystroke::Down,
+            Keystroke::Space,
+            Keystroke::Enter,
+            Keystroke::Enter
+        ]
+    );
+}
+
 /// Claude single-select: cursor already on `JWT (Recommended)` → just Enter.
 fn claude_single_choice() {
     let parser = golden_parser("claude_single_choice");
@@ -1076,6 +1188,7 @@ fn test_native_tui_recognizer_per_supported_agent() {
     let qwen_frame = "│ Which auth method?          │\n│ \u{276f} 1. JWT (Recommended)   │\n│   2. Session cookies        │\n";
     let radio_frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
     let confirm_frame = "Apply the changes? (Y)es/(N)o [Yes]:\n";
+    let zcode_frame = " \u{250c}\u{2500}Question 1/1: Auth\u{2500}\u{2500}\u{2510}\n \u{2502} Which auth method?                               \u{2502}\n \u{2502} > (*) JWT (Recommended) - Signed tokens         \u{2502}\n \u{2502}   ( ) Session cookies - Server sessions          \u{2502}\n \u{2502}   ( ) Other - Type a custom answer               \u{2502}\n \u{2502} Enter answers, s skips, o edits Other, Esc declines \u{2502}\n \u{2514}\u{2500}\u{2500}\u{2518}\n";
     // OpenCode's genuine consent surface is its "△ Permission required" dialog with
     // an "Allow once / Allow always / Reject" button row (not a y/N line), captured
     // first-hand from opencode 1.14.31. It is ApprovalPromptOnly but keys on this
@@ -1142,6 +1255,14 @@ fn test_native_tui_recognizer_per_supported_agent() {
             ApprovalPromptOnly,
             codex_frame,
             opencode_permission_frame,
+        ),
+        // ZCode's AskUserQuestion: a boxed `Question i/n: <header>` picker with
+        // `(*)`/`( )` radio rows (real 0.18.0 capture: zcode_single_choice).
+        (
+            QuestionAgent::Zcode,
+            StructuredChoice,
+            zcode_frame,
+            confirm_frame,
         ),
         (
             QuestionAgent::Grok,

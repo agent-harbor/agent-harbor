@@ -516,7 +516,8 @@ yet.`; in `guarded`: `No permission client configured`). `AskUserQuestion`,
 
 ### Agent-Question Automation & Capability-Model Obligations
 
-Status per obligation (all _planned_, gated on spec approval):
+Status per obligation (1, 2, 4, 5 and 6 done in M12; 7 moves to M13 with the
+end-to-end harness's ZCode agent type):
 
 1. **`QuestionAgent::Zcode`** in
    `crates/ah-scenario-format/src/agent_question/capabilities.rs`, wired into
@@ -527,7 +528,12 @@ Status per obligation (all _planned_, gated on spec approval):
    `EnterPlanMode`/`ExitPlanMode` (the handbook's unattended template disallows
    all three — 04-tools.md:21). The descriptor's question kinds,
    `max_questions`, option/header limits and whether it is plan-mode-only stay
-   **TBD until fixtures are captured**; do not claim them from the docs. The
+   **TBD until fixtures are captured**; do not claim them from the docs.
+   _Resolved from `agent-requests/zcode/0.18.0/tools.json` (M12):_ Claude
+   Code's schema: 1–4 questions, 2–4 options each with a required
+   description, `multiSelect`, a 12-character header, and an automatic
+   `Other` for a free-form answer. The tool is declared in every mode, so it
+   is not plan-mode-only, and it is surfaced natively only. The
    answer transport in the TUI is the on-screen picker; over headless
    `--prompt` there is no answering client (the tool fails) — so
    `surfaced_over` is `native_tui` only unless `app-server` proves otherwise.
@@ -537,14 +543,23 @@ Status per obligation (all _planned_, gated on spec approval):
 4. **Native-TUI recognizer verdict: `StructuredChoice`**
    (`recognize_zcode`, screen-size-adaptive). The picker was observed on
    0.18.0 (§ Measured behaviour): a `Question i/n: <header>` box with radio
-   rows, an added `Other` row and a `Review answers` step; the golden screen
-   (next item) still has to be committed.
+   rows, an added `Other` row and a `Review answers` step. `recognize_zcode`
+   reads the text inside the box borders, because the sidebar shares the rows
+   on a wide terminal. A multi-select picker shows `[x]`/`[ ]` rows. Answering
+   the last question (`n/n`) needs one more Enter, for the review step
+   (`RecognizedQuestion::review_step`): the tool result reaches the model only
+   after it (measured).
 5. **Golden screen** under `crates/ah-scenario-format/tests/golden-screens/`
-   captured from the real TUI.
+   captured from the real TUI: `zcode_single_choice`, `zcode_multi_choice`
+   and the negative `zcode_negative_review_answers` (80x24, 0.18.0).
 6. **Mode entry.** Plan mode: `cli_flag` `--mode plan` at launch; in-session
    entry via the `EnterPlanMode` tool / TUI key chord _(measure)_; goal mode:
    `cli_flag` `--target` and `slash_command` `/goal`. Record each per version
-   in the mode table; no substitution between mechanisms.
+   in the mode table; no substitution between mechanisms. _Recorded (M12):_
+   the default mode is `build`, which asks before tools run (an unrestricted
+   Agent Harbor launch passes `--mode yolo`), and plan mode is entered with
+   `--mode plan`. Both come from `zcode --help` (0.18.0); `/mode plan` and
+   `/goal` are the in-session commands it lists.
 7. **`matrix_native_tui.rs`** entry: real `zcode` asks a genuine
    `AskUserQuestion`, parked by the M12 pipe, answered by both human and
    Manager paths; tracked skip (`ci_skip_tracker`) when the binary is absent.
