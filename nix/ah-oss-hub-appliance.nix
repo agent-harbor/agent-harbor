@@ -341,9 +341,14 @@ in
     "hv_vmbus"
     "sd_mod"
   ];
+  # The kernel makes the LAST `console=` parameter /dev/console, the device
+  # systemd's `journal+console` output goes to. The serial port must therefore
+  # come last (as on Ubuntu's cloud images): with it first, the selection unit's
+  # refusal reached the virtual terminal only and no cloud's console log showed
+  # it (real image boot, milestone M6 REAL IMAGE BOOT, DECISION A).
   boot.kernelParams = [
-    (if isAarch64 then "console=ttyAMA0,115200n8" else "console=ttyS0,115200n8")
     "console=tty0"
+    (if isAarch64 then "console=ttyAMA0,115200n8" else "console=ttyS0,115200n8")
   ];
   boot.loader.timeout = lib.mkDefault 1;
   # The ESP (`disk-image.nix` mounts it at /boot by label, vfat) is mounted

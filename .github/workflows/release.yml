@@ -314,7 +314,9 @@ jobs:
       # The four unified packages above (.deb, .rpm, .apk, Arch) must carry the
       # app build-electron-linux-x64 built: each one's
       # usr/lib/agent-harbor/pkg/<version>/opt/agent-harbor/electron/ tree must
-      # have the manifest's content digest (BPP-M2m).
+      # have the manifest's content digest (BPP-M2m). The app's CLI is a link
+      # into the package's bin/ (BPP-M2p), read as the file it resolves to, so
+      # the payload's binaries must be the bytes the app was built with.
       - name: Check the unified packages carry the Electron x64 app
         run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
 
@@ -327,10 +329,13 @@ jobs:
       # --electron-libraries: every library the shipped Electron executable
       # links (its ELF NEEDED entries) is a hard dependency of agent-harbor in
       # the .deb, .rpm and Arch package (BPP-M2p), read from the real binary.
+      # BPP-M2p size follow-ups: the app's resources/cli/ copies of the CLI are
+      # links to the payload's bin/ (always checked), and --stripped-ah: the
+      # `ah` payload has no symbol table.
       # Reads the files with dpkg-deb, rpm and bsdtar from the release shell;
       # tests/check_nfpm_packages_test.py checks each refusal.
       - name: Check the nFPM packages agree across formats and activate on upgrade
-        run: just check-nfpm-packages dist --ah-channel=release --electron-libraries
+        run: just check-nfpm-packages dist --ah-channel=release --electron-libraries --stripped-ah
 
       # Build portable binaries for distribution without package managers.
       # These are fully static musl builds with libseccomp and OpenSSL

@@ -2304,3 +2304,355 @@ fn the_real_hosts_engine_is_guarded_from_the_process_it_runs_in() {
         log.hint()
     );
 }
+
+// =============================================================================
+// DMI-AREQ1 decision D6: the launchd start of the daemon
+// =============================================================================
+
+/// `launchctl print` names the job's pid only while the job runs; the pid is
+/// launchd's answer, read from the job's own `pid =` line.
+#[test]
+fn launchd_job_pid_is_read_from_print() {
+    let mut log = TestLog::create("launchd_job_pid_is_read_from_print");
+    let fixture = Fixture::new();
+    let runner = FakeSupervisor::default();
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Macos,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    );
+    assert_eq!(engine.macos_job_pid(), None, "not loaded: no pid");
+    *runner.launchd_print.lock().expect("print") =
+        Some("gui/501/com.agent-harbor.daemon = {\n\tstate = not running\n}\n".to_owned());
+    assert_eq!(engine.macos_job_pid(), None, "loaded, not running: no pid");
+    *runner.launchd_print.lock().expect("print") = Some(
+        "gui/501/com.agent-harbor.daemon = {\n\tstate = running\n\tpid = 4242\n\tendpoints = {\n\t\tpid = 7\n\t}\n}\n"
+            .to_owned(),
+    );
+    assert_eq!(engine.macos_job_pid(), Some(4242), "{}", log.hint());
+    log.record(format!("commands: {:?}", runner.recorded()));
+    let linux = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    );
+    assert_eq!(linux.macos_job_pid(), None, "macOS only");
+}
+
+/// With no registration, the start registers the LaunchAgent (the plist of
+/// `spec`), loads it into the per-user domain and kickstarts it, in that order,
+/// and never touches the system domain.
+#[test]
+fn launchd_start_registers_loads_and_kickstarts() {
+    let mut log = TestLog::create("launchd_start_registers_loads_and_kickstarts");
+    let fixture = Fixture::new();
+    let runner = FakeSupervisor::default();
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Macos,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    )
+    .with_uid(501);
+    engine.macos_start_now(&fixture.spec()).expect("start");
+    let commands = runner.recorded();
+    log.record(format!("commands: {commands:?}"));
+    let plist_path = fixture.paths.macos_plist_path(&DAEMON_APP);
+    let plist = fs::read_to_string(&plist_path).expect("the plist was registered");
+    assert_eq!(
+        parse_macos_plist_argv(&plist),
+        Some(fixture.spec().argv().expect("argv")),
+        "{}",
+        log.hint()
+    );
+    let bootstrap = format!("launchctl bootstrap gui/501 {}", plist_path.display());
+    let kickstart = "launchctl kickstart gui/501/com.agent-harbor.daemon".to_owned();
+    let at = |wanted: &str| commands.iter().position(|command| command == wanted);
+    assert!(
+        matches!((at(&bootstrap), at(&kickstart)), (Some(b), Some(k)) if b < k),
+        "{commands:?}; {}",
+        log.hint()
+    );
+    assert!(
+        !runner.ran_any(" system"),
+        "never the system domain: {commands:?}"
+    );
+}
+
+/// A job launchd already holds is not loaded again; it is only kickstarted.
+#[test]
+fn launchd_start_of_a_loaded_job_only_kickstarts_it() {
+    let mut log = TestLog::create("launchd_start_of_a_loaded_job_only_kickstarts_it");
+    let fixture = Fixture::new();
+    let runner = FakeSupervisor::default();
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Macos,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    );
+    engine.enable(&fixture.spec().with_start_now(false)).expect("register");
+    *runner.launchd_print.lock().expect("print") =
+        Some("gui/501/com.agent-harbor.daemon = {\n\tstate = not running\n}\n".to_owned());
+    runner.commands.lock().expect("commands").clear();
+    engine.macos_start_now(&fixture.spec()).expect("start");
+    let commands = runner.recorded();
+    log.record(format!("commands: {commands:?}"));
+    assert!(
+        !runner.ran_any("launchctl bootstrap"),
+        "{commands:?}; {}",
+        log.hint()
+    );
+    assert!(
+        runner.ran_any("launchctl kickstart"),
+        "{commands:?}; {}",
+        log.hint()
+    );
+}
+
+/// A stale registration of another daemon profile is not rewritten and not
+/// started: it would start a daemon the caller does not wait for. The error
+/// names the plist; nothing is loaded or started.
+#[test]
+fn launchd_start_refuses_a_registration_of_another_profile() {
+    let mut log = TestLog::create("launchd_start_refuses_a_registration_of_another_profile");
+    let fixture = Fixture::new();
+    let runner = FakeSupervisor::default();
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Macos,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    );
+    let other = AutostartSpec::new(DAEMON_APP, &fixture.program)
+        .with_args(["server", "start", "--no-access-point-loop"])
+        .with_environment([(
+            "AH_HOME",
+            fixture.root.join("other-home").display().to_string(),
+        )]);
+    engine.enable(&other.with_start_now(false)).expect("register the other profile");
+    let before = fs::read_to_string(fixture.paths.macos_plist_path(&DAEMON_APP)).expect("plist");
+    runner.commands.lock().expect("commands").clear();
+    let error = engine.macos_start_now(&fixture.spec()).expect_err("another profile");
+    log.record(format!("error: {error}"));
+    assert!(
+        error.to_string().contains("another profile"),
+        "{error}; {}",
+        log.hint()
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.paths.macos_plist_path(&DAEMON_APP)).expect("plist"),
+        before,
+        "the other profile's registration is left as it was"
+    );
+    assert!(
+        !runner.ran_any("bootstrap") && !runner.ran_any("kickstart"),
+        "{:?}",
+        runner.recorded()
+    );
+}
+
+/// launchd refusing the load is an error naming launchd's answer, and the job
+/// is not started any other way.
+#[test]
+fn launchd_start_reports_a_refused_bootstrap() {
+    struct Refusing(FakeSupervisor);
+    impl CommandRunner for Refusing {
+        fn capture(&self, command: &CommandSpec) -> anyhow::Result<CommandOutput> {
+            if command.args.first().is_some_and(|arg| arg == "bootstrap") {
+                self.0.commands.lock().expect("commands").push(command.clone());
+                return Ok(CommandOutput {
+                    code: Some(5),
+                    stdout: String::new(),
+                    stderr: "Bootstrap failed: 5: Input/output error".to_owned(),
+                });
+            }
+            self.0.capture(command)
+        }
+    }
+    let mut log = TestLog::create("launchd_start_reports_a_refused_bootstrap");
+    let fixture = Fixture::new();
+    let runner = Refusing(FakeSupervisor::default());
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Macos,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    );
+    let error = engine.macos_start_now(&fixture.spec()).expect_err("refused");
+    let text = format!("{:#}", anyhow::Error::from(error));
+    log.record(format!("error: {text}"));
+    assert!(text.contains("did not load"), "{text}; {}", log.hint());
+    assert!(text.contains("Bootstrap failed"), "{text}; {}", log.hint());
+    assert!(!runner.0.ran_any("kickstart"), "{:?}", runner.0.recorded());
+}
+
+// =============================================================================
+// Never displace the bundle (operator decision of 2026-11-21)
+// =============================================================================
+
+/// An installed app bundle's daemon binary under `apps`.
+fn install_app_bundle(apps: &Path) -> PathBuf {
+    let daemon = apps
+        .join(ah_core::resident::autostart::MACOS_APP_BUNDLE_NAME)
+        .join(ah_core::resident::autostart::MACOS_APP_BUNDLE_DAEMON);
+    fs::create_dir_all(daemon.parent().expect("parent")).expect("bundle dir");
+    fs::write(&daemon, b"#!/bin/sh\nexit 0\n").expect("bundle daemon");
+    daemon
+}
+
+fn registered_program(fixture: &Fixture) -> PathBuf {
+    let plist = fs::read_to_string(fixture.paths.macos_plist_path(&DAEMON_APP)).expect("plist");
+    PathBuf::from(parse_macos_plist_argv(&plist).expect("argv")[0].clone())
+}
+
+/// With the Agent Harbor app bundle installed, the LaunchAgent is never
+/// written or rewritten to name another build (here the fixture's program,
+/// standing in for a Nix-store or activation-store `ah`): `enable` and the
+/// launchd start both register the bundle's daemon binary, and a registration
+/// that already names the bundle keeps it although the bundle is found in no
+/// search directory.
+#[test]
+fn with_the_app_bundle_installed_a_registration_never_names_another_build() {
+    let mut log =
+        TestLog::create("with_the_app_bundle_installed_a_registration_never_names_another_build");
+    let mut fixture = Fixture::new();
+    let apps = fixture.root.join("Applications");
+    let bundle = install_app_bundle(&apps);
+    fixture.paths = fixture.paths.clone().with_macos_app_bundle_dirs(vec![apps.clone()]);
+    let runner = FakeSupervisor::default();
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Macos,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    )
+    .with_uid(501);
+    let outcome = engine.enable(&fixture.spec().with_start_now(false)).expect("enable");
+    log.record(format!("enable: {outcome:?}"));
+    assert_eq!(registered_program(&fixture), bundle, "{}", log.hint());
+    assert!(
+        outcome.status.notes.iter().any(|n| n.contains("never displaces the bundle")),
+        "{:?}; {}",
+        outcome.status.notes,
+        log.hint()
+    );
+    // The launchd start with another build's spec leaves the bundle in place.
+    engine.macos_start_now(&fixture.spec()).expect("start");
+    assert_eq!(registered_program(&fixture), bundle, "{}", log.hint());
+    // Found in no search directory any more, the registered bundle still
+    // holds: a registration naming the bundle is never rewritten away from it.
+    fixture.paths = fixture.paths.clone().with_macos_app_bundle_dirs(Vec::new());
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Macos,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    )
+    .with_uid(501);
+    engine.macos_start_now(&fixture.spec()).expect("start");
+    engine.enable(&fixture.spec().with_start_now(false)).expect("enable");
+    assert_eq!(registered_program(&fixture), bundle, "{}", log.hint());
+}
+
+/// With no app bundle installed there is nothing to displace: the
+/// registration names the build that asks (a Nix-store or activation-store
+/// `ah`), so the daemon is still started through launchd.
+#[test]
+fn without_the_app_bundle_the_registration_names_the_build_that_asks() {
+    let mut log =
+        TestLog::create("without_the_app_bundle_the_registration_names_the_build_that_asks");
+    let mut fixture = Fixture::new();
+    let apps = fixture.root.join("Applications");
+    fs::create_dir_all(&apps).expect("apps");
+    fixture.paths = fixture.paths.clone().with_macos_app_bundle_dirs(vec![apps]);
+    let runner = FakeSupervisor::default();
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Macos,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    )
+    .with_uid(501);
+    engine.macos_start_now(&fixture.spec()).expect("start");
+    log.record(format!("commands: {:?}", runner.recorded()));
+    assert_eq!(
+        registered_program(&fixture),
+        fixture.program,
+        "{}",
+        log.hint()
+    );
+    assert!(runner.ran_any("launchctl kickstart"), "{}", log.hint());
+}
+
+/// The launchd start of the daemon (DMI-AREQ1 decision D6,
+/// `AutostartEngine::macos_start_now`) is a mutation of the real host like
+/// `enable` and `disable`: from a test process whose home is not redirected it
+/// is refused before it writes the plist or runs `launchctl`, and a redirected
+/// test starts the job as before.
+#[test]
+fn a_test_process_cannot_start_a_job_in_the_real_hosts_launchd_domain() {
+    let mut log =
+        TestLog::create("a_test_process_cannot_start_a_job_in_the_real_hosts_launchd_domain");
+    let fixture = Fixture::new();
+    let before = files_under(&fixture.root);
+    let runner = FakeSupervisor::default();
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Macos,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    )
+    .with_uid(501)
+    .with_real_host_guard(RealHostGuard {
+        under_test: true,
+        home_redirected: false,
+    });
+    let error = engine.macos_start_now(&fixture.spec()).expect_err("refused");
+    log.record(format!("error: {error}; commands {:?}", runner.recorded()));
+    assert!(
+        matches!(
+            error,
+            AutostartError::RealHostUnderTest {
+                operation: "start",
+                ..
+            }
+        ),
+        "refused as a test isolation error naming the start, got {error:?}; {}",
+        log.hint()
+    );
+    assert_eq!(
+        before,
+        files_under(&fixture.root),
+        "nothing written; {}",
+        log.hint()
+    );
+    assert!(
+        runner.recorded().is_empty(),
+        "no launchctl ran; {}",
+        log.hint()
+    );
+
+    let redirected = AutostartEngine::new(
+        AutostartPlatform::Macos,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    )
+    .with_uid(501)
+    .with_real_host_guard(RealHostGuard {
+        under_test: true,
+        home_redirected: true,
+    });
+    redirected
+        .macos_start_now(&fixture.spec())
+        .expect("a redirected test starts the job");
+    assert!(
+        runner.ran_any("launchctl kickstart"),
+        "{:?}; {}",
+        runner.recorded(),
+        log.hint()
+    );
+}

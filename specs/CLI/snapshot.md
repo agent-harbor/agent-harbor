@@ -44,7 +44,7 @@ None of them answers "what did this session spawn?" — that is
 
 ```text
 ah branch create [--from-snapshot <SNAPSHOT_ID>] [--name <NAME>]
-                 [--fs-snapshots <auto|git|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-fskit|disable>]
+                 [--fs-snapshots <auto|git|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-fskit|agentharborfs-winfsp|agentharborfs-interpose|disable>]
                  [--working-copy <auto|cow-overlay|worktree|in-place>]
                  [--cwd <PATH>] [--task-id <ID>] [--exec <CMD>...]
                  [--session <SESSION_ID>] [--remote-server <URL>] [--json]
@@ -72,6 +72,16 @@ something inside it):
 - **Source** — `--cwd` selects the repository/directory to branch from
   (default: current directory); `--from-snapshot` branches from a specific
   snapshot instead of the live working copy.
+- **Parent** — a branch made inside another branch is its **child**. Run
+  inside branch `B` (its branch context exported and confirmed, see
+  "Stacking" below), `create` without `--from-snapshot` branches `B`'s current
+  state at `--cwd`, which must lie inside `B`'s working copy, and the new
+  branch's parent is `B`. With `--from-snapshot`, the parent is the branch the
+  snapshot was taken of, or none when it was taken of a plain directory. The
+  parent is recorded with the branch's cleanup obligation, before allocation.
+  Branches form a tree of genesis: the parent is recorded once and never
+  changes. A branch's lifetime does not depend on its parent's: deleting a
+  parent leaves its children, which keep their recorded parent.
 - **Task branch** — `--task-id <ID>` creates/checks-out a git branch named
   `<ID>` inside the prepared workspace (per-task isolation + PR tracking),
   exactly as the former `ah agent workspace prepare --task-id` did.
@@ -89,7 +99,8 @@ something inside it):
 - **Lifecycle hooks** — the repo's `[branch] pre-create` command runs on the
   host (in the source workspace) **before** allocation, and `[branch]
 post-create` runs **inside** the new branch **after** allocation to bootstrap
-  it. Because these can come from untrusted repo scope they are trust-tiered
+  it, through the launcher `ah branch exec` uses (bound to the branch when the
+  branch is isolated by process interposition). Because these can come from untrusted repo scope they are trust-tiered
   and consent-gated — see
   [Configuration → `[branch]`](../Configuration.md#branch-section).
 - **Resource obligation** — a durable cleanup obligation is recorded in the
@@ -197,13 +208,27 @@ provisioning records its obligations:
   previously invisible, which is how a user could create a branch and then not be
   able to name it. `--json` carries the same facts as `name`, `exec_path`,
   `provider` and `working_copy`, `null` when nothing was recorded.
+  `list` shows the branches as a tree: each child is indented under its parent,
+  depth first. Run inside a branch, it shows that branch's subtree. `--json`
+  stays a flat list, parents before children, and each entry gains
+  `parent_branch_id` (`null` for a root). `show` adds `parent_branch_id` and
+  `children`.
 - **`show`** resolves a branch id **or a live `--name`** against the same ledger
   and record, and reports the same facts for that one branch. A handle neither
   holds is an error naming `ah branch list`, not an empty success.
 - **`delete`** takes a branch id or a live `--name` and discharges the branch's
   cleanup obligation through the **same** reclaim `ah branch rm` runs (the
   durable ZFS closure, then every other local provider, children before
-  parents). A branch with no ledger obligation is reclaimed through its recorded
+  parents). It deletes that branch only. Its child branches stay, keep their
+  recorded parent, and `list` shows each as the root of its own subtree,
+  marked `parent <id> (deleted)` (`"parent_deleted": true` in `--json`).
+  Whatever a child still needs of the deleted branch is kept for the child:
+  on ZFS the clone that depends on the branch's newest depended-on snapshot is
+  promoted (`zfs promote`), taking those snapshots into its own obligation;
+  on AgentHarborFS a snapshot a child was made from survives as an orphan
+  snapshot until its last dependent is deleted. Run inside a branch, `delete`
+  accepts only that branch's descendants; the branch itself and anything
+  above or beside it are refused. A branch with no ledger obligation is reclaimed through its recorded
   cleanup token instead, so a git worktree or Btrfs subvolume created by
   `ah branch create` can be removed by `ah branch delete`. Either way the
   recorded working copy is retired only **after** the reclaim is confirmed, which
@@ -330,6 +355,75 @@ copy's own path. `ah branch exec` stands in for `CMD` the way an agent
 launcher stands in for its re-run: termination signals sent to it are passed
 on, and `CMD` dies with it.
 
+<a id="branches-isolated-by-process-interposition"></a>
+
+**Branches isolated by process interposition.** An AgentHarborFS branch in
+interpose mode (`--fs-snapshots agentharborfs-interpose`, or the transport
+`auto` uses on macOS when FSKit is unavailable) has no directory a plain
+process could enter. Only processes **bound** to the branch see it
+([AgentHarborFS.md § Interpose](../AgentHarborFS/AgentHarborFS.md#interpose)).
+The branch is served by a long-lived AgentHarborFS daemon on this host. Every
+file operation of a bound process goes through the interpose shim to that
+daemon. `ah branch exec` therefore runs `CMD` bound to the branch:
+
+- `CMD` starts with the shim loaded (`LD_PRELOAD` on Linux,
+  `DYLD_INSERT_LIBRARIES` on macOS, Detours injection on Windows). Its
+  environment names the daemon endpoint and the AgentHarborFS branch id. The
+  shim binds `CMD` to the branch when it connects, before `CMD`'s first
+  filesystem call.
+- Every descendant of `CMD` is bound to the same branch. A child always runs
+  in its parent's branch. The daemon binds a process it has not seen to its
+  nearest bound ancestor's branch. The shim, the preload and the environment
+  pass to every process `CMD` starts. A process outside the tree enters the
+  branch only through another `ah branch exec`. Any number of them may be
+  bound to one branch at once.
+- `CMD` runs at the source path, where bound processes see the branch. The
+  branch is path-preserving by construction: `AH_BRANCH_PATH` is the source
+  path. `AH_BRANCH_EXEC_PATH` names the directory where the daemon keeps the
+  branch's upper layer. No process uses it as a working directory.
+- Binding fails closed. Suppose the daemon cannot be reached, does not hold
+  the branch, or refuses the bind. Then the shim fails `CMD`'s filesystem
+  calls instead of serving them from the source or another branch, and
+  `ah branch exec` exits `1`, naming the branch and the daemon.
+- A bound process cannot start an image the shim cannot load into. On macOS
+  that is a SIP-protected executable; on Linux, a statically linked one; on
+  Windows, an image of another architecture. Such a process would run unbound
+  and write into the source. The start fails (`EPERM`, or
+  `ERROR_NOT_SUPPORTED` on Windows) and names the image. When `CMD` itself is
+  such an image, `ah branch exec` exits `126`.
+  - On macOS, `ah branch exec` puts the packaged `sandbox-tools` first on
+    `PATH`, as `ah sandbox` does
+    ([Packaging.md § Sandbox Tools Rationale](../Packaging.md#sandbox-tools-rationale)).
+    `sh`, `git` and the core utilities then resolve to images the shim loads
+    into.
+  - On Windows, the shim's architecture gate already refuses a foreign image
+    ([Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md)
+    § 5.8, "The architecture gate").
+- The binding belongs to the branch, not to the launcher. The daemon keeps
+  serving an interpose branch made by `ah branch create` after `ah branch
+create` exits. It stops when `ah branch delete` reclaims the branch.
+- The binding is filesystem isolation only, not a sandbox. A nested
+  `ah sandbox` or `ah <agent>` inside `CMD` stays in the branch and binds every
+  process it starts.
+
+`ah branch enter`, `ah branch create --exec` and the `[branch] post-create`
+hook use the same launcher, so each of them runs bound in an interpose branch.
+
+<a id="branches-inside-branches"></a>
+
+**Branches inside branches.** A branch may be created, entered and deleted
+from inside another branch. Run inside branch `B`, `ah branch exec X -- CMD`
+accepts `B` itself and `B`'s descendants, and refuses any other branch with
+exit `1`, naming `B`. `CMD` gets `X`'s branch context in place of `B`'s. It
+sees `X` where the caller saw `B`: in a nested view over the same source path
+on Linux ZFS and Btrfs, in `X`'s branch directory on the AgentHarborFS kernel
+transports, and under interpose by a binding that moves down from `B` to `X`.
+A binding never moves up or sideways. Process-level confinement does not
+change. `CMD` is still the caller's descendant, so a nested `ah branch exec`
+never leaves an enclosing `ah sandbox`, and that sandbox's hidden paths still
+apply. A branch created under `CMD` is a child of `X`
+([`ah branch create`](#ah-branch), "Parent").
+
 **Environment.** The canonical names are
 [the ones the Composable spec defines](../Composable-Branch-Agent-Workflow.md#commands);
 the others are extensions or legacy aliases that readers should treat as
@@ -360,10 +454,11 @@ because they call for different actions: unknown id or name; a name matching mor
 than one branch; a branch that was deleted, that has been reclaimed, or whose
 delete is still in flight; a branch the resource ledger owns but for which no
 working copy was ever recorded; a recorded working copy that is not there (an
-unmounted ZFS clone, a worktree removed outside `ah`); and a working copy isolated
-by **process interposition**, where the branch is visible only to processes the
-provider binds — `ah branch exec` launches a plain process, so it refuses rather
-than write into the source.
+unmounted ZFS clone, a worktree removed outside `ah`); a branch isolated by
+**process interposition** that cannot be bound, because its AgentHarborFS
+daemon is not running or no longer holds the branch (see "Branches isolated by
+process interposition" above); and, run inside a branch, a branch outside that
+branch's subtree (see "Branches inside branches" above).
 
 #### ah branch enter
 

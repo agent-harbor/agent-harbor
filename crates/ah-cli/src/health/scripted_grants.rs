@@ -23,7 +23,7 @@
 //! {
 //!   "daemon": "running" | "not-running" | "unreachable",
 //!   "build": "same" | "other",
-//!   "eligible": true,
+//!   "launchd": true,
 //!   "holder": "Agent Harbor",
 //!   "accessibility": "granted" | "denied" | "not-determined",
 //!   "screen_recording": "granted" | "denied" | "not-determined",
@@ -58,7 +58,8 @@ pub fn script_path_from_env() -> Option<PathBuf> {
 struct Script {
     daemon: Option<String>,
     build: Option<String>,
-    eligible: Option<bool>,
+    /// Whether launchd started the running daemon (default true).
+    launchd: Option<bool>,
     holder: Option<String>,
     accessibility: Option<String>,
     screen_recording: Option<String>,
@@ -80,7 +81,7 @@ enum Daemon {
 struct State {
     daemon: Daemon,
     current_build: bool,
-    eligible: bool,
+    launchd: bool,
     accessibility: GrantState,
     screen_recording: GrantState,
     asked: HashSet<Grant>,
@@ -144,7 +145,7 @@ impl ScriptedGrants {
             state: Mutex::new(State {
                 daemon,
                 current_build: script.build.as_deref().unwrap_or("same") == "same",
-                eligible: script.eligible.unwrap_or(true),
+                launchd: script.launchd.unwrap_or(true),
                 accessibility: state_named(script.accessibility.as_deref().unwrap_or("granted"))?,
                 screen_recording: state_named(
                     script.screen_recording.as_deref().unwrap_or("granted"),
@@ -191,8 +192,8 @@ impl GrantService for ScriptedGrants {
                 accessibility: state.accessibility,
                 screen_recording: state.screen_recording,
                 holder: self.holder.clone(),
-                eligible: state.eligible,
                 automating: false,
+                app_bundle_required: None,
             }),
         })
     }
@@ -210,8 +211,18 @@ impl GrantService for ScriptedGrants {
         self.with_state(|state| {
             state.daemon = Daemon::Running;
             state.current_build = true;
-            state.eligible = true;
+            state.launchd = true;
         });
+        Ok(())
+    }
+
+    async fn started_outside_launchd(&self) -> bool {
+        self.with_state(|state| state.daemon == Daemon::Running && !state.launchd)
+    }
+
+    async fn hand_over_to_launchd(&self) -> Result<(), String> {
+        self.record("hand-over", None);
+        self.with_state(|state| state.launchd = true);
         Ok(())
     }
 

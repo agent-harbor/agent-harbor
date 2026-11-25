@@ -8,7 +8,9 @@
 pub mod codesign;
 pub mod peer;
 pub mod readiness;
-pub use peer::{CodeSignatureAttestation, PeerProcess, SandboxAttestation};
+pub use peer::{
+    CodeSignatureAttestation, PeerProcess, SandboxAttestation, this_process_sandbox_attestation,
+};
 pub use readiness::{
     ReadinessChannel, ReadinessError, ReadinessNotifier, ReadinessWaiter, ReadyProbe,
 };
@@ -87,6 +89,20 @@ impl IpcListener {
         }
     }
 
+    /// A listener over an already bound and listening Unix socket, such as
+    /// one passed across an in-place exec of the daemon
+    /// (`ah_server::exec_handover`). The socket is switched to non-blocking.
+    ///
+    /// # Errors
+    /// The socket cannot be registered with the runtime.
+    #[cfg(unix)]
+    pub fn from_std_unix(listener: std::os::unix::net::UnixListener) -> io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            inner: UnixListener::from_std(listener)?,
+        })
+    }
+
     pub async fn accept(&mut self) -> io::Result<BoxedIpcStream> {
         Ok(self.accept_with_peer().await?.0)
     }
@@ -107,6 +123,15 @@ impl IpcListener {
             let connected = std::mem::replace(&mut self.pending, next);
             Ok((Box::new(connected), PeerProcess::unknown()))
         }
+    }
+}
+
+/// The listening socket's descriptor, so the daemon can keep it across an
+/// in-place exec (`ah_server::exec_handover::register_listener`).
+#[cfg(unix)]
+impl std::os::fd::AsFd for IpcListener {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.inner.as_fd()
     }
 }
 

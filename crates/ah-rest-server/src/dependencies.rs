@@ -6209,7 +6209,7 @@ impl DefaultServerDependencies {
             // presence-poll step.  The `ah server start` wiring swaps
             // this for a real Tart-backed launcher.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),

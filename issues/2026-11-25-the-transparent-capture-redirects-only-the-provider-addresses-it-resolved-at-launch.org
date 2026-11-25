@@ -1,0 +1,57 @@
+#+TITLE: The transparent capture redirects only the provider addresses it resolved at launch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =0720d586a91= (=session-migration=), =nixos-ci-bare-001=, qwen-code 0.23.4 from the dev shell, =remote_agent_matrix_qwen_real_agent_over_ssh= with qwen's Linux gate opened by a host-local edit, outside the external sandbox, two runs of 2026-11-25
+  :area: =crates/llm-api-proxy/src/main.rs= (=node_connect_redirect_rules= and the origin set it is given); =crates/ah-command-trace-shim/src/net_redirect.rs= (literal =IP:port= redirect rules, fail-closed refusal of unmatched connects)
+  :spec: =specs/SSH-Remote-Sessions.md= SRS-AREQ1; =milestones/LLM-Request-Capture.milestones.org= M2 ("covering every resolved address family … rather than redirecting one best-effort literal IP"; "alternate resolved address")
+  :owner: session-migration (SRS-AREQ1 was recorded by this campaign; LLM-Request-Capture M2 is planned with no active campaign)
+  :related: [[file:2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org][2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting]]
+  :END:
+
+* Observed
+
+  With qwen's Linux gate opened locally, outside the external sandbox,
+  =remote_agent_matrix_qwen_real_agent_over_ssh= failed two runs out of
+  two (165 s, then 104 s). qwen started, took the daemon-client route and
+  received its prompt response; the cell then failed its no-leak check
+  because some of qwen's connects to =213.226.0.181:443= were refused
+  by the command-trace shim's fail-closed mode.
+
+  =213.226.0.181= is an address of =coding.dashscope.aliyuncs.com=. The
+  capture's redirect rules are literal =IP:port= pairs
+  (=AH_CMDTRACE_CONNECT_REDIRECTS=, built by
+  =node_connect_redirect_rules=), and the provider origins in them were
+  resolved once, at launch. That resolution returned =213.226.0.180:443=,
+  to which qwen's other connects were redirected; the host answers with
+  one of the two addresses at a time, so a later lookup inside qwen got
+  the address no rule held.
+
+  In the sandbox the same cell passed (70.6 s), and the earlier sandbox
+  and outside runs of 2026-11-18 passed with every DashScope connect a
+  =redirect=: whether the cell fails depends on which address the
+  provider's DNS hands out during the run.
+
+* Expected
+
+  =specs/SSH-Remote-Sessions.md= SRS-AREQ1: the real-agent cells go
+  through the MITM capture path, and a connect the capture did not
+  redirect is refused rather than leaked. That refusal is the guard; the
+  defect is that a provider connect the capture is meant to route is
+  not routed. Every address a routed provider host resolves to during the
+  session must reach the MITM (=LLM-Request-Capture= M2: "every resolved
+  address family … rather than redirecting one best-effort literal IP",
+  and "alternate resolved address"). Candidate designs: resolve every
+  address of each routed host and keep resolving for the session's
+  lifetime, or route by the hostname the client asked for (the TLS SNI
+  or the shim's own =getaddrinfo= results) instead of by literal IP.
+
+* Evidence
+
+  - =nixos-ci-bare-001=, =~/ah-nsm-linux/logs/rvs-*= (the review runs of
+    2026-11-25): the cell's connect log shows =redirect= for
+    =213.226.0.180:443= and =refused= for =213.226.0.181:443=.
+  - Recorded in the qwen row of the 2026-11-03 issue; qwen's Linux gate
+    stays closed there until this is fixed.

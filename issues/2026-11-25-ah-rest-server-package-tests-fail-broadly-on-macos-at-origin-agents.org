@@ -1,0 +1,67 @@
+#+TITLE: About 700 of ah-rest-server's package tests fail on macOS at origin/agents, most of them on a stack overflow
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: an Apple Silicon macOS host, debug build; the AQ7 tree (=aq7-wt= merged with =origin/agents= fc9a98c407) and clean worktrees of =origin/agents= fc9a98c407 and ad0bc57352
+  :area: crates/ah-rest-server (lib tests and integration tests); the server start-up futures on a test thread; the hosted PostgreSQL fixtures
+  :END:
+
+* Observed
+
+  Found while landing AQ7 (Agent-Driven Acquisition Gaps). The package was run
+  as =just test-rust-package-focused ah-rest-server --no-fail-fast= in nine
+  chunks of test targets (=--lib --bins= and 45 =--test= targets per chunk),
+  because its 364 test binaries do not fit the host's free disk at once.
+  4240 tests ran and 723 failed:
+
+  - 622 abort with "thread '…' has overflowed its stack" (SIGABRT, under
+    1 s), many of them at server start-up: every test of =acp_transport=,
+    =acp_sessions=, =acp_prompt=, =vm_session_launch=,
+    =e2e_starting_points_rest=, =complete_rest_m17_feedback=,
+    =connector_credentials=, =config_reload= and many more, and the lib tests
+    =server::tests::acp_flag_enables_gateway= and
+    =server::tests::server_new_owns_and_aborts_dependency_tasks_on_drop=.
+  - 85 hosted tests (=hosted_boot_pg=, =hosted_rls_boot=) fail; those read
+    fail preparing the database: "prepare the product catalog and platform
+    roles: PlatformMigration" / "one-shot product + platform migration:
+    PlatformMigration".
+  - 12 tests of =data_access_step_up=, =data_endpoint_auth= and
+    =history_delivery= fail on their status checks; those read get =503=
+    "the session index is still opening (the history migration may be
+    running)" where they expect =200=.
+  - =onboard_api_test= (2; see
+    =2026-11-18-onboard-vault-sync-tests-seed-a-linux-chrome-profile-path-and-fail-on-macos.org=),
+    =session_git::tests::session_git_end_that_captured_nothing_within_the_end_bound_is_not_finalized=
+    ("assertion failed: inspection.finalized") and
+    =handlers::sessions::tests::test_ni_od6_a_deleted_session_is_not_searched_nor_indexed_again=
+    (the od6 group of the resolved issue
+    =2026-11-21-a-session-delete-in-the-ni-od6-tests-intermittently-answers-500-internal-server-error.org=).
+
+  On a clean worktree of =origin/agents= ad0bc57352, the ten binaries with
+  the non-overflow failures plus the overflowing binaries whose code AQ7
+  touches (=acp_prompt_scenario=, =complete_rest_m2_task_lifecycle=,
+  =e2e_starting_points_rest=, =vm_session_launch=) failed the same way: 132
+  of 168. The two lib tests that overflow and the two lib failures above fail
+  there too.
+
+  The one difference: =complete_rest_m2_task_lifecycle='s
+  =get_task_sessions_treats_existing_session_id_as_standalone_route=
+  overflowed on the AQ7 tree on every run (3 of 3) and passed on
+  =origin/agents= fc9a98c407 and ad0bc57352 (3 of 3 each): that test's
+  start-up sits at the edge of its 2 MiB test-thread stack. The AQ7 review
+  boxed that file's server start-up future (the =2d0402799= pattern); the
+  binary then passes, 9 of 9, the eight overflows included.
+
+* Expected
+
+  The package passes in a debug build on macOS. =2d0402799= fixed the same
+  overflow class by boxing server start-up futures so a test body holds
+  only a pointer; the tests above still await them inline.
+
+* Related
+
+  - =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=
+  - =issues/2026-11-18-ah-cli-hosted-tests-fail-with-platformmigration-after-a-hosted-executor-test-aborts.org=
+  - =issues/2026-11-25-the-badge-periodic-detection-test-overflows-a-tokio-worker-stack-on-macos.org=

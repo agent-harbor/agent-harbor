@@ -24,6 +24,19 @@ derived from a real, checkable source so detection is not faked:
 | `claude_multi_choice`  | Claude | as above, with the `multiSelect` hint line                                                                                                         |
 | `gemini_multi_choice`  | Gemini | `ask_user` `choice`/multi: `[x]`/`[ ]` checkbox list with a `❯` focus cursor (shared by the Gemini-fork Qwen recognizer)                           |
 
+## ZCode screens
+
+`zcode_*.screen` are **real captures** of ZCode 0.18.0 (tag `v4.0.0`): its TUI
+ran in an 80x24 tmux pane against a local Anthropic Messages responder. The
+responder scripted one `AskUserQuestion` call
+(`specs/3rd-Party-Agents/Zai-ZCode.md` § Measured behaviour), and the panes
+were taken with `tmux capture-pane`, trailing blanks trimmed (2026-11-25).
+
+- `zcode_single_choice` is the picker as it first renders.
+- `zcode_multi_choice` is the `multiSelect` picker after one Space.
+- `zcode_negative_review_answers` is the `Review answers` panel that follows
+  the last answer. One more Enter submits it, and it is not a question.
+
 The M13 realignment dropped the unsupported editor-extension agents
 (Cline/Aider), so their golden screens were removed. The Gemini golden also
 covers Qwen Code (a Gemini-CLI fork sharing the same Ink radio/checkbox
@@ -35,6 +48,17 @@ need no structured golden here (a real per-agent capture is tracked/pending).
 When the E2E matrix records real agent output, these can be replaced with
 byte-for-byte captures; the recognizers are written against the layout, not
 against these exact strings, so a faithful recapture should still detect.
+
+## MiniMax Code question screens (MiniMax Code campaign M12)
+
+`minimax_code_single_choice.screen` and `minimax_code_multi_choice.screen` are
+**real PTY captures** of MiniMax Code 0.7.6 at 80x24: the real `mcode` TUI,
+in a synthetic data dir, asking through its `ask_user` tool (a single- and a
+multiple-choice step a local Anthropic responder scripted), rendered with
+`pyte`. The workspace path in the status bar is redacted to `…/home/user/work`;
+the welcome card's "What's new" lines are whatever that build showed. Read by
+`recognize_minimax_code` (`minimax_code_single_choice` /
+`minimax_code_multi_choice` in `../agent_question_tui.rs`).
 
 ## Claude Code safety-prompt screens (Agent-Safety-Prompts M-S1)
 
