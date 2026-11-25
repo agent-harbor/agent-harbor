@@ -714,7 +714,8 @@ pub async fn onboard_key_with(
     // 3. The probe. The collectors read the international origins only
     // (`ah_account_limits::bodies`), which refuse a China-region MiniMax key
     // (a separate account), so such a key is sealed unverified.
-    let china_minimax = plan == KeyPlan::Minimax && KeyPlan::is_china_region(&submission.companions);
+    let china_minimax =
+        plan == KeyPlan::Minimax && KeyPlan::is_china_region(&submission.companions);
     let probe = if submission.probe && !china_minimax {
         let reference = AccountRef {
             account_id: format!("opencode:{label}"),
@@ -873,7 +874,10 @@ mod tests {
             .expect("stored");
         assert_eq!(stored["minimax-coding-plan"]["key"], KEY);
         assert_eq!(stored["minimax-coding-plan"]["group_id"], "OB3-group-1");
-        assert!(stored.get("minimax").is_none(), "not the pay-as-you-go member");
+        assert!(
+            stored.get("minimax").is_none(),
+            "not the pay-as-you-go member"
+        );
         let reference = crate::account_limits::account_ref::account_ref_for(&config, &account)
             .await
             .expect("a collector reference");
@@ -896,7 +900,11 @@ mod tests {
             &[("group_id", "M22-group"), ("region", " CN ")],
         );
         let outcome = onboard_key(&config, &sub, &fixture.probe, NOW_MS).await.expect("sealed");
-        assert_eq!(fixture.calls("minimax"), 0, "no probe of the international origin");
+        assert_eq!(
+            fixture.calls("minimax"),
+            0,
+            "no probe of the international origin"
+        );
         assert_eq!(outcome.probe, ProbeStatus::Unverified);
         let registry = AccountRegistry::new(config.clone());
         registry.load().await.expect("registry");
@@ -921,7 +929,10 @@ mod tests {
             matches!(&err, OnboardError::InvalidField { field, .. } if field == "region"),
             "{err}"
         );
-        assert_eq!(err.to_string(), "region for minimax must be one of: global, cn");
+        assert_eq!(
+            err.to_string(),
+            "region for minimax must be one of: global, cn"
+        );
         assert_eq!(fixture.calls("minimax"), 0);
     }
 

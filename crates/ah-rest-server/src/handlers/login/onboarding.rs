@@ -388,14 +388,16 @@ fn coding_plan_methods(family: ProviderFamily) -> Vec<OnboardingMethod> {
         }),
     );
     // Optional companions (MiniMax's region), each limited to its values.
-    fields.extend(recipe.optional_companions.iter().map(|companion| OnboardingField {
-        name: companion.name.to_string(),
-        label: companion_label(companion.name),
-        required: false,
-        secret: false,
-        pattern: Some(format!("^({})$", companion.values.join("|"))),
-        help_url: dashboard.map(str::to_string),
-    }));
+    fields.extend(
+        recipe.optional_companions.iter().map(|companion| OnboardingField {
+            name: companion.name.to_string(),
+            label: companion_label(companion.name),
+            required: false,
+            secret: false,
+            pattern: Some(format!("^({})$", companion.values.join("|"))),
+            help_url: dashboard.map(str::to_string),
+        }),
+    );
     vec![method(
         OnboardingMethodKind::ApiKey,
         CredentialKind::StaticKey,
@@ -620,7 +622,10 @@ mod tests {
             false,
         )
         .expect("the region is a declared optional companion");
-        assert_eq!(china.companions, fields(&[("group_id", "g-1"), ("region", "cn")]));
+        assert_eq!(
+            china.companions,
+            fields(&[("group_id", "g-1"), ("region", "cn")])
+        );
         let region = caps
             .onboarding_method(None)
             .and_then(|method| method.fields.iter().find(|f| f.name == "region"))

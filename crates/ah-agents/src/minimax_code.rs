@@ -468,9 +468,7 @@ impl MinimaxCodeAgent {
         activity_cmd: Option<&str>,
         snapshot_cmd: Option<&str>,
     ) -> Option<serde_json::Value> {
-        let hook = |command: String, timeout_seconds: u64| {
-            serde_json::json!({"type": "command", "command": command, "timeout": timeout_seconds})
-        };
+        let hook = |command: String, timeout_seconds: u64| serde_json::json!({"type": "command", "command": command, "timeout": timeout_seconds});
         let mut events = serde_json::Map::new();
         if let Some(activity) = activity_cmd {
             for (event, state) in [("Stop", "awaiting-input"), ("UserPromptSubmit", "resumed")] {
@@ -624,8 +622,11 @@ impl MinimaxCodeAgent {
         }
         let activity = config.activity_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
         let snapshot = config.snapshot_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
-        Self::write_hook_plugin(home, Self::hooks_json(activity.as_deref(), snapshot.as_deref()))
-            .await
+        Self::write_hook_plugin(
+            home,
+            Self::hooks_json(activity.as_deref(), snapshot.as_deref()),
+        )
+        .await
     }
 
     /// True when `name` is one of the variables a launch never inherits.
@@ -1594,7 +1595,10 @@ pub(crate) mod tests {
             &std::fs::read(plugin.join(".claude-plugin/plugin.json")).unwrap(),
         )
         .unwrap();
-        log.check(manifest["name"] == "agent-harbor", "the manifest names the plugin");
+        log.check(
+            manifest["name"] == "agent-harbor",
+            "the manifest names the plugin",
+        );
         let hooks: serde_json::Value =
             serde_json::from_slice(&std::fs::read(plugin.join("hooks/hooks.json")).unwrap())
                 .unwrap();
@@ -1622,7 +1626,10 @@ pub(crate) mod tests {
             .prepare_launch(base_config(home.path(), work.path()).prompt("hi"))
             .await
             .expect("prepare without hooks");
-        log.check(!plugin.exists(), "a launch without hooks removes the stale plugin");
+        log.check(
+            !plugin.exists(),
+            "a launch without hooks removes the stale plugin",
+        );
 
         if let Some(own_home) = ah_core::user_home::resolve_os_account_home() {
             let own_plugin = own_home.join(AH_PLUGIN_DIR);

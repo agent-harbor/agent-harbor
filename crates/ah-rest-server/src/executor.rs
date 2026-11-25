@@ -1773,9 +1773,7 @@ pub fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&'static
         anyhow::anyhow!("{} cannot be resumed: {reason}", agent_type.display_name())
     })?;
     let program = recipe.recipe.program.as_str();
-    Ok(program
-        .parse::<AgentSoftware>()
-        .map_or(program, |software| software.cli_arg()))
+    Ok(program.parse::<AgentSoftware>().map_or(program, |software| software.cli_arg()))
 }
 
 /// The environment of a resumed launch: the agent's own resume environment
