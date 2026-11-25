@@ -49,7 +49,15 @@ export type FleetGap =
   /** The operator's attention store on their own daemon (G8). */
   | 'attention'
   /** `GET /api/v1/operator/policies/codified`: policies codified from interviews (G9). */
-  | 'policies';
+  | 'policies'
+  /** `GET /api/v1/metrics/tokens/by-model`: tokens and API-rate equivalent per model (G10). */
+  | 'by-model'
+  /** `GET /api/v1/sessions/breakdown`: working and waiting sessions per project and agent (G11). */
+  | 'sessions-breakdown'
+  /** `GET /api/v1/inbox/response-times/histogram`: the answer-time distribution (G12). */
+  | 'response-histogram'
+  /** `GET /api/v1/operator/git-activity`: commits and changed lines per repository and language (G13). */
+  | 'git-activity';
 
 /** One read of the summary's data. */
 export type Feed<T> =
@@ -140,6 +148,42 @@ export interface OperatorAttention {
 export interface PoliciesCodified {
   count: number;
   by_destination: { behavior_file: number; spec: number; knowledge_base: number };
+}
+
+/** G10, `GET /api/v1/metrics/tokens/by-model?from=&to=`: each model's tokens over the window and now. */
+export interface ModelUsage {
+  model: string;
+  provider: string;
+  /** How its tokens were paid for: a subscription's quota, or API billing. */
+  billing: 'subscription' | 'api';
+  tokens_per_sec_now: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  /** What the window's tokens would have cost at the provider's API prices (USD); `null` unknown. */
+  api_rate_equivalent_usd: number | null;
+}
+
+/** G11, `GET /api/v1/sessions/breakdown?group_by=project,agent`: sessions now, per project and agent. */
+export interface SessionsBreakdown {
+  groups: Array<{ project: string; agent: string; working: number; waiting: number }>;
+}
+
+/** G12, `GET /api/v1/inbox/response-times/histogram?window=`: answer times in the metric's buckets. */
+export interface ResponseHistogram {
+  window_seconds: number;
+  /** Upper bounds in seconds (the `ah_operator_response_seconds` buckets) and the answers at most that long, not cumulative. */
+  buckets: Array<{ le: number | null; count: number }>;
+}
+
+/** G13, `GET /api/v1/operator/git-activity?from=&to=`: commits and changed lines per repository and language. */
+export interface GitActivity {
+  repositories: Array<{
+    repository: string;
+    commits: number;
+    by_language: Array<{ language: string; added: number; edited: number; removed: number }>;
+  }>;
 }
 
 /** Compact duration for the strip: 45s, 4m, 1h12, 3d. */
@@ -258,7 +302,7 @@ export interface BalanceSnapshot {
  */
 export interface RemedySummary {
   id: string;
-  kind: Factor | 'release';
+  kind: Factor | 'release' | 'away-activities';
   action: string;
   pool: string;
   /** One line, e.g. "Review 2 plans waiting on you" (the server renders it). */
@@ -493,6 +537,13 @@ export const GAP_NEEDS: Record<FleetGap, string> = {
     'Needs the attention store on your own daemon (active time by surface, input volume, reading estimate; G8).',
   'response-times':
     'The server does not record when requests are answered yet (GET /api/v1/inbox/response-times).',
+  'by-model':
+    'Needs the server to count tokens per model (GET /api/v1/metrics/tokens/by-model, G10).',
+  'sessions-breakdown':
+    'Needs the server to group sessions by project and agent (GET /api/v1/sessions/breakdown, G11).',
+  'response-histogram':
+    'Needs the server to keep the answer times as a distribution (GET /api/v1/inbox/response-times/histogram, G12).',
+  'git-activity': 'Needs the git activity collector (GET /api/v1/operator/git-activity, G13).',
   policies:
     'Needs the server to count the policies codified from operator interviews (GET /api/v1/operator/policies/codified, G9).',
 };

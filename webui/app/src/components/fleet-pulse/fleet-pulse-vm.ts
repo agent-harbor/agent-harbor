@@ -59,9 +59,13 @@ import {
   type Factor,
   type Feed,
   type FleetGap,
+  type GitActivity,
+  type ModelUsage,
   type OperatorAttention,
   type OperatorHistory,
   type PoliciesCodified,
+  type ResponseHistogram,
+  type SessionsBreakdown,
   type RemedySummary,
   type ResponseTimes,
   type SummaryRange,
@@ -226,8 +230,31 @@ export interface FleetPulseVM {
   /** Local midnight today (the "today" of the operator's numbers). */
   todayStart: Accessor<number>;
   close(): void;
+  /** The open factor drill-down (the `capacity` node's child), else `overview`. */
   view: Accessor<DialogView>;
+  /** Opens a factor's drill-down under Capacity (`overview` collapses everything). */
   select(view: DialogView): void;
+  /**
+   * The open path of the dialog's tree of details (Fleet-Summary.md § The
+   * dialog → The tree of details): one open node per level, e.g.
+   * `['commits', 'repo:agent-harbor']`.
+   */
+  path: Accessor<string[]>;
+  /** Opens node `id` at `level` (closing what was open below), or closes it if it is open. */
+  toggleNode(level: number, id: string): void;
+  /** Closes the node open at `level` and everything below it. */
+  closeNode(level: number): void;
+  collapseAll(): void;
+  /** Opens a whole path (a deep link: `agent-harbor://fleet/<path>`). */
+  openPath(path: readonly string[]): void;
+  /** Tokens per model over the activity span (G10). */
+  tokensByModel: Accessor<Feed<ModelUsage[]>>;
+  /** Sessions per project and agent now (G11). */
+  sessionsBreakdown: Accessor<Feed<SessionsBreakdown>>;
+  /** The answer-time distribution over the activity span (G12). */
+  responseHistogram: Accessor<Feed<ResponseHistogram>>;
+  /** Git activity over the activity span (G13). */
+  gitActivity: Accessor<Feed<GitActivity>>;
   range: Accessor<SummaryRange>;
   setRange(range: SummaryRange): void;
   history: Accessor<Feed<BalanceHistory>>;
@@ -251,6 +278,20 @@ const FACTOR_WORD: Record<string, string> = {
   backlog: 'Backlog',
 };
 
+/**
+ * The tree path of a deep link, `agent-harbor://fleet/<path>` (the tray's
+ * links into the dialog): `burn`, `commits/repo:agent-harbor`,
+ * `capacity/factor:compute`; each segment URL-encoded.
+ */
+export function parseFleetPath(link: string): string[] {
+  const m = /^(?:agent-harbor:\/\/)?fleet\/?(.*)$/.exec(link.trim());
+  if (!m || !m[1]) return [];
+  return m[1]
+    .split('/')
+    .filter(Boolean)
+    .map(segment => decodeURIComponent(segment));
+}
+
 export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const now = services.now ?? (() => Date.now());
   const buffer = new ActivityBuffer();
@@ -268,13 +309,26 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const [executorCount, setExecutorCount] =
     createSignal<Feed<{ available: number; total: number }>>(LOADING);
   const [isOpen, setOpen] = createSignal(false);
-  const [view, setView] = createSignal<DialogView>('overview');
+  const [path, setPath] = createSignal<string[]>([]);
+  const view = createMemo<DialogView>(() => {
+    const p = path();
+    return p[0] === 'capacity' && p[1]?.startsWith('factor:')
+      ? (p[1].slice('factor:'.length) as Factor)
+      : 'overview';
+  });
+  const [tokensByModel, setTokensByModel] = createSignal<Feed<ModelUsage[]>>(LOADING);
+  const [breakdown, setBreakdown] = createSignal<Feed<SessionsBreakdown>>(LOADING);
+  const [histogram, setHistogram] = createSignal<Feed<ResponseHistogram>>(LOADING);
+  const [git, setGit] = createSignal<Feed<GitActivity>>(LOADING);
   const [range, setRangeSignal] = createSignal<SummaryRange>('24h');
   const [history, setHistory] = createSignal<Feed<BalanceHistory>>(LOADING);
   const [executorHistory, setExecutorHistory] = createSignal<Feed<ExecutorCpuSeries[]>>(LOADING);
   const [accountHistory, setAccountHistory] = createSignal<Feed<AccountUsageSeries[]>>(LOADING);
   const [operatorHistory, setOperatorHistory] = createSignal<Feed<OperatorHistory>>(LOADING);
-  const [focus, setFocus] = createSignal<Indicator | null>(null);
+  const INDICATORS: readonly string[] = ['sessions', 'burn', 'cpu'];
+  const focus = createMemo<Indicator | null>(() =>
+    INDICATORS.includes(path()[0] ?? '') ? (path()[0] as Indicator) : null,
+  );
   const [indicatorRange, setIndicatorRangeSignal] = createSignal<IndicatorRange>('1h');
   const [dayActivity, setDayActivity] = createSignal<Feed<ActivitySample[]>>(LOADING);
   const [dayCpu, setDayCpu] = createSignal<Feed<CpuStat[]>>(LOADING);
@@ -300,6 +354,10 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     void services.operatorAttention(from, to).catch(fail).then(setSpanAttention);
     void services.operatorHistory(activitySpan()).catch(fail).then(setSpanResponses);
     void services.policiesCodified(from, to).catch(fail).then(setPoliciesSpan);
+    void services.tokensByModel(from, to).catch(fail).then(setTokensByModel);
+    void services.sessionsBreakdown().catch(fail).then(setBreakdown);
+    void services.responseHistogram(activitySpan()).catch(fail).then(setHistogram);
+    void services.gitActivity(from, to).catch(fail).then(setGit);
   };
   const todayStart = () => {
     const d = new Date(clock());
@@ -734,8 +792,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     open(next: DialogView = 'overview', at: Indicator | null = null) {
       batch(() => {
         setClock(now());
-        setView(next);
-        setFocus(at);
+        setPath(at ? [at] : next === 'overview' ? [] : ['capacity', `factor:${next}`]);
         setOpen(true);
       });
       readDay();
@@ -750,8 +807,26 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
       setOpen(false);
     },
     view,
+    path,
+    toggleNode(level, id) {
+      const p = path();
+      setPath(p[level] === id ? p.slice(0, level) : [...p.slice(0, level), id]);
+    },
+    closeNode(level) {
+      setPath(path().slice(0, level));
+    },
+    collapseAll() {
+      setPath([]);
+    },
+    openPath(next) {
+      setPath([...next]);
+    },
+    tokensByModel,
+    sessionsBreakdown: breakdown,
+    responseHistogram: histogram,
+    gitActivity: git,
     select(next) {
-      setView(next);
+      setPath(next === 'overview' ? [] : ['capacity', `factor:${next}`]);
     },
     range,
     setRange(next) {

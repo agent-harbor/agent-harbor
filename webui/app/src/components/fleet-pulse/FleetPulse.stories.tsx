@@ -54,6 +54,8 @@ function sidebar(
     open?: DialogView;
     /** The indicator in focus when the dialog opens (the tile that was clicked). */
     focus?: Indicator;
+    /** A path of the tree of details to open (a deep link). */
+    path?: string[];
     live?: boolean;
     cpu?: StandInCpu;
     noResponseTimes?: boolean;
@@ -72,7 +74,11 @@ function sidebar(
     }),
     { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
   );
-  if (options.open) onMount(() => vm.fleet?.open(options.open, options.focus ?? null));
+  if (options.open)
+    onMount(() => {
+      vm.fleet?.open(options.open, options.focus ?? null);
+      if (options.path) vm.fleet?.openPath(options.path);
+    });
   return (
     <StorybookProviders>
       <div
@@ -424,6 +430,26 @@ export const DialogSimulated: StoryObj<SimArgs> = {
  */
 export const DialogNearLimit: Story = {
   render: () => simSidebar('limit', 10, 288, {}),
+};
+
+/** The tree of details: Commits open, a repository open below it (`agent-harbor://fleet/commits/repo:agent-harbor`). */
+export const DialogTreeCommits: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', path: ['commits', 'repo:agent-harbor'] }),
+};
+
+/** The tree: Token burn's details (per model, the API-rate equivalent) in place of your numbers. */
+export const DialogTreeBurn: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', focus: 'burn' }),
+};
+
+/** The tree: Fleet CPU's machines, one machine open below its row. */
+export const DialogTreeCpuHost: Story = {
+  render: () => sidebar('above', { open: 'overview', path: ['cpu', 'host:build-01'] }),
+};
+
+/** The operator away all week: the away-hours remedy first, with its evidence. */
+export const DialogAwayHours: Story = {
+  render: () => simSidebar('away', 10, 288, {}),
 };
 
 /** The simulated busy fleet on a server of today: every gap's designed state, the indicators since the page opened. */

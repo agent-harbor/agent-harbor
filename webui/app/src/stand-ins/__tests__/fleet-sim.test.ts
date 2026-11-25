@@ -125,3 +125,18 @@ describe('near the practical limit', () => {
     dispose();
   });
 });
+
+describe('away activities', () => {
+  it('are offered first where the operator binds and capacity idles while they are away', async () => {
+    for (const scenario of ['away', 'limit'] as const) {
+      const services = createSimFleetPulseServices({ scenario, seed: 11 });
+      const r = await services.remedies();
+      if (r.state !== 'ready') throw new Error('remedies not ready');
+      expect(r.value[0]?.kind, scenario).toBe('away-activities');
+      expect(r.value[0]!.summary).toMatch(
+        /^Ask the manager to use the hours you're away: \d+ session-hours of capacity went unused/,
+      );
+      expect(r.value[0]!.action).toBe('away.ask_manager');
+    }
+  });
+});

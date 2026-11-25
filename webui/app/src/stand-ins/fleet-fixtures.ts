@@ -30,7 +30,8 @@ import type {
 
 import { createFleetSim, type FleetSim, type SimScenario } from './fleet-sim';
 import { simBalance, simHistory, simRemedies } from './fleet-sim-balance';
-import { attentionSteps, policiesCodified, responseSteps } from './fleet-sim-operator';
+import { attentionSteps, awayInputs, policiesCodified, responseSteps } from './fleet-sim-operator';
+import { gitActivity, modelUsage, responseHistogram, sessionsBreakdown } from './fleet-detail-data';
 
 export const FIXTURE_SEED = 11;
 export const FIXTURE_SCENARIOS = ['calm', 'busy', 'overloaded', 'away', 'limit', 'today'] as const;
@@ -168,7 +169,9 @@ function executorCpu(sim: FleetSim) {
 }
 
 /** G5: `GET /api/v1/fleet/remedies?status=offered`. */
-const remedies = (sim: FleetSim) => ({ items: simRemedies(simBalance(sim.state()), sim.state()) });
+const remedies = (sim: FleetSim, scenario: SimScenario) => ({
+  items: simRemedies(simBalance(sim.state()), sim.state(), awayInputs(sim, scenario)),
+});
 
 /** G6: `GET /api/v1/inbox/response-times?window=24h`. */
 const responseTimes = (sim: FleetSim) => sim.responseTimes();
@@ -250,6 +253,43 @@ function policies(sim: FleetSim, scenario: SimScenario) {
   return { from: iso(from), to: iso(to), ...policiesCodified(scenario, from, to) };
 }
 
+const WEEK = 7 * 86_400_000;
+const COMMITS: Record<SimScenario, number> = {
+  calm: 6,
+  busy: 18,
+  overloaded: 22,
+  away: 8,
+  limit: 16,
+};
+
+/** G10: `GET /api/v1/metrics/tokens/by-model?from=&to=` over the last 7 days. */
+function tokensByModel(sim: FleetSim) {
+  const h = sim.history();
+  const mean = h.length ? h.reduce((a, s) => a + s.tokensPerSec, 0) / h.length : 0;
+  return {
+    from: iso(sim.now() - WEEK),
+    to: iso(sim.now()),
+    models: modelUsage(mean, sim.frame().tokensPerSec, WEEK / 1000),
+  };
+}
+
+/** G11: `GET /api/v1/sessions/breakdown?group_by=project,agent`, now. */
+function breakdown(sim: FleetSim) {
+  const st = sim.state();
+  return { at: iso(sim.now()), ...sessionsBreakdown(st.working, st.waiting) };
+}
+
+/** G12: `GET /api/v1/inbox/response-times/histogram?window=7d`. */
+function histogram(sim: FleetSim, scenario: SimScenario) {
+  const count = responseSteps(sim, scenario, 168).reduce((a, s) => a + s.count, 0);
+  return responseHistogram(count, sim.responseTimes().median_seconds ?? 300, WEEK / 1000);
+}
+
+/** G13: `GET /api/v1/operator/git-activity?from=&to=` over the last 7 days. */
+function git(sim: FleetSim, scenario: SimScenario) {
+  return { from: iso(sim.now() - WEEK), to: iso(sim.now()), ...gitActivity(COMMITS[scenario], 7) };
+}
+
 /** The reads a server of today answers without a body, and their status. */
 export const TODAY_GAPS: Record<string, number> = {
   'GET /api/v1/metrics/tokens/history': 404,
@@ -263,6 +303,10 @@ export const TODAY_GAPS: Record<string, number> = {
   'GET /api/v1/inbox/response-times/history': 404,
   'GET /api/v1/operator/attention': 404,
   'GET /api/v1/operator/policies/codified': 404,
+  'GET /api/v1/metrics/tokens/by-model': 404,
+  'GET /api/v1/sessions/breakdown': 404,
+  'GET /api/v1/inbox/response-times/histogram': 404,
+  'GET /api/v1/operator/git-activity': 404,
 };
 
 /** Every fixture file: its path under specs/Fleet-Balance/fixtures and its body. */
@@ -284,7 +328,7 @@ export function fleetFixtures(): Map<string, unknown> {
       put('executors-summary', executorSummary(sim));
       if (today) continue;
       put('fleet-balance', balance(sim));
-      put('fleet-remedies', remedies(sim));
+      put('fleet-remedies', remedies(sim, simScenario));
       put('fleet-executors-cpu', executorCpu(sim));
       put('inbox-response-times', responseTimes(sim));
     }
@@ -300,6 +344,10 @@ export function fleetFixtures(): Map<string, unknown> {
     put('inbox-response-times-history', responseTimesHistory(sim, simScenario));
     put('operator-attention', attention(sim, simScenario));
     put('operator-policies-codified', policies(sim, simScenario));
+    put('metrics-tokens-by-model', tokensByModel(sim));
+    put('sessions-breakdown', breakdown(sim));
+    put('inbox-response-times-histogram', histogram(sim, simScenario));
+    put('operator-git-activity', git(sim, simScenario));
   }
   return out;
 }

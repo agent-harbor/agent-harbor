@@ -46,7 +46,17 @@ import {
   syntheticActivity,
   syntheticCpu,
 } from './fleet-sim-balance';
-import { attentionSteps, policiesCodified, responseSteps } from './fleet-sim-operator';
+import { attentionSteps, awayInputs, policiesCodified, responseSteps } from './fleet-sim-operator';
+import { gitActivity, modelUsage, responseHistogram, sessionsBreakdown } from './fleet-detail-data';
+
+/** Commits a day the simulated operator and their fleet make. */
+const COMMITS_PER_DAY: Record<SimScenario, number> = {
+  calm: 6,
+  busy: 18,
+  overloaded: 22,
+  away: 8,
+  limit: 16,
+};
 
 /**
  * `limit`: near the practical limit (Remedies.md): the operator is the
@@ -526,12 +536,13 @@ export function createSimFleetPulseServices(
     },
     balance: () => (today ? gap('balance') : ready(simBalance(sim.state()))),
     remedies: () =>
-      today ? gap('remedies') : ready(simRemedies(simBalance(sim.state()), sim.state())),
+      today
+        ? gap('remedies')
+        : ready(simRemedies(simBalance(sim.state()), sim.state(), awayInputs(sim, scenario))),
     balanceHistory: range =>
       today
         ? gap('balance-history')
         : ready(simHistory(scenario, range, sim.now(), sim.balanceSamples())),
-    executorHistory: () => gap('executor-history'),
     operatorHistory: range => {
       if (today) return gap('operator-history');
       const steps = responseSteps(
@@ -557,6 +568,48 @@ export function createSimFleetPulseServices(
         step_seconds: 3600,
         steps: attentionSteps(sim, scenario, Math.min(hours, 24 * 31)),
       });
+    },
+    tokensByModel: (from, to) => {
+      if (today) return gap('by-model');
+      const h = sim.history();
+      const mean = h.length ? h.reduce((a, s) => a + s.tokensPerSec, 0) / h.length : 0;
+      return ready(modelUsage(mean, sim.frame().tokensPerSec, (to - from) / 1000));
+    },
+    sessionsBreakdown: () => {
+      if (today) return gap('sessions-breakdown');
+      const st = sim.state();
+      return ready(sessionsBreakdown(st.working, st.waiting));
+    },
+    responseHistogram: range => {
+      if (today) return gap('response-histogram');
+      const hours = range === '1h' ? 1 : range === '24h' ? 24 : range === '7d' ? 168 : 720;
+      const steps = responseSteps(sim, scenario, hours);
+      const count = steps.reduce((a, s) => a + s.count, 0);
+      const median = sim.responseTimes().median_seconds ?? 300;
+      return ready(responseHistogram(count, median, hours * 3600));
+    },
+    gitActivity: (from, to) =>
+      today
+        ? gap('git-activity')
+        : ready(gitActivity(COMMITS_PER_DAY[scenario], (to - from) / 86_400_000)),
+    executorHistory: () => {
+      if (today) return gap('executor-history');
+      const samples = sim.executorSamples();
+      return ready(
+        sim.machines().map(m => ({
+          executor: m.name,
+          ownership: m.name.startsWith('rent-') ? ('managed' as const) : ('owned' as const),
+          cores: m.cores,
+          points: samples.map(s => {
+            const r = s.rows.find(x => x.executor === m.name)!;
+            return { t: s.t, v: r.busy_cores === null ? null : r.busy_cores / m.cores };
+          }),
+          sessions: samples.map(s => ({
+            t: s.t,
+            v: s.rows.find(x => x.executor === m.name)!.sessions,
+          })),
+        })),
+      );
     },
     policiesCodified: (from, to) =>
       today ? gap('policies') : ready(policiesCodified(scenario, from, to)),
