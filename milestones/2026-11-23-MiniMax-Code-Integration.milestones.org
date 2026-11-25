@@ -158,14 +158,14 @@
 
 ** M3: Credential Discovery and Adapter Plumbing
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: M2
    :END:
 
    Adapter-layer credential plumbing only; full =ah credentials= parity is M18.
 
 *** Deliverables
-    - [ ] Document the OAuth =auth.json= schema, refresh and rotation; where the API key persists; whether =group_id= is needed
+    - [X] Document the OAuth =auth.json= schema, refresh and rotation (from the 0.7.6 bundle: device-authorization login, the credential record, the two-phase refresh commit, rotation honoured client-side); where the API key persists (=config.yaml= =minimax_api.apiKey=, measured); whether =group_id= is needed (no: =mcode= takes none; =op_group_id= comes from the account's membership)
     - [X] =credential_paths()=, =get_user_api_key()= (=MCODE_PROVIDER_API_KEY=)
     - [X] =export_session()= / =import_session()= round-trip for the data dir (excluding logs, caches and the plugin cache)
 

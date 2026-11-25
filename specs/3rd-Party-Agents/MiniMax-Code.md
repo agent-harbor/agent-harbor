@@ -322,13 +322,53 @@ _(source: `packages/oauth-core/src/namespace.ts`, `credential-store/`)_
    with `auth-state.json` and `auth.lock` beside it. Legacy:
    `<data-dir>/auth/credentials.enc` (encrypted). The credential key is named
    `com.minimax.mcode.oauth.<buildEnv>.<region>`. This draws the account's
-   Token Plan / M Plan credits. Refresh/rotation semantics: _(measure in M3)_.
+   Token Plan / M Plan credits. Read from the 0.7.6 bundle (M3;
+   `chunks/chunk-DVBHXMMY.js`, the OAuth core), not yet observed against a
+   live account:
+   - **Login** is the OAuth 2.0 device authorization grant with PKCE against
+     the region's account host (`account.minimax.io` for `MAVIS_REGION=en`,
+     `account.minimax.cn` otherwise; § Measured behaviour), client
+     `mcode-public`, scope `agent.default`, audience `agent-backend`.
+   - **`auth.json`** is `{ "schemaVersion": 1, "records": { "<service>\0<account>":
+     <credential> } }`, written `0600`. A credential is `{ schemaVersion: 1,
+     accessToken, refreshToken, tokenType: "Bearer", clientId: "mcode-public",
+     scopes: ["agent.default"], audience: "agent-backend", expiresAtMs,
+     generation, loginEpoch, subject?, accountId? }`; one that does not
+     match the client, audience or token type is refused.
+   - **`auth-state.json`** holds the login state machine (`anonymous`,
+     `authorizing`, `authenticated`, `refreshing`, `expired`,
+     `logging_out`), its `generation`, the store kind (`file`), `buildEnv`
+     and `region`; a state for another `buildEnv`/`region` is refused.
+     `auth.lock` serializes writers. A refresh is committed in two phases
+     (a pending `refresh` in the state, then the credential), so a run that
+     dies mid-refresh is recovered on the next start (`AUTH_REFRESH_COMMIT_PENDING`
+     until it is).
+   - **Refresh** happens on demand: when a caller needs more validity than
+     the access token has left, or after a 401. It posts
+     `grant_type=refresh_token` with the client, scope and audience. A
+     refresh token in the response **replaces** the stored one (the client
+     honours rotation; whether the server rotates is unmeasured); without
+     one the old one is kept. Each refresh increments `generation`; a new
+     login also changes `loginEpoch`. An `invalid_grant` answer clears the
+     login (`AUTH_REQUIRED`: sign in again).
+   - **Logout** revokes the refresh token at the revocation endpoint
+     (`token_type_hint=refresh_token`).
+   So two homes holding copies of one login race: the first to refresh may
+   invalidate the other's refresh token if the server rotates (M18 measures
+   it with a live account).
 2. **MiniMax API key** (Token Plan key): `mcode provider set-minimax-key
 [--api-key-env NAME]` reads `MCODE_PROVIDER_API_KEY` by default;
-   `config.yaml` `minimaxModelSource: minimax_api_key` selects it. Where the
-   key is persisted (in `config.yaml` or the auth store) is _(measure in M3)_.
-   AH's existing `KeyPlan::Minimax` account (key + `group_id`) is the natural
-   source; whether `mcode` needs the `group_id` is _(measure in M3)_.
+   `config.yaml` `minimaxModelSource: minimax_api_key` selects it. The key
+   persists **in `config.yaml`, in plain text, as `minimax_api.apiKey`**
+   (measured 2026-11-25: a hand-written `minimax_api: { apiKey: … }` with
+   that source makes `mcode provider list` report the "MiniMax API Key"
+   provider active with the key present; the bundle's diagnostics read
+   `config.minimax_api.apiKey`). AH's existing `KeyPlan::Minimax` account
+   (key + `group_id`) is the natural source. **`mcode` does not need the
+   `group_id`**: nothing takes one from the user, and the only group id it
+   uses (`op_group_id`) comes from the account's Token Plan membership
+   response, on the OAuth path, for quota display. The `group_id` companion
+   stays Agent Harbor's, for the remains collector.
 3. **BYOK custom providers**: `config.yaml` `custom_provider` entries
    (`mcode provider add --name --base-url --api-format
 anthropic-messages|openai-completions|openai-responses|google-generative-ai
@@ -339,7 +379,7 @@ anthropic-messages|openai-completions|openai-responses|google-generative-ai
 kind: rotating-oauth # MiniMax account login; static-key for the Token Plan key path
 native_paths: ['~/.minimax/auth/<env>/<region>/<client-id>/auth.json', '~/.minimax/config.yaml']
 auth_modes: ['oauth_subscription', 'api_key', 'byok']
-rotation: unknown
+rotation: unknown # the client replaces a rotated refresh token; whether the server rotates is unmeasured (M18)
 reuse_detection: unknown
 headless_token: MCODE_PROVIDER_API_KEY # API-key path only; OAuth has no env equivalent
 token_lifetime: null
