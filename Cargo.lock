@@ -965,6 +965,7 @@ dependencies = [
  "exec-image-compat",
  "flate2",
  "fs2",
+ "fsevent-sys 4.1.0",
  "futures",
  "hex",
  "inotify",
