@@ -39,7 +39,11 @@ dark theme is tinted (navy, purple, blue-grey, teal).
 | `dusk`        | Dusk        | dark  | GitHub "Dark Dimmed" (Primer)    | MIT        | <https://github.com/primer/primitives>                                    |
 
 - **THM-2 Names.** A theme has a generic name of its own; the menus name its
-  inspiration in brackets ("Fjord (Nord-inspired)"). The schemes' names are
+  inspiration in brackets by the colour scheme alone, never a company or
+  product ("Fjord (Nord-inspired)", "Daylight (Primer-inspired)", "Graphite
+  (Dark Modern-inspired)"; the operator, 2026-11-25: "No company names").
+  Companies and products are named only in THM-1's source and licence
+  columns and the licence notes beside each theme's tokens. The schemes' names are
   their authors'; only their palettes (MIT, Apache-2.0 for Charcoal) are borrowed, and adjusted where
   the contrast rules (THM-6) need it, so no theme claims to be the original.
 - **THM-3 Character.** Nocturne: Dracula's purple-grey background and pastel
@@ -50,27 +54,27 @@ dark theme is tinted (navy, purple, blue-grey, teal).
   and its accents, lightened (dark) or darkened (light) where a word needs
   4.5:1, and in Solar Light green and red pulled apart from yellow and orange
   so that the statuses stay distinct (Solar Dark's success a clear green,
-  away from the yellow of waiting). Daylight: GitHub as Primer draws it —
+  away from the yellow of waiting). Daylight: Primer's light scheme —
   the white canvas with the top bar and the status bar on the subtle canvas
   (`#f6f8fa`), white boxes on Primer's `#d1d9e0` borders (the column
   dividers too), Primer's accent blue for links, focus and selection, and
-  GitHub's green for the one main action of a surface (`--action-primary`,
+  Primer's green for the one main action of a surface (`--action-primary`,
   `.btn-primary`: Go, Approve, Send, and a custom feedback form's submit);
   its foreground and functional colours (accent, success, attention,
-  severe, danger, done), and GitHub's syntax colours (red keywords, purple
+  severe, danger, done), and Primer's syntax colours (red keywords, purple
   functions, navy strings, blue constants). It must not read as Figma Clean.
-  Graphite: Visual Studio Code's default dark — neutral greys with no hue
+  Graphite: the Dark Modern scheme — neutral greys with no hue
   (`#181818` side bars and page, `#1f1f1f` editor and section, `#313131`
   inputs), its `#cccccc` text, its link blue as the brand and its blue
   button (`#0078d4`, white text) as `--action-primary`, its syntax hues
   (yellow functions, salmon strings, light-blue variables, pink keywords).
-  Charcoal: the JetBrains New UI dark — `#1e1f22` page and editor, `#2b2d30`
+  Charcoal: the New UI Dark scheme — `#1e1f22` page and editor, `#2b2d30`
   tool windows (section and chrome), `#dfe1e5` text, its blue button
   (`#2e6ce6`) as `--action-primary`, a lighter blue as the link brand, its
-  syntax hues (orange keywords, purple constants). Dusk: GitHub's Dark
+  syntax hues (orange keywords, purple constants). Dusk: Primer's Dark
   Dimmed — the soft grey canvas (`#22272e`, `#2d333b` overlays, `#1c2128`
   inset and page), `#adbac7` text, Primer's dimmed accent blue for links,
-  GitHub's green for the main action (as Daylight), and Primer's
+  Primer's green for the main action (as Daylight), and Primer's
   functional colours lightened where a word needs 4.5:1.
 - **THM-3a Statuses and the brand.** In every theme each status colour is
   apart from every other and from the brand (THM-6): running is never the
@@ -138,7 +142,7 @@ dark theme is tinted (navy, purple, blue-grey, teal).
   resolved in the theme (`tokens`, mapped from the WebUI's tokens by
   `FEEDBACK_KIT_TOKENS` in `webui/shared/src/lib/feedback-postmessage.ts`;
   the form's main button is `--ah-action*`, the theme's `--action-primary*`,
-  so Daylight's submit is GitHub green like its Go and Approve); the kit sets
+  so Daylight's submit is Primer green like its Go and Approve); the kit sets
   them on its root ([Agent-Feedback.md](../Agent-Feedback.md)).
   The lightbox draws dark in every theme from the theme's `--overlay-*`
   tokens (its accent the theme's). Not themed, on purpose: the Agent

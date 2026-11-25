@@ -598,7 +598,6 @@ export function createHomePageVM(
     sidebar,
     error: () => actionError() ?? conversationError(),
     notice,
-    mocked: services.mocked,
     /** The deployment's note, shown above the chat. */
     deploymentNote: services.notice,
     /** The app menu, as the task page's top bar has it. */

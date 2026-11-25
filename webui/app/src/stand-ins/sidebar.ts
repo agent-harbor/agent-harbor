@@ -218,7 +218,6 @@ export interface StandInSidebarOptions {
     params: Record<string, string>,
   ) => Promise<ListReadResult<ChatHistorySessionItemDto>>;
   pollMs?: number;
-  mocked?: () => string[];
   /** The page URL's `?q=` (a test's signal); absent: none. */
   urlQuery?: SidebarUrlQuery;
   /** The session cards' reads and actions; default: `createStandInCardServices()`. */
@@ -306,7 +305,6 @@ export function createStandInWorkspaceSidebarServices(
       ? { inboxPriority: (id: string) => options.inboxPriorities![id] }
       : {}),
     ...(options.now ? { now: options.now } : {}),
-    ...(options.mocked ? { mocked: options.mocked } : {}),
     ...(options.urlQuery ? { urlQuery: options.urlQuery } : {}),
   };
 }
