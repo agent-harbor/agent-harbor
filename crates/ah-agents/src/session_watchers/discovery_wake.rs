@@ -80,7 +80,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use ah_core::task_manager_wire::TaskManagerMessage;
 use tracing::{debug, warn};
+
+use super::native_watch_hub::{NativeFilesChanged, NativeWatchSubscription};
 
 /// The most distinct changed paths held between two drains. Past it the
 /// paths are dropped and a full pass is asked for instead, as for a kernel
@@ -1342,6 +1345,34 @@ pub(crate) struct DiscoveryWake {
     side_dirs: Vec<PathBuf>,
     /// Why discovery runs on its timer, once it does.
     fallback: Option<String>,
+    /// The daemon's native-watch hub, while it watches for this discovery
+    /// in place of its own watcher (`specs/AHR-Event-Fusion.md`
+    /// § "Discovery wakeups through the daemon").
+    daemon: Option<DaemonLink>,
+}
+
+/// A subscription to the daemon's native-watch hub: its connection's reader
+/// notes each nudge as this discovery's own watcher would, and its writer
+/// sends updates of the subscription.
+struct DaemonLink {
+    /// Set by the reader when the connection ends (closed, refused, or a
+    /// frame it cannot read): the discovery watches for itself again.
+    lost: Arc<std::sync::atomic::AtomicBool>,
+    updates: tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    /// The learned names last sent, so an update is sent only for new ones.
+    sent_learned: usize,
+    /// The session the subscription names.
+    session_id: String,
+    reader: tokio::task::JoinHandle<()>,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DaemonLink {
+    fn drop(&mut self) {
+        // Closing the connection ends the subscription.
+        self.reader.abort();
+        self.writer.abort();
+    }
 }
 
 impl std::fmt::Debug for DiscoveryWake {
@@ -1374,6 +1405,7 @@ impl DiscoveryWake {
             learned: HashMap::new(),
             side_dirs: side_dirs.to_vec(),
             fallback: None,
+            daemon: None,
         };
         wake.shared.set_interest(wake.interest(&[]));
         match force_polling {
@@ -1394,9 +1426,142 @@ impl DiscoveryWake {
         self.fallback.is_some()
     }
 
-    /// Whether `path` is watched now.
+    /// Whether `path` is watched now (by the daemon, a path this discovery
+    /// asked it for).
     pub(crate) fn watches(&self, path: &Path) -> bool {
         self.watched.contains_key(path)
+            || (self.daemon_watching()
+                && (self.side_dirs.iter().any(|dir| dir == path)
+                    || self.roots.iter().any(|root| root.path == path)))
+    }
+
+    /// Whether the daemon's hub watches for this discovery now.
+    pub(crate) fn daemon_watching(&self) -> bool {
+        self.daemon.as_ref().is_some_and(|link| !link.lost.load(Ordering::Relaxed))
+    }
+
+    /// The subscription this discovery's watch amounts to.
+    fn subscription(&self, session_id: &str) -> NativeWatchSubscription {
+        let roots = self
+            .roots
+            .iter()
+            .map(|root| DiscoveryRoot {
+                path: root.path.clone(),
+                only: root.only.as_ref().map(|names| {
+                    names
+                        .iter()
+                        .chain(self.learned.get(&root.path).into_iter().flatten())
+                        .cloned()
+                        .collect()
+                }),
+            })
+            .collect();
+        NativeWatchSubscription {
+            session_id: session_id.to_owned(),
+            roots,
+            side_dirs: self.side_dirs.clone(),
+        }
+    }
+
+    fn learned_count(&self) -> usize {
+        self.learned.values().map(Vec::len).sum()
+    }
+
+    /// Ask the daemon's native-watch hub, at the task-manager socket
+    /// `socket`, to watch for this discovery. On success its own watcher is
+    /// released: the hub's watches are in place when it accepts, so a pass
+    /// run after this sees what came before and the hub reports what comes
+    /// after. `Err` (no daemon, one that predates the protocol or cannot
+    /// watch, a slow answer) leaves this discovery watching for itself.
+    pub(crate) async fn subscribe_to_daemon(
+        &mut self,
+        socket: &Path,
+        session_id: &str,
+    ) -> Result<(), String> {
+        const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+        if self.daemon_watching() || self.polling() {
+            return Ok(());
+        }
+        let mut stream = tokio::time::timeout(ANSWER_WITHIN, ah_ipc::connect(socket))
+            .await
+            .map_err(|_| "connecting to the daemon timed out".to_owned())?
+            .map_err(|error| format!("cannot connect to the daemon: {error}"))?;
+        TaskManagerMessage::RegisterNativeWatchSubscriber(self.subscription(session_id).to_wire())
+            .write_to(&mut stream)
+            .await
+            .map_err(|error| format!("cannot subscribe: {error}"))?;
+        let answer =
+            tokio::time::timeout(ANSWER_WITHIN, TaskManagerMessage::read_from(&mut stream))
+                .await
+                .map_err(|_| "the daemon did not answer the subscription".to_owned())?
+                .map_err(|error| format!("the daemon dropped the subscription: {error}"))?;
+        match answer {
+            TaskManagerMessage::NativeWatchVerdict(verdict) if verdict.accepted == 1 => {}
+            TaskManagerMessage::NativeWatchVerdict(verdict) => {
+                return Err(format!(
+                    "the daemon refused: {}",
+                    String::from_utf8_lossy(&verdict.reason)
+                ));
+            }
+            _ => return Err("the daemon answered with another frame".to_owned()),
+        }
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shared = Arc::clone(&self.shared);
+        let reader_lost = Arc::clone(&lost);
+        let reader = tokio::spawn(async move {
+            loop {
+                match TaskManagerMessage::read_from(&mut reader).await {
+                    Ok(TaskManagerMessage::NativeFilesChanged(payload)) => {
+                        match NativeFilesChanged::from_wire(&payload) {
+                            Ok(nudge) => {
+                                shared.received(1);
+                                if nudge.rescan {
+                                    shared.note_rescan();
+                                }
+                                for (path, kind) in nudge.paths {
+                                    shared.note(path, kind);
+                                }
+                            }
+                            Err(reason) => {
+                                debug!(%reason, "recorder session watcher: unreadable nudge");
+                                break;
+                            }
+                        }
+                    }
+                    Ok(TaskManagerMessage::NativeWatchVerdict(verdict))
+                        if verdict.accepted == 1 => {}
+                    // A refusal, a frame of another protocol, or the end.
+                    _ => break,
+                }
+            }
+            reader_lost.store(true, Ordering::Relaxed);
+            // What changed while the connection went down is not known:
+            // the next pass is a full one, under this discovery's own watch.
+            shared.note_rescan();
+        });
+        let (updates, mut outbound) = tokio::sync::mpsc::unbounded_channel::<TaskManagerMessage>();
+        let writer = tokio::spawn(async move {
+            while let Some(frame) = outbound.recv().await {
+                if frame.write_to(&mut writer).await.is_err() {
+                    return;
+                }
+            }
+        });
+        debug!(socket = %socket.display(),
+            "recorder session watcher: the daemon watches native session roots for this recording");
+        // The hub watches now: this discovery's own watches are released.
+        self.backend = None;
+        self.watched.clear();
+        self.daemon = Some(DaemonLink {
+            lost,
+            updates,
+            sent_learned: self.learned_count(),
+            session_id: session_id.to_owned(),
+            reader,
+            writer,
+        });
+        Ok(())
     }
 
     /// The paths watched now, and how (for tests and logs).
@@ -1590,6 +1755,39 @@ impl DiscoveryWake {
         if self.polling() {
             return false;
         }
+        if self.daemon_watching() {
+            // The hub watches; a learned project directory is sent to it,
+            // and the interest stays this discovery's own.
+            let learned = self.learned_count();
+            if let Some((sent, session_id)) =
+                self.daemon.as_ref().map(|link| (link.sent_learned, link.session_id.clone()))
+            {
+                if learned != sent {
+                    let update = TaskManagerMessage::RegisterNativeWatchSubscriber(
+                        self.subscription(&session_id).to_wire(),
+                    );
+                    if let Some(link) = self.daemon.as_mut() {
+                        let _ = link.updates.send(update);
+                        link.sent_learned = learned;
+                    }
+                }
+            }
+            self.shared.set_interest(self.interest(&[]));
+            return false;
+        }
+        if self.daemon.is_some() {
+            // The daemon's connection ended: watch for ourselves again, from
+            // a full pass (the reader asked for it).
+            warn!("recorder session watcher: lost the daemon's native watch; watching for itself");
+            self.daemon = None;
+            match backend::Backend::new(&self.shared) {
+                Ok(backend) => self.backend = Some(backend),
+                Err(error) => {
+                    self.fall_back(format!("cannot create a file-system watcher: {error}"));
+                    return false;
+                }
+            }
+        }
         let failed = self.shared.lock().failed.clone();
         if let Some(reason) = failed {
             self.fall_back(format!("the file-system watcher failed: {reason}"));
@@ -1702,6 +1900,16 @@ impl DiscoveryWake {
             }
             if let Some(backend) = self.backend.as_mut() {
                 let _ = tokio::time::timeout(timeout, backend.next()).await;
+            } else if self.daemon.is_some() {
+                // The daemon link's reader notes nudges from its own task.
+                let shared = Arc::clone(&self.shared);
+                let notified = shared.wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if shared.ready() {
+                    return;
+                }
+                let _ = tokio::time::timeout(timeout, notified).await;
             } else {
                 tokio::time::sleep(timeout).await;
             }

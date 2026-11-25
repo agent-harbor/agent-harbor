@@ -654,11 +654,11 @@ platform's notification service carries each change once per host, not once
 per recorder; a recorder whose daemon cannot be reached keeps the narrow
 watch below (or its low-rate rescan) as the fallback. A recorder's watching
 cost MUST be proportional to its own session's changes, not to every
-session's. **Status:** being implemented, in two commits: the daemon
-publishes per-session nudges ([§ Discovery wakeups through the
-daemon](#discovery-wakeups-through-the-daemon)), then the recorder subscribes.
-The design below is the stopgap that meets the requirement above it on its
-own and stays as the daemon design's fallback.
+session's. **Status:** implemented ([§ Discovery wakeups through the
+daemon](#discovery-wakeups-through-the-daemon)): a recording whose daemon
+serves it subscribes to the daemon's hub. The design below is the stopgap
+that meets the requirement above it on its own, and is what a recording does
+whenever the daemon cannot watch for it.
 
 Design (serves the requirements above):
 
