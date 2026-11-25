@@ -150,6 +150,7 @@
       status: pending
 
 *** Deviations
+    - *BPP-M2u is a condition of REL-M3 only if the Windows signing certificate exists when 0.7.0 is cut* (MSI5 (a), approved by Zahary Karadjov, 2026-11-25, =bpp-answers-2026-11-25.md= Part 4). BPP-M2u ([[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]]: the MSI-only installer, signed inside the build, updated from channel 3) is a prerequisite of the first signed Windows publication on channel 3. Without the certificate nothing Windows is published there, and REL-M3 does not wait for it; with the certificate at the cut, REL-M3 also requires BPP-M2u to be =completed=, so the first public Windows installs can update themselves.
     - *An arm64 Windows installer is published only from a real arm64 build.* Until the arm64 row above is ticked, the publish job leaves the arm64 MSI out (no =--include-arm64=) and the PowerShell installer stops on arm64 with "no arm64 build is published yet" (IS-M11, WQ5 as amended by the operator on 2026-11-21). If the release is cut before that, it ships Windows x64 only, and the release notes say so.
 
 ** REL-M4: The fleet's macOS app is signed and installed in full

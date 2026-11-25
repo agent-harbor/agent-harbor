@@ -295,17 +295,8 @@ pkg:
 
 # Windows configuration
 #
-# Code signing — two modes:
-#
-#   Local dev:  `just user-setup` generates a self-signed Authenticode cert
-#               and writes WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD to
-#               ~/.config/agent-harbor-dev/env. electron-builder reads these
-#               natively — no custom hook needed.
-#
-#   Production: CI passes a custom sign hook via CLI override:
-#               --config.win.signtoolOptions.sign=build-resources/customSign.cjs
-#               This hook uses signtool.exe + Azure Artifact Signing dlib.
-#               See docs/contributors/how-to-set-up-production-code-signing.md.
+# Code signing happens inside electron-builder, through the hook below, for
+# every Windows target it builds (specs/Packaging.md § "Code Signing").
 #
 win:
   # No `arch` here: the recipe's --x64 / --arm64 flag decides. electron-builder
@@ -321,20 +312,44 @@ win:
     - target: nsis
     - target: msi
   icon: assets/icon.ico
-  # Code signing is intentionally NOT configured here. Setting
-  # `win.signtoolOptions.sign` to a custom hook makes electron-builder use
-  # ONLY that hook and bypass the native WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD
-  # path — which would silently leave local dev builds unsigned (the hook
-  # no-ops without Azure credentials).
+  # Code signing, inside the build (decision MSI4 (a) of
+  # bpp-msi-only-question.md, Zahary Karadjov, 2026-11-25). electron-builder
+  # calls the hook for each file at the point where that file is final:
+  # every .exe, .dll and .node it copies into the package (extraResources
+  # are signed as they are copied), the app executable after its resources
+  # are edited, elevate.exe, the NSIS uninstaller, and the NSIS installer and
+  # the MSI. So every binary inside the installers is signed before it is
+  # packed, and latest.yml and the .blockmap, which NsisTarget writes after
+  # signing the installer, hash the signed bytes
+  # (issues/2026-11-25-the-windows-release-signs-its-installers-after-electron-builder-packs-them-so-every-binary-inside-is-unsigned.org).
   #
-  #   Local dev:  electron-builder reads WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD
-  #               natively (self-signed cert from `just user-setup`).
-  #   CI:         the release workflow adds the Azure Artifact Signing hook
-  #               via a CLI override —
-  #                 --config.win.signtoolOptions.sign=build-resources/customSign.cjs
-  #               (`.cjs` because electron-app/package.json is `type: module`,
-  #               and the hook is CommonJS). See
-  #               docs/contributors/how-to-set-up-production-code-signing.md.
+  # The hook runs scripts/sign-windows-local.sh --sign-file, which signs with
+  # Azure Artifact Signing when AZURE_CODE_SIGNING_ENDPOINT is set (the
+  # release jobs) and with the development certificate of `just user-setup`
+  # when WIN_CSC_LINK is set (local builds and tests). With neither, files
+  # stay unsigned, unless AH_WINDOWS_SIGNING_REQUIRED=true (a release tag
+  # that must sign). Nothing signs after electron-builder. Pinned by
+  # tests/windows_signing_contract_test.py and tests/custom_sign_hook_test.cjs.
+  signtoolOptions:
+    sign: ./build-resources/customSign.cjs
+    # One SHA-256 signature per file. electron-builder calls the hook once
+    # per digest, and its default ["sha1", "sha256"] would sign each .exe
+    # twice and the MSI with SHA-1 only; the hook refuses any other digest.
+    signingHashAlgorithms:
+      - sha256
+    # The subject electron-updater requires of a downloaded installer (it is
+    # written to app-update.yml). electron-builder reads it from the
+    # certificate only when it has the certificate file, which it does not
+    # when signing goes through Azure; with no name the updater would check
+    # no publisher at all.
+    publisherName: Schelling Point Labs Inc
+  # electron-builder signs only .exe files unless told otherwise. The
+  # package also carries our DLLs (ah_sandbox_interpose_shim.dll), ONNX
+  # Runtime, Piper's DLLs and Electron's own, and every one of them is
+  # loaded by a signed process (specs/Packaging.md § "Code Signing").
+  signExts:
+    - .dll
+    - .node
   #
   # Bundle CLI binaries for ah webui subprocess, AgentHarborFS WinFSP host, and the
   # Windows sandbox interpose shim DLL (required for sandbox sessions per

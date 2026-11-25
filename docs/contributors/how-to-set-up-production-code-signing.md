@@ -500,8 +500,9 @@ certificates to be trusted.
 ```
  GitHub Actions Windows runner
 ┌───────────────────────────────────────────────────────────────────────────┐
-│ Build Rust CLI  →  Build Electron  →  Sign with azure/artifact-signing   │
-│                    (NSIS + MSI)       -action (Azure Artifact Signing)    │
+│ Build Rust CLI  →  electron-builder, signing each binary through        │
+│                    customSign.cjs (Azure Artifact Signing) as it packs    │
+│                    →  verify the installers and every binary inside them  │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -638,93 +639,31 @@ Actions):
 
 ## Step 8 — GitHub Actions Release Workflow
 
-```yaml
-# .github/workflows/release.yml (Windows job excerpt)
-build-windows:
-  runs-on: windows-latest
-  permissions:
-    id-token: write # Required for OIDC
-    contents: read
-  steps:
-    - uses: actions/checkout@v4
+The Windows jobs of `.github/workflows/release.yml` (`build-windows-x64`,
+`build-windows-arm64`) sign **inside electron-builder**. Nothing signs after
+the build, because a signature added to a binary after the installer was
+packed never reaches a user, and a re-signed installer no longer matches the
+update metadata electron-builder hashed (specs/Packaging.md § "Code Signing").
 
-    - name: Bootstrap Windows DIY environment
-      shell: pwsh
-      run: |
-        & powershell -NoProfile -ExecutionPolicy Bypass `
-          uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
-
-    - name: Install JS dependencies
-      shell: pwsh
-      run: |
-        dev-exec bash -euo pipefail -c 'yarn install --immutable'
-
-    - name: Build Rust CLI binaries
-      shell: pwsh
-      run: |
-        dev-exec bash -euo pipefail -c 'just build-cli-windows-x64'
-
-    - name: Sign Rust CLI binaries
-      uses: azure/artifact-signing-action@v1
-      with:
-        azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-        azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-        azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-        endpoint: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
-        signing-account-name: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
-        certificate-profile-name: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
-        files-folder: target\x86_64-pc-windows-msvc\release
-        files-folder-filter: exe
-        file-digest: SHA256
-        timestamp-rfc3161: http://timestamp.acs.microsoft.com
-        timestamp-digest: SHA256
-
-    - name: Build Electron app (NSIS + MSI)
-      shell: pwsh
-      run: |
-        dev-exec bash -euo pipefail -c 'just electron-build-webui'
-        dev-exec bash -euo pipefail -c 'cd electron-app && yarn build:dev'
-        dev-exec bash -euo pipefail -c 'cd electron-app && yarn electron-builder --win --x64'
-
-    - name: Sign Electron installers
-      uses: azure/artifact-signing-action@v1
-      with:
-        azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-        azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-        azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-        endpoint: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
-        signing-account-name: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
-        certificate-profile-name: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
-        files-folder: electron-app\release
-        files-folder-filter: exe,msi
-        files-folder-recurse: true
-        file-digest: SHA256
-        timestamp-rfc3161: http://timestamp.acs.microsoft.com
-        timestamp-digest: SHA256
-
-    - name: Verify signatures
-      shell: pwsh
-      run: |
-        Get-ChildItem -Path electron-app\release -Recurse -Include *.exe,*.msi |
-          ForEach-Object {
-            $sig = Get-AuthenticodeSignature $_.FullName
-            Write-Host "$($sig.Status): $($_.Name)"
-            if ($sig.Status -ne 'Valid') { exit 1 }
-          }
-
-    - name: Upload Windows artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: electron-windows-x64
-        path: |
-          electron-app/release/**/*.exe
-          electron-app/release/**/*.msi
-        retention-days: 7
-```
-
-> **Note:** We sign CLI binaries _before_ the electron-builder step so they
-> are already signed when bundled as extra resources. The second signing step
-> covers the Electron-generated installers and executables.
+1. "Decide Windows signing" (`scripts/windows-signing-gate.sh`) decides
+   whether the run signs (`sign`) and must sign (`required`).
+2. "Build Windows Electron installers" runs `just build-electron-windows-<arch>`
+   with the Azure secrets in its environment and
+   `AH_WINDOWS_SIGNING_REQUIRED` set from the gate. `electron-builder.yml`
+   wires `build-resources/customSign.cjs` as `win.signtoolOptions.sign`, so
+   electron-builder calls it for every `.exe`, `.dll` and `.node` it copies
+   into the package, the app executable, `elevate.exe`, the uninstaller and
+   the installers, each before it is packed or hashed. The hook runs
+   `scripts/sign-windows-local.sh --sign-file <file>`, which signs with
+   `signtool.exe` and the Azure dlib.
+3. "Check the update metadata covers the installers' bytes"
+   (`scripts/check-windows-update-metadata.py`) fails the job when
+   `SHA256SUMS`, `latest.yml` or a `.blockmap` beside the installers does not
+   describe their bytes.
+4. "Verify the installers and the binaries inside them are signed"
+   (`scripts/verify-windows-installer-signatures.ps1 -Contents`) requires a
+   Valid, timestamped signature on each installer and on every PE file each
+   one installs.
 
 ## Step 9 — Local Production Signing (Optional)
 
@@ -743,12 +682,12 @@ AZURE_CERT_PROFILE_NAME='agent-harbor-release'
 Then run:
 
 ```bash
-just sign-windows-local --nsis-only
+just sign-windows-local --msi-only
 ```
 
-The signing script detects `AZURE_CODE_SIGNING_ENDPOINT` and uses
-`signtool.exe` with the Azure.CodeSigning.Dlib to sign artifacts via the
-Artifact Signing service.
+electron-builder's signing hook calls the signing script for each file, and
+the script detects `AZURE_CODE_SIGNING_ENDPOINT` and uses `signtool.exe` with
+the Azure.CodeSigning.Dlib to sign it via the Artifact Signing service.
 
 ## Timestamping
 
@@ -756,8 +695,8 @@ Artifact Signing service.
 daily (3-day validity). Without a timestamp, the signature becomes invalid
 when the certificate expires.
 
-The `azure/artifact-signing-action` timestamps by default. For manual
-signing, use Microsoft's timestamp server:
+`scripts/sign-windows-local.sh` timestamps every signature with Microsoft's
+timestamp server:
 
 ```
 http://timestamp.acs.microsoft.com

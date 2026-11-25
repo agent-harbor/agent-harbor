@@ -6,26 +6,36 @@
 # sign-windows-local.sh - Local Windows Release Pipeline with Signing
 # =============================================================================
 #
-# Orchestrates the local release pipeline:
-#   build → sign → verify
+# The Windows signer, and the local release pipeline around it:
+#   build (signing inside electron-builder) → verify
 #
-# Two signing modes are supported:
+# Every Windows binary is signed INSIDE electron-builder, before it is
+# packed: electron-builder.yml wires build-resources/customSign.cjs as
+# win.signtoolOptions.sign, and the hook calls this script with
+# `--sign-file <path>` for each file electron-builder signs (every .exe, .dll
+# and .node in the package, the uninstaller, then the NSIS installer and the
+# MSI). Nothing signs after the build: a signature added then would reach no
+# installed binary and would leave latest.yml and the .blockmap hashing
+# unsigned bytes (specs/Packaging.md § "Code Signing"; decision MSI4 (a),
+# Zahary Karadjov, 2026-11-25).
 #
-#   1. Local dev (self-signed): electron-builder signs during build via
-#      WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD. Run `just user-setup` to
-#      generate the self-signed certificate.
+# Two signing modes, chosen from the environment:
 #
-#   2. Production (Azure Artifact Signing): signtool.exe post-signs the
-#      built artifacts using Azure Artifact Signing (managed HSM certs).
-#      Set AZURE_CODE_SIGNING_ENDPOINT, AZURE_CODE_SIGNING_NAME,
-#      AZURE_CERT_PROFILE_NAME, plus AZURE_TENANT_ID, AZURE_CLIENT_ID,
-#      AZURE_CLIENT_SECRET.
+#   1. Production (Azure Artifact Signing): signtool.exe with the Azure dlib
+#      (managed HSM certs). Set AZURE_CODE_SIGNING_ENDPOINT,
+#      AZURE_CODE_SIGNING_NAME, AZURE_CERT_PROFILE_NAME, plus
+#      AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET.
+#
+#   2. Local dev and tests (self-signed): the PFX in WIN_CSC_LINK with
+#      WIN_CSC_KEY_PASSWORD. Run `just user-setup` to generate it.
 #
 # Usage:
 #   ./scripts/sign-windows-local.sh [OPTIONS]
 #
 # Options:
-#   --skip-build    Skip building (use existing artifacts in electron-app/release)
+#   --sign-file F   Sign the one file F and exit (what customSign.cjs runs)
+#   --skip-build    Skip building: only verify the existing artifacts in
+#                   electron-app/release (they were signed when built)
 #   --nsis-only     Build only the NSIS installer (not MSI)
 #   --msi-only      Build only the MSI installer (not NSIS)
 #   --help          Show this help message
@@ -61,10 +71,15 @@ usage() {
   cat <<'EOF'
 Usage: sign-windows-local.sh [OPTIONS]
 
-Local Windows release pipeline: build → sign → verify
+Local Windows release pipeline: build (signed inside electron-builder) → verify
+
+electron-builder signs every binary before it packs it, through
+electron-app/build-resources/customSign.cjs, which runs this script with
+--sign-file for each file.
 
 Options:
-  --skip-build    Skip building (use existing artifacts)
+  --sign-file F   Sign the one file F and exit (what customSign.cjs runs)
+  --skip-build    Skip building: only verify the existing artifacts
   --nsis-only     Build only the NSIS installer
   --msi-only      Build only the MSI installer
   --help          Show this help message
@@ -77,8 +92,8 @@ Examples:
   # Full pipeline (NSIS + MSI), local signing
   ./scripts/sign-windows-local.sh
 
-  # NSIS only, skip build (sign existing artifacts)
-  ./scripts/sign-windows-local.sh --nsis-only --skip-build
+  # Verify the artifacts of an earlier build
+  ./scripts/sign-windows-local.sh --skip-build
 
   # Production signing with Azure Artifact Signing
   AZURE_CODE_SIGNING_ENDPOINT=https://eus.codesigning.azure.net ./scripts/sign-windows-local.sh
@@ -91,6 +106,7 @@ EOF
 # -----------------------------------------------------------------------------
 
 SKIP_BUILD=false
+SIGN_FILE=""
 BUILD_TARGET="all" # default: both NSIS + MSI
 
 # Auto-detect host architecture as default
@@ -102,6 +118,14 @@ esac
 
 while [[ $# -gt 0 ]]; do
   case $1 in
+  --sign-file)
+    if [[ $# -lt 2 || -z "$2" ]]; then
+      red "Error: --sign-file needs a path"
+      exit 1
+    fi
+    SIGN_FILE="$2"
+    shift 2
+    ;;
   --skip-build)
     SKIP_BUILD=true
     shift
@@ -240,7 +264,7 @@ step_build() {
     return 0
   fi
 
-  blue "Step 1/3: Building Windows Electron installer..."
+  blue "Step 1/2: Building and signing the Windows Electron installers..."
 
   cd "$PROJECT_ROOT"
   case "$BUILD_TARGET" in
@@ -285,56 +309,40 @@ detect_release_version_dir() {
 }
 
 # -----------------------------------------------------------------------------
-# Step 2: Sign (Azure Key Vault mode only — local mode signs during build)
+# Sign one file (what customSign.cjs runs, through --sign-file)
 # -----------------------------------------------------------------------------
 
-step_sign() {
-  detect_release_version_dir
+sign_one() {
+  local file="$1"
+  local win_path
+  win_path="$(cygpath -w "$file")"
 
   if [[ "$SIGNING_MODE" == "local" ]]; then
-    blue "Step 2/3: Signing extra resources with signtool (local cert)..."
-
-    # electron-builder signs the main exe and installer, but NOT extra resources
-    # (the bundled Rust CLI binaries). Sign them now.
-    local cli_dir="$RELEASE_VERSION_DIR/win-unpacked/resources/cli"
-    if [[ -d "$cli_dir" ]]; then
-      local pwsh
-      pwsh=$(command -v pwsh.exe 2>/dev/null || command -v powershell.exe)
-
-      while IFS= read -r -d '' file; do
-        echo "  Signing extra resource: $(basename "$file")" >&2
-        "$pwsh" -NoProfile -Command "
-          \$pfxPassword = ConvertTo-SecureString -String '${WIN_CSC_KEY_PASSWORD}' -Force -AsPlainText
-          \$cert = Get-PfxCertificate -FilePath '${WIN_CSC_LINK}' -Password \$pfxPassword
-          Set-AuthenticodeSignature -FilePath '$(cygpath -w "$file")' -Certificate \$cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
-        " >/dev/null
-      done < <(find "$cli_dir" -type f -name "*.exe" -print0 2>/dev/null)
-    fi
-
-    green "  Extra resources signed"
-    echo "" >&2
+    echo "  Signing (development certificate): $(basename "$file")" >&2
+    local pwsh
+    pwsh=$(command -v pwsh.exe 2>/dev/null || command -v powershell.exe)
+    # Throw when Set-AuthenticodeSignature signed nothing, so a failure fails
+    # the build instead of shipping the file unsigned. (A self-signed
+    # certificate outside the trusted roots reports UnknownError, which
+    # step_verify accepts in this mode.) The password
+    # is read from the inherited environment, not put on pwsh's command line,
+    # because this runs once for every file the build signs.
+    "$pwsh" -NoProfile -Command "
+      \$ErrorActionPreference = 'Stop'
+      \$pfxPassword = ConvertTo-SecureString -String \$env:WIN_CSC_KEY_PASSWORD -Force -AsPlainText
+      \$cert = Get-PfxCertificate -FilePath '${WIN_CSC_LINK}' -Password \$pfxPassword
+      \$sig = Set-AuthenticodeSignature -FilePath '${win_path}' -Certificate \$cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+      if (\$null -eq \$sig.SignerCertificate) { throw \"not signed: \$(\$sig.Status) \$(\$sig.StatusMessage)\" }
+    " >/dev/null
     return 0
   fi
 
-  blue "Step 2/3: Signing with Azure Artifact Signing..."
+  echo "  Signing (Azure Artifact Signing): $(basename "$file")" >&2
 
-  local files_to_sign=()
-
-  # Find all .exe and .msi files in the current version's release directory
-  while IFS= read -r -d '' file; do
-    files_to_sign+=("$file")
-  done < <(find "$RELEASE_VERSION_DIR" -type f \( -name "*.exe" -o -name "*.msi" \) -print0 2>/dev/null)
-
-  if [[ ${#files_to_sign[@]} -eq 0 ]]; then
-    red "Error: No .exe or .msi files found in $RELEASE_VERSION_DIR"
-    red "  Run without --skip-build to build first."
-    exit 1
-  fi
-
-  # Write temporary metadata.json for signtool dlib
-  local metadata_path
-  metadata_path="$(mktemp -t ah-signing-metadata-XXXXXX.json)"
-  cat >"$metadata_path" <<METADATA
+  # The metadata.json signtool's dlib reads, removed however this exits.
+  METADATA_PATH="$(mktemp -t ah-signing-metadata-XXXXXX.json)"
+  trap 'rm -f "${METADATA_PATH:-}"' EXIT
+  cat >"$METADATA_PATH" <<METADATA
 {
   "Endpoint": "${AZURE_CODE_SIGNING_ENDPOINT}",
   "CodeSigningAccountName": "${AZURE_CODE_SIGNING_NAME}",
@@ -342,22 +350,11 @@ step_sign() {
 }
 METADATA
 
-  local dlib_win
-  dlib_win="$(cygpath -w "$DLIB_PATH")"
-
-  for file in "${files_to_sign[@]}"; do
-    echo "  Signing: $(basename "$file")" >&2
-    signtool.exe sign /v /fd SHA256 \
-      /tr "http://timestamp.acs.microsoft.com" /td SHA256 \
-      /dlib "$dlib_win" \
-      /dmdf "$(cygpath -w "$metadata_path")" \
-      "$(cygpath -w "$file")"
-  done
-
-  rm -f "$metadata_path"
-
-  green "  All files signed"
-  echo "" >&2
+  signtool.exe sign /v /fd SHA256 \
+    /tr "http://timestamp.acs.microsoft.com" /td SHA256 \
+    /dlib "$(cygpath -w "$DLIB_PATH")" \
+    /dmdf "$(cygpath -w "$METADATA_PATH")" \
+    "$win_path"
 }
 
 # -----------------------------------------------------------------------------
@@ -365,20 +362,20 @@ METADATA
 # -----------------------------------------------------------------------------
 
 step_verify() {
-  blue "Step 3/3: Verifying signatures..."
+  blue "Step 2/2: Verifying signatures..."
   echo "" >&2
 
-  # Use the version dir detected in step_sign
+  detect_release_version_dir
   local files_to_verify=()
   local all_valid=true
 
   while IFS= read -r -d '' file; do
     files_to_verify+=("$file")
-  done < <(find "$RELEASE_VERSION_DIR" -type f \( -name "*.exe" -o -name "*.msi" \) -print0 2>/dev/null)
+  done < <(find "$RELEASE_VERSION_DIR" -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dll" -o -name "*.node" \) -print0 2>/dev/null)
 
   if [[ ${#files_to_verify[@]} -eq 0 ]]; then
-    yellow "No .exe or .msi files found to verify."
-    return 0
+    red "Error: no .exe, .msi, .dll or .node file to verify in $RELEASE_VERSION_DIR"
+    exit 1
   fi
 
   for file in "${files_to_verify[@]}"; do
@@ -446,6 +443,16 @@ print_summary() {
 # -----------------------------------------------------------------------------
 
 main() {
+  if [[ -n "$SIGN_FILE" ]]; then
+    preflight
+    if [[ ! -f "$(cygpath "$SIGN_FILE")" ]]; then
+      red "Error: no such file to sign: $SIGN_FILE"
+      exit 1
+    fi
+    sign_one "$(cygpath "$SIGN_FILE")"
+    return 0
+  fi
+
   echo "" >&2
   blue "Windows Local Signing Pipeline"
   blue "==============================="
@@ -454,7 +461,6 @@ main() {
   preflight
 
   step_build
-  step_sign
   step_verify
 
   print_summary

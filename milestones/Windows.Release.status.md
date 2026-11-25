@@ -90,7 +90,8 @@ bundled under `resources/cli/`.
       `win-unpacked/resources/cli/` payload when a real build exists)
 - [x] CI workflow `build-windows` job in `.github/workflows/release.yml`
       (tag-push job: bootstraps the DIY env, builds NSIS + MSI installers,
-      post-signs with Azure Artifact Signing when the secret is configured,
+      signs every binary inside electron-builder with Azure Artifact Signing
+      when the secret is configured (post-build signing retired 2026-11-25, MSI4 (a)),
       uploads `electron-windows-x64`; wired into `publish` and
       `dry-run-summary`)
 - [x] `ah.exe` actually compiles for `x86_64-pc-windows-msvc`

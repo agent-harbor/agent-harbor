@@ -1497,12 +1497,18 @@ jobs:
   #
   # Code signing (step "Decide Windows signing", scripts/windows-signing-gate.sh):
   #   - A release tag with the six Azure secrets signs, then verifies every
-  #     installer Valid and timestamped, or fails; with only some of them it
-  #     fails at once. Without any (today: no certificate exists yet) the
-  #     installers are unsigned and `publish` keeps them off channel 3.
-  #   - Dry runs sign when AZURE_CODE_SIGNING_ENDPOINT is set, as before.
-  # The hook is never hard-wired into electron-builder.yml — see
-  # specs/Packaging.md §Code Signing.
+  #     installer, and every binary inside it, Valid and timestamped, or
+  #     fails; with only some of them it fails at once. Without any (today:
+  #     no certificate exists yet) the installers are unsigned and `publish`
+  #     keeps them off channel 3.
+  #   - Dry runs sign when AZURE_CODE_SIGNING_ENDPOINT is set, as before, and
+  #     verify whatever they signed.
+  # Signing happens inside electron-builder, during the build step, through
+  # the hook electron-builder.yml wires (build-resources/customSign.cjs), so
+  # every binary is signed before it is packed and the update metadata hashes
+  # the signed installer. No step signs after the build (specs/Packaging.md
+  # § "Code Signing"; MSI4 (a), Zahary Karadjov, 2026-11-25;
+  # tests/windows_signing_contract_test.py).
   # --------------------------------------------------------------------------
   build-windows-x64:
     name: Build Windows installers (x64)
@@ -1523,9 +1529,8 @@ jobs:
     outputs:
       # 'true' only when every installer was signed and verified (IS-M11).
       signed: ${{ steps.verify-signatures.outputs.signed }}
-    # Surface the Azure signing endpoint as a job-level env var so the
-    # post-build signing step can gate on it. Secrets cannot be referenced
-    # from a step's own `if:` against its own `env:` block.
+    # The Azure signing endpoint is job-level env: the signing gate reads it,
+    # and the build step's signing hook selects Azure Artifact Signing by it.
     env:
       AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
@@ -1688,9 +1693,31 @@ jobs:
           dev-exec which nmake || echo "nmake not in PATH"
           dev-exec which link.exe || echo "link.exe not in PATH"
 
+      # electron-builder signs every binary as it packages it, and then the
+      # installers, through build-resources/customSign.cjs, which runs
+      # scripts/sign-windows-local.sh --sign-file with these secrets (Azure
+      # Artifact Signing). Without the endpoint the files stay unsigned; on a
+      # release tag that must sign (the gate's `required`) that fails the
+      # build instead.
       - name: Build Windows Electron installers (NSIS + MSI)
         shell: bash
+        env:
+          AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+          AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AH_WINDOWS_SIGNING_REQUIRED: ${{ steps.signing-gate.outputs.required }}
         run: dev-exec just build-electron-windows-x64
+
+      # latest.yml and each .blockmap must describe the bytes electron-builder
+      # left on disk, which are the signed ones; anything that changed an
+      # installer after electron-builder hashed it fails here. A build that
+      # writes no update metadata has nothing to check. Not published yet
+      # (that waits for the Windows format decision).
+      - name: Check the update metadata covers the installers' bytes
+        shell: bash
+        run: dev-exec python3 scripts/check-windows-update-metadata.py
 
       # Prove the freshly built ah.exe (the binary the Windows Electron app spawns
       # as `ah webui`) actually serves the embedded WebUI rather than the "WebUI
@@ -1709,34 +1736,22 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-installed-windows.ps1
 
-      # Post-build Authenticode signing. `sign-windows-local.sh` auto-selects
-      # Azure Artifact Signing mode when AZURE_CODE_SIGNING_ENDPOINT is set
-      # (it signs the already-built .exe/.msi via signtool + the Azure dlib).
-      # Skipped on dry-runs and forks where the secret is absent — the
-      # installers are still produced, just unsigned.
-      - name: Sign Windows installers (Azure Artifact Signing)
-        if: ${{ steps.signing-gate.outputs.sign == 'true' }}
-        shell: bash
-        env:
-          AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
-          AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: dev-exec bash scripts/sign-windows-local.sh --x64 --skip-build
-
       - name: Collect Windows artifacts
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
 
       # A release tag that signs publishes only installers whose signature
-      # is Valid and timestamped (W10); `signed` tells `publish` it may put
-      # the MSIs on channel 3.
-      - name: Verify the installers are signed and timestamped
+      # is Valid and timestamped (W10), and whose contents are too: -Contents
+      # expands each installer (msiexec /a for the MSI, a silent install into
+      # a temporary directory for NSIS) and checks every PE file in it, so the
+      # gate cannot pass on the outer file alone (MSI4 (a)). Any run that
+      # signed is verified, dry runs included; `signed` tells `publish` (tag
+      # runs only) it may put the MSIs on channel 3.
+      - name: Verify the installers and the binaries inside them are signed
         id: verify-signatures
-        if: ${{ steps.signing-gate.outputs.required == 'true' }}
+        if: ${{ steps.signing-gate.outputs.sign == 'true' }}
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist -Contents
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -1923,9 +1938,31 @@ jobs:
           dev-exec which nmake || echo "nmake not in PATH"
           dev-exec which link.exe || echo "link.exe not in PATH"
 
+      # electron-builder signs every binary as it packages it, and then the
+      # installers, through build-resources/customSign.cjs, which runs
+      # scripts/sign-windows-local.sh --sign-file with these secrets (Azure
+      # Artifact Signing). Without the endpoint the files stay unsigned; on a
+      # release tag that must sign (the gate's `required`) that fails the
+      # build instead.
       - name: Build Windows Electron installers (NSIS + MSI)
         shell: bash
+        env:
+          AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+          AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AH_WINDOWS_SIGNING_REQUIRED: ${{ steps.signing-gate.outputs.required }}
         run: dev-exec just build-electron-windows-arm64
+
+      # latest.yml and each .blockmap must describe the bytes electron-builder
+      # left on disk, which are the signed ones; anything that changed an
+      # installer after electron-builder hashed it fails here. A build that
+      # writes no update metadata has nothing to check. Not published yet
+      # (that waits for the Windows format decision).
+      - name: Check the update metadata covers the installers' bytes
+        shell: bash
+        run: dev-exec python3 scripts/check-windows-update-metadata.py
 
       # Prove the freshly built ah.exe serves the embedded WebUI.
       - name: Verify Windows ah.exe serves the embedded WebUI
@@ -1937,29 +1974,22 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-installed-windows.ps1
 
-      - name: Sign Windows installers (Azure Artifact Signing)
-        if: ${{ steps.signing-gate.outputs.sign == 'true' }}
-        shell: bash
-        env:
-          AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
-          AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: dev-exec bash scripts/sign-windows-local.sh --arm64 --skip-build
-
       - name: Collect Windows artifacts
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
 
       # A release tag that signs publishes only installers whose signature
-      # is Valid and timestamped (W10); `signed` tells `publish` it may put
-      # the MSIs on channel 3.
-      - name: Verify the installers are signed and timestamped
+      # is Valid and timestamped (W10), and whose contents are too: -Contents
+      # expands each installer (msiexec /a for the MSI, a silent install into
+      # a temporary directory for NSIS) and checks every PE file in it, so the
+      # gate cannot pass on the outer file alone (MSI4 (a)). Any run that
+      # signed is verified, dry runs included; `signed` tells `publish` (tag
+      # runs only) it may put the MSIs on channel 3.
+      - name: Verify the installers and the binaries inside them are signed
         id: verify-signatures
-        if: ${{ steps.signing-gate.outputs.required == 'true' }}
+        if: ${{ steps.signing-gate.outputs.sign == 'true' }}
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist -Contents
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
