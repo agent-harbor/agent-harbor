@@ -1553,6 +1553,16 @@
   /* The fleet pulse strip: its padding around the indicators equals its gap
      to the + New button (the operator, 2026-11-24; Fleet-Summary.md). */
   --spacing-pulse: 0.25rem;
+  /* Both sidebars' header band, from the column's top edge to the filter
+     box's inset (the operator, 2026-11-24: the right sidebar's tab bar "a
+     height that precisely matches the height of the indicator and the + New
+     button area, so the positions of the filter boxes in both sidebars can be
+     vertically aligned"): the right sidebar's tab bar is this tall, and the
+     left sidebar's top row (the fleet pulse strip and + New) is this less its
+     top inset (inset-panel), so 34 px; both filter boxes then start
+     `inset-panel` below the band, at the same y (`h-sidebar-header`;
+     right-sidebar.md RSB-1, left-sidebar.md LSB-52). */
+  --spacing-sidebar-header: 2.625rem;
 
   /* Semantic color tokens — values come from :root / :root.light and the
      :root[data-theme] blocks */
