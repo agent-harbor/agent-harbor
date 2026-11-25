@@ -26,6 +26,7 @@ pub mod acp_bridge_running_agent;
 pub mod acp_client;
 pub mod agentharborfs_snapshots;
 pub mod ahr_events;
+pub mod append_timing;
 pub mod approval_surface_hosts;
 pub mod areq_ledger;
 pub mod ask_service;
