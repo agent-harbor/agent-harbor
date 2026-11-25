@@ -2212,7 +2212,7 @@ async fn test_a_loop_over_a_multi_byte_command_does_not_end_the_session() {
 /// recorder:
 ///
 /// * the harness's **tool call completes promptly** — while the command is
-///   still running — with the synthetic exit code 130 and the
+///   still running — with the synthetic exit code 119 and the
 ///   `[AH-ANTI-HALT]` block as its output, in exactly the way that harness
 ///   learns of a completion (an exit event, an exit plus a capped drain, or
 ///   end-of-file on both pipes);
@@ -2331,18 +2331,20 @@ async fn records_a_takeover(fixture: &mut Fixture, shape: HarnessShape) {
     if shape.reports_exit_code() {
         assert_eq!(
             call.code,
-            Some(130),
+            Some(119),
             "the tool call reports the synthetic exit code: {}",
             diagnostics(&log)
         );
     }
     assert!(
-        call.text.contains("[AH-ANTI-HALT] Process moved to background"),
+        call.text
+            .contains("[AH-ANTI-HALT] Command detached - still running, not a failure"),
         "the tool output carries the block: {}",
         diagnostics(&log)
     );
     assert!(
-        call.text.contains("Exit code: 130 (synthetic - process backgrounded)")
+        call.text
+            .contains("Exit code: 119 (detached - still running, not a failure; do not re-run)")
             && call.text.contains("ah agent pty-snapshot ")
             && call.text.contains("CLASSIFICATION: "),
         "the block is the whole agent-visible message: {}",
@@ -2433,7 +2435,7 @@ async fn test_a_gemini_cli_child_process_call_is_released_by_the_takeover() {
 }
 
 /// opencode's shell tool: `close` again, and a `SIGTERM` to the command's
-/// process group after the non-zero exit the synthetic 130 is.
+/// process group after the non-zero exit the synthetic 119 is.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_an_opencode_shell_call_is_released_by_the_takeover() {
     let mut fixture = Fixture::new("takeover_opencode");

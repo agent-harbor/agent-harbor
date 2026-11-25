@@ -479,8 +479,6 @@ fn a_permission_request_is_approved_by_the_native_manager() -> Result<()> {
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-long-lived-acp-agent-host
 #[test]
-#[ignore = "claude-code-acp refuses its capture proxy's CA: \
-            issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org"]
 fn an_ended_turn_is_continued_by_the_acp_manager() -> Result<()> {
     on_entrypoint_stack(Case::EndedTurn, ManagerUi::Acp)
 }

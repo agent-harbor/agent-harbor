@@ -41,6 +41,8 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 - `FM17`: Manager conversations: start, settle, hide, summarize (`FM-AREQ45`..`FM-AREQ49`)
 - `FM18`: WebUI home: conversation page, tree sidebar, maximize gesture, `/dashboard` page, router (`WHOME-AREQ1`..`WHOME-AREQ6`, `TDP-AREQ17`, `CKR-AREQ1`..`CKR-AREQ3`)
 - `FM19`: TUI home parity
+- `FM22`: The Manager on any server, placed like any session (Bridge Manager BRM1; `FM-AREQ51`)
+- `FM23`: A Manager starts workers with the ordinary CLI and labels them with their conversation (Bridge Manager BRM2; `FM-AREQ52`, proposed `FM-AREQ53`, `FM-AREQ54`)
 
 The operator decision of 2026-11-13 (=specs/Manager-Agent.md= `FM-AREQ22`..`FM-AREQ28`) retires the long-lived canonical Manager session: each event spawns a Manager session seeded from the journal in a fixed, append-only order, and the zero-compaction rolling restart becomes the decision of when that seed starts over from a shifted journal baseline. The deliverables of `FM2`, `FM3`, `FM4`, `FM5` and `FM12` that build on the canonical session (file-group deltas delivered in-context, forks of `@fleet-manager` or `@<plan-slug>`, Fork-to-Distill, fork cache probes) are superseded where they say so, and are re-planned against the spawn model before they start. How a session is spawned with its seed is under evaluation separately (the Manager session mechanisms section of =specs/Manager-Agent.md=).
 
@@ -62,6 +64,7 @@ Execution follows the operator's schedule below. The =:depends_on:= properties a
 | Wave 10 | `FM16` ∥ `FM17` | The changes sidebar (after `FM15`, review-sidebar `RS2`, Inbox Prioritization `M16`, the persisted =session_wait_state=, in flight on =nixos-ci-bare-002:inbox-empty2=); Manager conversations (after `FM14`, Inbox Prioritization `M6` and `M15`, the Manager session hosts, in flight on =nixos-ci-bare-003:inbox7=). Neither `M15` nor `M16` is on =agents= yet. |
 | Wave 11 | `FM18` | The WebUI home and the router, after `FM10`, `FM16` and `FM17`. |
 | Wave 12 | `FM19` | TUI parity, after `FM18`. |
+| Wave 13 | `FM22` then `FM23` | The Manager placed like any session on any server (operator, 2026-11-24, D1), then starting workers with the ordinary CLI (D2). Independent of Waves 9-12. |
 
 Suggested executors for FM14..FM19 (2026-11-18, manager-ux-spec; a suggestion only: =fm-mgr= assigns the executors after checking capacity, operator, 2026-11-19; nothing is launched):
 
@@ -99,6 +102,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM17: Manager Conversations: Start, Settle, Hide, Summarize
 - [ ] FM18: WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router
 - [ ] FM19: TUI Home Parity
+- [ ] FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
+- [ ] FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)
 - [ ] FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
@@ -1674,7 +1679,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM14: Event-Fork Lifetime Knobs (manager-event-forking-ttl, manager-max-tokens-in-fork, manager-busy-fork-policy)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M12, 2026-10-14-Inbox-Prioritization.milestones.org#M15
    :complexity: medium
@@ -1687,31 +1692,45 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Configuration.md= (`§[manager] Section`: `event-forking-ttl`, `max-tokens-in-fork`, `busy-fork-policy`)
 
 *** Deliverables
-    - [ ] Read `manager.event-forking-ttl`, `manager.max-tokens-in-fork` and `manager.busy-fork-policy` (flags and ENV) with the standard precedence and validation of Configuration.md.
-    - [ ] The host keeps conversation sessions apart from event forks: a live back-and-forth stays in its conversation's session under =FM-AREQ27='s =conversation-stickiness-secs= at every TTL (TTL 0 reproduces the 2026-11-13 design exactly, stickiness included); a quiet conversation's next message always gets a fresh fork from the latest journal (=FM-AREQ47=). For other events, at most one live event fork per Manager takes the next event while younger than the TTL (from its creation), below the token limit and with a journal that has not moved on, else a fresh fork; an event for a busy fork gets a fresh fork (`new-fork`) or waits for it (`queue`).
-    - [ ] A fork whose journal has moved on (another fork appended an entry since its seed) is retired after its current event; no journal delta is delivered.
+    - [X] Read `manager.event-forking-ttl`, `manager.max-tokens-in-fork` and `manager.busy-fork-policy` (flags and ENV) with the standard precedence and validation of Configuration.md.
+    - [X] The host keeps conversation sessions apart from event forks: a live back-and-forth stays in its conversation's session under =FM-AREQ27='s =conversation-stickiness-secs= at every TTL (TTL 0 reproduces the 2026-11-13 design exactly, stickiness included); a quiet conversation's next message always gets a fresh fork from the latest journal (=FM-AREQ47=). For other events, at most one live event fork per Manager takes the next event while younger than the TTL (from its creation), below the token limit and with a journal that has not moved on, else a fresh fork; an event for a busy fork gets a fresh fork (`new-fork`) or waits for it (`queue`).
+    - [X] A fork whose journal has moved on (another fork appended an entry since its seed) is retired after its current event; no journal delta is delivered.
     - [ ] The A/B comparison of `new-fork` and `queue` (event latency, cache hits, cost), whose result the operator uses to choose the default.
-    - [ ] Every event prompt, first or later, carries the journal duty of FM-AREQ25/FM-AREQ26.
+    - [X] Every event prompt, first or later, carries the journal duty of FM-AREQ25/FM-AREQ26.
     - [ ] Per-agent measurement rows (cost per event, cache-read share, latency) at TTL 0 and at two trial TTLs, under each busy-fork policy, added to § How a Manager Session Is Made.
 
 *** Verification
     - test_name: manager_event_fork_ttl_zero_is_one_fork_per_event
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
       description: With TTL 0, three events produce three forks, each seeded from the then-latest journal, while an operator back-and-forth within the stickiness window stays in one conversation session; after the window the next message gets a fresh fork from the latest journal.
-      status: pending
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: With TTL 10m the same three events go to one fork.
     - test_name: manager_event_fork_retires_at_token_limit_and_ttl
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
       description: A fork past max-tokens-in-fork, and a fork older than the TTL counted from its creation, take no further event; the next event gets a fresh fork; an event arriving while the live fork is busy gets a fresh fork under `new-fork` and waits for it under `queue`.
-      status: pending
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       vacuity_guard: The second fork's first request is asserted to start from the seed, not the first fork's history.
     - test_name: manager_event_fork_retires_when_journal_moves_on
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
       description: After another fork appends a journal entry, the live fork takes no further event and the next event gets a fresh fork whose seed holds the entry; no prompt carries a journal delta.
-      status: pending
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
+    - test_name: manager_conversation_stays_in_its_session_over_rest
+      file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
+      description: Two messages posted to `/api/v1/manager/conversations` within `conversation-stickiness-secs` are answered by the same session, the second given only the new message, and the conversation's `currentSessionId` names it; after the window a fresh session answers from the kick-off.
+      status: passing
+      allowed_mocks: the Manager's sessions are scripted behind the ManagerSessionHost seam (justified in the file header); the server, its REST routes and the conversation store are real
+
+*** Implementation Details
+    - =crates/ah-rest-server/src/manager_session.rs=: =SessionSpawnManagerLlm= keeps sessions in slots: the live event fork, and one per Manager conversation. TTL 0 keeps the 2026-11-13 path (one session per event, ended with it). A kept session takes a further turn through =ManagerSessionHost::continue_turn= (a defaulted trait method; =FreshSpawnHost= delivers it with =deliver_to_session= as the Manager, =ProxyFedBaselineHost= through its launcher; a host that cannot refuses, and the turn goes to a fresh fork). A keeper task renews each kept session's inbox hold and ends it at its TTL (event fork, from creation) or stickiness window (conversation, from its last turn). The context size is the last main request's usage, or an estimate when no usage was reported.
+    - Whose journal entries are whose: =ManagerSpawn.entries= lists the entries a seed holds. After a turn, new entries are the session's own unless another Manager turn ran at the same time, in which case they count as the journal moving on (conservative: it can only make the design behave more like TTL 0).
+    - =ManagerLlm::converse= (=ah-manager-agent=) returns =ConversationReply { text, session }=; =manager_conversation_reply.rs= gives a live session only the developer's new turns (=follow_up=) and records the answering session as the turn's =forkSessionId=; the conversation summary's =currentSessionId= is the session of the latest Manager turn.
+    - Settings: =crates/ah-cli/src/manager_session_agent.rs= =resolve_event_forks= reads the three keys (flags on =ah server start=, ENV, files) and =[fleet_manager] conversation-stickiness-secs=; a malformed value is logged and its default applies. =max-tokens-in-fork= may be a TOML number (=LayeredSetting::effective_count=). The deprecated =ah daemon serve= takes no =--manager-*= flags; ENV and files still apply.
+    - Deviation: the milestone names the LLM API Proxy scenario mock as the only mock; the tests script the sessions behind the =ManagerSessionHost= seam instead, as =evaluation_scheduler_rest.rs= does (see the test file's header).
+    - Not done: the A/B comparison of =new-fork= and =queue= and the per-agent measurement rows need live runs with the decided mechanisms (Inbox-Prioritization M12, M15).
+
 
 ** FM15: The AREQ Ledger
    :PROPERTIES:
@@ -1829,6 +1848,15 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
 
+*** Manager Acts (fm-mgr task 2026-11-24)
+    Gaps found when the Manager (WebUI =/home=, =/c/:id=) is asked to act rather than answer. Tick an item only when its prompt text, code and test are all in.
+    - [ ] 1. Starting worker sessions: decided by the operator (2026-11-24, D2: "The manager uses primarily the CLI. There are existing commands that it can use such as ah session new, ah <agent>, etc."); the commands are =ah session new=, =ah <agent>= and =ah task create=, with credentials the ordinary CLI accepts in the Manager session's env (=specs/Manager-Agent.md= =FM-AREQ52=). No longer held: the prompts, the env and the test are FM23's; see =issues/2026-11-24-a-manager-session-cannot-start-a-worker-and-no-spec-says-how.org=.
+    - [ ] 2. Label workers started from a conversation with =ah.conversation=<id>=. The convention is =FM-AREQ52=; =ah task create --labels= takes it today, =ah session new= and =ah <agent>= take no label (FM23 decides how), and the link back from the worker (☐ Proposed =FM-AREQ53=, approval pending) is FM23's.
+    - [ ] 3. (reserved)
+    - [X] 4. Dead commands out of the prompts: =ah session transcript= -> =ah session logs=, =ah session rewind= -> =ah session stop= / =ah session prompt=, =ah manager assign= and =ah agent monitor --scope= dropped; =crates/ah-cli/tests/manager_prompt_commands.rs= checks every =ah ...= in the Manager prompts against the clap tree. The specced-but-unbuilt commands are in =issues/2026-11-24-session-rewind-session-transcript-and-manager-assign-are-specced-but-unbuilt.org=.
+    - [X] 5. =ah agent status=, =ah session list= and =ah agent monitor= documented in =Manager-Agent.md= with real flags only (same test).
+    - [ ] 6. Posture: decided (2026-11-24, D1 and D2; =specs/Manager-Agent.md= =FM-AREQ51=, =FM-AREQ52=, § The evaluation scheduler "Where it runs"). The Manager session is read-mostly for the repository and edits no code, but it is not confined to the decisions it returns: its sandbox must allow =ah= and the shell it needs to run it, and its env carries the CLI's credentials. The spec is in; the posture itself (the sandbox profile, the env) is implemented by FM22 and FM23, so this stays unticked until they land.
+
 ** FM18: WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router
    :PROPERTIES:
    :status: planned
@@ -1887,6 +1915,121 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Snapshot at 160 and 100 columns: tree, conversation, changes pane; overlays below 120 columns; `A` on a proposed AREQ approves it through the REST mock.
       status: pending
       allowed_mocks: REST mock server of the TUI test harness
+
+** FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :executor: gpu-server-002:manager-act
+   :END:
+
+   Operator decision 2026-11-24 (D1): "The manager session is not different from any other session. The user can start by designating an executor and the system can use its standard algorithm to pick an executor when it's not specified. I don't understand why the manager is refusing to install on a PostgreSQL instance. This should be possible." Bridge plan: dotfiles =milestones/2026-11-24-Bridge-Manager.milestones.org= BRM1. A Manager session carrying a launch configuration (=ManagerFeedLaunch::launch= is Some, =pins_executor()=) stays on the executor that started its baseline (a fork's =--resume S= finds the transcript only there): placement honours "pinned", and the standard selection or =[manager] executor= apply to an unpinned Manager only.
+
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: The operator's decisions of 2026-11-24; FM-AREQ51; The evaluation scheduler (Where it runs, and what it may touch); the fresh spawn host (multi-tenant)
+      summary: The Manager session is placed like any session (standard selection, or an explicit executor, pinned when its launch configuration pins it) and installs on any server, including a multi-tenant PostgreSQL hub, scoped to its tenant. Supersedes the single-user-only install and the fixed runtime:local placement.
+      commits: pending
+      approval: approved 2026-11-24 by operator (relayed by fm-mgr)
+    - spec: specs/Configuration.md
+      sections: [manager] Section
+      summary: The =manager.executor= key (=--manager-executor=, =AH_MANAGER_EXECUTOR=) names the executor an unpinned Manager runs on; absent, the standard selection decides.
+      commits: pending
+      approval: approved 2026-11-24 by operator (relayed by fm-mgr)
+
+*** Deliverables
+    - [ ] The multi-tenant bail removed from =manager_fresh_spawn.rs= (=install=, the =DeploymentMode::MultiTenant= refusal): a multi-tenant server, PostgreSQL-backed included, installs the Manager.
+    - [ ] The =runtime: local= special case dropped (the request's =runtime=, =workspace_path= and =working_copy_mode= fields): the Manager's session is an ordinary task placed by the standard executor selection.
+    - [ ] Install, journal, conversations and status scoped by tenant: every Manager store and route reads and writes the caller's tenant only.
+    - [ ] The =[manager] executor= key in configuration, the layers and =specs/Configuration.md=; absent, the standard selection; a pinned Manager (launch configuration) keeps its baseline's executor whatever the key says.
+    - [ ] =GET /api/v1/manager/status= reports the executor and the tenant a Manager runs for.
+
+*** Verification
+    - test_name: manager_installs_on_a_postgresql_backed_multi_tenant_hub
+      file: crates/ah-rest-server/tests/manager_multi_tenant.rs
+      description: A hub in multi-tenant mode on the PostgreSQL backend installs the Manager for a tenant, reports it in =GET /api/v1/manager/status=, and starts no refusal with =manager_session_unavailable=.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the Manager's LLM; the PostgreSQL test database of the established harness
+      negative_control: a multi-tenant server with no Manager agent configured still reports why nothing is installed.
+    - test_name: a_conversation_turn_spawns_a_session_on_the_selected_executor
+      file: crates/ah-rest-server/tests/manager_placement.rs
+      description: A turn posted to a conversation spawns a Manager session on the executor the standard selection picks when =manager.executor= is unset, and on the named executor when it is set; the request carries no =runtime: local=.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only; a two-executor in-process fleet
+      falsifying_mutation: restoring the =runtime: local= request makes the session land on the server's own host and the test fail.
+    - test_name: a_tenant_cannot_see_another_tenants_manager
+      file: crates/ah-rest-server/tests/manager_multi_tenant.rs
+      description: Two tenants each have a Manager; tenant A's status, journal, conversations and sessions never appear to tenant B, and B's request for A's conversation is 404.
+      status: pending
+      negative_control: the same requests by the owning tenant succeed.
+    - test_name: a_pinned_manager_keeps_its_executor
+      file: crates/ah-rest-server/tests/manager_placement.rs
+      description: A Manager whose launch configuration pins its executor (=pins_executor()=) runs every fork on its baseline's executor even when =manager.executor= names another and the selection would choose a third; an unpinned Manager follows the key.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only; a three-executor in-process fleet
+
+** FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM22
+   :complexity: medium
+   :executor: gpu-server-002:manager-act
+   :END:
+
+   Operator decision 2026-11-24 (D2): "The manager uses primarily the CLI. There are existing commands that it can use such as ah session new, ah <agent>, etc." Bridge plan: dotfiles =milestones/2026-11-24-Bridge-Manager.milestones.org= BRM2. Credentials go into the Manager session's env through =push_session_capability_env= and the launch-configuration env seam, with no Manager-only route. Closes FM17's Manager Acts items 1, 2 and 6, and the issue =issues/2026-11-24-a-manager-session-cannot-start-a-worker-and-no-spec-says-how.org=.
+
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ52; Channel Management; How a decision is delivered
+      summary: The Manager uses the ordinary CLI (=ah session new=, =ah <agent>=, =ah task create=) with the credentials the CLI accepts in its env, and labels a worker started from a conversation =ah.conversation=<id>=; supersedes the SDK-pair-only environment and acting only by returned decisions.
+      commits: pending
+      approval: approved 2026-11-24 by operator (relayed by fm-mgr)
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ53; Manager Conversations
+      summary: Proposed (gap 2): a worker started from a conversation carries =ah.conversation=<id>=, and its ended turn becomes a turn in that conversation so the Manager learns the result.
+      commits: pending
+      approval: pending
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ54
+      summary: Proposed (gap 3): =ah inbox answer|route|approve= for the Manager, thin clients of the existing feedback-respond, permission and prompt routes; FM9 keeps =list|watch|next|prev=.
+      commits: pending
+      approval: pending
+    - spec: specs/CLI/inbox.md
+      sections: ah inbox answer; ah inbox route; ah inbox approve
+      summary: Proposed (gap 3): the three commands' surface; it has none of them today.
+      commits: pending
+      approval: pending
+
+*** Deliverables
+    - [ ] The Manager session's env carries the server and a credential the ordinary CLI accepts (=AH_REMOTE_SERVER= or =AH_REST_BASE_URL=, and =AH_API_KEY=, =AH_JWT= or =AH_BEARER=), scoped to its owner and tenant, through =push_session_capability_env= and the launch-configuration env seam; no Manager-only route or token.
+    - [ ] The Manager's sandbox profile lets it run =ah= and the shell it needs (FM17 Manager Acts item 6, posture).
+    - [ ] The Manager prompts (=ah-lib/agents/Manager-Agent.md=, =manager/Conversation-Kickoff.md=) name =ah session new=, =ah <agent>= and =ah task create= (and =ah session prompt= / =ah session stop=) and the label convention; =manager_prompt_commands.rs= keeps checking them against the clap tree.
+    - [ ] The label: a worker started from a conversation carries =ah.conversation=<id>=. =ah task create --labels= takes it today; for =ah session new= and =ah <agent>= the FM23 worker-to-conversation spec decides (a =--label k=v= flag, or the daemon applying it from the session env) and the prompts promise only what it says.
+    - [ ] Proposed, not started until approved: a worker's ended turn becomes a turn in its conversation (=FM-AREQ53=), and =ah inbox answer|route|approve= (=FM-AREQ54=).
+
+*** Verification
+    - test_name: the_manager_session_env_carries_credentials_the_ordinary_cli_accepts
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: A Manager session's launch environment, for a plain and a launch-configuration Manager, holds the server variable and one CLI credential variable, and the credential is its owner's and tenant's; no variable is set by a Manager-only route.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      negative_control: a non-Manager session's env is built by the same function and differs only in its role.
+    - test_name: ah_session_new_and_ah_task_create_work_from_inside_a_manager_session
+      file: crates/ah-cli/tests/manager_session_starts_worker.rs
+      description: With the env a Manager session is given, run against a harness server, =ah task create= submits a task and =ah session new --detach= starts a session, each listed afterwards under the Manager's owner; the session listener's earlier 403 on =POST /api/v1/tasks= is not the path used.
+      status: pending
+      allowed_mocks: the established in-process REST harness; the fake agent behind the agent binary override
+      negative_control: the same command with the credential variables removed fails naming the missing server or credential.
+    - test_name: manager_prompts_name_the_commands_and_the_label_convention
+      file: crates/ah-cli/tests/manager_prompt_commands.rs
+      description: The Manager prompts name =ah session new=, =ah <agent>= and =ah task create=, and the label =ah.conversation=; every =ah ...= they name parses against the clap tree.
+      status: pending
+    - test_name: a_workers_ended_turn_becomes_a_turn_in_its_conversation
+      file: crates/ah-rest-server/tests/manager_conversations.rs
+      description: Only if =FM-AREQ53= is approved. A worker labelled =ah.conversation=<id>= whose turn ends adds a turn to that conversation naming the session; a label naming no conversation adds none.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
 
 ** FM24: Sessions Consent to the Manager from the CLI (Bridge Manager BRM6)
    :PROPERTIES:

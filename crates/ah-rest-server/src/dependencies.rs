@@ -5230,11 +5230,13 @@ impl DefaultServerDependencies {
         }
 
         // Create AHR event writer registry if recordings directory is configured
+        // The hub keeps a writer open per active session: its cap follows
+        // its open-file limit rather than the daemon's 64 (HHP-M5, I5).
         let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
-            Arc::new(AhrEventWriterRegistry::new(
-                recordings_dir.clone(),
-                config.event_storage_policy,
-            ))
+            Arc::new(
+                AhrEventWriterRegistry::new(recordings_dir.clone(), config.event_storage_policy)
+                    .with_max_cached_writers(crate::ahr_events::writer_cap_for_this_process()),
+            )
         });
 
         let session_store = match (real_hosted, ahr_event_writers.as_ref()) {

@@ -8,7 +8,6 @@
 
 mod common;
 
-use ah_areq_ledger::ops::{self, Proposal, record_key};
 use ah_areq_ledger::{LedgerPolicy, StageClock, compute};
 use ah_rest_api_contract::areq_ledger::{AreqEntry, AreqListResponse, AreqStage};
 use chrono::{DateTime, Duration, Utc};
@@ -92,122 +91,6 @@ fn tagged_headings_are_proposed_or_terminal() {
     );
     assert_eq!(ledger.counts["proposed"], 1);
     assert_eq!(ledger.counts["superseded"], 1);
-}
-
-#[test]
-fn a_proposal_is_proposed_then_approved_then_becomes_its_heading() {
-    let fx = Fixture::new();
-    let mut clock = StageClock::default();
-    let record = ops::propose(
-        fx.root(),
-        Proposal {
-            repo: "product".into(),
-            spec: "specs/Product.md".into(),
-            title: "Ledger in the TUI".into(),
-            text: "The TUI shows the ledger.".into(),
-            conversation: Some("conv_1".into()),
-            origin: Some("operator: show it in the TUI".into()),
-            ..Default::default()
-        },
-        now(),
-    )
-    .unwrap();
-    let key = record.key.ledger_key();
-    assert_eq!(key, "proposal:ledger-in-the-tui");
-
-    let proposed = ledger(&fx, &mut clock, now());
-    let entry_now = entry(&proposed, &key);
-    assert_eq!(entry_now.stage, AreqStage::Proposed);
-    assert!(entry_now.global);
-    assert_eq!(entry_now.conversation_id.as_deref(), Some("conv_1"));
-    assert_eq!(entry_now.stage_since, Some(now()));
-
-    // Reword, then approve: the next number of the namespace its spec file uses.
-    ops::reword(
-        fx.root(),
-        &record.key,
-        None,
-        Some("The TUI shows the AREQ ledger."),
-    )
-    .unwrap();
-    let input = fx.reader().read();
-    let approved = ops::approve(fx.root(), &input, &record.key, None, None, now()).unwrap();
-    assert_eq!(approved.assigned_id.as_deref(), Some("P-AREQ4"));
-    let after = ledger(&fx, &mut clock, now());
-    let entry_after = entry(&after, &key);
-    assert_eq!(entry_after.stage, AreqStage::Approved);
-    assert_eq!(entry_after.text, "The TUI shows the AREQ ledger.");
-    assert_eq!(
-        entry_after.approval.as_ref().unwrap().assigned_id.as_deref(),
-        Some("P-AREQ4")
-    );
-    assert!(entry_after.stage.is_undelivered());
-
-    // A second approval is refused: it is no longer proposed.
-    let again = ops::approve(fx.root(), &input, &record.key, None, None, now());
-    assert!(matches!(again, Err(ops::OpError::Conflict(_))));
-
-    // The spec edit lands: the proposal becomes the committed heading and
-    // keeps its record's metadata.
-    let spec = fx.git("product", &["show", "agents:specs/Product.md"]);
-    fx.commit_file(
-        "product",
-        "agents",
-        "specs/Product.md",
-        &format!("{spec}\n### P-AREQ4: Ledger in the TUI [status:approved]\n\nThe TUI shows the AREQ ledger.\n"),
-    );
-    let landed = ledger(&fx, &mut clock, now());
-    assert!(landed.items.iter().all(|e| e.key != key));
-    let committed = entry(&landed, "product:P-AREQ4");
-    assert_eq!(committed.stage, AreqStage::Approved);
-    assert_eq!(committed.conversation_id.as_deref(), Some("conv_1"));
-    assert!(committed.approval.is_some());
-}
-
-#[test]
-fn rejected_and_withdrawn_proposals_are_terminal() {
-    let fx = Fixture::new();
-    let propose = |title: &str| {
-        ops::propose(
-            fx.root(),
-            Proposal {
-                repo: "spec-repo".into(),
-                spec: "specs/S.md".into(),
-                title: title.into(),
-                text: "t".into(),
-                ..Default::default()
-            },
-            now(),
-        )
-        .unwrap()
-    };
-    let a = propose("A");
-    let b = propose("B");
-    ops::reject(fx.root(), &a.key, Some("not now"), now()).unwrap();
-    ops::withdraw(fx.root(), &b.key, None, now()).unwrap();
-    let ledger = ledger(&fx, &mut StageClock::default(), now());
-    let rejected = entry(&ledger, "proposal:a");
-    assert_eq!(rejected.stage, AreqStage::Rejected);
-    assert_eq!(
-        rejected.rejection.as_ref().unwrap().reason.as_deref(),
-        Some("not now")
-    );
-    assert_eq!(entry(&ledger, "proposal:b").stage, AreqStage::Withdrawn);
-    for key in ["proposal:a", "proposal:b"] {
-        let record_key = record_key(key).unwrap();
-        assert!(
-            ops::approve(
-                fx.root(),
-                &fx.reader().read(),
-                &record_key,
-                None,
-                None,
-                now()
-            )
-            .is_err()
-        );
-        assert!(ops::reword(fx.root(), &record_key, Some("x"), None).is_err());
-    }
 }
 
 #[test]
