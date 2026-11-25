@@ -127,7 +127,9 @@ pub fn build_tool_call(agent: QuestionAgent, event: &AgentQuestionData) -> ToolC
     };
 
     let keep_desc = cap.option_descriptions;
-    let keep_preview = matches!(agent, QuestionAgent::Claude);
+    // ZCode's AskUserQuestion is Claude Code's schema, per-option `preview`
+    // included (agent-requests/zcode/0.18.0/tools.json).
+    let keep_preview = matches!(agent, QuestionAgent::Claude | QuestionAgent::Zcode);
     let keep_id = matches!(agent, QuestionAgent::Codex);
 
     let questions: Vec<ShapedQuestion> = event
@@ -189,7 +191,9 @@ fn build_tool_input(
         // description[, preview]}] }] }`. Qwen (captured from qwen-code 0.14.5) has
         // no per-option `preview`, but `preview` is only emitted for Claude
         // (`keep_preview`), so the shaped options already omit it for Qwen.
-        QuestionAgent::Claude | QuestionAgent::Qwen => {
+        // ZCode's `AskUserQuestion` is Claude Code's schema, captured from 0.18.0
+        // (agent-requests/zcode/0.18.0/tools.json).
+        QuestionAgent::Claude | QuestionAgent::Qwen | QuestionAgent::Zcode => {
             let qs: Vec<JsonValue> = questions
                 .iter()
                 .map(|q| {
@@ -403,6 +407,24 @@ mod tests {
         let q = &call.input["questions"][0];
         assert_eq!(q["options"][0]["label"], "JWT (Recommended)");
         assert_eq!(q["options"][0]["description"], "Stateless");
+        assert_eq!(q["options"][0]["preview"], "Bearer");
+    }
+
+    /// ZCode's AskUserQuestion takes Claude Code's input, preview included;
+    /// without it the proxy scripted a null input and the question was lost.
+    #[test]
+    fn zcode_tool_call_is_claude_shaped() {
+        let call = build_tool_call(QuestionAgent::Zcode, &single_choice_event());
+        assert_eq!(call.tool_name, "AskUserQuestion");
+        assert_eq!(
+            call.input,
+            build_tool_call(QuestionAgent::Claude, &single_choice_event()).input
+        );
+        let q = &call.input["questions"][0];
+        assert_eq!(q["question"], "Which auth method?");
+        assert_eq!(q["header"], "Auth");
+        assert_eq!(q["multiSelect"], false);
+        assert_eq!(q["options"][0]["label"], "JWT (Recommended)");
         assert_eq!(q["options"][0]["preview"], "Bearer");
     }
 
