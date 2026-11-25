@@ -727,6 +727,7 @@ class QueueTests(Harness, unittest.TestCase):
         landed = self.sent("host-a:a@mgr")
         self.assertEqual(len(landed), 1, landed)
         self.assertTrue(landed[0].startswith(f"landing queue: a @ {asha[:12]} landed on agents"), landed)
+        q.step()  # b waited behind a (§3.2), and now conflicts with agents
         record = self.bounce("b", bsha)
         self.assertEqual((record["reason"], record["session"]), (lq.CONFLICT, "host-b:b@mgr"))
         self.assertEqual(len(self.sent("host-b:b@mgr")), 1)
