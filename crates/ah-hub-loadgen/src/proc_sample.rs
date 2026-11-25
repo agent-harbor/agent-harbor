@@ -57,12 +57,14 @@ fn field(text: &str, name: &str) -> Option<u64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
-#[cfg(test)]
+// Its only test reads `/proc`, so the module exists only on Linux; on other
+// targets it would hold nothing but an unused `use super::*`, which
+// `-D warnings` refuses.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn samples_this_process() {
         let s = sample(std::process::id()).expect("sample self");
         assert!(s.rss_kb > 0);
