@@ -96,7 +96,7 @@ pub async fn open_session_queue(
         return Ok(SessionQueueLookup::NoDatabase);
     }
     let pool = open_store(database).await?;
-    resolve_in(pool, org_id, session_id).await
+    resolve_session_queue_in(pool, org_id, session_id).await
 }
 
 /// Open (and migrate) the notification store at an existing `database`.
@@ -110,8 +110,15 @@ async fn open_store(database: &Path) -> Result<sqlx::SqlitePool, SessionQueueErr
     Ok(store.pool().clone())
 }
 
-/// Resolve `session_id` within `org_id` in the store behind `pool`.
-async fn resolve_in(
+/// Resolve `session_id` within `org_id` in the store behind `pool`: the
+/// resolution [`open_session_queue`] makes once the file is open, for a caller
+/// that already holds the store's pool (the daemon's session-queue route,
+/// `crate::session_reader`).
+///
+/// # Errors
+///
+/// [`SessionQueueError::Resolve`] when the session record cannot be read.
+pub async fn resolve_session_queue_in(
     pool: sqlx::SqlitePool,
     org_id: &str,
     session_id: &str,
@@ -302,7 +309,7 @@ impl InjectionClaimer {
                 pool
             }
         };
-        match resolve_in(pool, org_id, session_id).await? {
+        match resolve_session_queue_in(pool, org_id, session_id).await? {
             SessionQueueLookup::Found { queue, target, .. } => {
                 let queue = match &self.forwarder {
                     Some(forwarder) => queue.with_forwarder(forwarder.clone()),
