@@ -129,13 +129,13 @@ this repository before the session moves on.** A session that restarts reads
 
 *** Deliverables
     - [X] This plan, the resume protocol, the decisions file (D1-D9) and the friction log, committed on =campaign/spec-review-fleet=
-    - [X] Raw cluster proposals from five clustering agents copied into =data/clusters/= (the fifth, for the remaining repos, lands in M1)
+    - [X] Raw cluster proposals from five clustering agents copied into =data/clusters/= (the fifth, for the remaining repos, 35 clusters, is included)
     - [ ] Decision D1 answered, so the branch may be pushed
 
 *** Verification
     - test_name: campaign-records-committed
-      description: =git log -- milestones/2026-11-25-Spec-Review-Campaign*= shows the plan and data files committed
-      status: pending
+      description: =git log -- milestones/2026-11-25-Spec-Review-Campaign*= shows the plan and data files committed (f4c838c8eb)
+      status: passing
 
 *** Key Source Files
     - milestones/2026-11-25-Spec-Review-Campaign.data/README.md - resume protocol
@@ -151,7 +151,7 @@ Merge, verify and prioritise. Output is =data/master-table.md= plus
 =data/master-table.json=, the only cluster list later milestones read.
 
 *** Deliverables
-    - [ ] Fifth clustering pass (remaining repos: gosti, io-mon, wslock-io-mon, grip-*, isonim-docs, nim-cli-spec, test-certificates-spec, vivafolio-*, reprobuild-nix-daemon, agent-harbor subtrees not yet covered, and the =ah-mon= question D7) merged in
+    - [ ] Merge the fifth clustering pass (35 clusters in =data/clusters/clusters-remaining.md=: gosti, io-mon, grip-* research, isonim-docs, nim-cli-spec, test-certificates-spec, vivafolio-*, reproos, agent-harbor =docs/= and =ah-lib/= subtrees, CodeTracer product repos) with the four earlier passes, resolving overlaps; settle the =ah-mon= question (D7)
     - [ ] Every cluster path verified to exist in the authoritative checkout at a recorded commit per repo (D3). The codetracer clusters were drawn from the stale =~/metacraft= tree and must be re-checked against =~/m/dev=
     - [ ] Token counts recomputed with the packer's own tokenizer (the first pass used bytes/4)
     - [ ] Each cluster tagged: tier (A pilot, B first wave, C later, S skip), expert persona, primer, seams, baseline (existing past campaign or none), last-review commit if any
