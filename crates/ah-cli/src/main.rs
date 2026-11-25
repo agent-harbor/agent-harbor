@@ -443,6 +443,18 @@ async fn run() -> Result<()> {
         }
     }
 
+    // The per-user daemon's in-place hand-over (`ah_server::exec_handover`,
+    // `specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)"): before
+    // anything else, an image started by an in-place exec takes the sockets
+    // passed to it, and a restart after a new build died before it was ready
+    // runs the previous build instead (this call then does not return).
+    #[cfg(unix)]
+    if let Some(Commands::Server(args)) = &cli.command {
+        if let Some(pid_file) = args.in_place_daemon_pid_file() {
+            ah_server::exec_handover::startup(&pid_file);
+        }
+    }
+
     // Shell completions are self-contained: generate output and exit immediately
     // without loading configuration, setting up logging, or any other subsystem.
     if let Some(Commands::ShellCompletion(ref args)) = cli.command {
