@@ -30,3 +30,12 @@
   Run one of the two with its evidence directory kept and read the daemon
   logs there: whether the displaced daemon never notices the PID file change
   on macOS, or the second daemon never starts because of the fixture.
+
+* Observed again (2026-11-25)
+
+  Same host, the AQ7 review tree (=aq7-wt= merged with =origin/agents=
+  fc9a98c407), =just test-rust-package ah-cli -E 'binary(daemon_live_upgrade_m2) | …'=:
+  the same two fail the same way
+  (=a_daemon_whose_pid_file_names_another_live_process_leaves= after 37.5 s,
+  =a_displaced_daemon_without_children_exits= after 39.3 s); the other
+  tests of the file pass.

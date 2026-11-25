@@ -2177,6 +2177,58 @@ directory):
   merged with a fresh =origin/agents=; AQ7 lands through the landing queue
   on =acq-gaps/aq7=.
 
+*** Status (2026-11-25, review agent: the merged tree; landing through the queue)
+
+AQ7 stays =in_progress=: the NEEDS-LIVE operator run is still to do.
+
+=aq7-wt= merged =origin/agents= fc9a98c407 (a merge, not a rebase, for
+the landing queue's fresh-base rule). Conflicts: both sides added a field to
+=UnifiedServerConfig= (AQ7's =exec_in_place=, upstream's =metrics_listen=);
+both kept. The merged tree's workspace clippy refused three imports of
+=ah-proc-contain='s secrets test that only its Linux helper uses; they are
+gated to Linux in the merge commit.
+
+Runs on the merged tree (m3):
+- Revert check of =a_sandbox_job_lease_is_live_without_waiting_while_the_manager_opens=:
+  with the liveness waiting for the manager again it fails (1/1, its 5 s
+  bound); restored from the saved copy (=cmp= identical, no diff) it passes
+  (1/1).
+- =ah-cli=, every test file AQ7 touched plus the new test
+  (=daemon_exec_in_place=, =daemon_hot_upgrade_m3=,
+  =daemon_hot_upgrade_handover=, =daemon_acp=, =daemon_discovery=,
+  =daemon_live_upgrade_m2=, =daemon_rest=,
+  =desktop_daemon_launchd_handover=, =desktop_doctor_alias=,
+  =health_desktop_grants=): 69/87. The 18 failures are not AQ7's:
+  15 =daemon_rest= tests abort on a stack overflow and
+  =session_list_restarts_unhealthy_local_daemon_before_listing= fails
+  (=issues/2026-11-18-daemon-rest-webui-credentials-test-overflows-a-tokio-worker-stack.org=;
+  the latter also fails on a clean =origin/agents= worktree, as recorded
+  there), and the two displacement tests of =daemon_live_upgrade_m2=
+  (=issues/2026-11-18-displacement-tests-of-daemon-live-upgrade-m2-fail-on-macos.org=).
+  On macOS that =daemon_rest= test's fake stale socket raced the client's
+  peer-credential check once; its fixture now holds each connection until
+  the client closes it.
+- =ah-server= package: 407/409. =badge_observations_reach_streamed_servers=
+  overflows its stack, also on a clean =origin/agents= worktree
+  (=issues/2026-11-25-the-badge-periodic-detection-test-overflows-a-tokio-worker-stack-on-macos.org=);
+  =direct_upstream_m20='s
+  =a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_window=
+  passed alone.
+- =ah-local-db= package: 921/921.
+- =ah-rest-server= package (in nine chunks of test targets: its 364 test
+  binaries do not fit the host's free disk at once): 4240 run, 723 failed,
+  622 of them on a stack overflow. All but one fail the same way on a clean
+  =origin/agents= worktree
+  (=issues/2026-11-25-ah-rest-server-package-tests-fail-broadly-on-macos-at-origin-agents.org=).
+  The one that AQ7 tipped over its stack,
+  =complete_rest_m2_task_lifecycle='s
+  =get_task_sessions_treats_existing_session_id_as_standalone_route=
+  (overflowed 3/3 on the AQ7 tree, passed 3/3 on =origin/agents=), is fixed:
+  that file's server start-up future is boxed (the =2d0402799= pattern),
+  and the binary passes 9/9, its eight overflows included.
+- clippy =-D warnings= on all targets of =ah-cli=, =ah-rest-server=,
+  =ah-server= and =ah-local-db=: exit 0.
+
 ** AQ8: Compute purchase remedy
 :PROPERTIES:
 :status: completed
