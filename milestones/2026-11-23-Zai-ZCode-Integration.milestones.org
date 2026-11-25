@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), M8 (6130e8ee13), and M9 with this change. Next: M10 (session writer, forking); M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
-  :last_updated: 2026-11-24
-  :current_milestone: M10
+  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), M8 (6130e8ee13); M9 (c4a1aa4b89, queued) and M10 with this change. Next: M12 (native TUI harness and question-automation matrix); M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
+  :last_updated: 2026-11-25
+  :current_milestone: M12
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard Z.ai's first-party agent ZCode (`zcode`) as a native AgentSoftware::Zcode adapter at tier-1 parity (no ACP; Native TUI path); repair the OpenCode zai-coding-plan mapping alongside.
@@ -291,19 +291,23 @@
 
 ** M10: Session Writer, Forking and Time Travel
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4 M8
    :END:
 
 *** Deliverables
-    - [ ] =zcode_session/= writer; =SessionForker::register_writer(AgentType::Zcode, …)=
-    - [ ] User-scope PostToolUse hooks drive snapshots
+    - [X] =zcode_session/= writer; =SessionForker::register_writer(AgentType::Zcode, …)=: the writer trims a copy of the recorded store (with its =-wal=), keeping the forked session only, and cuts its parts and messages at the fork point. It synthesizes a store on a schema template the binary migrates offline (=zcode --resume <absent id>=), one assistant message per model step. A dangling call gets ZCode's own interrupted result; the recovery registry declares ZCode =SynthesizeAbortedResult=. The writer runs in the session-writer helper, as the other SQLite writers do.
+    - [X] User-scope PostToolUse hooks drive snapshots: an isolated launch home's =~/.zcode/cli/config.json= gets the snapshot command on =PostToolUse= and =PostToolUseFailure= (=Bash|Write|Edit=) and the activity command on =Stop= / =UserPromptSubmit=, with =hooks.enabled=, after the home's own hooks. User-scope hooks need no workspace trust. A launch in the caller's own home installs none and warns, because ZCode has no per-process settings flag.
 
 *** Verification
     - test_name: zcode_session_fork_resume
       description: A trimmed copy of the session store resumes with --resume at the fork point
-      status: pending
+      status: passing
       file: crates/ah-agents/src/zcode_session/
+    - test_name: zcode_snapshot_and_activity_hooks_go_into_the_user_runtime_config
+      description: An isolated launch home gets the snapshot and turn-boundary hooks at user scope, after its own hooks
+      status: passing
+      file: crates/ah-agents/src/zcode.rs
 
 ** M11: ACP Matrix Test Extension
    :PROPERTIES:

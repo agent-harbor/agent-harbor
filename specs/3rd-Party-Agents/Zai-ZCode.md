@@ -162,6 +162,13 @@ Exactly one of `PostToolUse`/`PostToolUseFailure` runs per tool call — a
 per-step hook suitable for Agent Time Travel snapshots. **Project hooks need
 separate workspace trust** (`zcode hooks trust …`); AH must install its hooks
 at **user** scope in the synthetic HOME, which needs no trust _(measure in M1)_.
+The adapter does so (M10): the snapshot command on `PostToolUse` and
+`PostToolUseFailure` (matcher `Bash|Write|Edit`, an exact-name list), and the
+activity command on `Stop` and `UserPromptSubmit`. They are appended after the
+home's own hooks, and `hooks.enabled` is set. ZCode has no `SubagentStop`, so
+sub-agent boundaries are not reported. ZCode has no per-process settings
+flag, so a launch in the caller's own home installs no hook and warns; a hook
+there would fire in every later ZCode session on the host.
 
 ### Path-triggered instruction rules
 
@@ -234,7 +241,11 @@ Undocumented SQLite schema; upstream also ships a trajectory converter
 the tables from a recorded session per the policy below and decide whether the
 watcher polls SQLite (read-only, WAL-aware) or consumes `stream-json`. Trimming
 (forking) means writing rows into a copy of the database — feasible but
-version-fragile; record per-version notes.
+version-fragile; record per-version notes. Measured in
+[ZCode-Session-File-Format.md](../../docs/research/ZCode-Session-File-Format.md).
+The watcher polls SQLite (M8). The writer, `zcode_session/` (M10), trims a copy
+of the store, or fills a schema template the binary makes. A dangling tool call
+gets ZCode's own interrupted result.
 
 ### Reverse‑engineering policy for session formats
 
