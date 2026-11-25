@@ -97,7 +97,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
             const isActive = props.statusFilter === filter.value;
             const buttonClasses = isActive
               ? 'border border-brand/30 bg-brand/10 text-brand'
-              : 'bg-surface-hover text-secondary hover:bg-surface-hover transition-colors duration-150';
+              : 'bg-surface-hover text-secondary hover:bg-surface-hover transition-colors duration-fast';
 
             return (
               <button
@@ -120,7 +120,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
           const badge = getStatusBadge(file.status);
           return (
             <div
-              class="flex min-h-7 cursor-pointer items-center justify-between gap-2 rounded px-2 transition-colors duration-150 hover:bg-surface-hover"
+              class="flex min-h-7 cursor-pointer items-center justify-between gap-2 rounded px-2 transition-colors duration-fast hover:bg-surface-hover"
               onClick={() => props.onFileSelect(file)}
             >
               <div class="flex min-w-0 flex-1 items-center gap-2">

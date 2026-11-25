@@ -27,6 +27,7 @@ import {
   type AccountUsageSeries,
   type ActivityFrame,
   type ActivitySample,
+  type OperatorAttention,
   type BalanceHistory,
   type BalanceSample,
   type BalanceSnapshot,
@@ -39,6 +40,15 @@ import {
 
 import type { SeriesPoint } from '@agent-harbor/webui-shared/lib/charts/series-geometry';
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import { cpuStat, type CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
+
+import {
+  gitActivity,
+  modelUsage,
+  responseHistogram,
+  sessionsBreakdown,
+  subscriptionCost,
+} from './fleet-detail-data';
 
 import type {
   ActivitySink,
@@ -184,6 +194,38 @@ export function standInExecutorCpu(kind: Exclude<StandInCpu, 'unavailable'>): Ex
         });
       });
   }
+}
+
+/**
+ * The fleet's CPU over `from`..`to`, one sample a minute up to `to`: each
+ * executor of the CPU scenario wobbling slowly around its latest sample, so
+ * the average, highest and lowest loads move as a live fleet's would and end
+ * on the scenario's numbers. Offline machines stay offline.
+ */
+export function standInCpuHistory(
+  kind: Exclude<StandInCpu, 'unavailable'>,
+  from: number,
+  to: number,
+): CpuStat[] {
+  const rows = standInExecutorCpu(kind);
+  const out: CpuStat[] = [];
+  const first = to - Math.floor((to - from) / 60_000) * 60_000;
+  for (let t = first; t <= to; t += 60_000) {
+    const age = (to - t) / 3_600_000;
+    const at = rows.map((e, i) => {
+      // The wobble fades to 0 at `to`, so the last sample is the scenario's own.
+      const w = Math.min(1, age * 4) * 0.22 * drift(t, i * 1.7 + 0.3);
+      const util = Math.min(1, Math.max(0.01, e.cpu_util * (1 + w)));
+      return {
+        ...e,
+        cpu_util: util,
+        psi_cpu_some: e.psi_cpu_some === null ? null : Math.max(0, e.psi_cpu_some * (1 + 1.5 * w)),
+        load1: e.load1 === null ? null : Math.max(0, e.load1 * (1 + w)),
+      };
+    });
+    out.push(cpuStat(at, t));
+  }
+  return out;
 }
 
 /** 2026-11-24 10:15 UTC: the stand-in's fixed "now". */
@@ -443,6 +485,39 @@ export function standInBalance(
   };
 }
 
+/** What a fleet bound by the operator is offered (Operator-Remedies.md § Catalogue). */
+const OPERATOR_REMEDIES: RemedySummary[] = [
+  {
+    id: 'rem_unblock',
+    kind: 'backlog',
+    action: 'backlog.unblock',
+    pool: 'any',
+    summary: 'Get 3 sessions moving again by answering them',
+    runs_inline: true,
+    href: '/',
+  },
+  {
+    id: 'rem_delegate',
+    kind: 'operator',
+    action: 'operator.delegate',
+    pool: 'any',
+    summary:
+      'Make Agent Harbor more autonomous by letting the manager answer routine permission prompts',
+    runs_inline: false,
+    href: '/settings',
+  },
+  {
+    id: 'rem_interview',
+    kind: 'operator',
+    action: 'operator.interview',
+    pool: 'any',
+    summary:
+      'Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week',
+    runs_inline: false,
+    href: '/',
+  },
+];
+
 const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
   onTarget: [
     {
@@ -450,7 +525,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'backlog',
       action: 'backlog.unblock',
       pool: 'any',
-      summary: 'Review 2 plans waiting on you',
+      summary: 'Keep the fleet busy by reviewing the 2 plans waiting on you',
       runs_inline: true,
       href: '/',
     },
@@ -459,7 +534,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'backlog',
       action: 'backlog.hunt',
       pool: 'any',
-      summary: 'Start a spec-review hunt in agent-harbor',
+      summary: 'Keep the fleet busy by starting a spec-review hunt in agent-harbor',
       runs_inline: false,
       href: '/',
     },
@@ -468,7 +543,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'backlog',
       action: 'backlog.intake',
       pool: 'any',
-      summary: 'Import 14 untriaged issues from the tracker',
+      summary: 'Keep the fleet busy by importing 14 untriaged issues from the tracker',
       runs_inline: false,
       href: '/',
     },
@@ -479,7 +554,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'compute',
       action: 'compute.reclaim_disk',
       pool: 'any',
-      summary: 'Reclaim 180 GiB of build caches on build-02',
+      summary: 'Get more throughput by reclaiming 180 GiB of build caches on build-02',
       runs_inline: true,
       href: '/',
     },
@@ -488,7 +563,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'compute',
       action: 'compute.rent_managed',
       pool: 'any',
-      summary: 'Rent a managed 16-core executor (adds about 4 sessions)',
+      summary: 'Get more throughput by renting a managed 16-core executor (about 4 more sessions)',
       runs_inline: false,
       href: '/',
     },
@@ -499,7 +574,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'inference',
       action: 'inference.relogin',
       pool: 'any',
-      summary: 'Sign in to review-pool again',
+      summary: 'Get more quota by signing in to review-pool again',
       runs_inline: false,
       href: '/portal/account-limits',
     },
@@ -508,7 +583,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'inference',
       action: 'inference.upgrade_plan',
       pool: 'any',
-      summary: 'Upgrade team-pool-a to the next tier (adds about 6 sessions)',
+      summary: 'Get more quota by upgrading team-pool-a to the next tier (about 6 more sessions)',
       runs_inline: false,
       href: '/',
     },
@@ -705,7 +780,11 @@ export function createStandInFleetPulseServices(
       scenario === 'loading'
         ? pending()
         : synthetic
-          ? ready(REMEDIES[scenario as 'onTarget' | 'above' | 'below'])
+          ? ready(
+              standInBalance(scenario, now(), options.balance).pools[0]!.state.includes('operator')
+                ? OPERATOR_REMEDIES
+                : REMEDIES[scenario as 'onTarget' | 'above' | 'below'],
+            )
           : gap('remedies'),
     balanceHistory: range =>
       scenario === 'loading'
@@ -818,6 +897,85 @@ export function createStandInFleetPulseServices(
       if (scenario === 'loading') return pending();
       const kind = cpuKind();
       return kind === 'unavailable' ? gap('executor-cpu') : ready(standInExecutorCpu(kind));
+    },
+    operatorAttention: (from, to) => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('attention');
+      // Working hours: the inbox, the sessions and reviews, more in the morning.
+      const steps: OperatorAttention['steps'] = [];
+      for (let t = Math.ceil(from / 3_600_000) * 3_600_000; t < to; t += 3_600_000) {
+        const hour = new Date(t).getUTCHours();
+        const n = hour < 7 || hour >= 22 ? 0 : 6 + (hour % 4) * 2;
+        const surface = (name: string, per: number) => ({
+          surface: name,
+          front_end: 'webui',
+          active_seconds: Math.min(3600, n * per),
+          input_characters: { typed: n * (name === 'inbox' ? 140 : 20), dictated: 0, pasted: 0 },
+          words_spoken: 0,
+          input_events: { answer: name === 'inbox' ? n : 0 },
+          read_words_estimated: { viewport: n * (name === 'review' ? 220 : 90), gaze: null },
+        });
+        steps.push({
+          t,
+          surfaces: n ? [surface('inbox', 70), surface('session', 45), surface('review', 60)] : [],
+        });
+      }
+      return ready({ step_seconds: 3600, steps });
+    },
+    acceptRemedy: remedy => ready({ href: remedy.href }),
+    tokensByModel: (from, to) => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('by-model');
+      const f = frameAt(shape, now());
+      return ready({
+        models: modelUsage(f.tokensPerSec * 0.8, f.tokensPerSec, (to - from) / 1000),
+        subscription_cost_usd: subscriptionCost((to - from) / 1000),
+      });
+    },
+    sessionsBreakdown: () => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('sessions-breakdown');
+      return ready(
+        sessionsBreakdown(frameAt(shape, now()).activeAgents, waitingAt(scenario, now())),
+      );
+    },
+    responseHistogram: range => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('response-histogram');
+      const seconds = RANGE_MS[range] / 1000;
+      return ready(
+        responseHistogram(
+          Math.round((seconds / 86_400) * 37),
+          scenario === 'below' ? 1_140 : 250,
+          seconds,
+        ),
+      );
+    },
+    gitActivity: (from, to) => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('git-activity');
+      return ready(gitActivity(scenario === 'below' ? 9 : 14, (to - from) / 86_400_000));
+    },
+    policiesCodified: (from, to) =>
+      scenario === 'loading'
+        ? pending()
+        : synthetic
+          ? ready({
+              count: Math.round(((to - from) / 86_400_000) * 1.2),
+              by_destination: {
+                behavior_file: Math.round(((to - from) / 86_400_000) * 0.7),
+                spec: Math.round(((to - from) / 86_400_000) * 0.3),
+                knowledge_base: Math.round(((to - from) / 86_400_000) * 0.2),
+              },
+            })
+          : gap('policies'),
+    executorCpuHistory: (from, to) => {
+      if (scenario === 'loading') return pending();
+      const kind = cpuKind();
+      // The latest sample is the CPU read's own (at `now`): the history ends a minute before it.
+      return kind === 'unavailable' || !synthetic
+        ? gap('executor-cpu-history')
+        : ready(standInCpuHistory(kind, from, to - 60_000));
     },
     navigate: options.navigate ?? (() => {}),
     now,

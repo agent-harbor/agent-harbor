@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Codex composer's ux-home attachmentmanager contextwindowindicator drafttaskcard drafttaskcardview filecontextselectorpanel instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel -->
+<!-- cspell:words AREQ AREQs Codex composer's ux-home attachmentmanager contextwindowindicator drafttaskcard drafttaskcardview filecontextselectorpanel instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel insturction -->
 
 # The instruction card — design brief
 
@@ -84,8 +84,9 @@ its vital signs at a glance. Top workflows:
    occupancy, halts prevented, changes recorded, and open their popups to
    dig in.
 4. **Change the model** (or the agent software, with a confirmation).
-5. **Branch** from a point in the feed: the card becomes the fork-point
-   composer.
+5. **Fork** from a point in the feed: the card moves to that point and
+   becomes the Fork Instructions composer (sticking to the feed's edge when
+   scrolled away) until the fork is sent or cancelled.
 6. **Draft a new task** (dashboard, new-task page): pick agents and models,
    options, see the draft saved, Go.
 
@@ -298,10 +299,50 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 - **CARD-35 Blocked** (the agent waits on a question or approval): the card
   says that the agent waits on a question and links to it (the question row
   at the top of the column, TDP-AREQ22); sending a message stays possible.
-- **CARD-36 Fork mode** (`--fork-mode`): the card at the fork point shows
-  "Fork point" as a label tab, a warning-hue boundary (≥ 3:1), and a
-  placeholder that says it continues from the selected moment; Escape
-  cancels the fork and returns the card to the bottom.
+- **CARD-36 Fork mode** (`--fork-mode`, TDP-AREQ7): while a fork is
+  pending the card stands in the feed at the fork point: Fork here moves
+  this card (the same instance, moved and not remounted, so the draft, the
+  attachments and the caret come along, and focus stays in it) into the
+  feed's sticky slot (FST-B-57), and the bottom slot is left empty (the card
+  is always on screen, so a "composing above" bar would only repeat it).
+  The operator, 2026-11-25: "clicking fork here was supposed to move the
+  insturction card to the position where the fork starts [...] If the user
+  scrolls the timeline in such a way that the fork instructions composer
+  would fall off the screen, it sticks to either the top or the bottom of
+  the screen depending in which direction the fork point is [...] I guess
+  we need to display the fork instructions label only in this "sticked to
+  the edge" state since the fork point is no longer visible on screen. We
+  can integrated the label in a better way with the instructions card to
+  make sure it looks good when sticked to both edges".
+  - **The label is the card's header strip, shown only while stuck**
+    (`forkEdge` `top` or `bottom`): a strip across the card's top in the
+    elevated fill (`bg-surface-elevated`, the slot's radius), in flow
+    above the field, reading **Fork Instructions** (12 px, weight 500,
+    primary) **· from 10:42** (secondary; the time of the event the fork
+    follows) and **↑** when stuck to the top (the point is above) or **↓**
+    at the bottom, after the fork icon tinted `--status-waiting-text`. The
+    label is one button: a click scrolls back to the fork point (the
+    motion helper's `scrollIntoView`), named "Fork Instructions, from
+    10:42: scroll up (down) to the fork point". At the strip's right end a
+    24 px × named "Cancel the fork". The same strip reads well at both
+    edges: it is the card's top in both, and only the arrow turns. Inline
+    (`forkEdge` `inline`) there is no strip: the place says where the fork
+    starts. Docked at the bottom (a fork point chosen on the activity
+    strip, with no feed row, or a view other than the GUI) the strip shows
+    without an arrow or a click.
+  - The placeholder says it continues from the selected moment, and
+    sending starts the fork. The card keeps its normal edge: no
+    warning-hue border, ring or left bar (the operator, 2026-11-25: "I
+    don't quite appreciate the design with the yellow borders for the fork
+    instructions"; Design-System.md "Borders" rules 4 and 7); in the feed
+    its slot is a hairline panel, with the popup shadow while stuck.
+  - The × or Esc in the field (after a completion popup has taken its own
+    Esc; the handled Esc does not also leave the page; outside fork mode
+    Esc is the page's, as before) cancels the fork: the card returns to the
+    bottom with its normal placeholder and send target, and the feed's
+    rows are no longer dimmed ([activity-feed-gui.md](activity-feed-gui.md)
+    FST-B-57). A polite live region says each move ("Composing a fork from
+    10:42"; "Fork cancelled: the composer is back at the bottom").
 - **CARD-37 Validation errors** (`--with-validation-errors`): each error as
   text ≥ 12 px in `--status-error` with an icon, next to the field it
   concerns, not only a red chip.
@@ -502,8 +543,12 @@ toggles); the icon buttons with the top bar's.
   `--composer-submitting` in the page, CARD-31, CARD-32.
 - `pages-taskdetails--card-session-ended` (disabled with a reason) and
   `--card-blocked-on-question`, CARD-34, CARD-35.
-- `pages-taskdetails--card-fork-mode` (the card moved to a fork point in
-  the feed), CARD-36.
+- `pages-taskdetails--card-fork-mode` (a pending fork: the card inline at
+  its fork point, no label), `--card-fork-stuck-top` and
+  `--card-fork-stuck-bottom` (scrolled away: stuck to each edge with the
+  "Fork Instructions · from HH:MM ↑/↓" strip) and
+  `pages-taskdetails--card-fork-dismissed` (cancelled with the strip's ×:
+  back at the bottom, normal), CARD-36.
 - `pages-taskdetails--verbosity-menu-open` (once the control is not
   native), CARD-8.
 - The standalone `task-details-instructionscard--*` stories render the

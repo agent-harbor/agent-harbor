@@ -57,24 +57,25 @@ type = "string"
 default = "departments/finance/inbox/quickbooks"
 label = "Workspace directory for ingested QuickBooks reports and bills"
 
-# The reads route to `spend.approve`, the category the writes use, with no
-# amount (a read moves no money), their proposals (and, once approved, the
-# records in each one's execution receipt) under the QuickBooks inbox, and
-# are `idempotent`: a read sent again changes nothing at Intuit.
+# The reads are `ledger.read`, whose bundle routes them to `spend.approve`,
+# the category the writes use, with no amount (a read moves no money), their
+# proposals (and, once approved, the records in each one's execution receipt)
+# under the QuickBooks inbox, and are `idempotent`: a read sent again changes
+# nothing at Intuit.
 [connector_policy]
 department = "finance"
 allowed_egress_hosts = ["quickbooks.api.intuit.com"]
 shield_patterns = ["tax_id_ein_ssn", "routing_number", "crm_contact_pii"]
 write_gated_tools = [
-  { tool = "quickbooks.accounts.list", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
-  { tool = "quickbooks.bills.list", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
-  { tool = "quickbooks.reports.balance_sheet", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
-  { tool = "quickbooks.reports.profit_and_loss", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
-  { tool = "quickbooks.reports.general_ledger", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
-  { tool = "quickbooks.reports.trial_balance", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
-  { tool = "quickbooks.journal_entries.create", approval_category = "spend.approve", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/journal-entries" },
-  { tool = "quickbooks.bills.categorize", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/bill-categorizations" },
-  { tool = "quickbooks.invoices.create", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/invoices" },
+  { tool = "quickbooks.accounts.list", capability = "ledger.read", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+  { tool = "quickbooks.bills.list", capability = "ledger.read", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+  { tool = "quickbooks.reports.balance_sheet", capability = "ledger.read", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+  { tool = "quickbooks.reports.profit_and_loss", capability = "ledger.read", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+  { tool = "quickbooks.reports.general_ledger", capability = "ledger.read", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+  { tool = "quickbooks.reports.trial_balance", capability = "ledger.read", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+  { tool = "quickbooks.journal_entries.create", capability = "ledger.journal_entry.post", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/journal-entries" },
+  { tool = "quickbooks.bills.categorize", capability = "ledger.categorize", artifact_dir = "departments/finance/outbox/bill-categorizations" },
+  { tool = "quickbooks.invoices.create", capability = "billing.invoice.create", artifact_dir = "departments/finance/outbox/invoices" },
 ]
 forbidden_tools = [
   "quickbooks.bill_payments.create",

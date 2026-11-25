@@ -994,43 +994,11 @@ fn found(hits: &BTreeMap<String, BTreeSet<String>>, marker: &str) -> bool {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Run `body` to completion on a thread with the entrypoint stack, in a
-/// runtime whose workers have it too, and return its output.
-///
-/// The tests build the in-process server on the thread that drives `body`,
-/// and in an unoptimized build its router's layering (`Server::build_app`)
-/// overflows a test thread's default 2 MiB stack: every test here aborted
-/// with "has overflowed its stack" once `origin/agents` was merged on
-/// 2026-11-25. This is the interim per-test remedy the open issue
-/// `issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org`
-/// names (as `manager_full_loop_e2e` uses), until the server or the harness
-/// is fixed for every caller. `body` builds the future on that thread, so
-/// the future itself need not be `Send` (it holds a `Preparer` across
-/// awaits); `body` takes the test's `Env` with it.
-fn on_entrypoint_stack<B, F>(body: B) -> F::Output
-where
-    B: FnOnce() -> F + Send,
-    F: std::future::Future,
-    F::Output: Send,
-{
-    std::thread::scope(|scope| {
-        let driver = std::thread::Builder::new()
-            .name("nsp5-e2e".to_owned())
-            .stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
-            .spawn_scoped(scope, move || {
-                tokio::runtime::Builder::new_multi_thread()
-                    .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
-                    .enable_all()
-                    .build()
-                    .expect("runtime")
-                    .block_on(Box::pin(body()))
-            })
-            .expect("start the test's thread");
-        match driver.join() {
-            Ok(output) => output,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    })
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
 }
 
 /// NSP5 `e2e_nsp5_open_source_only_agent_gets_contracted_view`: an agent
@@ -1047,7 +1015,7 @@ where
 #[test]
 fn e2e_nsp5_open_source_only_agent_gets_contracted_view() {
     let mut env = Env::new("e2e_nsp5_open_source_only_agent_gets_contracted_view", &[]);
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -1156,7 +1124,7 @@ fn e2e_nsp5_cut_dependency_is_refused_naming_the_edge() {
         "e2e_nsp5_cut_dependency_is_refused_naming_the_edge",
         &[("alpha", PROPRIETARY)],
     );
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -1203,7 +1171,7 @@ fn e2e_nsp5_cut_dependency_is_refused_naming_the_edge() {
 #[test]
 fn e2e_nsp5_explicit_refusal_is_available() {
     let mut env = Env::new("e2e_nsp5_explicit_refusal_is_available", &[]);
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -1263,7 +1231,7 @@ fn e2e_nsp5_explicit_refusal_is_available() {
 #[test]
 fn e2e_nsp5_history_rule_on_contracted_views() {
     let mut env = Env::new("e2e_nsp5_history_rule_on_contracted_views", &[]);
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -1341,7 +1309,7 @@ fn e2e_nsp5_history_rule_on_contracted_views() {
 #[test]
 fn e2e_nsp5_contraction_is_visible_in_cli_rest_and_ui() {
     let mut env = Env::new("e2e_nsp5_contraction_is_visible_in_cli_rest_and_ui", &[]);
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -1456,7 +1424,7 @@ async fn assert_contracted_view(
 #[test]
 fn e2e_nsp5_hosted_launch_without_accounts_is_refused() {
     let mut env = Env::new("e2e_nsp5_hosted_launch_without_accounts_is_refused", &[]);
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -1514,7 +1482,7 @@ fn e2e_nsp5_hosted_launch_without_accounts_is_refused() {
 #[test]
 fn e2e_nsp5_misreported_accounts_cannot_widen_the_view() {
     let mut env = Env::new("e2e_nsp5_misreported_accounts_cannot_widen_the_view", &[]);
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -1576,7 +1544,7 @@ fn e2e_nsp5_misreported_accounts_cannot_widen_the_view() {
 #[test]
 fn e2e_nsp5_hidden_fork_keeps_its_history() {
     let mut env = Env::new("e2e_nsp5_hidden_fork_keeps_its_history", &[]);
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -1707,7 +1675,7 @@ fn e2e_nsp5_named_launch_with_another_starting_point_is_refused() {
         "e2e_nsp5_named_launch_with_another_starting_point_is_refused",
         &[],
     );
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -1778,7 +1746,7 @@ fn e2e_nsp5_named_launch_with_a_repository_works_in_its_view() {
         "e2e_nsp5_named_launch_with_a_repository_works_in_its_view",
         &[],
     );
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -1831,7 +1799,7 @@ fn e2e_nsp5_named_launch_with_a_repository_works_in_its_view() {
 #[test]
 fn e2e_nsp5_grandparent_history_is_inherited() {
     let mut env = Env::new("e2e_nsp5_grandparent_history_is_inherited", &[]);
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -1912,7 +1880,7 @@ fn e2e_nsp5_grandparent_history_is_inherited() {
 #[test]
 fn e2e_nsp5_undetermined_ancestor_history_is_refused() {
     let mut env = Env::new("e2e_nsp5_undetermined_ancestor_history_is_refused", &[]);
-    on_entrypoint_stack(move || async move {
+    runtime().block_on(async {
         let _daemon =
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         let preparer = env.preparer();
@@ -2086,239 +2054,235 @@ const SUB_SESSIONS_UNSUPPORTED: &str = "named-starting-point-sub-sessions-unsupp
 #[test]
 fn e2e_nsp5_sub_session_under_named_session_is_refused() {
     let mut env = Env::new("e2e_nsp5_sub_session_under_named_session_is_refused", &[]);
-    on_entrypoint_stack(move || {
-        Box::pin(async move {
-            let _daemon = ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone())
-                .expect("daemon scope");
-            let preparer = env.preparer();
-            let _release = ReleaseAll(&preparer);
-            let setup = setup(&mut env, &preparer).await;
-            let server = &setup.server;
-            let launch_dir = env.dir().join("launch");
+    runtime().block_on(Box::pin(async {
+        let _daemon =
+            ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
+        let preparer = env.preparer();
+        let _release = ReleaseAll(&preparer);
+        let setup = setup(&mut env, &preparer).await;
+        let server = &setup.server;
+        let launch_dir = env.dir().join("launch");
 
-            // The named session, running in its contracted view.
-            let (task, named) = post_task_ids(server, &launch(restricted(), json!({}))).await;
-            let contract = session_contract(server, &named).await;
-            assert_eq!(
-                contract
-                    .contract
-                    .contraction
-                    .as_deref()
-                    .expect("a contraction")
-                    .removed_repositories,
-                vec![PROPRIETARY.to_string()]
-            );
-            published_view(&env, server, &named).await;
-            let before = tree(&launch_dir);
-            let token = sdk_token(server, &task).await;
+        // The named session, running in its contracted view.
+        let (task, named) = post_task_ids(server, &launch(restricted(), json!({}))).await;
+        let contract = session_contract(server, &named).await;
+        assert_eq!(
+            contract
+                .contract
+                .contraction
+                .as_deref()
+                .expect("a contraction")
+                .removed_repositories,
+            vec![PROPRIETARY.to_string()]
+        );
+        published_view(&env, server, &named).await;
+        let before = tree(&launch_dir);
+        let token = sdk_token(server, &task).await;
 
-            // --- SDK sub-sessions: refused, with or without naming the parent. ---
-            for (what, body) in [
-                (
-                    "unparented",
-                    json!({ "role": "implementation", "prompt": "child" }),
-                ),
-                (
-                    "parented",
-                    json!({ "role": "implementation", "prompt": "child", "parentSessionIds": [named] }),
-                ),
-                (
-                    "continuation",
-                    json!({ "role": "implementation", "prompt": "child", "continuesFrom": named }),
-                ),
-            ] {
-                let (status, refusal) = sdk_send(
-                    server,
-                    reqwest::Method::POST,
-                    &format!("/tasks/{task}/sub-sessions"),
-                    &token,
-                    None,
-                    &body,
-                )
-                .await;
-                env.log.line(format!("{what} sub-session: {status} {refusal}"));
-                let diagnostic = refused_with(status, &refusal, SUB_SESSIONS_UNSUPPORTED);
-                assert_eq!(diagnostic["field"], "(lineage)", "{refusal}");
-                assert!(
-                    diagnostic["message"].as_str().unwrap_or_default().contains(NAME),
-                    "the refusal names the starting point: {refusal}"
-                );
-            }
-
-            assert_eq!(
-                tree(&launch_dir),
-                before,
-                "a refused sub-session leaves the request directory unchanged"
-            );
-
-            // --- A task-graph node: failed, never started. ---
-            let (status, graph) = sdk_send(
-                server,
-                reqwest::Method::PUT,
-                &format!("/tasks/{task}/graph"),
-                &token,
-                Some("*"),
-                &json!({ "nodes": [{ "id": "node", "role": "implementation", "prompt": "node" }] }),
-            )
-            .await;
-            env.log.line(format!("graph: {status} {graph}"));
-            assert_eq!(status, StatusCode::OK, "{graph}");
-            let node = &graph["nodes"][0];
-            assert!(node["sessionId"].is_null(), "the node started: {graph}");
-            assert_eq!(node["status"], "failed", "{graph}");
-            assert!(
-                node.to_string().contains(SUB_SESSIONS_UNSUPPORTED),
-                "the node's failure names the diagnostic: {graph}"
-            );
-
-            // --- A GW1 session operation: dispatch_failed, never started. ---
-            let (status, started) = sdk_send(
-                server,
-                reqwest::Method::POST,
-                &format!("/tasks/{task}/operations"),
-                &token,
-                None,
-                &json!({
-                    "contractVersion": 1, "kind": "session", "key": "nsp5/refused",
-                    "role": "implementation", "prompt": "operation",
-                }),
-            )
-            .await;
-            env.log.line(format!("operation: {status} {started}"));
-            assert!(
-                status.is_success(),
-                "the operation was not accepted: {started}"
-            );
-            let operation_id =
-                started["operation"]["id"].as_str().expect("an operation").to_string();
-            let started_at = Instant::now();
-            let operation = loop {
-                let (status, read) = sdk_send(
-                    server,
-                    reqwest::Method::GET,
-                    &format!("/tasks/{task}/operations/{operation_id}"),
-                    &token,
-                    None,
-                    &Value::Null,
-                )
-                .await;
-                assert_eq!(status, StatusCode::OK, "{read}");
-                let operation = read.get("operation").cloned().unwrap_or(read);
-                if operation["status"] != "pending" {
-                    break operation;
-                }
-                assert!(
-                    started_at.elapsed() < DEADLINE,
-                    "the operation stayed pending"
-                );
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            };
-            env.log.line(format!("operation settled: {operation}"));
-            assert_eq!(operation["status"], "failed", "{operation}");
-            assert!(
-                operation["sessionId"].is_null(),
-                "the operation started: {operation}"
-            );
-            assert_eq!(
-                operation["error"]["error"], "dispatch_failed",
-                "{operation}"
-            );
-            assert!(
-                operation.to_string().contains(SUB_SESSIONS_UNSUPPORTED),
-                "the operation's error names the diagnostic: {operation}"
-            );
-
-            // --- Nothing was placed. ---
-            assert_eq!(
-                task_session_ids(server, &task).await,
-                BTreeSet::from([named.clone()]),
-                "the named task holds only its own session"
-            );
-            let instances = SessionViewStore::new(
-                PreparationState::open(env.org_root()).expect("state").views_dir(),
-                None,
-            )
-            .expect("views")
-            .instances()
-            .expect("instances");
-            assert_eq!(
-                instances.iter().map(|record| record.session_id.clone()).collect::<Vec<_>>(),
-                vec![named.clone()],
-                "only the named session has a view"
-            );
-            // The request directory gains only the task's graph document
-            // (`.ah/graph/graph.json`, task state the graph route keeps in the
-            // task's workspace for every task, written by `PUT .../graph`
-            // itself), never a child's workspace.
-            let graph_state = [".ah", ".ah/graph", ".ah/graph/graph.json"];
-            let after: BTreeSet<String> = tree(&launch_dir)
-                .into_iter()
-                .filter(|entry| before.contains(entry) || !graph_state.contains(&entry.as_str()))
-                .collect();
-            assert_eq!(after, before, "the request directory is unchanged");
-
-            // --- The grandchild: an ordinary task recorded under the named session. ---
-            let (plain_task, intermediate) =
-                post_task_ids(server, &plain("open", Some(&named))).await;
-            let intermediate_contract = session_contract(server, &intermediate).await.contract;
-            assert!(
-                intermediate_contract.contraction.is_none(),
-                "the intermediate is not itself a named launch"
-            );
-            let plain_token = sdk_token(server, &plain_task).await;
+        // --- SDK sub-sessions: refused, with or without naming the parent. ---
+        for (what, body) in [
+            (
+                "unparented",
+                json!({ "role": "implementation", "prompt": "child" }),
+            ),
+            (
+                "parented",
+                json!({ "role": "implementation", "prompt": "child", "parentSessionIds": [named] }),
+            ),
+            (
+                "continuation",
+                json!({ "role": "implementation", "prompt": "child", "continuesFrom": named }),
+            ),
+        ] {
             let (status, refusal) = sdk_send(
                 server,
                 reqwest::Method::POST,
-                &format!("/tasks/{plain_task}/sub-sessions"),
-                &plain_token,
+                &format!("/tasks/{task}/sub-sessions"),
+                &token,
                 None,
-                &json!({ "role": "implementation", "prompt": "grandchild" }),
+                &body,
             )
             .await;
-            env.log.line(format!("grandchild: {status} {refusal}"));
+            env.log.line(format!("{what} sub-session: {status} {refusal}"));
             let diagnostic = refused_with(status, &refusal, SUB_SESSIONS_UNSUPPORTED);
+            assert_eq!(diagnostic["field"], "(lineage)", "{refusal}");
             assert!(
-                diagnostic["message"].as_str().unwrap_or_default().contains(&named),
-                "the refusal names the named ancestor: {refusal}"
+                diagnostic["message"].as_str().unwrap_or_default().contains(NAME),
+                "the refusal names the starting point: {refusal}"
             );
-            assert_eq!(
-                task_session_ids(server, &plain_task).await,
-                BTreeSet::from([intermediate.clone()])
-            );
+        }
 
-            // --- Negative control: an ordinary task's sub-session. ---
-            let (ordinary_task, ordinary) = post_task_ids(server, &plain("open", None)).await;
-            let ordinary_token = sdk_token(server, &ordinary_task).await;
-            let (status, child) = sdk_send(
+        assert_eq!(
+            tree(&launch_dir),
+            before,
+            "a refused sub-session leaves the request directory unchanged"
+        );
+
+        // --- A task-graph node: failed, never started. ---
+        let (status, graph) = sdk_send(
+            server,
+            reqwest::Method::PUT,
+            &format!("/tasks/{task}/graph"),
+            &token,
+            Some("*"),
+            &json!({ "nodes": [{ "id": "node", "role": "implementation", "prompt": "node" }] }),
+        )
+        .await;
+        env.log.line(format!("graph: {status} {graph}"));
+        assert_eq!(status, StatusCode::OK, "{graph}");
+        let node = &graph["nodes"][0];
+        assert!(node["sessionId"].is_null(), "the node started: {graph}");
+        assert_eq!(node["status"], "failed", "{graph}");
+        assert!(
+            node.to_string().contains(SUB_SESSIONS_UNSUPPORTED),
+            "the node's failure names the diagnostic: {graph}"
+        );
+
+        // --- A GW1 session operation: dispatch_failed, never started. ---
+        let (status, started) = sdk_send(
+            server,
+            reqwest::Method::POST,
+            &format!("/tasks/{task}/operations"),
+            &token,
+            None,
+            &json!({
+                "contractVersion": 1, "kind": "session", "key": "nsp5/refused",
+                "role": "implementation", "prompt": "operation",
+            }),
+        )
+        .await;
+        env.log.line(format!("operation: {status} {started}"));
+        assert!(
+            status.is_success(),
+            "the operation was not accepted: {started}"
+        );
+        let operation_id = started["operation"]["id"].as_str().expect("an operation").to_string();
+        let started_at = Instant::now();
+        let operation = loop {
+            let (status, read) = sdk_send(
                 server,
-                reqwest::Method::POST,
-                &format!("/tasks/{ordinary_task}/sub-sessions"),
-                &ordinary_token,
-                None,
-                &json!({ "role": "implementation", "prompt": "child" }),
-            )
-            .await;
-            env.log.line(format!("ordinary sub-session: {status} {child}"));
-            assert_eq!(status, StatusCode::CREATED, "{child}");
-            let child = child["id"].as_str().expect("a child").to_string();
-            let (_, child_body) = send(
                 reqwest::Method::GET,
-                &server.api(&format!("/sessions/{child}")),
+                &format!("/tasks/{task}/operations/{operation_id}"),
+                &token,
                 None,
+                &Value::Null,
             )
             .await;
-            env.log.line(format!("ordinary child: {child_body}"));
-            assert_eq!(
-                child_body["workspace"]["mountPath"].as_str().map(PathBuf::from),
-                Some(launch_dir.clone()),
-                "an ordinary sub-session works in its task's request directory: {child_body}"
+            assert_eq!(status, StatusCode::OK, "{read}");
+            let operation = read.get("operation").cloned().unwrap_or(read);
+            if operation["status"] != "pending" {
+                break operation;
+            }
+            assert!(
+                started_at.elapsed() < DEADLINE,
+                "the operation stayed pending"
             );
-            finish(
-                &mut env,
-                server,
-                &[&named, &intermediate, &ordinary, &child],
-            )
-            .await;
-        })
-    });
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        env.log.line(format!("operation settled: {operation}"));
+        assert_eq!(operation["status"], "failed", "{operation}");
+        assert!(
+            operation["sessionId"].is_null(),
+            "the operation started: {operation}"
+        );
+        assert_eq!(
+            operation["error"]["error"], "dispatch_failed",
+            "{operation}"
+        );
+        assert!(
+            operation.to_string().contains(SUB_SESSIONS_UNSUPPORTED),
+            "the operation's error names the diagnostic: {operation}"
+        );
+
+        // --- Nothing was placed. ---
+        assert_eq!(
+            task_session_ids(server, &task).await,
+            BTreeSet::from([named.clone()]),
+            "the named task holds only its own session"
+        );
+        let instances = SessionViewStore::new(
+            PreparationState::open(env.org_root()).expect("state").views_dir(),
+            None,
+        )
+        .expect("views")
+        .instances()
+        .expect("instances");
+        assert_eq!(
+            instances.iter().map(|record| record.session_id.clone()).collect::<Vec<_>>(),
+            vec![named.clone()],
+            "only the named session has a view"
+        );
+        // The request directory gains only the task's graph document
+        // (`.ah/graph/graph.json`, task state the graph route keeps in the
+        // task's workspace for every task, written by `PUT .../graph`
+        // itself), never a child's workspace.
+        let graph_state = [".ah", ".ah/graph", ".ah/graph/graph.json"];
+        let after: BTreeSet<String> = tree(&launch_dir)
+            .into_iter()
+            .filter(|entry| before.contains(entry) || !graph_state.contains(&entry.as_str()))
+            .collect();
+        assert_eq!(after, before, "the request directory is unchanged");
+
+        // --- The grandchild: an ordinary task recorded under the named session. ---
+        let (plain_task, intermediate) = post_task_ids(server, &plain("open", Some(&named))).await;
+        let intermediate_contract = session_contract(server, &intermediate).await.contract;
+        assert!(
+            intermediate_contract.contraction.is_none(),
+            "the intermediate is not itself a named launch"
+        );
+        let plain_token = sdk_token(server, &plain_task).await;
+        let (status, refusal) = sdk_send(
+            server,
+            reqwest::Method::POST,
+            &format!("/tasks/{plain_task}/sub-sessions"),
+            &plain_token,
+            None,
+            &json!({ "role": "implementation", "prompt": "grandchild" }),
+        )
+        .await;
+        env.log.line(format!("grandchild: {status} {refusal}"));
+        let diagnostic = refused_with(status, &refusal, SUB_SESSIONS_UNSUPPORTED);
+        assert!(
+            diagnostic["message"].as_str().unwrap_or_default().contains(&named),
+            "the refusal names the named ancestor: {refusal}"
+        );
+        assert_eq!(
+            task_session_ids(server, &plain_task).await,
+            BTreeSet::from([intermediate.clone()])
+        );
+
+        // --- Negative control: an ordinary task's sub-session. ---
+        let (ordinary_task, ordinary) = post_task_ids(server, &plain("open", None)).await;
+        let ordinary_token = sdk_token(server, &ordinary_task).await;
+        let (status, child) = sdk_send(
+            server,
+            reqwest::Method::POST,
+            &format!("/tasks/{ordinary_task}/sub-sessions"),
+            &ordinary_token,
+            None,
+            &json!({ "role": "implementation", "prompt": "child" }),
+        )
+        .await;
+        env.log.line(format!("ordinary sub-session: {status} {child}"));
+        assert_eq!(status, StatusCode::CREATED, "{child}");
+        let child = child["id"].as_str().expect("a child").to_string();
+        let (_, child_body) = send(
+            reqwest::Method::GET,
+            &server.api(&format!("/sessions/{child}")),
+            None,
+        )
+        .await;
+        env.log.line(format!("ordinary child: {child_body}"));
+        assert_eq!(
+            child_body["workspace"]["mountPath"].as_str().map(PathBuf::from),
+            Some(launch_dir.clone()),
+            "an ordinary sub-session works in its task's request directory: {child_body}"
+        );
+        finish(
+            &mut env,
+            server,
+            &[&named, &intermediate, &ordinary, &child],
+        )
+        .await;
+    }));
 }

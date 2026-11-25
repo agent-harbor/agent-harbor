@@ -9,8 +9,9 @@
  * derives what the renderer shows from the parsed features — the priority
  * groups in dependency order, the dependency graph's layers, the milestone
  * mapping with its ordering problems, the semantic diff against the catalog
- * before the session's changes, and the Manager turn that carries the
- * operator's staged priority edits. No DOM, no signals, no fetching.
+ * before the session's changes, the operator's edits (UI actions, and the
+ * structural drawer edit they make) and the Manager turn that carries the
+ * operator's staged comments. No DOM, no signals, no fetching.
  */
 
 // =============================================================================
@@ -741,7 +742,7 @@ export function computeFeatureCatalogStats(features: readonly FeatureEntry[]): F
 }
 
 // =============================================================================
-// Filtering and staged edits
+// Filtering
 // =============================================================================
 
 /** Whether every word of `query` is in the feature's id, name, description or milestone. */
@@ -752,18 +753,147 @@ export function featureMatches(f: FeatureEntry, query: string): boolean {
   return words.every(w => hay.includes(w));
 }
 
-/** The features with the operator's staged priorities applied (what the list and graph show). */
-export function withStagedPriorities(
+// =============================================================================
+// The operator's edits: UI actions written to the file
+// (specs/UI-Actions-On-Session-Files.md, SSR-AREQ10)
+// =============================================================================
+
+/** The drawer properties the catalog edits in place. */
+export type FeatureEditField = 'priority' | 'status';
+
+/**
+ * Where one edit stands (UIA-AREQ10): in flight, applied by the session's
+ * holder, refused because the file moved on (or was overwritten after), not
+ * applied because the holder could not be reached (or the outcome is
+ * unknown), or refused for good.
+ */
+export type FeatureEditState = 'saving' | 'saved' | 'conflict' | 'not_saved' | 'refused';
+
+export interface FeatureFieldEdit {
+  featureId: string;
+  field: FeatureEditField;
+  /** The value the operator changed (what the file held as they saw it). */
+  from: string;
+  /** The value the operator set. */
+  to: string;
+  state: FeatureEditState;
+  /** `conflict`: the value the file holds now (`null`: the property or feature is gone). */
+  current?: string | null;
+  /** Why, in words, for `conflict`, `not_saved` and `refused`. */
+  message?: string;
+}
+
+/** The key of one feature field's edit. */
+export function featureEditKey(featureId: string, field: FeatureEditField): string {
+  return `${featureId}:${field}`;
+}
+
+const isPriority = (v: string | null | undefined): v is FeaturePriority =>
+  !!v && (FINE_PRIORITIES as string[]).includes(v);
+const isStatus = (v: string | null | undefined): v is FeatureStatus =>
+  !!v && (FEATURE_STATUSES as readonly string[]).includes(v);
+
+/**
+ * The value a field shows under its edit: the new value while it is saving or
+ * saved, the file's current value on a conflict, the value as written
+ * otherwise (a not-saved edit changed nothing).
+ */
+export function shownFieldValue(edit: FeatureFieldEdit | undefined, written: string): string {
+  if (!edit) return written;
+  if (edit.state === 'saving' || edit.state === 'saved') return edit.to;
+  if (edit.state === 'conflict' && edit.current) return edit.current;
+  return written;
+}
+
+/** The features as shown: each field under its edit (what the list and graph show). */
+export function withFieldEdits(
   features: readonly FeatureEntry[],
-  staged: Readonly<Record<string, FeaturePriority>>,
+  edits: Readonly<Record<string, FeatureFieldEdit>>,
 ): FeatureEntry[] {
-  return features.map(f =>
-    staged[f.id] && staged[f.id] !== f.priority ? { ...f, priority: staged[f.id]! } : f,
-  );
+  return features.map(f => {
+    const priority = shownFieldValue(edits[featureEditKey(f.id, 'priority')], f.priority);
+    const status = shownFieldValue(edits[featureEditKey(f.id, 'status')], f.status);
+    if (priority === f.priority && status === f.status) return f;
+    return {
+      ...f,
+      ...(isPriority(priority) ? { priority } : {}),
+      ...(isStatus(status) ? { status } : {}),
+    };
+  });
+}
+
+const DRAWER_PROPERTY = /^(\s*):([A-Za-z_][\w-]*):(\s*)(.*?)\s*$/;
+
+/** The `* Feature` heading's `:PROPERTIES:` drawer: its first and `:END:` line indexes. */
+function featureDrawer(lines: readonly string[]): { open: number; end: number } | undefined {
+  const heading = lines.findIndex(l => /^\*\s+Feature\s*$/.test(l));
+  if (heading < 0) return undefined;
+  for (let i = heading + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^\*+\s/.test(line)) return undefined;
+    if (/^\s*:PROPERTIES:\s*$/i.test(line)) {
+      for (let j = i + 1; j < lines.length; j++) {
+        if (/^\s*:END:\s*$/i.test(lines[j]!)) return { open: i, end: j };
+        if (/^\*+\s/.test(lines[j]!)) return undefined;
+      }
+      return undefined;
+    }
+    if (line.trim() !== '') return undefined;
+  }
+  return undefined;
 }
 
 /**
- * One operator comment on a feature, staged with the priority edits
+ * A property of a feature file's `* Feature` drawer: its value, `null` when
+ * the drawer lacks it, `undefined` when the file has no such drawer.
+ */
+export function readFeatureProperty(text: string, key: string): string | null | undefined {
+  const lines = text.split('\n');
+  const drawer = featureDrawer(lines);
+  if (!drawer) return undefined;
+  for (let i = drawer.open + 1; i < drawer.end; i++) {
+    const m = DRAWER_PROPERTY.exec(lines[i]!);
+    if (m && m[2]!.toLowerCase() === key.toLowerCase()) return m[4] ?? '';
+  }
+  return null;
+}
+
+/**
+ * The structural edit of `feature.set` (specs/UI-Actions-On-Session-Files.md
+ * § The actions): in the `* Feature` drawer, the property's value replaced
+ * (its indentation and the spacing after the key kept), a missing property
+ * inserted before `:END:` with the drawer's indentation, `null` removing it.
+ * Every other byte is kept. `undefined` when the file has no Feature drawer.
+ * The holder applies the same edit; these rules' tests are its reference.
+ */
+export function setFeatureProperty(
+  text: string,
+  key: string,
+  value: string | null,
+): string | undefined {
+  const lines = text.split('\n');
+  const drawer = featureDrawer(lines);
+  if (!drawer) return undefined;
+  for (let i = drawer.open + 1; i < drawer.end; i++) {
+    const line = lines[i]!;
+    const m = DRAWER_PROPERTY.exec(line);
+    if (!m || m[2]!.toLowerCase() !== key.toLowerCase()) continue;
+    if (value === null) {
+      lines.splice(i, 1);
+    } else {
+      // The original key's spelling and the spacing after it (at least one space).
+      lines[i] = `${m[1]}:${m[2]}:${m[3] || ' '}${value}`;
+    }
+    return lines.join('\n');
+  }
+  if (value === null) return text;
+  const indent = /^(\s*)/.exec(lines[drawer.end]!)?.[1] ?? '';
+  lines.splice(drawer.end, 0, `${indent}:${key}: ${value}`);
+  return lines.join('\n');
+}
+
+/**
+ * One operator comment on a feature, staged until sent
  * (specs/Specialized-Spec-Renderers.md SSR-AREQ16): on the whole feature, on
  * one acceptance criterion, or on text selected in the feature.
  */
@@ -793,35 +923,29 @@ export function featureCommentLine(
 }
 
 /**
- * The operator turn that carries the staged review of a catalog to the
- * Manager — priority edits and comments together, one turn: the catalog is
- * the session's file, so the UI never writes it behind the agent working on
- * it (specs/Specialized-Spec-Renderers.md SSR-AREQ10, SSR-AREQ16). Empty when
- * nothing is staged.
+ * The operator turn that carries a catalog's staged comments to the Manager,
+ * as one turn (specs/Specialized-Spec-Renderers.md SSR-AREQ16). Comments are
+ * operator messages, not UI actions: priorities and statuses are written to
+ * the files when set (UIA-AREQ9) and are not in the turn. Empty when no
+ * comment is staged.
  */
 export function catalogReviewMessage(input: {
   catalogDir: string;
   features: readonly FeatureEntry[];
-  staged: Readonly<Record<string, FeaturePriority>>;
   comments?: readonly FeatureComment[];
 }): string {
   const byId = new Map(input.features.map(f => [f.id, f]));
-  const rows = Object.entries(input.staged)
-    .map(([id, p]) => ({ f: byId.get(id), p }))
-    .filter((r): r is { f: FeatureEntry; p: FeaturePriority } => !!r.f && r.f.priority !== r.p)
-    .sort((a, b) => priorityNumber(a.p) - priorityNumber(b.p) || cmp(a.f.name, b.f.name))
-    .map(({ f, p }) => `- \`${f.id}\` (${f.name}): ${f.priority} → ${p}`);
   const notes = (input.comments ?? [])
     .filter(c => c.text.trim() !== '')
     .map(c =>
       featureCommentLine(c, byId.get(c.featureId) ?? { id: c.featureId, name: c.featureId }),
     );
-  if (rows.length === 0 && notes.length === 0) return '';
-  const out = [`Review of the feature catalog \`${input.catalogDir}/\`:`];
-  if (rows.length) out.push('', 'Re-prioritise:', '', ...rows);
-  if (notes.length) out.push('', 'Comments:', '', ...notes);
-  if (rows.length) {
-    out.push('', 'Set `:priority:` in each feature file and rebuild `Feature-Index.org`.');
-  }
-  return out.join('\n');
+  if (notes.length === 0) return '';
+  return [
+    `Review of the feature catalog \`${input.catalogDir}/\`:`,
+    '',
+    'Comments:',
+    '',
+    ...notes,
+  ].join('\n');
 }

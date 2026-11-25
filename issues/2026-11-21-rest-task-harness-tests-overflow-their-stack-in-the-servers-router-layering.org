@@ -2,7 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-25
+  :resolved_in: 6d60b944aa
   :recorded: 2026-11-21
   :observed_in: agent-harbor =inbox6-acp-stdio= at =671b2ee052= (a merge of =origin/agents= =5d6820d065= whose only other changes are a new test), debug build, Linux x86_64 (nixos-ci-bare-003)
   :area: =crates/ah-rest-server/src/server.rs= (=Server::build_app=); the =#[tokio::test]= tests of =tests/e2e-tests/acp-client-runs-scenario= that start the in-process server through =RestTaskHarness=
@@ -91,9 +93,21 @@
   overflow the same way on =agents= (=8eaf371ac7=, 4 of 4 runs) and use the
   same workaround (=on_entrypoint_stack= in that file) until the fix lands.
 
-  The thirteen tests of =tests/e2e-tests/acp-client-runs-scenario/tests/nsp5_contraction_e2e.rs=
-  (=Server::with_state= in process, not through =RestTaskHarness=) passed
-  13 of 13 on =nsp5= at =45cac3e27a= and aborted with "has overflowed its
-  stack" on the test thread once =origin/agents= =d82e7c71e3= was merged
-  (2026-11-25, nixos-ci-bare-003, debug build). They use the same
-  workaround (=on_entrypoint_stack= in that file) until the fix lands.
+* Resolution
+
+  Fixed by the second option: =Server::build_app= applies each middleware with
+  its own =Router::layer=, innermost first, instead of one =ServiceBuilder=
+  (6d60b944aa; written by the acq-approval driver of ah-acq-gaps-mgr, reviewed
+  and landed by rest-test-fixes). The entrypoint-stack workarounds in
+  =approval_person_passkey=, =evaluation_scheduler_rest= and
+  =manager_full_loop_e2e= are gone.
+
+  Shown, on home-pc, debug build, default stack, RUST_MIN_STACK unset:
+  =approval_person_passkey= 3/3, =evaluation_scheduler_rest= 40/40,
+  =manager_full_loop_e2e= 4/4. The first passkey run also showed a separate
+  "database is locked" in the registration route, fixed in 73dcd59374.
+
+  Not shown: =rest_cache_warmth= no longer overflows but fails its assertions
+  (issues/2026-11-25-the-rest-cache-warmth-e2e-tests-fail-on-their-assertions-once-the-router-layering-no-longer-overflows.org);
+  the e2e crate's other =RestTaskHarness= tests and the full =ah-rest-server=
+  package were not run, so the other tests this issue lists are not confirmed.

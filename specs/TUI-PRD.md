@@ -13,7 +13,7 @@ The TUI is built with **Ratatui**, a Rust library for building terminal user int
 
 See docs/research/TUI for helpful information for developing with Ratatui.
 
-The TUI follows the WebUI's product rules where both show the same data; in particular it shows no dollar costs for sessions ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), operator's decision of 2026-10-13): time-based signals only. The one exception is the session viewer status row's cost and spending-rate widgets and the cost popup they open ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) SVSB-AREQ6 and SVSB-AREQ10), which the WebUI shows too ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), the exception approved by the operator on 2026-11-12).
+The TUI follows the WebUI's product rules where both show the same data; in particular it shows money as the WebUI does ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1), operator's decision of 2026-10-13, amended 2026-11-25): where a cost matters, in subscription-equivalent dollars, with API-rate equivalents only in detail popups and labelled as such. The session viewer status row's cost and spending-rate widgets and the cost popup they open ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) SVSB-AREQ6 and SVSB-AREQ10) are where the TUI shows it; the WebUI shows them too. Other TUI surfaces, such as the inbox, keep time-based signals.
 
 Backends:
 

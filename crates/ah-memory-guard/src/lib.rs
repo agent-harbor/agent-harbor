@@ -69,6 +69,51 @@ pub const DEFAULT_CAP_PERCENT_OF_HOST: u64 = 25;
 /// never takes more than this.
 pub const DEFAULT_CAP_CEILING: u64 = 8 * GIB;
 
+/// The default cap's ceiling for `component` when no cap variable is set.
+///
+/// The daemon's is 2 GiB, a quarter of the 8 GiB other components get: a
+/// healthy daemon stays at 0.4-0.8 GB (nixos-ci-bare-004, 2026-11-23/24,
+/// 0.5 GB after 3 h 22 min), while the 8 GiB default let the daemon on a
+/// 30 GB workstation reach 6.7 GB and wedge it for ten hours before the kernel
+/// killed it (AH-MEM-CAP). At 2 GiB the same growth (1.8 GB/h) stops the
+/// daemon within the hour and leaves the host's memory to its sessions; a
+/// stopped daemon is started again by the next `ah` command that needs it
+/// (specs/Process-Memory-Bounds.md, PMB-AREQ2).
+pub fn default_cap_ceiling(component: &str) -> u64 {
+    match component {
+        "daemon" => DAEMON_DEFAULT_CAP_CEILING,
+        _ => DEFAULT_CAP_CEILING,
+    }
+}
+
+/// The daemon's default cap ceiling ([`default_cap_ceiling`]).
+pub const DAEMON_DEFAULT_CAP_CEILING: u64 = 2 * GIB;
+
+/// The cap `component` runs under, as `lookup` (an environment) configures it,
+/// with `available` memory: its own variable ([`component_cap_env`]), else
+/// [`CAP_ENV`], else the default up to [`default_cap_ceiling`]. Returns the
+/// cap (`None`: no guard), what was wrong with a setting that does not parse,
+/// and the variable that was read. [`MemoryGuard::from_env_up_to`] resolves a
+/// process's own cap the same way; a spawner uses this to know the cap of the
+/// process it starts (`specs/Process-Memory-Bounds.md` § Placement).
+pub fn resolve_component_cap(
+    component: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+    available: Option<u64>,
+) -> (Option<u64>, Option<String>, String) {
+    let component_env = component_cap_env(component);
+    let (variable, setting) = match lookup(&component_env) {
+        Some(value) => (component_env, Some(value)),
+        None => (CAP_ENV.to_string(), lookup(CAP_ENV)),
+    };
+    let (cap, problem) = resolve_cap_up_to(
+        setting.as_deref(),
+        available,
+        default_cap_ceiling(component),
+    );
+    (cap, problem, variable)
+}
+
 /// The exit status of a process the guard had to exit itself
 /// (`EX_TEMPFAIL`: a temporary failure that a relaunch is invited to retry).
 pub const FORCED_EXIT_STATUS: i32 = 75;
@@ -143,7 +188,13 @@ pub fn parse_cap(value: &str) -> Result<CapSetting, String> {
 /// The cap when no cap variable is set: [`DEFAULT_CAP_PERCENT_OF_HOST`] of
 /// the memory available to the process, at most [`DEFAULT_CAP_CEILING`].
 pub fn default_cap(available_memory: u64) -> u64 {
-    (available_memory / 100 * DEFAULT_CAP_PERCENT_OF_HOST).min(DEFAULT_CAP_CEILING)
+    default_cap_up_to(available_memory, DEFAULT_CAP_CEILING)
+}
+
+/// [`default_cap`] for a process whose own ceiling is `ceiling`: the smaller
+/// of [`DEFAULT_CAP_PERCENT_OF_HOST`] of the available memory and `ceiling`.
+pub fn default_cap_up_to(available_memory: u64, ceiling: u64) -> u64 {
+    (available_memory / 100 * DEFAULT_CAP_PERCENT_OF_HOST).min(ceiling)
 }
 
 /// The cap a process runs under, from the value of its cap variable (the
@@ -154,6 +205,16 @@ pub fn default_cap(available_memory: u64) -> u64 {
 pub fn resolve_cap(
     setting: Option<&str>,
     available_memory: Option<u64>,
+) -> (Option<u64>, Option<String>) {
+    resolve_cap_up_to(setting, available_memory, DEFAULT_CAP_CEILING)
+}
+
+/// [`resolve_cap`] for a process whose default cap stops at `ceiling`
+/// ([`default_cap_up_to`]). A cap variable that is set is taken as it is.
+pub fn resolve_cap_up_to(
+    setting: Option<&str>,
+    available_memory: Option<u64>,
+    ceiling: u64,
 ) -> (Option<u64>, Option<String>) {
     let (setting, problem) = match setting {
         None => (None, None),
@@ -171,7 +232,7 @@ pub fn resolve_cap(
         Some(CapSetting::PercentOfHost(percent)) => {
             available_memory.map(|memory| (memory as f64 * percent / 100.0) as u64)
         }
-        None => available_memory.map(default_cap),
+        None => available_memory.map(|memory| default_cap_up_to(memory, ceiling)),
     };
     (cap, problem)
 }
@@ -482,6 +543,12 @@ impl MemoryGuard {
     /// is off or this platform has no probe. `component` names the process
     /// in the guard's log lines (`agent-recorder`, `daemon`, …).
     pub fn from_env(component: &str) -> Option<Self> {
+        Self::from_env_up_to(component, DEFAULT_CAP_CEILING)
+    }
+
+    /// [`Self::from_env`] for a component whose default cap stops at
+    /// `ceiling` ([`default_cap_up_to`]); a cap variable overrides it.
+    pub fn from_env_up_to(component: &str, ceiling: u64) -> Option<Self> {
         if !cfg!(target_os = "linux") {
             return None;
         }
@@ -490,7 +557,7 @@ impl MemoryGuard {
             Ok(value) => (component_env, Some(value)),
             Err(_) => (CAP_ENV.to_string(), std::env::var(CAP_ENV).ok()),
         };
-        let (cap, problem) = resolve_cap(setting.as_deref(), available_memory());
+        let (cap, problem) = resolve_cap_up_to(setting.as_deref(), available_memory(), ceiling);
         if let Some(problem) = problem {
             warn!(component, "{variable}: {problem}");
         }

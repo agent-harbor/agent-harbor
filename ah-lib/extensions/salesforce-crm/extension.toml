@@ -61,10 +61,13 @@ label = "Workspace directory for ingested Salesforce query results and audits"
 department = "marketing"
 allowed_egress_hosts = ["login.salesforce.com"]
 shield_patterns = ["crm_contact_pii"]
-read_only_tools = ["salesforce.soql.query", "salesforce.pipeline.hygiene"]
+read_only_tools = [
+  { tool = "salesforce.soql.query", capability = "crm.read" },
+  { tool = "salesforce.pipeline.hygiene", capability = "crm.read" },
+]
 write_gated_tools = [
-  { tool = "salesforce.opportunities.update_stage", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/crm-opportunities" },
-  { tool = "salesforce.notes.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/crm-activity" },
+  { tool = "salesforce.opportunities.update_stage", capability = "crm.record.update", artifact_dir = "departments/marketing/outbox/crm-opportunities" },
+  { tool = "salesforce.notes.create", capability = "crm.record.update", artifact_dir = "departments/marketing/outbox/crm-activity" },
 ]
 forbidden_tools = [
   "salesforce.records.delete",

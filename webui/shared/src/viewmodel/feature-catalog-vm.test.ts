@@ -25,6 +25,11 @@ import {
   summarizeChanges,
   upstreamOf,
   downstreamOf,
+  featureEditKey,
+  readFeatureProperty,
+  setFeatureProperty,
+  shownFieldValue,
+  withFieldEdits,
   type FeatureComment,
   type FeatureEntry,
 } from './feature-catalog-vm';
@@ -224,28 +229,11 @@ describe('the semantic diff', () => {
   });
 });
 
-describe('staged priorities and comments go to the Manager as one turn (SSR-AREQ16)', () => {
-  it('lists each priority change, highest first; nothing staged is no turn', () => {
-    const features = [f('a', 'P5'), f('b', 'P3')];
-    expect(
-      catalogReviewMessage({
-        catalogDir: 'specs/X/features',
-        features,
-        staged: { a: 'P1', b: 'P7' },
-      }),
-    ).toBe(
-      [
-        'Review of the feature catalog `specs/X/features/`:',
-        '',
-        'Re-prioritise:',
-        '',
-        '- `a` (a): P5 → P1',
-        '- `b` (b): P3 → P7',
-        '',
-        'Set `:priority:` in each feature file and rebuild `Feature-Index.org`.',
-      ].join('\n'),
+describe('staged comments go to the Manager as one turn; priorities are not in it (SSR-AREQ16, UIA-AREQ9)', () => {
+  it('nothing staged is no turn', () => {
+    expect(catalogReviewMessage({ catalogDir: 'd', features: [f('a', 'P5')], comments: [] })).toBe(
+      '',
     );
-    expect(catalogReviewMessage({ catalogDir: 'd', features, staged: { a: 'P5' } })).toBe('');
   });
 
   it('carries comments on a feature, a criterion and a selection, in the AREQ comments’ phrasing', () => {
@@ -261,7 +249,7 @@ describe('staged priorities and comments go to the Manager as one turn (SSR-AREQ
       },
       { id: '3', featureId: 'a-b', on: 'selection', quote: 'live\n cursors', text: 'Why?' },
     ];
-    expect(catalogReviewMessage({ catalogDir: 'd', features, staged: {}, comments })).toBe(
+    expect(catalogReviewMessage({ catalogDir: 'd', features, comments })).toBe(
       [
         'Review of the feature catalog `d/`:',
         '',
@@ -272,5 +260,99 @@ describe('staged priorities and comments go to the Manager as one turn (SSR-AREQ
         '- On `a-b` (a b), regarding "live cursors": Why?',
       ].join('\n'),
     );
+  });
+});
+
+const FEATURE_FILE = [
+  '#+TITLE: Export Formats',
+  '',
+  '* Feature',
+  '  :PROPERTIES:',
+  '  :status:     proposed',
+  '  :priority:   P7',
+  '  :depends_on: canvas-engine',
+  '  :END:',
+  '',
+  'Export a board as PNG, SVG or PDF.',
+  '',
+  '* Notes',
+  '  :priority: not a drawer property',
+  '',
+].join('\n');
+
+describe('the structural drawer edit of a UI action (UI-Actions-On-Session-Files.md § The actions)', () => {
+  it('reads a property of the Feature drawer, null when absent, undefined without the drawer', () => {
+    expect(readFeatureProperty(FEATURE_FILE, 'priority')).toBe('P7');
+    expect(readFeatureProperty(FEATURE_FILE, 'STATUS')).toBe('proposed');
+    expect(readFeatureProperty(FEATURE_FILE, 'milestone')).toBeNull();
+    expect(readFeatureProperty('#+TITLE: x\n\nno drawer\n', 'priority')).toBeUndefined();
+  });
+
+  it('replaces one value, keeping the indentation, the spacing and every other byte', () => {
+    const edited = setFeatureProperty(FEATURE_FILE, 'priority', 'P5')!;
+    expect(edited).toBe(FEATURE_FILE.replace(':priority:   P7', ':priority:   P5'));
+    // The Notes section's look-alike line is not the drawer's.
+    expect(edited).toContain('  :priority: not a drawer property');
+  });
+
+  it('inserts a missing property before :END: and removes one set to null', () => {
+    const added = setFeatureProperty(FEATURE_FILE, 'milestone', 'M2')!;
+    expect(added).toContain('  :depends_on: canvas-engine\n  :milestone: M2\n  :END:');
+    expect(readFeatureProperty(added, 'milestone')).toBe('M2');
+    const removed = setFeatureProperty(added, 'milestone', null)!;
+    expect(removed).toBe(FEATURE_FILE);
+    expect(setFeatureProperty(FEATURE_FILE, 'milestone', null)).toBe(FEATURE_FILE);
+  });
+
+  it('refuses a file without a Feature drawer (target_missing)', () => {
+    expect(setFeatureProperty('#+TITLE: x\n* Feature\nText first.\n', 'priority', 'P1')).toBe(
+      undefined,
+    );
+    expect(
+      setFeatureProperty('* Feature\n  :PROPERTIES:\n  :status: proposed\n', 'priority', 'P1'),
+    ).toBe(undefined);
+  });
+});
+
+describe('the edits shown on the rows (UIA-AREQ10)', () => {
+  const edit = (
+    state: 'saving' | 'saved' | 'conflict' | 'not_saved' | 'refused',
+    current?: string,
+  ) => ({
+    featureId: 'a',
+    field: 'priority' as const,
+    from: 'P7',
+    to: 'P5',
+    state,
+    ...(current ? { current } : {}),
+  });
+
+  it('shows the new value while saving and saved, the file’s value on a conflict, the written one otherwise', () => {
+    expect(shownFieldValue(edit('saving'), 'P7')).toBe('P5');
+    expect(shownFieldValue(edit('saved'), 'P7')).toBe('P5');
+    expect(shownFieldValue(edit('conflict', 'P4'), 'P7')).toBe('P4');
+    expect(shownFieldValue(edit('not_saved'), 'P7')).toBe('P7');
+    expect(shownFieldValue(edit('refused'), 'P7')).toBe('P7');
+    expect(shownFieldValue(undefined, 'P7')).toBe('P7');
+  });
+
+  it('applies priority and status edits to the features the views draw', () => {
+    const features = [f('a', 'P7'), f('b', 'P3')];
+    const shown = withFieldEdits(features, {
+      [featureEditKey('a', 'priority')]: edit('saved'),
+      [featureEditKey('b', 'status')]: {
+        featureId: 'b',
+        field: 'status',
+        from: 'proposed',
+        to: 'approved',
+        state: 'saving',
+      },
+    });
+    expect(shown.map(x => [x.id, x.priority, x.status])).toEqual([
+      ['a', 'P5', features[0]!.status],
+      ['b', 'P3', 'approved'],
+    ]);
+    // Untouched features are the same objects.
+    expect(withFieldEdits(features, {})[1]).toBe(features[1]);
   });
 });

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: the check's fix is confirmed (three macOS release jobs, 2026-11-22 and 23); the first-launch cost is still unexplained, and NT1 waits on it (below)
+  :status: the check's fix is confirmed (three macOS release jobs, 2026-11-22 and 23); the first-launch cost is still unexplained, and NT1 waits on it; the unified-log capture that should explain it is added (2026-11-25, below) and the next release dry run's "Build macOS app" job is the evidence
   :recorded: 2026-11-22
   :observed_in: agent-harbor @ d5682cdb09ca (release dry run 44977765846, macOS job on m3-agent-harbor-001); also 44996473048 (m3-agent-harbor-002)
   :area: scripts/assert-ah-webui-embedded.sh; .github/workflows/release.yml ("Verify macOS ah serves the embedded WebUI")
@@ -162,15 +162,56 @@
     the binary is notarized (Developer ID signed, submitted, =Accepted=), or
     after =spctl --assess --type execute= has already assessed it.
 
-  No scheduled run will provide it: the release check does not capture that
-  log, and the fleet signing workflow (=fleet-pin-sign-macos.yml=), which
-  already notarizes its standalone =ah= (7de9b31890e), never launches it.
-  The evidence needs a diagnostic in the release check's first launch (the
-  =log show= capture above, printed with the "First launch took" line),
-  after which the next release dry run's "Build macOS app" job provides it.
-  That diagnostic is not added yet: it needs the operator's go-ahead, since
-  his decision was to act on the next run's evidence, not to add
-  instrumentation. Until then release.yml notarizes the app and the DMG only.
+  No scheduled run provided it: the release check did not capture that log,
+  and the fleet signing workflow (=fleet-pin-sign-macos.yml=), which already
+  notarizes its standalone =ah= (7de9b31890e), never launches it. Until the
+  evidence is in, release.yml notarizes the app and the DMG only.
+
+** The first-launch log capture (added 2026-11-25)
+
+   The operator gave the go-ahead on 2026-11-25 (Zahary Karadjov,
+   =bpp-answers-2026-11-25.md=, NT1-log: "yes. Add the =log show= capture to
+   assert-ah-webui-embedded.sh").
+
+   scripts/assert-ah-webui-embedded.sh now notes the wall-clock time before
+   and after the first launch (=server start --help=) and, on macOS, runs
+
+   #+begin_example
+   log show --style compact --info --start '<t0>' --end '<t1>' --predicate \
+     'process == "syspolicyd" OR subsystem BEGINSWITH "com.apple.syspolicy"
+      OR process BEGINSWITH[c] "xprotect" OR subsystem CONTAINS[c] "xprotect"
+      OR process == "amfid" OR eventMessage CONTAINS "<the binary's path>"'
+   #+end_example
+
+   with =<t0>= one second before the launch and =<t1>= two seconds after it
+   ended, bounded at 120 s. It prints the result after the "First launch
+   took" line (its first 400 lines, with the total count) and saves all of it
+   to =AH_WEBUI_FIRST_LAUNCH_LOG_FILE=, which the release job sets and
+   uploads as the =macos-first-launch-unified-log= artifact, also when the
+   step fails. It never fails the check: without =log=, or when =log show=
+   refuses (a user who may not read the unified log; root is not needed for
+   an administrator), it prints "unified log unavailable" with the reason and
+   goes on. The predicate covers the Gatekeeper/syspolicyd assessment
+   (=syspolicyd=, the =com.apple.syspolicy*= subsystems), XProtect's
+   processes and subsystems whatever their capitalisation, =amfid= (code
+   signature validation, which an ad-hoc signature goes through), and any
+   message naming the binary. Predicate syntax: log(1) and
+   https://developer.apple.com/documentation/os/logging/viewing_log_messages.
+
+   What the next run captures: the "Build macOS app" job of the next release
+   dry run prints, beside "First launch took N s", every syspolicyd, XProtect
+   and amfid line of that window. A Gatekeeper/XProtect assessment of
+   =ah-macos-arm64/ah= or of its re-signed dylibs that spans most of the N
+   seconds confirms NT1 (a) and the standalone binary is then notarized as
+   described above; a window with no such activity points at the cold load
+   instead, and NT1 goes back to the operator with that evidence. The second
+   launch is not captured: its 117 s outlier (45043650560) is still read from
+   the server's own log.
+
+   Tests: tests/assert-webui-sh-test cases 9-12 (a stand-in =log=: the window,
+   flags and predicate; the save; a refusing =log=; no =log=; no capture on
+   Linux by default), and tests/lightweight_packages_release_channel_test.py
+   (the macOS step sets the file and an =if: always()= step uploads it).
 
   If it is confirmed, the release notarizes the standalone =ah= the way the
   fleet job does: zip it with =ditto -c -k --keepParent=, submit it with

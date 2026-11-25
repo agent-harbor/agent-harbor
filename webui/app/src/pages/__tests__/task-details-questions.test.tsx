@@ -23,12 +23,13 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import { StorybookProviders } from '../../stories/MockProviders';
 import { FakeInboxProvider } from '../../stand-ins/inbox';
-import { manyFeedbackRequests } from '../../stories/fixtures/feedback';
+import { manyFeedbackRequests, richFeedbackRequests } from '../../stories/fixtures/feedback';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
 } from '../../stand-ins/task-details';
-import { QuestionStrip } from '../../components/task-details/QuestionStrip';
+import userEvent from '@testing-library/user-event';
+import { QuestionStrip, expandTransitionMs } from '../../components/task-details/QuestionStrip';
 import { createTaskDetailsPageVM } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 
@@ -254,5 +255,162 @@ describe("the task page's twelve questions", () => {
     const strip = await screen.findByTestId('feedback-requests');
     expect(within(strip).queryByTestId('feedback-requests-pager')).toBeNull();
     expect(rowIds(strip)).toHaveLength(3);
+  });
+});
+
+describe('a question row opens in place (FB-26; the operator, 2026-11-25)', () => {
+  const three = () => manyFeedbackRequests(defaultTaskDetailsFixture().session.id, 3);
+
+  function renderStrip(css?: string) {
+    const [openId, setOpenId] = createSignal<string | null>(null);
+    if (css) {
+      const style = document.createElement('style');
+      style.textContent = css;
+      document.head.append(style);
+    }
+    render(() => (
+      <QuestionStrip
+        questions={three()}
+        openId={openId()}
+        onOpen={setOpenId}
+        asker={() => 'codex'}
+        form={item => <textarea aria-label="Your answer" data-testid={`answer-${item().id}`} />}
+      />
+    ));
+    return { openId, setOpenId };
+  }
+  afterEach(() => document.head.querySelectorAll('style').forEach(style => style.remove()));
+
+  it('Enter and Space open the row as the header of its form; aria-expanded follows', async () => {
+    const user = userEvent.setup();
+    const { openId } = renderStrip();
+    const header = screen.getByTestId('feedback-request-fb-many-1');
+    const row = screen.getByTestId('feedback-request-row-fb-many-1');
+    expect(header.getAttribute('aria-expanded')).toBe('false');
+    expect(row.hasAttribute('data-open')).toBe(false);
+    header.focus();
+    await user.keyboard('{Enter}');
+    expect(openId()).toBe('fb-many-1');
+    expect(header.getAttribute('aria-expanded')).toBe('true');
+    expect(row.hasAttribute('data-open')).toBe(true);
+    // The body grows from the row's bottom edge: it is laid out at 0 first,
+    // then expanded.
+    const body = screen.getByTestId('feedback-request-body-fb-many-1');
+    await waitFor(() => expect(body.hasAttribute('data-expanded')).toBe(true));
+    expect(row.contains(screen.getByTestId('answer-fb-many-1'))).toBe(true);
+    // The chevron turns with it.
+    const chevron = () => header.querySelector('polyline')!.getAttribute('points');
+    expect(chevron()).toBe('4 10 8 6 12 10');
+    await user.keyboard(' ');
+    expect(openId()).toBeNull();
+    expect(header.getAttribute('aria-expanded')).toBe('false');
+    expect(chevron()).toBe('4 6 8 10 12 6');
+  });
+
+  it('Escape in the form closes the row and gives the focus back to its header', async () => {
+    const { openId, setOpenId } = renderStrip();
+    setOpenId('fb-many-2');
+    const answer = await screen.findByTestId('answer-fb-many-2');
+    answer.focus();
+    const escape = fireEvent.keyDown(answer, { key: 'Escape' });
+    expect(escape).toBe(false); // handled: the page does not also leave
+    expect(openId()).toBeNull();
+    const header = screen.getByTestId('feedback-request-fb-many-2');
+    expect(header.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(header);
+  });
+
+  it('with motion off (no transition) the row closes at once', async () => {
+    const { setOpenId } = renderStrip('.question-expand { transition-duration: 0.01ms; }');
+    setOpenId('fb-many-1');
+    await screen.findByTestId('feedback-request-form-fb-many-1');
+    setOpenId(null);
+    expect(screen.queryByTestId('feedback-request-body-fb-many-1')).toBeNull();
+    expect(screen.getByTestId('feedback-request-row-fb-many-1').hasAttribute('data-open')).toBe(
+      false,
+    );
+    // The slot lets go of the collapsed height.
+    expect(screen.getByTestId('feedback-requests-slot').style.height).toBe('');
+  });
+
+  it('with motion on, the row shrinks back and goes once its transition ends', async () => {
+    const { setOpenId } = renderStrip('.question-expand { transition-duration: 180ms; }');
+    setOpenId('fb-many-1');
+    const body = await screen.findByTestId('feedback-request-body-fb-many-1');
+    await waitFor(() => expect(body.hasAttribute('data-expanded')).toBe(true));
+    setOpenId(null);
+    // Closing: collapsed to 0, still the open surface until the end.
+    expect(body.hasAttribute('data-expanded')).toBe(false);
+    expect(screen.getByTestId('feedback-request-row-fb-many-1').hasAttribute('data-open')).toBe(
+      true,
+    );
+    expect(screen.getByTestId('feedback-request-fb-many-1').getAttribute('aria-expanded')).toBe(
+      'false',
+    );
+    fireEvent.transitionEnd(body);
+    expect(screen.queryByTestId('feedback-request-body-fb-many-1')).toBeNull();
+  });
+
+  it('reads its timing from the CSS transition, 0 when motion is off', () => {
+    const element = document.createElement('div');
+    document.body.append(element);
+    const at = (duration: string, delay = '0s') => {
+      element.style.transitionDuration = duration;
+      element.style.transitionDelay = delay;
+      return expandTransitionMs(element);
+    };
+    expect(at('0s')).toBe(0);
+    expect(at('0.01ms')).toBe(0);
+    expect(at('180ms')).toBe(180);
+    expect(at('0.2s')).toBe(200);
+    expect(at('150ms, 0s')).toBe(150);
+    expect(expandTransitionMs(undefined)).toBe(0);
+    element.remove();
+  });
+});
+
+describe('no fork point inside an open question (TDP-AREQ7; the operator, 2026-11-25)', () => {
+  // The operator: the "fork here" UI appeared on the line between a
+  // question's choices and its submit button. The strip lies over the feed;
+  // the feed is its own stacking context, so the feed's fork points never
+  // come up through the open form, and the strip has none of its own.
+  async function expectNoForkPointInStrip(formTestId: string) {
+    const form = await screen.findByTestId(formTestId);
+    const strip = screen.getByTestId('feedback-requests');
+    expect(strip.contains(form)).toBe(true);
+    await waitFor(() =>
+      expect(
+        document.querySelectorAll('[data-testid="branch-insertion-point"]').length,
+      ).toBeGreaterThan(0),
+    );
+    expect(strip.querySelector('[data-testid="branch-insertion-point"]')).toBeNull();
+    // The stacking contract: the strip's slot is positioned at z-20 over a
+    // feed that is an isolated stacking context (jsdom has no hit testing;
+    // the Storybook check hovers the line between choices and submit).
+    const slot = screen.getByTestId('feedback-requests-slot');
+    expect(slot.classList).toContain('relative');
+    expect(slot.classList).toContain('z-20');
+    const feed = screen.getByTestId('activity-timeline');
+    expect(feed.classList).toContain('isolate');
+    expect(feed.contains(strip)).toBe(false);
+  }
+
+  it('a plain question: its field and its Send are one unit', async () => {
+    renderPage(twelve(), 'fb-many-7');
+    await expectNoForkPointInStrip('feedback-request-form-fb-many-7');
+  });
+
+  it("the agent's custom form: a sandboxed frame inside the one open row", async () => {
+    const base = defaultTaskDetailsFixture();
+    const fixture = {
+      ...base,
+      feedback: [...(base.feedback ?? []), ...richFeedbackRequests(base.session.id)],
+    };
+    renderPage(fixture as ReturnType<typeof twelve>, 'fb-rotation-policy');
+    await expectNoForkPointInStrip('feedback-request-form-fb-rotation-policy');
+    const frame = screen.getByTestId('feedback-form-frame');
+    expect(frame.tagName).toBe('IFRAME');
+    // Scripts only: an opaque origin, no access to the page's DOM or styles.
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
   });
 });

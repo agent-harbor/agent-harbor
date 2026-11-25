@@ -53,7 +53,7 @@ function DocSection(props: {
           href={props.href}
           target="_blank"
           rel="noopener noreferrer"
-          class={`block rounded-lg border ${SESSION_CARD_SURFACE} p-6 transition-all duration-200 hover:border-brand/30`}
+          class={`block rounded-lg border ${SESSION_CARD_SURFACE} p-6 transition-all duration-base hover:border-brand/30`}
         >
           {content}
           <div class="mt-3 flex items-center text-sm text-brand">
@@ -73,7 +73,7 @@ function DocSection(props: {
     return (
       <A
         href={props.href}
-        class={`block rounded-lg border ${SESSION_CARD_SURFACE} p-6 transition-all duration-200 hover:border-brand/30`}
+        class={`block rounded-lg border ${SESSION_CARD_SURFACE} p-6 transition-all duration-base hover:border-brand/30`}
       >
         {content}
       </A>
@@ -82,7 +82,7 @@ function DocSection(props: {
 
   return (
     <div
-      class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6 transition-all duration-200 hover:border-brand/30`}
+      class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6 transition-all duration-base hover:border-brand/30`}
     >
       {content}
     </div>
@@ -316,7 +316,7 @@ export function PortalDocs(props: PortalDocsProps) {
         <p class="mt-2 text-sm text-secondary">Client libraries to make integration easier.</p>
 
         <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <div class="rounded-lg border border-bdr p-4 transition-all duration-200 hover:border-brand/20">
+          <div class="rounded-lg border border-bdr p-4 transition-all duration-base hover:border-brand/20">
             <div class="flex items-center space-x-3">
               <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-status-waiting-bg">
                 <span class="text-lg font-bold text-status-waiting-text">JS</span>
@@ -328,7 +328,7 @@ export function PortalDocs(props: PortalDocsProps) {
             </div>
           </div>
 
-          <div class="rounded-lg border border-bdr p-4 transition-all duration-200 hover:border-brand/20">
+          <div class="rounded-lg border border-bdr p-4 transition-all duration-base hover:border-brand/20">
             <div class="flex items-center space-x-3">
               <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand-light">
                 <span class="text-lg font-bold text-brand">Py</span>
@@ -340,7 +340,7 @@ export function PortalDocs(props: PortalDocsProps) {
             </div>
           </div>
 
-          <div class="rounded-lg border border-bdr p-4 transition-all duration-200 hover:border-brand/20">
+          <div class="rounded-lg border border-bdr p-4 transition-all duration-base hover:border-brand/20">
             <div class="flex items-center space-x-3">
               <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-status-warning-bg">
                 <span class="text-lg font-bold text-status-warning-text">Rs</span>

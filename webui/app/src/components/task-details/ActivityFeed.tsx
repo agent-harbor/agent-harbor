@@ -11,7 +11,8 @@
  * events, the subscription and its terminal status, the agent questions'
  * lifecycle and the activity cards the view draws for the rows it does not
  * draw itself (`renderCard`: an open question, a plan, a sub-agent's or a
- * delegation's events), the fork point, and the running session's Stop.
+ * delegation's events), the fork point (and the place of the inline fork
+ * composer, `ForkSlot`), and the running session's Stop.
  * Following the bottom, Jump to latest and a seek to a moment are the
  * scroller's.
  */
@@ -72,6 +73,7 @@ import {
 import { AgentQuestionLifecycle } from '@agent-harbor/webui-shared/components/task-details/cards/agent-question-lifecycle';
 import {
   ActivityTimelineVM,
+  calculateDimmedCardIds,
   type ActivityCard,
 } from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 import { HeroCardVM } from '@agent-harbor/webui-shared/viewmodel/hero-card-vm';
@@ -82,6 +84,33 @@ import type { SessionEventSubscriber } from '@agent-harbor/webui-shared/lib/sse-
 import { isLinkSpansEvent, type LinkSpansEvent } from '@agent-harbor/rest-client';
 import type { AgentQuestionAnswer, SessionEvent, SessionStatus } from '../../lib/api';
 import { SPAN_ACTIVITY } from '@agent-harbor/webui-shared/lib/hit-test';
+import { scrollBehavior, scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
+import {
+  forkComposerEdge,
+  type ForkComposerEdge,
+} from '@agent-harbor/webui-shared/lib/activity-feed/fork-composer';
+
+/**
+ * The pending fork's place in the feed (TDP-AREQ7, FST-B-57): the element the
+ * host moves its Instructions Card into, sticky on both edges of the feed's
+ * scroller, and where the card stands now.
+ */
+export interface ForkSlot {
+  /** The sticky element at the fork point (`.af-fork-slot`). */
+  element: HTMLElement;
+  /** Inline at the fork point, or stuck to the top or the bottom edge. */
+  edge: Accessor<ForkComposerEdge>;
+  /** The fork point's time, `HH:MM` (the event the fork follows). */
+  at: string;
+  /** Scrolls the fork point back into view (the motion helper's scroll). */
+  reveal: () => void;
+}
+
+const FORK_TIME = new Intl.DateTimeFormat(undefined, {
+  hour12: false,
+  hour: '2-digit',
+  minute: '2-digit',
+});
 
 export interface ActivityFeedProps {
   /** The agent's display name (the session's model, else its agent). */
@@ -104,6 +133,17 @@ export interface ActivityFeedProps {
   onSessionTerminal?: (status: SessionStatus) => void;
   /** A branch insertion point was chosen. */
   onBranch?: (position: number, momentId?: string) => void;
+  /**
+   * The pending fork (TDP-AREQ7), owned by the host: the card it follows. The
+   * feed gives the fork point after that card to the inline fork composer
+   * (`onForkSlot`) and dims the rows past it; null or absent: no pending fork.
+   */
+  forkCardId?: string | null | undefined;
+  /**
+   * The pending fork's place appeared (the slot) or went (null): the host
+   * moves its Instructions Card into the slot and back (FST-B-57).
+   */
+  onForkSlot?: (slot: ForkSlot | null) => void;
   /** A human answered an inline agent question (AQA M6). */
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>;
   /** A detected file-path link in a card's text was clicked. */
@@ -556,13 +596,11 @@ export function ActivityFeed(props: ActivityFeedProps) {
   };
 
   const handleBranch = (position: number, momentId?: string) => {
-    const forkPosition = Math.max(0, position - 1);
-    timelineVM.setForkPosition(forkPosition);
-    triggerUpdate();
-
     // BranchInsertionPoint only reports its position. Recover the durable
     // timeline moment from the selected card so route-level branching never
     // loses the snapshot identity when the shared view invokes this adapter.
+    // The host owns the pending fork and hands it back as `forkCardId`.
+    const forkPosition = Math.max(0, position - 1);
     props.onBranch?.(position, momentId ?? timelineVM.cards[forkPosition]?.id);
   };
 
@@ -683,24 +721,121 @@ export function ActivityFeed(props: ActivityFeedProps) {
     return spans?.length && typeof text === 'string' ? { text, spans } : undefined;
   };
 
-  // The fork point (M8): rows after it are dimmed; a branch insertion point
-  // sits between top-level rows, at the position of the row's first card.
+  // The fork point (M8, TDP-AREQ7): the host's pending fork follows a card;
+  // the rows after it are dimmed and the host's composer stands where the
+  // fork starts (the slot, FST-B-57). A branch insertion point sits between
+  // top-level rows, at the position of the row's first card.
+  const cardIndexById = createMemo(() => {
+    void updateTrigger();
+    return new Map(timeline().cards.map((card, index) => [card.id, index]));
+  });
+  const forkIndex = createMemo(() => {
+    const id = props.forkCardId;
+    if (!id) return null;
+    return cardIndexById().get(id) ?? null;
+  });
   const dimmed = createMemo(() => {
     void updateTrigger();
-    return timeline().dimmedCardIds;
+    return calculateDimmedCardIds(timeline().cards, forkIndex());
   });
   const isDimmedCard = (cardId: string) => dimmed().has(cardId);
   const cardPosition = (item: FeedItem): number | undefined => {
     const card = untrack(() => cardOf(item));
     if (!card) return undefined;
-    const index = timeline().cards.findIndex(c => c.id === card.id);
+    const index = cardIndexById().get(card.id) ?? -1;
     return index > 0 ? index : undefined;
   };
+  /** The top-level row the slot stands before: kept rendered by the virtual list. */
+  const forkRowId = createMemo(() => {
+    const fork = forkIndex();
+    if (fork === null || !props.onForkSlot) return undefined;
+    return items().find(item => cardPosition(item) === fork + 1)?.id;
+  });
+  const forkTime = () => {
+    const fork = forkIndex();
+    const card = fork === null ? undefined : timeline().cards[fork];
+    return card ? FORK_TIME.format(card.timestamp) : '';
+  };
+
+  // The slot the host's composer moves into. One at a time: a slot that goes
+  // clears only itself (the new point's slot may mount first).
+  const [forkSlot, setForkSlot] = createSignal<ForkSlot | null>(null);
+  createRenderEffect(on(forkSlot, slot => props.onForkSlot?.(slot), { defer: true }));
+  // Lifts Jump to latest over the composer stuck to the bottom edge.
+  const [jumpLift, setJumpLift] = createSignal(0);
+
+  const ForkComposerSlot = (slotProps: { at: string }) => {
+    let point: HTMLDivElement | undefined;
+    let host: HTMLDivElement | undefined;
+    const [edge, setEdge] = createSignal<ForkComposerEdge>('inline');
+    const measure = () => {
+      const element = scroller();
+      if (!element || !point || !host) return;
+      const view = element.getBoundingClientRect();
+      if (view.height === 0) return; // not laid out (a hidden view, a test DOM)
+      const card = host.getBoundingClientRect();
+      const next = forkComposerEdge({
+        pointTop: point.getBoundingClientRect().bottom,
+        cardHeight: card.height,
+        viewTop: view.top,
+        viewBottom: view.bottom,
+      });
+      setEdge(next);
+      setJumpLift(next === 'bottom' ? card.height + 8 : 0);
+    };
+    const slot: ForkSlot = {
+      get element() {
+        return host!;
+      },
+      edge,
+      at: slotProps.at,
+      reveal: () => {
+        // Scrolling up to the point is the reader's move: stop following.
+        stick.pause();
+        setIsAutoFollowPaused(true);
+        scrollIntoView(point, { block: 'center' });
+      },
+    };
+    onMount(() => {
+      const element = scroller();
+      element?.addEventListener('scroll', measure, { passive: true });
+      const observer =
+        typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(() => measure());
+      if (host) observer?.observe(host);
+      if (element) observer?.observe(element);
+      measure();
+      setForkSlot(slot);
+      onCleanup(() => {
+        element?.removeEventListener('scroll', measure);
+        observer?.disconnect();
+        setJumpLift(0);
+        setForkSlot(current => (current === slot ? null : current));
+      });
+    });
+    return (
+      <>
+        <div ref={point} class="af-fork-point" aria-hidden="true" />
+        <div ref={host} class="af-fork-slot" data-testid="fork-composer-slot" data-edge={edge()} />
+        <div class="af-fork-gap" aria-hidden="true" />
+      </>
+    );
+  };
+
   const beforeRow = (item: FeedItem): JSX.Element => {
     if (props.readOnly || !props.onBranch) return null;
     const position = cardPosition(item);
     if (position === undefined) return null;
-    return <BranchInsertionPoint position={position} onBranch={handleBranch} />;
+    const isForkPoint = createMemo(
+      () => props.onForkSlot !== undefined && forkIndex() === position - 1,
+    );
+    return (
+      <Show
+        when={isForkPoint()}
+        fallback={<BranchInsertionPoint position={position} onBranch={handleBranch} />}
+      >
+        <ForkComposerSlot at={untrack(forkTime)} />
+      </Show>
+    );
   };
   const isDimmed = (item: FeedItem) => {
     const card = cardOf(item);
@@ -734,7 +869,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
   );
   const jumpToLatest = () => {
     handleJumpToLatest();
-    stick.resume('smooth');
+    stick.resume(scrollBehavior());
   };
   // The events that arrived since following stopped: the count on Jump to latest.
   const [eventsWhenPaused, setEventsWhenPaused] = createSignal(0);
@@ -800,10 +935,16 @@ export function ActivityFeed(props: ActivityFeedProps) {
     return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
   };
 
+  // `isolate`: the feed is its own stacking context, so nothing inside it
+  // (the branch insertion points are z-20) paints or takes the pointer over
+  // what the page lays over the feed. Without it a fork point under the open
+  // question strip (z-20 too, earlier in the page) won by document order and
+  // showed "Fork here" inside the open question's form (TDP-AREQ7, FB-27).
   return (
     <div
-      class={`relative flex h-full min-w-0 flex-col overflow-hidden ${props.class ?? ''}`}
+      class={`relative isolate flex h-full min-w-0 flex-col overflow-hidden ${props.class ?? ''}`}
       data-testid="activity-timeline"
+      style={{ '--af-jump-lift': `${jumpLift()}px` }}
       data-session-id={props.sessionId ?? ''}
       data-loading={String(isLoading())}
       data-gui-style={guiStyle()}
@@ -863,6 +1004,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
               cardIdOf={item => cardOf(item)?.id}
               scroller={scroller}
               seek={seek()}
+              keepRowId={forkRowId()}
               linked={linked}
               onOpenFileLink={props.onOpenFileLink}
               onOpenInRawLlm={props.onOpenInRawLlm}

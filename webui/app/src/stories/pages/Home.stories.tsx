@@ -339,11 +339,6 @@ export const ServerError: Story = {
 /** A link to a conversation that does not exist (any more). */
 export const ConversationNotFound: Story = { render: () => page({ conversationId: 'conv-gone' }) };
 
-/** Reads served by a fixture because the server lacks their route: the banner names them. */
-export const MockBanner: Story = {
-  render: () => page({ mocked: ['conversations', 'initiatives'] }),
-};
-
 /** A deployment's note, as the demo on ux-ledger's demo daemon shows it. */
 export const DeploymentNote: Story = {
   render: () =>

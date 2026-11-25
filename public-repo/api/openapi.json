@@ -5842,6 +5842,22 @@
           }
         }
       },
+      "AutocompleteGhost": {
+        "type": "object",
+        "description": "The two parts of a completion's ghost text.",
+        "required": [
+          "shared",
+          "shortest"
+        ],
+        "properties": {
+          "shared": {
+            "type": "string"
+          },
+          "shortest": {
+            "type": "string"
+          }
+        }
+      },
       "AutocompletePath": {
         "type": "object",
         "description": "Absolute path match for filesystem completion (immediate children only).",
@@ -5979,6 +5995,17 @@
               "$ref": "#/components/schemas/AutocompleteWorkspaceTerm"
             },
             "description": "Matching workspace terms (present when `\"workspace-terms\"` type requested)"
+          },
+          "workspaceTermsGhost": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AutocompleteGhost",
+                "description": "The workspace terms' ghost text: what every term shares after the\nquery, then the rest of the shortest (present with `workspace-terms`)."
+              }
+            ]
           }
         }
       },
@@ -7162,7 +7189,11 @@
           "catalog.read",
           "secret.plaintext.read",
           "process.ambient",
-          "plugin.resources"
+          "plugin.resources",
+          "intent.open-page",
+          "intent.session.open-popup",
+          "intent.account.switch",
+          "intent.input-command.prepare"
         ]
       },
       "CapabilityPolicy": {
@@ -7735,6 +7766,26 @@
           },
           {
             "type": "object",
+            "description": "The sessions an intent capability reaches.",
+            "required": [
+              "sessions",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "intent-sessions"
+                ]
+              },
+              "sessions": {
+                "$ref": "#/components/schemas/IntentSessionReach",
+                "description": "`viewed` or `any`."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Requested resource/concurrency maximum, not an effective runtime limit.",
             "required": [
               "limits",
@@ -8034,6 +8085,235 @@
             "description": "The requested revision."
           }
         }
+      },
+      "ComposerAutocompleteItem": {
+        "type": "object",
+        "description": "One completion.",
+        "required": [
+          "label",
+          "replacement",
+          "kind",
+          "score",
+          "keepOpen"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keepOpen": {
+            "type": "boolean",
+            "description": "Accepting it keeps the menu open (a directory, a command with subcommands)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ComposerAutocompleteItemKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "replacement": {
+            "type": "string",
+            "description": "The whole token's replacement, the trigger included."
+          },
+          "score": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "ComposerAutocompleteItemKind": {
+        "type": "string",
+        "description": "What an item completes to.",
+        "enum": [
+          "workspace-file",
+          "file",
+          "directory",
+          "workflow",
+          "agent-command",
+          "command",
+          "term"
+        ]
+      },
+      "ComposerAutocompleteQuery": {
+        "type": "object",
+        "description": "`GET /api/v1/autocomplete` query.",
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cursor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "UTF-16 code units into `line`; default its end.",
+            "minimum": 0
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "line": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComposerMode"
+              }
+            ]
+          },
+          "needle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComposerAutocompleteTrigger"
+              }
+            ]
+          },
+          "workspace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ComposerAutocompleteResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/autocomplete` response.",
+        "required": [
+          "needle",
+          "mode",
+          "items",
+          "indexing"
+        ],
+        "properties": {
+          "ghost": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComposerGhostText"
+              }
+            ]
+          },
+          "indexing": {
+            "type": "boolean",
+            "description": "The context's file or term index is still being built."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposerAutocompleteItem"
+            }
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ComposerMode"
+          },
+          "needle": {
+            "type": "string"
+          },
+          "tokenEnd": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "tokenStart": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The span a replacement takes in `line` (UTF-16 code units); `None` in\nthe `trigger`/`needle` form.",
+            "minimum": 0
+          },
+          "trigger": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComposerAutocompleteTrigger",
+                "description": "`None` when the cursor is on no token."
+              }
+            ]
+          }
+        }
+      },
+      "ComposerAutocompleteTrigger": {
+        "type": "string",
+        "description": "What a token completes.",
+        "enum": [
+          "at",
+          "slash",
+          "backtick",
+          "term"
+        ]
+      },
+      "ComposerGhostText": {
+        "type": "object",
+        "description": "The ghost text: what every item shares after the token, then the rest of\nthe shortest item.",
+        "required": [
+          "shared",
+          "shortest"
+        ],
+        "properties": {
+          "shared": {
+            "type": "string"
+          },
+          "shortest": {
+            "type": "string"
+          }
+        }
+      },
+      "ComposerMode": {
+        "type": "string",
+        "description": "Where the composer sends.",
+        "enum": [
+          "new-task",
+          "session"
+        ]
       },
       "ComputeOrder": {
         "type": "object",
@@ -16055,6 +16335,14 @@
           }
         }
       },
+      "IntentSessionReach": {
+        "type": "string",
+        "description": "Which sessions an intent capability reaches (`specs/Intents.md` § The\nfirst intent forms). `any` covers `viewed`.",
+        "enum": [
+          "viewed",
+          "any"
+        ]
+      },
       "IssueDeviceTokenRequest": {
         "type": "object",
         "description": "`POST /api/v1/llm-proxy/device-tokens`.",
@@ -20327,6 +20615,86 @@
               "null"
             ],
             "description": "The AH user this delivery is on behalf of. Must match the caller's own\nidentity or a capability grant the caller holds."
+          }
+        }
+      },
+      "PromptHistoryItem": {
+        "type": "object",
+        "description": "One earlier prompt.",
+        "required": [
+          "text",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "PromptHistoryQuery": {
+        "type": "object",
+        "description": "`GET /api/v1/prompt-history` query.",
+        "properties": {
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComposerMode"
+              }
+            ]
+          },
+          "repository_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PromptHistoryResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/prompt-history` response, newest first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PromptHistoryItem"
+            }
           }
         }
       },
@@ -30866,6 +31234,13 @@
           "redacted"
         ],
         "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's description (the first line of its task prompt, at most\n120 characters), so a joiner can name the session it is about to\nsteer before it joins. Absent for a redacted (external) grant and from\nolder servers."
+          },
           "live": {
             "type": "boolean",
             "description": "`true` while the session is running (live view), `false` once it ended\n(recording replay). The same stable link resolves both."
