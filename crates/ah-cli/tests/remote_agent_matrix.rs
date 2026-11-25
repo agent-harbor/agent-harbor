@@ -2293,11 +2293,13 @@ enum RealAgentLaunch {
 /// without that namespace. grok stays off on Linux: it is a static
 /// executable outside both shims, reaching the capture only through proxy
 /// variables, so nothing would refuse a connect it made around them. qwen
-/// stays off: its connects meet the bar, and the refused command-exec socket
-/// its marker cell met inside that namespace (an expired ControlMaster, not
-/// the namespace) is fixed, but its cell has not yet passed there again: it
-/// stalls before qwen starts, see
-/// `issues/2026-11-24-a-recorded-real-acp-cells-agent-start-waits-on-a-daemon-socket-nothing-serves.org`.
+/// stays off: the refused command-exec socket its marker cell met inside
+/// that namespace (an expired ControlMaster, not the namespace) and the
+/// stall before qwen started (a direct event route to a daemon socket
+/// nothing served) are fixed, and on 2026-11-25 its cell, gate opened
+/// locally, passed in that namespace; outside it, it failed twice on
+/// refused connects to a second address of a DashScope host, so the gate
+/// decision stays with the issue's qwen row.
 /// Every cell checks the shims' logs itself (`ConnectLogPaths`).
 ///
 /// Extend this list only with the same kind of evidence, recorded in the issue.

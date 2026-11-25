@@ -1113,6 +1113,65 @@ fn check_gcp_deployment_manager_replaced() {
     );
 }
 
+/// Every flag the Infrastructure Manager quickstart may use, each seen in the
+/// local `gcloud ... --help` of gcloud 565.0.0 (2026-11-24) for the command it
+/// is written next to. A flag outside this list is unverified and must not
+/// appear in the quickstart. Nothing was run against a real project.
+const INFRA_MANAGER_VERIFIED_FLAGS: &[&str] = &[
+    "--location",
+    "--git-source-repo",
+    "--git-source-directory",
+    "--git-source-ref",
+    "--local-source",
+    "--gcs-source",
+    "--inputs-file",
+    "--input-values",
+    "--service-account",
+    "--delete-policy",
+    "--async",
+    "--project",
+];
+
+#[test]
+fn test_gcp_infrastructure_manager_quickstart_uses_only_verified_flags() {
+    let doc =
+        std::fs::read_to_string(repo_root().join("docs/guides/self-hosted-cloud-launchers.md"))
+            .unwrap();
+    let start = doc
+        .find("### Google Cloud with Infrastructure Manager")
+        .expect("the guide has the Infrastructure Manager quickstart");
+    let section = &doc[start..];
+    let end = section[4..].find("\n## ").map_or(section.len(), |i| i + 4);
+    let section = &section[..end];
+    assert!(section.contains("gcloud infra-manager deployments apply"));
+    assert!(section.contains("gcloud infra-manager deployments describe"));
+    assert!(section.contains("gcloud infra-manager deployments delete"));
+    assert!(
+        section.contains("not verified"),
+        "unverified items are stated"
+    );
+    for part in section.split(|c: char| c.is_whitespace() || matches!(c, '=' | '"' | '`')) {
+        if let Some(flag) = part.strip_prefix("--").filter(|f| !f.is_empty()) {
+            let flag = format!("--{}", flag.trim_end_matches(['\\', ',', '.', ')']));
+            if flag.chars().all(|c| c == '-' || c.is_ascii_lowercase()) {
+                assert!(
+                    INFRA_MANAGER_VERIFIED_FLAGS.contains(&flag.as_str()),
+                    "unverified gcloud flag {flag} in the quickstart"
+                );
+            }
+        }
+    }
+    for rel in [
+        "docs/guides/self-hosted-cloud-launchers.md",
+        "README.md",
+        "packaging/cloud-launchers/terraform/gcp/tutorial.md",
+        "specs/One-Click-Cloud-Launchers.md",
+    ] {
+        let t = std::fs::read_to_string(repo_root().join(rel)).unwrap();
+        assert!(!t.contains("gcloud deployment-manager"), "{rel}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Azure: Bicep source, compiled ARM template and Terraform
 // ---------------------------------------------------------------------------

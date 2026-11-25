@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), M8 (6130e8ee13); M9 (c4a1aa4b89, queued) and M10 with this change. Next: M12 (native TUI harness and question-automation matrix); M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
+  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), M8 (6130e8ee13); M9 (c4a1aa4b89) and M10 (35222f5063) queued; M12's question model with this change. Next: M13 (the e2e harness's ZCode agent type, then M12's matrix rows); M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
   :last_updated: 2026-11-25
   :current_milestone: M12
   :manager: @subs-mgr
@@ -327,23 +327,24 @@
 
 ** M12: Native TUI Harness and Question-Automation Matrix
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M8 M9 M10
    :END:
 
 *** Deliverables
-    - [ ] =QuestionAgent::Zcode=, capability descriptor per captured fixtures, recognizer verdict, golden screen, mode-entry table (spec obligations 1–8)
+    - [X] =QuestionAgent::Zcode=, capability descriptor per captured fixtures, recognizer verdict, golden screen, mode-entry table (spec obligations 1–8): =AskUserQuestion= with Claude Code's schema from =agent-requests/zcode/0.18.0= (native only, not plan-mode-only); =recognize_zcode= (=StructuredChoice=) over real 80x24 captures (single, multi, and the =Review answers= negative), whose last-question answer adds the review Enter (=review_step=); modes =build= (default) and =plan= (=--mode plan=); =ah session= features map ZCode
     - [ ] =matrix_native_tui.rs= and =native_tui_harness.rs= rows
+    - Deviations: the matrix rows need ZCode as an agent type of the end-to-end harness (=tests/e2e-tests/acp-client-runs-scenario=, where ZCode still falls back to OpenCode), which this plan gives to M13; they land with it.
 
 *** Verification
     - test_name: test_capability_registry_matches_captured_fixtures_full_supported_set
       description: QuestionAgent::Zcode maps to AgentSoftware::Zcode and its descriptor agrees with agent-requests/zcode fixtures
-      status: pending
+      status: passing
       file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
     - test_name: test_native_tui_recognizer_per_supported_agent
       description: zcode has an explicit recognizer verdict backed by a golden screen
-      status: pending
-      file: crates/ah-scenario-format/src/agent_question/tui.rs
+      status: passing
+      file: crates/ah-scenario-format/tests/agent_question_tui.rs
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:

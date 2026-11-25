@@ -339,7 +339,7 @@ impl RecordingSummaryMaintainer {
         truncations: u64,
         folded: Folded,
     ) -> anyhow::Result<bool> {
-        let _row_writes = self.row_writes.lock().await;
+        let row_writes = self.row_writes.lock().await;
         // A re-import truncated a recording since this fold began reading:
         // what it read may be the old recording's, whose row the re-import
         // removed. Nothing is written; the fold is made again from the file
@@ -383,9 +383,13 @@ impl RecordingSummaryMaintainer {
                 RecordingSummaries::upsert_in_tx(&mut tx, ah_local_db::DEFAULT_TENANT_ID, &row)
                     .await?;
                 let advanced = self.advance_wait_state(&mut tx, session_id, &wait, status).await;
+                // A delivery's events left the row `partial`: it is rebuilt
+                // from the merged history once this fold is written.
+                let mut rebuild_delivered = false;
                 let wait_changed = match advanced {
                     Ok(Some(wait_changed)) => {
                         tx.commit().await?;
+                        rebuild_delivered = wait.untrusted;
                         wait_changed
                     }
                     Ok(None) => {
@@ -451,9 +455,65 @@ impl RecordingSummaryMaintainer {
                     crate::wait_state::delete(&self.pool, session_id).await?;
                     return Ok(true);
                 }
+                if rebuild_delivered {
+                    // Read without the write lock: other folds go on.
+                    drop(row_writes);
+                    self.rebuild_delivered(session_id).await;
+                }
             }
         }
         Ok(false)
+    }
+
+    /// Rebuild `session_id`'s row from its merged history now that a fold
+    /// found a delivery's events in its recording and left the row
+    /// `partial`, as one backfill step would ([`crate::wait_state::rebuild_row`]):
+    /// an answer delivered through the journal leaves the inbox when its
+    /// recording is folded, not when the backfill's queue reaches it (third
+    /// review of milestone M16, gap 4). Only a row that still needs input is
+    /// rebuilt here, since only there can a delivery change what the inbox
+    /// lists; every delivered prompt marks its row, and the whole history of
+    /// each is left to the backfill. A rebuild that fails or is overtaken by
+    /// a later write leaves the row to the backfill too.
+    async fn rebuild_delivered(&self, session_id: &str) {
+        match ah_local_db::SessionWaitStateStore::get(&self.pool, session_id).await {
+            Ok(Some(row))
+                if row.needs_input && row.origin == ah_local_db::WaitStateOrigin::Partial => {}
+            Ok(_) => return,
+            Err(error) => {
+                warn!(
+                    session_id = %session_id,
+                    "reading a delivered session's wait state failed; the backfill rebuilds it: {error:#}"
+                );
+                return;
+            }
+        }
+        let source = crate::wait_state::HistorySource::Recordings(self.recordings_dir.clone());
+        let rebuilt = match crate::wait_state::rebuild_row(&self.pool, &source, session_id).await {
+            Ok(Some(rebuilt)) => rebuilt,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(
+                    session_id = %session_id,
+                    "rebuilding a delivered session's wait state failed; the backfill retries: {error:#}"
+                );
+                return;
+            }
+        };
+        match crate::wait_state::commit_rebuilt(&self.pool, &rebuilt).await {
+            Ok(true) => {
+                let signal =
+                    self.wait_changed.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+                if let Some(signal) = signal {
+                    signal.notify_waiters();
+                }
+            }
+            Ok(false) => {}
+            Err(error) => warn!(
+                session_id = %session_id,
+                "writing a delivered session's rebuilt wait state failed; the backfill retries: {error:#}"
+            ),
+        }
     }
 
     /// Compare every recording with its row and fold each one that differs:
@@ -1402,6 +1462,54 @@ mod tests {
         let row = row().await.expect("the new file's row");
         assert_eq!(row.kind.as_deref(), Some("blocked_question"), "{row:?}");
         assert_eq!(row.recording_seq, 2);
+    }
+
+    /// M16, third review gap 2: an ordinary (non-delivered) user input whose
+    /// text names the delivery journal's reserved field is applied like any
+    /// other record: it releases a legacy park and does not mark the row
+    /// partial.
+    #[tokio::test]
+    async fn test_text_naming_the_delivery_field_is_no_delivery() {
+        use ah_rest_api_contract::SessionEvent;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        registry
+            .append_event("sess", &SessionEvent::status(SessionStatus::Running, 1_000))
+            .expect("running");
+        registry
+            .append_event(
+                "sess",
+                &SessionEvent::session_awaiting_input("stop-hook", 2_000),
+            )
+            .expect("park");
+        maintainer.settle().await;
+        let parked = ah_local_db::SessionWaitStateStore::get(db.pool(), "sess")
+            .await
+            .unwrap()
+            .expect("row");
+        assert!(parked.needs_input, "{parked:?}");
+        registry
+            .append_event(
+                "sess",
+                &SessionEvent::user_input(
+                    "why does grep find _ah_delivery_operation_id here?".to_string(),
+                    "text",
+                    None,
+                    None,
+                    3_000,
+                ),
+            )
+            .expect("input");
+        maintainer.settle().await;
+        let row = ah_local_db::SessionWaitStateStore::get(db.pool(), "sess")
+            .await
+            .unwrap()
+            .expect("row");
+        assert!(
+            !row.needs_input,
+            "the input released the legacy park: {row:?}"
+        );
+        assert_ne!(row.origin, ah_local_db::WaitStateOrigin::Partial, "{row:?}");
     }
 
     /// A fold that changes what a session waits on wakes the inbox's readers
