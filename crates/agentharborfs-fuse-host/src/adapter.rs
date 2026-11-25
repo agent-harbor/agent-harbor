@@ -2298,16 +2298,25 @@ impl AgentHarborFsFuse {
                 }
             }
             Request::SnapshotList(_) => {
-                let snapshots = self.core.snapshot_list();
-                let snapshot_infos: Vec<SnapshotInfo> = snapshots
+                // Version 2 adds each snapshot's source branch and orphan flag.
+                let snapshot_infos = self
+                    .core
+                    .snapshot_records()
                     .into_iter()
-                    .map(|(id, name)| SnapshotInfo {
-                        id: id.to_string().into_bytes(),
-                        name: name.map(|s| s.into_bytes()),
+                    .map(|s| agentharborfs_proto::SnapshotGenesisInfo {
+                        id: s.id.to_string().into_bytes(),
+                        name: s.name.map(String::into_bytes),
+                        source_branch: s
+                            .source_branch
+                            .map(|b| b.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
+                        orphaned: s.orphaned,
                     })
                     .collect();
 
-                let response = Response::snapshot_list(snapshot_infos);
+                let response =
+                    Response::snapshot_list_reply(request.wants_genesis(), snapshot_infos);
                 Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
             }
             Request::SnapshotInfo((_, info_req)) => {
@@ -2384,7 +2393,7 @@ impl AgentHarborFsFuse {
                     .core
                     .branch_list()
                     .into_iter()
-                    .map(|branch| BranchInfo {
+                    .map(|branch| agentharborfs_proto::BranchGenesisInfo {
                         id: branch.id.to_string().into_bytes(),
                         name: branch.name.map(String::into_bytes),
                         parent: branch
@@ -2392,10 +2401,16 @@ impl AgentHarborFsFuse {
                             .map(|parent| parent.to_string())
                             .unwrap_or_default()
                             .into_bytes(),
+                        parent_branch: branch
+                            .parent_branch
+                            .map(|b| b.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
                     })
                     .collect();
 
-                let response = Response::branch_list(branch_infos);
+                // Version 2 adds each branch's genesis parent.
+                let response = Response::branch_list_reply(request.wants_genesis(), branch_infos);
                 Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
             }
             // M4: BranchBind is removed - path-based branching via _in_branch() APIs

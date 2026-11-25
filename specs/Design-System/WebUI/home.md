@@ -176,11 +176,13 @@ fork in mono, the Markdown text; every other row has a faint tint.
 - **HOME-26 Not found** (`pages-home--conversation-not-found`): a centred
   empty state with a heading ("This conversation no longer exists"), one
   sentence, and a primary **New Conversation** button; the title per HOME-1.
-- **HOME-27 Mock banner** (`pages-home--mock-banner`) and **deployment note**
-  (`pages-home--deployment-note`): one line each at the top of the centre
-  column, 12 px, distinct roles (warning tint for fixture data, info tint for
-  the note), icon + text, ≥ 4.5:1 in both themes (current `amber-300` /
-  `sky-300` on light tints ≈ 1.4–1.7:1 — fails), dismissible or ≤ 28 px high.
+- **HOME-27 Deployment note** (`pages-home--deployment-note`): one line at
+  the top of the centre column, 12 px, the info tint, icon + text, ≥ 4.5:1
+  in every theme, dismissible or ≤ 28 px high. There is no fixture-data
+  banner: production can no longer show fixture data, so the "Fixture data
+  (the server has no route yet)" banner, its `mocked` services and its story
+  are removed (operator decision, 2026-11-25), here and in the left sidebar
+  (LSB-28).
 - **HOME-28 Many branches** (`pages-home--many-branches`, 286 plans): the tree
   shows 12 active branches then "Show all (286)" as a recognizable link
   button; nothing overflows; the centre is unaffected.
@@ -209,7 +211,7 @@ composer 120 px.
   352 px centre: holds, keep).
 - **HOME-33** The centre column's empty area is one calm background; no
   card, frame or border around the intro or the turns.
-- **HOME-34** The banners (HOME-27) and the error (HOME-25) together take
+- **HOME-34** The deployment note (HOME-27) and the error (HOME-25) together take
   ≤ 56 px; they never push the composer off screen.
 
 ## 4. Typography
@@ -298,7 +300,6 @@ Launch, from [modals-and-popups.md](modals-and-popups.md)).
 | `pages-home--empty`                            | empty tree groups with guidance                   | 1280                  | dark, light |
 | `pages-home--server-error`                     | human error + Retry, no invented empty state      | 1280                  | dark, light |
 | `pages-home--conversation-not-found`           | not-found empty state with New Conversation       | 900, 1600             | dark, light |
-| `pages-home--mock-banner`                      | fixture-data banner, one line, legible            | 1280                  | dark, light |
 | `pages-home--deployment-note`                  | deployment note, one line, legible                | 1280                  | dark, light |
 | `pages-home--many-branches`                    | 12 branches then "Show all (286)"                 | 1280, 1920            | dark        |
 | `pages-home--with-changes-sidebar`             | the changes sidebar beside the chat               | 1600, 1920            | dark, light |

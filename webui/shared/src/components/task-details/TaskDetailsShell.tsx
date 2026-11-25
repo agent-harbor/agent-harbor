@@ -657,7 +657,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     const hidden = props.expanded !== null && props.expanded !== undefined && !full;
     return {
       width: full ? '100%' : hidden ? '0px' : `${fitted()[side]}px`,
-      transition: dragging() ? 'none' : 'width 150ms ease-out',
+      transition: dragging() ? 'none' : 'width var(--motion-duration-fast) var(--motion-ease-out)',
     };
   };
   const centerHidden = () =>

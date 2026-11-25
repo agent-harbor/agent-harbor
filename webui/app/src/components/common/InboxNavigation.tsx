@@ -32,7 +32,16 @@
  * the bar. No top bar carries inbox controls.
  */
 
-import { For, Show, createEffect, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
+import {
+  For,
+  Show,
+  createEffect,
+  createSignal,
+  onCleanup,
+  onMount,
+  useContext,
+  type JSX,
+} from 'solid-js';
 
 import {
   anchoredPopupPosition,
@@ -41,6 +50,11 @@ import {
   type AnchoredPopupPosition,
 } from '@agent-harbor/webui-shared/lib/popup-position';
 import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
+import {
+  STATUS_BAR_CHIP_CLASS,
+  StatusBarSlotContext,
+} from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
+import { Tooltip } from '@agent-harbor/webui-shared/components/common/Tooltip/Tooltip';
 import {
   inboxSessionLabel,
   liveExplanation,
@@ -118,6 +132,9 @@ const LIST_WIDTH_PX = 448;
  */
 export function StatusBarInbox(): JSX.Element {
   const inbox = useInbox();
+  // In the frame's footer the page's `start` group, and with it the inbox
+  // item strip ("Inbox · <reason> · 1 of 3"), shows only from 2xl.
+  const inFooter = !!useContext(StatusBarSlotContext);
   const [open, setOpen] = createSignal(false);
   // The list is fixed to the viewport where the controls are when it opens.
   const [anchor, setAnchor] = createSignal<AnchoredPopupPosition>();
@@ -222,6 +239,14 @@ export function StatusBarInbox(): JSX.Element {
           </Show>
         );
         const waiting = () => inbox().items().length;
+        // The item on screen and its place, when the strip would say "n of N".
+        const compactPosition = () => {
+          const place = inbox().arrivedByNavigation() ? inbox().position() : null;
+          const current = inbox().current();
+          if (!place || !current) return null;
+          const explanation = liveExplanation(current, inbox().serverNow());
+          return { ...place, explanation, reason: `Inbox · ${explanation}` };
+        };
         // In the status bar Next has nothing to walk while nothing waits.
         const idle = () => waiting() === 0;
         const bell = () => (
@@ -248,6 +273,27 @@ export function StatusBarInbox(): JSX.Element {
             {statusLine('bar')}
             {indexingLine('bar')}
             {bell()}
+            {/* Below 2xl the footer hides the item strip, so the item's place
+                ("1 of 3") is beside the bell, its reason in the tooltip (the
+                operator, 2026-11-25). `2xl:hidden` is the strip's own
+                breakpoint, so the two never show together. */}
+            <Show when={inFooter && compactPosition()}>
+              {place => (
+                <span class="inline-flex 2xl:hidden" data-testid="inbox-position-compact">
+                  <Tooltip content={place().reason} position="top" maxWidth="360px">
+                    <span
+                      class={`${STATUS_BAR_CHIP_CLASS} font-sans tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60`}
+                      tabindex="0"
+                      role="note"
+                      aria-label={`Inbox item ${place().index} of ${place().total}: ${place().explanation}`}
+                      data-testid="inbox-position-compact-label"
+                    >
+                      {place().index} of {place().total}
+                    </span>
+                  </Tooltip>
+                </span>
+              )}
+            </Show>
             <ShortcutButton
               shortcut={{
                 id: 'next-in-inbox',

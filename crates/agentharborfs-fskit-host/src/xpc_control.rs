@@ -67,7 +67,9 @@ impl XpcControlService {
         // Route based on operation
         match request {
             Request::SnapshotCreate((_, req)) => self.handle_snapshot_create(req).await,
-            Request::SnapshotList(_) => self.handle_snapshot_list(SnapshotListRequest {}).await,
+            Request::SnapshotList(_) => {
+                self.handle_snapshot_list(SnapshotListRequest {}, request.wants_genesis()).await
+            }
             Request::SnapshotExport((_, _)) => Ok(Response::error(
                 "Snapshot export is not supported by the FSKit host control service".into(),
                 Some(libc::ENOTSUP as u32),
@@ -225,7 +227,7 @@ impl XpcControlService {
             Request::FSEventsTranslatePaths(_) => {
                 todo!("FSEventsTranslatePaths not implemented for XPC control")
             }
-            Request::BranchList(_) => self.handle_branch_list().await,
+            Request::BranchList(_) => self.handle_branch_list(request.wants_genesis()).await,
             Request::Rmdir(_) => todo!("Rmdir not implemented for XPC control"),
             Request::Mkfifo(_) | Request::Mkfifoat(_) => todo!("Mkfifo not implemented for XPC control"),
             Request::AnnounceCrossProcessHandle(_) => {
@@ -285,6 +287,15 @@ impl XpcControlService {
                 Some(libc::ENOTSUP as u32),
             )
             .as_ssz_bytes()),
+            // Bound control channels (a per-branch endpoint for a hosted
+            // session) are the AgentHarborFS daemon's
+            // (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+            // § Bound control channels); this host has none to hand out.
+            Request::BranchEndpoint((_, _)) => Ok(Response::error(
+                "Branch endpoints are not supported by the FSKit host control service".into(),
+                Some(libc::ENOTSUP as u32),
+            )
+            .as_ssz_bytes()),
         }
     }
 
@@ -320,17 +331,26 @@ impl XpcControlService {
     async fn handle_snapshot_list(
         &self,
         _request: SnapshotListRequest,
+        with_genesis: bool,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let snapshots = self.adapter.core().snapshot_list();
-        let snapshot_infos: Vec<SnapshotInfo> = snapshots
+        let snapshot_infos = self
+            .adapter
+            .core()
+            .snapshot_records()
             .into_iter()
-            .map(|(id, name)| SnapshotInfo {
-                id: id.to_string().into_bytes(),
-                name: name.map(|s| s.into_bytes()),
+            .map(|s| agentharborfs_proto::SnapshotGenesisInfo {
+                id: s.id.to_string().into_bytes(),
+                name: s.name.map(String::into_bytes),
+                source_branch: s
+                    .source_branch
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+                    .into_bytes(),
+                orphaned: s.orphaned,
             })
             .collect();
 
-        let response = Response::snapshot_list(snapshot_infos);
+        let response = Response::snapshot_list_reply(with_genesis, snapshot_infos);
         Ok(response.as_ssz_bytes())
     }
 
@@ -365,18 +385,26 @@ impl XpcControlService {
     }
 
     #[allow(dead_code)]
-    async fn handle_branch_list(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    async fn handle_branch_list(
+        &self,
+        with_genesis: bool,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let branches = self.adapter.core().branch_list();
-        let branch_infos: Vec<BranchInfo> = branches
+        let branch_infos = branches
             .into_iter()
-            .map(|b| BranchInfo {
+            .map(|b| agentharborfs_proto::BranchGenesisInfo {
                 id: b.id.to_string().into_bytes(),
                 name: b.name.clone().map(|s| s.into_bytes()),
                 parent: b.parent.map(|p| p.to_string()).unwrap_or_default().into_bytes(),
+                parent_branch: b
+                    .parent_branch
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+                    .into_bytes(),
             })
             .collect();
 
-        let response = Response::branch_list(branch_infos);
+        let response = Response::branch_list_reply(with_genesis, branch_infos);
         Ok(response.as_ssz_bytes())
     }
 

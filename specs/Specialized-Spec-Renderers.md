@@ -1,7 +1,7 @@
 ---
 title: Specialized Spec Renderers
 status: Implemented
-last_updated: 2026-11-24
+last_updated: 2026-11-25
 ---
 
 <!-- cspell:words SSR AREQ AREQs prioritise prioritised reprioritised Prioritising braket -->
@@ -12,8 +12,10 @@ last_updated: 2026-11-24
 > renderer and the Milestones renderer are built in the WebUI's right sidebar
 > (`webui/app/src/components/changes-sidebar/spec-renderers/`, the shared
 > `FeatureCatalog` and `MilestoneTracker`). The REST server serves what they
-> read today (the review record and the session file route); nothing here
-> needs a new route.
+> read today (the review record and the session file route). Its edits of a
+> catalog (priorities, a feature's status) are UI actions
+> ([UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md)): the
+> WebUI side is built, the route and the executor side are not.
 
 ## Summary
 
@@ -111,7 +113,7 @@ document's path, its kind chip, and a segmented switch of three views:
 The filter box's text narrows the renderer (a catalog's features, a plan's
 milestones). The opened document follows the poll: a new record reloads it
 only when its files' patches changed, and the renderer keeps its state
-(selection, staged edits) across the reload.
+(selection, the edits' states, staged comments) across the reload.
 
 ### SSR-AREQ5: The session's change is shown inside the specialized view
 
@@ -179,7 +181,8 @@ sidebar renderer and any page that embeds a catalog use the one shared
 A header (the project's name; features, approved, done, developer-stated
 counts; SSR-AREQ5's summary line) and a toolbar that wraps rather than clips:
 the view switch **List | Graph | Milestones**, the precision switch **5
-levels | 10**, **Changes only**, and **Sort now** when staged edits wait.
+levels | 10**, **Changes only**, and **Sort now** when a priority changed
+since the last sort.
 
 - **Narrow** (below 760 px of the catalog's own width, the default sidebar):
   one column; a selected feature's detail opens inline under its row (List,
@@ -201,7 +204,17 @@ rounded row (green added, brand changed, red removed), repeating the change
 chip on the same row. They are removed from the rows and the graph's nodes;
 the chip carries the change, in words.
 
-### SSR-AREQ10: Prioritising is staged, then sent to the Manager as one turn
+### SSR-AREQ10: Prioritising writes the file at once, with conflicts handled
+
+☐ Amended (operator, 2026-11-25), replacing "staged, then sent to the
+Manager as one turn": "Write directly, but come up with some mechanisms that
+will try to deal with potential races. You also have to keep in mind that the
+files are on another computer." A priority change, and a feature's status
+change, are **UI actions**
+([UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md)): routed to
+the process that holds the session, applied there as a structural edit of the
+feature's drawer with optimistic concurrency, and announced to the session's
+agent through `ah agent monitor`.
 
 - **Precision** (Feature-Catalog-WebUI.md § Priority Scale Precision):
   coarse groups the list under P1–P2, P3–P4, P5–P6, P7–P9 and P10 (Critical,
@@ -209,19 +222,20 @@ the chip carries the change, in words.
   fine groups and offers all ten. A badge always shows the stored value. The
   setting is kept per catalog directory in the browser.
 - **Changing a priority:** drag the badge up or down (one level per 14 px),
-  press ↑ / ↓ on it, or click it for the picker.
+  press ↑ / ↓ on it, or click it for the picker. The detail also has a
+  **status** menu (proposed, approved, in progress, completed, deferred).
 - **Rows do not jump** (§ Sorting Behavior): the list keeps its order and
   groups until **Sort now**, which re-applies priority groups in dependency
   order.
-- **Staged, not written:** a changed priority is staged (a ring on the
-  badge, "was P7" on the row) and a bar at the bottom says how many wait,
-  where they go, and offers **Discard** and **Send to the Manager**. Sending
-  posts one operator turn (the sidebar's Manager route, RS-AREQ18) that
-  lists each change and asks for `:priority:` to be set and the index
-  rebuilt. This amends § Inline Priority Control's "persisted immediately":
-  the catalog is a file in a session's workspace that an agent may be
-  editing, so the UI never writes it behind the agent, and a batch keeps
-  "adjust several, then sort" one decision.
+- **Written, with its state on the row** (UIA-AREQ10): **saving…** while the
+  action is in flight; **was P7 · saved** once the holder applied it; on a
+  conflict (the agent changed the same field since the catalog was read, or
+  overwrote the edit afterwards) the value the file holds, what the operator
+  set, **Re-apply** and **Keep**; when the session's machine cannot be reached,
+  **not saved**, the file's value unchanged, **Retry** and **Dismiss**. Nothing
+  is queued for later (UIA-AREQ8).
+- Without the action service (a wrapper client that predates it) priorities
+  are read-only.
 
 ### SSR-AREQ16: Comment on a feature, a criterion or a selection, in the same turn
 
@@ -239,37 +253,32 @@ items in the feature catalog."
   the criterion quoted.
 - **The composer** is the changes sidebar's one comment composer (the AREQ
   card's and the range popover's, RSB-22/23): the quote, the comment, "To
-  the Manager, sent with your other changes", **Cancel** and **Add**; Escape
+  the Manager, sent with your other comments", **Cancel** and **Add**; Escape
   cancels and Ctrl/⌘+Enter adds.
-- **Staged with the priorities:** an added comment joins the staged review —
-  the detail lists the feature's comments under "Your comments · not sent",
-  each removable, and the bar counts them ("1 priority change · 2 comments
-  not sent"). **Send to the Manager** posts one operator turn with both, by
-  the route every sidebar comment takes (`ChangesApi.sendToManager`, into
-  the scope's Manager conversation or a new one, RS-AREQ18); **Discard**
-  drops both. A catalog review is a batch the operator assembles, then
-  sends: one turn the agent acts on at once, not a turn per remark.
+- **Staged, then sent as one turn:** an added comment joins the staged
+  review — the detail lists the feature's comments under "Your comments · not
+  sent", each removable, and the bar counts them ("2 comments not sent").
+  **Send to the Manager** posts one operator turn, by the route every sidebar
+  comment takes (`ChangesApi.sendToManager`, into the scope's Manager
+  conversation or a new one, RS-AREQ18); **Discard** drops them. A comment is
+  an operator message, not a UI action (UIA-AREQ9): priorities are written
+  when set (SSR-AREQ10) and are not in the turn.
 - **The turn** names each comment's feature by its file id and title, in
   the AREQ comments' phrasing:
 
   ```text
   Review of the feature catalog `specs/Whiteboard/features/`:
 
-  Re-prioritise:
-
-  - `export-formats` (Export Formats): P7 → P5
-
   Comments:
 
   - On `offline-mode` (Offline Mode): Is this needed for the first release?
   - On `real-time-collaboration` (Real-Time Collaboration), acceptance criterion "Two users see each other’s edits within 200 ms": Measured where?
   - On `canvas-engine` (Canvas Rendering Engine), regarding "WebGL2": Why not WebGPU?
-
-  Set `:priority:` in each feature file and rebuild `Feature-Index.org`.
   ```
 
-Whether staged edits should instead be written to the files directly is
-open with the operator (SSR-AREQ10); until decided, both stay staged.
+Whether staged edits should be written to the files directly was decided by
+the operator on 2026-11-25: priorities and fields are written (SSR-AREQ10,
+UI actions), comments stay messages.
 
 ### SSR-AREQ11: The dependency graph is layered and traceable
 
@@ -332,9 +341,13 @@ conversion.
   `spec-renderers/spec-document.ts`, `spec-renderers/patch.ts`; inputs:
   `catalog-source.ts`, `milestones-source.ts` (all under
   `webui/app/src/components/changes-sidebar/`).
-- The catalog's view-model (parse, groups, graph, milestones, diff, staged
-  edits): `webui/shared/src/viewmodel/feature-catalog-vm.ts`; its view:
+- The catalog's view-model (parse, groups, graph, milestones, diff, the
+  edits' states, `setFeatureProperty`): `webui/shared/src/viewmodel/feature-catalog-vm.ts`; its view:
   `webui/shared/src/components/task-details/FeatureCatalog.tsx`.
+- The UI actions: `changes-sidebar/ui-actions.ts` (service, live client),
+  `spec-renderers/catalog-edits.ts` (the renderer's edit states),
+  `stand-ins/ui-actions.ts` (stand-in).
 - Tests: `changes-sidebar/__tests__/spec-renderers.test.ts`,
+  `changes-sidebar/__tests__/ui-actions.test.ts`,
   `changes-sidebar/__tests__/SpecRenderers.test.tsx`,
   `webui/shared/src/viewmodel/feature-catalog-vm.test.ts`.

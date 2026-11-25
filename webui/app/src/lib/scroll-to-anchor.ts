@@ -10,6 +10,8 @@
  * lookup is therefore scoped to the page's own root.
  */
 
+import { scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
+
 /** The element with `id` inside `root`, or in the document when there is no root. */
 export function findAnchor(root: ParentNode | undefined, id: string): HTMLElement | null {
   if (!root) return document.getElementById(id);
@@ -23,6 +25,6 @@ export function findAnchor(root: ParentNode | undefined, id: string): HTMLElemen
 export function scrollToAnchor(root: ParentNode | undefined, id: string): boolean {
   const element = findAnchor(root, id);
   if (!element) return false;
-  element.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  scrollIntoView(element, { block: 'start' });
   return true;
 }

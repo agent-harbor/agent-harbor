@@ -774,7 +774,7 @@ impl NamedStartingPointMaintenance {
 }
 
 /// The preparation state of organization `org_id` below `state_dir`.
-fn tenant_root(state_dir: &Path, org_id: &str) -> Result<PathBuf, String> {
+pub(crate) fn tenant_root(state_dir: &Path, org_id: &str) -> Result<PathBuf, String> {
     // An organization id names one directory and nothing else.
     let safe = !org_id.is_empty()
         && org_id != "."

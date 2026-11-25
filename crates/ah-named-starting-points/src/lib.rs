@@ -43,7 +43,7 @@ pub mod stale;
 
 pub use catalog::{CatalogEntry, DefinitionCatalog};
 pub use contraction::{
-    CachePath, ImageLayerSource, PreparedSession, SESSION_CACHE_DIR, SessionStart,
+    CachePath, ClosurePlan, ImageLayerSource, PreparedSession, SESSION_CACHE_DIR, SessionStart,
     content_outside_repositories, plan_contraction, plan_path_contraction,
     untracked_on_cone_levels,
 };

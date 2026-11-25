@@ -306,7 +306,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                       role="radio"
                       aria-checked={single() === key}
                       class={`
-                        w-full text-left px-3 py-2 rounded-lg text-sm border transition-all duration-200
+                        w-full text-left px-3 py-2 rounded-lg text-sm border transition-all duration-base
                         cursor-pointer
                         ${
                           single() === key
@@ -356,7 +356,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                       role="checkbox"
                       aria-checked={multi().has(key)}
                       class={`
-                        w-full text-left px-3 py-2 rounded-lg text-sm border transition-all duration-200
+                        w-full text-left px-3 py-2 rounded-lg text-sm border transition-all duration-base
                         cursor-pointer
                         ${
                           multi().has(key)
@@ -462,7 +462,7 @@ function SubmitButton(props: {
     <button
       type="button"
       class={`
-        px-4 py-1.5 rounded-lg text-sm font-medium transition-all duration-200
+        px-4 py-1.5 rounded-lg text-sm font-medium transition-all duration-base
         ${
           props.disabled
             ? 'bg-surface-hover text-muted border border-bdr cursor-not-allowed'

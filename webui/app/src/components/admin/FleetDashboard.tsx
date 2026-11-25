@@ -124,7 +124,7 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
     <button
       onClick={() => props.onClick?.(props.host.id)}
       class={`
-        w-full p-3 rounded-lg border transition-all duration-200
+        w-full p-3 rounded-lg border transition-all duration-base
         ${SESSION_CARD_SURFACE}
         hover:bg-surface-hover
         text-left cursor-pointer

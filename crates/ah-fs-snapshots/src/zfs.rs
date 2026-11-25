@@ -327,7 +327,10 @@ impl ZfsRetainedSnapshotPlan {
         &self.snapshot_name
     }
 
-    fn intent_plan(&self) -> ResourceIntentPlan {
+    /// The resource intent committed before the snapshot is allocated (R1).
+    /// Public for the sandboxed path, which commits it through the daemon
+    /// (`ah_snapshot_service::session_intents`).
+    pub fn intent_plan(&self) -> ResourceIntentPlan {
         ResourceIntentPlan {
             branch_id: self.branch_id().to_string(),
             provider: LedgerProvider::Zfs,
@@ -849,7 +852,13 @@ impl ZfsProvider {
         Ok(true)
     }
 
-    fn allocate_retained_snapshot_plan(
+    /// Create or adopt the planned retained snapshot through the ZFS daemon.
+    ///
+    /// Only after the plan's intent is durable: in-process that is
+    /// [`Self::allocate_retained_snapshot_after_intent`]; inside an agent's
+    /// sandbox the intent is committed through the Agent Harbor daemon first
+    /// (`ah_snapshot_service::session_intents`), which is why this is public.
+    pub fn allocate_retained_snapshot_plan(
         &self,
         plan: &ZfsRetainedSnapshotPlan,
     ) -> Result<SnapshotRef> {
@@ -998,15 +1007,23 @@ impl ZfsProvider {
             .ok_or_else(|| anyhow::anyhow!("retained ZFS intent vanished after cleanup"))
     }
 
+    /// Refuse a `SnapshotRef` that is not a retained ZFS snapshot's: another
+    /// provider, or conflicting client lifecycle metadata. The check
+    /// [`Self::delete_retained_snapshot_after_intent`] makes before it reads
+    /// the intent; public for the sandboxed path.
+    pub fn check_retained_snapshot_ref(snapshot: &SnapshotRef) -> anyhow::Result<()> {
+        if snapshot.provider != SnapshotProviderKind::Zfs {
+            anyhow::bail!("retained ZFS cleanup received a non-ZFS SnapshotRef");
+        }
+        validate_zfs_snapshot_client_lifecycle(snapshot).map_err(anyhow::Error::from)
+    }
+
     async fn resolve_retained_snapshot_intent(
         &self,
         store: &ResourceIntentStore,
         snapshot: &SnapshotRef,
     ) -> anyhow::Result<ResourceIntent> {
-        if snapshot.provider != SnapshotProviderKind::Zfs {
-            anyhow::bail!("retained ZFS cleanup received a non-ZFS SnapshotRef");
-        }
-        validate_zfs_snapshot_client_lifecycle(snapshot).map_err(anyhow::Error::from)?;
+        Self::check_retained_snapshot_ref(snapshot)?;
         let branch_id = snapshot
             .meta
             .get("resource_branch_id")
@@ -1856,14 +1873,56 @@ impl ZfsProvider {
                 // intent `running` — indistinguishable from "the owner chose
                 // to keep this workspace" — so the obligation was silently
                 // dropped instead of retried.
+                //
+                // First, keep every branch that depends on this one (WA3b D1,
+                // `specs/CLI/snapshot.md` § `delete`): the daemon promotes
+                // the dependent clone of the newest depended-on snapshot, so
+                // those snapshots move to it, and reports this branch's own
+                // snapshots and the origin a promote charged to it, which go
+                // with the clone.
+                let teardown = {
+                    let provider = delete_provider.clone();
+                    let (target, branch, lease) =
+                        (clone.clone(), delete_branch.clone(), delete_lease.clone());
+                    tokio::task::spawn_blocking(move || {
+                        provider.daemon_client.prepare_zfs_clone_teardown_exact(
+                            &target,
+                            Self::exact_resource_policy(
+                                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                                &branch,
+                                &lease,
+                            ),
+                        )
+                    })
+                    .await
+                    .map_err(|error| anyhow::anyhow!("ZFS teardown worker failed: {error}"))?
+                    .map_err(|error| {
+                        anyhow::anyhow!("failed to prepare the teardown of {clone}: {error}")
+                    })?
+                };
+                if let Some(promoted) = &teardown.promoted {
+                    tracing::info!(
+                        component = LOG_COMPONENT,
+                        clone = %clone,
+                        promoted = %promoted,
+                        "promoted the dependent clone before deleting its parent"
+                    );
+                }
+                delete_provider
+                    .delete_exact_targets(&teardown.own_snapshots, &delete_branch, &delete_lease)
+                    .await?;
                 delete_provider.cleanup_workspace_retained_children(store, &clone).await?;
+                let origin = teardown.origin.clone();
+                let after = delete_provider.clone();
+                let (after_branch, after_lease) = (delete_branch.clone(), delete_lease.clone());
                 tokio::task::spawn_blocking(move || {
                     delete_provider
                         .cleanup_workspace_exact(&delete_token, &delete_branch, &delete_lease)
                         .map_err(anyhow::Error::from)
                 })
                 .await
-                .map_err(|error| anyhow::anyhow!("ZFS cleanup worker failed: {error}"))?
+                .map_err(|error| anyhow::anyhow!("ZFS cleanup worker failed: {error}"))??;
+                after.delete_exact_targets(origin.as_slice(), &after_branch, &after_lease).await
             },
             move || async move {
                 tokio::task::spawn_blocking(move || {
@@ -1932,6 +1991,43 @@ impl ZfsProvider {
             );
         }
         Ok(promoted)
+    }
+
+    /// Delete each of `targets` under the exact identity of a workspace
+    /// closure (`branch_id`, `lease_id`), in order.
+    async fn delete_exact_targets(
+        &self,
+        targets: &[String],
+        branch_id: &str,
+        lease_id: &str,
+    ) -> anyhow::Result<()> {
+        for target in targets {
+            let provider = self.clone();
+            let (target, branch, lease) =
+                (target.clone(), branch_id.to_string(), lease_id.to_string());
+            tokio::task::spawn_blocking(move || {
+                timed_zfs_operation("zfs_delete", &target, || {
+                    provider
+                        .daemon_client
+                        .delete_zfs_exact(
+                            &target,
+                            Self::exact_resource_policy(
+                                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                                &branch,
+                                &lease,
+                            ),
+                        )
+                        .map_err(|error| {
+                            ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                                "failed to delete ZFS target {target}: {error}"
+                            ))
+                        })
+                })
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("ZFS delete worker failed: {error}"))??;
+        }
+        Ok(())
     }
 
     /// Delete retained snapshots living on a workspace clone ahead of its
@@ -2075,7 +2171,10 @@ impl ZfsProvider {
         Ok(false)
     }
 
-    fn cleanup_retained_snapshot_exact(
+    /// Delete exactly the retained snapshot `target` of `branch_id` and lease
+    /// `lease_id`. Only between the intent's `terminating` and `terminated`
+    /// (public for the sandboxed path, `ah_snapshot_service::session_intents`).
+    pub fn cleanup_retained_snapshot_exact(
         &self,
         target: &str,
         branch_id: &str,
@@ -2092,7 +2191,9 @@ impl ZfsProvider {
         .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))
     }
 
-    fn confirm_retained_snapshot_absent_exact(
+    /// Confirm the retained snapshot `target` absent, before its intent is
+    /// closed (public for the sandboxed path).
+    pub fn confirm_retained_snapshot_absent_exact(
         &self,
         target: &str,
         branch_id: &str,

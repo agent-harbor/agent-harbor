@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :manager: @fleet-proxy
-  :next_steps: VP0 (the operator's four decisions written into the specs), then stop for the manager's review of the spec diff
+  :next_steps: The operator approves VP1's CRED-AREQ11 amendment (VP1 Spec Changes: a secret that is a document, the credential JSON of mint --from-stdin, is read to end-of-input without echo); VP2 (ah credentials passphrase change), then VP3, VP4
   :last_updated: 2026-11-25
-  :current_milestone: VP0
+  :current_milestone: VP2
   :executive_summary: Passphrase prompts stop echoing; a command changes the vault passphrase; the remote LLM proxy's store gets the passphrase from an infra secret; adding back a removed account seals it like any other.
   :END:
 
@@ -84,7 +84,7 @@
 
 ** VP0: The decisions are requirements in the specs
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on:
    :complexity: small
    :END:
@@ -96,10 +96,10 @@
     VP1-VP4 can be reviewed against the specs alone.
 
 *** Deliverables
-    - [ ] An AREQ: a passphrase or secret typed at any =ah= prompt on a
+    - [x] An AREQ: a passphrase or secret typed at any =ah= prompt on a
           terminal is never echoed; a non-terminal stdin is read as today.
           CLI/credentials.md says so where it describes prompts.
-    - [ ] An AREQ and a CLI section for a passphrase-change command (name it
+    - [x] An AREQ and a CLI section for a passphrase-change command (name it
           in the spec, e.g. =ah credentials passphrase change=): re-wraps
           this device's vault key (and every other passphrase-wrapped item
           of this store, such as the 2FA factor store) under a new
@@ -112,7 +112,7 @@
           every other device (and any shared =umk.json= copy) keeps its
           own wrapping and must be changed there too, and what happens to a
           device left on the old one.
-    - [ ] An AREQ (or a clause of an existing one) that a store run by a
+    - [x] An AREQ (or a clause of an existing one) that a store run by a
           service account, such as the remote LLM proxy's, can be given
           the passphrase non-interactively (=AH_VAULT_PASSPHRASE_FILE=,
           already read by =vault_unlock.rs=) so =mint=, =add=, =import=
@@ -120,15 +120,55 @@
           file =~/.local/share/agent-harbor/vault-passphrase= is still
           not read when =AH_HOME= is set (say why, or change it and say
           why).
-    - [ ] VP3's three defects recorded in =issues/= (Recording-Issues.md),
+    - [x] VP3's three defects recorded in =issues/= (Recording-Issues.md),
           each with the reproduction below.
+
+*** Spec Changes
+    - spec: specs/Credential-Automation.md
+      sections: Overview; Implementation Status; Authoritative Requirements (CRED-AREQ11, CRED-AREQ12, CRED-AREQ13); The Vault Passphrase on a Device
+      summary: Adds CRED-AREQ11 (no echo of a secret typed at a prompt), CRED-AREQ12 (a per-device vault passphrase change, all or nothing) and CRED-AREQ13 (a service account's store gets its passphrase from AH_VAULT_PASSPHRASE_FILE; the default file is never read under AH_HOME), and the design that serves them: the shared prompt, the items re-wrapped, the staged change with its two-state journal (rolled back before the commit, finished after it), other devices.
+      commits: a939cf184f
+      approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
+    - spec: specs/CLI/credentials.md
+      sections: Secret prompts; ah credentials mint; ah credentials unlock / lock (VAULT UNLOCK ORDER); ah credentials passphrase change; ah credentials sync / push / pull; Operational Notes; Planned Changes
+      summary: Specifies the no-echo prompt and the new command ah credentials passphrase change (sources of the current and new passphrase, atomicity, JSON, errors, exit codes); the VAULT UNLOCK ORDER now lists the steps the code already takes (AH_VAULT_PASSPHRASE_FILE, the systemd credential, the default file only without AH_HOME); push --dry-run --account limits the conflicts it shows too.
+      commits: a939cf184f
+      approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
+    - spec: specs/Credential-Minting-and-Sync.md
+      sections: Deleting an account across devices
+      summary: The mint, add or import that re-adds a name removed while the vault was locked drops its pending removal at once, locked vault or not.
+      commits: a939cf184f
+      approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
+    - spec: specs/Remote-LLM-Proxy-Held-Login-Custody.md
+      sections: The proxy host's vault device; The store's passphrase
+      summary: The proxy's store has a random passphrase of its own, handed over by the deployment as a file named by AH_VAULT_PASSPHRASE_FILE, with one operator command that runs ah credentials against the store; how the store is moved onto it with passphrase change.
+      commits: a939cf184f
+      approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
+    - spec: specs/Platform-Login-and-Credential-Sync.md
+      sections: Unlock Paths
+      summary: One sentence and a link: each device changes its own passphrase without rotating the UMK (CRED-AREQ12).
+      commits: a939cf184f
+      approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
+
+*** Implementation Details
+    Decisions VP0 took where the plan left the spec open, for the manager's review:
+    - The command is =ah credentials passphrase change= (noun group and verb, like =unlock-method set= and =recovery rotate=).
+    - Current passphrase: steps 1-3 and 5 of the VAULT UNLOCK ORDER (the systemd credential included; not the OS keystore, which yields no passphrase). A wrong one from the flag, the environment or the systemd credential is an error, as in the order; a wrong default file falls through to the prompt.
+    - New passphrase: =--new-passphrase-file= or =--new-passphrase-stdin= (refused on a terminal, and when the current one would also come from stdin), else the prompt asked twice. No minimum besides non-empty UTF-8; one equal to the current one is =unchanged=, exit 0.
+    - Atomicity is staged files and a journal in two states: =prepared= is rolled back, =committed= (written after every item is in place) is finished, so an interruption before the commit leaves the old passphrase only and one after it leaves no old-passphrase wrapping behind. A single rename cannot do it: =umk.json= and =this-device.json= are both wrapped under the Root Unlock Key and must change together, and the factors and =.enc= files are separate files. An OS file lock (released when the process ends) excludes concurrent changes; a reader stats the journal and takes the lock only when one exists, so ordinary opens pay one =stat=. The recovery runs before a vault open, a 2FA factor read and a passphrase-encrypted registry credential read, since the last two do not always open the vault.
+    - Re-wrapped items: =umk.json= (fresh Argon2id salt; Secret Key and costs kept), =this-device.json=, the 2FA factors, and the =.enc= registry credentials that the current passphrase opens (others are left and reported). A posted enrollment (=pending-enrollment.json=) refuses the change.
+    - The command never writes a passphrase source; it names the one that supplied the old passphrase (=stale_source=).
+    - The default file stays unread under =AH_HOME= (kept, with the reasons now in the spec: it is the default store's own passphrase, and AH_HOME is the isolation tests rely on, CRED-AREQ10).
+    - The VAULT UNLOCK ORDER in CLI/credentials.md did not list =AH_VAULT_PASSPHRASE_FILE=, the systemd credential (Q75) or the default file; it now lists them as =vault_unlock.rs= applies them.
+    - Defect 2 has a third candidate cause found from reading: =--dry-run= never prompts, the proxy store has no non-interactive passphrase, and a locked vault withholds every agent login under the "rotating logins" wording.
+    - Review (2026-11-25), changes made to the implementer's draft: the journal gained the =committed= state (the draft's =.passphrase-old= files outlived a crash between the commit and their removal, leaving the old passphrase able to open a copy of the UMK, and needed a directory scan by every opener to find); openers no longer take the lock on every open; the recovery also guards the factor store and =.enc= reads; the spec now says a running daemon holds the old passphrase and is restarted; CRED-AREQ11 no longer promises piped input is read "as before" (the encrypted-account prompt trimmed all trailing whitespace; the shared prompt removes only the line terminator); a Planned Changes entry marks the new CLI behaviour unimplemented. The other decisions above were kept.
 
 *** Verification
     - The manager reviews the spec diff before VP1 starts.
 
 ** VP1: Passphrase prompts do not echo
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: VP0
    :complexity: small
    :END:
@@ -138,18 +178,123 @@
     passphrase, password or secret from a terminal.
 
 *** Deliverables
-    - [ ] One shared prompt function that turns echo off (and restores it on
+    - [x] One shared prompt function that turns echo off (and restores it on
           every exit path, Ctrl-C included) when stdin is a terminal, used
           by =prompt_passphrase=, =maybe_prompt_passphrase= and every other
           such prompt found by searching the workspace (=add --secret=,
           =2fa=, =device enroll|approve=, =init=, =recovery=, ...).
-    - [ ] Prompts still go to stderr / the terminal, not stdout.
+    - [x] Prompts still go to stderr / the terminal, not stdout.
+
+*** Spec Changes
+    - spec: specs/Credential-Automation.md
+      sections: Implementation Status; Authoritative Requirements (CRED-AREQ11); The Vault Passphrase on a Device → Secret prompts
+      summary: The vault passphrase row records CRED-AREQ11 as implemented by the shared prompt (row now ⚠: CRED-AREQ12 and CRED-AREQ13 are still planned). Review amendment: a secret that is a document rather than a line (the provider credential JSON of mint --from-stdin) is read to end-of-input, without echo on a terminal and whole from a pipe; before, CRED-AREQ11 required one line from every non-terminal stdin, which the codex and gemini mint never did, and their pasted JSON was echoed on a terminal.
+      commits: 808d6bf9c0
+      approval: pending
+    - spec: specs/CLI/credentials.md
+      sections: Secret prompts; ah credentials mint; Planned Changes
+      summary: The planned-changes entry no longer says every prompt echoes; it keeps only the passphrase-change command (VP2) and points at the implemented no-echo prompt. Review amendment, the detail of the one above: the document read ends with Ctrl-D at the start of a line (Ctrl-Z then Enter on Windows), named in the prompt; mint's --from-stdin help says claude reads one line and codex and gemini the JSON to end-of-input, without echo on a terminal.
+      commits: 808d6bf9c0
+      approval: pending
 
 *** Verification
-    - A PTY test (=expectrl= or the repository's existing PTY harness)
-      that types a passphrase at the vault prompt and asserts it does not
-      appear in the terminal output, and that the command still unlocks.
-    - A test that piped stdin is still accepted.
+    - test_name: vault_passphrase_typed_on_a_terminal_is_not_echoed_and_unlocks
+      file: crates/ah-cli/tests/credentials_secret_prompts.rs
+      description: The real =ah credentials unlock= on a pseudo-terminal (its stdin, stderr and controlling terminal) against a temporary AH_HOME store made by =ah credentials init=; the passphrase typed at "Vault passphrase: " is not in the terminal output or stdout, the prompt is not on stdout, the command succeeds, ECHO was off while typing and is set when the terminal is reopened after =ah= exited; a wrong passphrase typed the same way fails and is not shown either.
+      status: passing 2026-11-25
+      vacuity_guard: The step waits for the prompt text and for ECHO off before typing; success is checked against a negative control (a wrong passphrase fails).
+      falsifying_mutation: On the pre-change code (crates/ah-cli/src reverted with git apply -R) the test fails at "the typed passphrase does not appear on the terminal".
+    - test_name: ctrl_c_at_the_vault_prompt_leaves_the_echo_on
+      file: crates/ah-cli/tests/credentials_secret_prompts.rs
+      description: Half a passphrase typed at the vault prompt, then Ctrl-C (the VINTR byte, which the terminal turns into SIGINT for ah's process group); ah ends (by SIGINT, observed), nothing typed is shown, ECHO was off at the prompt and is on after exit.
+      status: passing 2026-11-25
+      falsifying_mutation: With the signal handlers of ah-secret-prompt disabled (echo still turned off), the test fails at "the terminal echoes again after Ctrl-C". On the pre-change code it fails at "the echo was off at the prompt", and the pre-change binary driven the same way (with the test's 500 ms pause before Ctrl-C) shows "half-typed-7f3a91" on the terminal.
+    - test_name: piped_vault_passphrase_unlocks_with_only_the_line_terminator_removed
+      file: crates/ah-cli/tests/credentials_secret_prompts.rs
+      description: A vault passphrase with leading and trailing spaces piped on stdin with \n and with \r\n unlocks; the same passphrase without its spaces does not; an empty stdin fails with "no vault passphrase provided".
+      status: passing 2026-11-25
+      negative_control: Passes on the pre-change code too, as it must: the vault prompt already removed only line terminators from a pipe.
+    - test_name: encrypted_account_passphrase_typed_on_a_terminal_is_not_echoed
+      file: crates/ah-cli/tests/credentials_secret_prompts.rs
+      description: The legacy encrypted-account prompt (maybe_prompt_passphrase, "Encryption passphrase: ") of =ah credentials encrypt= on a pseudo-terminal; the typed passphrase is not shown, encrypt succeeds, echo is restored, and =decrypt --passphrase= with exactly what was typed opens the account.
+      status: passing 2026-11-25
+      falsifying_mutation: Fails on the pre-change code at "the typed passphrase is not shown".
+    - test_name: piped_encrypted_account_passphrase_keeps_its_spaces
+      file: crates/ah-cli/tests/credentials_secret_prompts.rs
+      description: A passphrase with surrounding spaces and a tab piped to =ah credentials encrypt= with \r\n; decrypt succeeds with the exact passphrase and fails with the trimmed one.
+      status: passing 2026-11-25
+      falsifying_mutation: Fails on the pre-change code (which trimmed all trailing whitespace) at "the passphrase exactly as piped decrypts the account".
+    - test_name: totp_seed_typed_on_a_terminal_is_not_echoed
+      file: crates/ah-cli/tests/credentials_secret_prompts.rs
+      description: The TOTP seed prompt of =ah credentials 2fa add-totp= on a pseudo-terminal (vault passphrase from the environment); the seed is not shown, the factor is enrolled, echo is restored.
+      status: passing 2026-11-25
+      falsifying_mutation: Fails on the pre-change code at "the typed seed is not shown".
+    - test_name: credential_json_pasted_at_mint_from_stdin_is_not_echoed
+      file: crates/ah-cli/tests/credentials_secret_prompts.rs
+      description: (Added in review.) A Codex credential JSON of several lines pasted at =ah credentials mint --provider codex --from-stdin= on a pseudo-terminal, ended by Ctrl-D; neither of its tokens is in the terminal output or stdout, the mint succeeds (a partial document is not valid JSON), ECHO was off while pasting and is on after exit.
+      status: passing 2026-11-25
+      falsifying_mutation: The pre-review code (a plain read_to_string of stdin) writes no prompt and leaves the echo on, so the test fails at its first step, waiting for "credential JSON", and the pasted tokens would be echoed.
+    - test_name: a_secret_typed_on_a_terminal_is_not_echoed_and_echo_comes_back
+      file: crates/ah-secret-prompt/src/lib.rs
+      description: The shared prompt in process on a pseudo-terminal: the answer is returned with its spaces, the terminal shows nothing typed, the output is the prompt then a newline, ECHO is back.
+      status: passing 2026-11-25
+    - test_name: end_of_input_at_the_prompt_restores_the_echo
+      file: crates/ah-secret-prompt/src/lib.rs
+      description: Ctrl-D (VEOF) at the prompt yields an empty answer and restores ECHO.
+      status: passing 2026-11-25
+    - test_name: a_signal_at_the_prompt_restores_the_echo_and_is_reported
+      file: crates/ah-secret-prompt/src/lib.rs
+      description: The signal handler, called as the kernel would call it (no signal is sent to the test process), wakes the reader; the prompt reports SIGINT, the half-typed text is not shown and ECHO is back.
+      status: passing 2026-11-25
+      allowed_mocks: The handler is invoked directly instead of a real SIGINT, which would end the test process; the real Ctrl-C path is ctrl_c_at_the_vault_prompt_leaves_the_echo_on.
+    - test_name: a_document_typed_on_a_terminal_is_read_to_the_end_without_echo
+      file: crates/ah-secret-prompt/src/lib.rs
+      description: (Added in review.) The document read in process on a pseudo-terminal: two lines and VEOF give the two lines as typed, nothing typed is shown, ECHO is back.
+      status: passing 2026-11-25
+    - test_name: the_terminal_settings_are_restored_exactly
+      file: crates/ah-secret-prompt/src/lib.rs
+      description: The local, input and output flags and the control characters are the same after the prompt as before it.
+      status: passing 2026-11-25
+      falsifying_mutation: Removing the termios restore makes this test and the other terminal tests of the crate fail (4 of 7 before review; re-checked in review on a copy of the crate: 5 of 9, every terminal test, the piped tests passing).
+    - test_name: a_piped_line_loses_only_its_terminator
+      file: crates/ah-secret-prompt/src/lib.rs
+      description: From a non-terminal, one line is read and only \n or \r\n removed (spaces, tabs and a second \r kept; no terminator; empty input).
+      status: passing 2026-11-25
+    - test_name: a_piped_document_is_read_whole_and_unchanged
+      file: crates/ah-secret-prompt/src/lib.rs
+      description: (Added in review.) From a non-terminal the document read returns the whole input with nothing removed.
+      status: passing 2026-11-25
+    - test_name: just test-rust-package-focused ah-secret-prompt
+      file: Justfile
+      description: The shared prompt crate's tests.
+      status: passing 2026-11-25; 9 passed
+    - test_name: detected_pty_test_sources_are_accounted_for_by_resource_group
+      file: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs
+      description: (Fixed in review; it failed on the implementer's tree.) The two new PTY sources are accounted for: credentials_secret_prompts.rs runs =ah= on a terminal and is in the host-interactive-e2e group of both nextest profiles; the crate's in-process openpty tests are a declared unconstrained source with their marker census.
+      status: passing 2026-11-25
+    - test_name: prompt_passphrase_strips_the_line_terminator
+      file: crates/ah-cli/src/credentials/vault_unlock.rs
+      description: The vault passphrase answer keeps its spaces, loses its line terminator, and an empty line is "no vault passphrase provided".
+      status: passing 2026-11-25
+
+*** Implementation Details
+    - New crate =crates/ah-secret-prompt= (workspace member; std, =zeroize=, =libc= on Unix, =windows-sys= 0.60 on Windows, all already in Cargo.lock: no new external dependency). API: =prompt_secret(prompt)= (prompt to stderr always), =read_secret(prompt, PipedPrompt::Hide)= (prompt only on a terminal, for the =--…-stdin= flags), =read_secret_to_end(prompt, piped)= (added in review: a secret that is a document, read to end-of-input), =read_line_from= (the piped reading, public for tests), returning =Zeroizing<String>=. An empty answer is returned as such; each caller turns it into its own error.
+    - stdin a terminal (Unix): catch SIGINT, SIGTERM, SIGHUP and SIGQUIT first (each one the process does not ignore), then clear =ECHO= and =ECHONL= with =tcsetattr=, write the prompt, and read one byte at a time with =poll= on the terminal and a self-pipe (so nothing after the line is taken from the next reader, and a signal delivered to any thread wakes the read). Then restore the saved termios, then the previous signal dispositions (also in =Drop=, for =?= and panics), write a newline to stderr, and if a signal arrived, =raise= it again so the process does what it would have done without the prompt (by default it ends; observed: =ah= ends by SIGINT). The handler only records the signal and writes one byte to the non-blocking pipe, preserving =errno=; the pipe is created once and never closed. This is the pattern of OpenSSH's =readpassphrase(3)=. Prompts of one process are serialized by a mutex.
+    - Windows: clear =ENABLE_ECHO_INPUT= with =SetConsoleMode=, restored by a guard and by a =SetConsoleCtrlHandler= handler that restores the mode and returns FALSE so the default handler still ends the process. A stdin that is a terminal but not a console (mintty under MSYS2) has no mode to change and is read as typed. Known limit, documented in the crate: if an earlier handler keeps the process alive after Ctrl-C, the standard library resumes the console read with the echo restored. The dev shell has no Windows target; in review =cargo clippy --locked -p ah-secret-prompt --all-targets -- -D warnings= passed for x86_64-pc-windows-msvc and x86_64-pc-windows-gnu (a rust-overlay 1.94.1 toolchain carrying those targets, inside the dev shell), so the Windows code is type-checked and lint-clean, not run.
+    - stdin not a terminal: one line, only =\n= or =\r\n= removed. This changes =maybe_prompt_passphrase=, which trimmed all trailing whitespace (as the spec notes).
+    - Converted prompt sites (all in =crates/ah-cli=): =vault_unlock::prompt_passphrase= (VAULT UNLOCK ORDER step 5, so every =try_unlock_vault= / =unlock_vault= / =resolve_vault_passphrase= caller: =unlock=, =init=, =mint=, =add=, =import=, =sync|push|pull=, =device enroll|approve|revoke=, =recovery …=, =unlock-method …=, =2fa add-*=, =enroll=, =share= …); =commands.rs=: =maybe_prompt_passphrase= (=add --encrypted=, =import --encrypted=, =encrypt=, =decrypt=), the =2fa add-totp= seed, =resolve_recovery_key= (=recovery shard=), =resolve_service_secret= (=add --service=), the service-login password of =refresh --service= (the username keeps its echo); =amp::read_secret_on_terminal= (=add amp= API key, =ah accounts add= key; it already turned echo off but did not restore it after Ctrl-C); =accounts.rs= =--key-stdin= on a terminal; =enroll --totp-key-stdin= and =login --password-stdin= on a terminal; =mint --token-stdin= (claude) and the setup-token paste fallback; =data_access_cmd::read_passphrase= (history passphrase set/remove/step-up, and =ah server set-password= through it; it had its own echo-off guard without Ctrl-C handling, now removed).
+    - Callers that trimmed a structured value (TOTP seed, recovery key, API key, setup token) still trim it after the prompt, since those formats have no meaningful whitespace; passphrases, passwords and service secrets are taken as read. An empty answer is now an error at =maybe_prompt_passphrase= ("no passphrase provided"), the service secret, the service-login password, the TOTP seed and the recovery key; before, an empty string was passed on.
+    - =mint --from-stdin= for codex and gemini reads a whole credential JSON document to end of input, which a line prompt would break; the implementer left it echoing. In review it got =read_secret_to_end=: on a terminal the same no-echo prompt reading to end-of-input (named by =END_OF_INPUT_KEY=), from a pipe the whole input as before; the specs were amended to say so (Spec Changes). Prompts that read no secret (yes/no confirmations, typed account names, "press Enter") keep their echo, as the spec says. The =platform/= submodule is only a dev-dependency of =ah-cli=, so none of its code is in =ah=.
+    - Removed: =mint::prompt_line= and its tests, and =data_access_cmd::EchoOff=, both replaced by the shared prompt.
+    - Regressions: =ah-cli= lib plus the 16 credentials and accounts test binaries (4787 tests, =MemoryMax=24G=, =-j 8=): 4777 passed, 10 failed. All 10 fail the same way on the clean base 73309a2545 (run with the same filter): the =ah-cli= lib tests =daemon::runtime …resolve_daemon_remote_server_activates…=, =…credential_shim::m1_prime_is_substituted…=, =attach_chrome …palette_lists_the_rows_it_is_given=, =server::in_vm_local_services …native_session_replay_accepts_grok…=, =task::tests::integration_test_agent_start_fs_snapshots=, =vm::recipe …production_derived_layer4_dockerfile…=, =workspace_cmd …test_approving_proposal_executes_effect_once…= (SIGABRT); =credentials_status= =e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet=; =credentials_email_forwarding= =test_email_forwarding_cli_setup_receive_revoke= and =test_email_forwarding_verify_activates_after_probes= (stack overflow). The PTY resource guard of =cargo-test-catalog= fails on the base too (=crates/ah-recorder/src/pty_wait.rs=), recorded as =issues/2026-11-25-the-pty-resource-guard-fails-on-agents-because-the-recorders-pty-wait-tests-are-unaccounted.org=.
+
+*** Key Source Files
+    - crates/ah-secret-prompt/src/lib.rs - The shared secret prompt: no echo on a terminal, restored on every exit path including signals; piped line reading.
+    - crates/ah-cli/src/credentials/vault_unlock.rs - The vault passphrase prompt through the shared prompt; =passphrase_answer= for the empty answer.
+    - crates/ah-cli/src/credentials/commands.rs - =prompt_secret_text= and the converted prompts (encrypted accounts, TOTP seed, recovery key, service secret, service-login password).
+    - crates/ah-cli/tests/credentials_secret_prompts.rs - The PTY and piped tests against the real =ah= binary.
+    - crates/ah-cli/src/credentials/mint.rs - =--from-stdin= through the shared prompt: the claude token as a line, the codex and gemini JSON to end-of-input.
+    - .config/nextest.toml - The PTY test binary in the host-interactive-e2e group of both profiles.
 
 ** VP2: A command changes the vault passphrase
    :PROPERTIES:

@@ -4885,8 +4885,19 @@ async fn standard_preset_keeps_todays_behaviour() {
     let harness = Harness::new().await;
     let summaries = harness.capabilities_of("default").await;
     log.record(format_args!("{summaries:?}"));
-    assert_eq!(summaries.len(), Capability::ALL.len());
-    for summary in &summaries {
+    // The registry also holds the connector capabilities
+    // (`policy_routes_accept_connector_capability_keys` checks their
+    // effects); this test is about the step capabilities.
+    assert_eq!(
+        summaries.len(),
+        Capability::ALL.len() + ah_extensions::connector_capability::CONNECTOR_CAPABILITIES.len()
+    );
+    let steps: Vec<_> = summaries
+        .iter()
+        .filter(|summary| Capability::ALL.iter().any(|step| step.name() == summary.entry.name))
+        .collect();
+    assert_eq!(steps.len(), Capability::ALL.len());
+    for summary in steps {
         assert_eq!(summary.effects.len(), 1);
         assert_eq!(
             summary.effects[0].session.effect,
@@ -5610,4 +5621,100 @@ async fn approved_counterparty_is_one_a_person_approved() {
     // An entry naming another address does not approve this one.
     let elsewhere = raise(session.clone(), "elsewhere@example.test".into()).await;
     assert_eq!(elsewhere.status, LoginStatus::Pending, "{elsewhere:?}");
+}
+
+/// The server registers the connector capabilities
+/// (`specs/Department-SaaS-Connectors.md` § "The connector entries of the
+/// registry"): the policy routes accept a key naming a connector operation,
+/// which a registry of the step capabilities alone refuses, and the
+/// capability listing shows the connector entries with their tiers. The
+/// connectors are the built-in manifests the server's own Extension store
+/// serves; no connector is faked.
+#[tokio::test]
+async fn policy_routes_accept_connector_capability_keys() {
+    let mut log = FailureLog::new("approval-requests", "policy-connector-capability-keys");
+    let mut harness = Harness::new().await;
+    harness.catalog_workspace(WORKSPACE_A).await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+
+    // The server's registry holds them.
+    for name in ["cms.draft.create", "ledger.read", "docs.suggest.legal"] {
+        assert!(
+            harness.state.capability_registry.get(name).is_some(),
+            "{name}"
+        );
+    }
+    let summaries = harness.capabilities_of(WORKSPACE_A).await;
+    let cms_read = summaries
+        .iter()
+        .find(|summary| summary.entry.name == "cms.read")
+        .expect("cms.read is listed");
+    assert_eq!(cms_read.entry.tiers, ["read_only", "write_gated"]);
+    let tiers: Vec<(Option<&str>, ah_rest_api_contract::Effect)> = cms_read
+        .effects
+        .iter()
+        .map(|row| (row.tier.as_deref(), row.session.effect))
+        .collect();
+    log.record(format_args!("cms.read under standard: {tiers:?}"));
+    assert_eq!(
+        tiers,
+        [
+            (Some("read_only"), ah_rest_api_contract::Effect::Unattended),
+            (Some("write_gated"), ah_rest_api_contract::Effect::Approval),
+        ]
+    );
+
+    let effects = serde_json::json!({
+        "cms.draft.create": { "effect": "unattended" },
+        "family:ledger": { "effect": "approval" },
+        "tier:read_only": { "effect": "unattended" },
+    });
+    let written = harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            Some(WORKSPACE_A),
+            serde_json::json!({ "effects": effects }),
+            None,
+        )
+        .await
+        .expect("connector keys are accepted");
+    assert_eq!(written.revision, 1);
+    for key in ["cms.draft.create", "family:ledger", "tier:read_only"] {
+        assert!(written.policy.effects.contains_key(key), "{key}");
+    }
+    harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            Some(WORKSPACE_A),
+            serde_json::json!({ "effects": { "cms.publish.public": { "effect": "denied" } } }),
+            Some(1),
+        )
+        .await
+        .expect("a connector key is accepted by PATCH");
+
+    // A registry of the step capabilities alone refuses the same keys.
+    harness.state.capability_registry = Arc::new(ah_rest_api_contract::CapabilityRegistry::steps());
+    for (key, why) in [
+        ("cms.draft.create", "is not a capability of the registry"),
+        ("family:ledger", "no capability is of family 'ledger'"),
+    ] {
+        let refused = harness
+            .put_policy_in(
+                &admin,
+                "workspace",
+                None,
+                serde_json::json!({ "effects": { key: { "effect": "approval" } } }),
+                None,
+            )
+            .await
+            .expect_err("a steps-only registry refuses a connector key");
+        log.record(format_args!("steps only, {key}: {refused:?}"));
+        assert!(
+            matches!(refused, ServerError::BadRequest(ref message) if message.contains(why)),
+            "{key}: {refused:?}"
+        );
+    }
 }

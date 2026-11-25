@@ -1,0 +1,31 @@
+{
+  "items": [
+    {
+      "id": "rem_plan",
+      "kind": "backlog",
+      "action": "backlog.plan",
+      "pool": "any",
+      "summary": "Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan",
+      "runs_inline": false,
+      "href": "/"
+    },
+    {
+      "id": "rem_hunt",
+      "kind": "backlog",
+      "action": "backlog.hunt",
+      "pool": "any",
+      "summary": "Keep the fleet busy by starting a spec-review hunt in agent-harbor",
+      "runs_inline": false,
+      "href": "/"
+    },
+    {
+      "id": "rem_stop",
+      "kind": "release",
+      "action": "release.stop_rented",
+      "pool": "any",
+      "summary": "Stop paying for idle capacity by stopping rent-01, idle 1h24m",
+      "runs_inline": false,
+      "href": "/portal/executors"
+    }
+  ]
+}

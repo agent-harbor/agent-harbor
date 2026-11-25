@@ -205,12 +205,32 @@ impl ResourceIntent {
 #[derive(Clone)]
 pub struct ResourceIntentStore {
     pool: AnyPool,
+    /// The branch this store is creating and its genesis parent, which
+    /// [`Self::ensure_branch`] of that branch commits with its ownership
+    /// root ([`Self::with_branch_parent`]).
+    genesis: Option<(String, String)>,
 }
 
 impl ResourceIntentStore {
     /// Create a new store over the given pool.
     pub fn new(pool: &AnyPool) -> Self {
-        Self { pool: pool.clone() }
+        Self {
+            pool: pool.clone(),
+            genesis: None,
+        }
+    }
+
+    /// This store creates branch `branch_id`, whose genesis parent is
+    /// `parent` (WA3b D1): the parent is committed with the branch's
+    /// ownership root, in the same statement, before any resource of the
+    /// branch is allocated (`specs/CLI/snapshot.md` § `ah branch create`,
+    /// "Parent"). The provider that commits the root is the one that knows
+    /// it needs a ledger obligation, so a branch whose provider has none (a
+    /// git worktree, a Btrfs subvolume) gets no ledger row from this, and
+    /// stays reclaimable through its cleanup token.
+    pub fn with_branch_parent(mut self, branch_id: &str, parent: &str) -> Self {
+        self.genesis = Some((branch_id.to_string(), parent.to_string()));
+        self
     }
 
     /// Commit the branch (ownership root) row if it does not already exist.
@@ -223,14 +243,28 @@ impl ResourceIntentStore {
     /// commits has no owning organization (`owner_org_id` stays NULL), and it
     /// never changes the owner of an existing row. Hosted request paths use
     /// [`TenantResourceIntentStore::ensure_branch`], which stamps the owner.
+    ///
+    /// For the branch named by [`Self::with_branch_parent`] it also records
+    /// the genesis parent, unless the row already has one: parentage is
+    /// recorded once and never changes.
     pub async fn ensure_branch(&self, branch_id: &str) -> Result<()> {
         let now = db_now(&self.pool).await?;
+        let parent = self
+            .genesis
+            .as_ref()
+            .filter(|(branch, _)| branch == branch_id)
+            .map(|(_, parent)| parent.as_str());
         let sql = portable(
             &self.pool,
             r#"
-            INSERT INTO resource_branches (id, created_at, last_seen)
-            VALUES (?, ?, ?)
-            ON CONFLICT (id) DO UPDATE SET last_seen = excluded.last_seen
+            INSERT INTO resource_branches (id, created_at, last_seen, parent_branch_id)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (id) DO UPDATE SET
+                last_seen = excluded.last_seen,
+                parent_branch_id = COALESCE(
+                    resource_branches.parent_branch_id,
+                    excluded.parent_branch_id
+                )
             "#,
         )
         .await?;
@@ -238,9 +272,24 @@ impl ResourceIntentStore {
             .bind(branch_id)
             .bind(&now)
             .bind(&now)
+            .bind(parent)
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// The genesis parent recorded for the ledger branch `branch_id`.
+    pub async fn branch_parent(&self, branch_id: &str) -> Result<Option<String>> {
+        let sql = portable(
+            &self.pool,
+            "SELECT parent_branch_id FROM resource_branches WHERE id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(branch_id).fetch_optional(&self.pool).await?;
+        Ok(match row {
+            Some(row) => row.try_get::<Option<String>, _>("parent_branch_id")?,
+            None => None,
+        })
     }
 
     /// Refresh an owning branch only while one exact intent remains active.
@@ -1830,6 +1879,51 @@ mod tests {
     /// intent on an on-disk database, then simulate a crash (drop the process's
     /// DB handle WITHOUT ever running the allocation), reopen the database, and
     /// assert the durable `creating` row is still there with no identity.
+    /// WA3b D1: a branch's genesis parent is committed with its cleanup
+    /// obligation, before allocation (`specs/CLI/snapshot.md` § `ah branch
+    /// create`, "Parent"). The store is told, for the branch being created,
+    /// which parent its ownership root carries; `ensure_branch` of that
+    /// branch writes it in the same statement, and of any other branch does
+    /// not. A parent already recorded is never replaced (genesis). A branch
+    /// nobody calls `ensure_branch` for (git, Btrfs) gets no ledger row.
+    #[tokio::test]
+    async fn the_genesis_parent_is_committed_with_the_obligation() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store =
+            ResourceIntentStore::new(db.pool()).with_branch_parent("branch-child", "branch-parent");
+
+        store.ensure_branch("branch-child").await.expect("ensure the child");
+        assert_eq!(
+            store.branch_parent("branch-child").await.unwrap().as_deref(),
+            Some("branch-parent"),
+            "the ownership root carries the parent from its first commit"
+        );
+        store.ensure_branch("branch-other").await.expect("ensure another branch");
+        assert_eq!(store.branch_parent("branch-other").await.unwrap(), None);
+
+        // Genesis: a later store naming another parent changes nothing.
+        let other =
+            ResourceIntentStore::new(db.pool()).with_branch_parent("branch-child", "branch-x");
+        other.ensure_branch("branch-child").await.expect("refresh the child");
+        assert_eq!(
+            store.branch_parent("branch-child").await.unwrap().as_deref(),
+            Some("branch-parent")
+        );
+        // A branch whose obligation row exists already (a supervised launch
+        // names one) gains the parent when it had none.
+        ResourceIntentStore::new(db.pool()).ensure_branch("branch-late").await.unwrap();
+        ResourceIntentStore::new(db.pool())
+            .with_branch_parent("branch-late", "branch-parent")
+            .ensure_branch("branch-late")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.branch_parent("branch-late").await.unwrap().as_deref(),
+            Some("branch-parent")
+        );
+        assert!(!store.branch_exists("branch-never").await.unwrap());
+    }
+
     #[tokio::test]
     async fn test_resource_intent_committed_before_allocation() {
         let dir = tempfile::tempdir().expect("tempdir");

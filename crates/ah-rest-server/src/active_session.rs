@@ -37,6 +37,7 @@
 //! | Publishing events            | the store's one append path (HHP-M4), which ingest calls | [`ActiveSession::publish_as`] with the store's per-session sequence number (it sequences an unsequenced topic; a disagreement renumbers it and is an error), or [`ActiveSession::sequence_from`] once then [`ActiveSession::publish`]; one publisher order per session (the store's per-session append lock), nothing else publishes |
 //! | Subscribing                  | followers: SSE, watch cards (HHP-M4)       | [`ActiveSession::subscribe`], [`ActiveSession::watch_meta`]                                |
 //! | Writer slot, durable offset  | ingest (HHP-M5)                            | [`ActiveSession::set_writer`], [`ActiveSession::advance_durable_offset`]                   |
+//! | Ingest slot                  | ingest (HHP-M5): its contents and their invalidation | [`ActiveSession::ingest`] ([`crate::ingest_facts`]): the routes that change a fact (generation, direct origin, finalize, truncation) invalidate it, which bumps its version |
 //!
 //! # Locks: what may be held across what
 //!
@@ -66,6 +67,11 @@
 //!   writer's dedicated thread), never on a Tokio worker, because it is held
 //!   across file I/O and `fsync`. A closed writer is dropped (it syncs) after
 //!   every lock is released.
+//! - The ingest slot's mutex ([`ActiveSession::ingest`],
+//!   [`crate::ingest_facts::IngestSlot`]): a leaf lock held only to copy or
+//!   replace the facts; never across `.await` or I/O, and never taken while
+//!   the fan-out mutex is held. Every invalidation bumps its version, which
+//!   an append re-checks under the session's events lock before it writes.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -400,6 +406,9 @@ pub struct ActiveSession {
     /// the blocking pool (`spawn_blocking`, or a writer's dedicated thread),
     /// never on a Tokio worker: it is held across file I/O and `fsync`.
     writer: Mutex<Option<ActiveSessionWriter>>,
+    /// What a recording append needs to know about the session (HHP-M5,
+    /// owned by ingest: [`crate::ingest_facts`]).
+    ingest: crate::ingest_facts::IngestSlot,
 }
 
 impl std::fmt::Debug for ActiveSession {
@@ -433,6 +442,7 @@ impl ActiveSession {
             tx,
             durable_offset: AtomicU64::new(0),
             writer: Mutex::new(None),
+            ingest: crate::ingest_facts::IngestSlot::default(),
         }
     }
 
@@ -671,6 +681,12 @@ impl ActiveSession {
     /// The topic's recording writer, if one is attached.
     pub fn writer(&self) -> Option<ActiveSessionWriter> {
         lock(&self.writer).clone()
+    }
+
+    /// The session's ingest slot: the facts a recording append reads from
+    /// memory, owned by ingest ([`crate::ingest_facts`]).
+    pub fn ingest(&self) -> &crate::ingest_facts::IngestSlot {
+        &self.ingest
     }
 
     /// Attach (or with `None`, detach) the recording writer; returns the

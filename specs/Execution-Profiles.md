@@ -286,7 +286,8 @@ child's launch slot, the repository LLM policy when the resolution made one
 `associatedAccount`; a child carries its parent's forward), the contraction
 of a session started from a named starting point (`contraction`: the
 remaining and removed repositories, the cache artifacts removed or rebuilt,
-the reason; an empty one for a session over the full selection; [Named
+the reason and, when admission chose it, each removed repository's reason
+(`removalReasons`); an empty one for a session over the full selection; [Named
 Starting Points](Named-Starting-Points.md#a-contracted-session-nsp4)), and the policy
 revision (`sha256:` of the admission rules and the configuration pins in
 force) — content-addressed by `digest`
@@ -451,6 +452,46 @@ writable. Compute the dependency closure before admission and show added repos
 with their reason. A dependency outside the grant is a refusal requiring an
 explicit configuration change, not a silently widened grant.
 
+✓ (NSP5) **A launch from a named starting point**
+(`executionProfile.namedStartingPoint`): admission reads the starting point's
+current publication and offers the largest selection of its closure the
+launch's agent is admissible on by the repository LLM policy below (each
+candidate decided by the same `resolve_session_llm_policy`), refuses a
+selection that would cut a dependency (`contraction-cuts-dependency`, naming
+each `repository → dependency` edge), refuses a declined offer
+(`contraction-declined`, the offer in the message) and an unknown or
+unprepared starting point (`unknown-starting-point`), resolves the policy over
+the offered selection with the history the launch inherits
+(`inheritsFromSession`, and the session the server records the launch as
+forking from), and seals the contraction record. The algorithm and its
+guarantees are in [Named Starting Points](Named-Starting-Points.md#eligibility-at-admission-nsp5).
+
+**Hosted named-starting-point launches amend RAR6's trust model
+(NSP-AREQ12, developer decision 2026-11-20).** For a launch from a named
+starting point on a hosted executor (the server's own executor, which prepares
+the view as an access boundary), admission does not take the accounts from the
+caller: it decides the contraction from the accounts the server holds for the
+launch's agent (the active accounts of the daemon's credential registry,
+`ServerConfig::credential_registry`, which the executor's agent selects from),
+and the caller's `configuredAccounts` labels only narrow that set (matched by
+agent and name; a reported provider is not trusted). A launch whose accounts
+the server cannot determine is refused (`session-accounts-undetermined`:
+the launch brings its own `llmProvider` credential, names no single known
+agent, or the server holds no registry or no active account of the agent), and
+reported labels naming none of the server's accounts are refused
+(`reported-accounts-not-held`); neither is admitted on the full selection. The
+history rule reads the server's lineage (a task's `parentSessionId`, recorded
+as the session it forks from, followed transitively through every session the
+server records as a parent, fork origin or continued session) as well as the
+declared `inheritsFromSession`, which can only add history; a session of the
+lineage whose exposure the server cannot determine refuses the launch
+(`session-history-undetermined`) instead of counting as an empty history. RAR6's own rule below (a launch that reports no
+accounts leaves the policy unresolved on the server) stays in force for every
+other launch, and **unchanged** are developer-machine contraction (a focus aid,
+not an access boundary) and RAR6's client-side enforcement at credential
+selection, which remains what keeps the agent on an account admitted on the
+repositories of its view.
+
 ✓ (`RAR3`) From the resolved repository closure (`GovernedRepos(S)`, the union of the
 remaining list of repositories visible to the run after project selection,
 parent-session narrowing, or Manager workspace reduction and any
@@ -485,7 +526,9 @@ account) on `ResolvedExecutionContract`. A refusal is `ContractError` (on
 publish and launch admission (`RAR6`) hold no credential account registry and no view of
 the executor's session root, so the caller reports its accounts as labels
 (`PreviewConfiguredAccount`, `configured_accounts`) and the server resolves the policy
-against the planned closure with no parked or history-exposed members.
+against the planned closure with no parked or history-exposed members. A launch from a named
+starting point is the exception (NSP-AREQ12, above): its accounts are the server's and the
+caller's labels only narrow them.
 `restore_parked_repository_in_place` always refuses a parked repository
 (`parked-repository-restore-rejected`): expansion is a new preparation, and the refusal
 also reports when the expanded governed set would be disjoint from the session's bound

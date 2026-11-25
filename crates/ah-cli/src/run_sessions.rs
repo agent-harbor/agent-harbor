@@ -231,6 +231,26 @@ fn seconds(duration: Duration) -> String {
     )
 }
 
+/// The repositories `named` (the first few of `total`), for an operator
+/// message: `a, b and 3 more`.
+fn named_paths(named: &[std::path::PathBuf], total: usize) -> String {
+    let mut text = named
+        .iter()
+        .map(|path| {
+            if path.as_os_str().is_empty() {
+                ".".to_owned()
+            } else {
+                path.display().to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if total > named.len() {
+        text.push_str(&format!(" and {} more", total - named.len()));
+    }
+    text
+}
+
 /// How long a launch waits for the local daemon to start or accept it before it
 /// goes on without it. The underlying waits (spawn lock, readiness, connect
 /// retries) add up to two minutes, which a daemon stuck on its own database lock
@@ -1566,9 +1586,18 @@ impl RunSessions {
                         if recorded.abandoned > 0 {
                             Self::tell_operator(format_args!(
                                 "ah: stopped recording this session's Git changes after {}; {} \
-                                 repositories were not captured by then",
+                                 repositories were not captured by then ({}); the others are \
+                                 recorded",
                                 seconds(started.elapsed()),
-                                recorded.abandoned
+                                recorded.abandoned,
+                                named_paths(&recorded.abandoned_paths, recorded.abandoned)
+                            ));
+                        }
+                        if recorded.attribution_abandoned {
+                            Self::tell_operator(format_args!(
+                                "ah: stopped attributing this session's commits after {}; its Git \
+                                 changes are recorded",
+                                seconds(started.elapsed())
                             ));
                         }
                         self.record_badge_attribution(tenant, session_id, recorded.events).await;
@@ -2006,6 +2035,18 @@ pub const DETACHED_CHILD_GRACE: Duration = Duration::from_millis(250);
 mod tests {
     use super::*;
     use ah_process_output::ReliableOutput;
+
+    /// The abandoned-repositories message names the first few and counts the
+    /// rest; the workspace root's own repository reads as `.`.
+    #[test]
+    fn named_paths_names_the_first_repositories_and_counts_the_rest() {
+        let named = [
+            std::path::PathBuf::new(),
+            std::path::PathBuf::from("ws/nixpkgs"),
+        ];
+        assert_eq!(named_paths(&named, 2), "., ws/nixpkgs");
+        assert_eq!(named_paths(&named, 7), "., ws/nixpkgs and 5 more");
+    }
 
     /// Set in the child [`a_complaint_to_a_hung_up_terminal_does_not_panic`]
     /// re-runs itself as, whose stderr is the hung-up terminal.

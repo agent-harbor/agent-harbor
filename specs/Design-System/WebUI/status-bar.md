@@ -68,7 +68,9 @@ shown and clickable, "like Lazygit"). Top workflows:
   it"; the Header model). Today the task page portals the handle chip, the
   upgrade badges, the inline `InboxItemStrip` and a session `<select>` into
   the left group from 1536 px (`2xl`), so they appear in the 1600 and 1920
-  captures — fail. The token-usage readout (`↓ N total out`) appears only on
+  captures — fail. The compact inbox position beside the bell ("1 of 3",
+  below 1536 px while an inbox item is current; STAT-22) is part of the
+  inbox group, not one of these chips. The token-usage readout (`↓ N total out`) appears only on
   pages without a page bar (dashboard).
 - **STAT-4** The row's baseline: every hint's text, the bell's glyph and its
   count share one vertical centre (± 0.5 px); 12 px between hints, 16 px
@@ -180,19 +182,35 @@ open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
 ### 2.6 Inbox item explanation strip
 
 - **STAT-22** While the operator arrived through Next, the item's page shows
-  the selector's one-line explanation with the position ("2 of 5") in a
-  strip **under the header**, not in the status bar
-  ([Inbox-Prioritization.md → Navigation](../../Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell));
-  priority chip (except `normal`), warmth chip with countdown, explanation
-  line. One line, ≤ 28 px tall, 12 px text, chips 11 px, the countdown in
-  tabular numerals, dismissible or self-hiding when the operator acts.
+  the selector's one-line explanation with the position: on the task page the
+  inline `InboxItemStrip` in the status bar's left group (the page's `start`
+  chips): the warmth chip with its countdown, a divider, "Inbox", the
+  explanation (which begins with the priority, e.g. "Normal priority · …")
+  and "1 of 3"
+  ([Inbox-Prioritization.md → Navigation](../../Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)).
+  In the frame's footer the left group's chips show only from 1536 px
+  (`hidden 2xl:flex`). The operator (2026-11-25), on whether the item's place
+  should show below that width: "yes" — below 1536 px, when the start group is
+  hidden, a compact "1 of 3" sits next to the bell, with the item's reason on
+  hover and on focus. So `StatusBarInbox` (the one inbox of every page's bar)
+  draws, right after the bell and only while an item is current (the strip
+  would say "n of N"), the compact position with `2xl:hidden` — the strip's
+  own breakpoint, so the two never show together and exactly one does at any
+  width. It is the bar's plain 12 px item (`STATUS_BAR_CHIP_CLASS`,
+  `text-secondary`, tabular figures), keyboard-focusable with the bar's focus
+  ring, named "Inbox item 1 of 3: <explanation>", and its shared `Tooltip`
+  (`popup-surface`, opening above) reads "Inbox · <explanation>". Outside
+  the footer (a bar drawn on its own) the strip shows at every width and the
+  compact form is not drawn. One line, 12 px text, chips 11 px, the countdown
+  in tabular numerals.
 - **STAT-23** Warmth chips: "warm 12m", "expiring", "cold" — colour plus the
   word; `neutral`/`unknown` show nothing; priority chips show the chevron
   glyph of the top bar plus the level name.
 
 ## 3. Layout and density
 
-- **STAT-24 900 px** (page bar present): the bell, Next in inbox, New
+- **STAT-24 900 px** (page bar present): the bell (with the compact "1 of
+  3" beside it while an inbox item is current, STAT-22), Next in inbox, New
   conversation, All shortcuts; contextual hints hidden (they need `lg`);
   nothing truncated mid-word.
 - **STAT-25 1280 px:** the full left group and the focused element's hints

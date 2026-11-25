@@ -1,7 +1,7 @@
 ---
 title: Manager Agent Invocations & Prompts
 status: Draft
-last_updated: 2026-10-27
+last_updated: 2026-11-25
 ---
 
 # Manager Agent Invocations & Prompts
@@ -339,14 +339,20 @@ executive-summary publish` after `ah agent executive-summary check`
   concluded halts across campaigns; every campaign manager's alias with its plan and
   `ah session status`; the operator's open requests to the fleet manager; live
   operator-bandwidth telemetry (`{{OPERATOR_RESPONSE_LATENCY}}`,
-  `{{CONCURRENT_USER_SESSIONS}}`).
+  `{{CONCURRENT_USER_SESSIONS}}`); ☐ (proposed 2026-11-25) the
+  [`fleet.away_spare`](Fleet-Balance/Away-Hours.md#the-away-condition-fleetaway_spare)
+  event that woke it, if any, with the workspace's away-hours policy
+  (`.ah/manager/away-hours.md`) already in the behavior files.
 - **Desired outcome.** Run in a fork of `@fleet-manager` (`FM-AREQ25`). Read any relevant
   specs and referenced files from the Workspace Index and Manager Journal (`FM-AREQ26`), then
   for each change that calls for an action, take the action: a cited intervention between
   campaigns, a `ah session rewind` where a sibling change invalidated a premise (`FM-AREQ31`),
   a fix task for a fleet-wide problem and the notes to the campaigns it affects, more work
   started where there is room and ready work, a reassignment of campaigns between managers, an
-  ad-hoc oracle started or retired, or a question to the operator. Write 1–2 short,
+  ad-hoc oracle started or retired, or a question to the operator. On
+  `fleet.away_spare` `started`, the away-hours policy's work; on `cleared` with
+  `operator_returned`, draining it and the morning report
+  ([`ah-lib/guides/Away-Hours-Work.md`](../ah-lib/guides/Away-Hours-Work.md)). Write 1–2 short,
   pointer-rich Manager Journal entries summarizing the actions taken, and acknowledge the events.
   No action is a valid outcome and costs one short turn.
 - **Context sufficiency.** Every input is a substrate record, present in the cached prefix,

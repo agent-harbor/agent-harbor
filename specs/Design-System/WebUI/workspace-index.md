@@ -509,9 +509,9 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   popup, Tab reaches each row then its two counters; Escape closes the
   popup and returns focus to the crumb.
 - **WSI-68** **Motion:** the contents sidebar opening (WSI-41), sidebar toggles
-  and maximize per WUI-SH-6, skeleton pulse; all none under
-  `prefers-reduced-motion: reduce`. The selection scroll is instant under
-  reduced motion.
+  and maximize per WUI-SH-6, skeleton pulse; none with
+  motion off (Design-System.md § Motion). The selection scroll is instant with
+  motion off.
 - **WSI-69** **Stability:** the listing never reorders while the pointer is
   over it; a refreshed listing (new `revision`) keeps the selection and the
   scroll position when the selected item still exists.

@@ -1,0 +1,37 @@
+#+TITLE: A launch from a path-subset starting point is admitted and then refused at dispatch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor branch =nsp5= merged with =agents= @ 4c62edff81e (NSP5 review round 4, nixos-ci-bare-003); found by reading the code where NSP5 meets NSP6, not reproduced
+  :area: =crates/ah-rest-server/src/admission.rs= (=named_starting_point_contraction=), =crates/ah-named-starting-points/src/contraction.rs= (=plan_contraction=, =Preparer::start_session=, =refuse_enforced_path_focus=), =specs/Named-Starting-Points.md= § "Eligibility at admission (NSP5)" and § "Monorepo path subsets (NSP6)", NSP-AREQ11
+  :END:
+
+* Observed
+
+  NSP5 admission seals the contraction record =plan_contraction= returns
+  for the offered selection. Since NSP6, =plan_contraction= is
+  =plan_path_contraction= without a caller focus, which focuses the session
+  on the publication's own prefixes when the starting point's definition
+  selects =paths= (the record carries =focus=, =isolation = "focus-only"=).
+  The server's executor prepares every named starting-point session on a
+  hosted placement (=ExecutorPlacement::Hosted=, isolation =enforced=), and
+  =Preparer::start_session= refuses a focused record there
+  (=refuse_enforced_path_focus=, NSP-AREQ11). So a launch from such a
+  starting point is admitted (=201=, a task and a session row exist) and
+  its session then fails to launch.
+
+* Expected
+
+  NSP-AREQ11: "a session that requires enforced isolation over a path
+  subset is refused with a reason naming this limit". The server knows at
+  admission that the session will be prepared with enforced isolation, so
+  admission should refuse the launch there, with a diagnostic naming
+  NSP-AREQ11, before a task or session exists, as it refuses every other
+  launch it cannot prepare.
+
+* Impact
+
+  Fails closed: no session runs with the excluded paths readable. The
+  refusal only comes late, as a failed session instead of a =422=.

@@ -256,7 +256,7 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 - **TDP-38** Page shortcuts (Next `Alt+]`, priority keys, `Ctrl+K`) do not
   fire while typing in an input or the terminal.
 - **TDP-39** Sidebar toggle, maximize and restore animate width ≤ 150 ms
-  (WHOME-AREQ3), instantly under `prefers-reduced-motion`; no infinite
+  (WHOME-AREQ3), instantly with motion off (Design-System.md § Motion); no infinite
   animation on an idle page or under the terminal
   ([PLB-AREQ9](../../WebUI-Task-Page-Load-Budget.md#plb-areq9-no-infinite-animation-runs-on-an-idle-page),
   [TDP-AREQ15](../../WebUI-Task-Details-Page.md#tdp-areq15-no-infinite-animation-runs-while-the-terminal-is-shown)).

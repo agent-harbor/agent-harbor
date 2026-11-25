@@ -42,6 +42,8 @@ interface HealthBridge {
   snapshot(): Promise<SnapshotReply | null>;
   fix(issueId: string): Promise<FixReply | null>;
   openSettings(issueId: string): Promise<boolean>;
+  /** The WebUI's `ui.motion` and `ui.motionSpeed` (main/ui-motion.ts). */
+  uiMotion?(): Promise<unknown>;
 }
 
 declare global {

@@ -27,6 +27,7 @@ test-daemon-primary-switch = []
 # Live-Upgrades LU-M2: the activation store's current build decides which daemon
 # a client may replace and which build a daemon is spawned from.
 ah-activation-store = { workspace = true }
+ah-agents = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
@@ -37,6 +38,7 @@ ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+ah-memory-guard = { workspace = true }
 ah-notification-routing = { workspace = true }
 # `spawn::DetachedChild` is the shared reap-on-drop child handle.
 ah-proc-contain = { workspace = true }
