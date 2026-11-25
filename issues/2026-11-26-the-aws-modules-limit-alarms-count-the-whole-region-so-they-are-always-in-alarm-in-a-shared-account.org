@@ -1,0 +1,73 @@
+#+TITLE: The AWS module's limit alarms count the whole region, so they are always in alarm in a shared account
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =awp-module= (AWP4 merge a6906493c9 on =agents=); found while planning AWP5 variant B in agent-harbor/infra
+  :area: [[file:../contrib/terraform/aws-session-provisioning/alarms.tf][contrib/terraform/aws-session-provisioning/alarms.tf]]; [[file:../specs/Cloud-VM-AWS-Account-Contract.md][Cloud-VM-AWS-Account-Contract.md]] AWC-AREQ5 L5
+  :related: [[file:../milestones/2026-11-25-AWS-Provisioning-Contract.milestones.org][AWS Provisioning Contract]] AWP5 (variant B: the session environment inside the agent-harbor-prod account)
+  :END:
+
+* Observed
+
+  - The module's vCPU alarm watches EC2's =AWS/Usage= =ResourceCount=
+    (=Resource=vCPU=) for the home region, and its instance-count alarm a
+    Metrics Insights =COUNT(StatusCheckFailed)= over every instance of the
+    region. Both count instances =ah= does not manage. The module's README
+    and the spec say so ("on a shared account it fires early, never late").
+  - AWP5 variant B applies the module inside the agent-harbor-prod account
+    (555209622233), which already runs the production cell, its gateways and
+    blocksense-network's runners in us-east-1. Their vCPUs and instances
+    exceed the session limits (=limits.vcpus= 8, =limits.instances= 4) before
+    any session starts, so both alarms go to ALARM on the first evaluation
+    and stay there; the alarm emails then carry no signal.
+
+* Expected
+
+  AWC-AREQ5 L5: "the account watches both with alarms". In a shared
+  account an alarm that is permanently in ALARM watches nothing. The
+  alarms should count only =ah:managed= instances (for example a Metrics
+  Insights query restricted to the managed instances, if CloudWatch can
+  express it, or a count the reaper publishes as a metric on each run), or
+  the module should let a team in a shared account turn the two alarms off
+  and rely on =ah='s enforcement and the doctor.
+
+* What AWS documents (checked 2026-11-26, documentation only; no AWS API was called)
+
+  - *vCPU alarm: no fix within the module.* =AWS/Usage= =ResourceCount= has
+    only the =Service=, =Type=, =Resource= and =Class= dimensions
+    ([[https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/viewing_metrics_with_cloudwatch.html#service-quota-metrics][EC2 service quota metrics]]),
+    and the =AWS/Usage= namespace is not among the metrics CloudWatch enriches
+    with resource tags
+    ([[https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/SupportedMetricsForResourceTagsForTelemetry.html][supported metrics for resource tags]]).
+    A per-run count would have to be a metric the module publishes itself (the
+    reaper's run, say).
+  - *Instance-count alarm: a documented route, with an account-wide
+    prerequisite.* Metrics Insights accepts =tag.<key>= in =WHERE= and
+    =GROUP BY=
+    ([[https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/cloudwatch-metrics-insights-querylanguage.html][query syntax]]),
+    alarms may use such queries
+    ([[https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/cloudwatch-metrics-insights-alarms.html][Metrics Insights alarms]]),
+    and =AWS::EC2::Instance='s =StatusCheckFailed= (dimension =InstanceId=) is
+    among the enriched metrics. So
+    =SELECT COUNT(StatusCheckFailed) FROM SCHEMA("AWS/EC2", InstanceId) WHERE tag."ah:managed" = 'true'=
+    would count only managed instances, *but only after "resource tags for
+    telemetry" is enabled for the account*
+    ([[https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/EnableResourceTagsOnTelemetry.html][enable resource tags on telemetry]]:
+    =observabilityadmin:StartTelemetryEnrichment=, which also creates a
+    service-linked role and a Resource Explorer index). Without that setting
+    the filter matches nothing and the alarm never fires: silently weaker than
+    today's early alarm. The setting is account-global (in variant B it would
+    belong to the account's owner root, =terraform/aws/agent-harbor-prod=,
+    not the module), and how a tag key containing =:= is quoted in =tag.= is
+    not documented. It was therefore not implemented during AWP5: it needs a
+    spec decision (AWC-AREQ5 L5: an opt-in tag-filtered alarm, and who enables
+    the account setting), and a credentialed check of the query.
+
+* Impact
+
+  Enforcement is unaffected: =ah= refuses a launch beyond the limits and the
+  doctor reports them (AWC-AREQ5 L5). Only the account-side watch is
+  meaningless in a shared account. Variant B accepts it until this is fixed;
+  variant A (a dedicated account) does not have the problem.
