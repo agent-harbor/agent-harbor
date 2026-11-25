@@ -198,7 +198,8 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
    */
   const chipRow = (page: Page) => page.getByTestId('instructions-bottom-row');
 
-  const chip = (page: Page, id: 'cost' | 'context') => page.getByTestId(`status-chip-${id}`);
+  const chip = (page: Page, id: 'cost' | 'rate' | 'context') =>
+    page.getByTestId(`status-chip-${id}`);
 
   test("shows cost, spending rate and context in the instructions card's bottom row in the status row order, with the Rust fixture figures", async ({
     page,
