@@ -118,6 +118,10 @@ Query Semantic Index for "snapshot provider" →
   → Correct to "FS Snapshot Provider"
 ```
 
+The index scores each candidate's own occurrences (with their surrounding tokens), not whole
+documents; variants of one term in the same document are separated by the syntax around each
+occurrence (a `def` versus a `class`).
+
 **3. Compound Term Recognition**
 
 Domain terms are often multi-word. The corrector maintains n-gram patterns from the vocabulary:
@@ -132,7 +136,9 @@ After strategies 1-3, a contextual pass may rewrite the transcript with a langua
 given the transcript, the correction candidates, and the surface's context (a call's brief, a
 review's visible changes and gaze context, the workspace identifiers). It returns `Correction`
 records like the other strategies, with `source: 'context'`, and never adds content the user did
-not say. It is off by default (`contextual_pass = false`) until its identifier recall and latency
+not say. A correction's corrected text must be a spelling of its original span: its letters and
+digits, separators removed, are within edit distance ⌈len/2⌉ of the original's, or it is a
+candidate term whose spoken form matches the span. It is off by default (`contextual_pass = false`) until its identifier recall and latency
 against strategies 1-3 are measured.
 
 **Gaze ranking.** With gaze context, a candidate term that occurs in an object the user looked at
@@ -208,12 +214,17 @@ Each strategy is measured alone against the baseline, then in combination, on th
 
 - exact-identifier word error rate;
 - identifier recall;
-- the false-correction rate (a correct word changed);
+- the false-correction rate (a correct word changed: a correction that, applied alone, lowers the
+  transcript's matched reference tokens or raises its edit distance to the reference, over the
+  corrections that change the transcript's exact tokens);
 - the added latency, at p50 and p90;
 
 per strategy and per surface prompt. The baseline is the prototypes' finding: on-screen
 identifiers as the prompt took the exact-identifier word error rate from 0.74 to 0.49, with recall
 of 0.27.
+
+_The definitions of "never adds content" (strategy 4), of what the index ranks (strategy 2) and
+of "a correct word changed": approved 2026-11-25 by Zahary Karadjov, from VUC-T2 to VUC-T5._
 
 ## Configuration
 
