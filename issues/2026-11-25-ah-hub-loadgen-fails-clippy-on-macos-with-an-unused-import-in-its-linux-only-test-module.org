@@ -43,6 +43,11 @@
   Linux, where the module and its test compile and run as before; on other
   targets the module, and with it the unused import, is gone.
 
+  origin/agents fixed it independently the same day (a9d52cb2ba, which
+  gates the =use super::*= itself); when that reached this branch, the
+  file was reset to the origin/agents version so only one of the two
+  gates remains.
+
 * Verification
 
   =cargo clippy -p ah-hub-loadgen --all-targets -- -D warnings= on macOS:
