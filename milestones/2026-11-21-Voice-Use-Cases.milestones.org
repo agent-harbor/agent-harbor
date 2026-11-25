@@ -800,11 +800,11 @@
    server.
 
 *** Deliverables
-    - [ ] D1.1 The brief: infra#2492 in the VUC-C1 template, both variants (urgent, call request), each fact with its source; the talker summary carries the Expected questions (C9-4) within 4000 tokens; no secret or account email
-    - [ ] D1.2 The conductor's call mode and page server: nothing reaches the talker before Answer; the brief item before the first response; the talker speaks first (G1); end phrases, Hang up, maximum duration; one call at a time; refused when the talker is shared
-    - [ ] D1.3 The thinking assistant: the brief in full as its first prompt; decisions reported only after the read-back's OK
-    - [ ] D1.4 Both talkers switchable per call: MiniCPM-o on gpu-server-002, and the cascaded talker (voice-stt → Qwen on gpu-server-001 → Kokoro voice-tts) behind the same talker interface
-    - [ ] D1.5 The call record on m1-mini (0700/0600): the operator's turns as WAV, the transcript, per-turn timings and the decisions; labelled as evidence for VUC-T7 and VUC-C9; nothing uploaded
+    - [x] D1.1 The brief: infra#2492 in the VUC-C1 template, both variants (urgent, call request), each fact with its source; the talker summary carries the Expected questions (C9-4) within 4000 tokens; no secret or account email
+    - [x] D1.2 The conductor's call mode and page server: nothing reaches the talker before Answer; the brief item before the first response; the talker speaks first (G1); end phrases, Hang up, maximum duration; one call at a time; refused when the talker is shared
+    - [x] D1.3 The thinking assistant: the brief in full as its first prompt; decisions reported only after the read-back's OK
+    - [x] D1.4 Both talkers switchable per call: MiniCPM-o on gpu-server-002, and the cascaded talker (voice-stt → Qwen on gpu-server-001 → Kokoro voice-tts) behind the same talker interface
+    - [x] D1.5 The call record on m1-mini (0700/0600): the operator's turns as WAV, the transcript, per-turn timings and the decisions; labelled as evidence for VUC-T7 and VUC-C9; nothing uploaded
     - [ ] D1.6 The WebUI labs page (incoming call, call panel, per-turn latencies, the transcript beside the brief's facts), built on this host as a static bundle and served by the call server on m1-mini at localhost
     - [ ] D1.7 A smoke run on fixture WAVs against the GPU servers in a window voice-mgr grants, then the operator's own session
 
@@ -815,27 +815,27 @@
       approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; call-demo-answers-2026-11-25.md, Q7 (a))
 
 *** Verification
-    - test_name: vuc_d1_brief
+    - test_name: PoC/voice-mode/call-demo/run.sh pytest
       description: The brief validates against the template in both variants; the talker summary is within 4000 tokens with MiniCPM-o 4.5's tokenizer and carries every Expected question with its answer; every fact names a source; no token, key or account email
-      status: pending
-    - test_name: vuc_d1_call_mode
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 13 passed (vuc_d1_brief); the brief's times and identifiers are recomputed from sources/infra-2492.json, the PR as `gh pr view` showed it at 2026-11-25T21:42:25Z
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_mode.py
       description: Against the fake talker over a real WebSocket: no frame reaches the talker before Answer or after the end; the brief item precedes the first response; the openings follow the prompt contract; end phrases (and not look-alikes) end the call after the reply is heard; one end per call; output paced at 20 ms; a shared talker refuses the call; a confirmed decision reaches the page
-      status: pending
-    - test_name: vuc_d1_call_server
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 24 passed; falsifying mutations caught (frames accepted before Answer, the brief item dropped: 4 tests fail)
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_server.py
       description: Over a real WebSocket: a ring reaches every page; decline, later, text me and an unanswered ring open nothing; answer, audio both ways, hang up; a page gone ends the call and frees the talker; one call at a time; bad stagings refused
-      status: pending
-    - test_name: vuc_d1_brain_brief
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 10 passed (incl. the static bundle served with no path escaping it)
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_brain.py
       description: brain.py with a scripted ACP agent: the brief is the first prompt in full, once; a DECISION line is reported apart from the note
-      status: pending
-    - test_name: vuc_d1_cascaded_talker
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 4 passed; test_brain_amend.py still passes with the helper's new extra_args
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_cascade.py
       description: Against local stub STT, chat and TTS services: the same event stream as the Realtime talker (started, audio, transcript, done); cancel stops audio at once; a second response while one runs is refused as the Realtime talker refuses it; mid-call system items reach the model
-      status: pending
-    - test_name: vuc_d1_call_record
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 8 passed; falsifying mutations caught (cancel a no-op, the active-response refusal removed: 2 tests fail)
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_mode.py -k call_record
       description: The record's files and permissions (0700/0600), one WAV per user turn, the transcript, the timings and the decisions; nothing written outside the record directory
-      status: pending
-    - test_name: vuc_d1_webui
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): the record's 0700/0600 modes, one WAV per user turn, transcript, timings, decisions; a declined call leaves no record (test_call_server.py)
+    - test_name: yarn vitest run src/lib/voice/__tests__/pcm-stream.test.ts src/lib/voice/__tests__/audio-capture.test.ts src/lib/voice/__tests__/call-demo-client.test.ts src/components/call/__tests__/call-components.test.tsx src/pages/call-demo/__tests__/call-demo-page-vm.test.ts
       description: vitest: getUserMedia is never called while ringing, nor on Decline, Later or Text me, and once on Answer; every track stops on each end; the PCM framing; the states; Storybook stories for each visual state
-      status: pending
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound), from webui/app in the repository's dev shell: 48 passed in 5 files. Written first, they found two defects before landing: samples captured between the call's end and the microphone's stop were still sent, and a second call could not be staged after one ended; a mutation removing the fix fails the microphone test. Run with the app's vitest config minus its global setup (which records agent sessions these files do not import), so on a cold tree they do not wait on those recordings
     - test_name: vuc_d1_smoke_gpu
       description: Fixture WAVs (say -o) ask the brief's questions through each talker in a granted window; asserted on data (a reply transcript per turn, a note delivered for a delegated question, the call ended user_requested); nothing played
       status: pending
