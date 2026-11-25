@@ -32,22 +32,19 @@ just build-sandbox-tools-darwin
 just build-onnxruntime-portable-darwin
 just build-agentharborfs-extension-release
 
-# Stamp the electron-app version, build the renderer/main bundle, then package the
-# unsigned .app in a single directory scope.
+# Build the renderer/main bundle, then package the unsigned .app in a single
+# directory scope. The version is stamped into the packaged app's package.json
+# through electron-builder's extraMetadata, not into electron-app/package.json:
+# no build edits a tracked file to stamp it (specs/Packaging.md § "Version and
+# revision stamp"). electron-builder names the output directory and
+# CFBundleShortVersionString after it. beforePack.cjs adds the revision.
 (
   cd electron-app
-  python3 - "$VERSION" <<'PY'
-import json, pathlib, sys
-path = pathlib.Path("package.json")
-package = json.loads(path.read_text())
-package["version"] = sys.argv[1]
-path.write_text(json.dumps(package, indent=2) + "\n")
-PY
   yarn build:dev
   # Every preload and renderer the main process loads (electron-app/bundle-files.json);
   # electron-builder packs dist-electron/ as it finds it, so check it first.
   python3 -I ../scripts/check-electron-app-payload.py --dist-electron dist-electron
-  yarn electron-builder --mac --arm64 --dir
+  yarn electron-builder --mac --arm64 --dir -c.extraMetadata.version="$VERSION"
 )
 
 # Locate the produced .app for the runner's architecture.

@@ -56,6 +56,7 @@
 //! M3/M18).
 
 use crate::binary_resolver;
+use crate::llm_credentials::MINIMAX_CODE_API_KEY_ROLE;
 use crate::session::import_directory;
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
@@ -92,6 +93,11 @@ pub const AH_PROVIDER_ID: &str = "agent-harbor";
 /// `x-api-key`.
 const PLACEHOLDER_API_KEY: &str = "agent-harbor-placeholder";
 
+/// The Token Plan key variable of MiniMax Code's built-in provider, and the
+/// variable that carries an endpoint launch's key to this adapter
+/// ([`MINIMAX_CODE_API_KEY_ROLE`]).
+const MCODE_PROVIDER_API_KEY: &str = "MCODE_PROVIDER_API_KEY";
+
 /// Variables a launch never inherits (see the module docs).
 const STRIPPED_ENV: &[&str] = &[
     "MINIMAX_DATA_DIR",
@@ -99,7 +105,7 @@ const STRIPPED_ENV: &[&str] = &[
     "MAVIS_PROFILE",
     "MCODE_CONFIG_DIR",
     "MAVIS_ACCESS_TOKEN",
-    "MCODE_PROVIDER_API_KEY",
+    MCODE_PROVIDER_API_KEY,
 ];
 
 /// Variables a launch's own `env_vars` may not set: they would move the data
@@ -390,6 +396,20 @@ impl MinimaxCodeAgent {
         config.api_server.as_deref().map(str::trim).filter(|url| !url.is_empty())
     }
 
+    /// The key an endpoint launch's custom provider sends, by the shared
+    /// precedence (`llm_credentials::credential_for_var_in_roles`): a
+    /// configured key; for a placeholder, the operator's own exported
+    /// `MCODE_PROVIDER_API_KEY` (how the REST executor hands MiniMax Code its
+    /// provider key, never in argv), else the placeholder; and
+    /// [`PLACEHOLDER_API_KEY`] when the launch carries no key at all.
+    fn endpoint_api_key(config: &AgentLaunchConfig) -> String {
+        config
+            .credential_for_var_in_roles(&[MINIMAX_CODE_API_KEY_ROLE], MCODE_PROVIDER_API_KEY)
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty())
+            .unwrap_or_else(|| PLACEHOLDER_API_KEY.to_string())
+    }
+
     /// The model the launch asked for, trimmed.
     fn requested_model(config: &AgentLaunchConfig) -> Option<&str> {
         config.model.as_deref().map(str::trim).filter(|m| !m.is_empty())
@@ -487,15 +507,8 @@ impl MinimaxCodeAgent {
             None => None,
         };
         let model = Self::endpoint_model(config);
-        let endpoint = Self::base_url(config).map(|url| {
-            let key = config
-                .api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|k| !k.is_empty())
-                .unwrap_or(PLACEHOLDER_API_KEY);
-            (url, key, model.as_str())
-        });
+        let key = Self::endpoint_api_key(config);
+        let endpoint = Self::base_url(config).map(|url| (url, key.as_str(), model.as_str()));
         let yaml = Self::config_yaml(existing, endpoint, config.unrestricted)?;
         let text = serde_yaml::to_string(&yaml).map_err(|e| {
             AgentError::ConfigCreationFailed(format!("Failed to render {CONFIG_FILE}: {e}"))
@@ -736,7 +749,7 @@ impl AgentExecutor for MinimaxCodeAgent {
     /// operator's environment sets it. The operator's login store and
     /// `config.yaml` are deliberately not read.
     async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
-        Ok(std::env::var("MCODE_PROVIDER_API_KEY")
+        Ok(std::env::var(MCODE_PROVIDER_API_KEY)
             .ok()
             .map(|key| key.trim().to_string())
             .filter(|key| !key.is_empty()))
@@ -917,7 +930,7 @@ impl MinimaxCodeAgent {
 /// (`ci_skip_tracker`) with the reason. Every run uses a throwaway HOME; no
 /// real credential file is read and no key is printed.
 #[cfg(all(test, feature = "minimax-code"))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ah_domain_types::{AgentOutputConfig, AgentUiStyle};
     use std::collections::HashMap;
@@ -964,7 +977,7 @@ mod tests {
         }
     }
 
-    fn base_config(home: &Path, work: &Path) -> AgentLaunchConfig {
+    pub(crate) fn base_config(home: &Path, work: &Path) -> AgentLaunchConfig {
         AgentLaunchConfig::new(home)
             .working_dir(work)
             .copy_credentials(false)
@@ -1210,6 +1223,66 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
             log.check(mode == 0o600, &format!("config.yaml mode {mode:o}"));
+        }
+    }
+
+    /// MiniMax Code campaign M19: the REST executor hands MiniMax Code its
+    /// provider key as `MCODE_PROVIDER_API_KEY` in the environment, never as
+    /// `--llm-api-key`, so the nested launcher sees only a placeholder. The
+    /// endpoint's custom provider then takes the exported key; a configured
+    /// key still wins over it, and the placeholder is written only when no
+    /// key is exported.
+    #[tokio::test]
+    async fn minimax_code_endpoint_key_follows_the_credential_precedence() {
+        let log = TestLog::new("minimax_code_endpoint_key_follows_the_credential_precedence");
+        let api_key_of = |config: AgentLaunchConfig| async move {
+            let home = PathBuf::from(&config.home_dir);
+            MinimaxCodeAgent::with_binary("mcode")
+                .prepare_launch(config)
+                .await
+                .expect("prepare");
+            let yaml = read_yaml(&home.join(CONFIG_FILE));
+            yaml_at(
+                &yaml,
+                &["custom_provider", AH_PROVIDER_ID, "options", "apiKey"],
+            )
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        };
+        let work = TempDir::new().unwrap();
+        let launch = |home: &TempDir| {
+            base_config(home.path(), work.path())
+                .prompt("hi")
+                .api_server("http://127.0.0.1:9")
+        };
+
+        let home = TempDir::new().unwrap();
+        let exported = launch(&home)
+            .placeholder_api_key("custom-endpoint-placeholder")
+            .env(MCODE_PROVIDER_API_KEY, "invented-exported-key");
+        log.check(
+            api_key_of(exported).await.as_deref() == Some("invented-exported-key"),
+            "a placeholder launch writes the exported key",
+        );
+
+        let home = TempDir::new().unwrap();
+        let configured = launch(&home)
+            .api_key("invented-configured-key")
+            .env(MCODE_PROVIDER_API_KEY, "invented-exported-key");
+        log.check(
+            api_key_of(configured).await.as_deref() == Some("invented-configured-key"),
+            "a configured key wins over an exported one",
+        );
+
+        // The operator's own process environment is the other place an
+        // exported key comes from; this case holds only without one.
+        if crate::llm_credentials::exported_in_process_env(MCODE_PROVIDER_API_KEY).is_none() {
+            let home = TempDir::new().unwrap();
+            let none = launch(&home).placeholder_api_key("custom-endpoint-placeholder");
+            log.check(
+                api_key_of(none).await.as_deref() == Some("custom-endpoint-placeholder"),
+                "with no exported key the custom provider gets the placeholder",
+            );
         }
     }
 
@@ -1607,15 +1680,15 @@ mod tests {
     /// and body). `count_tokens` is answered with a token count, a streamed
     /// request with one SSE text block, any other with the same block as one
     /// JSON message — "hello from mcode test" in each case.
-    struct AnthropicResponder {
-        url: String,
-        requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    pub(crate) struct AnthropicResponder {
+        pub(crate) url: String,
+        pub(crate) requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     }
 
-    const REPLY: &str = "hello from mcode test";
+    pub(crate) const REPLY: &str = "hello from mcode test";
 
     impl AnthropicResponder {
-        fn start() -> Self {
+        pub(crate) fn start() -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             let url = format!("http://{}", listener.local_addr().unwrap());
             let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1703,7 +1776,7 @@ mod tests {
 
     /// The real `mcode`: `AH_MCODE_BINARY` when set, otherwise the first
     /// `mcode` on `PATH`.
-    fn mcode_binary() -> Option<PathBuf> {
+    pub(crate) fn mcode_binary() -> Option<PathBuf> {
         match std::env::var_os(MCODE_BINARY_OVERRIDE_ENV) {
             Some(pinned) if !pinned.is_empty() => Some(pinned.into()),
             _ => which::which(MCODE_BINARY).ok(),
@@ -1712,10 +1785,12 @@ mod tests {
 
     /// Whether a run died of the native-teardown abort the 0.7.6 build
     /// shows in about a third of runs (better-sqlite3's `Statement`
-    /// destructor asserting in `node::RemoveEnvironmentCleanupHook`), before
-    /// it sent any model request. Recorded in
+    /// destructor asserting in `node::RemoveEnvironmentCleanupHook`) before
+    /// it completed: SIGABRT, the assertion on stderr, and no
+    /// `exec.completed` event on stdout. The abort can strike at startup
+    /// (empty stdout) or after `turn.started`. Recorded in
     /// `issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`.
-    fn is_upstream_teardown_abort(output: &std::process::Output) -> bool {
+    pub(crate) fn is_upstream_teardown_abort(output: &std::process::Output) -> bool {
         #[cfg(unix)]
         let aborted = {
             use std::os::unix::process::ExitStatusExt as _;
@@ -1724,7 +1799,7 @@ mod tests {
         #[cfg(not(unix))]
         let aborted = !output.status.success();
         aborted
-            && output.stdout.is_empty()
+            && !String::from_utf8_lossy(&output.stdout).contains("\"exec.completed\"")
             && String::from_utf8_lossy(&output.stderr).contains("RemoveEnvironmentCleanupHook")
     }
 

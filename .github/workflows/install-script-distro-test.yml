@@ -1,0 +1,99 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The install script on each distribution (IS-M2,
+# milestones/2026-11-19-Install-Script-and-Nix-Route): the bundle of this
+# checkout's install/, piped into each distribution container's own sh with
+# --yes, against the production repositories
+# (tests/install-script-distro-test/distro-test.sh lists the expected outcome
+# per distribution).
+#
+# It installs the full agent-harbor with its desktop dependencies (BPP-M2p
+# retired --variant), so it runs nightly and on release dry runs, not on every
+# pull request: operator decision H2 (a), Zahary Karadjov, 2026-11-25
+# (specs/Packaging.md § Testing). Pinned by
+# tests/install_script_distro_schedule_contract.py.
+#
+# - schedule: nightly, against `dev`. A scheduled run checks out the default
+#   branch (`stable`) unless told otherwise, which changes only at a promotion
+#   (https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows#schedule).
+#   GitHub reads the schedule from the default branch's copy of this file, so
+#   the nightly run starts once this file is promoted to `stable`.
+# - workflow_dispatch: by hand, on the ref it is dispatched on.
+# - workflow_call: release.yml's dry run calls it on the release's commit.
+
+name: Install script distro test
+
+on:
+  schedule:
+    # 03:41 UTC, off the hour, when scheduled runs queue the most.
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+    inputs:
+      distros:
+        description: 'Distros to test (comma-separated, or "all")'
+        required: true
+        default: 'all'
+  workflow_call:
+    inputs:
+      distros:
+        description: 'Distros to test (comma-separated, or "all")'
+        type: string
+        required: false
+        default: 'all'
+
+permissions:
+  contents: read
+
+jobs:
+  # Runner-mode switch, inline form (metacraft-dev-guidelines
+  # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):
+  # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
+  # any other value resolves to the self-hosted labels (fail-safe).
+  generate-test-matrix:
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.generate.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
+
+      - name: Generate test matrix
+        id: generate
+        env:
+          DISTROS: ${{ inputs.distros || 'all' }}
+        run: |
+          MATRIX=$(./tests/install-script-distro-test/distro-test.sh matrix "$DISTROS")
+          echo "Generated matrix:"
+          echo "$MATRIX" | jq .
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+
+  test-distro:
+    needs:
+      - generate-test-matrix
+    # The harness drives a Docker daemon; the generic ephemeral pools'
+    # golden image carries one (probed 2026-10-23), so no `nixos` label.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
+
+      - name: Test the install script on ${{ matrix.distro }}
+        env:
+          AH_TEST_LOG_DIR: ${{ runner.temp }}/install-script-distro-logs
+        run: ./tests/install-script-distro-test/distro-test.sh run "${{ matrix.distro }}"
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.safe_name }}
+          path: ${{ runner.temp }}/install-script-distro-logs/*.log
+          retention-days: 7

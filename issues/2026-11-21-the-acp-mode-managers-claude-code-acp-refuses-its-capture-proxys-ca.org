@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-21
   :observed_in: agent-harbor =inbox6-acp-stdio= at =4158e871df= plus the uncommitted ACP-host launch fixes it records; claude-agent-acp 0.52.0; Linux x86_64 (nixos-ci-bare-003)
   :area: =ah agent start --agent acp --acp-stdio= under =AH_REQUEST_CAPTURE= (=crates/ah-cli/src/agent_launchers.rs=, =ah tui acp-client --stdio-bridge=); =crates/ah-rest-server/src/manager_acp_launch.rs=
@@ -78,3 +78,30 @@
   =/proc/<pid>/environ= of the adapter and of the Claude Code process it
   spawns, then fix whichever step loses or replaces the CA. Then remove the
   =#[ignore]=.
+
+* Resolution (inbox7, 2026-11-25)
+
+  Claude Code refuses a MITM certificate named for =api.anthropic.com=, and
+  trusts the same per-session CA on one for =127.0.0.1=. Found by hand with
+  Claude Code 2.1.322 under =llm-api-proxy raw-tls-mitm-launch
+  --inject-node-extra-ca=, its routes pointing at a closed local port:
+  - with only the connect to =api.anthropic.com= redirected (what the ACP
+    launch did), Claude Code fails with =SELF_SIGNED_CERT_IN_CHAIN=;
+  - with =ANTHROPIC_BASE_URL={mitm_url}= and a route for =127.0.0.1= (what a
+    native Claude launch does), the TLS 1.3 handshake completes and the
+    request reaches the proxy.
+
+  The native launch was captured; the ACP one was not, because the capture
+  wrapper chose Claude's transport by =agent == Claude=, and an ACP launch's
+  agent is =Acp=. An ACP launch also had no default routes.
+
+  Fixed in =wrap_command_with_transparent_request_capture=
+  (=crates/ah-cli/src/agent_launchers.rs=): an ACP launch whose adapter runs
+  Claude Code (=acp_wrapped_agent_software=, =claude-code-acp= or
+  =claude-agent-acp=) gets Claude's routes when it has none, the loopback
+  route, and the =ANTHROPIC_BASE_URL= template. Other adapters are
+  unchanged. Tests:
+  =request_capture_wrapper_gives_claude_code_acp_claudes_base_url_capture=,
+  and =an_ended_turn_is_continued_by_the_acp_manager= in
+  =tests/e2e-tests/acp-client-runs-scenario/tests/manager_full_loop_e2e.rs=,
+  no longer ignored, which passed (37.7 s).

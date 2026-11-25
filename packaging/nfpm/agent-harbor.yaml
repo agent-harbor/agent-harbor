@@ -70,8 +70,17 @@ priority: 'optional'
 #   system chromium, plus the GUI's desktop integration. APT and DNF install
 #   them by default; `--no-install-recommends` /
 #   `install_weak_deps=False` leaves them out on a headless host. A system
-#   chromium is soft: Electron is the default browser, and on Ubuntu 24.04 the
-#   name resolves to the snap transitional package, which pulls in snapd.
+#   chromium is soft: Electron is the default browser.
+# - chromium where it is a real package only (operator decision H3 (a),
+#   Zahary Karadjov, 2026-11-25): Debian and Fedora recommend it, Ubuntu does
+#   not. On Ubuntu 24.04 `chromium` is only the unversioned Provides of the
+#   snap transitional `chromium-browser`, which pulls in snapd. One .deb serves
+#   both, so it recommends `chromium (>= 1)`: a relation with a version is
+#   satisfied only by a real package or a versioned Provides (Debian Policy
+#   § 7.5, https://www.debian.org/doc/debian-policy/ch-relationships.html#virtual-packages-provides),
+#   so apt skips it on Ubuntu and installs Debian's chromium (any release has a
+#   version above 1). On Ubuntu `--browser chromium` needs a browser the user
+#   installs (docs/Installing-And-Upgrading.md).
 # - Arch: nFPM writes no `optdepends`, so the desktop-automation stack, nodejs
 #   and chromium are hard there (archlinux override).
 # - apk: no Electron library and no desktop stack. The bundled Electron is a
@@ -124,7 +133,7 @@ recommends:
   - ffmpeg
   - tesseract-ocr
   - nodejs
-  - chromium
+  - chromium (>= 1)
   - xdg-utils
   - libsecret-1-0
   - libnotify4

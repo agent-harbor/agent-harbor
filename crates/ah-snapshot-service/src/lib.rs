@@ -40,6 +40,7 @@ pub const SANDBOX_CONTEXT_PATH: &str = "/run/ah/sandbox-context";
 
 #[cfg(unix)]
 pub mod leak_gc_pass;
+pub mod session_intents;
 use ah_recorder::IpcClient;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -274,6 +275,11 @@ pub async fn delete_snapshot(workspace: &Path, snapshot: &SnapshotRef) -> Result
     {
         #[cfg(all(feature = "zfs", unix))]
         {
+            // Inside an agent's sandbox the ledger is reached through the
+            // daemon, never by opening `daemon.sqlite` here (SDS3 item 8).
+            if ah_local_db::daemon_db_key::process_runs_in_agent_sandbox() {
+                return delete_retained_snapshot_through_daemon(snapshot).await;
+            }
             let db = ah_local_db::Database::open_daemon_default()
                 .await
                 .context("open resource-intent ledger for retained ZFS deletion")?;
@@ -320,21 +326,18 @@ async fn take_durable_zfs_snapshot(
     })
     .await??;
 
+    // Inside an agent's sandbox the ledger is reached through the daemon,
+    // never by opening `daemon.sqlite` here (SDS3 item 8); see
+    // `session_intents`.
+    if ah_local_db::daemon_db_key::process_runs_in_agent_sandbox() {
+        return take_durable_zfs_snapshot_through_daemon(plan).await;
+    }
     let db = ah_local_db::Database::open_daemon_default()
         .await
         .context("open resource-intent ledger for retained ZFS snapshot")?;
     let store = ah_local_db::ResourceIntentStore::new(db.pool());
     let provider = ah_fs_snapshots::ZfsProvider::new();
-    // Register the snapshot in the per-user owner registry *before* it exists,
-    // so the leak GC can bound its retention even if this process dies right
-    // after allocating it (`specs/Task-Resource-Management.md` § "Owner death
-    // and the leak GC"). Best effort: a snapshot without a record is never
-    // reclaimed automatically, only reported by `ah health`.
-    if let Err(error) =
-        ah_fs_snapshots::leak_gc::register_retained_snapshot(plan.branch_id(), plan.planned_name())
-    {
-        tracing::warn!(error = %error, "could not register the retained snapshot for the leak GC");
-    }
+    register_for_leak_gc(&plan);
     // A failed allocation keeps the record on purpose: the snapshot may exist
     // anyway (an uncertain daemon response), and a record whose snapshot does
     // not exist is pruned by the next sweep once this process is gone.
@@ -350,9 +353,34 @@ async fn take_durable_zfs_snapshot(
     // leak GC").
     leak_gc_pass::opportunistic_retention_pass(&db).await;
 
+    let usage = retained_snapshot_usage(&provider, &snapshot).await?;
+    Ok((snapshot, usage))
+}
+
+/// Register a retained snapshot for the leak GC before it exists, so its
+/// retention is bounded even if this process dies right after allocating it
+/// (`specs/Task-Resource-Management.md` § "Owner death and the leak GC").
+/// Best effort: a snapshot without a record is never reclaimed automatically,
+/// only reported by `ah health`.
+#[cfg(all(feature = "zfs", unix))]
+fn register_for_leak_gc(plan: &ah_fs_snapshots::ZfsRetainedSnapshotPlan) {
+    if let Err(error) =
+        ah_fs_snapshots::leak_gc::register_retained_snapshot(plan.branch_id(), plan.planned_name())
+    {
+        tracing::warn!(error = %error, "could not register the retained snapshot for the leak GC");
+    }
+}
+
+/// The usage of a freshly allocated retained snapshot; a failed probe is
+/// reported in the usage's notes, never as an error.
+#[cfg(all(feature = "zfs", unix))]
+async fn retained_snapshot_usage(
+    provider: &ah_fs_snapshots::ZfsProvider,
+    snapshot: &SnapshotRef,
+) -> Result<ah_fs_snapshots::SnapshotUsage> {
     let usage_provider = provider.clone();
     let usage_snapshot = snapshot.clone();
-    let usage = spawn_blocking(move || {
+    spawn_blocking(move || {
         use ah_fs_snapshots::FsSnapshotProvider as _;
         usage_provider.snapshot_usage(&usage_snapshot).unwrap_or_else(|error| {
             ah_fs_snapshots::SnapshotUsage {
@@ -364,8 +392,96 @@ async fn take_durable_zfs_snapshot(
         })
     })
     .await
-    .context("retained ZFS usage worker failed")?;
+    .context("retained ZFS usage worker failed")
+}
+
+/// [`take_durable_zfs_snapshot`] inside an agent's sandbox: the intent is
+/// committed and its identity recorded through the daemon
+/// ([`session_intents::SessionSnapshotIntents::provision`]); the ZFS call is
+/// made here, between the two. The opportunistic leak GC pass, which reads
+/// the ledger, is left to the processes outside the sandbox.
+#[cfg(all(feature = "zfs", unix))]
+async fn take_durable_zfs_snapshot_through_daemon(
+    plan: ah_fs_snapshots::ZfsRetainedSnapshotPlan,
+) -> Result<(SnapshotRef, ah_fs_snapshots::SnapshotUsage)> {
+    let intents = session_intents::SessionSnapshotIntents::from_env()?;
+    let wire = session_intents::RetainedSnapshotIntentPlan::from_ledger_plan(&plan.intent_plan())?;
+    register_for_leak_gc(&plan);
+    let provider = ah_fs_snapshots::ZfsProvider::new();
+    let allocation_provider = provider.clone();
+    let (snapshot, _intent) = intents
+        .provision(&wire, move |_intent| async move {
+            let snapshot =
+                spawn_blocking(move || allocation_provider.allocate_retained_snapshot_plan(&plan))
+                    .await
+                    .context("retained ZFS allocation worker failed")?
+                    .context("allocate retained ZFS snapshot after durable intent")?;
+            let identity = snapshot.id.clone();
+            Ok((snapshot, identity))
+        })
+        .await
+        .context("allocate retained ZFS snapshot after its intent, through the daemon")?;
+    let usage = retained_snapshot_usage(&provider, &snapshot).await?;
     Ok((snapshot, usage))
+}
+
+/// [`delete_snapshot`] of a retained ZFS snapshot inside an agent's sandbox:
+/// the intent is moved to `terminating` and `terminated` through the daemon
+/// ([`session_intents::SessionSnapshotIntents::retire`]) around the exact
+/// cleanup made here.
+#[cfg(all(feature = "zfs", unix))]
+async fn delete_retained_snapshot_through_daemon(snapshot: &SnapshotRef) -> Result<()> {
+    ah_fs_snapshots::ZfsProvider::check_retained_snapshot_ref(snapshot)?;
+    let branch_id = snapshot
+        .meta
+        .get("resource_branch_id")
+        .filter(|value| !value.is_empty())
+        .context("retained ZFS snapshot is missing durable branch id")?
+        .clone();
+    let token = snapshot
+        .meta
+        .get("resource_intent_token")
+        .filter(|value| !value.is_empty())
+        .context("retained ZFS snapshot is missing intent token")?
+        .clone();
+    let intents = session_intents::SessionSnapshotIntents::from_env()?;
+    let provider = ah_fs_snapshots::ZfsProvider::new();
+    let (cleanup_provider, confirm_provider) = (provider.clone(), provider);
+    let (cleanup_target, confirm_target) = (snapshot.id.clone(), snapshot.id.clone());
+    intents
+        .retire(
+            &snapshot.id,
+            &branch_id,
+            &token,
+            move |intent| async move {
+                spawn_blocking(move || {
+                    cleanup_provider.cleanup_retained_snapshot_exact(
+                        &cleanup_target,
+                        &intent.branch_id,
+                        &intent.idempotency_token,
+                    )
+                })
+                .await
+                .context("retained ZFS delete worker failed")?
+                .map_err(anyhow::Error::from)
+            },
+            move |intent| async move {
+                spawn_blocking(move || {
+                    confirm_provider.confirm_retained_snapshot_absent_exact(
+                        &confirm_target,
+                        &intent.branch_id,
+                        &intent.idempotency_token,
+                    )
+                })
+                .await
+                .context("retained ZFS confirmation worker failed")?
+                .map_err(anyhow::Error::from)
+            },
+        )
+        .await
+        .context("delete retained ZFS snapshot after its intent, through the daemon")?;
+    ah_fs_snapshots::leak_gc::forget_branch(&branch_id);
+    Ok(())
 }
 
 #[cfg(test)]

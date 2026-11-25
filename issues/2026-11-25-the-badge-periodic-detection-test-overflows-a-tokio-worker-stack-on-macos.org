@@ -1,0 +1,36 @@
+#+TITLE: The badge periodic-detection test of ah-server overflows a tokio worker's stack on macOS at origin/agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: an Apple Silicon macOS host, debug build, clean worktree of origin/agents ad0bc57352, `just test-rust-package-focused ah-server --test badge_observations_reach_streamed_servers`
+  :area: crates/ah-server/tests/badge_observations_reach_streamed_servers.rs (added by 012b912ecd); the server futures it runs on a tokio worker
+  :END:
+
+* Observed
+
+  Found while landing AQ7 (Agent-Driven Acquisition Gaps), whose merged tree
+  failed the same way. On a clean worktree of =origin/agents= ad0bc57352,
+  run alone, exit 100:
+
+  #+begin_example
+  SIGABRT [   5.026s] (1/1) ah-server::badge_observations_reach_streamed_servers periodic_detection_delivers_to_the_servers_holding_the_requests_sessions
+  thread 'periodic_detection_delivers_to_the_servers_holding_the_requests_sessions' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  #+end_example
+
+  It fails on every run: twice on the AQ7 tree (once in the =ah-server=
+  package run, once alone) and once on the clean worktree. The other
+  tests of the binary pass.
+
+* Expected
+
+  The test completes in a debug build. The same class of overflow, a server
+  future too large for a 2 MiB worker stack in a debug build, was fixed
+  elsewhere by boxing the futures the server builds on a worker (=2d0402799=).
+
+* Related
+
+  - =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=
+  - =issues/2026-11-18-daemon-rest-webui-credentials-test-overflows-a-tokio-worker-stack.org=

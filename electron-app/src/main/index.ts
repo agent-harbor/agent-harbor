@@ -56,9 +56,9 @@ import {
 // import { checkAndPromptForCliSymlink } from './cli-symlink';
 // import { checkAndActivateFskitExtension } from './fskit-extension';
 // import { checkAndPromptForDaemonInstall } from './daemon-installer';
-// import { buildInfo, longVersionString } from './build-info';
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
+import { readSourceRevision } from './app-version';
 import { openHealthWindow, setupHealthIpcHandlers } from './health/health-window';
 import { routeWindowOpensToBrowser } from './external-links';
 import { showWhenFirstReady } from './window-show';
@@ -1016,6 +1016,15 @@ if (!isAutomationMode) {
 // IPC handlers for renderer process communication
 ipcMain.handle('get-app-version', () => {
   return app.getVersion();
+});
+
+// The About panel shows `<version> (<revision>)`, the value the Background
+// Process status and the Health window report (specs/Packaging.md § "Version
+// and revision stamp"): macOS renders `version` in parentheses after
+// `applicationVersion`.
+app.setAboutPanelOptions({
+  applicationVersion: app.getVersion(),
+  version: readSourceRevision(app.getAppPath()),
 });
 
 ipcMain.handle('get-platform', () => {

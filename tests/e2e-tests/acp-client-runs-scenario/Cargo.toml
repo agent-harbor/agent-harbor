@@ -322,6 +322,11 @@ path = "tests/minimax_code_integration.rs"
 harness = true
 
 [[test]]
+name = "minimax_code_matrix"
+path = "tests/minimax_code_matrix.rs"
+harness = true
+
+[[test]]
 name = "grok_session_writer"
 path = "tests/grok_session_writer.rs"
 harness = true

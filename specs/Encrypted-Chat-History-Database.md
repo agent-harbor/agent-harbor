@@ -2033,7 +2033,12 @@ Constraints this places on SDS3 and later work:
     `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
     `cell_size_check = ON` and `mmap_size = 0`, and disables `ATTACH`
     (`SQLITE_LIMIT_ATTACHED = 0`). It reads every setting back and runs
-    `PRAGMA quick_check` before it returns the connection. The crate is
+    `PRAGMA quick_check` before it returns the connection. On an engine
+    before SQLite 3.45, whose built-in JSON functions `trusted_schema = OFF`
+    wrongly refuses (they carry the bit that internally means unsafe), it
+    first defines an innocuous `json_extract` that forwards each call to the
+    built-in on a schema-less in-memory connection. Without it, ZCode's store,
+    which indexes `json_extract`, does not open (2026-11-25). The crate is
     separate from `ah-local-db`, so the cookie readers do not pull in SQLx,
     the vault or the key store. These opens use it:
     - browser cookie stores: `cookie_check`, the `ah-browser-detect` Linux
@@ -2637,6 +2642,91 @@ Linux sandbox, in both postures and the release, development and named-daemon
 layouts, `daemon-db.key` is unreadable, a sibling control file is readable,
 and the agent sees `AH_AGENT_SANDBOX=1`.
 
+**Built on Linux (2026-11-25, plan steps 3 and 4; amendments of this
+section).** The daemon endpoints of items 8 and 9 and the fleet hub's backup
+made these choices; each is part of the rule:
+
+- **A sandboxed process's own rows go through the session listener.** Items 8
+  and 9 are served as REST routes of the daemon on its token-only session
+  listener (SDS5), the port a sandbox already reaches with its session
+  capability token (`AH_SESSION_TOKEN`, `AH_DAEMON_SESSION_URL`). They admit
+  that token and nothing else, on a single-user daemon only, and act only on
+  the token's session's rows (`data_auth::is_session_ledger_route`). Unlike
+  the data endpoints they admit the token of a session that has ended: the
+  session's own monitor must read the end of its stream. No new credential
+  was added. A sandbox without a network uplink to the listener has no daemon
+  route; there the launch's endpoints are the only routes.
+- **Item 9: the drain protocol, served by the daemon.** `POST
+/api/v1/session-queue/{reader}` takes the drain endpoint's request and gives
+  its answer (`specs/Agent-Notification-Channel.md` § "The drain endpoint"),
+  for the two readers that keep no state between requests: `native-hook` (the
+  hook's single-shot drain) and `monitor` (the session's own monitor's reads,
+  heartbeat, delivery record and withdrawal). The two-phase readers
+  (`proxy-inject`, `tui-inject`) remember the batch a peek showed and the last
+  claim, which only an endpoint bound for one launch holds; they are not
+  served there. The endpoint and the daemon answer with the same code
+  (`ah_notification_routing::session_reader`).
+- **Which route a sandboxed reader takes.** The launch's endpoint first, as
+  before; when it is absent or unreachable, the daemon's route; and otherwise
+  nothing: the hook answers its no-op output and the monitor refuses, naming
+  the missing route. A process that is marked as sandboxed never takes the
+  database route, whether or not the sandbox hides the file. Outside a sandbox
+  the database stays the fallback. A hook bound to one session that holds
+  another session's token delivers nothing from the daemon's answer.
+- **Item 8: the intent of a retained snapshot only.**
+  `/api/v1/session-snapshot-intents` commits the intent of a retained ZFS
+  snapshot (`POST`; only the exact plan `ZfsProvider::plan_retained_snapshot`
+  makes for one operation id: kind `persistent-retained-snapshot`, branch
+  `retained-snapshot-<id>`, token `zfs-retained-snapshot-<id>`, the snapshot
+  name planned for that branch), reads it (`GET …/{token}`), records its
+  identity (`POST …/{token}/allocated`, only the planned name) and closes it
+  (`…/terminating`, then `…/terminated` only from terminating, after the
+  caller confirmed the snapshot absent). The sandboxed process plans the
+  snapshot and makes the ZFS call itself between the two writes
+  (`ah_snapshot_service::session_intents`). The intent's token names it, as
+  the lease id does for the ZFS daemon: it comes from a fresh operation id,
+  only the holder of the `SnapshotRef` has it, and no route lists the ledger.
+  An intent of any other kind answers as unknown.
+- **No teardown fence across the daemon.** The local allocation holds the
+  branch row's write lock across the ZFS call, so stale-owner teardown cannot
+  close the intent just before a delayed allocator creates the snapshot. Over
+  the daemon the call falls between two requests. A retained snapshot's intent
+  is persistent, which stale-owner reconciliation and lease expiry never tear
+  down, so nothing races it. A sandboxed snapshot also skips the opportunistic
+  leak-GC pass, which reads the ledger; processes outside the sandbox run it.
+- **Item 11: the backup command.** `ah server backup-database --db-path <file>
+--output <new file>` opens the file read-only as every opener does (it
+  declares the file a daemon database, so its key is loaded from the host's
+  key storage, read-only) and runs `VACUUM INTO` on that connection.
+  SQLCipher writes the copy under the main database's key, so an encrypted
+  file's copy is encrypted under the same key and a plaintext file's copy is
+  plaintext; the command checks the copy's header against the source's and
+  removes a copy that differs. The hub's snapshot unit runs it with the hub's
+  `AH_HOME`, `HOME` and `AH_DAEMON_DB_PATH`, which select the same key storage
+  as the hub's.
+- **Item 11: the access point keys first.** `ah server start` with an access
+  point (`--fleet-listen`, or the ACP loop) runs the daemon's start-time keying
+  before anything in it opens the file, and the unified server's own keying
+  then does nothing: the keying runs once per file per process.
+
+**Tests (steps 3 and 4).** `ah-cli` `tests/sds3_sandboxed_daemon_routes.rs`,
+against the real REST application with its session listener over a
+`daemon.sqlite` encrypted under a key only the test process holds, with the
+real `ah` binary (or the test binary run again) marked sandboxed, keying on
+and an empty injected keys directory:
+`a_sandboxed_hook_drains_through_the_daemon_without_opening_the_file`,
+`a_sandboxed_monitor_streams_and_reports_presence_through_the_daemon`,
+`a_sandboxed_snapshot_intent_is_committed_and_closed_through_the_daemon` (the
+ZFS call is a stand-in; the ledger rows are real), and
+`a_sandboxed_reader_never_falls_back_to_the_file` (a plaintext file the
+readers could open: the sandboxed hook and monitor do nothing with it, the
+same hook outside a sandbox drains it). `tests/sds3_daemon_db_keying.rs`:
+`the_backup_command_copies_the_database_encrypted_under_the_same_key` and
+`the_hub_start_keys_a_plaintext_database_named_by_db_path`. The marker, not
+the real sandbox, makes these processes sandboxed: the daemon's route needs a
+network uplink the suites' static sandbox lacks, and the real sandbox's marking
+is measured in `sandbox_repository_boundary.rs`.
+
 The open items under this decision:
 
 | Item                                      | Route                                                                                                                                                                                                                                                                                                           |
@@ -2676,9 +2766,9 @@ true in release builds only after these steps, each with its tests:
    and Windows the keystore item is not readable). Linux measured,
    2026-11-24 (above); macOS and Windows not yet.
 3. The daemon endpoints of items 8 and 9, with the in-sandbox file fallback
-   removed.
+   removed. Built on Linux, 2026-11-25 (above).
 4. The fleet-hub backup command and the access point's open after keying
-   (item 11).
+   (item 11). Built on Linux, 2026-11-25 (above).
 5. An end-to-end run with keying on: daemon, a direct `ah <agent>` launch,
    an offline CLI command and a sandboxed agent's hooks, against one keyed
    file, with no opener refused.
