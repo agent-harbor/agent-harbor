@@ -190,20 +190,31 @@ checks itself; a client-side check in `ah` is a convenience, not the boundary.
 Approved by Zahary Karadjov, 2026-11-25 (WA3b v5, D2).
 
 Implementation status (2026-11-25): on Linux and macOS the interpose daemon
-enforces the kernel-attested caller, `bound_connection_rebind`,
-`outside_branch_scope` (`snapshot.create`, `snapshot.export`,
-`snapshot.info`, `branch.create`), `branch_policy_inherited` and the scoped
-`snapshot.list` and `branch.list` (`d2c29f77c01`, for the four defects of
-`issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org`).
+enforces this section: the kernel-attested caller (pid, parent, uid and gid;
+a process not yet bound takes its nearest bound ancestor's binding by the
+kernel's parent links, also when a process between them never connected),
+the scoped endpoint (`branch.endpoint`, served beside the daemon's socket
+and revoked when its branch is deleted), `bound_connection_rebind`,
+`outside_branch_scope`, `branch_policy_inherited`, `own_branch_immutable`
+(`branch.delete`, `close_session`), `daemon_scope_refused` (`interpose.set`,
+`snapshot.export` and its release, the `daemon_state.*` queries and
+`backstore.status`), `branch.delete` (a strict descendant only on a bound
+channel; a branch a live process is bound to is `EBUSY` without `force`) and
+the scoped lists (`d2c29f77c01` for the four defects of
+`issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org`,
+and the WA3b A2 slice). Linux is verified by
+`crates/agentharborfs-daemon/tests/bound_connections.rs`; macOS is built
+from the same code and not run. There is no `policy.set` request and no
+endpoint revocation request yet, so neither has a refusal to enforce.
 Not yet implemented, and part of
 [WA3b](../../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org):
-the scoped endpoint (`branch.endpoint`; until then a process that
-double-forks before it first connects is not bound), `own_branch_immutable`,
-`daemon_scope_refused` (today a bound `snapshot.export` of an in-scope
-snapshot is still served), `branch.delete` on the interpose daemon, and the
-per-branch control endpoints of the kernel transports (WA3n). On Windows the
-interpose daemon still takes the handshake pid for these decisions until
-WA3d.
+a launcher that hands a hosted session its scoped endpoint (no launcher
+starts a hosted interpose session yet: session subsets reach interpose
+through WA3b's composition deliverables, and their launch through WA3c), and
+the per-branch
+control endpoints of the kernel transports (WA3n). On Windows the interpose
+daemon still takes the handshake pid for these decisions and serves no
+scoped endpoint until WA3d.
 
 ### Versioning
 

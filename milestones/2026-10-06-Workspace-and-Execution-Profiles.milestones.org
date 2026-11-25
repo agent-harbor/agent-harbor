@@ -1017,7 +1017,7 @@
       - =branch_from_snapshot= reconnects through the snapshot's recorded socket when the capturing process is gone (=agentharborfs.rs:2465=, =:2629-2632=).
       - An interpose branch's daemon session is owned by the branch's ledger obligation, not by the creating process. It is closed by =ah branch delete=.
       - A nested =ah sandbox= / =ah <agent>= inside a bound process keeps the binding for the processes it starts. A nested =ah branch exec= of a descendant moves the binding down.
-    - [ ] The daemon confines bound channels (A2, D2): the rest of "Bound control channels" (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md=) on macOS and Linux.
+    - [-] The daemon confines bound channels (A2, D2): the rest of "Bound control channels" (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md=) on macOS and Linux. Daemon side done (2026-11-25, Linux verified, macOS not run): =branch.endpoint=, kernel uid/gid, kernel-ancestor binding, =own_branch_immutable=, =daemon_scope_refused=, =branch.delete=. Open: the launcher hand-off and the hidden paths (they need a hosted interpose launch, which no launcher makes yet), and =ah='s exit-1 mapping.
       - =branch.endpoint= creates a scoped endpoint for an =enforced= session. Its launcher passes it to the shim as =AGENTHARBORFS_INTERPOSE_SOCKET=, and the session's hidden paths cover the unbound endpoint, every other scoped endpoint and the backstore root.
       - The handshake's uid and gid no longer decide anything about scope.
       - =own_branch_immutable= and =daemon_scope_refused= are enforced as the section's tables state (=snapshot.export= on a bound channel is refused), and =branch.delete= and =close_session= on a bound channel delete only a strict descendant of the caller's branch.
@@ -1067,15 +1067,19 @@
     - test_name: a2_scope_comes_from_the_scoped_endpoint
       description: A raw client on a scoped endpoint whose handshake claims the launcher's pid is scoped. A double-forked, reparented process on that endpoint is scoped. On the unbound endpoint, a client whose kernel-attested ancestor is bound is scoped whatever pid it claims.
       file: crates/agentharborfs-daemon/tests/bound_connections.rs
-      status: pending
+      status: passing (Linux, 2026-11-25); macOS not run
     - test_name: a2_daemon_wide_operations_are_refused_on_a_bound_channel
       description: =interpose.set=, =policy.set=, =backstore.status=, =snapshot.export= and =daemon_state.processes= fail with =daemon_scope_refused= on a bound channel and succeed on an unbound one.
       file: crates/agentharborfs-daemon/tests/bound_connections.rs
-      status: pending
+      status: passing (Linux, 2026-11-25); macOS not run
     - test_name: a2_a_parent_may_delete_its_child_but_not_the_reverse
       description: Bound in B, deleting child C succeeds, and C's own children stay with C as their recorded parent (D1). Bound in C, deleting B fails with =outside_branch_scope=; deleting C itself fails with =own_branch_immutable=.
       file: crates/agentharborfs-daemon/tests/bound_connections.rs
-      status: pending
+      status: passing (Linux, 2026-11-25), checking that C's children stay; the recorded-parent check comes with D1; macOS not run
+    - test_name: a2_permission_identity_comes_from_the_kernel
+      description: A client whose handshake claims another uid and gid creates a file owned by its kernel-attested uid and gid. Red before: the claimed uid decided permission (the create was refused in the session's own lower directory).
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-25); macOS not run
     - test_name: e2e_a2_hosted_session_creates_a_child_branch
       description: Linux interpose, =enforced=; macOS without FSKit. Inside the hosted session, =ah snapshot create= plus =ah branch create --from-snapshot=, and =ah branch create= with no snapshot, succeed. =ah branch list --json= inside shows the instance and the child with =parent_branch_id= = the instance. =ah branch exec <child> -- sh -c 'echo c > f'= writes =f= into the child only.
       file: crates/ah-rest-server/tests/wa3b_hosted_bound_channels_e2e.rs

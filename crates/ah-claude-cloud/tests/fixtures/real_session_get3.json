@@ -1,0 +1,193 @@
+{
+  "response_shape": {
+    "client_presence": [],
+    "config": {
+      "append_system_prompt": "scrubbed-348",
+      "effort_level": "scrubbed-322",
+      "mcp_connector_ids": [
+        "00000000-0000-4000-8000-000000000349"
+      ],
+      "model": "scrubbed-1",
+      "origin": "web_scrubbed323",
+      "outcomes": [],
+      "permission_mode": "scrubbed-324",
+      "sources": [
+        {
+          "sparse_checkout_exclude_patterns": [],
+          "sparse_checkout_paths": [],
+          "type": "git_repository",
+          "url": "https://example.invalid/scrubbed-325"
+        },
+        {
+          "sparse_checkout_exclude_patterns": [],
+          "sparse_checkout_paths": [],
+          "type": "git_repository",
+          "url": "https://example.invalid/scrubbed-326"
+        },
+        {
+          "sparse_checkout_exclude_patterns": [],
+          "sparse_checkout_paths": [],
+          "type": "git_repository",
+          "url": "https://example.invalid/scrubbed-327"
+        },
+        {
+          "sparse_checkout_exclude_patterns": [],
+          "sparse_checkout_paths": [],
+          "type": "git_repository",
+          "url": "https://example.invalid/scrubbed-328"
+        },
+        {
+          "sparse_checkout_exclude_patterns": [],
+          "sparse_checkout_paths": [],
+          "type": "git_repository",
+          "url": "https://example.invalid/scrubbed-329"
+        },
+        {
+          "sparse_checkout_exclude_patterns": [],
+          "sparse_checkout_paths": [],
+          "type": "git_repository",
+          "url": "https://example.invalid/scrubbed-7"
+        },
+        {
+          "sparse_checkout_exclude_patterns": [],
+          "sparse_checkout_paths": [],
+          "type": "git_repository",
+          "url": "https://example.invalid/scrubbed-330"
+        },
+        {
+          "sparse_checkout_exclude_patterns": [],
+          "sparse_checkout_paths": [],
+          "type": "git_repository",
+          "url": "https://example.invalid/scrubbed-331"
+        },
+        {
+          "sparse_checkout_exclude_patterns": [],
+          "sparse_checkout_paths": [],
+          "type": "git_repository",
+          "url": "https://example.invalid/scrubbed-332"
+        },
+        {
+          "sparse_checkout_exclude_patterns": [],
+          "sparse_checkout_paths": [],
+          "type": "git_repository",
+          "url": "https://example.invalid/scrubbed-333"
+        },
+        {
+          "sparse_checkout_exclude_patterns": [],
+          "sparse_checkout_paths": [],
+          "type": "git_repository",
+          "url": "https://example.invalid/scrubbed-334"
+        }
+      ]
+    },
+    "connection_status": "disconnected",
+    "conversation_service_available": true,
+    "created_at": "2026-11-12T05:25:37.683907Z",
+    "environment_id": "env_scrubbed8",
+    "environment_kind": "anthropic_cloud",
+    "external_metadata": {
+      "autocompact_state": {
+        "effective_window": 980000,
+        "enabled": true,
+        "enforced": true,
+        "source": "scrubbed-9",
+        "threshold": 901600
+      },
+      "container_cc_version": "scrubbed-335",
+      "context_usage": {
+        "after_boundary": "00000000-0000-4000-8000-000000000336",
+        "max_tokens": 1000000,
+        "used_tokens": 268977
+      },
+      "cross_session_inbound": "scrubbed-11",
+      "last_served_model": "scrubbed-1",
+      "permission_mode": "scrubbed-324",
+      "permission_mode_seq": "scrubbed-337",
+      "post_turn_summary": {
+        "needs_action": "scrubbed-338",
+        "recent_action": "scrubbed-4",
+        "status_category": "need_input",
+        "status_detail": "scrubbed-339"
+      },
+      "rate_limit_info": {
+        "isUsingOverage": false,
+        "rateLimitType": "five_hour",
+        "resetsAt": 1794808200,
+        "status": "allowed"
+      },
+      "turn": {},
+      "turn_handoff": {
+        "no_query_first": true,
+        "requires_rewind_request_id": true,
+        "shared_message_id": true,
+        "staged_files": true,
+        "tools": [
+          "scrubbed-17",
+          "scrubbed-18",
+          "scrubbed-19",
+          "scrubbed-20",
+          "scrubbed-21",
+          "scrubbed-22",
+          "scrubbed-23",
+          "scrubbed-24",
+          "scrubbed-25",
+          "scrubbed-26",
+          "scrubbed-27",
+          "scrubbed-28",
+          "scrubbed-29",
+          "scrubbed-30",
+          "scrubbed-31",
+          "scrubbed-32",
+          "mcp_scrubbed33",
+          "mcp_scrubbed34",
+          "mcp_scrubbed35",
+          "mcp_scrubbed36",
+          "mcp_scrubbed37",
+          "mcp_scrubbed38",
+          "mcp_scrubbed39",
+          "mcp_scrubbed40",
+          "mcp_scrubbed41"
+        ],
+        "v": 1,
+        "worker_epoch": 16
+      },
+      "usage": {
+        "cache_read_tokens": 918292867,
+        "cache_write_tokens": 13345749,
+        "cost_usd": 414.901614075,
+        "input_tokens": 454215,
+        "output_tokens": 2403014
+      }
+    },
+    "id": "cse_scrubbed340",
+    "last_event_at": "2026-11-16T02:40:54.885706Z",
+    "metadata": {},
+    "participants": [],
+    "post_turn_summary": {
+      "description": "scrubbed-4",
+      "is_noteworthy": false,
+      "needs_action": "scrubbed-338",
+      "recent_action": "scrubbed-4",
+      "status_category": "need_input",
+      "status_detail": "scrubbed-339",
+      "title": "scrubbed-4"
+    },
+    "requires_action_details_list": [],
+    "security_tier": "scrubbed-345",
+    "session_url": "https://example.invalid/scrubbed-350",
+    "status": "active",
+    "status_bucket": "blocked",
+    "status_line": "scrubbed-338",
+    "tags": [
+      "scrubbed-341",
+      "scrubbed-43",
+      "scrubbed-44",
+      "scrubbed-342"
+    ],
+    "title": "scrubbed-343",
+    "unavailable_actions": [],
+    "unread": false,
+    "updated_at": "2026-11-17T11:54:42.340271Z",
+    "worker_status": "idle"
+  }
+}

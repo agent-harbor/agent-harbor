@@ -321,14 +321,15 @@
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M6
    :END:
 
    Recording and sandbox-modes matrices.
 
 *** Deliverables
-    - [ ] =recording_env_vars_for_agent=, sandbox-modes cell
+    - [X] =recording_env_vars_for_agent= (=MCODE_PROVIDER_API_KEY=, =AH_MCODE_BINARY=; landed with M6, its test =minimax_code_recording_forwards_key_and_binary_override_only=), and the launcher recording rows ="minimax-code"= / ="mcode"= in =launcher_recording.rs=
+    - [X] Sandbox-modes cells =tests/agent-matrix/sandbox-modes/tests/minimax_code_sandbox_modes.rs=: default, =--no-sandbox=, =--allow-network true= over a fake =mcode= (=AH_MCODE_BINARY=), each asserting a headless =mcode exec= turn, an isolated =MINIMAX_DATA_DIR= and the =config.yaml= custom provider at the launch's =--llm-api= (=10.0.2.2= inside the sandbox), plus the fake's contract self-check
 
 *** Verification
     - Launcher recording and sandbox-mode cells pass
@@ -397,14 +398,16 @@
 
 ** M19: REST, Task Executor, and Production Wiring
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M6, M10
    :END:
 
    REST launch, task executor and session-forker production path.
 
 *** Deliverables
-    - [ ] REST launch tests; production forker wiring
+    - [X] REST launch credential contract: the executor hands MiniMax Code its provider key as =MCODE_PROVIDER_API_KEY= (=llm_credentials::MINIMAX_CODE_API_KEY_ROLE=) in the environment, never in argv (=RestProviderCredentialTransport::EnvironmentComplete=); the endpoint is the launcher's =--llm-api=; a cloud VM launch is refused (its endpoint needs argv). The adapter writes the key by the shared precedence (configured, else the operator's exported key, else the placeholder) into =config.yaml=. Tests: =minimax_code_llm_provider_env_uses_its_key_and_keeps_it_out_of_argv=, =every_agent_software_has_an_explicit_credential_transport_category=, =cloud_guest_env_refuses_what_it_cannot_carry=, =minimax_code_endpoint_key_follows_the_credential_precedence=, =a_scrubbed_launch_keeps_only_the_agents_own_credentials=; recovery entry r2 declares the credential
+    - [ ] Production forker wiring — waits on the foreign-SQLite decision (=issues/2026-11-25-the-foreign-sqlite-hardening-refuses-minimax-codes-runtime-state-store.org=)
+    - [ ] Dormant-session resume: =resumed_agent_cli_name= returns the recipe's program =mcode= (an =ah= alias of =minimax-code=); joins =resumed_agent_cli_name_round_trips_the_resume_mapping= with the resume matrix (M14)
 
 *** Verification
     - REST launch test passes

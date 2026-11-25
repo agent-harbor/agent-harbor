@@ -52,6 +52,9 @@ pub(crate) struct PtyWaker {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use imp::PtyWaiter;
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use imp::fail_pidfd_open_on_this_thread;
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) use unsupported::PtyWaiter;
 
@@ -294,13 +297,47 @@ mod imp {
 mod imp {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd};
+    use std::time::Instant;
 
     pub(crate) struct PtyWaiter {
         /// The master descriptor polled for output, until unwatched.
         master: Option<RawFd>,
-        wake: Arc<OwnedFd>,
-        pidfd: Option<OwnedFd>,
+        pub(super) wake: Arc<OwnedFd>,
+        pub(super) pidfd: Option<OwnedFd>,
         exit_pending: bool,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Test-only: the errno the next `pidfd_open` on this thread fails
+        /// with, standing in for kernels without it (ENOSYS, < 5.3) and
+        /// seccomp profiles that deny it (EPERM), which a test host cannot
+        /// otherwise produce.
+        static PIDFD_OPEN_ERRNO: std::cell::Cell<Option<i32>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Test-only: make `pidfd_open` on this thread fail with `errno` (or
+    /// behave normally again with `None`).
+    #[cfg(test)]
+    pub(crate) fn fail_pidfd_open_on_this_thread(errno: Option<i32>) {
+        PIDFD_OPEN_ERRNO.with(|cell| cell.set(errno));
+    }
+
+    /// `pidfd_open(pid, 0)`; the descriptor is close-on-exec.
+    /// <https://man7.org/linux/man-pages/man2/pidfd_open.2.html>
+    fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+        #[cfg(test)]
+        if let Some(errno) = PIDFD_OPEN_ERRNO.with(std::cell::Cell::get) {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        // SAFETY: pidfd_open(pid, 0) takes plain integers.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a non-negative result is a new descriptor, owned once.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
     }
 
     impl PtyWaiter {
@@ -315,19 +352,15 @@ mod imp {
             let mut pidfd = None;
             let mut exit_pending = false;
             if let Some(pid) = child {
-                // SAFETY: pidfd_open(pid, 0) takes plain integers.
-                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-                if fd >= 0 {
-                    // SAFETY: a non-negative result is a new descriptor, owned once.
-                    pidfd = Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
-                } else {
-                    let error = io::Error::last_os_error();
-                    if error.raw_os_error() == Some(libc::ESRCH) {
+                match pidfd_open(pid) {
+                    Ok(fd) => pidfd = Some(fd),
+                    // Already reaped: the exit is the first thing to report.
+                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
                         exit_pending = true;
-                    } else {
-                        // ENOSYS (kernel < 5.3), EMFILE...: use the timed path.
-                        return Err(error);
                     }
+                    // ENOSYS (kernel < 5.3), EPERM (seccomp), EMFILE...: the
+                    // caller keeps the timed path. `wake` is closed on return.
+                    Err(error) => return Err(error),
                 }
             }
             Ok(Self {
@@ -386,12 +419,20 @@ mod imp {
                     revents: 0,
                 },
             ];
-            // Round up so a deadline never wakes early and spins.
-            let millis = timeout.map_or(-1, |timeout| {
-                let ms = timeout.as_nanos().div_ceil(1_000_000);
-                ms.min(libc::c_int::MAX as u128) as libc::c_int
-            });
+            // A signal interrupts poll(2) with EINTR and poll is never
+            // restarted with the time left
+            // (https://man7.org/linux/man-pages/man7/signal.7.html,
+            // "Interruption of system calls"), so the deadline is kept here
+            // and each retry waits only for what remains of it. An unbounded
+            // wait (or one too long to represent) stays unbounded.
+            let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
             loop {
+                // Round up so a deadline never wakes early and spins.
+                let millis = deadline.map_or(-1, |deadline| {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let ms = left.as_nanos().div_ceil(1_000_000);
+                    ms.min(libc::c_int::MAX as u128) as libc::c_int
+                });
                 // SAFETY: `fds` is a valid array of three entries.
                 // https://man7.org/linux/man-pages/man2/poll.2.html
                 let ready =
@@ -602,5 +643,267 @@ mod tests {
         assert!(waiter.wait(None).woken);
         assert!(started.elapsed() < Duration::from_secs(5));
         thread.join().expect("waker thread");
+    }
+
+    // ---- Linux-specific behaviour (PTYE-AREQ2) ----------------------------
+    //
+    // The tests below pin what the Linux backend (poll(2), pidfd, eventfd)
+    // must do that the macOS kqueue tests above cannot show. Nothing is
+    // mocked except, in the `pidfd_open` failure tests, the result of that one
+    // syscall: kernels before 5.3 (ENOSYS) and seccomp profiles that deny it
+    // (EPERM) cannot be produced on a development host any other way.
+
+    /// Install a no-op handler for `SIGUSR1` without `SA_RESTART`, so a
+    /// signal delivered to a thread blocked in poll(2) interrupts it (EINTR),
+    /// as the recorder's own SIGWINCH/SIGCHLD handlers can.
+    #[cfg(target_os = "linux")]
+    fn interrupting_sigusr1() {
+        extern "C" fn ignore(_: libc::c_int) {}
+        // SAFETY: a zeroed sigaction with a valid handler and empty mask is a
+        // well-formed argument; the handler is async-signal-safe (does nothing).
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+    }
+
+    /// Run `wait` on a new thread while the test interrupts it with signals
+    /// every `every` for `for_how_long`; returns the wakeup and how long the
+    /// wait took.
+    #[cfg(target_os = "linux")]
+    fn wait_under_signals(
+        mut waiter: PtyWaiter,
+        timeout: Option<Duration>,
+        every: Duration,
+        for_how_long: Duration,
+        then: impl FnOnce(),
+    ) -> (Wakeup, Duration) {
+        interrupting_sigusr1();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiting = thread::spawn(move || {
+            // SAFETY: pthread_self has no preconditions.
+            tx.send(unsafe { libc::pthread_self() } as usize).expect("send the thread id");
+            let started = Instant::now();
+            let wakeup = waiter.wait(timeout);
+            (wakeup, started.elapsed())
+        });
+        let target = rx.recv().expect("the waiting thread's id") as libc::pthread_t;
+        let started = Instant::now();
+        let mut sent = 0;
+        while started.elapsed() < for_how_long && !waiting.is_finished() {
+            // SAFETY: `target` is a live thread of this process until joined.
+            unsafe { libc::pthread_kill(target, libc::SIGUSR1) };
+            sent += 1;
+            thread::sleep(every);
+        }
+        assert!(sent > 3, "too few signals sent ({sent}) to exercise EINTR");
+        then();
+        waiting.join().expect("the waiting thread")
+    }
+
+    /// Signals interrupting poll(2) neither end a bounded wait early nor
+    /// stretch it: the deadline is kept across EINTR, not restarted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_storm_neither_ends_nor_stretches_a_bounded_wait() {
+        let (master, _slave) = pty();
+        let mut child = sleeper("30");
+        let waiter = PtyWaiter::new(master.as_raw_fd(), Some(child.id())).expect("waiter");
+        let timeout = Duration::from_millis(400);
+        let (wakeup, took) = wait_under_signals(
+            waiter,
+            Some(timeout),
+            Duration::from_millis(20),
+            Duration::from_millis(1500),
+            || {},
+        );
+        child.kill().expect("kill");
+        child.wait().expect("reap");
+        assert_eq!(
+            wakeup,
+            Wakeup::default(),
+            "a signal was reported as an event"
+        );
+        assert!(
+            took >= Duration::from_millis(390),
+            "ended early after {took:?}"
+        );
+        // Restarting the full timeout on every EINTR keeps the wait going for
+        // as long as the signals do (1.5 s here), plus the timeout.
+        assert!(
+            took < Duration::from_millis(1000),
+            "a {timeout:?} wait took {took:?} under a signal storm"
+        );
+    }
+
+    /// An unbounded wait interrupted by signals keeps waiting, and ends on the
+    /// event that follows.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn signals_do_not_end_an_unbounded_wait() {
+        let (master, _slave) = pty();
+        let waiter = PtyWaiter::new(master.as_raw_fd(), None).expect("waiter");
+        let waker = waiter.waker();
+        let (wakeup, took) = wait_under_signals(
+            waiter,
+            None,
+            Duration::from_millis(20),
+            Duration::from_millis(400),
+            move || waker.wake(),
+        );
+        assert!(
+            wakeup.woken && !wakeup.readable && !wakeup.child_exited,
+            "{wakeup:?}"
+        );
+        assert!(
+            took >= Duration::from_millis(390),
+            "ended by a signal after {took:?}"
+        );
+    }
+
+    /// Linux reports the slave's close as POLLIN|POLLHUP while output is still
+    /// buffered: that output is readable (not a hang-up yet), and only once it
+    /// was read does the master report a bare hang-up and reads fail with EIO.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_buffered_at_the_slaves_close_is_read_before_the_hangup() {
+        let (mut master, mut slave) = pty();
+        let mut waiter = PtyWaiter::new(master.as_raw_fd(), None).expect("waiter");
+        slave.write_all(b"last").expect("write");
+        drop(slave);
+        let wakeup = waiter.wait(Some(Duration::from_secs(5)));
+        assert!(wakeup.readable && !wakeup.hangup, "{wakeup:?}");
+        let mut buf = [0u8; 16];
+        assert_eq!(master.read(&mut buf).expect("read the buffered bytes"), 4);
+        assert_eq!(&buf[..4], b"last");
+        let wakeup = waiter.wait(Some(Duration::from_secs(5)));
+        assert!(wakeup.readable && wakeup.hangup, "{wakeup:?}");
+        let error = master.read(&mut buf).expect_err("the master hung up");
+        assert_eq!(error.raw_os_error(), Some(libc::EIO), "{error}");
+        // Once output is unwatched, the hang-up no longer ends a wait.
+        waiter.stop_watching_output();
+        assert_eq!(
+            waiter.wait(Some(Duration::from_millis(100))),
+            Wakeup::default()
+        );
+    }
+
+    /// A child reaped by somebody else (another thread, a SIGCHLD reaper)
+    /// after registration is still reported: the pidfd stays readable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exit_reaped_by_somebody_else_is_still_reported() {
+        let (master, _slave) = pty();
+        let mut child = Command::new("true").spawn().expect("spawn");
+        let mut waiter = PtyWaiter::new(master.as_raw_fd(), Some(child.id())).expect("waiter");
+        child.wait().expect("reap");
+        let started = Instant::now();
+        let wakeup = waiter.wait(Some(Duration::from_secs(5)));
+        assert!(wakeup.child_exited, "{wakeup:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Reported once: the pidfd is dropped, so the next wait is quiet.
+        assert!(!waiter.watching_child());
+        assert_eq!(
+            waiter.wait(Some(Duration::from_millis(100))),
+            Wakeup::default()
+        );
+    }
+
+    /// Wakes racing the waiter are never lost: every wake sent at an arbitrary
+    /// moment around a wait ends that wait or the next one. And each is
+    /// consumed: once the wakes stop, a wait is quiet again (an eventfd left
+    /// undrained would end every later wait at once, a spin).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wakes_racing_the_wait_are_never_lost() {
+        let (master, _slave) = pty();
+        let mut waiter = PtyWaiter::new(master.as_raw_fd(), None).expect("waiter");
+        let waker = waiter.waker();
+        let (go, ready) = std::sync::mpsc::channel::<()>();
+        let waking = thread::spawn(move || {
+            for _ in ready {
+                waker.wake();
+            }
+        });
+        for round in 0..2000 {
+            go.send(()).expect("ask for a wake");
+            let wakeup = waiter.wait(Some(Duration::from_secs(5)));
+            assert!(wakeup.woken, "round {round}: wake lost ({wakeup:?})");
+        }
+        drop(go);
+        waking.join().expect("waker thread");
+        // A wake sent after the last round's wait began is still pending:
+        // consume it, then the waiter must be quiet.
+        let _ = waiter.wait(Some(Duration::from_millis(50)));
+        assert_eq!(
+            waiter.wait(Some(Duration::from_millis(100))),
+            Wakeup::default(),
+            "the wake-up counter was not drained"
+        );
+    }
+
+    /// The descriptors a waiter opens are close-on-exec (no agent inherits
+    /// them) and closed when it is dropped, including when registration fails,
+    /// and the pidfd is closed as soon as it reported the exit.
+    ///
+    /// The exact descriptor counts rely on nextest running each test in a
+    /// process of its own (the `just test-rust-*` recipes do); under plain
+    /// `cargo test` other tests' threads open descriptors meanwhile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_waiters_descriptors_are_close_on_exec_and_released() {
+        let (master, _slave) = pty();
+        let mut child = sleeper("30");
+        let open_fds = || std::fs::read_dir("/proc/self/fd").expect("/proc/self/fd").count();
+        let before = open_fds();
+        let waiter = PtyWaiter::new(master.as_raw_fd(), Some(child.id())).expect("waiter");
+        let pidfd = waiter.pidfd.as_ref().expect("a pidfd").as_raw_fd();
+        let wake = waiter.wake.as_raw_fd();
+        for fd in [pidfd, wake] {
+            // SAFETY: F_GETFD on a descriptor this test owns through `waiter`.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(
+                flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+                "fd {fd} lacks FD_CLOEXEC"
+            );
+        }
+        assert_eq!(open_fds(), before + 2);
+        let waker = waiter.waker();
+        drop(waiter);
+        // The waker keeps the eventfd alive; the pidfd is gone.
+        assert_eq!(open_fds(), before + 1);
+        drop(waker);
+        assert_eq!(open_fds(), before);
+        for errno in [libc::ENOSYS, libc::EPERM, libc::EMFILE] {
+            fail_pidfd_open_on_this_thread(Some(errno));
+            let result = PtyWaiter::new(master.as_raw_fd(), Some(child.id()));
+            fail_pidfd_open_on_this_thread(None);
+            let error = result.err().expect("a failed pidfd_open fails registration");
+            assert_eq!(error.raw_os_error(), Some(errno));
+            assert_eq!(
+                open_fds(),
+                before,
+                "a failed registration leaked (errno {errno})"
+            );
+        }
+        child.kill().expect("kill");
+        // The exit is reported through the pidfd, which closes right then.
+        let mut waiter = PtyWaiter::new(master.as_raw_fd(), Some(child.id())).expect("waiter");
+        assert_eq!(open_fds(), before + 2);
+        assert!(waiter.wait(Some(Duration::from_secs(5))).child_exited);
+        assert_eq!(
+            open_fds(),
+            before + 1,
+            "the pidfd outlived the exit it reported"
+        );
+        drop(waiter);
+        assert_eq!(open_fds(), before);
+        child.wait().expect("reap");
     }
 }

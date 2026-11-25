@@ -2172,7 +2172,11 @@
         ("The SUID sandbox helper binary was found, but is not configured
         correctly"). The VM is driven over SSH with a NoCloud seed, because
         home-pc's incusd has no incus-agent. Open: ah browser reaching the
-        automation host in that VM, and the release run
+        automation host in that VM, and the release run. The first waits for
+        an ordinary user's ah to open the root-owned activation store: its
+        daemon fails with "Permission denied" on
+        /var/lib/agent-harbor/.activation-mutation.lock
+        (issues/2026-11-25-an-ordinary-users-ah-cannot-open-the-root-owned-native-package-activation-store.org)
     - test_name: installer --variant retirement
       file: tests/install-script-rerun-test, tests/install-script-native-routes-test
       description:
