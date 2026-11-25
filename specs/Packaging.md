@@ -1400,8 +1400,12 @@ Verification contract (post-build/post-install, proves the bundle is _served_):
   counted from its spawn (the time `ah`'s own clients allow a daemon,
   `DEFAULT_DAEMON_DISCOVERY_TIMEOUT`). The `.sh` check first runs the binary
   once (`server start --help`), timed and bounded on its own, because the first
-  launch of a freshly signed macOS binary is slow before any `ah` code runs. A
-  server that exits fails the check at once. When the server exits or does not
+  launch of a freshly signed macOS binary is slow before any `ah` code runs. On
+  macOS it then prints the unified log of that first launch's window from
+  `syspolicyd`, XProtect and `amfid` (`log show`), which the release job also
+  uploads as the `macos-first-launch-unified-log` artifact; a host where
+  `log show` is missing or refuses gets a note, never a failure (NT1,
+  operator's go-ahead 2026-11-25). A server that exits fails the check at once. When the server exits or does not
   answer in time, the check prints the server's output, its log and its exit
   status or process state; a server that answers with the wrong page fails on
   what it served.
