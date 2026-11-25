@@ -322,9 +322,8 @@ _(source: `packages/oauth-core/src/namespace.ts`, `credential-store/`)_
    with `auth-state.json` and `auth.lock` beside it. Legacy:
    `<data-dir>/auth/credentials.enc` (encrypted). The credential key is named
    `com.minimax.mcode.oauth.<buildEnv>.<region>`. This draws the account's
-   Token Plan / M Plan credits. Read from the 0.7.6 bundle (M3;
-   `chunks/chunk-DVBHXMMY.js`, the OAuth core), not yet observed against a
-   live account:
+   Token Plan / M Plan credits. Read from the OAuth core of the 0.7.6 bundle
+   (M3), not yet observed against a live account:
    - **Login** is the OAuth 2.0 device authorization grant with PKCE against
      the region's account host (`account.minimax.io` for `MAVIS_REGION=en`,
      `account.minimax.cn` otherwise; § Measured behaviour), client
