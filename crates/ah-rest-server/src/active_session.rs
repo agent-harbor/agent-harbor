@@ -683,14 +683,14 @@ impl ActiveSession {
         lock(&self.writer).clone()
     }
 
-    /// Attach (or with `None`, detach) the recording writer; returns the
-    /// previous one, which the caller closes outside any lock.
     /// The session's ingest slot: the facts a recording append reads from
     /// memory, owned by ingest ([`crate::ingest_facts`]).
     pub fn ingest(&self) -> &crate::ingest_facts::IngestSlot {
         &self.ingest
     }
 
+    /// Attach (or with `None`, detach) the recording writer; returns the
+    /// previous one, which the caller closes outside any lock.
     pub fn set_writer(&self, writer: Option<ActiveSessionWriter>) -> Option<ActiveSessionWriter> {
         std::mem::replace(&mut *lock(&self.writer), writer)
     }
