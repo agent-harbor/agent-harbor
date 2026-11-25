@@ -666,8 +666,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::AutonomousExecution,
                     ],
                 },
-                default_model: ah_domain_types::model_defaults::identifiers::MINIMAX_M3
-                    .to_string(),
+                default_model: ah_domain_types::model_defaults::identifiers::MINIMAX_M3.to_string(),
                 acp_stdio_launch_command: Some(AcpLaunchCommand {
                     binary: "mcode".into(),
                     args: vec!["acp".to_string()],

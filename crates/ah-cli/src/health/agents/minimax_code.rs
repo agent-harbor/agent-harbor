@@ -33,9 +33,11 @@ pub async fn check_minimax_code_health() -> Option<AgentHealthStatus> {
     };
 
     let (authenticated, auth_method, auth_source) = detect_auth(data_dir().as_deref());
-    let mut status = AgentHealthStatus::new(NAME)
-        .with_availability(available, version)
-        .with_auth(authenticated, auth_method, auth_source);
+    let mut status = AgentHealthStatus::new(NAME).with_availability(available, version).with_auth(
+        authenticated,
+        auth_method,
+        auth_source,
+    );
     if let Some(error) = error {
         status = status.with_error(error);
     }
@@ -125,10 +127,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (authenticated, _, source) = detect_auth(Some(dir.path()));
         assert!(!authenticated, "no key and no login");
-        assert_eq!(
-            source,
-            Some(dir.path().join("auth").display().to_string())
-        );
+        assert_eq!(source, Some(dir.path().join("auth").display().to_string()));
 
         let login = dir.path().join("auth/prod/global/client-1/auth.json");
         std::fs::create_dir_all(login.parent().unwrap()).unwrap();

@@ -349,15 +349,15 @@
 
 ** M15: Nix Packaging, Health, Catalog, and UI Surfaces
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M6
    :END:
 
    Package the npm tarball with a matching Node; health probe; models; pickers.
 
 *** Deliverables
-    - [ ] Nix derivation (=better-sqlite3= rebuilt), devshell binary
-    - [ ] Health probe, =ah agent models=, TUI picker, REST/OpenAPI, WebUI
+    - [ ] Nix derivation (=better-sqlite3= rebuilt), devshell binary — open: the reprobuild-llm-agent-packages =minimax-code= interface records why no realization exists yet (the native addon needs install scripts)
+    - [X] Health probe (=check_minimax_code_health=, strict version provenance), =ah agent models= / TUI picker / REST catalog (=RemoteAgentCatalog= entry: MiniMax-M3 default, MiniMax-M3.1-Flash, =mcode acp= probe); OpenAPI enum regenerated on agents (=fc4eaeca00=)
 
 *** Verification
     - =mcode --version= from the devshell matches the pin; catalog lists minimax-code
@@ -439,7 +439,7 @@
 
 ** M22: OpenCode minimax Mapping Gaps
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M0
    :END:
 
@@ -449,7 +449,7 @@
 *** Deliverables
     - [ ] Decide =minimax= vs =minimax-coding-plan= for Token Plan keys
     - [ ] Region companion and =minimax-cn= / =minimax-cn-coding-plan= members
-    - [ ] =MINIMAX_API_KEY= in =provider_env_keys=; a pinned MiniMax model
+    - [X] =MINIMAX_API_KEY= in =provider_env_keys=; a pinned MiniMax model (=minimax/MiniMax-M3=, offered by all four models.dev MiniMax providers): =opencode_minimax_account_resolves=
 
 *** Verification
     - A launched OpenCode MiniMax account resolves its provider and model (regression test per gap)
