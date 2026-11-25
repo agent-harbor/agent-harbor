@@ -74,6 +74,7 @@ pub mod claude_code;
 pub mod codex;
 pub mod goose;
 pub mod grok;
+pub mod minimax_code;
 pub mod opencode;
 pub mod zcode;
 
@@ -84,6 +85,7 @@ pub use claude_code::ClaudeCodeOutputMatcher;
 pub use codex::CodexOutputMatcher;
 pub use goose::GooseOutputMatcher;
 pub use grok::GrokOutputMatcher;
+pub use minimax_code::MinimaxCodeOutputMatcher;
 pub use opencode::OpenCodeOutputMatcher;
 pub use text_utils::{MessageBuffer, strip_ansi_codes};
 pub use zcode::ZcodeOutputMatcher;
@@ -294,6 +296,7 @@ pub fn get_matcher_for_agent(agent_type: &AgentType) -> Option<Box<dyn AgentOutp
         AgentType::Goose => Some(Box::new(GooseOutputMatcher::new())),
         AgentType::OpenCode => Some(Box::new(OpenCodeOutputMatcher::new())),
         AgentType::Grok => Some(Box::new(GrokOutputMatcher::new())),
+        AgentType::MinimaxCode => Some(Box::new(MinimaxCodeOutputMatcher::new())),
         AgentType::AntiGravity => Some(Box::new(AntiGravityOutputMatcher::new())),
         AgentType::Zcode => Some(Box::new(ZcodeOutputMatcher::new())),
         _ => None,

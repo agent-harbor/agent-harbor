@@ -51,6 +51,41 @@ pub trait ManagerLlm: Send + Sync {
         situation: ManagerSituation,
         prompt: &str,
     ) -> Result<String, ManagerLlmError>;
+
+    /// Answer the developer's newest turn in the Manager conversation
+    /// `conversation` (`specs/Manager-Agent.md` FM-AREQ27, FM-AREQ47).
+    ///
+    /// `kickoff` is the prompt a Manager session started fresh from the
+    /// latest journal is given: the conversation kick-off, which names the
+    /// conversation and carries its last turns. `follow_up` is what a session
+    /// still in the conversation's live back-and-forth is given instead: only
+    /// the developer's new turns, since it holds the rest. An implementation
+    /// without sessions of its own answers the kick-off, so this default
+    /// reports no session.
+    async fn converse(
+        &self,
+        conversation: &str,
+        kickoff: &str,
+        follow_up: &str,
+    ) -> Result<ConversationReply, ManagerLlmError> {
+        let _ = (conversation, follow_up);
+        let text = self.respond(ManagerSituation::ChannelMessage, kickoff).await?;
+        Ok(ConversationReply {
+            text,
+            session: None,
+        })
+    }
+}
+
+/// The Manager's answer to a turn of a Manager conversation
+/// ([`ManagerLlm::converse`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationReply {
+    /// The reply, posted to the conversation as the Manager's turn.
+    pub text: String,
+    /// The Manager session that answered, when the implementation runs the
+    /// Manager in sessions: the conversation's current session.
+    pub session: Option<String>,
 }
 
 /// A deterministic [`ManagerLlm`] that replays scripted responses keyed by

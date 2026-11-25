@@ -210,6 +210,13 @@ impl StoreLocations {
                 let root = env_dir("ZCODE_DATA_BASE_DIR").unwrap_or_else(|| home.to_path_buf());
                 vec![root.join(".zcode").join("cli").join("db")]
             }
+            // MiniMax Code's data dir is `MINIMAX_DATA_DIR`, else `~/.minimax`
+            // (`docs/research/MiniMax-Code-Session-File-Format.md`); each
+            // session is a dated directory below `v2/sessions/`.
+            SessionFileAgent::MinimaxCode => {
+                let root = env_dir("MINIMAX_DATA_DIR").unwrap_or_else(|| home.join(".minimax"));
+                vec![root.join("v2").join("sessions")]
+            }
         }
     }
 

@@ -196,6 +196,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         recordings_dir: args.recordings_dir.clone(),
         remote_server: args.remote_server.clone(),
         target_tokens_per_sec,
+        // The deprecated alias takes no `--manager-*` flags (`ah server
+        // start` does); the environment and the files still set them.
+        manager_forks: Default::default(),
         idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
             timeout_override_secs: args.idle_timeout,
         },
@@ -365,12 +368,19 @@ pub(super) struct HostManagerSettings {
     pub acp_command: Option<String>,
     /// `task.agent-ui-style`, which the Manager's sessions follow.
     pub agent_ui_style: ah_domain_types::AgentUiStyle,
+    /// How long the Manager's sessions live (`manager.event-forking-ttl`,
+    /// `manager.max-tokens-in-fork`, `manager.busy-fork-policy`,
+    /// `conversation-stickiness-secs`).
+    pub event_forks: ah_rest_server::manager_event_forks::EventForkSettings,
 }
 
-pub(super) fn configured_manager() -> HostManagerSettings {
+pub(super) fn configured_manager(
+    flags: &crate::manager_session_agent::ManagerForkFlags,
+) -> HostManagerSettings {
     manager_from_host_config(
         crate::config::load_host_config(),
         &ah_core::agent_selection::agent_cli_is_installed,
+        flags,
     )
 }
 
@@ -393,9 +403,14 @@ pub(super) fn configured_manager() -> HostManagerSettings {
 /// - The ACP agent command (`manager.acp-command`), read the same way.
 /// - The agent UI style (`task.agent-ui-style`), which picks the Manager's
 ///   mode; a value that is not a style is logged and the native one used.
+/// - How long the Manager's sessions live, from `flags` and then the layers
+///   ([`crate::manager_session_agent::resolve_event_forks`]); a malformed
+///   value is logged and its default applies, as is every default when the
+///   configuration did not load.
 fn manager_from_host_config(
     loaded: anyhow::Result<crate::config::ConfigResult>,
     is_available: &dyn Fn(ah_domain_types::AgentSoftware) -> bool,
+    flags: &crate::manager_session_agent::ManagerForkFlags,
 ) -> HostManagerSettings {
     use ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved;
     use ah_rest_server::inbox_claims::InboxClaims;
@@ -410,6 +425,7 @@ fn manager_from_host_config(
                 account: None,
                 acp_command: None,
                 agent_ui_style: Default::default(),
+                event_forks: Default::default(),
             };
         }
     };
@@ -460,12 +476,14 @@ fn manager_from_host_config(
         warn!(error = %format!("{err:#}"), "the Manager's sessions use the native UI style");
         Default::default()
     });
+    let event_forks = crate::manager_session_agent::resolve_event_forks(flags, &config);
     HostManagerSettings {
         agent,
         claims,
         account,
         acp_command,
         agent_ui_style,
+        event_forks,
     }
 }
 
@@ -585,16 +603,24 @@ mod manager_config_tests {
             crate::manager_session_agent::MANAGER_CLAIM_LIFETIME_ENV_VAR,
             crate::manager_session_agent::MANAGER_ACCOUNT_ENV_VAR,
             crate::manager_session_agent::MANAGER_ACP_COMMAND_ENV_VAR,
+            crate::manager_session_agent::MANAGER_EVENT_FORKING_TTL_ENV_VAR,
+            crate::manager_session_agent::MANAGER_MAX_TOKENS_IN_FORK_ENV_VAR,
+            crate::manager_session_agent::MANAGER_BUSY_FORK_POLICY_ENV_VAR,
         ] {
             unsafe { std::env::remove_var(var) };
         }
         unsafe { std::env::set_var("AH_HOME", dir.path()) };
-        manager_from_host_config(crate::config::load_host_config(), &|_| true)
+        manager_from_host_config(
+            crate::config::load_host_config(),
+            &|_| true,
+            &crate::manager_session_agent::ManagerForkFlags::default(),
+        )
     }
 
     /// The daemon reads `manager.agent`, `manager.model`,
-    /// `manager.claim-lifetime`, `manager.account` and `manager.acp-command`
-    /// from the host's user layer.
+    /// `manager.claim-lifetime`, `manager.account`, `manager.acp-command`,
+    /// the event-fork keys and the fleet manager's
+    /// `conversation-stickiness-secs` from the host's user layer.
     ///
     /// @tag inbox-prioritization
     /// @spec specs/Configuration.md#manager-section
@@ -607,10 +633,23 @@ mod manager_config_tests {
             account,
             acp_command,
             agent_ui_style,
+            event_forks,
         } = from_user_file(
             "[manager]\nagent = \"codex\"\nmodel = \"m\"\nclaim-lifetime = \"5m\"\n\
              account = \"work\"\nacp-command = \"claude-code-acp\"\n\
+             event-forking-ttl = \"10m\"\nmax-tokens-in-fork = 30000\n\
+             busy-fork-policy = \"queue\"\n\
+             [fleet_manager]\nconversation-stickiness-secs = 600\n\
              [task]\nagent-ui-style = \"ah\"\n",
+        );
+        assert_eq!(
+            event_forks,
+            ah_rest_server::manager_event_forks::EventForkSettings {
+                ttl: Duration::from_secs(600),
+                max_tokens_in_fork: 30_000,
+                busy_fork_policy: ah_rest_server::manager_event_forks::BusyForkPolicy::Queue,
+                conversation_stickiness: Duration::from_secs(600),
+            }
         );
         let agent = agent.expect("the agent resolves");
         assert_eq!(agent.agent, AgentSoftware::Codex);
@@ -627,6 +666,56 @@ mod manager_config_tests {
         assert!(settings.agent.is_ok(), "{:?}", settings.agent);
         assert_eq!(settings.account, None);
         assert_eq!(settings.acp_command, None);
+        assert_eq!(
+            settings.event_forks,
+            Default::default(),
+            "unset: the defaults"
+        );
+
+        // A malformed or zero value is logged and its default applies.
+        let settings = from_user_file(
+            "[manager]\nagent = \"codex\"\nevent-forking-ttl = \"soon\"\n\
+             max-tokens-in-fork = 0\nbusy-fork-policy = \"wait\"\n",
+        );
+        assert!(settings.agent.is_ok(), "{:?}", settings.agent);
+        assert_eq!(settings.event_forks, Default::default());
+    }
+
+    /// A `--manager-*` flag outranks the layers, and a malformed one is
+    /// logged with its default applied (`specs/Configuration.md` →
+    /// `[manager]` Section).
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_the_manager_fork_flags_outrank_the_layers() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[manager]\nevent-forking-ttl = \"10m\"\nbusy-fork-policy = \"queue\"\n",
+        )
+        .expect("write user layer");
+        unsafe { std::env::set_var("AH_HOME", dir.path()) };
+        unsafe {
+            std::env::remove_var(crate::manager_session_agent::MANAGER_EVENT_FORKING_TTL_ENV_VAR)
+        };
+        let flags = crate::manager_session_agent::ManagerForkFlags {
+            event_forking_ttl: Some("2m".into()),
+            max_tokens_in_fork: Some("many".into()),
+            busy_fork_policy: None,
+        };
+        let settings =
+            manager_from_host_config(crate::config::load_host_config(), &|_| true, &flags)
+                .event_forks;
+        assert_eq!(settings.ttl, Duration::from_secs(120), "the flag wins");
+        assert_eq!(
+            settings.max_tokens_in_fork, 60_000,
+            "a malformed flag: the default"
+        );
+        assert_eq!(
+            settings.busy_fork_policy,
+            ah_rest_server::manager_event_forks::BusyForkPolicy::Queue,
+            "no flag: the layer"
+        );
     }
 
     /// A user layer the loader drops leaves the Manager agent unreadable,

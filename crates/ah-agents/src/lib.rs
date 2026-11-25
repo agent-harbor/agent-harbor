@@ -318,6 +318,9 @@ pub mod zcode_session;
 #[cfg(feature = "minimax-code")]
 pub mod minimax_code;
 
+#[cfg(feature = "minimax-code")]
+pub mod minimax_code_session;
+
 pub mod antigravity;
 pub mod antigravity_gui;
 pub mod cursor_deeplink;

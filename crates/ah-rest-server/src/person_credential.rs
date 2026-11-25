@@ -346,40 +346,71 @@ pub async fn require_person_for_payment(
     person: &str,
     what: &str,
 ) -> Result<(), String> {
-    apr_areq6_status(state).map_err(|why| payment_refusal(&why))?;
+    require_person_confirmation(state, headers, method, org, person, what, payment_refusal).await
+}
+
+/// The refusal of a policy change that would make a capability of class
+/// `spend` or `binding` unattended where the person's confirmation of
+/// APR-AREQ6 is not given (APR-AREQ10).
+pub fn unattended_spend_refusal(why: &str) -> String {
+    format!(
+        "making a spend or binding capability unattended needs the person's confirmation of          APR-AREQ6 (only the person can decide a request or drive its surface, even on the          agent's own host): {why}"
+    )
+}
+
+/// The person, confirmed now by the operating system (or, hosted, by a
+/// passkey assertion with user verification), for a standing decision that
+/// lets money move or the organization be bound with nobody deciding each step:
+/// granting the payment capability ([`require_person_for_payment`]) or making a
+/// `spend` or `binding` capability `unattended` (APR-AREQ10). `refusal` words
+/// the refusal for the decision at hand.
+pub async fn require_person_confirmation(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    method: &axum::http::Method,
+    org: &str,
+    person: &str,
+    what: &str,
+    refusal: fn(&str) -> String,
+) -> Result<(), String> {
+    apr_areq6_status(state).map_err(|why| refusal(&why))?;
     if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
-        return require_hosted_person_for_payment(state, headers, org, person).await;
+        return require_hosted_person_confirmation(state, headers, org, person, refusal).await;
     }
     if crate::data_auth::person_ui_credential(state, headers, method).is_none() {
-        return Err(payment_refusal(
-            "granting it needs the person credential, a signed-in Agent Harbor UI confirmed by \
-             the operating system, and this request carried no UI credential",
+        return Err(refusal(
+            "it needs the person credential, a signed-in Agent Harbor UI confirmed by the \
+             operating system, and this request carried no UI credential",
         ));
     }
     state
         .person_credentials
         .confirm_now(&format!("confirm it is you {what}"))
         .await
-        .map_err(|refusal| payment_refusal(&refusal.0))
+        .map_err(|denied| refusal(&denied.0))
 }
 
-/// [`require_person_for_payment`] on a hosted deployment: a registered
-/// passkey, and an assertion confirming this grant, taken now.
-async fn require_hosted_person_for_payment(
+/// [`require_person_confirmation`] on a hosted deployment: a registered
+/// passkey, and an assertion confirming this decision, taken now. The
+/// assertion's purpose is `payment_capability`, the one a paying workspace
+/// default asks for too (APR-AREQ10: "as making `pay` a workspace default does
+/// today").
+async fn require_hosted_person_confirmation(
     state: &AppState,
     headers: &axum::http::HeaderMap,
     org: &str,
     person: &str,
+    refusal: fn(&str) -> String,
 ) -> Result<(), String> {
     let has_passkey = async {
         let mut tx = state.db.begin_tenant_tx(org).await?;
         ah_local_db::PersonPasskeys::has_active(tx.as_mut(), org, person).await
     }
     .await
-    .map_err(|error| payment_refusal(&format!("the person's passkeys cannot be read: {error}")))?;
+    .map_err(|error| refusal(&format!("the person's passkeys cannot be read: {error}")))?;
     if !has_passkey {
-        return Err(payment_refusal(
-            "on a hosted deployment it is granted only by a person with a registered passkey, \
+        return Err(refusal(
+            "on a hosted deployment it is given only by a person with a registered passkey, \
              and this person has none (register one: POST /api/v1/person-passkeys/registration)",
         ));
     }
@@ -393,9 +424,9 @@ async fn require_hosted_person_for_payment(
             )
         });
     if !confirmed {
-        return Err(payment_refusal(
-            "granting it needs a passkey assertion with user verification for it, given with \
-             this credential (POST /api/v1/person-passkeys/assertion/options with purpose \
+        return Err(refusal(
+            "it needs a passkey assertion with user verification for it, given with this \
+             credential (POST /api/v1/person-passkeys/assertion/options with purpose \
              payment_capability, then POST /api/v1/person-passkeys/assertion)",
         ));
     }

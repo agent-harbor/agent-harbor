@@ -846,6 +846,12 @@ pub struct ServerConfig {
     /// long-lived ACP host when the agent has an ACP command.
     pub manager_agent_ui_style: ah_domain_types::AgentUiStyle,
 
+    /// How long the Manager's sessions live: `manager.event-forking-ttl`,
+    /// `manager.max-tokens-in-fork`, `manager.busy-fork-policy` and
+    /// `conversation-stickiness-secs` (`specs/Manager-Agent.md` FM-AREQ25,
+    /// FM-AREQ27). The default is one fresh fork per event.
+    pub manager_event_forks: crate::manager_event_forks::EventForkSettings,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1612,6 +1618,7 @@ impl Default for ServerConfig {
             manager_account: None,
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),
+            manager_event_forks: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -2129,10 +2136,23 @@ pub async fn resolve_session_org_context(
     org_id: &str,
     workspace_root: Option<&std::path::Path>,
 ) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
+    resolve_org_context_in_workspace(db, org_id, workspace_root, None).await
+}
+
+/// [`resolve_session_org_context`] with the DB workspace layer of catalog
+/// workspace `workspace_uid` (`ws_<ULID>`) merged too: the org configuration
+/// of that workspace, which decides who holds `org.change` for its capability
+/// policy (APR-AREQ11). `None` resolves the tenant's own configuration.
+pub async fn resolve_org_context_in_workspace(
+    db: &Database,
+    org_id: &str,
+    workspace_root: Option<&std::path::Path>,
+    workspace_uid: Option<&str>,
+) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
     let selectors = DbLayerSelectors {
         org_id,
         team_key: None,
-        workspace_key: None,
+        workspace_key: workspace_uid,
         repo_key: None,
     };
     let paths = config_core::paths::discover_paths(workspace_root);

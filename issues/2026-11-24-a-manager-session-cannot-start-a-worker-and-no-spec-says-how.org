@@ -1,0 +1,39 @@
+#+TITLE: A Manager session has no working way to start a worker session, and no spec says which one it should have
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor @ manager-act (origin/agents)
+  :area: `crates/ah-rest-server/src/data_auth.rs` (`session_listener_gate`, `is_session_manager_route`), `crates/ah-rest-server/src/manager_fresh_spawn.rs`, `crates/ah-cli/src/task.rs`
+  :END:
+
+* Observed
+
+  The Manager's prompts (`ah-lib/agents/Manager-Agent.md`, `manager/Conversation-Kickoff.md`)
+  never say how to start a worker. Reading the code, none of the candidate commands works
+  from inside a Manager-spawned session:
+
+  - The spawned session (a `runtime: local`, repo-less task, `manager_fresh_spawn.rs`) is
+    given `AH_SESSION_TOKEN` and `AH_DAEMON_SESSION_URL` (`SessionCapabilities`), and no
+    `AH_SDK_TOKEN` / `AH_SDK_BASE_URL`. `specs/Manager-Agent.md` (end of § Communication
+    Channels) says a Manager session is launched with the SDK pair only.
+  - The session listener admits an `AhSessionToken` only on data endpoints, the two chat
+    tools, the browser routes and `is_session_manager_route` (conversations and AREQ
+    reads). `POST /api/v1/tasks` and `POST /api/v1/sessions` get 403 ("a session capability
+    token is accepted only on data endpoints"; `data_endpoint_auth.rs` pins that
+    `GET /api/v1/sessions` is refused the same way).
+  - `ah task create` reads neither `AH_DAEMON_SESSION_URL` nor `AH_SESSION_TOKEN`: its
+    server comes from `--remote-server` / `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`, so with
+    only the session env it does not reach any server.
+  - The SDK route `POST /api/v1/tasks/{id}/sub-sessions` would need `AH_SDK_TOKEN`, and
+    places the sub-session in the Manager task's own (repo-less, fixed) workspace or a
+    linked worktree of the task's repository, so it cannot start a worker in another repo.
+
+* Expected
+
+  The spec should say which of these the Manager uses to start a worker (a new
+  session-listener route and CLI command, an SDK token for Manager sessions plus a repo
+  for the sub-session, or something else), including the SDS5 owner's sign-off for any
+  session-token route that creates work. The prompts can then document it and a test
+  can assert the documented command works with only the spawn env.

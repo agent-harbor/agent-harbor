@@ -22,9 +22,10 @@
   #+end_example
 
   Ten fresh-home =exec --output-format stream-json= runs gave
-  =134 134 0 0 0 134 0 0 0 0=. An aborted =exec= run prints nothing on stdout
-  and sends no model request; =mcode acp= aborted after completing a prompt,
-  at exit. A data dir that has seen several aborts is "quarantined"
+  =134 134 0 0 0 134 0 0 0 0=. Most aborted =exec= runs print nothing on
+  stdout and send no model request; one (2026-11-24 20:54 UTC, under heavy host
+  load) aborted after printing =exec.started=, =session.started= and
+  =turn.started=. =mcode acp= aborted after completing a prompt, at exit. A data dir that has seen several aborts is "quarantined"
   (=Startup recovery skipped: startup execution is quarantined= in
   =v2/observability/logs/=) and then aborted in every run.
 
@@ -40,9 +41,9 @@
 * Impact on Agent Harbor
 
   - =test_minimax_code_real_binary_exec_turn_in_synthetic_home= retries a run
-    that shows exactly this signature (SIGABRT, empty stdout, the assertion
-    on stderr) in a fresh home, at most three attempts; any other failure
-    fails the test at once.
+    that shows exactly this signature (SIGABRT, the assertion on stderr, and
+    no =exec.completed= on stdout) in a fresh home, at most three attempts;
+    any other failure fails the test at once.
   - Session automation (M7, M11) must treat a SIGABRT at exit after a
     completed ACP prompt as this defect, not as an agent failure.
 
