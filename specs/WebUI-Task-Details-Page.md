@@ -542,7 +542,7 @@ height and the hit area below are kept.
     divider that read "Fork starts here" is replaced by the Instructions
     Card itself, and the composer's label shows only while the card is
     stuck to an edge of the feed.
-  - **Dismissing.** The label's × (named "Cancel the fork") and Esc in the
+  - **Dismissing.** The card's × (named "Cancel the fork"; inline, or in the stuck label) and Esc in the
     composer's field cancel the pending fork (a completion popup takes Esc
     first, the cancelled Esc does not also leave the page, and outside a
     fork Esc is the page's as before). Dismissing ends the dimming in the
@@ -591,7 +591,10 @@ height and the hit area below are kept.
     back inline as the fork point scrolls into view. Stuck, it floats over
     the rows with the popup shadow; Jump to latest is lifted above it.
   - **The label only while stuck.** Inline, the place says where the fork
-    starts, so the card shows no label. Stuck, its header strip reads
+    starts, so the card shows no label, only the same × ("Cancel the
+    fork") alone at its top right, since the operator asked that "Both
+    indicators should have a button that can be used to dismiss the
+    potential fork". Stuck, its header strip reads
     **Fork Instructions · from 10:42 ↑** (the time of the event the fork
     follows; ↑ stuck to the top, the point above; ↓ stuck to the bottom):
     an elevated fill across the card's top, the fork icon tinted, no

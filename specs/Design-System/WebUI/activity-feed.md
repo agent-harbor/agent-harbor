@@ -360,10 +360,10 @@ Requirements per kind (all styles):
   instructions composer would fall off the screen, it sticks to either the
   top or the bottom of the screen depending in which direction the fork
   point is"; FST-B-57 in [activity-feed-gui.md](activity-feed-gui.md);
-  TDP-AREQ7). Inline it has no label; stuck to the top or bottom edge its
+  TDP-AREQ7). Inline it has no label, only its × at the top right; stuck to the top or bottom edge its
   header strip reads "Fork Instructions · from HH:MM ↑/↓" (CARD-36 in
-  [instruction-card.md](instruction-card.md)). Dismissing it (the strip's
-  ×, or Esc in the composer) restores every row and returns the card to
+  [instruction-card.md](instruction-card.md)). Dismissing it (the card's ×,
+  inline or in the strip, or Esc in the composer) restores every row and returns the card to
   the bottom.
 - **FEED-41 Manager conversation turns** (`home-conversation-turn--*`) use
   the same author marks, colours and row grammar as the task feed; a

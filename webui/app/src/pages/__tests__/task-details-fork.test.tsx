@@ -253,6 +253,23 @@ describe('the inline fork composer (TDP-AREQ7)', () => {
     expect(branch).not.toHaveBeenCalled();
   });
 
+  it("the inline card's × cancels the fork: the card returns to the bottom with its draft and focus", async () => {
+    await pageWithFeed();
+    await forkAt(points()[0]!);
+    await expectForkInline();
+    const field = input();
+    fireEvent.input(field, { target: { value: 'half a thought' } });
+    const dismiss = screen.getByTestId('fork-inline-dismiss');
+    expect(dismiss.getAttribute('aria-label')).toBe('Cancel the fork');
+    expect(slots()[0]!.contains(dismiss)).toBe(true);
+    dismiss.focus();
+    fireEvent.click(dismiss);
+    await waitFor(() => expectNormal());
+    expect(input()).toBe(field);
+    expect(field.value).toBe('half a thought');
+    expect(document.activeElement).toBe(field);
+  });
+
   it('Esc in the composer cancels the fork and does not leave the page', async () => {
     const { history } = await pageWithFeed();
     await forkAt(points()[0]!);
