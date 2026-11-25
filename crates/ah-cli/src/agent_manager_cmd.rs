@@ -792,6 +792,12 @@ pub enum ConversationCommands {
         #[arg(long, value_enum)]
         state: Option<StateFilter>,
     },
+    /// The conversation the calling Manager session is serving, if any
+    /// (its `currentSessionId`, FM-AREQ27)
+    Current {
+        #[command(flatten)]
+        rest: RestTargetArgs,
+    },
     /// A conversation's turns, oldest first (FM-AREQ47)
     History {
         #[command(flatten)]
@@ -814,6 +820,16 @@ fn message_text(message: Option<String>, file: Option<PathBuf>) -> Result<String
         }
         (None, None) => bail!("give --message or --message-file"),
     }
+}
+
+/// The conversation whose current session (the one that answered its
+/// latest Manager turn, and gets its next message while it is live) is
+/// `session`.
+fn current_conversation<'a>(
+    list: &'a ConversationListResponse,
+    session: &str,
+) -> Option<&'a ConversationSummary> {
+    list.items.iter().find(|c| c.current_session_id.as_deref() == Some(session))
 }
 
 fn summary_line(summary: &ConversationSummary) -> String {
@@ -959,6 +975,24 @@ pub async fn run_conversation(
             }
             Ok(())
         }
+        ConversationCommands::Current { rest } => {
+            let session =
+                std::env::var(SESSION_ID_ENV).ok().filter(|v| !v.trim().is_empty()).ok_or_else(
+                    || anyhow!("{SESSION_ID_ENV} is not set: only a session serves a conversation"),
+                )?;
+            let list: ConversationListResponse = Daemon::connect(&rest, config)
+                .await?
+                .get_json(&format!("{BASE}?state=all"))
+                .await?;
+            let current = current_conversation(&list, &session);
+            if json {
+                return print_json(&current);
+            }
+            match current {
+                Some(item) => write_stdout_line(summary_line(item)),
+                None => write_stdout_line(format!("session {session} serves no conversation")),
+            }
+        }
         ConversationCommands::History {
             rest,
             conversation,
@@ -990,5 +1024,36 @@ pub async fn run_conversation(
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(id: &str, current: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "title": id, "origin": "operator", "originReason": null,
+            "splitFrom": null, "state": "active",
+            "createdAt": "2026-11-25T09:00:00Z", "lastActivityAt": "2026-11-25T09:00:00Z",
+            "settledAt": null, "settleNote": null, "hidesAt": null, "unread": false,
+            "turnCount": 2, "lastTurn": null,
+            "waiting": { "proposedAreqs": 0, "feedbackRequests": 0 },
+            "summary": null, "currentSessionId": current
+        })
+    }
+
+    #[test]
+    fn the_current_conversation_is_the_one_the_session_answered_last() {
+        let list: ConversationListResponse = serde_json::from_value(serde_json::json!({
+            "items": [summary("conv_a", Some("ses_1")), summary("conv_b", Some("ses_2")), summary("conv_c", None)],
+            "hideSettledAfterSecs": 259200
+        }))
+        .unwrap();
+        assert_eq!(
+            current_conversation(&list, "ses_2").map(|c| c.id.as_str()),
+            Some("conv_b")
+        );
+        assert!(current_conversation(&list, "ses_9").is_none());
     }
 }
