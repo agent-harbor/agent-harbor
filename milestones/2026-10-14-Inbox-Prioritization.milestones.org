@@ -1544,7 +1544,7 @@
 *** Verification
     - test_name: test_list_detail_and_inbox_agree_on_every_wait_fixture
       file: crates/ah-rest-server/src/inbox_tests.rs
-      description: The list, the detail and the inbox give the same awaiting_input, state, kind and item id on every fixture: a store-only park and release, a recording-only park, a row status that differs from the recording's, and a fold-version bump while the backfill refolds.
+      description: The list, the detail and the inbox give the same awaiting_input, awaiting_input_source, state, kind and item id on every fixture: a store-only park and release, a login wait, a recording-only park, a row status that differs from the recording's, and a fold-version bump while the backfill refolds.
       status: passing 2026-11-18
       falsifying_mutation: Letting the list re-apply its recording-reconciled status to the row makes the status-mismatch fixture disagree with the inbox.
     - test_name: test_restart_reads_rows_with_zero_replay_for_5k_sessions
@@ -1564,6 +1564,26 @@
       file: crates/ah-local-db/src/session_wait_state.rs
       description: An append whose row write fails stores neither the event nor the row.
       status: passing 2026-11-18
+    - test_name: test_list_and_detail_agree_on_a_login_waits_source
+      file: crates/ah-rest-server/src/inbox_tests.rs
+      description: A login wait recorded by the store shows the login's request as awaiting_input_source on both the list and the detail (third review, gap 1; issues/2026-11-20-four-gaps-in-the-persisted-wait-state-reads-found-by-the-third-m16-review.org).
+      status: passing 2026-11-24
+      falsifying_mutation: Copying awaiting_input_source from the row's request_id instead of its wait_source leaves the list without the source. (The test failed on 165534f6fa, before the fix.)
+    - test_name: test_text_naming_the_delivery_field_is_no_delivery
+      file: crates/ah-rest-server/src/recording_summaries.rs
+      description: A user input whose text names the delivery journal's reserved field releases a legacy park and leaves the row complete (gap 2).
+      status: passing 2026-11-24
+      falsifying_mutation: Recognising a delivery by the field's name anywhere in the payload again skips the input. (The test failed on 165534f6fa, before the fix.)
+    - test_name: test_restart_with_status_drift_answers_in_100ms_for_5k_sessions
+      file: crates/ah-rest-server/src/inbox_tests.rs
+      description: After a restart that interrupted a tenth of 5k sessions outside the store, the first inbox read answers in under 100 ms with every waiting session projected interrupted, reading the drifted rows re-projected in memory, and the rows are caught up in the background (gap 3).
+      status: passing 2026-11-24 (first read 39.5 ms on arch at load 4.6, one thread; misses at load 200-300 on high-mem-server, as the existing 5k restart test does)
+      falsifying_mutation: Catching up every drifted row before the read, one transaction each, takes seconds. (The test failed on 165534f6fa, before the fix.)
+    - test_name: test_a_delivered_answer_leaves_the_inbox_without_the_backfill
+      file: crates/ah-rest-server/tests/wait_state_ingest.rs
+      description: An answer delivered through the journal leaves the inbox once the maintainer folds its recording, with the backfill stopped (gap 4).
+      status: passing 2026-11-24
+      falsifying_mutation: Leaving the delivered session's partial row to the backfill keeps the question an item. (The test failed on 165534f6fa, before the fix.)
 
 *** Modules to Study & Entry Points
     - crates/ah-rest-server/src/inbox.rs (WaitFold, ranked_inbox), crates/ah-rest-server/src/handlers/sessions.rs (the list and detail projections), crates/ah-rest-server/src/recording_summaries.rs.

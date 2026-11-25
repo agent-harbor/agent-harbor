@@ -1490,6 +1490,18 @@ fn delivery_event_payload(
     Ok(serde_json::to_vec(&value)?)
 }
 
+/// Whether `payload` is a delivery's record: a JSON object whose top-level
+/// keys hold the journal's reserved fields ([`delivery_event_identity`]).
+/// The byte scan only skips the parse for the records that cannot be one; a
+/// record whose text merely names a field (a user's message quoting it) is no
+/// delivery (third review of milestone M16, gap 2).
+fn is_delivery_record(payload: &[u8]) -> bool {
+    payload
+        .windows(DELIVERY_OPERATION_ID_FIELD.len())
+        .any(|window| window == DELIVERY_OPERATION_ID_FIELD.as_bytes())
+        && delivery_event_identity(payload).is_some()
+}
+
 fn delivery_event_identity(payload: &[u8]) -> Option<(String, u64)> {
     let value = serde_json::from_slice::<serde_json::Value>(payload).ok()?;
     let object = value.as_object()?;
@@ -2246,9 +2258,7 @@ pub fn visit_block_summary_and_wait_events(
         // A delivery's record carries the journal's reserved fields
         // ([`delivery_event_payload`]): its place in the file is where the
         // journal projected it, not where the session's order puts it.
-        let delivered = payload
-            .windows(DELIVERY_OPERATION_ID_FIELD.len())
-            .any(|window| window == DELIVERY_OPERATION_ID_FIELD.as_bytes());
+        let delivered = is_delivery_record(&payload);
         match serde_json::from_slice::<SessionEvent>(&payload) {
             Ok(event) => visit(ordinal, event, summary, delivered),
             Err(e) => {
