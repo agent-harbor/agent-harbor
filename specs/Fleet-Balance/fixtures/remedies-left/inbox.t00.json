@@ -6,7 +6,7 @@
       "session": {
         "id": "sim-0038",
         "title": "Tidy the release notes",
-        "host": "build-03",
+        "host": "gpu-01",
         "agent": "claude",
         "status": "running"
       },
@@ -40,7 +40,7 @@
       "session": {
         "id": "sim-0013",
         "title": "Profile the slow dashboard query",
-        "host": "build-03",
+        "host": "gpu-01",
         "agent": "claude",
         "status": "running"
       },
@@ -57,7 +57,7 @@
       "session": {
         "id": "sim-0037",
         "title": "Profile the slow dashboard query",
-        "host": "build-01",
+        "host": "build-02",
         "agent": "claude",
         "status": "running"
       },
@@ -108,7 +108,7 @@
       "session": {
         "id": "sim-0023",
         "title": "Split the settings page",
-        "host": "rent-01",
+        "host": "build-01",
         "agent": "claude",
         "status": "running"
       },
@@ -125,7 +125,7 @@
       "session": {
         "id": "sim-0046",
         "title": "Tidy the release notes",
-        "host": "build-03",
+        "host": "gpu-01",
         "agent": "claude",
         "status": "running"
       },
@@ -142,7 +142,7 @@
       "session": {
         "id": "sim-0036",
         "title": "Write the migration for accounts",
-        "host": "gpu-01",
+        "host": "build-01",
         "agent": "claude",
         "status": "running"
       },
@@ -158,7 +158,7 @@
       "session": {
         "id": "sim-0032",
         "title": "Fix the flaky sync test",
-        "host": "build-01",
+        "host": "build-02",
         "agent": "claude",
         "status": "running"
       },
@@ -175,7 +175,7 @@
       "session": {
         "id": "sim-0028",
         "title": "Write the migration for accounts",
-        "host": "gpu-01",
+        "host": "build-01",
         "agent": "claude",
         "status": "running"
       },

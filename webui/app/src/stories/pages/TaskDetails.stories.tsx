@@ -398,7 +398,8 @@ const stickTo = async (canvasElement: HTMLElement, edge: 'top' | 'bottom') => {
  * here was supposed to move the insturction card to the position where the
  * fork starts"): after Fork here the Instructions Card itself stands in the
  * feed at the fork point, the rows past it dimmed, the bottom slot empty.
- * Inline the place says it: no label. Sending starts the fork; Esc cancels.
+ * Inline the place says it: no label, only the × at the card's top right.
+ * Sending starts the fork; the × or Esc cancels.
  */
 export const CardForkMode: Story = {
   render: () => page(defaultTaskDetailsFixture()),
@@ -407,6 +408,7 @@ export const CardForkMode: Story = {
     slot.scrollIntoView({ block: 'center' });
     await waitFor(() => expect(slot.getAttribute('data-edge')).toBe('inline'));
     await expect(canvas.queryByTestId('fork-indicator')).toBeNull();
+    await expect(canvas.getByTestId('fork-inline-dismiss')).toHaveAccessibleName('Cancel the fork');
   },
 };
 

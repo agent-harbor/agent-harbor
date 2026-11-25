@@ -8,8 +8,10 @@
  */
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
-import { Show } from 'solid-js';
+import { Show, createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
 
 import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../../sidebar/WorkspaceSidebar';
@@ -188,12 +190,13 @@ describe('the dialog', () => {
     );
     expect(within(dialog).getByTestId('fleet-factor-backlog').textContent).toContain('Ready work');
     expect(within(dialog).getByTestId('fleet-perishable').textContent).toContain(
-      'session-hours of team-pool-b quota reset unused in 21 h',
+      "team-pool-b's quota resets in 21h, 32 session-hours unused",
     );
     fireEvent.click(within(dialog).getByTestId('fleet-node-changes'));
     await within(dialog).findByTestId('fleet-changes');
     expect(within(dialog).getByTestId('fleet-dialog-header').textContent).toMatch(
-      /active on 5 machines/,
+      // One source with the CPU tile: 5 of its 6 machines are online.
+      /working on 5 of 6 machines/,
     );
   });
 
@@ -226,7 +229,7 @@ describe('the dialog', () => {
     expect(summary.textContent).toContain('the last 7 days');
     await waitFor(() =>
       expect(screen.getByTestId('fleet-summary-without-you').textContent).toMatch(
-        /Resolved without you\d+ \(\d+%\)/,
+        /Resolved without you[\d.]+k?\d+% of answers/,
       ),
     );
     expect(screen.queryByTestId('fleet-operator-activity')).toBeNull();
@@ -300,9 +303,10 @@ describe('the dialog', () => {
     fireEvent.click(await screen.findByTestId('fleet-node-capacity'));
     fireEvent.click(await screen.findByTestId('fleet-factor-compute'));
     await screen.findByTestId('fleet-chart-compute-supply');
-    expect(screen.getByTestId('fleet-cpu-multiples').querySelectorAll('li')).toHaveLength(5);
+    // The machines of the CPU read, every one of them (rent-01 included).
+    expect(screen.getByTestId('fleet-cpu-multiples').querySelectorAll('li')).toHaveLength(6);
     expect(screen.getByTestId('fleet-plot-compute-loss-figure').textContent).toMatch(
-      /session-hours lost$/,
+      /session-hours unused$/,
     );
     fireEvent.click(screen.getByTestId('fleet-range-7d'));
     expect(screen.getByTestId('fleet-range-7d').getAttribute('aria-checked')).toBe('true');
@@ -316,7 +320,7 @@ describe('the dialog', () => {
     fireEvent.click(strip());
     const dialog = await screen.findByTestId('fleet-dialog');
     expect(within(dialog).getByTestId('fleet-balance-unavailable').textContent).toMatch(
-      /^The current bottleneck is not measured yet\. .*GET \/api\/v1\/fleet\/balance/,
+      /^The current bottleneck is not measured: the server does not measure the four capacities yet\.$/,
     );
     // The capacities show what each reports today.
     fireEvent.click(within(dialog).getByTestId('fleet-node-capacity'));
@@ -339,6 +343,93 @@ describe('the dialog', () => {
     expect(screen.getByTestId('fleet-machine-multiples')).toBeTruthy();
   });
 
+  it('handles Escape at the dialog level: the deepest node first, the dialog when nothing is open', async () => {
+    const { vm, strip } = mount('onTarget');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    fireEvent.click(strip());
+    await screen.findByTestId('fleet-dialog');
+    // A deep link: the focus is not inside any area.
+    vm.openPath(['commits', 'repo:agent-harbor']);
+    await screen.findByTestId('fleet-repo-agent-harbor-languages');
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(screen.getByTestId('fleet-dialog').dataset['path']).toBe('commits');
+    // The area's × closes it and gives the focus to its button; Escape then closes the dialog.
+    fireEvent.click(screen.getByTestId('fleet-area-close-commits'));
+    expect(screen.getByTestId('fleet-dialog').dataset['path']).toBe('');
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId('fleet-node-commits')),
+    );
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(screen.queryByTestId('fleet-dialog')).toBeNull();
+  });
+
+  it('leaves Escape to a modal opened on top of the dialog, the focus on the body too', async () => {
+    const [above, setAbove] = createSignal(false);
+    let vm!: FleetPulseVM;
+    render(() => {
+      vm = createFleetPulseVM(createStandInFleetPulseServices({ scenario: 'onTarget' }));
+      return (
+        <div>
+          <FleetPulseStrip vm={vm} />
+          <Show when={vm.isOpen()}>
+            <FleetDialog vm={vm} />
+          </Show>
+          <Show when={above()}>
+            <Modal title="Above" onClose={() => setAbove(false)} testId="modal-above">
+              <button type="button">Inside</button>
+            </Modal>
+          </Show>
+        </div>
+      );
+    });
+    const strip = () => screen.getByTestId('fleet-pulse-strip');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    fireEvent.click(strip());
+    await screen.findByTestId('fleet-dialog');
+    fireEvent.click(screen.getByTestId('fleet-node-capacity'));
+    setAbove(true);
+    await screen.findByTestId('modal-above');
+    // The focus left on the body (WebKit after a click on plain text).
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    // The key was the modal's: it closed, and the fleet dialog's open node stays open.
+    await waitFor(() => expect(screen.queryByTestId('modal-above')).toBeNull());
+    expect(screen.getByTestId('fleet-node-capacity').getAttribute('aria-expanded')).toBe('true');
+    // The fleet dialog on top again: Escape closes its deepest node.
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-node-capacity').getAttribute('aria-expanded')).toBe('false'),
+    );
+  });
+
+  it('shows open nodes as open, and the root rows as one surface with a live summary', async () => {
+    const { strip } = mount('onTarget');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    fireEvent.click(strip());
+    await screen.findByTestId('fleet-dialog');
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-root-summary-capacity').textContent).toMatch(
+        // What is going to waste, never the verdict again.
+        /^team-pool-b's quota resets in 21h, 32 session-hours unused$/,
+      ),
+    );
+    expect(screen.getByTestId('fleet-root-summary-changes').textContent).not.toBe('');
+    // Every node shows a chevron that turns when it opens.
+    const commits = screen.getByTestId('fleet-node-commits');
+    expect(commits.querySelector('[data-chevron]')?.getAttribute('data-chevron')).toBe('closed');
+    fireEvent.click(screen.getByTestId('fleet-node-capacity'));
+    const row = screen.getByTestId('fleet-node-capacity');
+    expect(row.getAttribute('aria-expanded')).toBe('true');
+    expect(row.querySelector('[data-chevron]')?.getAttribute('data-chevron')).toBe('open');
+    // The row is the area's header: no second title, no second ×.
+    expect(screen.queryByTestId('fleet-area-close-capacity')).toBeNull();
+    fireEvent.click(screen.getByTestId('fleet-factor-compute'));
+    const factor = screen.getByTestId('fleet-factor-compute');
+    expect(factor.getAttribute('aria-expanded')).toBe('true');
+    expect(factor.className).toContain('bg-surface-hover');
+    // A remedy goes somewhere: an arrow, not a node's chevron.
+    expect(screen.getAllByTestId('fleet-remedy')[0]!.querySelector('[data-chevron]')).toBeNull();
+  });
+
   it('opens with the clicked tile in focus: its indicator in detail', async () => {
     const { strip } = mount('onTarget');
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
@@ -348,9 +439,13 @@ describe('the dialog', () => {
     fireEvent.click(tile('cpu'));
     const cpu = await screen.findByTestId('fleet-indicator-cpu');
     expect(cpu.hasAttribute('data-focused')).toBe(true);
+    expect(cpu.dataset['state']).toBe('came-from');
     expect(screen.getByTestId('fleet-indicator-sessions').hasAttribute('data-focused')).toBe(false);
-    // A capacity row still opens its drill-down.
+    // Its Details takes the focus, so Enter opens it.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('fleet-node-cpu')));
+    // A capacity row still opens its drill-down; "came from" clears when another node opens.
     fireEvent.click(screen.getByTestId('fleet-node-capacity'));
+    expect(cpu.hasAttribute('data-focused')).toBe(false);
     fireEvent.click(screen.getByTestId('fleet-factor-compute'));
     await screen.findByTestId('fleet-chart-compute-supply');
     fireEvent.click(screen.getByTestId('fleet-area-close-factor:compute'));
@@ -417,9 +512,15 @@ describe('the bottleneck', () => {
 });
 
 describe('the end state', () => {
-  function mountSim(scenario: SimScenario) {
+  function mountSim(scenario: SimScenario, idleRented?: boolean) {
     render(() => {
-      const vm = createFleetPulseVM(createSimFleetPulseServices({ scenario, seed: 11 }));
+      const vm = createFleetPulseVM(
+        createSimFleetPulseServices({
+          scenario,
+          seed: 11,
+          ...(idleRented ? { idleRented } : {}),
+        }),
+      );
       vm.open();
       return <FleetDialog vm={vm} />;
     });
@@ -440,6 +541,12 @@ describe('the end state', () => {
     expect(rows[0]!.textContent).toMatch(/^Use the hours you're away by asking the manager/);
     expect(rows[0]!.className).toContain('bg-brand-primary/15');
     expect(rows.some(r => /by answering/.test(r.textContent ?? ''))).toBe(false);
+    // The release remedy is never what's left: it has its own "Going to waste" line.
+    const left = screen.getByTestId('fleet-remedies').querySelectorAll('[data-kind="release"]');
+    expect(left).toHaveLength(0);
+    expect(
+      screen.getByTestId('fleet-remedies-waste').querySelector('[data-kind="release"]'),
+    ).toBeTruthy();
   });
 
   it('reassures near the practical limit, with nothing to do', async () => {
@@ -459,13 +566,41 @@ describe('the end state', () => {
       'Nothing to do: this is a healthy load.',
     );
     expect(screen.queryAllByTestId('fleet-remedy')).toHaveLength(0);
+    expect(screen.getByTestId('fleet-remedies-none-check')).toBeTruthy();
+  });
+
+  it('keeps the release remedy on its own "Going to waste" line near the practical limit', async () => {
+    mountSim('limit', true);
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-balance').getAttribute('data-state')).toBe(
+        'near-practical-limit',
+      ),
+    );
+    expect(screen.getByTestId('fleet-remedies-none').textContent).toBe(
+      'Nothing to do: this is a healthy load.',
+    );
+    const waste = await screen.findByTestId('fleet-remedies-waste');
+    expect(waste.textContent).toMatch(/^Going to waste/);
+    expect(waste.textContent).toMatch(/Stop paying for idle capacity by stopping rent-01/);
+  });
+
+  it('agrees with the verdict in the root rows, without repeating it', async () => {
+    mountSim('capped');
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-root-summary-changes').textContent).toMatch(
+        /^Bottleneck: inference /,
+      ),
+    );
+    expect(screen.getByTestId('fleet-root-summary-capacity').textContent).not.toMatch(
+      /bind|bottleneck/i,
+    );
   });
 
   it("names a capped inference as the workspace's limit and offers no subscription", async () => {
     mountSim('capped');
     await waitFor(() =>
       expect(screen.getByTestId('fleet-headline').textContent).toMatch(
-        /^The current bottleneck is inference, at the workspace's limit/,
+        /^The current bottleneck is inference: .* could without it\. Inference is at the workspace's limit\.$/,
       ),
     );
     const rows = screen.getAllByTestId('fleet-remedy').map(r => r.textContent ?? '');

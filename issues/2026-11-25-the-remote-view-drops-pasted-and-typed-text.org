@@ -1,0 +1,100 @@
+#+TITLE: The handoff remote view drops pasted text, and typing reaches the page without key events
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-25
+  :observed_in: the operator's sign-in to a hosting console through the remote (fallback) view of =ah browser real-sites sign-in= on a Mac (AQ6), 2026-11-25
+  :area: =electron-app/src/main/browser-automation/remote-view.ts= (=controlPageHtml=, =RemoteViewServer.handleInput=)
+  :related: [[file:../specs/Browser-Automation/README.md][Browser-Automation/README.md]] (the remote view paragraph); [[file:../milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org][AQ6]]
+  :END:
+
+* Observed
+
+  During a sign-in handoff the operator opened the remote view (the
+  loopback control page with a =<canvas>= showing the live page), clicked
+  into the console's password field and:
+
+  1. could not paste a long password: Cmd+V put nothing into the field;
+  2. could not have a password manager fill it;
+  3. typing it by hand did not work either.
+
+* Expected
+
+  The remote view paragraph of
+  [[file:../specs/Browser-Automation/README.md][Browser-Automation/README.md]] says "clicks, keys and pasted text go back
+  through =Input.dispatchMouseEvent=, =Input.dispatchKeyEvent= and
+  =Input.insertText=": a paste in the view must reach the focused field.
+
+* Cause
+
+  Measured with the real control page in a real Chromium, relaying its
+  =Input.*= commands to a real page holding a fixture sign-in form
+  (=electron-app/src/main/__tests__/remote-view-input.test.ts=), against
+  the code before the fix:
+
+  1. *Paste never happened.* The canvas's =keydown= handler sent every
+     key that was not a plain character as a =key= message and called
+     =preventDefault()= on it. Cmd+V (Ctrl+V) is such a key, and
+     cancelling its key down cancels the browser's paste command, so the
+     =paste= event the page listened for never fired. Instead the page
+     under handoff received =rawKeyDown= of =Meta= and of a bare =V=
+     (modifiers were never sent), which types nothing. The field stayed
+     empty: the measured value after the paste was =""= both for a field
+     in the page and for one in a cross-site iframe.
+  2. *Typing reached the field only as inserted text.* A typed character
+     went to the page as =Input.insertText=, so the field's value was
+     right, but the page saw no keydown, keypress or keyup for it (the
+     fixture counted zero key downs for 48 typed characters). A sign-in
+     form that reacts to keys (a button enabled on keyup, key-driven
+     validation) does not see such typing at all.
+  3. *Option and AltGr characters were dropped.* Any key with =altKey=
+     (or =ctrlKey=) went the key path with no text, so a symbol a keyboard
+     layout composes with Option (macOS) or AltGr (Ctrl+Alt elsewhere),
+     as many layouts type =@=, =[= or =|=, never reached the field.
+  4. Keys that type nothing (Tab, Backspace, a shortcut) were sent
+     without their modifiers, so Shift+Tab arrived as Tab.
+
+  Which of 2 and 3 made the operator's hand typing fail on the console
+  is not measured (no real site is driven by tests); both are defects of
+  the view and both are fixed. A field in a cross-site iframe made no
+  difference: =Input.insertText= and key events reached it in both
+  layouts.
+
+  A password manager cannot fill the view at all: the page is a picture
+  on a =<canvas>=, with no form field for it to recognise. That is
+  inherent; copying the password from the manager and pasting it is the
+  supported route, and it is what item 1 broke.
+
+* Fix
+
+  =electron-app/src/main/browser-automation/remote-view.ts=:
+
+  - The control page leaves the paste shortcut (Cmd/Ctrl+V, Shift+Insert)
+    to the viewer's browser, without cancelling it or forwarding it, and
+    listens for =paste= on the whole document. The clipboard's text is
+    sent whole, in pieces of at most 2048 code points (the server takes
+    4096 UTF-16 units per message), instead of being cut at 4096.
+  - A key that types one character (Option and AltGr included; Cmd and a
+    plain Ctrl make a shortcut) is sent as a =text= message naming its
+    key, and the host replays it as =Input.dispatchKeyEvent= key down with
+    =text=, then key up, so the page sees real key events. Pasted text,
+    which names no key, still goes through =Input.insertText=.
+  - Other keys carry CDP's modifier bits (and Electron's modifier list on
+    the fallback path).
+  - The host relays input one message at a time in arrival order, since a
+    typed character is now two commands.
+
+  Tests: =remote-view-input.test.ts= pastes a 160-character dummy password
+  (every ASCII symbol included) with the real paste shortcut and types a
+  48-character one key by key, plus an Option and an AltGr symbol, into a
+  password field in the page and in a cross-site iframe; it asserts the
+  field's value is exactly the text and that the page saw each typed key
+  go down and no V from the shortcut. With the old key and paste handlers
+  restored (a temporary env-switched mutation) all four cases fail. A
+  fifth case pastes 6000 code points (9000 UTF-16 units, emoji included)
+  and asserts the field's value, that it went in more than one
+  =Input.insertText=, none over 4096 units and none splitting a surrogate
+  pair; with pieces of 4096 code points instead of 2048 it fails.
+  [[file:../specs/Browser-Automation/README.md][Browser-Automation/README.md]] now says how paste and typing reach the
+  page and that autofill cannot reach a canvas view.

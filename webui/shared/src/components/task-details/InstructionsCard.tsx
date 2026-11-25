@@ -286,6 +286,32 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     props.onPromptKeyDown?.(event);
   };
 
+  /**
+   * The fork's dismiss (CARD-36): one 24 px × named "Cancel the fork", in the
+   * stuck or docked label's strip and alone at the inline card's top right.
+   */
+  const cancelForkButton = (testId: string) => (
+    <Show when={props.onCancelFork}>
+      <button
+        type="button"
+        class="inline-flex h-6 w-6 flex-none items-center justify-center rounded-md text-secondary hover:bg-surface-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-brand-primary"
+        aria-label="Cancel the fork"
+        title="Cancel the fork (Esc)"
+        data-testid={testId}
+        onClick={() => props.onCancelFork?.()}
+      >
+        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+          <path
+            d="M3 3l6 6M9 3l-6 6"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+          />
+        </svg>
+      </button>
+    </Show>
+  );
+
   const submitButtonTitle = () => {
     if (props.isProcessing) return 'Stop the agent';
     if (isSending()) return 'Sending…';
@@ -324,11 +350,18 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       {/* The fork label (TDP-AREQ7, CARD-36): the card's header strip while
           it is stuck to an edge of the feed (or docked at the bottom with no
           feed place). Inline at the fork point the place says it, so no
-          label. The strip: an elevated fill across the card's top (no
+          label, only the ×. The strip: an elevated fill across the card's top (no
           coloured edge or bar), "Fork Instructions · from 10:42" with the
           fork icon and, stuck, the arrow towards the fork point; clicking
           it scrolls back there. Its × cancels the fork. In flow, so it never
           covers the row above. */}
+      {/* Inline, no label: only the same ×, at the card's top right, in a
+          row of its own (so it never covers the field). */}
+      <Show when={props.isForkMode && props.forkEdge === 'inline' && props.onCancelFork}>
+        <div class="flex justify-end px-1 pt-1" data-testid="fork-inline-header">
+          {cancelForkButton('fork-inline-dismiss')}
+        </div>
+      </Show>
       <Show when={props.isForkMode && props.forkEdge !== 'inline'}>
         <div
           class="flex min-h-8 items-center gap-1 rounded-t-[inherit] bg-surface-elevated pl-1.5 pr-1 text-xs"
@@ -390,25 +423,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             );
           })()}
           <span class="flex-1" />
-          <Show when={props.onCancelFork}>
-            <button
-              type="button"
-              class="inline-flex h-6 w-6 flex-none items-center justify-center rounded-md text-secondary hover:bg-surface-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-brand-primary"
-              aria-label="Cancel the fork"
-              title="Cancel the fork (Esc)"
-              data-testid="fork-indicator-dismiss"
-              onClick={() => props.onCancelFork?.()}
-            >
-              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-                <path
-                  d="M3 3l6 6M9 3l-6 6"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </button>
-          </Show>
+          {cancelForkButton('fork-indicator-dismiss')}
         </div>
       </Show>
 

@@ -1875,7 +1875,7 @@
    :PROPERTIES:
    :status: in_progress
    :landed: agent-harbor agents: 98d4b98b8e0 (spec); 53377797086 (packages); 22c9ef373ad (installer); 31e45450b6e (Homebrew); 42a78d93591 (name guard); f4a403b132b (AppImage only); 0749064095a (RETIRED); ff3591e68b2 (desktop integration); 8ccf510c582 (Electron libraries, locales, reflink); c8e52f68ce3 (docs)
-   :depends_on: BPP-M2m, BPP-M2n, BPP-M2o, IS-M9
+   :depends_on: BPP-M2m, BPP-M2n, BPP-M2o, IS-M9, BPP-M2q
    :complexity: large
    :requires: linux, macos, docker
    :END:
@@ -2207,7 +2207,8 @@
         an ordinary user's ah to open the root-owned activation store: its
         daemon fails with "Permission denied" on
         /var/lib/agent-harbor/.activation-mutation.lock
-        (issues/2026-11-25-an-ordinary-users-ah-cannot-open-the-root-owned-native-package-activation-store.org)
+        (issues/2026-11-25-an-ordinary-users-ah-cannot-open-the-root-owned-native-package-activation-store.org); it depends on BPP-M2q
+        (operator decision AS5, Zahary Karadjov, 2026-11-25)
     - test_name: installer --variant retirement
       file: tests/install-script-rerun-test, tests/install-script-native-routes-test
       description:
@@ -2272,6 +2273,303 @@
       file: crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs
       description: Every component the packages install has a stance row; the AppArmor profile was the last without one (its mapping already existed; the launcher and icons were already mapped).
       status: passing (2026-11-25, cargo nextest -p ah-cli --test milestone_lint_hot_upgrade_packaging_docs: 6 of 6 with the row; the S1 question recorded the profile as the only component without one before it; not re-run on the tree without the row)
+
+** BPP-M2q: An ordinary user's ah uses the native packages' root-owned activation store
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :requires: linux, docker
+   :next_steps: The failing tests and the implementation are prepared on the feature branch bpp-m2q-activation-store-impl, not registered for landing. The crate change lands on agents only after supervision-mgr agrees to the gate and pin rules (bpp-to-supervision-mgr-2026-11-25-activation-lock.md, Q1 to Q11) and S4 is applied as agreed; mutation.rs and lib.rs go to supervision-mgr for review first.
+   :END:
+
+   Fixes
+   issues/2026-11-25-an-ordinary-users-ah-cannot-open-the-root-owned-native-package-activation-store.org.
+   On every native Linux package (.deb, .rpm, .pkg.tar.zst, .apk) the
+   activation store, =/var/lib/agent-harbor=, is root's, and every entry
+   point of =ah-activation-store=, reads included, takes its gate
+   exclusive on a read-write handle. An ordinary user's =ah= therefore
+   cannot open it at all: =ah daemon serve= exits, managed launches fail
+   before the session-obligation pin, =ah agent record= runs unpinned, and
+   the app's daemon never starts (the open Incus VM item of BPP-M2p). A
+   0.7.0 blocker.
+
+   Operator decisions of 2026-11-25 (Zahary Karadjov,
+   bpp-answers-2026-11-25.md Part 12, on bpp-activation-store-question.md):
+   - AS1: option B2. Each other user's live references, pins and
+     terminal-release fences go in =users/<uid>/= of the store (mode 0700,
+     owned by that uid) under a root-owned =users/= of mode 1733.
+   - AS2: reads take the gate shared on a read-only handle; root's writers
+     wait for it at most 120 s, then fail naming the holders.
+   - AS3: spec texts S1, S2, S3, S3b and S5 as drafted (Spec Changes).
+   - AS4: S4 (Agent-Session-Supervision.md §3) approved, but it lands only
+     once supervision-mgr agrees.
+   - AS5: this milestone; BPP-M2p and REL-M2 depend on it, IVA M3 points
+     to it.
+   - AS6: a user's =ah upgrade apply= on the system store, which hands over
+     its own daemon without republishing =current=, is a Live-Upgrades
+     issue
+     (issues/2026-11-25-a-users-ah-upgrade-apply-cannot-hand-its-daemon-over-on-a-system-activation-store.org).
+     This milestone makes that case fail with a message naming the cause
+     instead of EACCES.
+   - AS7: postinstall pre-creates =users/<uid>/= for existing accounts.
+   - AS8: the Windows per-machine =%ProgramData%= store is an issue
+     (issues/2026-11-25-the-windows-per-machine-activation-store-has-no-scope-for-users-who-cannot-write-it.org).
+
+   *Gate on supervision-mgr.* The gate, the live references and the pins
+   belong to Agent Session Supervision (§3; its M1 =fs_lifetime.rs= and
+   =obligation_lifetime.rs= entries). The questions Q1 to Q11 went to
+   supervision-mgr in bpp-to-supervision-mgr-2026-11-25-activation-lock.md.
+   Until it agrees, the failing tests and the implementation are prepared
+   on a feature branch, and no crate code lands on =agents=.
+
+*** Deliverables
+    Tests first: each Verification entry below is written and fails on
+    origin/agents before the change it covers.
+    - [ ] Reads need only read access: opening an existing store creates
+          nothing; =current_runtime=, =live_references= and
+          =blockers_for_root= take the gate shared on a read-only handle; a
+          non-owner that finds the gate or a directory missing fails naming
+          the store (=crates/ah-activation-store/src/mutation.rs=,
+          =lib.rs=).
+    - [ ] The scope: a process that cannot write the store root records its
+          references, pins and fences in =users/<euid>/= (created on first
+          use, mode 0700) and nowhere else, taking the store gate shared and
+          then its own gate exclusive to add, its own gate only to remove or
+          release; it refuses a =users/<uid>/= that is not a directory owned
+          by its uid, naming the path and =sudo rm -r <path>=, and a store
+          without =users/= naming the package upgrade.
+    - [ ] Cleanup counts every =users/<uid>/live-references/= entry and
+          every process whose =/proc/<pid>/exe= or a mapping is under the
+          version, reads user files as untrusted (no links followed, no
+          blocking open, regular files of bounded size, owner equal to the
+          directory's name), never modifies =users/=, and fails closed on a
+          user directory it cannot read or parse.
+    - [ ] The bounded wait: staging, activation and cleanup wait for the
+          store gate at most 120 s (configurable), then fail naming each
+          holder's PID, user and command (=/proc/locks=, =/proc/<pid>=); a
+          failed activation leaves =current= unchanged.
+    - [ ] AS6: =ah upgrade apply= and =ah daemon activate-installed-version=
+          on a store the user cannot write fail with a message saying the
+          system's current version is published by the package manager, not
+          with EACCES.
+    - [ ] Package scripts: =packaging/nfpm/scripts/postinstall.sh= creates
+          =users/= (1733), makes the gate 0644 and creates =users/<uid>/=
+          (0700, owned by that account) for each account in
+          =UID_MIN..UID_MAX= of =/etc/login.defs= (AS7).
+    - [ ] Callers name the cause instead of EACCES: =daemon/serve.rs= and
+          =daemon/live_runners.rs= work in the caller's scope;
+          =upgrade_cmd.rs::runner_references= also reads the caller's
+          =users/<euid>/live-references/=. =ah-tui/src/record.rs= (refuse to
+          run unpinned when installed-runtime markers are present) only as
+          supervision-mgr answers Q8.
+    - [ ] Spec S4 in Agent-Session-Supervision.md §3, as supervision-mgr
+          agrees (AS4).
+    - [ ] IVA M6's matrix picks up the container test for .apk and pacman.
+
+*** Spec Changes
+    Approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md Part
+    12, AS3), landed with this milestone's plan entry; each is marked
+    "not implemented until BPP-M2q" where it stands:
+    - S1: specs/Packaging.md § Canonical Locations, the Linux native
+      packages row's "Activation store" cell names
+      =/var/lib/agent-harbor/users/<uid>/=.
+    - S2: specs/Packaging.md, the new subsection "Store access by other
+      users" at the end of § Canonical Locations: reads, scope, locks, the
+      package's part and cleanup.
+    - S3: specs/Packaging.md § Linux Hot-Upgrade Requirements, a sentence
+      saying the store is root's and other users record under
+      =users/<uid>/=.
+    - S3b: specs/Packaging.md § Cleanup, Final Uninstall, and Forced
+      Destructive Uninstall, the Linux native packages row's cleanup and
+      forced-uninstall cells.
+    - S5: specs/Daemon-Hot-Upgrades.md § Linux Native Packages, the
+      =users/<uid>/= line in the layout block.
+    Pending supervision-mgr (AS4): S4, specs/Agent-Session-Supervision.md
+    §3, the paragraph on an open obligation's payload.
+
+*** Verification
+    - test_name: l1_a_reader_without_write_access_opens_and_reads_without_changing_the_store
+      file: crates/ah-activation-store/tests/m2q_shared_store_access.rs
+      description: The issue's reproduction. A store with a staged, activated
+        version and a reference, then every directory 0555 and every file
+        0444: open, current_runtime, live_references and blockers_for_root
+        succeed, and a snapshot of the tree (names, modes, contents) is
+        unchanged. Skipped as root, where modes do not bind (test C covers it).
+      fails_first: open fails with EACCES on .activation-mutation.lock.
+      status: pending
+    - test_name: l1_a_shared_reader_holds_off_a_writer_in_another_process
+      file: crates/ah-activation-store/tests/m2q_shared_store_access.rs
+      description: A child process holds the gate shared through a read; an
+        activation in the test process waits until the child releases it,
+        and two readers in separate processes do not wait for each other.
+      fails_first: a reader takes the gate exclusive, so the second reader
+        waits.
+      status: pending
+    - test_name: l1_a_non_owner_finding_no_gate_fails_naming_the_store
+      file: crates/ah-activation-store/tests/m2q_shared_store_access.rs
+      description: A read-only store without .activation-mutation.lock, or
+        without live-references/, is refused with an error that names the
+        store and says to reinstall the package; nothing is created.
+      fails_first: the error is EACCES from creating the file.
+      status: pending
+    - test_name: l2_an_unprivileged_process_records_references_pins_and_fences_under_users_uid
+      file: crates/ah-activation-store/tests/m2q_shared_store_access.rs
+      description: With the store root and its own directories 0555 and
+        users/ writable, a daemon reference, a typed session-obligation pin
+        and its authorized terminal release land in users/<euid>/
+        (live-references/, terminal-releases/, its own gate), users/<euid>/
+        is 0700, nothing is written anywhere else, and the caller's
+        live_references sees its own pin.
+      fails_first: open fails with EACCES.
+      status: pending
+    - test_name: l2_a_users_uid_that_is_not_a_directory_is_refused_naming_the_fix
+      file: crates/ah-activation-store/tests/m2q_shared_store_access.rs
+      description: users/<euid> as a regular file, and as a symlink to a
+        directory the caller owns, is refused; the error names the path and
+        "sudo rm -r <path>". A directory owned by another uid is refused the
+        same way in test C (it needs a second uid).
+      fails_first: open fails with EACCES.
+      status: pending
+    - test_name: l2_a_store_without_users_is_refused_naming_the_package_upgrade
+      file: crates/ah-activation-store/tests/m2q_shared_store_access.rs
+      description: A read-only store made by a pre-0.7 package (no users/)
+        can be read, but a reference write is refused with a message that
+        says to upgrade the package.
+      fails_first: open fails with EACCES.
+      status: pending
+    - test_name: l3_cleanup_refuses_a_version_pinned_only_from_a_user_scope
+      file: crates/ah-activation-store/tests/m2q_shared_store_access.rs
+      description: A version pinned only from users/<euid>/ (written with the
+        root read-only) is refused by cleanup run with write access, which
+        names the reference; after the pin's authorized release, cleanup
+        removes it.
+      fails_first: the pin cannot be written (EACCES); with the reference
+        file placed by hand, cleanup removes the version.
+      status: pending
+    - test_name: l3_cleanup_refuses_a_version_a_running_process_executes
+      file: crates/ah-activation-store/tests/m2q_shared_store_access.rs
+      description: A child process executing a copy of /bin/sleep from inside
+        a non-current version, with no reference at all, blocks cleanup of
+        that version and is named by PID; once it exits, cleanup succeeds.
+        Linux only.
+      fails_first: cleanup removes the version under the running process.
+      status: pending
+    - test_name: l4_cleanup_fails_closed_on_untrusted_user_scope_files
+      file: crates/ah-activation-store/tests/m2q_shared_store_access.rs
+      description: Cleanup refuses, naming the uid, when a user's
+        live-references is a symlink, when a reference is a FIFO (and it
+        returns within seconds rather than hanging), when a reference is
+        larger than the bound, when it is malformed JSON, and when a
+        directory's owner is not the uid it is named after; it modifies
+        nothing under users/ in any case.
+      fails_first: cleanup ignores users/ and removes the version.
+      status: pending
+    - test_name: l5_a_writer_waits_for_the_gate_at_most_its_bound_and_names_the_holder
+      file: crates/ah-activation-store/tests/m2q_shared_store_access.rs
+      description: A holder process keeps the gate shared; activate, with
+        the wait set to 2 s, fails within a few seconds, the error names the
+        holder's PID, user and command, and current is unchanged. The
+        default bound is 120 s.
+      fails_first: activate waits for ever (the test's own deadline fires).
+      status: pending
+    - test_name: as6_a_non_owner_cannot_publish_current_and_is_told_the_package_manager_does
+      file: crates/ah-activation-store/tests/m2q_shared_store_access.rs
+      description: Staging, activation and cleanup in a store the caller
+        cannot write fail with an error saying the store's current version is
+        published by the package manager, not with EACCES.
+      fails_first: the error is EACCES on the gate.
+      status: pending
+    - test_name: hand_over_on_a_store_the_user_cannot_write_names_the_package_manager (AS6)
+      file: crates/ah-cli/src/upgrade_cmd.rs
+      description: ah upgrade apply's daemon hand-over on a read-only store
+        fails with a reason that names the package manager and the
+        Live-Upgrades issue, not "Permission denied".
+      fails_first: the reason is "Permission denied" on the gate.
+      status: pending
+    - test_name: runner_references_include_the_callers_user_scope
+      file: crates/ah-cli/src/upgrade_cmd.rs
+      description: A runner reference in users/<euid>/live-references/ is
+        read by ah upgrade status, as one in live-references/ is.
+      fails_first: only live-references/ is read.
+      status: pending
+    - test_name: postinstall prepares the users' scopes (AS7)
+      file: tests/nfpm_user_scopes_test.py
+      description: The real postinstall.sh with a fake login.defs and passwd:
+        users/ is 1733, the gate 0644, users/<uid>/ is created 0700 for an
+        account in UID_MIN..UID_MAX and not for a system account or one above
+        UID_MAX; an existing users/<uid>/, or a squatted file there, is left
+        as it is and named. Run unprivileged (the account is the developer's
+        own uid); the chown to other uids is checked in test C.
+      fails_first: postinstall creates no users/.
+      status: pending
+    - test_name: C, ordinary users on the installed .deb and .rpm (container)
+      file: tests/native-linux-package-upgrade/run-user-scope-test.sh (just
+        test-native-linux-user-scope deb, and rpm)
+      description: In Docker (ubuntu:24.04 for the .deb, fedora:40 for the
+        .rpm), with real root and real second users. Migration from the real
+        release: root installs the published v0.6.17 agent-harbor-cli and
+        agent-harbor-fs, byte for byte as apt.agent-harbor.com and
+        yum.agent-harbor.com serve them (the repositories the install script
+        configures; their SHA-256 recorded), starts a 0.6.17 root daemon, and
+        switches to the new agent-harbor N: users/ is 1733, the gate 0644,
+        bob (created before) has users/<bob>/ 0700, and root's 0.6.17
+        reference and daemon survive. As alice (created after), ah daemon
+        serve stays up and ah agent record pins, both under users/<alice>/.
+        The pin here is ah agent record's runner reference; the
+        session-obligation pin of a managed launch takes the same scope and
+        is covered by L2. bob cannot list users/ or read alice's scope; a
+        users/<uid> squatted by bob for dave, created afterwards, gives dave
+        the named refusal and is left and named by the next install; alice's
+        flock -s on the gate makes root's activation of N+1 fail within
+        AH_ACTIVATION_GATE_WAIT_SECONDS=5, naming alice, with current
+        unchanged, and repeating the configuration then completes it (erin,
+        created before it, gets users/<erin>/); cleanup of N refuses naming
+        alice's scope, and her ah upgrade apply names the package manager;
+        after alice stops, cleanup removes N. .apk and pacman through IVA
+        M6's matrix.
+      fails_first: alice's ah daemon serve exits with Permission denied.
+      status: pending
+    - test_name: V, the app of an ordinary user starts its daemon (Incus VM)
+      file: tests/nfpm_apparmor_userns_incus_test.py
+      description: BPP-M2p's Ubuntu 24.04 Incus VM; the app started by an
+        ordinary user starts its daemon, and ah browser reaches the
+        automation host. Closes BPP-M2p's open item.
+      fails_first: the daemon fails with Permission denied on the gate.
+      status: pending
+
+*** Implementation Details
+    The design is section 3 (B2) and section 2 of
+    bpp-activation-store-question.md. In short:
+    - =MutationGuard= gets two modes. Exclusive opens the gate read-write
+      (creating it only in a store the caller can write) and polls
+      =File::try_lock= until a deadline, then reads =/proc/locks= for the
+      gate's inode and =/proc/<pid>/{status,cmdline}= to name the holders.
+      Shared opens it read-only and takes =File::lock_shared=.
+    - The scope is decided once at open, by =faccessat(AT_EACCESS, W_OK)= on
+      the store root: owner (today's layout) or user (=users/<euid>/=).
+      Write access, not ownership, so the library tests exercise it with
+      =chmod= and need no second uid or seam.
+    - Cleanup reads =users/*= with =O_NOFOLLOW|O_NONBLOCK=, accepts regular
+      files up to 64 KiB, checks =st_uid= against the name, and adds a
+      =/proc= scan of every process through
+      =collect_process_file_references_under_root=.
+    - Root never opens a user's gate: every addition already holds the store
+      gate shared, so cleanup's exclusive gate excludes it.
+
+*** Key Source Files
+    - crates/ah-activation-store/src/mutation.rs, lib.rs, terminal.rs
+    - crates/ah-cli/src/daemon/serve.rs, daemon/live_runners.rs,
+      daemon/activate.rs, upgrade_cmd.rs
+    - packaging/nfpm/scripts/postinstall.sh
+    - tests/native-linux-package-upgrade/ (the container harness)
+
+*** Outstanding Tasks
+    - supervision-mgr's answers to Q1 to Q11; then S4, the review of
+      mutation.rs and lib.rs, and the landing of the implementation.
+    - Q2's choice: bounded everywhere, or only in stores other users read.
+    - Q7 (stale process references in users/) and Q8 (ah agent record) are
+      not needed for 0.7.0 and follow supervision-mgr's answer.
 
 ** BPP-M2w: Windows release job
    :PROPERTIES:

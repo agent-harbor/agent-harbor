@@ -13,8 +13,8 @@
     {
       "executor": "build-02",
       "cores": 16,
-      "cpu_util": 0.335,
-      "load1": 5.4,
+      "cpu_util": 0.226,
+      "load1": 3.6,
       "psi_cpu_some": 0,
       "steal": null,
       "online": true

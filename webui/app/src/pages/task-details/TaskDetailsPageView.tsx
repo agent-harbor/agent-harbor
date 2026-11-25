@@ -37,6 +37,7 @@ import { ActivityFeed, type ForkSlot } from '../../components/task-details/Activ
 import { Relocatable } from './Relocatable';
 import { GuiStyleMenuButton } from '../../components/task-details/GuiStyleControl';
 import { StartingPointCard } from '@agent-harbor/webui-shared/components/task-details/cards/StartingPointCard';
+import { ContractionPanel } from '@agent-harbor/webui-shared/components/task-details/cards/ContractionPanel';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
@@ -368,6 +369,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     contextFilesTotalCount,
     contextReconstructionHint,
     startingPointEvent,
+    contractionPanel,
     domainApprovals,
     exportError,
     exportingFormat,
@@ -1487,9 +1489,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           initialEvents={initialActivityEvents}
                           initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
                           leading={
-                            <Present when={startingPointEvent()}>
-                              {event => <StartingPointCard event={event()} />}
-                            </Present>
+                            <>
+                              <Present when={startingPointEvent()}>
+                                {event => <StartingPointCard event={event()} />}
+                              </Present>
+                              <Present when={contractionPanel()}>
+                                {panel => <ContractionPanel panel={panel()} />}
+                              </Present>
+                            </>
                           }
                           class="min-h-0 flex-1"
                           onAnswerQuestion={answerOwnedQuestion(

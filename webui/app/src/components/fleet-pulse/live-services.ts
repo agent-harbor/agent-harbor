@@ -154,6 +154,14 @@ export function acceptExecutors(body: unknown): ExecutorCpuSeries[] | null {
         t: ms(r['at']),
         v: typeof r['busy_cores'] === 'number' && cores > 0 ? r['busy_cores'] / cores : null,
       })),
+      // The load: the busy share plus the pressure the cores could not serve.
+      load: rows.map(r => ({
+        t: ms(r['at']),
+        v:
+          typeof r['busy_cores'] === 'number' && cores > 0
+            ? r['busy_cores'] / cores + (typeof r['pressure'] === 'number' ? r['pressure'] : 0)
+            : null,
+      })),
       sessions: rows.map(r => ({
         t: ms(r['at']),
         v: typeof r['sessions'] === 'number' ? r['sessions'] : null,

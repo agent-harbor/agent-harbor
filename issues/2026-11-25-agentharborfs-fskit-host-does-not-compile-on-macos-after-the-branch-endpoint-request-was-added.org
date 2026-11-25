@@ -1,0 +1,43 @@
+#+TITLE: agentharborfs-fskit-host does not compile on macOS after the BranchEndpoint request was added
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-25
+  :observed_in: the pre-commit =clippy= hook on macOS, linting the whole workspace for the merge of origin/agents 3b53cd7a6e into the AQ6 fix branch; the crate is identical to origin/agents there
+  :area: =crates/agentharborfs-fskit-host/src/xpc_control.rs= (the request =match=); =Request::BranchEndpoint= was added to =crates/agentharborfs-proto/src/messages.rs= by 5d2f583dd9
+  :END:
+
+* Observed
+
+  #+begin_example
+  error[E0004]: non-exhaustive patterns: `agentharborfs_proto::Request::BranchEndpoint(_)` not covered
+    --> crates/agentharborfs-fskit-host/src/xpc_control.rs:68:15
+  error: could not compile `agentharborfs-fskit-host` (lib) due to 1 previous error
+  #+end_example
+
+  Every macOS build of the crate fails, so does every macOS whole-workspace
+  lint (a pre-commit hook whose selection reaches half the workspace, the
+  pre-push =clippy-workspace= hook).
+
+* Cause
+
+  5d2f583dd9 added =Request::BranchEndpoint= to the proto and handled it in
+  the daemon, but the FSKit host's control service matches every request
+  exhaustively and is macOS-only, so a Linux build never saw the missing
+  arm. The same happened before with =Request::StatByName= (the comment
+  above that arm in =xpc_control.rs= records it).
+
+* Fix
+
+  The FSKit host declines =BranchEndpoint= with =ENOTSUP=, like the other
+  requests it does not serve: bound control channels are the daemon's
+  (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Bound control
+  channels) and this host has none to hand out.
+
+* Verification
+
+  =cargo clippy -p agentharborfs-fskit-host --all-targets -- -D warnings=
+  on macOS: clean (it did not compile before). The compiler's exhaustiveness
+  check is the regression check: a request added without an arm here fails
+  the macOS build again.

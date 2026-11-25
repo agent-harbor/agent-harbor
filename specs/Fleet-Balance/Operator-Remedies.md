@@ -110,7 +110,7 @@ its own):
 | `operator.dream`             | Make Agent Harbor more autonomous by learning from last week's sessions overnight                    |
 | `operator.interview`         | Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week       |
 | `operator.autonomy`          | Make Agent Harbor more autonomous by letting the manager approve dependency bumps you always approve |
-| `operator.away_work`         | Use the hours you're away by asking the manager to plan for them: 41 session-hours unused last week  |
+| `operator.away_work`         | Use the hours you're away by asking the manager to plan for them (about 60 session-hours a night)    |
 
 When the operator binds, the manager already resolves most blocked
 sessions and the operator already puts in a full load, `backlog.unblock` is

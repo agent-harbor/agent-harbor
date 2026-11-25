@@ -1,34 +1,50 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Measures what idle native-session discovery costs against a real Claude
-//! Code config directory (`specs/AHR-Event-Fusion.md` § "Discovery
-//! wakeups"). It is a measurement, not a gate: it is ignored by default, and
-//! the gate is `idle_discovery_*` in `session_watchers::recorder_ingest`.
+//! Measures what native-session discovery costs on a host of many recorders
+//! (`specs/AHR-Event-Fusion.md` § "Discovery wakeups"). It is a measurement,
+//! not a gate: it is ignored by default, and the gates are the
+//! `discovery_wakeups` tests of `session_watchers::recorder_ingest`.
 //!
-//! It starts `AH_MEASURE_WATCHERS` (default 8) recorder session watchers on
-//! `AH_MEASURE_CLAUDE_CONFIG_DIR` (read only: discovery never writes into a
-//! native home), each for its own temporary workspace, so none of them ever
-//! finds a session of its own and every one stays idle, as a recorder whose
-//! agent waits for input does. After a warm-up it samples this process's CPU
-//! time and read syscalls for `AH_MEASURE_SECS` (default 30) seconds and
-//! prints them. Run it with
+//! Two measurements:
+//!
+//! * `measure_idle_claude_discovery`: `AH_MEASURE_WATCHERS` (default 8)
+//!   recorder session watchers on a real Claude Code config directory,
+//!   `AH_MEASURE_CLAUDE_CONFIG_DIR` (read only: discovery never writes into a
+//!   native home), each for its own temporary workspace, so none of them ever
+//!   finds a session of its own and every one stays idle, as a recorder whose
+//!   agent waits for input does.
+//! * `measure_busy_claude_home`: the shape of a fleet host,
+//!   `AH_MEASURE_WATCHERS` (default 30) recorders sharing one temporary
+//!   Claude Code config directory, each with a session of its own in its own
+//!   project directory, appended to every `AH_MEASURE_APPEND_MS` (default
+//!   250) milliseconds, as a hundred working sessions do. Each recorder
+//!   follows its own session; what the others write should cost it nothing.
+//!
+//! After a warm-up each samples for `AH_MEASURE_SECS` (default 30) seconds
+//! this process's CPU time and read syscalls (Linux), the file-system events
+//! the discovery watches received and the passes they ran, and on macOS the
+//! CPU time of `fseventsd`, which delivers every FSEvents stream's events,
+//! and prints them. Run with
 //! `cargo nextest run -p ah-agents --test native_discovery_idle_measure
 //!  --run-ignored only --no-capture`.
 //!
 //! No mock: the watchers, the config directory and the kernel counters are
 //! the real ones.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ah_agents::session_watchers::recorder_ingest::{
-    prepare_recorder_session_watcher, spawn_recorder_session_watcher,
+    DiscoveryStats, prepare_recorder_session_watcher, spawn_recorder_session_watcher,
 };
 use ah_core::observed_events::AgentType;
+use ah_process_output::ReliableOutput as _;
 
 fn env_number(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
@@ -56,6 +72,113 @@ fn read_syscalls() -> Option<u64> {
         .find_map(|line| line.strip_prefix("syscr: ")?.trim().parse().ok())
 }
 
+/// The CPU time `fseventsd` has used, where there is one (macOS): `ps`
+/// prints it as `[[dd-]hh:]mm:ss.ss`.
+fn fseventsd_cpu() -> Option<Duration> {
+    let output = std::process::Command::new("ps")
+        .args(["-A", "-o", "time=,comm="])
+        .reliable_output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().find(|line| line.trim_end().ends_with("/fseventsd"))?;
+    let time = line.split_whitespace().next()?;
+    let (days, rest) = match time.split_once('-') {
+        Some((days, rest)) => (days.parse::<f64>().ok()?, rest),
+        None => (0.0, time),
+    };
+    let seconds = rest.split(':').try_fold(0.0_f64, |total, part| {
+        Some(total * 60.0 + part.parse::<f64>().ok()?)
+    })?;
+    Some(Duration::from_secs_f64(days * 86_400.0 + seconds))
+}
+
+/// One Claude Code user record of session `session_id` in `cwd`.
+fn claude_record(cwd: &Path, session_id: &str, content: &str) -> String {
+    let mut line = serde_json::json!({
+        "parentUuid": null,
+        "isSidechain": false,
+        "userType": "external",
+        "cwd": cwd,
+        "sessionId": session_id,
+        "version": "measure",
+        "type": "user",
+        "message": {"role": "user", "content": content},
+        "uuid": uuid::Uuid::new_v4().to_string(),
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
+
+struct Sample {
+    cpu: Duration,
+    reads: Option<u64>,
+    fseventsd: Option<Duration>,
+    events: u64,
+    passes: u64,
+    started: Instant,
+}
+
+impl Sample {
+    fn take(stats: &[Arc<DiscoveryStats>]) -> Self {
+        Self {
+            cpu: process_cpu(),
+            reads: read_syscalls(),
+            fseventsd: fseventsd_cpu(),
+            events: stats.iter().map(|stats| stats.watch_events()).sum(),
+            passes: stats.iter().map(|stats| stats.passes()).sum(),
+            started: Instant::now(),
+        }
+    }
+
+    /// The line of what happened since `before`.
+    fn report(&self, before: &Self, label: &str, watchers: u64) -> String {
+        let elapsed = self.started.duration_since(before.started).as_secs_f64();
+        let cpu = self.cpu.saturating_sub(before.cpu);
+        let reads =
+            self.reads.zip(before.reads).map(|(after, before)| after.saturating_sub(before));
+        let fseventsd = self
+            .fseventsd
+            .zip(before.fseventsd)
+            .map(|(after, before)| 100.0 * after.saturating_sub(before).as_secs_f64() / elapsed);
+        format!(
+            "MEASURE {label} watchers={watchers} seconds={elapsed:.1} cpu_ms={} \
+             cpu_pct_of_one_core={:.2} read_syscalls={reads:?} watch_events={} \
+             watch_events_per_s={:.1} passes={} fseventsd_cpu_pct={}",
+            cpu.as_millis(),
+            100.0 * cpu.as_secs_f64() / elapsed,
+            self.events - before.events,
+            (self.events - before.events) as f64 / elapsed,
+            self.passes - before.passes,
+            fseventsd.map_or_else(|| "n/a".to_owned(), |pct| format!("{pct:.1}")),
+        )
+    }
+}
+
+/// Start a Claude Code recorder watcher for `workspace` on `config_dir`.
+fn start_watcher(
+    config_dir: &Path,
+    workspace: &Path,
+    stop: &Arc<AtomicBool>,
+) -> (
+    Arc<DiscoveryStats>,
+    tokio::sync::mpsc::Receiver<ah_agents::SessionFileEvent>,
+) {
+    std::fs::create_dir_all(workspace).expect("workspace");
+    let env = vec![(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        config_dir.to_string_lossy().into_owned(),
+    )];
+    let plan = prepare_recorder_session_watcher(&AgentType::ClaudeCode, &env, workspace)
+        .expect("prepare the watch plan")
+        .with_agent_pid(Some(std::process::id()));
+    let stats = plan.discovery_stats();
+    let events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, Arc::clone(stop))
+        .expect("Claude Code has a recorder watcher");
+    (stats, events)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 // A measurement's result is its printed line, read by whoever runs it with
 // `--no-capture`; it is never part of a gated run (ignored by default).
@@ -71,34 +194,96 @@ async fn measure_idle_claude_discovery() {
     let temp = tempfile::TempDir::new().expect("temporary workspaces");
     let stop = Arc::new(AtomicBool::new(false));
     let mut receivers = Vec::new();
+    let mut stats = Vec::new();
     for index in 0..watchers {
-        let workspace = temp.path().join(format!("workspace-{index}"));
-        std::fs::create_dir_all(&workspace).expect("workspace");
-        let env = vec![("CLAUDE_CONFIG_DIR".to_owned(), config_dir.clone())];
-        let plan = prepare_recorder_session_watcher(&AgentType::ClaudeCode, &env, &workspace)
-            .expect("prepare the watch plan")
-            .with_agent_pid(Some(std::process::id()));
-        receivers.push(
-            spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, Arc::clone(&stop))
-                .expect("Claude Code has a recorder watcher"),
+        let (watcher_stats, events) = start_watcher(
+            Path::new(&config_dir),
+            &temp.path().join(format!("workspace-{index}")),
+            &stop,
         );
+        stats.push(watcher_stats);
+        receivers.push(events);
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let (cpu_before, reads_before, started) = (process_cpu(), read_syscalls(), Instant::now());
+    let before = Sample::take(&stats);
     tokio::time::sleep(Duration::from_secs(seconds)).await;
-    let (cpu_after, reads_after, elapsed) = (process_cpu(), read_syscalls(), started.elapsed());
+    let after = Sample::take(&stats);
     stop.store(true, Ordering::Relaxed);
-    let cpu = cpu_after.saturating_sub(cpu_before);
-    let reads = reads_after
-        .zip(reads_before)
-        .map(|(after, before)| after.saturating_sub(before));
-    println!(
-        "MEASURE watchers={watchers} seconds={:.1} cpu_ms={} cpu_pct_of_one_core={:.2} \
-         read_syscalls={reads:?} per_watcher_cpu_ms_per_s={:.3}",
-        elapsed.as_secs_f64(),
-        cpu.as_millis(),
-        100.0 * cpu.as_secs_f64() / elapsed.as_secs_f64(),
-        cpu.as_secs_f64() * 1000.0 / elapsed.as_secs_f64() / watchers as f64,
-    );
+    println!("{}", after.report(&before, "idle", watchers));
     drop(receivers);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// As above: the printed line is the result.
+#[allow(clippy::disallowed_methods)]
+#[ignore = "measurement of many recorders on one busy home; see the module docs"]
+async fn measure_busy_claude_home() {
+    let watchers = env_number("AH_MEASURE_WATCHERS", 30);
+    let seconds = env_number("AH_MEASURE_SECS", 30);
+    let append_every = Duration::from_millis(env_number("AH_MEASURE_APPEND_MS", 250));
+    let temp = tempfile::TempDir::new().expect("temporary home");
+    // Canonical: FSEvents and Claude Code both see `/var` as `/private/var`.
+    let base = std::fs::canonicalize(temp.path()).expect("canonical temporary home");
+    let config_dir = base.join("claude-config");
+    std::fs::create_dir_all(config_dir.join("projects")).expect("projects");
+    std::fs::create_dir_all(config_dir.join("sessions")).expect("registry");
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut receivers = Vec::new();
+    let mut stats = Vec::new();
+    let mut sessions: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+    for index in 0..watchers {
+        let workspace = base.join(format!("workspace-{index}"));
+        let (watcher_stats, events) = start_watcher(&config_dir, &workspace, &stop);
+        stats.push(watcher_stats);
+        receivers.push(events);
+        let project = config_dir
+            .join("projects")
+            .join(ah_agents::claude_code::session_store::claude_project_dir_for_cwd(&workspace));
+        let session_id = uuid::Uuid::new_v4().to_string();
+        sessions.push((
+            workspace,
+            project.join(format!("{session_id}.jsonl")),
+            session_id,
+        ));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for (workspace, transcript, session_id) in &sessions {
+        std::fs::create_dir_all(transcript.parent().expect("project")).expect("project");
+        std::fs::write(transcript, claude_record(workspace, session_id, "START"))
+            .expect("transcript");
+    }
+    // Every recorder drains what it is forwarded, as the recorder does.
+    let drained = receivers
+        .into_iter()
+        .map(|mut events| tokio::spawn(async move { while events.recv().await.is_some() {} }))
+        .collect::<Vec<_>>();
+    let appending = Arc::new(AtomicBool::new(true));
+    let appender = {
+        let appending = Arc::clone(&appending);
+        std::thread::spawn(move || {
+            let mut round = 0_u64;
+            while appending.load(Ordering::Relaxed) {
+                for (workspace, transcript, session_id) in &sessions {
+                    let line = claude_record(workspace, session_id, &format!("TURN_{round}"));
+                    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(transcript)
+                    {
+                        let _ = file.write_all(line.as_bytes());
+                    }
+                }
+                round += 1;
+                std::thread::sleep(append_every);
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before = Sample::take(&stats);
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    let after = Sample::take(&stats);
+    appending.store(false, Ordering::Relaxed);
+    let _ = appender.join();
+    stop.store(true, Ordering::Relaxed);
+    println!("{}", after.report(&before, "busy", watchers));
+    for task in drained {
+        let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
+    }
 }

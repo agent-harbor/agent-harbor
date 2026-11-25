@@ -327,7 +327,11 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
     24 px × named "Cancel the fork". The same strip reads well at both
     edges: it is the card's top in both, and only the arrow turns. Inline
     (`forkEdge` `inline`) there is no strip: the place says where the fork
-    starts. Docked at the bottom (a fork point chosen on the activity
+    starts. Only the same × stays, alone at the card's top right in a row
+    of its own above the field (so it never covers the field), with the
+    same name and the same behaviour, because the operator asked that
+    "Both indicators should have a button that can be used to dismiss the
+    potential fork" (2026-11-25). Docked at the bottom (a fork point chosen on the activity
     strip, with no feed row, or a view other than the GUI) the strip shows
     without an arrow or a click.
   - The placeholder says it continues from the selected moment, and
@@ -544,7 +548,7 @@ toggles); the icon buttons with the top bar's.
 - `pages-taskdetails--card-session-ended` (disabled with a reason) and
   `--card-blocked-on-question`, CARD-34, CARD-35.
 - `pages-taskdetails--card-fork-mode` (a pending fork: the card inline at
-  its fork point, no label), `--card-fork-stuck-top` and
+  its fork point, no label, only its ×), `--card-fork-stuck-top` and
   `--card-fork-stuck-bottom` (scrolled away: stuck to each edge with the
   "Fork Instructions · from HH:MM ↑/↓" strip) and
   `pages-taskdetails--card-fork-dismissed` (cancelled with the strip's ×:

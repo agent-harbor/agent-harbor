@@ -2375,6 +2375,23 @@ When branching or forking an `agent_native` session discovered via federated sea
 local-only ideas tied to a terminal multiplexer or namespace launcher. They do
 not currently have REST endpoints or implemented top-level CLI commands.
 
+### ah session contract
+
+```
+ah session contract <SESSION_ID> [--remote-server <URL>] [--json]
+```
+
+Prints the execution contract a session launched under, read from
+`GET /api/v1/sessions/{id}/execution-contract`: its identity and digest, then,
+for a session started from a named starting point, its **contraction record**
+([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5)):
+the starting point and cache mode, each removed repository with the reason
+admission removed it (`removed <repo>: <reason>`), the remaining repositories,
+the removed or rebuilt cache artifacts and the summary reason, or
+`full selection: nothing removed`. The lines are
+`ContractContraction::display_lines`, the same text the TUI and WebUI session
+views show. `--json` prints the whole contract record.
+
 ### Planned Changes: Session Names, Descriptions, and Questions
 
 ☐ **Names and descriptions.** `ah session new` (and every launcher sharing its
