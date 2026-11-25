@@ -482,7 +482,10 @@ some sort"
   click (or Enter on focus) scrolls to that message and expands it.
   **Order:** outstanding feedback items (questions, approvals; TDP-AREQ22,
   FEED-53) stay first at the top of the column; the sticky message sits
-  directly under them, both fully visible, never overlapping. It reflows
+  directly under them, both fully visible, never overlapping. An open
+  question grows in place ([feedback.md](feedback.md) FB-26, FB-27): the
+  strip grows down over the feed and this sticky message, and takes its
+  collapsed height again when the question closes. The sticky message reflows
   nothing below it (an overlay over the scroll area with the scroll
   padding accounting for it), cross-fades ≤ 120 ms (instant under reduced
   motion), and works in both themes and for other operators' colours.

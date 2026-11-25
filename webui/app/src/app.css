@@ -2595,6 +2595,34 @@ select option {
     white-space: normal;
   }
 
+  /* A question row that opens in place (feedback.md FB-26; the operator,
+     2026-11-25: "more visual continuity with the collapsed rows"): not a
+     floating panel but the row itself grown. Open, the row is one element
+     with its header (the tinted collapsed row, unchanged in place) and the
+     form under it, on the popup surface inside a 1 px popup edge. The edge is
+     a ring, so opening moves nothing sideways. */
+  .question-row[data-open] {
+    border-radius: 0.25rem;
+    background-color: var(--surface-popup);
+    box-shadow: 0 0 0 1px var(--border-popup);
+  }
+
+  /* The row's body grows and shrinks in height (0fr to 1fr), at the motion
+     tokens (none while motion is off). */
+  .question-expand {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows var(--motion-duration-base, 180ms)
+      var(--motion-ease-standard, ease-out);
+  }
+  .question-expand[data-expanded] {
+    grid-template-rows: 1fr;
+  }
+  .question-expand > * {
+    min-height: 0;
+    overflow: hidden;
+  }
+
   /* A popup's scrolling body (POP-8): room under the last row, and a fade at
      the bottom edge while more rows are below, so a cut row reads as "this
      scrolls". The fade goes once the end is reached, and never shows when
