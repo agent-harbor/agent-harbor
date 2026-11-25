@@ -37,6 +37,11 @@ pub struct SchemaRoot {
     /// and `specs/Configuration.md` §"Organization, People, and Grants as
     /// Configuration". Consumed by `ah-org-context` via `OrgContext::from_config`.
     pub org: Option<ah_config_types::org::OrgConfig>,
+    /// `[capability_policy]` of a workspace or repository file: entries that
+    /// may only make a capability's effect stricter
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ10).
+    #[serde(rename = "capability_policy")]
+    pub capability_policy: Option<ah_config_types::capability_policy::CapabilityPolicyFileConfig>,
 
     /// Hierarchical spend policy (`[spend]`, `[spend.departments.<dept>]`).
     /// See `specs/Spend-Circuit-Breakers.md` §"Declarative Budget Configuration".
