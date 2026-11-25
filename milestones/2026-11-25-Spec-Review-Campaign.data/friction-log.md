@@ -110,3 +110,11 @@ Entry format:
 - Category: guide-gap
 - Project-agnostic? yes: a one-line "section order" template in the guide's filing section would have avoided it
 - Follow-up: candidate guide item in M7
+
+## 2026-11-25 Free disk on the manager host is falling about 5 GiB per 20 minutes
+
+- Where: `/nix` on m4 (`df -h /nix`): 65 GiB at the M1 check, 61, 60, 54, then 49 GiB free by the 21:27 monitor run
+- What happened: the campaign has no build, `nix develop` or `ah` process running, so the consumption is from other sessions on the host. At this rate the 42 GiB pre-commit floor is crossed in under 40 minutes, after which every code commit and every cargo build on the host is refused
+- Category: environment
+- Project-agnostic? yes: a pre-commit floor that fires only at the moment of commit gives no earlier warning to the sessions that are consuming the space
+- Follow-up: reported to the operator; the campaign itself only commits docs, which the floor exempts
