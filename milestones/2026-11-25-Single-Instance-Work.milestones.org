@@ -79,7 +79,7 @@
    MemoryMax=24G -p MemorySwapMax=0= with =CARGO_BUILD_JOBS=8=. Each
    executor runs the bench (=bench/idle-sessions/=) before and after its
    change and puts the two tables in its commit message.
-   - =ra-daemon-writer= (RA-M1a): adopt =Database::bump_acknowledged_seq_grouped=
+   - =ra-daemon-writer= (RA-M1a): adopt =Database::bump_acknowledged_seq_grouped(session_id, events_ahr_path, seq)= (it creates the row too)
      and =spawn_wal_checkpointer= from HHP-M5 (=wal_autocheckpoint= becomes
      4000 for every connection; without the checkpointer the WAL grows to
      about 16 MB). Keep each session's high-water mark in memory. Replace
@@ -136,7 +136,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The recorder sink uses =bump_acknowledged_seq_grouped=. =ensure_row= runs on a session's first sight only, and the high-water mark is kept in memory (=ah-server/src/recorder.rs:257-262=).
+    - [ ] The recorder sink replaces =ensure_row= + =bump_acknowledged_seq= per append (=ah-server/src/recorder.rs:257-262=) with one call, =Database::bump_acknowledged_seq_grouped(session_id, events_ahr_path, seq)=. That call creates a missing =recordings_index= row in the same grouped statement (=INSERT … ON CONFLICT(session_id) DO UPDATE … WHERE acknowledged_seq < excluded.acknowledged_seq=), so a session's first append pays no transaction of its own; a missing row is never finalized. The mark is kept in memory; when it is needed before a write, it is read on =Database::read_pool()=.
     - [ ] The daemon starts =spawn_wal_checkpointer=, and keeps =synchronous=FULL=.
     - [ ] There is no =tokio::spawn= per event (=recorder.rs:1776=). Each session has one writer with a bounded queue. When the queue is full, the recorder's link is slowed (backpressure); no event is dropped.
     - [ ] Checkpoint heartbeats (=checkpoint_publisher.rs:26=) update in-memory liveness. A checkpoint is persisted only when its content changes, and at shutdown, so =holds_since= survives a daemon restart (the upgrade decision reads it).
