@@ -113,10 +113,10 @@ this repository before the session moves on.** A session that restarts reads
 | Role | Host | Runs |
 |------+------+------|
 | Manager (this session) | operator's workstation | planning, ledgers, triage, commits |
-| Browser reviews | a host with authenticated ChatGPT and Gemini profiles (D4) | all =ah ask= submissions, one at a time |
+| Browser reviews | any host with authenticated ChatGPT and Gemini profiles (D4); =ah ask= takes very little CPU and memory (operator, 2026-11-26), so spare capacity does not decide the host, profiles and usage limits do | all =ah ask= submissions with =--deep-think=; concurrency per profile is to be measured in M4 |
 | Bundling, config generation, token counting | any host with the checkouts | M2 bundle generation |
-| Tool fixes (agent-harbor) | any Linux host, in worktrees | defects found in M2-M4 |
-| Spec-repo issue filing | any host that can push the owning repo's mainline | M8+ |
+| Tool fixes (agent-harbor) | a Linux host with disk and cores to spare (=fleet-campaign load=; =arch= at the time of writing), one window =fix-<slug>@spec-review= per issue, driven with =fleet-issues= (operator, 2026-11-26: fixes run in parallel and do not block the campaign) | defects found in M2-M4 |
+| Issue filing | the repository that owns the spec, in its own =issues/= folder or its =-pm= repository, whichever that repository uses (operator, 2026-11-26); direct push to the landing branch, through the landing queue where one exists | findings from M8 on, and defects found in tooling |
 
 ** Resume files
 
