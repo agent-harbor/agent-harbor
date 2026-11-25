@@ -1437,6 +1437,9 @@ fn source_layout(agent: SessionFileAgent, path: &Path) -> SourceLayout {
         // One SQLite store with OpenCode's message/part schema, read through
         // the ZCode watcher ([`ah_agents::session_watchers::zcode`]).
         SessionFileAgent::Zcode => SourceLayout::Watcher,
+        // One `messages.jsonl` per session, read through the MiniMax Code
+        // watcher ([`ah_agents::session_watchers::minimax_code`]).
+        SessionFileAgent::MinimaxCode => SourceLayout::Watcher,
     }
 }
 
