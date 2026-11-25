@@ -8,9 +8,11 @@ This document is the canonical design system reference for all Agent Harbor prod
 
 - [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (Neon Cyan, the default in a dark OS)
 - [Theme-Light-Figma.md](Theme-Light-Figma.md) — light theme (Figma Clean, the default in a light OS)
-- [Themes.md](Themes.md) — every WebUI theme: the six added ones inspired by
+- [Themes.md](Themes.md) — every WebUI theme: the nine added ones inspired by
   editor colour schemes (Nocturne/Dracula, Fjord/Nord, Onyx/One Dark, Solar
-  Dark and Solar Light/Solarized, Daylight/GitHub Light; all MIT), their token
+  Dark and Solar Light/Solarized, Daylight/GitHub Light, and the neutral grey
+  Graphite/VS Code Dark Modern, Charcoal/JetBrains New UI Dark, Dusk/GitHub
+  Dark Dimmed; MIT, Charcoal Apache-2.0), their token
   values, the `data-theme` mechanism, the `ui.theme` setting and the contrast
   rules every theme must pass
 

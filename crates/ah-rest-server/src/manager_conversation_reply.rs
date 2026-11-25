@@ -16,12 +16,14 @@
 //! configured, or when the fork fails, a `system` turn says so, so the
 //! conversation never just goes quiet.
 //!
-//! ☐ TODO (FM-AREQ27): while a conversation is live (within
-//! `conversation-stickiness-secs`) its turns belong in its own session,
-//! continued, not in a fresh fork; only a conversation that has gone quiet
-//! starts from the fresh journal. Every turn takes the fresh-fork path for now.
+//! While a conversation is in a live back-and-forth (within
+//! `conversation-stickiness-secs` of its last turn, FM-AREQ27) its next turn
+//! goes to its own session, which is given only the developer's new turns
+//! ([`follow_up`]); the Manager decides which
+//! ([`ah_manager_agent::decision::ManagerLlm::converse`],
+//! `crate::manager_session`). The session that answered is recorded on the
+//! Manager's turn (`forkSessionId`).
 
-use ah_manager_agent::decision::ManagerSituation;
 use ah_rest_api_contract::areq_ledger::{AreqEntry, Conversation, ConversationOrigin, TurnAuthor};
 use chrono::Utc;
 
@@ -44,6 +46,23 @@ pub fn kickoff_turns() -> usize {
         }),
         Err(_) => DEFAULT_KICKOFF_TURNS,
     }
+}
+
+/// What a session still in `conversation`'s live back-and-forth is given
+/// for its next turn: the developer's turns since the Manager last answered,
+/// which it has not seen. It holds the rest of the conversation already.
+pub fn follow_up(conversation: &Conversation) -> String {
+    let all = &conversation.turns;
+    let since = all
+        .iter()
+        .rposition(|turn| turn.author == TurnAuthor::Manager)
+        .map_or(0, |last| last + 1);
+    all[since..]
+        .iter()
+        .filter(|turn| turn.author == TurnAuthor::Operator)
+        .map(|turn| format!("The developer wrote:\n\n{}\n", turn.text.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn origin_text(conversation: &Conversation) -> String {
@@ -196,13 +215,13 @@ async fn reply(state: &AppState, conversation_id: &str) {
     // the seed already holds and the spawn drops (`ManagerContextSource::spawn`).
     let prompt = format!("{role_prompt}\n\n{body}");
     let answered_seq = conversation.turns.last().map_or(0, |t| t.seq);
-    match setup.llm.respond(ManagerSituation::ChannelMessage, &prompt).await {
-        Ok(text) if !text.trim().is_empty() => {
+    match setup.llm.converse(conversation_id, &prompt, &follow_up(&conversation)).await {
+        Ok(reply) if !reply.text.trim().is_empty() => {
             if let Err(error) = state.config.manager_conversations.post_turn(
                 conversation_id,
                 TurnAuthor::Manager,
-                &text,
-                None,
+                &reply.text,
+                reply.session,
                 Utc::now(),
             ) {
                 tracing::warn!(conversation = conversation_id, %error, "could not post the Manager's reply");
@@ -268,6 +287,29 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// A session in the live back-and-forth is given only the developer's
+    /// turns since the Manager's last answer (FM-AREQ27): five alternating
+    /// turns end with an operator turn after the Manager's fourth.
+    #[test]
+    fn a_follow_up_holds_the_developers_turns_since_the_last_answer() {
+        let mut talk = conversation(5);
+        assert_eq!(
+            follow_up(&talk),
+            "The developer wrote:\n\nturn 5 {{CONVERSATION_ID}}\n"
+        );
+        talk.turns.push(ConversationTurn {
+            seq: 6,
+            author: TurnAuthor::Operator,
+            text: "  and another  ".into(),
+            at: talk.turns[0].at,
+            fork_session_id: None,
+        });
+        assert_eq!(
+            follow_up(&talk),
+            "The developer wrote:\n\nturn 5 {{CONVERSATION_ID}}\n\nThe developer wrote:\n\nand another\n"
+        );
     }
 
     #[test]

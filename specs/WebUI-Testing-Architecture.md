@@ -306,7 +306,27 @@ its services, and its stand-in in `stand-ins/`. The other storied admin and port
 (tenants, audit logs; the portal dashboard, API keys, documentation,
 support) are page Views over components that read the admin or portal API
 through `AdminApiProvider` / `PortalApiProvider` (`services/*/context.tsx`),
-which a story fills with `stand-ins/admin.ts` and `stand-ins/portal.ts`.
+which a story fills with `stand-ins/admin.ts` and `stand-ins/portal.ts`. The
+platform's admin pages (customers, a customer, the executor fleet, revenue)
+are page Views over the `@agent-harbor/platform-contract/admin` pages, given
+the admin calls through `useAdminPlatformApi`
+(`pages/admin/platform-services-context.tsx`); a story gives them
+`createStandInAdminPlatformApi` (`stand-ins/admin.ts`), and without the
+platform submodule they show the contract's notice. The portal's platform
+pages (billing and the other organization pages) are page Views over page
+ViewModels handed the platform-contract page's calls and the viewer's
+organization, through `usePortalPlatformServices`
+(`pages/portal/platform-services-context.tsx`, `stand-ins/portal-platform.ts`
+in stories); a viewer in no organization sees `NoOrganization`. The hosted account
+forms (sign-in, sign-up, password reset) are one page View,
+`AuthFormPageView` over `createAuthFormPageVM`, over the platform's forms
+behind the `@agent-harbor/platform-contract/auth` seam, given the account
+calls through the auth page services (`api`, `stand-ins/auth.ts` in
+stories). The hub's own sign-in pages (`/auth/password`, `/auth/passkey`)
+are `PasswordSignInPageView` and `PasskeySignInPageView` over their page
+ViewModels, given the hub's sign-in endpoints, WebAuthn and the page's
+address through `useSignInPageServices` (`stand-ins/sign-in.ts` in the
+`Pages/Sign In` stories).
 
 ### Components Needing ViewModel Extraction
 
@@ -881,10 +901,11 @@ own page or layout components.
   frame (`stories/app-page-frame.tsx`) or a page View. The rules ship with an allowlist of the files that
   violate them today (55 page routes and 8 page stories on 2026-11-05, the
   task details page and the dashboard among them; 50 routes and 6 page
-  stories on 2026-11-24, no page View or ViewModel); a second test fails when the allowlist grows
-  or names a file that no longer violates, so it only shrinks. Each page's
-  extraction removes its own entry; pages outside the task details page and the
-  dashboard migrate under their owners. A deliberately violating fixture proves
+  stories on 2026-11-24, no page View or ViewModel; empty since 2026-11-24:
+  every route renders a page View and every page story a production page
+  View); a second test fails when the allowlist grows or names a file that
+  no longer violates, so it only shrinks, and with it empty any new
+  violation fails. A new page starts as a page View over a page ViewModel. A deliberately violating fixture proves
   each rule can fail.
 - _Observed:_ the test itself, including one failing fixture per rule.
 

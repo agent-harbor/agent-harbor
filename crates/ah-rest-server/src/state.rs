@@ -3373,6 +3373,12 @@ pub struct AppState {
     /// [`crate::grantee_resolver::StubGranteeResolver`].
     pub grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver>,
 
+    /// The closed registry of capabilities the capability policy resolves
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ7): the step
+    /// capabilities of APR-AREQ4, and the connector capabilities Department
+    /// SaaS Connectors registers.
+    pub capability_registry: Arc<ah_rest_api_contract::CapabilityRegistry>,
+
     /// The reverse streams of the local daemons connected to this server, and
     /// the attach and diff requests sent down them
     /// (`specs/Auto-Daemonization.md` § Daemon as local proxy, item 6;

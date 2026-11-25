@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-24
   :observed_in: agent-harbor =inbox6-acp-stdio= (=agents= =b95d8a457a= plus the Manager answer routing of =issues/2026-11-24-the-managers-answer-to-a-native-tui-sessions-held-question-is-refused-as-a-bad-feedback-id.org=), Claude Code 2.1.322, Linux x86_64 (nixos-ci-bare-003)
   :area: =crates/ah-tui/src/record.rs= (=execute_with_passthrough_api= vs =execute=); =crates/ah-tui/src/native_tui_question_pipe.rs=; =crates/ah-tui/src/passthrough_control_bridge.rs=
@@ -51,3 +51,35 @@
     task manager's answer frames now arrive.
 
   Then remove the =#[ignore]= from cases 2 and 3.
+
+* Resolution
+
+  The control bridge runs the pipe (=BridgeQuestions= in
+  =crates/ah-tui/src/passthrough_control_bridge.rs=):
+  - It reads the output the bridge hands the link, so a reconnect's resent
+    backlog is not observed twice, and the PTY's resizes.
+  - It settles on the interactive recorder's 150 ms debounce and 500 ms
+    safety tick.
+  - It types through =PassthroughRecorder::input_sender=
+    (=recorder_input_writer=), the path every follower's keystrokes take.
+  - It sends its events through the recording's event forwarder.
+  - The link's answer route goes to the pipe. Without a pipe, answers go on
+    to the session socket as before.
+
+  Two differences from the interactive recorder remain. A person's answer
+  through the bridge does not mark the session attended (HD-AREQ2), and no
+  safety gate is armed, so the pipe parks the agent's own safety prompts and
+  never answers one.
+
+  The first e2e run showed a second gap. The pipe parked the question, but
+  the recording's activity-state feed published =working= right after, and
+  the inbox releases a wait on that. The interactive recorder applies each
+  pipe event's activity signals (=signals_for_pipe_event=); the headless one
+  now does too (=run_passthrough_question_events= in =record.rs=). It also
+  records each event, so the recording's telemetry counts the Manager's
+  resume as a prevented halt. It closes when the agent exits, as the
+  recorder's other feed producers do.
+
+  Tests: =the_bridge_parks_a_question_and_drives_the_managers_answer=, and
+  cases 2 and 3 of the full-loop e2e, no longer ignored. All three native
+  cases passed on 2026-11-24 with Claude Code 2.1.322 (62 s, 56 s, 58 s).

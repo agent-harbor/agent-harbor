@@ -1640,6 +1640,13 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         None
     }
 
+    /// The in-memory topics of this store's active sessions
+    /// ([`crate::active_session`], HHP-M4). `None` (the default): the store
+    /// keeps none.
+    fn active_sessions(&self) -> Option<Arc<crate::active_session::ActiveSessions>> {
+        None
+    }
+
     /// Optional subscription for live session events (used by mock implementations).
     async fn subscribe_session_events(
         &self,
@@ -2474,6 +2481,9 @@ pub struct DatabaseSessionStore {
     /// publisher instead of treating its in-progress reservation as success.
     delivery_projection_publications: Arc<DeliveryProjectionRegistry>,
     broadcasters: Arc<tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
+    /// The in-memory topics of the active sessions (Hub Hot-Path Performance,
+    /// HHP-M4), shared with the background store, as the broadcasters are.
+    active_sessions: Arc<crate::active_session::ActiveSessions>,
     /// In-memory storage for observed event timelines (for session forking support).
     ///
     /// Note: Currently stored in-memory; future iterations may persist to database.
@@ -2843,6 +2853,7 @@ impl DatabaseSessionStore {
             event_observers: SessionEventObservers::default(),
             lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -2904,6 +2915,7 @@ impl DatabaseSessionStore {
             event_observers: SessionEventObservers::default(),
             lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -2942,6 +2954,7 @@ impl DatabaseSessionStore {
             event_observers: self.event_observers.clone(),
             lifecycle: self.lifecycle.clone(),
             broadcasters: Arc::clone(&self.broadcasters),
+            active_sessions: Arc::clone(&self.active_sessions),
             observed_timelines: Arc::clone(&self.observed_timelines),
             sessions: Arc::clone(&self.sessions),
             deleted_sessions: Arc::clone(&self.deleted_sessions),
@@ -4942,6 +4955,10 @@ impl SessionStore for DatabaseSessionStore {
 
     fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
         Some(self.lifecycle.clone())
+    }
+
+    fn active_sessions(&self) -> Option<Arc<crate::active_session::ActiveSessions>> {
+        Some(Arc::clone(&self.active_sessions))
     }
 
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {

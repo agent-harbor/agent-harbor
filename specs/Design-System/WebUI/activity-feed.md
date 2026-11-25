@@ -329,7 +329,13 @@ Requirements per kind (all styles):
   milestone, memory) are `system` rows (FEED-7) of one line each, with a
   plain glyph per kind (no emoji) and the target session as a link.
 - **FEED-37 Starting point.** The starting-point row sits above the first
-  event, one or two lines, quiet (`system`), with its source as a link.
+  event, one or two lines, quiet (`system`), with its source as a link. It is
+  a feed row, not a framed card: no border, and its text starts on the feed's
+  text edge, the left margin of the rows below it. The operator (2026-11-24):
+  "At the top of the event feed, there is a card-like element called started.
+  It's left border is not aligned with the rest of the elements in the feed
+  (it doesn't have the same margin on the left). I think it may actually work
+  better without a border."
 - **FEED-38 Hero (the running row).** The active row is marked by one quiet
   cue (a running bullet, never a left accent (Design-System.md, "Borders", rule 7)) and shows elapsed time and
   Stop on hover or focus; it never adds a row of chrome. One turn-level

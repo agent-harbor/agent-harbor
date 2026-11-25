@@ -298,6 +298,26 @@ OPTIONS (fleet QUIC service)
                               so executors reconnect as soon as a
                               server is listening again
                               (Self-Hosted-Fleet.md §3.3).
+
+OPTIONS (metrics)
+  --metrics-listen <ADDR:PORT>
+                              Serve the hub's Prometheus metrics at
+                              `GET /metrics` (text format 0.0.4) on a
+                              listener of its own. Off by default. The
+                              listener has no authentication; the
+                              metrics carry no credential and no
+                              per-session or per-user label. Bind it to
+                              loopback or to an address only the
+                              metrics collector reaches (the NixOS
+                              module: the host's home address, port
+                              39031). A bind failure is logged and the
+                              server runs without it. The `ah_hub_*`
+                              metrics (requests per route template,
+                              database pools, runtime stalls, jobs) are
+                              defined in `crates/ah-hub-metrics`; their
+                              names are a contract with the fleet's
+                              scrape job and dashboards (infra
+                              `docs/Hub-Profiling-Agent-Harbor-Handoff.md`).
                               SIGHUP stops it as SIGTERM does. On any
                               stop it retires the process groups of
                               the ACP adapters its access point
@@ -534,6 +554,23 @@ BEHAVIOR:
   pre-SC2 clients that hard-coded the legacy path keep working.
 - All advertised UDS paths (ACP, control socket, task-manager) must be
   bound before the PID file is written.
+- **Where it logs.** The server writes its log to `acp-access-point.log` in
+  the platform log directory (`~/Library/Logs` on macOS,
+  `$XDG_DATA_HOME/agent-harbor` or `~/.local/share/agent-harbor` on Linux;
+  `AH_LOG_FILE` or `--log-file`/`--log-dir` override it). Once its REST
+  listener is up it logs "Server listening" with the port and the log
+  file's path, besides the machine-readable `[ah-rest-server] Server
+listening on port <PORT>` line on standard output.
+- **Timing lines on standard error.** The operational timing lines go to
+  standard error as well as to the log file, so a service manager's journal
+  (and the fleet's log shipping) carries them: one INFO line per request
+  slower than its route's target (HPA-AREQ2; 250 ms when the route has
+  none) with the route template, method, status, duration, pool-wait share
+  and request id (at most 20 a second; the next line counts those left
+  out); one INFO line per background job slower than 1 s; one WARN line
+  when an async worker is blocked for 100 ms or more, naming the request or
+  job that blocked it, or when the 100 ms runtime watchdog runs late. Their
+  log target is `ah_hub_perf`.
 - When another daemon holds the instance lock for the same PID file
   (Auto-Daemonization.md § _The instance lock: one daemon per PID file_),
   `ah server start` waits for it briefly, then reports "another daemon is
@@ -628,6 +665,24 @@ OPTIONS
 user (...); run with sudo` and exits 1.
 - `--json`: Output status outcome in machine-readable JSON format:
   `{"status": "running"|"stopped"|"stale", "pid": <PID>, "rest_port": <PORT>}`.
+
+On the OSS Hub appliance (where `/run/ah-hub/selection/` or the record
+`<state dir>/config/hub-selection.toml` exists) `status` appends the selection
+block of
+[One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and Database](../One-Click-Cloud-Launchers.md#3-observable-outcomes):
+the selected TLS mode with its certificate facts (`acme`: the domain, the
+certificate's expiry and the state of the last `ah-hub-acme.service` run;
+`custom`: subject and expiry; `internal-ca`: the root's fingerprint and expiry),
+the selected database and its connectivity (the selected one only), the
+recorded choice with its source, and any drift of the launcher file; a refused
+selection prints its message instead. With `--json` the same facts are the
+`selection` object of the output. Exit status `1` additionally when the
+selection was refused or the selected database does not answer. A workstation
+daemon has neither path and prints no block. Run `sudo ah server status` on the
+appliance: the record, the certificates and the database are the hub account's.
+The hidden `--probe-database <sqlite|postgresql> --probe-target <PATH|URL>`
+runs one probe in this process and prints `ok: <detail>` or `error: <detail>`;
+`status` starts it as the owning account when it runs as root.
 
 ### ah server footprint
 
@@ -866,6 +921,35 @@ OPTIONS
   addresses. A public address that a cloud provider NATs to the instance is on
   no interface: pass it with `--tls-san`.
 - `--print-fingerprint`: Print only the fingerprint.
+
+### ah server hub-select (hidden)
+
+The `ExecStart` of the OSS Hub appliance's `ah-hub-selection.service`: it
+reads `/etc/ah/hub-launcher.env`, chooses the TLS mode and the database and
+records the choice, as
+[One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and Database](../One-Click-Cloud-Launchers.md#runtime-selection-of-tls-mode-and-database-appliance-image)
+specifies. It is hidden from `--help`; an operator meets it through the unit's
+messages. A refusal exits non-zero with the message on stderr.
+
+- `--launcher-env`, `--tls-env`, `--state-dir`, `--runtime-dir`, `--mountinfo`,
+  `--owner`, `--postgres-url`: the paths and values the unit passes; each has
+  the appliance's path as its default so the command can be run against a
+  temporary directory.
+- `--reset`: change the recorded choice on purpose (the explicit operator
+  action of the spec's section 5). It removes
+  `<state-dir>/config/hub-selection.toml` and nothing else: the launcher file,
+  the volume's data and certificates and the tmpfs outputs of this boot stay.
+  The next boot, or `systemctl restart ah-hub-selection.service` and then the
+  hub, selects again under the selection rules, so data of another database than
+  the one requested refuses the new choice, and no database is migrated. It
+  **refuses while the hub runs**: the hub's PID file (`--pid-file`, default
+  `<state-dir>/server.pid`) names a live process, or exists and cannot be
+  read, which is treated as running. An absent file or one naming a dead
+  process counts as stopped. A record that cannot be parsed is removed too (it
+  is the remedy its refusal names). With no record the command prints that
+  there is nothing to remove and exits `0`. It requires the state directory to
+  be the mounted data volume, like the selection. It does not combine with
+  `--owner` or `--postgres-url`, and it never reads the launcher file.
 
 ### ah server autostart / ah server remote-tasks
 

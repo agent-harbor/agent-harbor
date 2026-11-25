@@ -27,6 +27,15 @@
 //!
 //! Signals are not carried: the passthrough recorder takes none from
 //! followers, and the task manager stops such a session by other means.
+//!
+//! The bridge also runs the recording's native-TUI question pipe
+//! ([`BridgeQuestions`]), which the passthrough recorder has none of
+//! (`specs/Agent-Question-Automation.md` § Delivering to a held question). It
+//! reads the same output the bridge hands the link, so it sees each byte once
+//! across reconnects; it settles on the interactive recorder's debounce and
+//! safety tick; it types its keystrokes into the recorder's input; and it
+//! takes the answers the task manager sends over the link. Without the pipe,
+//! those answers go on to the session socket as before.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -34,9 +43,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_rest_api_contract::{SessionDeliverer, SessionEvent};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
+
+use crate::native_tui_question_pipe::{RecorderQuestionPipe, SharedPtyWriter};
 
 use crate::recorder_control_link::{InboundRoutes, LinkConfig, RecorderControlLink};
 
@@ -46,6 +58,13 @@ const SOCKET_WAIT: Duration = Duration::from_secs(30);
 const SOCKET_RETRY: Duration = Duration::from_millis(100);
 /// How long the link has to deliver what is queued when the recording ends.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the agent's output must pause before the question pipe reads the
+/// screen as settled: the interactive recorder's debounce.
+const QUESTION_SETTLE_DEBOUNCE: Duration = Duration::from_millis(150);
+/// How often the question pipe settles regardless of output, so a confirmation
+/// deadline passes and a question painted in one burst is still read: the
+/// interactive recorder's safety tick.
+const QUESTION_SAFETY_TICK: Duration = Duration::from_millis(500);
 
 /// What the bridge needs to know.
 pub struct BridgeConfig {
@@ -69,6 +88,45 @@ pub struct BridgeConfig {
     /// ends, delivering what is queued and closing the link. A stop whose
     /// sender is dropped without saying `true` never fires.
     pub stop: watch::Receiver<bool>,
+    /// The recording's native-TUI question pipe, when its agent has a
+    /// recognizer.
+    pub questions: Option<BridgeQuestions>,
+}
+
+/// The recording's native-TUI question pipe and where its events go.
+pub struct BridgeQuestions {
+    /// The pipe, typing through [`recorder_input_writer`].
+    pub pipe: RecorderQuestionPipe,
+    /// The recording's event forwarder: the park, and the resume once the
+    /// answer is confirmed on screen.
+    pub events: mpsc::Sender<SessionEvent>,
+}
+
+/// A writer for [`RecorderQuestionPipe`] that types into the passthrough
+/// recorder's input (`PassthroughRecorder::input_sender`), the path every
+/// follower's keystrokes take. Writing fails once the recorder is gone.
+pub fn recorder_input_writer(input: mpsc::UnboundedSender<Vec<u8>>) -> SharedPtyWriter {
+    struct RecorderInput(mpsc::UnboundedSender<Vec<u8>>);
+    impl std::io::Write for RecorderInput {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.send(buf.to_vec()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the recording has ended")
+            })?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    Arc::new(Mutex::new(Some(Box::new(RecorderInput(input)))))
+}
+
+/// What the bridge's output reader passes to the question pipe.
+enum Observed {
+    /// Agent output, each byte once.
+    Data(Vec<u8>),
+    /// The PTY's new size.
+    Resize(u16, u16),
 }
 
 /// The bridge's two ends of the recorder's upgrade driver
@@ -134,6 +192,17 @@ pub async fn run(config: BridgeConfig) {
         })
     });
     let mut stop = config.stop;
+    // The question pipe runs in its own task: it settles on timers of its
+    // own, and its answers must not wait behind output.
+    let (observed, pipe_answers, question_task) = match config.questions {
+        Some(questions) => {
+            let (observed_tx, observed_rx) = mpsc::unbounded_channel();
+            let (answers_tx, answers_rx) = mpsc::unbounded_channel();
+            let task = tokio::spawn(run_questions(questions, observed_rx, answers_rx));
+            (Some(observed_tx), Some(answers_tx), Some(task))
+        }
+        None => (None, None, None),
+    };
 
     // What has been handed to the link, kept across connections so a
     // reconnect's resent backlog is not forwarded twice.
@@ -163,6 +232,7 @@ pub async fn run(config: BridgeConfig) {
             reader,
             Arc::clone(&link),
             Arc::clone(&delivered),
+            observed.clone(),
         ));
         let mut output_ended = false;
 
@@ -180,13 +250,21 @@ pub async fn run(config: BridgeConfig) {
                     pending.push_back(TaskManagerMessage::PtyResize((cols, rows)));
                     connected = write_pending(&mut writer, &mut pending).await;
                 }
-                // An answer for the parked question goes to the recorder's
-                // question pipe the way a follower's would: as the frame it
-                // came as, so who gave it survives the hop.
-                Some((deliverer, bytes)) = answer_rx.recv() => {
-                    pending.push_back(question_answer_frame(deliverer, bytes));
-                    connected = write_pending(&mut writer, &mut pending).await;
-                }
+                // An answer for the parked question goes to the bridge's own
+                // question pipe. Without one it goes to the session socket
+                // the way a follower's would: as the frame it came as, so
+                // who gave it survives the hop.
+                Some((deliverer, bytes)) = answer_rx.recv() => match &pipe_answers {
+                    Some(answers) => {
+                        if answers.send((deliverer, bytes)).is_err() {
+                            warn!(?deliverer, "the question pipe has ended; the answer is dropped");
+                        }
+                    }
+                    None => {
+                        pending.push_back(question_answer_frame(deliverer, bytes));
+                        connected = write_pending(&mut writer, &mut pending).await;
+                    }
+                },
                 Some(signal) = signal_rx.recv() => {
                     debug!(signal, "a headless passthrough recording takes no signals over its link");
                 }
@@ -210,6 +288,13 @@ pub async fn run(config: BridgeConfig) {
         debug!(session_id = %config.session_id, "session socket closed; reconnecting");
     }
     info!(session_id = %config.session_id, "headless recording ended; closing its control link");
+    // The pipe ends with its output; what it emitted last reaches the
+    // forwarder before the link closes.
+    drop(observed);
+    drop(pipe_answers);
+    if let Some(task) = question_task {
+        let _ = task.await;
+    }
     // The forwarder ends once it has handed over what is queued; the
     // recorder bounds how long the whole ending may take.
     let _ = ending_tx.send(true);
@@ -253,6 +338,7 @@ async fn forward_output(
     mut reader: tokio::io::ReadHalf<ah_core::task_manager_ipc::BoxedIpcStream>,
     link: Arc<RecorderControlLink>,
     delivered: Arc<Mutex<Delivered>>,
+    observed: Option<mpsc::UnboundedSender<Observed>>,
 ) {
     // Where the previous connection left off: the frames it forwarded at
     // that offset come again in this connection's backlog.
@@ -274,6 +360,9 @@ async fn forward_output(
                     // Falling behind here makes the recorder drop this
                     // follower; the reconnect resumes from the socket's floor.
                     let skip = usize::try_from(start - offset).unwrap_or(bytes.len());
+                    if let Some(observed) = &observed {
+                        let _ = observed.send(Observed::Data(bytes[skip..].to_vec()));
+                    }
                     link.send_pty(start, &bytes[skip..]).await;
                     *lock(&delivered) = Delivered {
                         offset: Some(end),
@@ -308,12 +397,76 @@ async fn forward_output(
                     }
                 }
                 drop(state);
+                if let (Some(observed), TaskManagerMessage::PtyResize((cols, rows))) =
+                    (&observed, &frame)
+                {
+                    let _ = observed.send(Observed::Resize(*cols, *rows));
+                }
                 link.forward_frame(frame);
             }
             // The recorder reports the exit to the task manager itself.
             Ok(_) => {}
             Err(_) => return,
         }
+    }
+}
+
+/// Run the question pipe until the bridge's output ends: observe the output,
+/// settle after each pause and on the safety tick, deliver the answers, and
+/// send what the pipe emits to the recording's event forwarder.
+async fn run_questions(
+    questions: BridgeQuestions,
+    mut observed: mpsc::UnboundedReceiver<Observed>,
+    mut answers: mpsc::UnboundedReceiver<(SessionDeliverer, Vec<u8>)>,
+) {
+    let BridgeQuestions { mut pipe, events } = questions;
+    let mut safety_tick = tokio::time::interval(QUESTION_SAFETY_TICK);
+    safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // When the output last paused, while a settle is due.
+    let mut settle_at: Option<tokio::time::Instant> = None;
+    loop {
+        let emitted = tokio::select! {
+            seen = observed.recv() => {
+                match seen {
+                    Some(Observed::Data(bytes)) => {
+                        pipe.observe(&bytes);
+                        settle_at = Some(tokio::time::Instant::now() + QUESTION_SETTLE_DEBOUNCE);
+                    }
+                    Some(Observed::Resize(cols, rows)) => pipe.resize(cols, rows),
+                    None => break,
+                }
+                continue;
+            }
+            () = sleep_until(settle_at), if settle_at.is_some() => {
+                settle_at = None;
+                pipe.on_settled()
+            }
+            _ = safety_tick.tick() => pipe.on_settled(),
+            Some((deliverer, bytes)) = answers.recv() => {
+                let answer = String::from_utf8_lossy(&bytes);
+                if pipe.deliver_answer_as(&answer, deliverer) {
+                    debug!(?deliverer, "delivered the answer to the parked native-TUI question");
+                } else {
+                    warn!(?deliverer, "no parked native-TUI question takes the answer");
+                }
+                continue;
+            }
+        };
+        for event in emitted {
+            debug!(?event, "native-TUI question pipe emitting lifecycle event");
+            if events.send(event).await.is_err() {
+                warn!("the recording's event forwarder has ended; the question pipe stops");
+                return;
+            }
+        }
+    }
+}
+
+/// Sleep until `at`; never, without one.
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -428,6 +581,7 @@ mod tests {
             pty_size: (80, 24),
             upgrade: None,
             stop: watch::channel(false).1,
+            questions: None,
         }));
 
         // The task manager side: a registration, the floor and the spawn size.
@@ -554,6 +708,7 @@ mod tests {
             pty_size: (80, 24),
             upgrade: None,
             stop: watch::channel(false).1,
+            questions: None,
         }));
         let mut control = accept_control(&mut tm).await;
 
@@ -635,6 +790,7 @@ mod tests {
             pty_size: (80, 24),
             upgrade: None,
             stop: watch::channel(false).1,
+            questions: None,
         }));
         let mut control = accept_control(&mut tm).await;
         let follower = accept(&mut session).await;
@@ -682,6 +838,7 @@ mod tests {
             pty_size: (80, 24),
             upgrade: Some(BridgeUpgrade { requests, frames }),
             stop: watch::channel(false).1,
+            questions: None,
         }));
         let mut control = accept_control(&mut tm).await;
 
@@ -730,6 +887,7 @@ mod tests {
             pty_size: (80, 24),
             upgrade: Some(BridgeUpgrade { requests, frames }),
             stop,
+            questions: None,
         }));
         let mut control = accept_control(&mut tm).await;
         let follower = accept(&mut session).await;
@@ -768,5 +926,119 @@ mod tests {
                 .is_err(),
             "a stopped bridge must not connect to the next runner's session socket"
         );
+    }
+
+    async fn next_event(events: &mut mpsc::Receiver<SessionEvent>) -> SessionEvent {
+        tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("an event in time")
+            .expect("the pipe is running")
+    }
+
+    /// A question on the screen the session socket serves is parked by the
+    /// bridge's question pipe and reported through the recording's events;
+    /// the Manager's answer from the task manager is typed into the
+    /// recorder's input, and the resume names the Manager once the screen
+    /// moves on.
+    #[tokio::test]
+    async fn the_bridge_parks_a_question_and_drives_the_managers_answer() {
+        // The native-TUI pipe tests' Codex question and its answered screen.
+        const QUESTION: &[u8] = b"Which auth method?\r\n\r\n  1. JWT (Recommended)\r\n\xe2\x80\xba 2. Session cookies\r\n\r\nPress arrows to move\r\n";
+        const ANSWERED: &[u8] =
+            b"\x1b[2J\x1b[HThanks - implementing the selected authentication.\r\n";
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tm_path = dir.path().join("tm.sock");
+        let session_path = dir.path().join("sess.sock");
+        let mut tm = ah_core::task_manager_ipc::IpcListener::bind(&tm_path).expect("bind tm");
+        let mut session =
+            ah_core::task_manager_ipc::IpcListener::bind(&session_path).expect("bind session");
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+        let (events_tx, mut events_rx) = mpsc::channel(16);
+        let pipe = RecorderQuestionPipe::new(
+            ah_scenario_format::agent_question::QuestionAgent::Codex,
+            recorder_input_writer(input_tx),
+            false,
+            "ses-questions",
+            ah_agents::native_tui_question::ScreenSize::new(80, 24),
+        );
+
+        let bridge = tokio::spawn(run(BridgeConfig {
+            task_manager_socket: tm_path.clone(),
+            session_id: "ses-questions".into(),
+            session_socket: session_path.clone(),
+            pty_size: (80, 24),
+            upgrade: None,
+            stop: watch::channel(false).1,
+            questions: Some(BridgeQuestions {
+                pipe,
+                events: events_tx,
+            }),
+        }));
+        let mut control = accept(&mut tm).await;
+        assert!(matches!(
+            next_frame(&mut control).await,
+            TaskManagerMessage::RegisterRecorderControl(_)
+        ));
+        TaskManagerMessage::RecorderControlVerdict(RECORDER_CONTROL_ACCEPTED)
+            .write_to(&mut control)
+            .await
+            .expect("verdict");
+
+        let mut follower = accept(&mut session).await;
+        for frame in [
+            TaskManagerMessage::BacklogFloor(0),
+            TaskManagerMessage::PtyData(QUESTION.to_vec()),
+        ] {
+            frame.write_to(&mut follower).await.expect("serve frame");
+        }
+        let mut parked = (false, false);
+        while parked != (true, true) {
+            match next_event(&mut events_rx).await {
+                SessionEvent::SessionAwaitingInput(_) => parked.0 = true,
+                SessionEvent::AgentQuestion(_) => parked.1 = true,
+                SessionEvent::SessionAwaitingInputKind(_) => {}
+                other => panic!("expected the park, got {other:?}"),
+            }
+        }
+
+        TaskManagerMessage::DeliverManagerQuestionAnswer(b"JWT (Recommended)".to_vec())
+            .write_to(&mut control)
+            .await
+            .expect("answer");
+        let mut typed = Vec::new();
+        while typed.len() < 4 {
+            typed.extend(
+                tokio::time::timeout(Duration::from_secs(10), input_rx.recv())
+                    .await
+                    .expect("keystrokes in time")
+                    .expect("the input is open"),
+            );
+        }
+        assert_eq!(typed, b"\x1b[A\r", "the answer selects the first option");
+
+        TaskManagerMessage::PtyData(ANSWERED.to_vec())
+            .write_to(&mut follower)
+            .await
+            .expect("serve the answered screen");
+        // The park may also say what kind of input it waits for; the resume
+        // comes after it.
+        loop {
+            match next_event(&mut events_rx).await {
+                SessionEvent::SessionResumed(resumed) => {
+                    assert_eq!(resumed.deliverer, SessionDeliverer::Manager);
+                    break;
+                }
+                SessionEvent::SessionAwaitingInputKind(_) => {}
+                other => panic!("expected the resume, got {other:?}"),
+            }
+        }
+
+        drop(follower);
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(10), bridge)
+            .await
+            .expect("the bridge ends with its session socket")
+            .expect("bridge task");
     }
 }

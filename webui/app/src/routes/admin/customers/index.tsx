@@ -5,8 +5,9 @@
  * Admin Customer Management page (thin route shell, M12).
  *
  * Renders the real `CustomersPage` from the platform submodule via the
- * `@agent-harbor/platform-contract/admin` seam, injecting the admin `apiClient`
- * slice. All filtering/sorting/formatting + the cross-tenant fetch live in the
+ * `@agent-harbor/platform-contract/admin` seam (pages/admin/CustomersPageView),
+ * handing it the admin calls (`useAdminPlatformApi`). All
+ * filtering/sorting/formatting + the cross-tenant fetch live in the
  * commercial component + its viewmodel. This shell lives in the shared tree so
  * the route exists in dev/preview; the PRODUCTION admin plane is a SEPARATE
  * build artifact on its own origin (see scripts/webui-admin-build.sh).
@@ -16,9 +17,9 @@
  * operator-audience-gated (tenant cookies / tenant JWTs are rejected).
  */
 
-import { CustomersPage } from '@agent-harbor/platform-contract/admin';
-import { apiClient } from '~/lib/api';
+import { CustomersPageView } from '~/pages/admin/CustomersPageView';
+import { useAdminPlatformApi } from '~/pages/admin/platform-services-context';
 
 export default function AdminCustomersRoute() {
-  return <CustomersPage api={apiClient} />;
+  return <CustomersPageView api={useAdminPlatformApi()} />;
 }

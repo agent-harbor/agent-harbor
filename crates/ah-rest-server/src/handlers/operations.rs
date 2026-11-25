@@ -4025,7 +4025,13 @@ pub fn spawn_orphan_sweeper(state: AppState) -> tokio::task::JoinHandle<()> {
         loop {
             // The first tick completes at once: that is the startup pass.
             ticker.tick().await;
-            match sweep_orphaned_sessions(&state).await {
+            // HHP-M1: each pass is timed as the `reconciler` job.
+            match ah_hub_metrics::time_job(
+                ah_hub_metrics::Job::Reconciler,
+                sweep_orphaned_sessions(&state),
+            )
+            .await
+            {
                 Ok(0) => {}
                 Ok(stopped) => tracing::info!(stopped, "orphan sweep stopped operation sessions"),
                 Err(error) => tracing::warn!(error = %error, "orphan sweep failed; retrying"),

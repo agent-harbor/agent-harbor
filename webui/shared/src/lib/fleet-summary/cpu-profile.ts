@@ -3,11 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The fleet CPU profile (specs/Fleet-Balance/Fleet-Summary.md § Fleet CPU
- * profile): one horizontal bar per executor, stacked with no gaps and sorted
- * by CPU demand, the longest at the top; its length the demand over the ideal
- * utilization, so a healthy fleet draws a full rectangle up to the dashed
- * ideal, under-used machines leave it short at the bottom, and overloaded
- * ones reach past it as a colour-coded tip.
+ * profile): a line through every executor's CPU demand over the ideal
+ * utilization, the executors along x (the most loaded at the left), the
+ * ideal a horizontal reference line, so a healthy fleet draws a straight line
+ * on the ideal, under-used machines dip below it, and overloaded ones rise
+ * above it as colour-coded excess.
  *
  * - `util` is the busy share of the executor's cores over the sample
  *   (per-mode CPU time: 1 − (idle + iowait + steal) / total).
@@ -51,8 +51,11 @@ export const OVERLOAD_LOAD_PER_CORE = 1.5;
 export const OVERLOAD_STEAL = 0.1;
 /** Under this share of the target an executor is under-used. */
 export const UNDERUSED_SHARE = 0.5;
-/** The longest bar drawn, in ideal lengths; longer ones are capped. */
-export const MAX_LENGTH = 1.6;
+/**
+ * The plot's top, in ideal lengths: the ideal sits at two thirds of the
+ * height, as the tok/s target does; higher points are capped.
+ */
+export const MAX_LENGTH = 1.5;
 
 export interface CpuDemand {
   util: number;
@@ -60,7 +63,7 @@ export interface CpuDemand {
   /** Where the pressure came from. */
   source: 'psi' | 'load' | 'steal' | 'none';
   demand: number;
-  /** Demand over the target: 1 is the ideal length. */
+  /** Demand over the target: 1 is the ideal. */
   length: number;
   overloaded: boolean;
   underused: boolean;
@@ -100,24 +103,6 @@ export function cpuDemand(e: ExecutorCpu, target = CPU_TARGET): CpuDemand {
   };
 }
 
-/**
- * One row of the profile: a horizontal bar standing for one executor or, with
- * more executors than pixel rows, for a group of them.
- */
-export interface ProfileRow {
-  /** Top edge and height in px; rows touch, with no gaps. */
-  y: number;
-  h: number;
-  /** Mean demand over the target of its executors (1 = the ideal); 0 for offline rows. */
-  length: number;
-  /** The executors it stands for, most loaded first. */
-  executors: string[];
-  /** Any of them overloaded. */
-  overloaded: boolean;
-  /** Offline executors: drawn empty (the cell's own background, no track). */
-  offline: boolean;
-}
-
 export interface FleetCpuSummary {
   online: number;
   offline: number;
@@ -152,88 +137,93 @@ export function fleetCpuSummary(
   };
 }
 
-type Member = { name: string; d: CpuDemand | null };
+/** One point of the line: an executor, or a group of them in one pixel column. */
+export interface ProfilePoint {
+  /** The point's x in px (the centre of its slot or column). */
+  x: number;
+  /** Mean demand over the target of its executors (1 = the ideal). */
+  length: number;
+  /** The executors it stands for. */
+  executors: string[];
+  /** Any of them overloaded. */
+  overloaded: boolean;
+}
 
-/** `n` members over the pixel rows `[top, top + rows)`: whole rows each, or groups a row. */
-function spread(
-  members: readonly Member[],
-  top: number,
-  rows: number,
-  offline: boolean,
-): ProfileRow[] {
-  const n = members.length;
-  if (n === 0 || rows <= 0) return [];
-  const out: ProfileRow[] = [];
-  if (n <= rows) {
-    // Few: each member its own band; bands differ by at most a pixel.
-    for (let i = 0; i < n; i++) {
-      const y0 = Math.floor((i * rows) / n);
-      const y1 = Math.floor(((i + 1) * rows) / n);
-      const m = members[i]!;
-      out.push({
-        y: top + y0,
-        h: y1 - y0,
-        length: m.d ? m.d.length : 0,
-        executors: [m.name],
-        overloaded: m.d?.overloaded ?? false,
-        offline,
-      });
-    }
-    return out;
-  }
-  // Many: pixel row j stands for members floor(j·n/rows) .. floor((j+1)·n/rows) − 1,
-  // its length their arithmetic mean (each machine weighs the same).
-  for (let j = 0; j < rows; j++) {
-    const group = members.slice(Math.floor((j * n) / rows), Math.floor(((j + 1) * n) / rows));
-    if (group.length === 0) continue;
-    out.push({
-      y: top + j,
-      h: 1,
-      length: group.reduce((s, m) => s + (m.d ? m.d.length : 0), 0) / group.length,
-      executors: group.map(m => m.name),
-      overloaded: group.some(m => m.d?.overloaded === true),
-      offline,
-    });
-  }
-  return out;
+export interface ProfileLine {
+  /** The online share: the line runs from `x0` to `x1`, flat beyond the first and last points. */
+  x0: number;
+  x1: number;
+  points: ProfilePoint[];
+  /** The offline share: a span at the right end, drawn as a dotted baseline (a gap in the line). */
+  offline: Array<{ x0: number; x1: number; count: number }>;
 }
 
 /**
- * The profile's rows in a box `height` px tall (Fleet-Summary.md § Fleet CPU
- * profile → Drawing): the online executors sorted by demand, most loaded at
- * the top (ties by name), then the offline ones at the bottom.
+ * The profile as a line in a box `width` px wide (Fleet-Summary.md § Fleet
+ * CPU profile → Drawing). The online executors are laid along x by demand,
+ * the most loaded at the left descending to the right (the operator,
+ * 2026-11-24); the offline ones take the right end, where the line breaks.
  *
- * - With at most one executor a pixel row, every executor, online or
- *   offline, gets a whole-pixel band (`floor` boundaries, so bands differ by
- *   at most a pixel), with no gaps.
- * - Otherwise the offline share is `round(height × offline / all)` rows, at
- *   least 1 when any is offline and leaving at least 1 when any is online;
- *   the online executors fill the rows above, a pixel row standing for a
- *   group whose length is their mean, overloaded when any of them is, so
- *   averaging never hides an overload.
+ * - With at most one executor a pixel, every executor, online or offline,
+ *   gets an equal slot (`width / n`), a point at the centre of each online
+ *   one.
+ * - Otherwise the offline share is `round(width × offline / all)` px, at
+ *   least 1 px when any is offline and leaving at least 1 px when any is
+ *   online; the online share's pixel column `j` stands for the executors
+ *   `floor(j·n/w) .. floor((j+1)·n/w) − 1` of the order, at their mean,
+ *   overloaded when any of them is.
  */
-export function profileRows(
+export function profileLine(
   executors: readonly ExecutorCpu[],
-  height: number,
+  width: number,
   target = CPU_TARGET,
-): ProfileRow[] {
-  const rowsPx = Math.max(1, Math.floor(height));
-  const online: Member[] = executors
+): ProfileLine {
+  const w = Math.max(1, width);
+  const online = executors
     .filter(e => e.online)
     .map(e => ({ name: e.executor, d: cpuDemand(e, target) }))
-    .sort((a, b) => b.d!.length - a.d!.length || a.name.localeCompare(b.name));
-  const offline: Member[] = executors
-    .filter(e => !e.online)
-    .map(e => ({ name: e.executor, d: null }));
-  const total = online.length + offline.length;
-  if (total === 0) return [];
-  if (total <= rowsPx) {
-    // One band each across the whole box: online first, then offline.
-    const all = spread([...online, ...offline], 0, rowsPx, false);
-    return all.map((r, i) => ({ ...r, offline: i >= online.length }));
+    .sort((a, b) => b.d.length - a.d.length || a.name.localeCompare(b.name));
+  const nOff = executors.length - online.length;
+  const total = executors.length;
+  if (total === 0) return { x0: 0, x1: w, points: [], offline: [] };
+  let offW: number;
+  if (total <= w) {
+    offW = nOff * (w / total);
+  } else {
+    offW = nOff > 0 ? Math.max(1, Math.round((w * nOff) / total)) : 0;
+    if (online.length > 0) offW = Math.min(offW, Math.floor(w) - 1);
   }
-  let off = offline.length > 0 ? Math.max(1, Math.round((rowsPx * offline.length) / total)) : 0;
-  if (online.length > 0) off = Math.min(off, rowsPx - 1);
-  const on = rowsPx - off;
-  return [...spread(online, 0, on, false), ...spread(offline, on, off, true)];
+  const x0 = 0;
+  const x1 = w - offW;
+  const offline: ProfileLine['offline'] = [];
+  if (nOff > 0 && offW > 0) offline.push({ x0: x1, x1: w, count: nOff });
+  const n = online.length;
+  const span = x1 - x0;
+  const points: ProfilePoint[] = [];
+  if (n > 0) {
+    if (total <= w) {
+      const slot = span / n;
+      online.forEach((m, i) =>
+        points.push({
+          x: x0 + (i + 0.5) * slot,
+          length: m.d.length,
+          executors: [m.name],
+          overloaded: m.d.overloaded,
+        }),
+      );
+    } else {
+      const cols = Math.max(1, Math.floor(span));
+      for (let j = 0; j < cols; j++) {
+        const group = online.slice(Math.floor((j * n) / cols), Math.floor(((j + 1) * n) / cols));
+        if (group.length === 0) continue;
+        points.push({
+          x: x0 + j + 0.5,
+          length: group.reduce((s, m) => s + m.d.length, 0) / group.length,
+          executors: group.map(m => m.name),
+          overloaded: group.some(m => m.d.overloaded),
+        });
+      }
+    }
+  }
+  return { x0, x1, points, offline };
 }

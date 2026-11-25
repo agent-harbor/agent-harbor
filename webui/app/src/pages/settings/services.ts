@@ -27,6 +27,13 @@ export type SettingsApi = Pick<
   | 'removeExtra'
   | 'getExtraDefaults'
   | 'setExtraDefaults'
+  | 'getCapabilityPolicy'
+  | 'listCapabilities'
+  | 'listPolicyPresets'
+  | 'previewCapabilityPolicy'
+  | 'patchCapabilityPolicy'
+  | 'listPendingSettlements'
+  | 'settlePendingRequests'
 >;
 
 export interface SettingsServices {

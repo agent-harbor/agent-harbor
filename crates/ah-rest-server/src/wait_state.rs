@@ -1085,7 +1085,7 @@ async fn history_of(
     source: &HistorySource,
     session_id: &str,
 ) -> anyhow::Result<Option<History>> {
-    crate::handlers::sessions::count_history_load(session_id);
+    crate::handlers::sessions::count_history_load("wait_state", session_id);
     match source {
         HistorySource::Store => {
             let events = store_events(pool, session_id).await?;

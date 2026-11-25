@@ -3016,10 +3016,21 @@ thread_local! {
     static PROCESS_TABLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Count one read of the process table (tests only).
-fn note_process_table_read() {
+/// One read of the process table: counted for tests, and timed into
+/// `ah_hub_process_walks_total` and `ah_hub_process_walk_duration_seconds`
+/// (HHP audit X2).
+fn process_table_read<T>(walk: impl FnOnce() -> T) -> T {
     #[cfg(test)]
     PROCESS_TABLE_READS.with(|reads| reads.set(reads.get() + 1));
+    let started = std::time::Instant::now();
+    let result = walk();
+    let metrics = ah_hub_metrics::hub();
+    metrics.process_walks_total.with(&[]).inc();
+    metrics
+        .process_walk_duration_seconds
+        .with(&[])
+        .observe_duration(started.elapsed());
+    result
 }
 
 /// How long one walk of the process table answers which recorders run
@@ -3182,8 +3193,8 @@ fn walk_recorder_processes_on_blocking_pool() -> Vec<(u32, Vec<String>)> {
     recorders
 }
 
+/// One walk of the process table, counted and timed by [`process_table_read`].
 fn walk_recorder_processes() -> Vec<(u32, Vec<String>)> {
-    note_process_table_read();
     #[cfg(test)]
     {
         RECORDER_TABLE_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3192,7 +3203,7 @@ fn walk_recorder_processes() -> Vec<(u32, Vec<String>)> {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    walk_recorder_processes_impl()
+    process_table_read(walk_recorder_processes_impl)
 }
 
 /// Whether `args` runs `agent record` (the recorder's subcommand).
@@ -3820,11 +3831,12 @@ async fn load_session_events_from(
     recordings_dir: Option<&FsPath>,
     session_id: &str,
 ) -> LoadedSessionEvents {
-    count_history_load(session_id);
+    count_history_load("session_events", session_id);
     let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
     let loaded_ahr = load_ahr_session_events(recordings_dir, session_id).await;
     let ahr_events = loaded_ahr.events;
     let ahr_event_count = ahr_events.len();
+    count_history_load_events(sql_events.len() + ahr_event_count);
     LoadedSessionEvents {
         events: merge_session_event_sources(sql_events, ahr_events),
         ahr_event_count,
@@ -3862,9 +3874,12 @@ pub(crate) fn history_loads_of(session_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Count one read of `session_id`'s whole history ([`HISTORY_LOADS`]).
-pub(crate) fn count_history_load(session_id: &str) {
+/// Count one read of `session_id`'s whole history ([`HISTORY_LOADS`]), and
+/// export it as `ah_hub_history_loads_total{source}` (HHP audit X1).
+/// `source` names the reader: `session_events`, `wait_state`.
+pub(crate) fn count_history_load(source: &'static str, session_id: &str) {
     HISTORY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ah_hub_metrics::hub().history_loads_total.with(&[source]).inc();
     #[cfg(test)]
     {
         *HISTORY_LOADS_BY_SESSION
@@ -3875,6 +3890,15 @@ pub(crate) fn count_history_load(session_id: &str) {
     }
     #[cfg(not(test))]
     let _ = session_id;
+}
+
+/// Count the events a whole-history read decoded
+/// (`ah_hub_history_load_events_total`).
+pub(crate) fn count_history_load_events(events: usize) {
+    ah_hub_metrics::hub()
+        .history_load_events_total
+        .with(&[])
+        .add(u64::try_from(events).unwrap_or(u64::MAX));
 }
 
 /// [`load_session_events_from`]'s events alone, for the cache-warmth

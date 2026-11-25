@@ -799,6 +799,369 @@
   --modal-backdrop: rgb(0 0 0 / 0.6);
 }
 
+/* Graphite (dark): inspired by Visual Studio Code's default "Dark Modern" theme, MIT licence,
+   https://github.com/microsoft/vscode/tree/main/extensions/theme-defaults. Its neutral greys
+   (#1f1f1f editor, #181818 side bars), its blue focus and button, and its syntax hues. */
+:root[data-theme='graphite'],
+[data-theme='graphite'] {
+  --surface-page: #181818;
+  --surface-card: #1c1c1c;
+  --surface-overlay: #1f1f1f;
+  --surface-hover: #2a2d2e;
+  --surface-skeleton: #333333;
+  --surface-section: #1f1f1f;
+  --text-primary: #cccccc;
+  --text-secondary: #b4b4b4;
+  --text-muted: #9d9d9d;
+  --text-heading: #e7e7e7;
+  --text-inverse: #141414;
+  --border-default: #363636;
+  --border-subtle: #262626;
+  --border-active: rgb(77 170 252 / 0.5);
+  --brand-primary: #4daafc;
+  --brand-hover: #73bcfd;
+  --brand-light: rgb(77 170 252 / 0.1);
+  --brand-glow: rgb(77 170 252 / 0.4);
+  --status-active: #3cc6c0;
+  --status-active-text: #72d6d1;
+  --status-queued: #c586c0;
+  --status-queued-text: #d7a6d3;
+  --status-waiting: #e2c08d;
+  --status-waiting-text: #e2c08d;
+  --status-warning: #f0883e;
+  --status-warning-text: #f5a56c;
+  --status-error: #f14c4c;
+  --status-error-text: #f48771;
+  --status-success: #89d185;
+  --status-success-text: #a9dfa6;
+  --status-paused: #8f8f8f;
+  --status-paused-text: #bdbdbd;
+  --status-skipped: #808080;
+  --status-skipped-text: #a8a8a8;
+  --status-neutral: #808080;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #e2c08d;
+  --question-bg: rgb(226 192 141 / 0.08);
+  --question-bg-open: rgb(226 192 141 / 0.18);
+  --question-chip-bg: rgb(226 192 141 / 0.2);
+  --question-border: rgb(226 192 141 / 0.35);
+  --question-edge: #c9a26a;
+  --cmd-flag: #dcdcaa;
+  --cmd-string: #ce9178;
+  --cmd-path: #9cdcfe;
+  --cmd-op: #c586c0;
+  --cmd-var: #4fc1ff;
+  --cmd-redir: #d7ba7d;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
+  --surface-elevated: #252526;
+  --surface-inset: #141414;
+  --surface-input: #313131;
+  --surface-popup: #262626;
+  --terminal-bg: #181818;
+  --terminal-fg: #cccccc;
+  --terminal-selection: rgb(38 79 120 / 0.6);
+  --terminal-frame: #3c3c3c;
+  --lane-1: #3cc6c0;
+  --lane-2: #c586c0;
+  --lane-3: #e2c08d;
+  --lane-4: #89d185;
+  --lane-5: #4daafc;
+  --lane-6: #f14c4c;
+  --lane-7: #b180d7;
+  --lane-8: #f0883e;
+  --lane-9: #4ec9b0;
+  --lane-10: #9c9cf0;
+  --lane-11: #5cc8e6;
+  --lane-12: #e88bb4;
+  --manager-accent: #d7a6d3;
+  --border-popup: #8b8b8b;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
+  --border-interactive: #808080;
+  --ring-track: #454545;
+  --text-ghost: rgb(204 204 204 / 0.3);
+  --scrollbar-track: #181818;
+  --scrollbar-thumb: #424242;
+  --scrollbar-thumb-hover: #4f4f4f;
+  --scrollbar-thumb-active: #4daafc;
+  --output-error-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
+  --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
+  --diff-add-bg: color-mix(in oklch, #4fbf3a 11%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0b0c;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #b0b3b8;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(24 24 27 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #4daafc;
+  --overlay-accent-text: #141414;
+  --text-on-waiting: #141414;
+  --status-waiting-fill: #e2c08d;
+  --surface-chrome: var(--surface-section);
+  --action-primary: #0078d4;
+  --action-primary-hover: #026ec1;
+  --action-primary-text: #ffffff;
+  --modal-backdrop: rgb(0 0 0 / 0.6);
+}
+
+/* Charcoal (dark): inspired by the JetBrains IDEs' New UI "Dark" theme, Apache-2.0 licence,
+   https://github.com/JetBrains/intellij-community (platform/platform-resources/src/themes/expUI).
+   Its neutral greys (#1e1f22 editor, #2b2d30 tool windows), its blue button and its accents. */
+:root[data-theme='charcoal'],
+[data-theme='charcoal'] {
+  --surface-page: #1e1f22;
+  --surface-card: #232427;
+  --surface-overlay: #2b2d30;
+  --surface-hover: #393b40;
+  --surface-skeleton: #43454a;
+  --surface-section: #2b2d30;
+  --text-primary: #dfe1e5;
+  --text-secondary: #bcbec4;
+  --text-muted: #a4a7ae;
+  --text-heading: #f0f1f3;
+  --text-inverse: #1e1f22;
+  --border-default: #43454a;
+  --border-subtle: #2b2d30;
+  --border-active: rgb(84 138 247 / 0.5);
+  --brand-primary: #7aa7ff;
+  --brand-hover: #99bbff;
+  --brand-light: rgb(122 167 255 / 0.1);
+  --brand-glow: rgb(122 167 255 / 0.4);
+  --status-active: #3fc1c9;
+  --status-active-text: #7ad3d8;
+  --status-queued: #c08af0;
+  --status-queued-text: #d4b0f7;
+  --status-waiting: #d6ae58;
+  --status-waiting-text: #e0c07a;
+  --status-warning: #e08855;
+  --status-warning-text: #eaa47c;
+  --status-error: #f75464;
+  --status-error-text: #fa8a95;
+  --status-success: #5fb865;
+  --status-success-text: #8ccf90;
+  --status-paused: #90939a;
+  --status-paused-text: #bcbec4;
+  --status-skipped: #8a8d95;
+  --status-skipped-text: #a4a7ae;
+  --status-neutral: #8a8d95;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #e0c07a;
+  --question-bg: rgb(214 174 88 / 0.08);
+  --question-bg-open: rgb(214 174 88 / 0.18);
+  --question-chip-bg: rgb(214 174 88 / 0.2);
+  --question-border: rgb(214 174 88 / 0.35);
+  --question-edge: #c29a46;
+  --cmd-flag: #e6ca8a;
+  --cmd-string: #dba386;
+  --cmd-path: #70b6f7;
+  --cmd-op: #dc9fd3;
+  --cmd-var: #c4b0f9;
+  --cmd-redir: #5cc4cc;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
+  --surface-elevated: #2f3134;
+  --surface-inset: #191a1c;
+  --surface-input: #2b2d30;
+  --surface-popup: #313337;
+  --terminal-bg: #1e1f22;
+  --terminal-fg: #dfe1e5;
+  --terminal-selection: rgb(33 66 131 / 0.6);
+  --terminal-frame: #43454a;
+  --lane-1: #3fc1c9;
+  --lane-2: #c77dbb;
+  --lane-3: #d6ae58;
+  --lane-4: #5fb865;
+  --lane-5: #7aa7ff;
+  --lane-6: #f75464;
+  --lane-7: #c08af0;
+  --lane-8: #e08855;
+  --lane-9: #4fc1a6;
+  --lane-10: #959cf0;
+  --lane-11: #56a8f5;
+  --lane-12: #e88bb4;
+  --manager-accent: #c9adf8;
+  --border-popup: #8c9099;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
+  --border-interactive: #868a92;
+  --ring-track: #4e5157;
+  --text-ghost: rgb(223 225 229 / 0.3);
+  --scrollbar-track: #1e1f22;
+  --scrollbar-thumb: #43454a;
+  --scrollbar-thumb-hover: #4e5157;
+  --scrollbar-thumb-active: #7aa7ff;
+  --output-error-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
+  --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
+  --diff-add-bg: color-mix(in oklch, #4fbf3a 11%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0b0c;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #b0b3b8;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(24 24 27 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #7aa7ff;
+  --overlay-accent-text: #1e1f22;
+  --text-on-waiting: #1e1f22;
+  --status-waiting-fill: #d6ae58;
+  --surface-chrome: var(--surface-section);
+  --action-primary: #2e6ce6;
+  --action-primary-hover: #2862d9;
+  --action-primary-text: #ffffff;
+  --modal-backdrop: rgb(0 0 0 / 0.6);
+}
+
+/* Dusk (dark): inspired by GitHub's "Dark Dimmed" theme (Primer primitives), MIT licence,
+   https://github.com/primer/primitives. Its soft grey canvas (#22272e, #2d333b), its blue links,
+   its green primary button and its status hues, lightened where a word needs 4.5:1. */
+:root[data-theme='dusk'],
+[data-theme='dusk'] {
+  --surface-page: #1c2128;
+  --surface-card: #22272e;
+  --surface-overlay: #2d333b;
+  --surface-hover: #333a43;
+  --surface-skeleton: #444c56;
+  --surface-section: #22272e;
+  --text-primary: #adbac7;
+  --text-secondary: #a3afbb;
+  --text-muted: #9ca8b4;
+  --text-heading: #cdd9e5;
+  --text-inverse: #1c2128;
+  --border-default: #3d444d;
+  --border-subtle: #2d333b;
+  --border-active: rgb(83 155 245 / 0.5);
+  --brand-primary: #6cb6ff;
+  --brand-hover: #96d0ff;
+  --brand-light: rgb(108 182 255 / 0.1);
+  --brand-glow: rgb(108 182 255 / 0.4);
+  --status-active: #3fd0c6;
+  --status-active-text: #6fdcd4;
+  --status-queued: #b083f0;
+  --status-queued-text: #dcbdfb;
+  --status-waiting: #dbb02b;
+  --status-waiting-text: #e3bd4a;
+  --status-warning: #e0823d;
+  --status-warning-text: #f69d50;
+  --status-error: #ef5f57;
+  --status-error-text: #ff938a;
+  --status-success: #57ab5a;
+  --status-success-text: #8ddb8c;
+  --status-paused: #8593a1;
+  --status-paused-text: #adbac7;
+  --status-skipped: #7d8995;
+  --status-skipped-text: #9ca8b4;
+  --status-neutral: #7d8995;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #e3bd4a;
+  --question-bg: rgb(219 176 43 / 0.08);
+  --question-bg-open: rgb(219 176 43 / 0.18);
+  --question-chip-bg: rgb(219 176 43 / 0.2);
+  --question-border: rgb(219 176 43 / 0.35);
+  --question-edge: #c49a22;
+  --cmd-flag: #f69d50;
+  --cmd-string: #96d0ff;
+  --cmd-path: #6cb6ff;
+  --cmd-op: #ff938a;
+  --cmd-var: #dcbdfb;
+  --cmd-redir: #8ddb8c;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
+  --surface-elevated: #2d333b;
+  --surface-inset: #1c2128;
+  --surface-input: #22272e;
+  --surface-popup: #2d333b;
+  --terminal-bg: #1c2128;
+  --terminal-fg: #adbac7;
+  --terminal-selection: rgb(83 155 245 / 0.3);
+  --terminal-frame: #444c56;
+  --lane-1: #3fd0c6;
+  --lane-2: #dcbdfb;
+  --lane-3: #dbb02b;
+  --lane-4: #57ab5a;
+  --lane-5: #6cb6ff;
+  --lane-6: #e5534b;
+  --lane-7: #b083f0;
+  --lane-8: #f69d50;
+  --lane-9: #4fc1a6;
+  --lane-10: #959cf0;
+  --lane-11: #96d0ff;
+  --lane-12: #fc8dc7;
+  --manager-accent: #dcbdfb;
+  --border-popup: #8d9aa8;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
+  --border-interactive: #8492a0;
+  --ring-track: #545d68;
+  --text-ghost: rgb(173 186 199 / 0.3);
+  --scrollbar-track: #1c2128;
+  --scrollbar-thumb: #444c56;
+  --scrollbar-thumb-hover: #545d68;
+  --scrollbar-thumb-active: #6cb6ff;
+  --output-error-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
+  --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
+  --diff-add-bg: color-mix(in oklch, #4fbf3a 11%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0b0c;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #b0b3b8;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(24 24 27 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #6cb6ff;
+  --overlay-accent-text: #1c2128;
+  --text-on-waiting: #1c2128;
+  --status-waiting-fill: #dbb02b;
+  --surface-chrome: var(--surface-section);
+  --action-primary: #347d39;
+  --action-primary-hover: #2f7535;
+  --action-primary-text: #ffffff;
+  --modal-backdrop: rgb(0 0 0 / 0.6);
+}
+
 /* Solar Dark (dark): inspired by Solarized (dark), MIT licence, https://github.com/altercation/solarized.
    Solarized base03/base02 surfaces and its accents, lightened where a word needs 4.5:1. */
 :root[data-theme='solar-dark'],
@@ -1179,9 +1542,27 @@
   --spacing-gutter-page: 1.5rem;
   --spacing-gutter-grid: 0.5rem;
   /* The top bar's leading controls (the left sidebar toggle, the menu, the
-     workspace crumb): one gap between each, so the menu sits evenly between
-     its neighbors (the operator, 2026-11-24; top-bar.md TOP-68). */
-  --spacing-topbar-leading: 0.25rem;
+     workspace crumb's ▾) are evenly spaced as the eye sees them (the
+     operator, 2026-11-24; top-bar.md TOP-68), and a little wider than they
+     were ("slightly increase the distances"): 10 px between the toggle's and
+     the menu's boxes, 6 px between the menu's box and the crumb, whose ▾ has
+     2 px of padding before it; with the glyphs' own insets both visible gaps
+     are 18 px. */
+  --spacing-topbar-toggle: 0.625rem;
+  --spacing-topbar-leading: 0.375rem;
+  /* The fleet pulse strip: its padding around the indicators equals its gap
+     to the + New button (the operator, 2026-11-24; Fleet-Summary.md). */
+  --spacing-pulse: 0.25rem;
+  /* Both sidebars' header band, from the column's top edge to the filter
+     box's inset (the operator, 2026-11-24: the right sidebar's tab bar "a
+     height that precisely matches the height of the indicator and the + New
+     button area, so the positions of the filter boxes in both sidebars can be
+     vertically aligned"): the right sidebar's tab bar is this tall, and the
+     left sidebar's top row (the fleet pulse strip and + New) is this less its
+     top inset (inset-panel), so 34 px; both filter boxes then start
+     `inset-panel` below the band, at the same y (`h-sidebar-header`;
+     right-sidebar.md RSB-1, left-sidebar.md LSB-52). */
+  --spacing-sidebar-header: 2.625rem;
 
   /* Semantic color tokens — values come from :root / :root.light and the
      :root[data-theme] blocks */
@@ -2478,72 +2859,65 @@ select option {
  * Window-controls safe area (WUI-SH-9; specs/Design-System/WebUI/top-bar.md
  * TOP-57..TOP-59)
  * =============================================================================
- * In the Electron app on macOS the window has no title bar (`hiddenInset`):
- * the OS window controls (the traffic lights) are drawn over the WebUI's
- * top-left corner and the WebUI provides the window's drag area. Client start
- * marks the document `<html data-window-controls="macos-inset">`
- * (src/lib/window-controls.ts); Storybook sets the same attribute from its
- * `windowControls` toolbar global. Nothing here applies without it, so the
- * browser and the Windows/Linux app (native frame) are unaffected.
- *
- * The values are the CSS twin of `TRAFFIC_LIGHT_POSITION` in
- * electron-app/src/main/index.ts ({ x: 16, y: 25 }): three 12 px lights whose
- * centres are at x = 23, 43, 63 and y = 32, so the cluster ends at x ~= 70.
- *   --window-controls-inset-start  where a top bar's first control may start:
- *                                  the cluster's end and a 10 px gap.
- *   --window-controls-center-y     the lights' vertical centre, which is the
- *                                  centre of the top bar's control row (the
- *                                  shared top bar: a 10 px edge strip, then a
- *                                  44 px row, so 10 + 22 = 32).
- *   --window-titlebar-height       the height of the blank drag band a frame
- *                                  without a top bar draws (the shared top
- *                                  bar's height, so the lights sit as they do
- *                                  over a bar).
- * The window does not use `titleBarOverlay`, so the `titlebar-area-*` env()
- * variables are undefined and the values are fixed here rather than read from
- * env(): the lights' position is ours (trafficLightPosition), not the OS's.
+ * In the desktop app the WebUI draws the whole window and leaves room for the
+ * OS window controls, which the OS (macOS, Windows) or Electron (Linux) draws
+ * over it: the traffic lights at the top-left on macOS, minimize / maximize /
+ * close at the top-right on Windows and Linux. Client start reads where they
+ * are from the Window Controls Overlay (the same API on every OS) and marks
+ * the document `<html data-window-controls="start|end|both">` with the room
+ * they take as inline variables (src/lib/window-controls.ts); Storybook's
+ * `windowControls` global drives the same function with a simulated overlay.
+ * Nothing here applies without the mark, so the browser and the app with the
+ * native frame (or in full screen) are unaffected.
+ *   --window-controls-inset-start  the room at the left edge (macOS: the
+ *                                  lights with their 16 px margins, 86 px)
+ *   --window-controls-inset-end    the room at the right edge (Windows: three
+ *                                  ~46 px buttons; Linux: three 32 px buttons)
+ *   --window-controls-center-y     the controls' vertical centre (macOS 32 px,
+ *                                  the top bar row's axis; Windows/Linux 27 px,
+ *                                  the whole bar's centre)
+ *   --window-titlebar-height       the overlay's height: the blank drag band
+ *                                  a frame without a top bar draws
+ * The insets already hold the controls' own breathing room (the lights'
+ * margins, the buttons' padding), so a bar's padding next to them is
+ * `max(inset, own padding)`.
  *
  * A top bar carries `.window-titlebar`: it becomes the drag area, and every
- * interactive element in it stays clickable (`no-drag`). The bar itself
- * reserves the inset with the `window-inset:` variant on its first row, e.g.
- * `window-inset:pl-[var(--window-controls-inset-start)]`.
+ * interactive element in it stays clickable (`no-drag`). The bar reserves the
+ * insets with the `window-inset:` variant, e.g.
+ * `window-inset:pl-[max(var(--window-controls-inset-start),0.75rem)]`. The
+ * mark can sit on an element other than the root (a story with several bars),
+ * so every rule here is a descendant rule of `[data-window-controls]`.
  */
-@custom-variant window-inset (&:where([data-window-controls='macos-inset'] *));
+@custom-variant window-inset (&:where([data-window-controls] *));
 
 :root {
   --window-controls-inset-start: 0px;
+  --window-controls-inset-end: 0px;
   --window-controls-center-y: 0px;
   --window-titlebar-height: 0px;
 }
 
-:root[data-window-controls='macos-inset'] {
-  --window-controls-inset-start: 80px;
-  --window-controls-center-y: 32px;
-  --window-titlebar-height: 54px;
-}
-
 @layer components {
-  /* The blank drag band of a frame that has no top bar (AppFrame): the lights
-     sit in it instead of over the page's first row. */
+  /* The blank drag band of a frame that has no top bar (AppFrame): the
+     window controls sit in it instead of over the page's first row. */
   .window-titlebar-band {
     display: none;
   }
-  :root[data-window-controls='macos-inset']
-    .app-frame:not(:has(.window-titlebar))
-    > .window-titlebar-band {
+  :where([data-window-controls]) .app-frame:not(:has(.window-titlebar)) > .window-titlebar-band {
     display: block;
     flex: none;
     height: var(--window-titlebar-height);
     -webkit-app-region: drag;
   }
 
-  :root[data-window-controls='macos-inset'] .window-titlebar {
+  :where([data-window-controls]) .window-titlebar {
     -webkit-app-region: drag;
   }
   /* Everything one can click, type in or hover for a popup stays a control,
      inside a top bar and wherever an overlay (a menu, a dialog, a popup)
      covers one. `.window-no-drag` marks the rest (the activity strip). */
-  :root[data-window-controls='macos-inset']
+  :where([data-window-controls])
     .window-titlebar
     :is(
       a,
@@ -2568,7 +2942,7 @@ select option {
       [role='slider'],
       [role='tooltip']
     ),
-  :root[data-window-controls='macos-inset'] :is(.window-no-drag, .popup-surface, [role='dialog']) {
+  :where([data-window-controls]) :is(.window-no-drag, .popup-surface, [role='dialog']) {
     -webkit-app-region: no-drag;
   }
 }

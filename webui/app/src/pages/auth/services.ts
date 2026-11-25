@@ -9,6 +9,7 @@
  * functions over the API client), a story the stand-in (`stand-ins/auth.ts`).
  */
 
+import type { AuthApi } from '@agent-harbor/platform-contract/auth';
 import type { AuthSubmissionState } from '@agent-harbor/platform-contract/viewmodel/auth-vm';
 import type {
   DeviceDecision,
@@ -16,6 +17,8 @@ import type {
 } from '@agent-harbor/platform-contract/viewmodel/device-verification-vm';
 
 export interface AuthPageServices {
+  /** The account calls the platform's sign-in, sign-up and password-reset forms make. */
+  api: AuthApi;
   verifyEmail: (token: string) => Promise<AuthSubmissionState<{ message: string }>>;
   acceptInvitation: (
     token: string,

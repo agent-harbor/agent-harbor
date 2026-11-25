@@ -131,3 +131,60 @@ fn the_command_is_hidden_from_help() {
         "sanity: help lists the visible commands"
     );
 }
+
+fn reset_args(hub: &Hub) -> Vec<String> {
+    let mut args = hub.args();
+    args.push("--reset".to_string());
+    args
+}
+
+#[test]
+fn reset_removes_the_record_and_the_next_run_selects_again() {
+    let hub = Hub::new("");
+    assert_eq!(run_ah(&hub.root, &hub.args()).code, Some(0));
+    let record = hub.root.join("state/config/hub-selection.toml");
+    assert!(record.exists());
+
+    let run = run_ah(&hub.root, &reset_args(&hub));
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert!(run.stdout.contains("removed"), "{}", run.stdout);
+    assert!(!record.exists());
+
+    // The launcher file changes on purpose; the new run honours it.
+    fs::write(
+        hub.root.join("hub-launcher.env"),
+        "AH_PUBLIC_DOMAIN=hub.example.com\nAH_ACME_EMAIL=ops@example.com\n",
+    )
+    .unwrap();
+    let run = run_ah(&hub.root, &hub.args());
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert!(run.stdout.contains("tls acme"), "{}", run.stdout);
+}
+
+#[test]
+fn reset_exits_non_zero_while_the_hub_runs_and_keeps_the_record() {
+    let hub = Hub::new("");
+    assert_eq!(run_ah(&hub.root, &hub.args()).code, Some(0));
+    // A real live process stands for the hub: a sleeping child.
+    let mut hub_process = Command::new("sleep").arg("60").spawn().unwrap();
+    fs::write(
+        hub.root.join("state/server.pid"),
+        format!(
+            r#"{{"pid":{},"version":"0","started_at":"x","control_sock":"/tmp/x"}}"#,
+            hub_process.id()
+        ),
+    )
+    .unwrap();
+
+    let run = run_ah(&hub.root, &reset_args(&hub));
+    let _ = hub_process.kill();
+    let _ = hub_process.wait();
+
+    assert!(
+        matches!(run.code, Some(code) if code != 0),
+        "{:?}",
+        run.code
+    );
+    assert!(run.stderr.contains("running"), "stderr: {}", run.stderr);
+    assert!(hub.root.join("state/config/hub-selection.toml").exists());
+}
