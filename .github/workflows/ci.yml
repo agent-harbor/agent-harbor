@@ -194,6 +194,9 @@ jobs:
       - name: Verify the staged nFPM packages are readable by a container user
         run: just test-verify-electron-linux-staging
 
+      - name: Verify the nFPM package's app links its CLI to the payload instead of copying it
+        run: just test-stage-nfpm-electron-tree
+
       - name: Verify the CLI-only Homebrew formula is retired in favour of the cask
         run: just test-homebrew-formula-retired
 
@@ -209,6 +212,9 @@ jobs:
 
       - name: Verify the release's check of the nFPM packages it built
         run: just test-check-nfpm-packages
+
+      - name: Verify the release's check that the unified packages carry the Electron x64 app
+        run: just test-electron-linux-app-artifact
 
       - name: Verify the portable Linux tarball carries the polkit policy, oq, ah-mcp-connector and llm-api-proxy
         run: just test-portable-linux-tarball-contents

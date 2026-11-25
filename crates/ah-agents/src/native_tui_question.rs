@@ -356,6 +356,7 @@ mod tests {
         let choice = |agent, gate, labels: &[&str]| RecognizedQuestion {
             agent,
             gate,
+            review_step: false,
             prompt: "Run this command?".into(),
             kind: RecognizedKind::Choice {
                 options: labels
@@ -428,6 +429,7 @@ mod tests {
         let opencode = RecognizedQuestion {
             agent: QuestionAgent::OpenCode,
             gate: true,
+            review_step: false,
             prompt: "Permission required".into(),
             kind: RecognizedKind::Confirmation,
         };

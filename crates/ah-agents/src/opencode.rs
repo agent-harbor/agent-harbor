@@ -110,6 +110,12 @@ pub use ah_credentials::opencode_login::AUTH_CONTENT_ENV;
 /// under (`KeyPlan::opencode_member`), and `zai` the pay-as-you-go Z.ai API;
 /// models.dev lists `ZHIPU_API_KEY` for both (checked 2026-11-23,
 /// specs/3rd-Party-Agents/Zai-ZCode.md § "OpenCode provider-mapping path").
+///
+/// `minimax` is the member onboarding seals a MiniMax Token Plan key under;
+/// models.dev lists `MINIMAX_API_KEY` for it and for `minimax-coding-plan`,
+/// `minimax-cn` and `minimax-cn-coding-plan` (checked 2026-11-25 against
+/// OpenCode's models.dev cache, specs/3rd-Party-Agents/MiniMax-Code.md §
+/// "OpenCode provider-mapping path").
 pub fn provider_env_keys(provider: &str) -> &'static [&'static str] {
     match provider {
         "openai" => &["OPENAI_API_KEY"],
@@ -119,6 +125,9 @@ pub fn provider_env_keys(provider: &str) -> &'static [&'static str] {
         "openrouter" => &["OPENROUTER_API_KEY"],
         "opencode" => &["OPENCODE_API_KEY"],
         "zai-coding-plan" | "zai" => &["ZHIPU_API_KEY"],
+        "minimax" | "minimax-coding-plan" | "minimax-cn" | "minimax-cn-coding-plan" => {
+            &["MINIMAX_API_KEY"]
+        }
         _ => &[],
     }
 }
@@ -134,6 +143,8 @@ pub const KEY_VARIABLE_PROVIDERS: &[&str] = &[
     "openrouter",
     "opencode",
     "zai-coding-plan",
+    // The other MiniMax providers share `minimax`'s variable.
+    "minimax",
 ];
 
 /// The warning a one-shot OpenCode launch with no provider credential prints
@@ -1433,6 +1444,56 @@ mod tests {
                 Some(format!(
                     "{provider}/{}",
                     ah_domain_types::model_defaults::ZAI
+                )),
+                "{provider}"
+            );
+        }
+    }
+
+    /// MiniMax Code campaign M22: a launched `minimax` account (the member
+    /// onboarding seals a MiniMax Token Plan key under) and the other MiniMax
+    /// providers resolve both a provider and a model in OpenCode: the key
+    /// variable is `MINIMAX_API_KEY`, and a fresh configuration runs Agent
+    /// Harbor's MiniMax model, which every MiniMax provider on models.dev
+    /// offers, rather than OpenCode's own first choice (OpenCode Zen).
+    ///
+    /// Fails without the mapping: `provider_env_keys` returns nothing and
+    /// `opencode_model_for_provider` returns `None`, leaving the turn to Zen.
+    #[test]
+    #[serial_test::serial(env)]
+    fn opencode_minimax_account_resolves() {
+        use crate::test_support::EnvVarGuard;
+
+        let _guards: Vec<EnvVarGuard> = [
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_CONFIG",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "AH_MODEL_DEFAULT_MINIMAX",
+        ]
+        .into_iter()
+        .map(EnvVarGuard::remove)
+        .collect();
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let config = test_config(home.path(), work.path());
+
+        for provider in [
+            "minimax",
+            "minimax-coding-plan",
+            "minimax-cn",
+            "minimax-cn-coding-plan",
+        ] {
+            assert_eq!(
+                provider_env_keys(provider),
+                &["MINIMAX_API_KEY"],
+                "{provider}"
+            );
+            assert_eq!(
+                crate::opencode_model_for_provider(&config, provider),
+                Some(format!(
+                    "{provider}/{}",
+                    ah_domain_types::model_defaults::MINIMAX
                 )),
                 "{provider}"
             );

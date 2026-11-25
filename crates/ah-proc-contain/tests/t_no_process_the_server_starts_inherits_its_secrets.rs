@@ -19,8 +19,14 @@
 //! no scrub at all, and the server's own `/proc/<pid>/environ` is read by this
 //! process while the server is alive. Linux only, as the removal is.
 
-use ah_process_output::{ReliableOutput as _, ReliableWaitWithOutput as _};
-use std::io::{BufRead as _, Read as _, Write as _};
+// The re-run's helper (Linux only) is the one user of `ReliableOutput`,
+// `Read` and `Write`; elsewhere they would be unused imports.
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput as _;
+use ah_process_output::ReliableWaitWithOutput as _;
+use std::io::BufRead as _;
+#[cfg(target_os = "linux")]
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 

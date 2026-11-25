@@ -60,11 +60,13 @@ fn problem(err: &SandboxJobError) -> Response {
 }
 
 /// The installed manager, or the `501` every endpoint answers without one.
+/// While the manager is still opening in the background (an image started by
+/// an in-place hand-over), this waits for it: the sandbox-job capability only.
 /// (Errors are boxed: an axum `Response` is large.)
-fn manager(
+async fn manager(
     state: &AppState,
 ) -> Result<std::sync::Arc<crate::sandbox_jobs::SandboxJobManager>, Box<Response>> {
-    state.sandbox_jobs.clone().ok_or_else(|| {
+    state.sandbox_jobs.get().await.flatten().ok_or_else(|| {
         Box::new(problem(&SandboxJobError::SubstrateUnavailable {
             substrate: SandboxSubstrate::LocalSandbox,
             reason: "sandbox jobs are not enabled on this server".into(),
@@ -88,7 +90,7 @@ fn require_mutating_role(principal: &AuthenticatedTenantPrincipal) -> Result<(),
 
 /// `GET /api/v1/sandbox/capabilities`.
 pub async fn capabilities(State(state): State<AppState>) -> Response {
-    let m = match manager(&state) {
+    let m = match manager(&state).await {
         Ok(m) => m,
         Err(r) => return *r,
     };
@@ -106,7 +108,7 @@ pub async fn create(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let m = match manager(&state) {
+    let m = match manager(&state).await {
         Ok(m) => m,
         Err(r) => return *r,
     };
@@ -159,7 +161,7 @@ pub async fn get(
     State(state): State<AppState>,
     Path(job): Path<String>,
 ) -> Response {
-    let m = match manager(&state) {
+    let m = match manager(&state).await {
         Ok(m) => m,
         Err(r) => return *r,
     };
@@ -176,7 +178,7 @@ pub async fn list(
     State(state): State<AppState>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let m = match manager(&state) {
+    let m = match manager(&state).await {
         Ok(m) => m,
         Err(r) => return *r,
     };
@@ -233,7 +235,7 @@ pub async fn destroy(
     Path(job): Path<String>,
     axum::extract::Query(q): axum::extract::Query<DestroyQuery>,
 ) -> Response {
-    let m = match manager(&state) {
+    let m = match manager(&state).await {
         Ok(m) => m,
         Err(r) => return *r,
     };
@@ -267,7 +269,7 @@ pub async fn logs(
     Path(job): Path<String>,
     axum::extract::Query(q): axum::extract::Query<LogsQuery>,
 ) -> Response {
-    let m = match manager(&state) {
+    let m = match manager(&state).await {
         Ok(m) => m,
         Err(r) => return *r,
     };
@@ -318,7 +320,7 @@ pub async fn cleanup(
     State(state): State<AppState>,
     body: axum::body::Bytes,
 ) -> Response {
-    let m = match manager(&state) {
+    let m = match manager(&state).await {
         Ok(m) => m,
         Err(r) => return *r,
     };

@@ -1,0 +1,127 @@
+#+TITLE: The Windows release signs its installers after electron-builder packs them, so every binary inside is unsigned
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: code reading on origin/agents a412bd7c02f (the cited files are unchanged since 634b5cefbba); nothing was built or run on Windows
+  :area: =.github/workflows/release.yml= (=build-windows-x64=, =build-windows-arm64=, step "Sign Windows installers (Azure Artifact Signing)"), =scripts/sign-windows-local.sh= (=step_sign=), =Justfile= (=build-electron-windows-x64=, =build-electron-windows-arm64=), =electron-app/electron-builder.yml= (=win:=)
+  :related: [[file:../specs/Packaging.md][Packaging.md]] § "Code Signing" (Windows Packaging); [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP]]; the pending Windows installer decision MSI1 and MSI4 (voice-mgr, =bpp-msi-only-question.md=, 2026-11-25, audit row 19 and § 3.3)
+  :END:
+
+* Observed
+
+  The release signs the Windows installers only after electron-builder has
+  built and packed them:
+
+  1. Both Windows build jobs build with =dev-exec just
+     build-electron-windows-x64= (=-arm64=). The recipe runs =yarn
+     electron-builder --publish never --win --x64= with no signing
+     configuration: no =--config.win.signtoolOptions.sign= override appears
+     anywhere in =Justfile=, =scripts/= or =.github/= (=git grep -E
+     'customSign|signtoolOptions'= over those paths finds nothing), and CI
+     sets no =WIN_CSC_LINK=. electron-builder therefore signs nothing it
+     builds: not =Agent Harbor.exe=, not the NSIS uninstaller it embeds,
+     not the installer.
+  2. The next step, "Sign Windows installers (Azure Artifact Signing)",
+     runs =scripts/sign-windows-local.sh --x64 --skip-build= (=--arm64= in
+     the arm64 job). In Azure mode =step_sign= signs every =.exe= and
+     =.msi= under =electron-app/release/<version>/=, which includes the
+     outer =Agent Harbor Setup <ver>.exe=, the outer =.msi= and the
+     *unpacked* tree =win-unpacked/= (=Agent Harbor.exe=,
+     =resources\cli\ah.exe=, =ah-background.exe=, =llm-api-proxy.exe=,
+     =agentharborfs-winfsp-host.exe=, ...). The unpacked tree has already
+     been compressed into both installers by then, so its new signatures
+     never reach a user. What the installers extract is the unsigned
+     build output.
+  3. =scripts/verify-windows-installer-signatures.ps1= checks only the
+     top-level =Agent Harbor *.msi= / =*.exe= in =dist/=, so step 2 passes
+     the release gate while every installed binary is unsigned.
+  4. electron-builder writes =latest.yml= and the installer's =.blockmap=
+     during the build, from the bytes it produced. The post-build signature
+     changes the installer, so the sha512 and size in =latest.yml= and the
+     blockmap describe an installer that is never published. Today neither
+     file is collected or uploaded (=collect-windows-artifacts.ps1= takes
+     only =*.msi= and =* Setup *.exe=), so this is latent: it breaks
+     electron-updater (=sha512 checksum mismatch=, no install) the moment
+     the update metadata is published. Inferred from electron-builder
+     26.18.1's =NsisTarget= (signs, then =createBlockmap=) and the step
+     order above, not measured.
+
+  The local mode has the same ordering defect for the bundled CLI: with
+  =WIN_CSC_LINK= set, electron-builder signs =Agent Harbor.exe= and the
+  installer during the build, and =step_sign= then signs
+  =win-unpacked/resources/cli/*.exe= after the installers were packed, so
+  a locally built installer also ships unsigned =ah.exe= and its siblings.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "Code Signing" (Windows Packaging) says production CI signs
+  through electron-builder: "the release CI workflow applies the hook with
+  a CLI override" (=--config.win.signtoolOptions.sign=build-resources/customSign.cjs=),
+  and that electron-builder "signs the host =.exe= and the installer
+  itself", with a separate pass for =resources/cli/*.exe=. Design
+  Constraint 3 of § "Windows Packaging" requires Authenticode signing "to
+  avoid SmartScreen warnings", which concerns every executable a user
+  runs, not only the installer. Signing inside electron-builder puts
+  signed binaries into the installer and makes =latest.yml= and the
+  blockmap hash the signed installer, because =NsisTarget= signs before it
+  writes them.
+
+  The spec's own step 2 ("Sign the bundled CLI binaries") does not say
+  that the pass must happen *before* packing, and the script implements it
+  after. That sentence needs to say so when this is fixed (or be replaced
+  by =win.signExts= / a sign hook that electron-builder applies to the
+  extra resources), so the spec cannot be read as allowing the current
+  order.
+
+* Evidence
+
+  #+begin_src sh
+  git -C agent-harbor fetch -q origin agents
+  git -C agent-harbor show origin/agents:.github/workflows/release.yml | grep -n -E 'build-electron-windows|sign-windows-local'
+  git -C agent-harbor grep -n -E 'customSign|signtoolOptions' origin/agents -- Justfile scripts .github   # no output
+  git -C agent-harbor show origin/agents:scripts/sign-windows-local.sh | sed -n '/^step_sign()/,/^}/p'
+  git -C agent-harbor show origin/agents:scripts/verify-windows-installer-signatures.ps1 | grep -n Get-ChildItem
+  #+end_src
+
+  The "unsigned inside" claim follows from the step order; it has not been
+  confirmed on a signed build, because no signing certificate exists yet
+  (§ "Code Signing", *Gap*). =Get-AuthenticodeSignature= on
+  =resources\cli\ah.exe= after installing a signed release would confirm
+  it.
+
+* Suggested direction
+
+  This is decided by the Windows installer question pending as MSI1 (format)
+  and MSI4 (signing) in =bpp-msi-only-question.md=:
+
+  - *MSI1 (a), NSIS only, with MSI4 (a)* (recommended there): sign inside
+    electron-builder (=customSign.cjs= through the CLI override,
+    =win.signtoolOptions.publisherName= set), confirm =resources\cli\*.exe=
+    are signed inside the package (=win.signExts= if not), drop the
+    post-build pass from =release.yml=, and add
+    =scripts/check-windows-update-metadata.py=: =latest.yml= sha512/size
+    equal the signed =.exe=, the blockmap equals one regenerated from it,
+    and every PE file in the installer is Authenticode =Valid= on a signed
+    tag.
+  - *MSI1 (b) or (c)*: the same in-build signing fixes the MSI's contents
+    too; the metadata check applies only where an NSIS installer ships.
+  - *MSI4 (b)*, keep post-build signing and regenerate =latest.yml= and
+    the blockmap afterwards, fixes the hashes but not the unsigned inner
+    binaries, which are already packed. It does not satisfy § "Code
+    Signing" on its own.
+
+  Either way, extend =verify-windows-installer-signatures.ps1= (or the new
+  check) to look inside the installer, so the gate can no longer pass on
+  the outer file alone; write that check first and see it fail on today's
+  order.
+
+* Related
+
+  - [[file:../specs/Packaging.md][Packaging.md]] § "Code Signing", § "Design Constraints" (Windows Packaging).
+  - =issues/2026-11-12-the-windows-release-uploads-every-exe-under-the-electron-release-directory-including-unpacked-app-internals.org=
+    (resolved): the collection fix that stopped publishing =win-unpacked/=
+    files, which is why their post-build signatures now reach no one.
+  - =issues/2026-11-25-the-nsis-installer-force-kills-every-process-running-from-the-install-directory-on-upgrade-and-uninstall.org=,
+    the other defect of the same audit.

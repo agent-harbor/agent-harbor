@@ -252,6 +252,7 @@ async fn acp_thin_client_uses_unified_daemon() {
         expected_version: None,
         version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: Duration::from_secs(5),
+        launchd_registration: None,
     };
 
     let counter_for_closure = counter.clone();

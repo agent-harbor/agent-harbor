@@ -94,6 +94,21 @@ impl RecordedLifecycle {
         }
     }
 
+    /// Fold one agent-event record of the recording, in recording order:
+    /// `tag` is its `event_kind_tag`, `payload` its JSON. Only status,
+    /// orchestration and exit-log records are decoded: tool output, however
+    /// large, is skipped.
+    pub fn observe_record(&mut self, tag: u8, payload: &[u8], pending_mark: &mut Option<u64>) {
+        let decode = tag == EVENT_TAG_SESSION_INFO
+            || (tag == EVENT_TAG_AGENT_MESSAGE
+                && EXIT_LOG_PREFIXES.iter().any(|prefix| contains(payload, prefix)));
+        if decode {
+            if let Ok(event) = serde_json::from_slice::<SessionEvent>(payload) {
+                self.observe(&event, pending_mark);
+            }
+        }
+    }
+
     /// The lifecycle `events` describe.
     pub fn from_events<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) -> Self {
         let mut lifecycle = Self::default();
@@ -116,14 +131,7 @@ impl RecordedLifecycle {
         let mut pending = None;
         reader
             .visit_agent_event_records(|_ts, _idx, tag, payload| {
-                let decode = tag == EVENT_TAG_SESSION_INFO
-                    || (tag == EVENT_TAG_AGENT_MESSAGE
-                        && EXIT_LOG_PREFIXES.iter().any(|prefix| contains(payload, prefix)));
-                if decode {
-                    if let Ok(event) = serde_json::from_slice::<SessionEvent>(payload) {
-                        lifecycle.observe(&event, &mut pending);
-                    }
-                }
+                lifecycle.observe_record(tag, payload, &mut pending);
                 Ok(())
             })
             .with_context(|| format!("reading {}", events_ahr.display()))?;
