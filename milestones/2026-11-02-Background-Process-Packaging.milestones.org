@@ -2504,18 +2504,29 @@
       fails_first: postinstall creates no users/.
       status: pending
     - test_name: C, ordinary users on the installed .deb and .rpm (container)
-      file: tests/native-linux-package-upgrade/run-user-scope-test.sh
-      description: In the IVA Docker nFPM harness, as root, install N, then
-        useradd alice and bob. As alice, ah daemon serve stays up and its
-        reference is in users/<alice>/; a typed pin lands there. Root installs
-        N+1; cleanup of N refuses and names alice's references; after alice
-        stops, it succeeds. bob cannot read alice's directory; a
-        users/<uid> squatted by bob for carol, created afterwards, gives carol
-        the named refusal; flock -s on the gate makes root's activation fail
-        within the wait (AH_ACTIVATION_GATE_WAIT_SECONDS=5) and name the
-        holder; alice's ah upgrade apply fails naming the package manager.
-        Migration: a v0.6.17-shaped store upgraded to the new package gets
-        users/ 1733 and keeps root's references. .apk and pacman through IVA
+      file: tests/native-linux-package-upgrade/run-user-scope-test.sh (just
+        test-native-linux-user-scope deb, and rpm)
+      description: In Docker (ubuntu:24.04 for the .deb, fedora:40 for the
+        .rpm), with real root and real second users. Migration from the real
+        release: root installs the published v0.6.17 agent-harbor-cli and
+        agent-harbor-fs, byte for byte as apt.agent-harbor.com and
+        yum.agent-harbor.com serve them (the repositories the install script
+        configures; their SHA-256 recorded), starts a 0.6.17 root daemon, and
+        switches to the new agent-harbor N: users/ is 1733, the gate 0644,
+        bob (created before) has users/<bob>/ 0700, and root's 0.6.17
+        reference and daemon survive. As alice (created after), ah daemon
+        serve stays up and ah agent record pins, both under users/<alice>/.
+        The pin here is ah agent record's runner reference; the
+        session-obligation pin of a managed launch takes the same scope and
+        is covered by L2. bob cannot list users/ or read alice's scope; a
+        users/<uid> squatted by bob for dave, created afterwards, gives dave
+        the named refusal and is left and named by the next install; alice's
+        flock -s on the gate makes root's activation of N+1 fail within
+        AH_ACTIVATION_GATE_WAIT_SECONDS=5, naming alice, with current
+        unchanged, and repeating the configuration then completes it (erin,
+        created before it, gets users/<erin>/); cleanup of N refuses naming
+        alice's scope, and her ah upgrade apply names the package manager;
+        after alice stops, cleanup removes N. .apk and pacman through IVA
         M6's matrix.
       fails_first: alice's ah daemon serve exits with Permission denied.
       status: pending
