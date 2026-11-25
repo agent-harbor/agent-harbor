@@ -61,7 +61,8 @@ export interface TimeSeriesChartProps {
   format: (value: number) => string;
   /** Formats a time for the axis, the readout and the table. */
   formatTime: (t: number) => string;
-  reference?: { value: number; label: string } | null;
+  /** A reference rule: dashed for a target, solid for an ideal. */
+  reference?: { value: number; label: string; dashed?: boolean } | null;
   /** Shaded spans with what they mean (shown in the legend). */
   bands?: { label: string; spans: readonly ChartBand[] } | null;
   /** The value axis's top at least this (a capacity, 100 %). */
@@ -212,6 +213,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                     y2="4"
                     stroke="var(--text-secondary)"
                     stroke-width="1.5"
+                    stroke-dasharray={ref().dashed ? '3 2' : undefined}
                   />
                 </svg>
                 {ref().label}
@@ -303,6 +305,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                 stroke="var(--text-secondary)"
                 stroke-opacity="0.8"
                 stroke-width="1"
+                stroke-dasharray={ref().dashed ? '4 3' : undefined}
                 data-reference=""
               />
             )}

@@ -143,6 +143,9 @@ describe('near the practical limit', () => {
       'operator.away_work',
       'operator.delegate',
     ]);
+    // Its rented machine idles: a release remedy is offered beside them.
+    const r = await createSimFleetPulseServices({ scenario: 'remedies-left', seed: 11 }).remedies();
+    expect(r.state === 'ready' && r.value.map(x => x.action)).toContain('release.stop_rented');
   });
 });
 
@@ -167,18 +170,26 @@ describe('acquisition capped', () => {
 });
 
 describe('the away-hours remedy', () => {
-  it('is offered first where the operator binds and capacity idles while they are away', async () => {
+  it('is offered where the operator binds and capacity idles while they are away, after the remedies that need none of their time', async () => {
     for (const scenario of ['away', 'remedies-left'] as const) {
       const services = createSimFleetPulseServices({ scenario, seed: 11 });
       const r = await services.remedies();
       if (r.state !== 'ready') throw new Error('remedies not ready');
-      expect(r.value[0]?.action, scenario).toBe('operator.away_work');
-      expect(r.value[0]!.summary).toMatch(
-        /^Use the hours you're away by asking the manager to plan for them: \d+ session-hours (of compute )?unused last week$/,
+      const actions = r.value.map(x => x.action);
+      const at = actions.indexOf('operator.away_work');
+      expect(at, scenario).toBeGreaterThan(-1);
+      // Away-Hours.md § Ranking: after the remedies that need none of the
+      // operator's time, before those that do.
+      expect(actions.indexOf('operator.delegate'), scenario).toBeLessThan(at);
+      for (const needs of ['backlog.unblock', 'operator.interview'])
+        if (actions.includes(needs)) expect(actions.indexOf(needs), scenario).toBeGreaterThan(at);
+      const away = r.value[at]!;
+      expect(away.summary).toMatch(
+        /^Use the hours you're away by asking the manager to plan for them: [\d.]+k? session-hours (of compute )?unused last week$/,
       );
-      expect(r.value[0]!.runs_inline).toBe(true);
+      expect(away.runs_inline).toBe(true);
       // Accepting it opens a Manager conversation.
-      const accepted = await services.acceptRemedy(r.value[0]!);
+      const accepted = await services.acceptRemedy(away);
       expect(accepted.state === 'ready' && accepted.value.href).toBe('/c/conv-away-hours');
     }
   });

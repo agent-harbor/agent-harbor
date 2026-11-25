@@ -16,6 +16,7 @@ import {
   typicalAwayWindow,
 } from '../lib/fleet-summary/away-capacity';
 import type { BalanceSample, OperatorAttention } from '../lib/fleet-summary/model';
+import { fmtCount } from '../lib/fleet-summary/operator-numbers';
 
 const HOUR = 3_600_000;
 const WEEK = 7 * 86_400_000;
@@ -112,7 +113,7 @@ describe('away-capacity-unused', () => {
     const e = awayCapacityUnused(nights, away, 3600, 105);
     expect(awayEvidenceHolds(e, WEEK)).toBe(true);
     expect(awaySummary(e, WEEK)).toBe(
-      `Use the hours you're away by asking the manager to plan for them: ${Math.round(e.unused.combined)} session-hours unused last week`,
+      `Use the hours you're away by asking the manager to plan for them: ${fmtCount(e.unused.combined)} session-hours unused last week`,
     );
     // Presence unknown: too few present hours.
     expect(awayEvidenceHolds({ ...e, present_hours: 4 }, WEEK)).toBe(false);

@@ -156,7 +156,7 @@ export interface FleetPulseVM {
   headline: Accessor<string | null>;
   /** The strip's balance word: the binding resource, "Balanced", "Unknown". */
   balanceWord: Accessor<string | null>;
-  /** The tray header line (Fleet-Popup.md § Header): "12 active on 5 machines · 3.4k tok/s · 88%". */
+  /** The tray header line (Fleet-Popup.md § Header): "12 working on 5 machines · 3.4k tok/s · 88%". */
   header: Accessor<string>;
   /** The strip's accessible name: every glance value in words. */
   stripLabel: Accessor<string>;
@@ -195,8 +195,20 @@ export interface FleetPulseVM {
   isOpen: Accessor<boolean>;
   /** Opens the dialog on `view`, the indicator `focus` highlighted (the tile that was clicked). */
   open(view?: DialogView, focus?: Indicator | null): void;
-  /** The indicator the dialog opened on, `null` from the overview. */
+  /**
+   * The indicator in focus: the one whose details are open, else the tile
+   * the dialog was opened from until another node opens (a transient "came
+   * from here"), else `null`.
+   */
   focus: Accessor<Indicator | null>;
+  /** The tile the dialog was opened from, until another node opens; `null` from the overview. */
+  cameFrom: Accessor<Indicator | null>;
+  /**
+   * The node the user opened last (a click or a key on its button), `null`
+   * after a deep link: its area takes the focus; any opened area scrolls
+   * into view.
+   */
+  userOpened: Accessor<string | null>;
   /** The indicators' window. */
   indicatorRange: Accessor<IndicatorRange>;
   setIndicatorRange(range: IndicatorRange): void;
@@ -334,6 +346,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   // its details closed so the verdict stays above the fold; an open
   // indicator node counts too.
   const [focusSignal, setFocusSignal] = createSignal<Indicator | null>(null);
+  const [userOpened, setUserOpened] = createSignal<string | null>(null);
   const focus = createMemo<Indicator | null>(() =>
     INDICATORS.includes(path()[0] ?? '') ? (path()[0] as Indicator) : focusSignal(),
   );
@@ -538,8 +551,8 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     const count = m ? m.online + m.offline : 0;
     parts.push(
       m
-        ? `${f.activeAgents} active on ${count} machine${count === 1 ? '' : 's'}`
-        : `${f.activeAgents} active`,
+        ? `${f.activeAgents} working on ${count} machine${count === 1 ? '' : 's'}`
+        : `${f.activeAgents} working`,
     );
     parts.push(`${formatRate(f.tokensPerSec)} tok/s`);
     const b = burn();
@@ -783,6 +796,8 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     cpuWords,
     isOpen,
     focus,
+    cameFrom: focusSignal,
+    userOpened,
     indicatorRange,
     setIndicatorRange(next) {
       if (next === indicatorRange()) return;
@@ -815,6 +830,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
       batch(() => {
         setClock(now());
         setFocusSignal(at);
+        setUserOpened(null);
         setPath(next === 'overview' ? [] : ['capacity', `factor:${next}`]);
         setOpen(true);
       });
@@ -833,7 +849,13 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     path,
     toggleNode(level, id) {
       const p = path();
-      setPath(p[level] === id ? p.slice(0, level) : [...p.slice(0, level), id]);
+      const opening = p[level] !== id;
+      batch(() => {
+        // "Came from this tile" lasts until the user opens a node.
+        setFocusSignal(null);
+        setUserOpened(opening ? id : null);
+        setPath(opening ? [...p.slice(0, level), id] : p.slice(0, level));
+      });
     },
     closeNode(level) {
       setPath(path().slice(0, level));
@@ -842,7 +864,11 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
       setPath([]);
     },
     openPath(next) {
-      setPath([...next]);
+      batch(() => {
+        setFocusSignal(null);
+        setUserOpened(null);
+        setPath([...next]);
+      });
     },
     tokensByModel,
     sessionsBreakdown: breakdown,
