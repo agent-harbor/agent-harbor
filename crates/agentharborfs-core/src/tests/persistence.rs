@@ -574,3 +574,122 @@ fn a_format_1_store_is_upgraded_and_reclaims() {
     assert_eq!(blob_names(&store).len(), 1);
     assert_eq!(read_file(&core, &pid, "/kept"), b"kept");
 }
+
+fn parent_of(core: &FsCore, branch: BranchId) -> Option<BranchId> {
+    core.branch_list()
+        .into_iter()
+        .find(|b| b.id == branch)
+        .unwrap_or_else(|| panic!("branch {branch} is not listed"))
+        .parent_branch
+}
+
+fn snapshot_record(core: &FsCore, snapshot: SnapshotId) -> Option<crate::types::SnapshotRecord> {
+    core.snapshot_records().into_iter().find(|s| s.id == snapshot)
+}
+
+/// WA3b D1 (`tree_parent_is_genesis`, and the AgentHarborFS shape of
+/// `tree_deleting_a_parent_keeps_its_children_agentharborfs` at the core):
+/// a branch records the branch its snapshot was taken of as its parent, once;
+/// deleting the parent deletes it only, its children keep their content and
+/// their recorded parent, also across a reopen; the snapshot a child was made
+/// from survives as an orphan (`EBUSY` to delete) until its last dependent is
+/// deleted, and then everything the tree held is reclaimed.
+#[test]
+fn a_branch_keeps_its_genesis_parent_and_its_orphan_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let (b, c, d, sb, sc, before);
+    {
+        let core = open(&store);
+        let pid = core.register_process(1000, 1000, 0, 0);
+        write_file(&core, &pid, "/base", &vec![b'b'; 4096]);
+        let base = core.snapshot_create(None).unwrap();
+        core.commit().unwrap();
+        before = blob_names(&store);
+
+        b = core.branch_create_from_snapshot(base, Some("b")).unwrap();
+        assert_eq!(
+            parent_of(&core, b),
+            None,
+            "a snapshot of the lower layer has no source branch"
+        );
+        in_branch(&core, &pid, b, || {
+            write_file(&core, &pid, "/in-b", &vec![b'B'; 8192])
+        });
+        sb = core.snapshot_create_for_branch(b, None).unwrap();
+        c = core.branch_create_from_snapshot(sb, Some("c")).unwrap();
+        in_branch(&core, &pid, c, || {
+            write_file(&core, &pid, "/in-c", &vec![b'C'; 8192])
+        });
+        sc = core.snapshot_create_for_branch(c, None).unwrap();
+        d = core.branch_create_from_snapshot(sc, Some("d")).unwrap();
+        assert_eq!(parent_of(&core, c), Some(b));
+        assert_eq!(parent_of(&core, d), Some(c));
+        assert_eq!(snapshot_record(&core, sb).unwrap().source_branch, Some(b));
+
+        core.branch_delete(b, true).unwrap();
+        assert_eq!(
+            parent_of(&core, c),
+            Some(b),
+            "the parent is genesis: kept after B is deleted"
+        );
+        in_branch(&core, &pid, c, || {
+            assert_eq!(read_file(&core, &pid, "/in-b"), vec![b'B'; 8192]);
+            write_file(&core, &pid, "/still-writable", b"yes");
+        });
+        assert!(
+            snapshot_record(&core, sb).unwrap().orphaned,
+            "B's snapshot C was made from is an orphan"
+        );
+        assert!(
+            matches!(core.snapshot_delete(sb), Err(FsError::Busy)),
+            "an orphan with a dependent is busy"
+        );
+        core.commit().unwrap();
+    }
+    let core = open(&store);
+    let pid = core.register_process(1000, 1000, 0, 0);
+    assert_eq!(parent_of(&core, c), Some(b), "the parent survives a reopen");
+    assert_eq!(parent_of(&core, d), Some(c));
+    assert!(snapshot_record(&core, sb).unwrap().orphaned);
+
+    core.branch_delete(c, true).unwrap();
+    assert!(
+        snapshot_record(&core, sb).is_none(),
+        "the orphan goes with its last dependent"
+    );
+    assert!(
+        snapshot_record(&core, sc).unwrap().orphaned,
+        "C's snapshot D depends on is now an orphan"
+    );
+    in_branch(&core, &pid, d, || {
+        assert_eq!(read_file(&core, &pid, "/in-c"), vec![b'C'; 8192])
+    });
+    core.branch_delete(d, true).unwrap();
+    assert!(snapshot_record(&core, sc).is_none());
+    assert_eq!(
+        blob_names(&store),
+        before,
+        "everything the tree held is reclaimed"
+    );
+}
+
+/// A snapshot of a deleted branch that nothing was made from is not an
+/// orphan kept for anyone: it stays, as an explicit snapshot, until it is
+/// deleted (only snapshots with dependents are released with their last
+/// dependent).
+#[test]
+fn a_snapshot_without_dependents_outlives_its_deleted_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir.path().join("store"));
+    let pid = core.register_process(1000, 1000, 0, 0);
+    write_file(&core, &pid, "/base", b"base");
+    let base = core.snapshot_create(None).unwrap();
+    let b = core.branch_create_from_snapshot(base, None).unwrap();
+    let sb = core.snapshot_create_for_branch(b, Some("kept")).unwrap();
+    core.branch_delete(b, true).unwrap();
+    let record = snapshot_record(&core, sb).expect("the snapshot stays");
+    assert!(record.orphaned);
+    let later = core.branch_create_from_snapshot(sb, None).expect("and can still be branched");
+    assert_eq!(parent_of(&core, later), Some(b));
+}
