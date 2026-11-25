@@ -3,7 +3,7 @@ status: Draft
 last_updated: 2026-11-25
 ---
 
-<!-- cspell:words AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi Recalc Fritsch -->
+<!-- cspell:words underutilization AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi Recalc Fritsch -->
 
 # Fleet Summary
 
@@ -69,6 +69,7 @@ touches the part named here.
 | The first screen: the indicators, the bottleneck and what would help, the "You" numbers (your answers, resolved without you, median answer, active time over the activity span); the rest in three groups opened on demand (your activity, capacity and waste, what changed) | **Settled** (the operator, 2026-11-25)                                                           | [§ The dialog](#the-dialog)                                                                                                                                                                                               | The popup's layout stays the tray presentation's; it shows no "You" numbers and no activity (the app has them).                                                                                       |
 | The operator's activity (24h, 7d by default, 30d) and numbers: active time, typed or dictated, words read, your answers, resolved without you, median answer, policies codified                                                                                              | **Settled** (the operator, 2026-11-25)                                                           | [§ The operator's numbers](#the-operators-numbers)                                                                                                                                                                        | Nothing in the popup.                                                                                                                                                                                 |
 | Near the practical limit: the operator binds, resolved without you ≥ 80 % over ≥ 20 answers, active time ≥ 25 h a week; then the verdict reassures and no remedy asks for answers                                                                                            | **Settled** (the operator, 2026-11-25)                                                           | [Remedies.md → Near the practical limit](Remedies.md#near-the-practical-limit)                                                                                                                                            | Show the reassuring sentence instead of the bottleneck sentence, drop `backlog.unblock`, title the remedies "If you have time"; compute it from G7 and G8 like the app until the snapshot carries it. |
+| Away hours: the `operator.away_work` remedy, offered on the `away-capacity-unused` evidence only (unused compute or inference during away windows over 7 days); its line "Use the hours you're away by …"; accepting opens a Manager conversation and goes to `/c/<id>`      | **Settled** for the presentations (2026-11-25; Away-Hours.md proposed, awaiting the operator)    | [§ Remedies](#remedies), [Away-Hours.md](Away-Hours.md#the-remedy-operatoraway_work)                                                                                                                                      | Show the server's `summary`; on activation accept it and open the app on the conversation (`agent-harbor://` link to `/c/<id>`, ☐ not yet handled by the app).                                        |
 | The per-machine CPU profile (one point per executor, sorted)                                                                                                                                                                                                                 | **Settled**, the app's compute drill-down only                                                   | [§ Fleet CPU profile](#fleet-cpu-profile)                                                                                                                                                                                 | Do not build in the popup.                                                                                                                                                                            |
 | The balance square, its factor rows, the three factor bars of 2026-11-18, the header's burn sparkline, the fleet rows as a section                                                                                                                                           | **Superseded** (2026-11-25); the square is removed from the code                                 | [§ The balance square](#the-balance-square), [§ The dialog](#the-dialog) (Dropped)                                                                                                                                        | Do not build.                                                                                                                                                                                         |
 | The WebUI strip's tiles and + New                                                                                                                                                                                                                                            | **Settled**, WebUI only                                                                          | [§ The top row](#the-top-row)                                                                                                                                                                                             | Not part of the popup.                                                                                                                                                                                |
@@ -98,6 +99,11 @@ touches the part named here.
 - 2026-11-25: near the practical limit, the verdict reassures and no remedy
   asks for answers (the operator: "we can say something reassuring that the
   fleet is already operating near what's practically possible").
+- 2026-11-25: the away-hours remedy, `operator.away_work`: offered when
+  compute or inference went unused while the operator was away, whatever
+  policies exist; it asks the fleet manager to set up away-hours work (the
+  operator: "as long as this works, the remedy won't be suggested again
+  (because it measures only the evidence of underutilization)").
 
 ## Summary
 
@@ -592,6 +598,17 @@ presentation says the same words; the action is the remedy's **`href`**
 (its page) unless `runs_inline` (no money, no decision) lets it run from the
 summary. A remedy without a summary is not listed. With no offered remedy the
 section says so (the popup omits it, per Fleet-Popup.md).
+
+_Proposed 2026-11-25:_ **`operator.away_work`**
+([Away-Hours.md → The remedy](Away-Hours.md#the-remedy-operatoraway_work))
+is listed like the others, with its own outcome ("Use the hours you're away
+by asking the manager to plan for them: 41 session-hours unused last week").
+It is `runs_inline`: activating its line accepts it
+(`POST /api/v1/fleet/remedies/{id}/accept`), which opens a Manager
+conversation, and the presentation then goes to the `href` of the accepted
+remedy, `/c/<conversation id>` (the tray opens the app there). It is offered
+only on the away evidence, so a presentation never decides on its own
+whether to show it.
 
 ### Drill-downs
 

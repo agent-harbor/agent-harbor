@@ -976,6 +976,28 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Notes**: See [Remedies.md](Fleet-Balance/Remedies.md). Kinds: inference,
   compute, backlog, operator (proposed 2026-11-24) and release.
 
+**Away Window**
+
+- **Definition**: A stretch of at least two hours (any length within quiet
+  hours) in which the operator verdict is `away`: no front-end activity and
+  no answer from the operator.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Away-Hours.md → Away windows](Fleet-Balance/Away-Hours.md#away-windows).
+  The `away-capacity-unused` evidence measures the compute and inference
+  left unused in them, and the `fleet.away_spare` condition holds in them
+  while capacity is spare.
+
+**Away-Hours Policy**
+
+- **Definition**: How a fleet uses the operator's away windows: the work,
+  its mechanisms (trigger bindings on `fleet.away_spare`, scheduled tasks or
+  the fleet manager's own wakes), its guards and its morning report, kept by
+  the fleet manager in `.ah/manager/away-hours.md`.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Away-Hours-Work.md](../ah-lib/guides/Away-Hours-Work.md) and its
+  template. The `operator.away_work` remedy asks the manager to write one and
+  measures only whether the capacity is used, not whether a policy exists.
+
 **Purchase Request**
 
 - **Definition**: A durable inbox request in which a person completes a

@@ -86,7 +86,7 @@ SUBCOMMANDS:
 OPTIONS (list):
   --status <STATUS>       offered (default), accepted, in_progress,
                           waiting_on_person, done, all
-  --kind <KIND>           inference, compute, backlog, release
+  --kind <KIND>           inference, compute, backlog, operator, release
 ```
 
 Exit status: 0 on success, 2 for usage errors, 3 when a remedy is not found or
@@ -96,6 +96,37 @@ for lack of authority. The refusal message names the missing grant.
 Automatic renting is not a remedy subcommand. It is a configuration policy,
 for example `ah config set fleet.remedies.rent.policy automatic --scope user`
 ([Compute-Remedies.md → Rental policy](../Fleet-Balance/Compute-Remedies.md#rental-policy)).
+
+## `ah fleet away`
+
+☐ Proposed 2026-11-25 ([Away-Hours.md](../Fleet-Balance/Away-Hours.md)).
+
+```text
+ah fleet away [OPTIONS]
+
+DESCRIPTION: Capacity while the operator is away: the away condition now
+             (fleet.away_spare) and the away-capacity-unused evidence over a
+             span: away hours, compute and inference offered and unused, the
+             session-hours worked by origin, ready work that waited, quota
+             reset unused, and whether the evidence holds.
+
+OPTIONS:
+  --span <DURATION>       The evidence's span (default: fleet.balance.away.span, 7d)
+  --windows               Add one row per away window of the span
+  --now                   Only the away condition now
+```
+
+Default output:
+
+```text
+Away now: no (present since 08:05)
+Last 7d: 71.5 h away · unused: compute 82 % (331 sh), inference 64 % (121 sh), both 41 sh
+Worked while away: operator 60 sh, manager 3.5 sh · quota reset unused 12 sh
+Evidence: holds (raise at 50 %, clear under 30 %) · remedy rem_01J… offered
+```
+
+`sh` is session-hours. The data is `GET /api/v1/fleet/away` and
+`GET /api/v1/fleet/away/evidence`.
 
 ## `ah fleet hunt`
 

@@ -382,7 +382,7 @@ Pool**, **Sustainable Sessions**, **Binding Resource**, **Deficit**,
 **Perishable Surplus**, **Remedy**, **Purchase Request**, **Managed Executor**,
 **Issue-Hunting Campaign**, **Cost per Session-Hour**, **Compute Acquisition
 Document**, **Operator Capacity**, **Attention Signals**, **Balance Square**,
-**Operator Interview**; and, under
+**Operator Interview**, **Away Window**, **Away-Hours Policy**; and, under
 [Memory & Knowledge](../Glossary.md#memory--knowledge), **Dreaming Session**
 and **Workspace Knowledge Base**.
 
