@@ -1,0 +1,40 @@
+# Spec-Review Campaign — data directory
+
+Companion data of
+[`../2026-11-25-Spec-Review-Campaign.milestones.org`](../2026-11-25-Spec-Review-Campaign.milestones.org).
+The `.milestones.org` file is the plan and the status index. This directory holds
+what the plan refers to. Everything here is committed so that a session which
+has lost its context can resume from the repository alone.
+
+## Resume protocol (read this first after a restart or compaction)
+
+1. Read the plan's `* Document` drawer: `:current_milestone:` and `:next_steps:`.
+2. Read [`decisions.md`](decisions.md) for the open and settled decisions.
+3. Read [`friction-log.md`](friction-log.md) tail: the last entries say what
+   went wrong most recently.
+4. Read `ledgers/` for the per-cluster state (`ledgers/<wave>.md`).
+5. Check `git log -- milestones/2026-11-25-Spec-Review-Campaign*` for what was
+   committed since.
+6. Do not trust a previous session's claim that something ran. Check the
+   artifact (bundle file, raw review answer, issue record) exists.
+
+## Contents
+
+| Path              | What                                                                                                                                                                                                                                                     |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `clusters/`       | Raw cluster proposals from the first clustering pass (2026-11-25), one `.md` and `.json` per repo group. Schema: `[{name, repo, rationale, primer, files, est_tokens, seams, notes}]`. These are inputs, superseded by `master-table.md` once M1 is done |
+| `master-table.md` | (M1) The merged, verified, prioritized cluster table. The single list the campaign works from                                                                                                                                                            |
+| `decisions.md`    | Open and settled decisions, with who decided and when                                                                                                                                                                                                    |
+| `friction-log.md` | Append-only log of every point where a tool, spec or guide was wrong, ambiguous or missing a step. Feeds M7 and M6                                                                                                                                       |
+| `experiment/`     | (M3–M5) Experiment protocol, raw answers, scoring sheets, analysis                                                                                                                                                                                       |
+| `ledgers/`        | (M8+) Per-wave refinement ledgers: round records and convergence verdicts per cluster                                                                                                                                                                    |
+
+## Conventions
+
+- **Append, do not rewrite**, in `friction-log.md` and `ledgers/`. Corrections
+  are new entries that point at the entry they correct.
+- **Every claim carries evidence**: a path, a commit, a command and its output
+  location. A result recorded without its raw artifact is not a result.
+- **Dates are absolute** (`2026-11-25`), never "today".
+- **Private paths**: cluster files name private specification repositories. See
+  decision D1 before copying anything from here into a public repository.
