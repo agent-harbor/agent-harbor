@@ -1227,6 +1227,7 @@
     "getsectiondata",
     "getsid",
     "getsize",
+    "getsockname",
     "getsockopt",
     "gettime",
     "getuid",
