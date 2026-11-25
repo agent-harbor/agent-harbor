@@ -139,3 +139,11 @@ python3 r4_corpus.py --check
 python3 r4_bench.py run --prereg-commit <sha> --export results/<date>-m4-r4-fallback
 python3 check_r4_results.py results/<date>-m4-r4-fallback.json
 ```
+
+**Result (2026-11-25, m4, gpu-server-001's llama.cpp):** 39 of 40
+interpreted right (97.5 %), 1 asked about (2.5 %), 0 wrong commits, latency
+median 0.93 s (p10 0.73, p90 1.96): **FAIL** on latency alone
+([results/2026-11-25-m4-r4-fallback.md](results/2026-11-25-m4-r4-fallback.md)).
+gpu-server-001's load was 121-140 during the run, and the server's own time
+per call had a median of 0.78 s; the reply's pretty-printed JSON about
+doubles the tokens generated.
