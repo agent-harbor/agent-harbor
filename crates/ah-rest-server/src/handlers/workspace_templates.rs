@@ -205,9 +205,7 @@ pub async fn list_extensions(
     };
     // Discovering the built-ins reads the ah-lib chain: blocking work.
     let catalog = tokio::task::spawn_blocking(move || {
-        let store = InstalledWithBuiltins::with_default_ah_lib(
-            crate::ah_extras::store::extras_store_roots(),
-        );
+        let store = super::connector_catalog::served_extension_store();
         if category == WORKSPACE_TEMPLATE_CATEGORY {
             ExtensionCategoryCatalogResponse::WorkspaceTemplates(template_catalog(&store))
         } else {
