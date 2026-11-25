@@ -501,25 +501,11 @@ impl AgentHarborFsCommands {
         fs_snapshots: Option<crate::tui::FsSnapshotsType>,
     ) -> Result<()> {
         if let Some(activity) = &opts.activity {
-            let socket = opts
-                .recorder_socket
-                .as_ref()
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("AH_RECORDER_IPC_SOCKET").map(PathBuf::from));
-            if let Some(socket) = socket {
-                let response = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    ah_recorder::ipc::IpcClient::new(socket)
-                        .notify_activity(activity == "awaiting-input"),
-                )
-                .await??;
-                anyhow::ensure!(
-                    response.is_success(),
-                    "activity hook rejected: {:?}",
-                    response.error_message()
-                );
-            }
-            return Ok(());
+            return report_activity(
+                activity == "awaiting-input",
+                opts.recorder_socket.as_deref(),
+            )
+            .await;
         }
 
         if let Some(edge) = &opts.subagent {
@@ -1209,12 +1195,38 @@ impl AgentHarborFsCommands {
 /// the sub-agent runs, so this wait is a safety margin, not the normal path.
 const SUBAGENT_LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Report a native turn boundary (`--activity awaiting-input|resumed`, Claude
+/// Code's `Stop` / `UserPromptSubmit` hooks) to the recorder at
+/// `recorder_socket`, else `AH_RECORDER_IPC_SOCKET`; nothing without either.
+/// Also run, unchanged, by `ah`'s argv fast path (`crate::hook_fast_path`).
+pub(crate) async fn report_activity(
+    awaiting_input: bool,
+    recorder_socket: Option<&str>,
+) -> Result<()> {
+    let socket = recorder_socket
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("AH_RECORDER_IPC_SOCKET").map(PathBuf::from));
+    if let Some(socket) = socket {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ah_recorder::ipc::IpcClient::new(socket).notify_activity(awaiting_input),
+        )
+        .await??;
+        anyhow::ensure!(
+            response.is_success(),
+            "activity hook rejected: {:?}",
+            response.error_message()
+        );
+    }
+    Ok(())
+}
+
 /// Report a sub-agent of the launch to the recorder (LU-M5). A start carries the
 /// `Agent` call's `tool_use_id` in the hook payload. A stop carries only the
 /// sub-agent's `agent_id`, so the call is read from the parent transcript the
 /// payload names. A sub-agent that cannot be matched is not reported; the hook command
 /// ends in `|| true`, so a failure never fails the agent's turn.
-async fn report_subagent(started: bool, recorder_socket: Option<&str>) -> Result<()> {
+pub(crate) async fn report_subagent(started: bool, recorder_socket: Option<&str>) -> Result<()> {
     let payload = read_hook_payload();
     let tool_use_id = if started {
         payload["tool_use_id"].as_str().map(str::to_string)
