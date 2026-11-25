@@ -299,9 +299,10 @@ The 17 coordinator items checked beside them (K1–K17) are all CUR.
   (Fleet-Summary.md § Charts, Anti-aliasing; #21).
 - **server/crates (CLI):** `ah webui` opening `/welcome` after its first-run
   wizard (THM-9 ☐).
-- **TUI / tray:** a motion setting for the non-WebUI surfaces (#59), owner
-  the TUI/agents side (agent-upgrades for the tray), once the operator
-  confirms the scope.
+- **TUI / tray:** motion applies to all surfaces (the operator, 2026-11-25),
+  so the TUI and the tray popup follow `ui.motion` / `ui.motionSpeed` too
+  (#59; Design-System.md § Motion "Other surfaces"). Owners: the TUI, the
+  Rust/gaps agent; the tray, the Slint fleet-popup session.
 
 **Uncertain points in the audit:**
 
@@ -309,6 +310,6 @@ The 17 coordinator items checked beside them (K1–K17) are all CUR.
   coordinator confirmed it: keep the tiles filling the 34 px header row
   rather than padding them inside it. Recorded in Fleet-Summary.md § The top
   row.
-- #59: whether the operator's "everywhere" covers the TUI and the tray popup
-  is still an open question to the operator; Design-System.md § Motion marks
-  them ☐ planned.
+- #59: resolved: the operator answered that motion applies to all surfaces,
+  the TUI and the tray popup included; both are ☐ planned with their owners
+  above.
