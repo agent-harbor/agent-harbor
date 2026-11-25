@@ -833,6 +833,17 @@ impl ProcessManager {
         for (key, value) in &self.config.env {
             child_env.set(key, value);
         }
+        // The agent-sandbox marker (SDS3, `specs/Encrypted-Chat-History-Database.md`
+        // § "Who loads the daemon key"): a process in the sandbox never tries
+        // to load the daemon key. Set after the caller's environment, so an
+        // inherited or caller-supplied value cannot unset it. Not for a
+        // path-preserving view, which is the caller's own environment.
+        if self.mount_namespace_scope == MountNamespaceScope::Sandbox {
+            child_env.set(
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV,
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE,
+            );
+        }
 
         // === Capability hardening and privilege drop ===
         //
@@ -882,6 +893,10 @@ impl ProcessManager {
                 child_env.set(key, value);
             }
             child_env.set("container", "agent-harbor-sandbox");
+            child_env.set(
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV,
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE,
+            );
         }
 
         // Re-arm the parent-death signal: the privilege drop above

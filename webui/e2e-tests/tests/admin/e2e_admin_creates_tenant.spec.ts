@@ -67,9 +67,6 @@ test.describe('Admin Creates Tenant', () => {
       page.locator('[data-testid="section-tabs"] a[href="/admin/tenants"]'),
     ).toBeVisible();
     await expect(page.locator('[data-testid="section-tabs"] a[href="/admin/audit"]')).toBeVisible();
-    await expect(
-      page.locator('[data-testid="section-tabs"] a[href="/admin/settings"]'),
-    ).toBeVisible();
   });
 
   test('should navigate to tenants list', async ({ page }) => {

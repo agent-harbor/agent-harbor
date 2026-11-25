@@ -4,10 +4,11 @@
 
 """Every Windows release job's Rust target has its standard library declared.
 
-THIS TEST IS EXPECTED TO FAIL until reprobuild supplies the
-`aarch64-pc-windows-msvc` standard library to the arm64 Windows release
-job's dev environment. Its one known failure is `build-windows-arm64`; any
-other failure is a new defect. It is deliberately not wired into CI. See
+THIS TEST IS EXPECTED TO FAIL until reprobuild publishes a native
+windows-aarch64 engine, whose `aarch64-pc-windows-msvc` rustc archive carries
+the arm64 Windows release job's standard library (reprobuild-pm
+milestones/2026-11-24-Aarch64-Release-Legs.milestones.org, WA-M9). Its one
+known failure is `build-windows-arm64`; any other failure is a new defect. It is deliberately not wired into CI. See
 issues/2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org.
 
 Release dry run 44977765846 (agents @ d5682cdb09ca), job "Build Windows
@@ -42,11 +43,16 @@ This contract checks that statically, from the files that decide it:
   `.github/release-platforms.json` (which engine CPUs exist).
 
 A target is declared for a job only when the `rustc` archive the job's
-engine selects carries it. A `rust-std` catalog row does not count: no dev
-environment can realize one today (reprobuild-pm issue
-2026-11-14-a-windows-gnullvm-cross-target-cannot-be-declared-through-uses.md,
-item B). When reprobuild gains a declared route for a dev environment's
-extra target, this check must learn to read that declaration.
+engine selects carries it. That is the route reprobuild is taking: a native
+windows-aarch64 engine selects the aarch64 rustc arm, and the x64 engine
+under emulation is rejected for that leg (Distribution-And-Packaging.md
+§7.1 W1(c), W8). A `rust-std` catalog row does not count: no dev environment
+can realize one. A route that merges another target's library into a dev
+environment's rustc was decided (RB1, 2026-11-23) and then closed as
+superseded by the native route (2026-11-25); the generic need is reprobuild-pm
+issue 2026-11-23-cargo-package-has-no-windows-cross-target.md, with no
+owner. If reprobuild ever gains such a route, this check must learn to read
+that declaration.
 
 Limits of a static check, stated so nobody reads more into a pass: the
 reprobuild checkout is the sibling's working tree, not the release the job

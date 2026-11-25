@@ -165,9 +165,11 @@ Three rows, each linking to its page:
   "▲n" overloaded machines, and the
   [fleet CPU profile](Fleet-Summary.md#fleet-cpu-profile) at 120 × 16 px:
   a line, as in the WebUI strip (one algorithm): the executors along x with
-  the most loaded in the centre, each one's demand over the ideal, the ideal
-  a thin reference line, excess above it shaded warning to error, offline
-  machines a dotted baseline at both ends in proportion to their number. Without CPU samples the
+  the most loaded at the left descending to the right (the operator,
+  2026-11-24: "the most loaded ones to the left"), each one's demand over
+  the ideal, the ideal a thin reference line, excess above it shaded warning
+  to error, offline machines a dotted baseline at the right end in
+  proportion to their number. Without CPU samples the
   profile shows the ideal and the offline share alone. (_Amended
   2026-11-24_; it replaces the counts by host-room verdict, which the fleet
   dialog's Machines row keeps.)

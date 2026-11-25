@@ -36,9 +36,9 @@
 //!   Manager answer permissions, and the Manager's approval is mapped onto
 //!   the gate's allow-once option.
 //!
-//! Cases 2 and 3 are ignored until the headless passthrough recorder, which
-//! records a session the server launches, runs the question pipe
-//! (`issues/2026-11-24-a-headless-passthrough-recording-runs-no-native-tui-question-pipe.org`).
+//! The leaf is a session the server launches, so the headless passthrough
+//! recorder records it; its control bridge runs the question pipe
+//! (`crates/ah-tui/src/passthrough_control_bridge.rs`).
 //!
 //! One scenario per case scripts both sides
 //! (`scenarios/manager/manager-full-loop-native-*.yaml`): the leaf's turns and
@@ -451,8 +451,6 @@ fn an_ended_turn_is_continued_by_the_native_manager() -> Result<()> {
 /// @tag inbox-prioritization
 /// @spec specs/Agent-Question-Automation.md#delivering-to-a-held-question
 #[test]
-#[ignore = "a headless passthrough recording runs no question pipe: \
-            issues/2026-11-24-a-headless-passthrough-recording-runs-no-native-tui-question-pipe.org"]
 fn a_held_question_is_answered_by_the_native_manager() -> Result<()> {
     on_entrypoint_stack(Case::Question, ManagerUi::Native)
 }
@@ -468,8 +466,6 @@ fn a_held_question_is_answered_by_the_native_manager() -> Result<()> {
 /// @tag inbox-prioritization
 /// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
 #[test]
-#[ignore = "a headless passthrough recording runs no question pipe: \
-            issues/2026-11-24-a-headless-passthrough-recording-runs-no-native-tui-question-pipe.org"]
 fn a_permission_request_is_approved_by_the_native_manager() -> Result<()> {
     on_entrypoint_stack(Case::Permission, ManagerUi::Native)
 }
@@ -483,8 +479,6 @@ fn a_permission_request_is_approved_by_the_native_manager() -> Result<()> {
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-long-lived-acp-agent-host
 #[test]
-#[ignore = "claude-code-acp refuses its capture proxy's CA: \
-            issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org"]
 fn an_ended_turn_is_continued_by_the_acp_manager() -> Result<()> {
     on_entrypoint_stack(Case::EndedTurn, ManagerUi::Acp)
 }

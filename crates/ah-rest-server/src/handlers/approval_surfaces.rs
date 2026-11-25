@@ -109,7 +109,7 @@ fn open_surface(
         return Ok((surface, Access::Preparing));
     }
     let covered_payment = record.status == DbStatus::Completed
-        && document.covered_by.is_some()
+        && crate::handlers::approvals::settled_without_person(document)
         && document.step.kind == ApprovalStepKind::Payment
         && surface.payment_method.is_some();
     if covered_payment {
@@ -530,8 +530,25 @@ async fn fill_payment(
             "this request names no payment method to fill from".to_string(),
         ));
     };
-    let Some(grant_id) = document.covered_by.as_deref().filter(|_| access == Access::Covered)
-    else {
+    // The record whose authority the fill runs under: the covering grant, or
+    // the policy record whose entry settled the payment (APR-AREQ9: an
+    // unattended payment still pays only from the vault).
+    let policy_record = document
+        .decision
+        .as_ref()
+        .and_then(|decision| decision.subject.as_deref())
+        .and_then(|subject| subject.strip_prefix("policy:"))
+        .and_then(|rest| rest.split('@').next())
+        .map(str::to_string);
+    let (authority_label, grant_id) = match (document.covered_by.as_deref(), &policy_record) {
+        (Some(grant), _) => (format!("grant {grant}"), Some(grant.to_string())),
+        (None, Some(policy)) => (
+            format!("workspace policy record {policy}"),
+            Some(policy.clone()),
+        ),
+        (None, None) => (String::new(), None),
+    };
+    let Some(grant_id) = grant_id.as_deref().filter(|_| access == Access::Covered) else {
         let error =
             denied("no payment grant covered this request, so a person pays on the surface");
         return Err(refuse_action(state, tenant, record, caller, "fill payment", &error).await);
@@ -598,7 +615,7 @@ async fn fill_payment(
             // Each payment is audited, on the request and on the grant that
             // covered it: the method's id and the roles filled, never a value.
             let detail = format!(
-                "payment fields filled from vault payment method '{method_id}' under grant {grant_id}: {}",
+                "payment fields filled from vault payment method '{method_id}' under {authority_label}: {}",
                 report.filled.join(", ")
             );
             let entry = audit_entry(
@@ -719,6 +736,10 @@ pub async fn verify_surface_completion(
         approved_text: None,
         edited: false,
         reason: Some("the surface reached the confirmation page".to_string()),
+        // The person completed the step on the surface.
+        kind: Some(ah_rest_api_contract::DecisionKind::Person),
+        subject: None,
+        policy: None,
     };
     let mut entry = audit_entry(
         ApprovalAuditEvent::Approved,

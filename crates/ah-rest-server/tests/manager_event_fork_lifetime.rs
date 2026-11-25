@@ -1,0 +1,762 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! How long the Manager's sessions live (`specs/Manager-Agent.md`
+//! FM-AREQ25, FM-AREQ27, § Event forks and their lifetime; milestone FM14 of
+//! `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`).
+//!
+//! The Manager under test is the server's own `SessionSpawnManagerLlm`, and
+//! its seeds are real: each spawn reads a git workspace root repository the
+//! test writes journal entries into, with the `git` binary.
+//!
+//! What stands in, and why: the sessions are made by `ScriptedForks`, a
+//! scripted host behind the server's `ManagerSessionHost` seam. It plays the
+//! part the LLM API Proxy scenario mock plays for a real agent (a fixed reply
+//! per turn, with the token usage the test sets) and keeps each session's
+//! events in memory, in place of launching an agent through one of the
+//! per-agent mechanisms, none of which these tests are about: they are about
+//! which session takes which turn, when a session is let go, and what each
+//! is given. The milestone names the proxy's scenario mock as the only mock;
+//! a launched agent behind it would add a process and its runtime without
+//! changing what is asserted, and the per-mechanism `continue_turn` paths are
+//! covered beside their hosts. The clock is the host's, which the test moves.
+//!
+//! The conversation test runs the real server on a loopback port through
+//! [`RestHarness`], with its conversation store in a temporary directory, and
+//! posts the operator's messages to `/api/v1/manager/conversations` as the
+//! WebUI does; only the sessions behind the Manager are scripted, as above.
+//!
+//! @tag fleet-and-campaign-manager
+//! @spec specs/Manager-Agent.md#event-forks-and-their-lifetime
+
+mod common;
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ah_config_types::manager::ManagerContextConfig;
+use ah_manager_agent::decision::{ManagerLlm, ManagerSituation};
+use ah_manager_agent::seed::JournalWindow;
+use ah_manager_agent::spawn::{JOURNAL_DUTY, ManagerContextSource, ManagerSpawn};
+use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
+use ah_rest_server::inbox_claims::InboxClaims;
+use ah_rest_server::manager_event_forks::{BusyForkPolicy, EventForkSettings};
+use ah_rest_server::manager_session::{ManagerSessionHost, SessionSpawnManagerLlm};
+use tokio::sync::broadcast;
+
+const ROLE: &str = "You are the Manager.";
+const J: &str = ".ah/manager-journal/2026/11";
+
+/// What happened to the sessions, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Given {
+    /// A session was spawned: its id, its whole prompt and the entries its
+    /// seed held.
+    Spawned {
+        session: String,
+        prompt: String,
+        entries: BTreeSet<String>,
+    },
+    /// A kept session was given a further turn.
+    Continued { session: String, prompt: String },
+    /// A session was ended.
+    Ended { session: String },
+}
+
+/// One session's state.
+#[derive(Default)]
+struct Session {
+    events: Vec<SessionEvent>,
+    ended: bool,
+}
+
+/// The scripted host (see the module documentation).
+struct ScriptedForks {
+    sessions: Mutex<HashMap<String, Session>>,
+    given: Mutex<Vec<Given>>,
+    next: AtomicU64,
+    /// The host's clock, in Unix milliseconds.
+    now_ms: AtomicU64,
+    /// The context size each turn reports, in tokens.
+    turn_tokens: AtomicU64,
+    /// While set, a turn ends only once a permit is added.
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Written into the workspace while a turn runs, as the session's own
+    /// journal entry: (workspace root, entry name prefix).
+    writes_entry: Mutex<Option<(std::path::PathBuf, String)>>,
+}
+
+impl ScriptedForks {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::with_gate(None))
+    }
+
+    fn with_gate(gate: Option<Arc<tokio::sync::Semaphore>>) -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            given: Mutex::new(Vec::new()),
+            next: AtomicU64::new(1),
+            now_ms: AtomicU64::new(1_800_000_000_000),
+            turn_tokens: AtomicU64::new(1_000),
+            gate,
+            writes_entry: Mutex::new(None),
+        }
+    }
+
+    fn advance(&self, by: Duration) {
+        self.now_ms.fetch_add(u64::try_from(by.as_millis()).unwrap(), Ordering::SeqCst);
+    }
+
+    fn given(&self) -> Vec<Given> {
+        self.given.lock().unwrap().clone()
+    }
+
+    fn spawned(&self) -> Vec<(String, String, BTreeSet<String>)> {
+        self.given()
+            .into_iter()
+            .filter_map(|given| match given {
+                Given::Spawned {
+                    session,
+                    prompt,
+                    entries,
+                } => Some((session, prompt, entries)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn continued(&self) -> Vec<(String, String)> {
+        self.given()
+            .into_iter()
+            .filter_map(|given| match given {
+                Given::Continued { session, prompt } => Some((session, prompt)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn ended(&self) -> Vec<String> {
+        self.given()
+            .into_iter()
+            .filter_map(|given| match given {
+                Given::Ended { session } => Some(session),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The sessions ended, waiting a little for those ended on a task of
+    /// their own.
+    async fn ended_eventually(&self, count: usize) -> Vec<String> {
+        for _ in 0..100 {
+            if self.ended().len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.ended()
+    }
+
+    /// Play one turn of `session`: its own journal entry when the test asks
+    /// for one, then the reply, the token usage and the ended turn, once the
+    /// gate lets it.
+    fn play_turn(self: &Arc<Self>, session: String, reply: String) {
+        let host = self.clone();
+        tokio::spawn(async move {
+            if let Some(gate) = &host.gate {
+                gate.acquire().await.expect("the gate is open").forget();
+            }
+            let entry = host.writes_entry.lock().unwrap().clone();
+            if let Some((root, prefix)) = entry {
+                let n = host.next.fetch_add(1, Ordering::SeqCst);
+                write_entry(&root, &format!("{prefix}-{n}"));
+            }
+            let at = host.now_ms.load(Ordering::SeqCst);
+            let usage = ah_rest_api_contract::SessionLlmUsageEvent {
+                role: b"main".to_vec(),
+                usage: Some(Arc::new(ah_rest_api_contract::TokenUsage {
+                    input_tokens: Some(host.turn_tokens.load(Ordering::SeqCst)),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let mut sessions = host.sessions.lock().unwrap();
+            let events = &mut sessions.get_mut(&session).expect("the session").events;
+            events.push(SessionEvent::log(SessionLogLevel::Info, reply, None, at));
+            events.push(SessionEvent::LlmUsage(usage));
+            events.push(SessionEvent::session_awaiting_input("turn", at));
+        });
+    }
+}
+
+impl ScriptedForks {
+    fn end_session(&self, session: &str) {
+        if let Some(state) = self.sessions.lock().unwrap().get_mut(session) {
+            state.ended = true;
+        }
+        self.given.lock().unwrap().push(Given::Ended {
+            session: session.to_string(),
+        });
+    }
+
+    fn events_of(&self, session: &str) -> Vec<SessionEvent> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|state| state.events.clone())
+            .unwrap_or_default()
+    }
+
+    fn status_of(&self, session: &str) -> Option<SessionStatus> {
+        self.sessions.lock().unwrap().get(session).map(|state| {
+            if state.ended {
+                SessionStatus::Cancelled
+            } else {
+                SessionStatus::Running
+            }
+        })
+    }
+}
+
+/// The host the Manager is given: [`ScriptedForks`] behind an `Arc`, so a
+/// turn can be played on a task of its own.
+struct Host(Arc<ScriptedForks>);
+
+#[async_trait::async_trait]
+impl ManagerSessionHost for Host {
+    async fn spawn(&self, spawn: &ManagerSpawn) -> anyhow::Result<String> {
+        let n = self.0.next.fetch_add(1, Ordering::SeqCst);
+        let session = format!("s{n}");
+        self.0.sessions.lock().unwrap().insert(session.clone(), Session::default());
+        self.0.given.lock().unwrap().push(Given::Spawned {
+            session: session.clone(),
+            prompt: spawn.prompt(),
+            entries: spawn.entries.clone(),
+        });
+        self.0.play_turn(session.clone(), format!("reply of {session}"));
+        Ok(session)
+    }
+
+    async fn continue_turn(&self, session: &str, prompt: &str) -> anyhow::Result<()> {
+        let n = self.0.next.fetch_add(1, Ordering::SeqCst);
+        self.0.given.lock().unwrap().push(Given::Continued {
+            session: session.to_string(),
+            prompt: prompt.to_string(),
+        });
+        self.0.play_turn(session.to_string(), format!("reply {n} of {session}"));
+        Ok(())
+    }
+
+    async fn end(&self, session: &str) {
+        self.0.end_session(session);
+    }
+
+    async fn events(&self, session: &str) -> anyhow::Result<Vec<SessionEvent>> {
+        Ok(self.0.events_of(session))
+    }
+
+    async fn status(&self, session: &str) -> anyhow::Result<Option<SessionStatus>> {
+        Ok(self.0.status_of(session))
+    }
+
+    /// No live feed: the Manager polls, as it does for a host without one.
+    async fn subscribe(&self, _session: &str) -> Option<broadcast::Receiver<SessionEvent>> {
+        None
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms.load(Ordering::SeqCst)
+    }
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "user.name=Manager Test",
+            "-c",
+            "user.email=manager@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?}");
+}
+
+/// Write the journal entry `name` into the workspace at `root`, uncommitted,
+/// as a session writes one.
+fn write_entry(root: &Path, name: &str) -> String {
+    let path = format!("{J}/2026-11-24T00-00-00Z-{name}.org");
+    let file = root.join(&path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, format!("* {name}\n")).unwrap();
+    path
+}
+
+/// A workspace root repository with one committed journal entry.
+fn workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a temporary workspace");
+    git(dir.path(), &["init", "-q", "-b", "latest"]);
+    write_entry(dir.path(), "first");
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "journal"]);
+    dir
+}
+
+/// The Manager over `host`, seeded from `workspace`, living as `settings`.
+fn manager(
+    host: &Arc<ScriptedForks>,
+    workspace: &tempfile::TempDir,
+    settings: EventForkSettings,
+) -> SessionSpawnManagerLlm {
+    SessionSpawnManagerLlm::with_settings(
+        Arc::new(Host(host.clone())),
+        InboxClaims::default(),
+        Arc::new(ManagerContextSource {
+            root: workspace.path().to_path_buf(),
+            context: ManagerContextConfig::default(),
+            role_prompt: ROLE.to_string(),
+            window: JournalWindow::default(),
+        }),
+        settings,
+    )
+}
+
+fn with_ttl(ttl: Duration) -> EventForkSettings {
+    EventForkSettings {
+        ttl,
+        ..EventForkSettings::default()
+    }
+}
+
+/// An event's prompt as the evaluation assembles it: the role prompt, then
+/// the event.
+fn event(text: &str) -> String {
+    format!("{ROLE}\n\n{text}")
+}
+
+async fn decide(manager: &SessionSpawnManagerLlm, text: &str) -> String {
+    manager
+        .respond(ManagerSituation::HeartbeatDecision, &event(text))
+        .await
+        .expect("the Manager replied")
+}
+
+/// With TTL 0, three events produce three forks, each seeded from the
+/// then-latest journal, while an operator back-and-forth within the
+/// stickiness window stays in one conversation session; after the window the
+/// next message gets a fresh fork from the latest journal. The negative
+/// control: with TTL 10m the same three events go to one fork.
+#[tokio::test]
+async fn manager_event_fork_ttl_zero_is_one_fork_per_event() {
+    let workspace = workspace();
+    let host = ScriptedForks::new();
+    let manager = manager(&host, &workspace, EventForkSettings::default());
+
+    let mut written = Vec::new();
+    for n in 1..=3 {
+        written.push(write_entry(workspace.path(), &format!("before-event-{n}")));
+        assert_eq!(
+            decide(&manager, &format!("Event {n}.")).await,
+            format!("reply of s{}", n)
+        );
+    }
+    let spawned = host.spawned();
+    assert_eq!(spawned.len(), 3, "one fork per event: {:?}", host.given());
+    for (n, (_, prompt, entries)) in spawned.iter().enumerate() {
+        assert!(
+            written[..=n].iter().all(|entry| entries.contains(entry)),
+            "fork {n} is seeded from the journal as it was when its event came"
+        );
+        assert!(
+            prompt.ends_with(&format!("Event {}.{JOURNAL_DUTY}", n + 1)),
+            "{prompt}"
+        );
+    }
+    assert!(host.continued().is_empty());
+    assert_eq!(
+        host.ended_eventually(3).await.len(),
+        3,
+        "each fork ends with its event"
+    );
+
+    // A back-and-forth: the second message within the window goes to the
+    // conversation's session, given only the new turn.
+    let first = manager.converse("conv_1", "KICKOFF 1", "new turn 1").await.unwrap();
+    host.advance(Duration::from_secs(60));
+    let second = manager.converse("conv_1", "KICKOFF 2", "new turn 2").await.unwrap();
+    assert_eq!(first.session, second.session, "one conversation session");
+    let conversation = first.session.clone().expect("a session");
+    assert_eq!(
+        host.continued(),
+        [(conversation.clone(), format!("new turn 2{JOURNAL_DUTY}"))]
+    );
+    assert!(host.spawned().last().unwrap().1.ends_with(&format!("KICKOFF 1{JOURNAL_DUTY}")));
+
+    // After the window the next message gets a fresh fork from the latest
+    // journal, given the kick-off.
+    let latest = write_entry(workspace.path(), "after-the-talk");
+    host.advance(Duration::from_secs(31 * 60));
+    let third = manager.converse("conv_1", "KICKOFF 3", "new turn 3").await.unwrap();
+    assert_ne!(
+        third.session, first.session,
+        "a fresh fork after the window"
+    );
+    let (session, prompt, entries) = host.spawned().last().unwrap().clone();
+    assert_eq!(Some(session), third.session);
+    assert!(
+        prompt.ends_with(&format!("KICKOFF 3{JOURNAL_DUTY}")),
+        "{prompt}"
+    );
+    assert!(entries.contains(&latest), "seeded from the latest journal");
+    assert!(host.ended_eventually(4).await.contains(&conversation));
+
+    // The negative control: with TTL 10m the same three events go to one
+    // fork, the later two as further turns.
+    let workspace = self::workspace();
+    let host = ScriptedForks::new();
+    let manager = self::manager(&host, &workspace, with_ttl(Duration::from_secs(600)));
+    for n in 1..=3 {
+        decide(&manager, &format!("Event {n}.")).await;
+    }
+    assert_eq!(host.spawned().len(), 1, "{:?}", host.given());
+    let continued = host.continued();
+    assert_eq!(continued.len(), 2);
+    assert_eq!(continued[0].1, format!("Event 2.{JOURNAL_DUTY}"));
+    assert!(host.ended().is_empty(), "the live fork is kept");
+}
+
+/// A fork past `max-tokens-in-fork`, and a fork older than the TTL counted
+/// from its creation, take no further event; the next event gets a fresh
+/// fork. An event arriving while the live fork is busy gets a fresh fork
+/// under `new-fork` and waits for it under `queue`. The vacuity guard: the
+/// second fork's first request starts from the seed, not from the first
+/// fork's history.
+#[tokio::test]
+async fn manager_event_fork_retires_at_token_limit_and_ttl() {
+    // The token limit.
+    let workspace = workspace();
+    let host = ScriptedForks::new();
+    host.turn_tokens.store(2_000, Ordering::SeqCst);
+    let manager = manager(
+        &host,
+        &workspace,
+        EventForkSettings {
+            max_tokens_in_fork: 1_500,
+            ..with_ttl(Duration::from_secs(600))
+        },
+    );
+    decide(&manager, "Event 1.").await;
+    decide(&manager, "Event 2.").await;
+    let spawned = host.spawned();
+    assert_eq!(spawned.len(), 2, "{:?}", host.given());
+    assert!(host.continued().is_empty());
+    let seed = ManagerContextSource {
+        root: workspace.path().to_path_buf(),
+        context: ManagerContextConfig::default(),
+        role_prompt: ROLE.to_string(),
+        window: JournalWindow::default(),
+    }
+    .spawn(&event("Event 2."))
+    .unwrap();
+    assert_eq!(
+        spawned[1].1,
+        seed.prompt(),
+        "the second fork starts from the seed"
+    );
+    assert!(
+        !spawned[1].1.contains("Event 1."),
+        "and not from the first fork's history"
+    );
+    assert!(host.ended_eventually(1).await.contains(&spawned[0].0));
+
+    // The TTL, counted from the fork's creation, not its last event.
+    let workspace = self::workspace();
+    let host = ScriptedForks::new();
+    let manager = self::manager(&host, &workspace, with_ttl(Duration::from_secs(600)));
+    decide(&manager, "Event 1.").await;
+    host.advance(Duration::from_secs(400));
+    decide(&manager, "Event 2.").await;
+    assert_eq!(
+        host.spawned().len(),
+        1,
+        "younger than the TTL: a further turn"
+    );
+    host.advance(Duration::from_secs(400));
+    decide(&manager, "Event 3.").await;
+    let spawned = host.spawned();
+    assert_eq!(
+        spawned.len(),
+        2,
+        "older than the TTL from its creation: a fresh fork"
+    );
+    assert!(host.ended_eventually(1).await.contains(&spawned[0].0));
+
+    // A busy live fork, `new-fork`: the event gets a fresh fork at once.
+    for policy in [BusyForkPolicy::NewFork, BusyForkPolicy::Queue] {
+        let workspace = self::workspace();
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let host = Arc::new(ScriptedForks::with_gate(Some(gate.clone())));
+        let manager = Arc::new(self::manager(
+            &host,
+            &workspace,
+            EventForkSettings {
+                busy_fork_policy: policy,
+                ..with_ttl(Duration::from_secs(600))
+            },
+        ));
+        // The first event's turn ends (one permit), making fork 1 live.
+        decide(&manager, "Event 1.").await;
+        // The second holds the live fork busy: no permit yet.
+        let busy = tokio::spawn({
+            let manager = manager.clone();
+            async move { decide(&manager, "Event 2.").await }
+        });
+        wait_until(|| host.continued().len() == 1).await;
+        let third = tokio::spawn({
+            let manager = manager.clone();
+            async move { decide(&manager, "Event 3.").await }
+        });
+        match policy {
+            BusyForkPolicy::NewFork => {
+                // The fresh fork reads its seed with git first, which takes
+                // a while on a loaded host: waited for, not slept for.
+                wait_until(|| host.spawned().len() == 2).await;
+            }
+            BusyForkPolicy::Queue => {
+                // A negative check: the third event must not have been
+                // given a fork after a wait longer than a spawn takes here.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert_eq!(host.spawned().len(), 1, "the third event waits");
+                assert_eq!(host.continued().len(), 1);
+            }
+        }
+        gate.add_permits(2);
+        busy.await.unwrap();
+        third.await.unwrap();
+        match policy {
+            BusyForkPolicy::NewFork => {
+                assert_eq!(host.spawned().len(), 2);
+                // The busy fork was superseded, so it ends with its turn.
+                let first = host.spawned()[0].0.clone();
+                assert!(host.ended_eventually(1).await.contains(&first));
+            }
+            BusyForkPolicy::Queue => {
+                assert_eq!(host.spawned().len(), 1, "{:?}", host.given());
+                let continued = host.continued();
+                assert_eq!(
+                    continued.len(),
+                    2,
+                    "delivered to the live fork after its event"
+                );
+                assert_eq!(continued[1].1, format!("Event 3.{JOURNAL_DUTY}"));
+            }
+        }
+    }
+}
+
+/// After another fork appends a journal entry, the live fork takes no
+/// further event and the next event gets a fresh fork whose seed holds the
+/// entry; no prompt carries a journal delta. A fork's own entry does not
+/// retire it.
+#[tokio::test]
+async fn manager_event_fork_retires_when_journal_moves_on() {
+    let workspace = workspace();
+    let host = ScriptedForks::new();
+    let manager = manager(&host, &workspace, with_ttl(Duration::from_secs(600)));
+
+    // The fork writes its own entry during its first turn and still takes
+    // the next event.
+    *host.writes_entry.lock().unwrap() = Some((workspace.path().to_path_buf(), "own".into()));
+    decide(&manager, "Event 1.").await;
+    *host.writes_entry.lock().unwrap() = None;
+    decide(&manager, "Event 2.").await;
+    assert_eq!(
+        host.spawned().len(),
+        1,
+        "its own entry does not retire it: {:?}",
+        host.given()
+    );
+    assert_eq!(host.continued().len(), 1);
+
+    // Another session writes an entry.
+    let other = write_entry(workspace.path(), "from-another-fork");
+    decide(&manager, "Event 3.").await;
+    let spawned = host.spawned();
+    assert_eq!(spawned.len(), 2, "a fresh fork once the journal moved on");
+    assert!(
+        spawned[1].2.contains(&other),
+        "its seed holds the other fork's entry"
+    );
+    assert!(host.ended_eventually(1).await.contains(&spawned[0].0));
+    assert_eq!(
+        host.continued().len(),
+        1,
+        "the retired fork got no further event"
+    );
+    for (_, prompt) in host.continued() {
+        assert!(
+            !prompt.contains("from-another-fork"),
+            "no journal delta: {prompt}"
+        );
+    }
+}
+
+/// Wait up to five seconds for `done`.
+async fn wait_until(done: impl Fn() -> bool) {
+    for _ in 0..250 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out");
+}
+
+/// Two messages posted to a Manager conversation within
+/// `conversation-stickiness-secs` are answered by the same session, the
+/// second given only the new message; the conversation names that session
+/// as its current one. A message after the window is answered by a fresh
+/// session from the kick-off (FM-AREQ27, FM-AREQ47).
+#[tokio::test]
+async fn manager_conversation_stays_in_its_session_over_rest() {
+    use ah_rest_server::ServerConfig;
+    use ah_rest_server::evaluation_scheduler::ManagerEvaluationSetup;
+    use ah_rest_server::manager_conversations::{ConversationSettings, ConversationStore};
+    use ah_rest_server::manager_fresh_spawn::ManagerSpawnConfig;
+    use common::rest_harness::RestHarness;
+    use common::test_controller::TestTaskController;
+    use serde_json::{Value, json};
+
+    let workspace = workspace();
+    let conversations = tempfile::tempdir().unwrap();
+    let workdir = tempfile::tempdir().unwrap();
+    let host = ScriptedForks::new();
+    let context = Arc::new(ManagerContextSource {
+        root: workspace.path().to_path_buf(),
+        context: ManagerContextConfig::default(),
+        role_prompt: ROLE.to_string(),
+        window: JournalWindow::default(),
+    });
+    let manager = SessionSpawnManagerLlm::with_settings(
+        Arc::new(Host(host.clone())),
+        InboxClaims::default(),
+        context.clone(),
+        EventForkSettings::default(),
+    );
+    let config = ServerConfig {
+        manager_conversations: Arc::new(ConversationStore::open(ConversationSettings {
+            dir: Some(conversations.path().to_path_buf()),
+            ..Default::default()
+        })),
+        manager_spawn: Some(ManagerSpawnConfig {
+            seed: context,
+            workdir: workdir.path().to_path_buf(),
+            feed_state: workdir.path().join("feed"),
+        }),
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        api_key: None,
+        acp: ah_rest_server::config::AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+        ..ServerConfig::default()
+    };
+    config
+        .manager_evaluation
+        .install(ManagerEvaluationSetup::new(Arc::new(manager)));
+    let harness = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+    let client = reqwest::Client::new();
+    let base = format!("{}/api/v1/manager/conversations", harness.rest_url);
+
+    // The Manager's answer to the turn `seq` - 1, waited for.
+    let answer = |id: String, seq: u64| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            for _ in 0..250 {
+                let turns: Value = client
+                    .get(format!("{base}/{id}/turns?afterSeq={}", seq - 1))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(turn) = turns["items"].as_array().and_then(|t| t.first()) {
+                    return turn.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("no answer at turn {seq}");
+        }
+    };
+    let post = |id: String, text: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let posted = client
+                .post(format!("{base}/{id}/turns"))
+                .json(&json!({ "text": text }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(posted.status(), reqwest::StatusCode::CREATED);
+        }
+    };
+
+    let created: Value = client
+        .post(&base)
+        .json(&json!({ "message": "Where is the ledger?" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    let first = answer(id.clone(), 2).await;
+    assert_eq!(first["author"], "manager", "{first}");
+
+    post(id.clone(), "And the sidebar?").await;
+    let second = answer(id.clone(), 4).await;
+    assert_eq!(second["author"], "manager", "{second}");
+    let session = first["forkSessionId"].as_str().expect("the answering session").to_string();
+    assert_eq!(
+        second["forkSessionId"],
+        session.as_str(),
+        "the same session answers both"
+    );
+    assert_eq!(host.spawned().len(), 1, "{:?}", host.given());
+    assert_eq!(
+        host.continued(),
+        [(
+            session.clone(),
+            format!("The developer wrote:\n\nAnd the sidebar?\n{JOURNAL_DUTY}")
+        )]
+    );
+    let summary: Value =
+        client.get(format!("{base}/{id}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(summary["currentSessionId"], session.as_str());
+
+    // After the window a fresh session answers, given the kick-off.
+    host.advance(Duration::from_secs(31 * 60));
+    post(id.clone(), "Still there?").await;
+    let third = answer(id.clone(), 6).await;
+    assert_ne!(third["forkSessionId"], session.as_str());
+    assert_eq!(host.spawned().len(), 2);
+    assert!(
+        host.spawned()[1].1.contains("Still there?"),
+        "the kick-off carries the turns"
+    );
+    harness.shutdown();
+}

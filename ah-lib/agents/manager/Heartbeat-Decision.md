@@ -26,11 +26,11 @@ Journal per `FM-AREQ26`):
    session resumes.
 4. **Make a product decision** — at sufficient autonomy, when the decision is clearly aligned
    with the authoritative requirements (`AREQs`).
-5. **Rewind an invalidated branch (`FM-AREQ31`)** — if an upstream `AREQ`/spec change or sibling
-   campaign has invalidated the premise the implementer is building on, run `ah session rewind`
-   to restore the last valid checkpoint and inject the updated premise.
+5. **Halt or redirect an invalidated branch (`FM-AREQ31`)** — if an upstream `AREQ`/spec change or
+   sibling campaign has invalidated the premise the implementer is building on, run
+   `ah session stop <ID>`, or send the updated premise with `ah session prompt <ID> "<updated premise>"`.
 
-When your decision changes campaign direction, resolves a question, or rewinds a session,
+When your decision changes campaign direction, resolves a question, or halts or redirects a session,
 record a short (2–6 line) pointer-rich Org-mode entry in
 `<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (`FM-AREQ26`).
 

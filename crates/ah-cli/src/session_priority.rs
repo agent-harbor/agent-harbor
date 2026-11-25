@@ -543,7 +543,9 @@ async fn join_recording_daemon() {
     let started = std::time::Instant::now();
     match crate::run_sessions::within_launch_daemon_wait(
         "joining the daemon this launch's recorder reports to",
-        ah_server::ensure_daemon_running(ah_tui::record::recording_daemon_ensure_options()),
+        crate::daemon::launchd_start::ensure_daemon_running(
+            ah_tui::record::recording_daemon_ensure_options(),
+        ),
     )
     .await
     {

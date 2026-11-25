@@ -3199,11 +3199,14 @@ impl FsCore {
             parents.insert(pid, parent_pid);
         }
 
-        // Step 3 – branch inheritance from parent (interpose-only)
+        // Step 3 – branch inheritance from parent (interpose-only). A binding
+        // made before the process first connected (a launcher binding its
+        // child, possibly down into a child branch) is kept: inheritance only
+        // fills in a process nobody bound.
         let inherited_branch = self.find_inherited_branch(parent_pid);
         if let Some(branch_id) = inherited_branch {
             let mut branches = self.process_branches.lock().unwrap();
-            branches.insert(pid, branch_id);
+            branches.entry(pid).or_insert(branch_id);
         }
 
         PID(pid)
@@ -3319,6 +3322,19 @@ impl FsCore {
     /// branch's scope (`agentharborfs-daemon`'s `bound_scope`).
     pub fn interpose_bound_branch(&self, pid: u32) -> Option<BranchId> {
         self.process_branches.lock().unwrap().get(&pid).copied()
+    }
+
+    /// The processes bound to `branch_id` under interpose, live or not: a
+    /// binding outlives its process until something removes it, so a caller
+    /// that asks whether a branch is in use checks which of these still run.
+    pub fn branch_bound_pids(&self, branch_id: BranchId) -> Vec<u32> {
+        self.process_branches
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&(_, &bid)| bid == branch_id)
+            .map(|(&pid, _)| pid)
+            .collect()
     }
 
     pub(crate) fn branch_for_process(&self, pid: &PID) -> BranchId {

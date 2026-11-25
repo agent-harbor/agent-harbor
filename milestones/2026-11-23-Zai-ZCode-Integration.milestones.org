@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), and M2 with this change. Next: the M8 SQLite session watcher (OpenCode's message/part shape), then M9 (TUI output matcher, typing the initial prompt) with the TUI rebuilt on nixos-ci-bare-001; M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
-  :last_updated: 2026-11-24
-  :current_milestone: M8
+  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), M8 (6130e8ee13); M9 (c4a1aa4b89) and M10 (35222f5063) queued; M12's question model (5bf3153ff3) queued; M13 with this change. Next: the e2e harness's ZCode agent type and M12's native-TUI matrix rows, then M14; M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
+  :last_updated: 2026-11-25
+  :current_milestone: M12
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard Z.ai's first-party agent ZCode (`zcode`) as a native AgentSoftware::Zcode adapter at tier-1 parity (no ACP; Native TUI path); repair the OpenCode zai-coding-plan mapping alongside.
@@ -138,12 +138,12 @@
     - The two verification names below are covered by the real-binary tests that already run ZCode in a synthetic home; the TUI start is measured (spec) and gets its automated check with the native TUI harness (M12).
 
 *** Verification
-    - test_name: test_zcode_real_binary_headless_turn_in_synthetic_home
-      description: (zcode_starts_without_prompts) the real binary starts in a synthetic HOME and runs a turn with no onboarding interaction
+    - test_name: zcode_starts_without_prompts
+      description: zcode starts in a synthetic HOME and runs a turn with no onboarding interaction; covered by test_zcode_real_binary_headless_turn_in_synthetic_home (M5)
       status: passing
       file: crates/ah-agents/src/zcode.rs
-    - test_name: launcher_zcode_basic_scenario
-      description: (zcode_uses_custom_api_endpoint) zcode routes model calls to the configured proxy base URL; nothing goes elsewhere through a proxy variable
+    - test_name: zcode_uses_custom_api_endpoint
+      description: zcode routes model calls to the configured proxy base URL; covered by launcher_zcode_basic_scenario (M6)
       status: passing
       file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
 
@@ -256,52 +256,58 @@
 
 ** M8: Session Store Watcher
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4 M5
    :END:
 
 *** Deliverables
-    - [ ] =session_watchers/zcode.rs= with =tool_id= for event fusion
-    - [ ] =infer_agent_type_from_path()= and =get_matcher_for_agent()= wired
+    - [X] =session_watchers/zcode.rs= with =tool_id= for event fusion: the OpenCode SQLite watcher reading ZCode's store under a =SqliteStoreDialect= (ZCode events, =sequence= order, model-only reminders skipped); a tool's =tool_id= is its =callID=, the provider's =tool_use= id
+    - [X] =infer_agent_type_from_path()= wired (=.zcode/cli/db/db.sqlite=), =create_watcher_for_path=, =SessionFileAgent::Zcode= (session import and audit, read-only), the recorded-native-session ledger name
+    - Deviations: =get_matcher_for_agent()= is the TUI output matcher, which is M9's; a ZCode store holding several sessions is read as its most recently updated one by the import and audit (per-session planning comes with the M10 writer).
 
 *** Verification
     - test_name: test_zcode_session_watcher_emits_tool_ids
       description: Watcher emits message and tool events with tool_id from a recorded SQLite store
-      status: pending
+      status: passing
       file: crates/ah-agents/src/session_watchers/zcode.rs
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1 M5
    :END:
 
    Required (no ACP).
 
 *** Deliverables
-    - [ ] =output_matchers/zcode.rs= with unit tests on M1 captures
+    - [X] =output_matchers/zcode.rs= with unit tests on a TUI capture (=tests/fixtures/zcode/tui_lines.txt=: Bash, Read, Edit, a failed Read and a markdown reply at 160 columns, sidebar included), wired in =get_matcher_for_agent()=
+    - Deviations: the M5 refusal of an interactive launch carrying a prompt stays; typing the prompt into the ready TUI needs a recorder-side prompt injector, which is not part of the matcher.
 
 *** Verification
     - test_name: test_zcode_is_agent_message
       description: Matcher classifies captured TUI lines (message, tool start/end, tool output)
-      status: pending
+      status: passing
       file: crates/ah-agents/src/output_matchers/zcode.rs
 
 ** M10: Session Writer, Forking and Time Travel
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4 M8
    :END:
 
 *** Deliverables
-    - [ ] =zcode_session/= writer; =SessionForker::register_writer(AgentType::Zcode, …)=
-    - [ ] User-scope PostToolUse hooks drive snapshots
+    - [X] =zcode_session/= writer; =SessionForker::register_writer(AgentType::Zcode, …)=: the writer trims a copy of the recorded store (with its =-wal=), keeping the forked session only, and cuts its parts and messages at the fork point. It synthesizes a store on a schema template the binary migrates offline (=zcode --resume <absent id>=), one assistant message per model step. A dangling call gets ZCode's own interrupted result; the recovery registry declares ZCode =SynthesizeAbortedResult=. The writer runs in the session-writer helper, as the other SQLite writers do.
+    - [X] User-scope PostToolUse hooks drive snapshots: an isolated launch home's =~/.zcode/cli/config.json= gets the snapshot command on =PostToolUse= and =PostToolUseFailure= (=Bash|Write|Edit=) and the activity command on =Stop= / =UserPromptSubmit=, with =hooks.enabled=, after the home's own hooks. User-scope hooks need no workspace trust. A launch in the caller's own home installs none and warns, because ZCode has no per-process settings flag.
 
 *** Verification
     - test_name: zcode_session_fork_resume
       description: A trimmed copy of the session store resumes with --resume at the fork point
-      status: pending
+      status: passing
       file: crates/ah-agents/src/zcode_session/
+    - test_name: zcode_snapshot_and_activity_hooks_go_into_the_user_runtime_config
+      description: An isolated launch home gets the snapshot and turn-boundary hooks at user scope, after its own hooks
+      status: passing
+      file: crates/ah-agents/src/zcode.rs
 
 ** M11: ACP Matrix Test Extension
    :PROPERTIES:
@@ -321,38 +327,39 @@
 
 ** M12: Native TUI Harness and Question-Automation Matrix
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M8 M9 M10
    :END:
 
 *** Deliverables
-    - [ ] =QuestionAgent::Zcode=, capability descriptor per captured fixtures, recognizer verdict, golden screen, mode-entry table (spec obligations 1–8)
+    - [X] =QuestionAgent::Zcode=, capability descriptor per captured fixtures, recognizer verdict, golden screen, mode-entry table (spec obligations 1–8): =AskUserQuestion= with Claude Code's schema from =agent-requests/zcode/0.18.0= (native only, not plan-mode-only); =recognize_zcode= (=StructuredChoice=) over real 80x24 captures (single, multi, and the =Review answers= negative), whose last-question answer adds the review Enter (=review_step=); modes =build= (default) and =plan= (=--mode plan=); =ah session= features map ZCode
     - [ ] =matrix_native_tui.rs= and =native_tui_harness.rs= rows
+    - Deviations: the matrix rows need ZCode as an agent type of the end-to-end harness (=tests/e2e-tests/acp-client-runs-scenario=, where ZCode still falls back to OpenCode), which no milestone has yet; they land with it, next.
 
 *** Verification
     - test_name: test_capability_registry_matches_captured_fixtures_full_supported_set
       description: QuestionAgent::Zcode maps to AgentSoftware::Zcode and its descriptor agrees with agent-requests/zcode fixtures
-      status: pending
+      status: passing
       file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
     - test_name: test_native_tui_recognizer_per_supported_agent
       description: zcode has an explicit recognizer verdict backed by a golden screen
-      status: pending
-      file: crates/ah-scenario-format/src/agent_question/tui.rs
+      status: passing
+      file: crates/ah-scenario-format/tests/agent_question_tui.rs
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M6
    :END:
 
 *** Deliverables
-    - [ ] zcode in launcher/recording and sandbox-modes matrices (agent-matrix/sandbox-modes/zcode_sandbox_modes.rs)
+    - [X] zcode in launcher/recording and sandbox-modes matrices (agent-matrix/sandbox-modes/zcode_sandbox_modes.rs): =cell_zcode_default_sandbox=, =cell_zcode_no_sandbox= and =cell_zcode_allow_network= run =ah zcode --non-interactive= against a fake =zcode= (=AH_ZCODE_BINARY=), each checking a headless =--prompt= turn in =yolo= mode whose data root (=ZCODE_DATA_BASE_DIR=) is the launch home; the launcher/recording row is M6's =launcher_zcode_basic_scenario= and =test_all_agent_launchers_exist=
 
 *** Verification
     - test_name: zcode_sandbox_modes
       description: zcode runs under each sandbox mode with recording
-      status: pending
-      file: tests/e2e-tests/agent-matrix/sandbox-modes/
+      status: passing
+      file: tests/agent-matrix/sandbox-modes/tests/zcode_sandbox_modes.rs
 
 ** M14: Resume, Anti-Halting, and Fault-Injection Matrix
    :PROPERTIES:

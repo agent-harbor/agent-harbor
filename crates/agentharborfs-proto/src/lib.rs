@@ -119,6 +119,8 @@ pub use messages::{
     BranchCreateResponse,
     BranchDeleteRequest,
     BranchDeleteResponse,
+    BranchEndpointRequest,
+    BranchEndpointResponse,
     BranchInfo,
     BranchListResponse,
     BranchUnbindRequest,

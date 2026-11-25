@@ -1094,6 +1094,22 @@ it is `ah_core::resolve_real_user_home` (the passwd entry, or the
 which no variable moves. Outside the test harness the dev-mode namespace works
 as before.
 
+**A task window under the test harness gets the test's `HOME`.** A local
+task manager sets the `HOME` of each task window it opens
+(`GenericLocalTaskManager::build_pane_env_vars`). Outside the test harness
+that is the real user's home (the passwd entry, or `HOME` when there is
+none), so an agent launched from a sandboxed dashboard still finds the
+user's credentials. Under the test harness (the same markers as above,
+`ah_domain_types::test_harness::under_test_run_with`) it is the task
+manager's own `HOME`, and when that is unset or empty the window is not
+opened. The window runs `ah agent start`, which drops `AH_HOME` and
+`AH_DAEMON_*`, so a daemon started from it resolves its state from the
+window's `HOME`. With the real home that daemon ran in the developer's state
+root with the developer's configuration (issue of 2026-11-20, resolved), and
+the rule above now refuses it. The window is refused rather than opened
+without `HOME`, because it would then inherit the multiplexer server's
+`HOME`, which may be the real user's.
+
 Three rules keep the binding effective. A test that scrubs its child's
 environment of `AH_*` variables keeps `AH_TEST_SUITE_*`. And a daemon of the
 run that is still running when the suite command ends outlived its test while

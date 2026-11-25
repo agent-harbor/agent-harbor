@@ -652,7 +652,10 @@ fn fs_accept_loop(
                     agentharborfs_daemon::handle_client_connection_with_options(
                         stream,
                         daemon,
-                        agentharborfs_daemon::ConnectionOptions { remote_mode: true },
+                        agentharborfs_daemon::ConnectionOptions {
+                            remote_mode: true,
+                            ..Default::default()
+                        },
                     );
                 }
             }

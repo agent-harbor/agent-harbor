@@ -1,0 +1,779 @@
+{
+  "data": [
+    {
+      "created_at": "2026-11-20T06:11:15.201175Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000698",
+      "event_type": "user",
+      "payload": {
+        "message": {
+          "content": [
+            {
+              "content": "scrubbed-699",
+              "is_error": false,
+              "tool_use_id": "toolu_scrubbed692",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        "parent_tool_use_id": null,
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "timestamp": "2026-11-20T06:11:15.124Z",
+        "tool_result_meta": [
+          {
+            "id": "toolu_scrubbed692",
+            "permission_decision": {
+              "decision": "scrubbed-559",
+              "reason_type": "scrubbed-560",
+              "source": "config"
+            }
+          }
+        ],
+        "tool_use_result": {
+          "interrupted": false,
+          "isImage": false,
+          "noOutputExpected": false,
+          "stderr": "scrubbed-583",
+          "stdout": "scrubbed-700"
+        },
+        "type": "user",
+        "uuid": "00000000-0000-4000-8000-000000000698"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "46",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:16.919292Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000702",
+      "event_type": "assistant",
+      "payload": {
+        "message": {
+          "container": null,
+          "content": [
+            {
+              "signature": "scrubbed-703",
+              "thinking": "scrubbed-4",
+              "type": "thinking"
+            }
+          ],
+          "context_management": null,
+          "diagnostics": null,
+          "id": "msg_scrubbed704",
+          "input_transformations": [],
+          "model": "scrubbed-1",
+          "role": "assistant",
+          "stop_details": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 5866,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "cache_creation_input_tokens": 5866,
+            "cache_read_input_tokens": 118086,
+            "inference_geo": "scrubbed-549",
+            "input_tokens": 2,
+            "output_tokens": 8,
+            "service_tier": "scrubbed-345",
+            "speed": "scrubbed-345"
+          }
+        },
+        "parent_tool_use_id": null,
+        "request_id": "req_scrubbed705",
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "thinking_display": "scrubbed-566",
+        "thinking_duration_ms": 878,
+        "timestamp": "2026-11-20T06:11:16.877Z",
+        "type": "assistant",
+        "uuid": "00000000-0000-4000-8000-000000000702"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "47",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:18.971739Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000707",
+      "event_type": "assistant",
+      "payload": {
+        "message": {
+          "container": null,
+          "content": [
+            {
+              "caller": {
+                "type": "direct"
+              },
+              "id": "toolu_scrubbed708",
+              "input": {
+                "command": "scrubbed-709",
+                "description": "scrubbed-710"
+              },
+              "name": "scrubbed-17",
+              "type": "tool_use"
+            }
+          ],
+          "context_management": null,
+          "diagnostics": null,
+          "id": "msg_scrubbed704",
+          "input_transformations": [],
+          "model": "scrubbed-1",
+          "role": "assistant",
+          "stop_details": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 5866,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "cache_creation_input_tokens": 5866,
+            "cache_read_input_tokens": 118086,
+            "inference_geo": "scrubbed-549",
+            "input_tokens": 2,
+            "output_tokens": 8,
+            "service_tier": "scrubbed-345",
+            "speed": "scrubbed-345"
+          }
+        },
+        "parent_tool_use_id": null,
+        "request_id": "req_scrubbed705",
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "timestamp": "2026-11-20T06:11:18.932Z",
+        "type": "assistant",
+        "uuid": "00000000-0000-4000-8000-000000000707",
+        "wire_tool_inputs": {
+          "toolu_scrubbed_key12": {
+            "command": "scrubbed-709",
+            "description": "scrubbed-710"
+          }
+        }
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "48",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:19.263833Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000712",
+      "event_type": "user",
+      "payload": {
+        "message": {
+          "content": [
+            {
+              "content": "scrubbed-713",
+              "is_error": false,
+              "tool_use_id": "toolu_scrubbed708",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        "parent_tool_use_id": null,
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "timestamp": "2026-11-20T06:11:19.225Z",
+        "tool_result_meta": [
+          {
+            "id": "toolu_scrubbed708",
+            "permission_decision": {
+              "decision": "scrubbed-559",
+              "reason_type": "scrubbed-560",
+              "source": "config"
+            }
+          }
+        ],
+        "tool_use_result": {
+          "interrupted": false,
+          "isImage": false,
+          "noOutputExpected": false,
+          "stderr": "scrubbed-583",
+          "stdout": "scrubbed-714"
+        },
+        "type": "user",
+        "uuid": "00000000-0000-4000-8000-000000000712"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "49",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:40.207203Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000716",
+      "event_type": "assistant",
+      "payload": {
+        "message": {
+          "container": null,
+          "content": [
+            {
+              "signature": "scrubbed-717",
+              "thinking": "scrubbed-4",
+              "type": "thinking"
+            }
+          ],
+          "context_management": null,
+          "diagnostics": null,
+          "id": "msg_scrubbed718",
+          "input_transformations": [],
+          "model": "scrubbed-1",
+          "role": "assistant",
+          "stop_details": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 1367,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "cache_creation_input_tokens": 1367,
+            "cache_read_input_tokens": 123952,
+            "inference_geo": "scrubbed-549",
+            "input_tokens": 2,
+            "output_tokens": 6,
+            "service_tier": "scrubbed-345",
+            "speed": "scrubbed-345"
+          }
+        },
+        "parent_tool_use_id": null,
+        "request_id": "req_scrubbed719",
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "thinking_display": "scrubbed-566",
+        "thinking_duration_ms": 20302,
+        "timestamp": "2026-11-20T06:11:40.125Z",
+        "type": "assistant",
+        "uuid": "00000000-0000-4000-8000-000000000716"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "50",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:41.703185Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000721",
+      "event_type": "assistant",
+      "payload": {
+        "message": {
+          "container": null,
+          "content": [
+            {
+              "caller": {
+                "type": "direct"
+              },
+              "id": "toolu_scrubbed722",
+              "input": {
+                "command": "scrubbed-723",
+                "description": "scrubbed-724"
+              },
+              "name": "scrubbed-17",
+              "type": "tool_use"
+            }
+          ],
+          "context_management": null,
+          "diagnostics": null,
+          "id": "msg_scrubbed718",
+          "input_transformations": [],
+          "model": "scrubbed-1",
+          "role": "assistant",
+          "stop_details": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 1367,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "cache_creation_input_tokens": 1367,
+            "cache_read_input_tokens": 123952,
+            "inference_geo": "scrubbed-549",
+            "input_tokens": 2,
+            "output_tokens": 6,
+            "service_tier": "scrubbed-345",
+            "speed": "scrubbed-345"
+          }
+        },
+        "parent_tool_use_id": null,
+        "request_id": "req_scrubbed719",
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "timestamp": "2026-11-20T06:11:41.665Z",
+        "type": "assistant",
+        "uuid": "00000000-0000-4000-8000-000000000721",
+        "wire_tool_inputs": {
+          "toolu_scrubbed_key13": {
+            "command": "scrubbed-723",
+            "description": "scrubbed-724"
+          }
+        }
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "51",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:41.811119Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000726",
+      "event_type": "user",
+      "payload": {
+        "message": {
+          "content": [
+            {
+              "content": "scrubbed-727",
+              "is_error": false,
+              "tool_use_id": "toolu_scrubbed722",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        "parent_tool_use_id": null,
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "timestamp": "2026-11-20T06:11:41.773Z",
+        "tool_result_meta": [
+          {
+            "id": "toolu_scrubbed722",
+            "permission_decision": {
+              "decision": "scrubbed-559",
+              "reason_type": "scrubbed-560",
+              "source": "config"
+            }
+          }
+        ],
+        "tool_use_result": {
+          "interrupted": false,
+          "isImage": false,
+          "noOutputExpected": false,
+          "stderr": "scrubbed-583",
+          "stdout": "scrubbed-728"
+        },
+        "type": "user",
+        "uuid": "00000000-0000-4000-8000-000000000726"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "52",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:44.463617Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000730",
+      "event_type": "assistant",
+      "payload": {
+        "message": {
+          "container": null,
+          "content": [
+            {
+              "signature": "scrubbed-731",
+              "thinking": "scrubbed-4",
+              "type": "thinking"
+            }
+          ],
+          "context_management": null,
+          "diagnostics": null,
+          "id": "msg_scrubbed732",
+          "input_transformations": [],
+          "model": "scrubbed-1",
+          "role": "assistant",
+          "stop_details": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 3767,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "cache_creation_input_tokens": 3767,
+            "cache_read_input_tokens": 125319,
+            "inference_geo": "scrubbed-549",
+            "input_tokens": 2,
+            "output_tokens": 7,
+            "service_tier": "scrubbed-345",
+            "speed": "scrubbed-345"
+          }
+        },
+        "parent_tool_use_id": null,
+        "request_id": "req_scrubbed733",
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "thinking_display": "scrubbed-566",
+        "thinking_duration_ms": 2200,
+        "timestamp": "2026-11-20T06:11:44.427Z",
+        "type": "assistant",
+        "uuid": "00000000-0000-4000-8000-000000000730"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "53",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:45.811908Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000735",
+      "event_type": "assistant",
+      "payload": {
+        "message": {
+          "container": null,
+          "content": [
+            {
+              "caller": {
+                "type": "direct"
+              },
+              "id": "toolu_scrubbed736",
+              "input": {
+                "command": "scrubbed-737",
+                "description": "scrubbed-738"
+              },
+              "name": "scrubbed-17",
+              "type": "tool_use"
+            }
+          ],
+          "context_management": null,
+          "diagnostics": null,
+          "id": "msg_scrubbed732",
+          "input_transformations": [],
+          "model": "scrubbed-1",
+          "role": "assistant",
+          "stop_details": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 3767,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "cache_creation_input_tokens": 3767,
+            "cache_read_input_tokens": 125319,
+            "inference_geo": "scrubbed-549",
+            "input_tokens": 2,
+            "output_tokens": 7,
+            "service_tier": "scrubbed-345",
+            "speed": "scrubbed-345"
+          }
+        },
+        "parent_tool_use_id": null,
+        "request_id": "req_scrubbed733",
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "timestamp": "2026-11-20T06:11:45.771Z",
+        "type": "assistant",
+        "uuid": "00000000-0000-4000-8000-000000000735",
+        "wire_tool_inputs": {
+          "toolu_scrubbed_key14": {
+            "command": "scrubbed-737",
+            "description": "scrubbed-738"
+          }
+        }
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "54",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:45.895463Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000740",
+      "event_type": "user",
+      "payload": {
+        "message": {
+          "content": [
+            {
+              "content": "scrubbed-741",
+              "is_error": false,
+              "tool_use_id": "toolu_scrubbed736",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        "parent_tool_use_id": null,
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "timestamp": "2026-11-20T06:11:45.823Z",
+        "tool_result_meta": [
+          {
+            "id": "toolu_scrubbed736",
+            "permission_decision": {
+              "decision": "scrubbed-559",
+              "reason_type": "scrubbed-560",
+              "source": "config"
+            }
+          }
+        ],
+        "tool_use_result": {
+          "interrupted": false,
+          "isImage": false,
+          "noOutputExpected": false,
+          "stderr": "scrubbed-583",
+          "stdout": "scrubbed-742"
+        },
+        "type": "user",
+        "uuid": "00000000-0000-4000-8000-000000000740"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "55",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:48.200569Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000744",
+      "event_type": "assistant",
+      "payload": {
+        "message": {
+          "container": null,
+          "content": [
+            {
+              "signature": "scrubbed-745",
+              "thinking": "scrubbed-4",
+              "type": "thinking"
+            }
+          ],
+          "context_management": null,
+          "diagnostics": null,
+          "id": "msg_scrubbed746",
+          "input_transformations": [],
+          "model": "scrubbed-1",
+          "role": "assistant",
+          "stop_details": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 3078,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "cache_creation_input_tokens": 3078,
+            "cache_read_input_tokens": 129086,
+            "inference_geo": "scrubbed-549",
+            "input_tokens": 2,
+            "output_tokens": 5,
+            "service_tier": "scrubbed-345",
+            "speed": "scrubbed-345"
+          }
+        },
+        "parent_tool_use_id": null,
+        "request_id": "req_scrubbed747",
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "thinking_display": "scrubbed-566",
+        "thinking_duration_ms": 1891,
+        "timestamp": "2026-11-20T06:11:48.161Z",
+        "type": "assistant",
+        "uuid": "00000000-0000-4000-8000-000000000744"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "56",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:49.477487Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000749",
+      "event_type": "assistant",
+      "payload": {
+        "message": {
+          "container": null,
+          "content": [
+            {
+              "caller": {
+                "type": "direct"
+              },
+              "id": "toolu_scrubbed750",
+              "input": {
+                "command": "scrubbed-751",
+                "description": "scrubbed-752"
+              },
+              "name": "scrubbed-17",
+              "type": "tool_use"
+            }
+          ],
+          "context_management": null,
+          "diagnostics": null,
+          "id": "msg_scrubbed746",
+          "input_transformations": [],
+          "model": "scrubbed-1",
+          "role": "assistant",
+          "stop_details": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 3078,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "cache_creation_input_tokens": 3078,
+            "cache_read_input_tokens": 129086,
+            "inference_geo": "scrubbed-549",
+            "input_tokens": 2,
+            "output_tokens": 5,
+            "service_tier": "scrubbed-345",
+            "speed": "scrubbed-345"
+          }
+        },
+        "parent_tool_use_id": null,
+        "request_id": "req_scrubbed747",
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "timestamp": "2026-11-20T06:11:49.436Z",
+        "type": "assistant",
+        "uuid": "00000000-0000-4000-8000-000000000749",
+        "wire_tool_inputs": {
+          "toolu_scrubbed_key15": {
+            "command": "scrubbed-751",
+            "description": "scrubbed-752"
+          }
+        }
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "57",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:49.564148Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000754",
+      "event_type": "rate_limit_event",
+      "payload": {
+        "rate_limit_info": {
+          "isUsingOverage": false,
+          "overageDisabledReason": "org_scrubbed554",
+          "overageStatus": "scrubbed-555",
+          "rateLimitType": "five_hour",
+          "resetsAt": 1795159200,
+          "status": "allowed_warning",
+          "surpassedThreshold": 0.9,
+          "unifiedWindows": {
+            "five_hour": {
+              "resetsAt": 1795159200,
+              "status": "allowed_warning",
+              "surpassedThreshold": 0.9,
+              "utilization": 0.91
+            },
+            "seven_day": {
+              "resetsAt": 1795744800,
+              "status": "allowed",
+              "utilization": 0.24
+            },
+            "seven_day_overage_included": {
+              "resetsAt": 1795744800,
+              "status": "allowed",
+              "utilization": 0.47
+            }
+          },
+          "utilization": 0.91
+        },
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "type": "rate_limit_event",
+        "uuid": "00000000-0000-4000-8000-000000000754"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "58",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:49.564148Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000756",
+      "event_type": "user",
+      "payload": {
+        "message": {
+          "content": [
+            {
+              "content": "scrubbed-757",
+              "is_error": false,
+              "tool_use_id": "toolu_scrubbed750",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        "parent_tool_use_id": null,
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "timestamp": "2026-11-20T06:11:49.496Z",
+        "tool_result_meta": [
+          {
+            "id": "toolu_scrubbed750",
+            "permission_decision": {
+              "decision": "scrubbed-559",
+              "reason_type": "scrubbed-560",
+              "source": "config"
+            }
+          }
+        ],
+        "tool_use_result": {
+          "interrupted": false,
+          "isImage": false,
+          "noOutputExpected": false,
+          "stderr": "scrubbed-583",
+          "stdout": "scrubbed-758"
+        },
+        "type": "user",
+        "uuid": "00000000-0000-4000-8000-000000000756"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "59",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-20T06:11:51.020919Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000000760",
+      "event_type": "assistant",
+      "payload": {
+        "message": {
+          "container": null,
+          "content": [
+            {
+              "signature": "scrubbed-761",
+              "thinking": "scrubbed-4",
+              "type": "thinking"
+            }
+          ],
+          "context_management": null,
+          "diagnostics": null,
+          "id": "msg_scrubbed762",
+          "input_transformations": [],
+          "model": "scrubbed-1",
+          "role": "assistant",
+          "stop_details": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 2373,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "cache_creation_input_tokens": 2373,
+            "cache_read_input_tokens": 132164,
+            "inference_geo": "scrubbed-549",
+            "input_tokens": 2,
+            "output_tokens": 7,
+            "service_tier": "scrubbed-345",
+            "speed": "scrubbed-345"
+          }
+        },
+        "parent_tool_use_id": null,
+        "request_id": "req_scrubbed763",
+        "session_id": "00000000-0000-4000-8000-000000000390",
+        "thinking_display": "scrubbed-566",
+        "thinking_duration_ms": 766,
+        "timestamp": "2026-11-20T06:11:50.987Z",
+        "type": "assistant",
+        "uuid": "00000000-0000-4000-8000-000000000760"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "60",
+      "source": "worker"
+    }
+  ],
+  "resume_cursor": "scrubbed-764"
+}

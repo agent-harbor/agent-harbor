@@ -11,8 +11,10 @@
 # derivation is realised; the configurations are evaluated for the values the
 # spec fixes), and checks that:
 #
-#   1. every configuration exists, for x86_64-linux and aarch64-linux, in the
-#      sqlite profile (the default) and the postgresql profile;
+#   1. the configuration exists, for x86_64-linux and aarch64-linux, and it is
+#      the only one: the separate PostgreSQL image (`-postgresql`
+#      configurations and package) is retired, one image selects the database
+#      at boot (decision A, stage 7);
 #   2. the root volume is a 20 GiB ext4 file system and the image output is a
 #      UEFI qcow2 disk image of it;
 #   3. `/var/lib/ah` is the ext4 file system labelled `ah-data`, mounted
@@ -22,10 +24,10 @@
 #      (nginx), the data-volume discovery unit and the four cloud-init units
 #      exist, and every Agent Harbor unit that touches the volume requires its
 #      mount;
-#   5. the build-time postgresql profile enables PostgreSQL with the hub
-#      ordered after it; the appliance (runtime selection) provisions the
-#      same units in its one configuration, gated at boot on the selection's
-#      `db-postgresql` marker (item 13), whatever the build-time backend;
+#   5. the appliance provisions PostgreSQL in its one configuration, with the
+#      hub ordered after it, gated at boot on the selection's
+#      `db-postgresql` marker (item 13); the build-time backend stays the
+#      module's default `sqlite`;
 #   6. the firewall opens 22/tcp, 80/tcp, 443/tcp and 9443/udp and nothing
 #      else, sshd refuses passwords, and the boot loader is systemd-boot;
 #   7. the public address the launcher writes to /etc/ah/hub-tls.env reaches
@@ -52,8 +54,7 @@
 #      `services.agent-harbor.fleet-hub.runtimeSelection.enable` on, so the
 #      selection oneshot exists and the hub, the first-boot token, nginx, the
 #      payload consumer and the gateway-environment unit require it and start
-#      after it; the PostgreSQL-profile configuration (retired by a later stage)
-#      keeps the build-time path and has no selection unit.
+#      after it.
 #  12. runtime TLS (stage 3 of the selector): nginx is the load balancer's
 #      `runtime` mode (no domain, no certificate and no ACME certificate known
 #      at build time), reads its certificate from the TLS slot
@@ -104,12 +105,7 @@ let
     "x86_64-linux"
     "aarch64-linux"
   ];
-  profiles = [
-    "sqlite"
-    "postgresql"
-  ];
-  nameOf =
-    profile: system: "ah-oss-hub-${lib.optionalString (profile != "sqlite") "${profile}-"}${system}";
+  nameOf = system: "ah-oss-hub-${system}";
 
   check = name: ok: lib.optional (!ok) name;
 
@@ -150,6 +146,14 @@ let
       p = msg: "${system}: ${msg}";
     in
     check (p "the packages of the system do not exist") (packages ? ${system})
+    # Retired by decision A (stage 7): one image per architecture, the database
+    # is chosen at boot.
+    ++ check (p "the retired ah-oss-hub-image-postgresql package exists") (
+      !((packages.${system} or { }) ? ah-oss-hub-image-postgresql)
+    )
+    ++ check (p "the retired ah-oss-hub-postgresql configuration exists") (
+      !(configurations ? "ah-oss-hub-postgresql-${system}")
+    )
     ++ check (p "ah-oss-hub-image (the qcow2 every format derives from) is missing") (
       pk ? ah-oss-hub-image
     )
@@ -166,9 +170,9 @@ let
     ) (lib.attrNames formatPackages);
 
   perConfiguration =
-    profile: system:
+    system:
     let
-      name = nameOf profile system;
+      name = nameOf system;
       sys = configurations.${name};
       config = sys.config;
       hubCfg = config.services.agent-harbor.fleet-hub;
@@ -179,7 +183,6 @@ let
       root = config.fileSystems."/";
       ports = config.networking.firewall;
       hubAfter = services.ah-fleet-hub.after or [ ];
-      pg = profile == "postgresql";
       p = msg: "${name}: ${msg}";
     in
     if !(configurations ? ${name}) then
@@ -238,27 +241,19 @@ let
       )
       ++ check (p "cloud-init is not enabled") config.services.cloud-init.enable
       # -- 5: database profile
-      ++ check (p "the database backend is not ${profile}") (hubCfg.database.backend == profile)
-      # PostgreSQL is provisioned by the build-time profile and, in the
-      # appliance, by runtime selection (gated at boot, item 13).
-      ++ check (p "postgresql is not provisioned") (
-        config.services.agent-harbor.postgresql.enable == (pg || hubCfg.runtimeSelection.enable)
-      )
-      ++ check (p "the hub is not ordered after postgresql") (
-        (pg || hubCfg.runtimeSelection.enable) == lib.elem "postgresql.service" hubAfter
-      )
+      ++ check (p "the build-time database backend is not sqlite") (hubCfg.database.backend == "sqlite")
+      # PostgreSQL is provisioned by runtime selection (gated at boot, item 13).
+      ++ check (p "postgresql is not provisioned") config.services.agent-harbor.postgresql.enable
+      ++ check (p "the hub is not ordered after postgresql") (lib.elem "postgresql.service" hubAfter)
       # The cluster lives at /var/lib/ah/postgresql/16; PostgreSQL's own unit
       # sees it through a bind mount (the volume's root is not traversable by
       # the postgres account).
       ++ check (p "the postgresql data directory is not the volume's postgresql/ directory") (
-        !(pg || hubCfg.runtimeSelection.enable)
-        || (
-          lib.elem "/var/lib/ah/postgresql:/run/ah-postgresql" (
-            services.postgresql.serviceConfig.BindPaths or [ ]
-          )
-          && lib.hasPrefix "/run/ah-postgresql/" config.services.agent-harbor.postgresql.database.dataDir
-          && mountsData services.postgresql
+        lib.elem "/var/lib/ah/postgresql:/run/ah-postgresql" (
+          services.postgresql.serviceConfig.BindPaths or [ ]
         )
+        && lib.hasPrefix "/run/ah-postgresql/" config.services.agent-harbor.postgresql.database.dataDir
+        && mountsData services.postgresql
       )
       # -- 6: access
       ++ check (p "the firewall TCP ports are not 22, 80, 443") (
@@ -315,17 +310,29 @@ let
       ++ check (p "/boot (the ESP) is not mounted umask=0077") (
         lib.elem "umask=0077" (config.fileSystems."/boot".options or [ ])
       )
+      # The kernel's /dev/console is the LAST `console=` parameter. Units that
+      # log to `journal+console` (the selection unit's refusal, spec Runtime
+      # Selection section 6: "on the journal and the serial console") reach a
+      # cloud's console log only when the serial device is that last one; found
+      # on the real image (milestone M6, REAL IMAGE BOOT, DECISION A).
+      ++
+        check
+          (p "/dev/console is not the serial port (the last console= parameter must be ttyS0 or ttyAMA0)")
+          (
+            let
+              consoles = lib.filter (lib.hasPrefix "console=") config.boot.kernelParams;
+            in
+            consoles != [ ]
+            && lib.hasPrefix "console=tty" (lib.last consoles)
+            && !(lib.hasPrefix "console=tty0" (lib.last consoles))
+          )
       ++ check (p "the payload consumer does not skip the enrollment daemon trigger") (
         (services.ah-bootstrap-from-carrier.environment.AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER or "") == "1"
       )
       # -- 11: runtime selection
-      ++ check (p "runtime selection is ${if pg then "on" else "off"}") (
-        hubCfg.runtimeSelection.enable == !pg
-      )
-      ++ check (p "the selection unit ${if pg then "exists" else "is missing"}") (
-        (services ? ah-hub-selection) == !pg
-      )
-      ++ lib.optionals (!pg) (
+      ++ check (p "runtime selection is not on") hubCfg.runtimeSelection.enable
+      ++ check (p "the selection unit is missing") (services ? ah-hub-selection)
+      ++ (
         let
           sel = "ah-hub-selection.service";
           follows = unit: lib.elem sel (unit.requires or [ ]) && lib.elem sel (unit.after or [ ]);
@@ -514,9 +521,7 @@ let
         hubCfg.gatewayUrl == "https://127.0.0.1:9443"
       );
 
-  evalProblems =
-    lib.concatMap (system: lib.concatMap (profile: perConfiguration profile system) profiles) systems
-    ++ lib.concatMap perSystemFormats systems;
+  evalProblems = lib.concatMap perConfiguration systems ++ lib.concatMap perSystemFormats systems;
 in
 pkgs.runCommand "ah-oss-hub-appliance-eval-test"
   {

@@ -85,6 +85,8 @@ members = [
   # The cache algebra backend contract, reference backends, artifact records
   # and conformance suite (Named Starting Points, NSP2)
   "crates/ah-cache-algebra",
+  # Claude Code for web cloud-session API client and state mapping (CLD-M2)
+  "crates/ah-claude-cloud",
   "crates/ah-cli",
   "crates/ah-client-api",
   "crates/ah-cloud-adapter-noop",
@@ -177,6 +179,9 @@ members = [
   # History adapters for communication tools (Sensitive Data Sources SDS9)
   "crates/ah-history-adapters",
   "crates/ah-hosted-catalog",
+  # Load harness for the hub's hot paths (REST-Service/API.md HPA-AREQ3)
+  "crates/ah-hub-loadgen",
+  "crates/ah-hub-metrics",
   "crates/ah-identifiers",
   "crates/ah-identity-provider",
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
@@ -570,6 +575,7 @@ ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-breakage-report = { path = "./crates/ah-breakage-report" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }
 ah-cache-algebra = { path = "./crates/ah-cache-algebra" }
+ah-claude-cloud = { path = "./crates/ah-claude-cloud" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-cloud-adapter-noop = { path = "./crates/ah-cloud-adapter-noop" }
@@ -628,6 +634,7 @@ ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-history-adapters = { path = "./crates/ah-history-adapters" }
 ah-hosted-catalog = { path = "./crates/ah-hosted-catalog" }
+ah-hub-metrics = { path = "./crates/ah-hub-metrics" }
 ah-identifiers = { path = "./crates/ah-identifiers" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }

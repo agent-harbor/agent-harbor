@@ -1115,6 +1115,7 @@ mod tests {
                         "status": "pending", "execution": { "state": "not_started" }
                     }))
                     .unwrap(),
+                    policy_revision: Some(1),
                 })
         }
     }
