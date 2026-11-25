@@ -718,8 +718,8 @@ impl HostFsBackend {
     }
 
     /// Blobs live under `blobs/`, apart from everything else a backstore
-    /// root may hold (the path-mirrored upper, snapshot directories), and
-    /// are fanned out by their first byte.
+    /// root may hold (the path-mirrored upper, [`path_mirrored_upper`];
+    /// a store's metadata), and are fanned out by their first byte.
     fn content_path(&self, id: ContentId) -> std::path::PathBuf {
         let name = format!("{:016x}", id.0);
         self.root.join("blobs").join(&name[..2]).join(name)
@@ -1199,16 +1199,45 @@ fn io_to_fs_error(err: io::Error) -> FsError {
 
 /// Host filesystem backstore implementation
 pub struct HostFsBackstore {
+    /// The path-mirrored upper: copied-up files at their workspace paths.
     root: std::path::PathBuf,
+    /// The directory that holds the upper, the content blobs (`blobs/`) and
+    /// materialized snapshots (`snapshots/`) side by side. Equal to `root`
+    /// for a backstore made with [`Self::new`], which keeps everything in
+    /// one directory.
+    store_root: std::path::PathBuf,
     prefer_native_snapshots: bool,
 }
 
 impl HostFsBackstore {
+    /// A backstore whose upper, snapshots and (when a [`HostFsBackend`]
+    /// shares the directory) content blobs are all under `root`. A core's
+    /// backstore is made with [`Self::in_store`] instead, which keeps the
+    /// upper apart from the rest.
     pub fn new(root: std::path::PathBuf, prefer_native_snapshots: bool) -> FsResult<Self> {
         // Create the root directory if it doesn't exist
         std::fs::create_dir_all(&root)?;
         Ok(Self {
+            store_root: root.clone(),
             root,
+            prefer_native_snapshots,
+        })
+    }
+
+    /// The backstore of a core whose storage root is `store_root`: its
+    /// upper is [`path_mirrored_upper`]`(store_root)`, its materialized
+    /// snapshots are under `store_root/snapshots`, beside the content blobs
+    /// a [`HostFsBackend`] keeps under `store_root/blobs`, so neither ever
+    /// appears in the upper, which a branch lists.
+    pub fn in_store(
+        store_root: std::path::PathBuf,
+        prefer_native_snapshots: bool,
+    ) -> FsResult<Self> {
+        let root = path_mirrored_upper(&store_root);
+        std::fs::create_dir_all(&root)?;
+        Ok(Self {
+            root,
+            store_root,
             prefer_native_snapshots,
         })
     }
@@ -1308,15 +1337,18 @@ impl Backstore for HostFsBackstore {
     ) -> FsResult<()> {
         // Keyed by the snapshot ID, never the caller-supplied name: see the
         // `Backstore::snapshot_clonefile_materialize` doc comment for why.
-        let snapshot_dir = self.root.join("snapshots").join(snapshot_id.to_string());
+        let snapshot_dir = self.store_root.join("snapshots").join(snapshot_id.to_string());
         std::fs::create_dir_all(&snapshot_dir)?;
 
         // For each upper file, create a clonefile copy
         for (upper_path, _overlay_path) in upper_files {
             if upper_path.exists() {
-                // Calculate relative path from backstore root
-                let relative_path =
-                    upper_path.strip_prefix(&self.root).map_err(|_| FsError::InvalidArgument)?;
+                // Calculate relative path from the store root: the files are
+                // the core's content blobs (`<store root>/blobs/...`), beside
+                // the upper rather than in it.
+                let relative_path = upper_path
+                    .strip_prefix(&self.store_root)
+                    .map_err(|_| FsError::InvalidArgument)?;
 
                 // Create destination path in snapshot directory
                 let snapshot_path = snapshot_dir.join(relative_path);
@@ -1402,19 +1434,35 @@ impl Backstore for HostFsBackstore {
     }
 }
 
+/// The path-mirrored upper of a core whose backstore root is `root`
+/// (`BackstoreMode::HostFs` and `BackstoreMode::Persistent`): the directory
+/// that holds copied-up files at their workspace paths, and that a process
+/// outside the core names as the upper (the interpose shim's
+/// `AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT`, the Linux sandbox's bind).
+///
+/// It is a subdirectory, beside the content blobs (`<root>/blobs`,
+/// [`HostFsBackend`]), never `root` itself: a workspace path is arbitrary,
+/// so an upper at `root` would list the blobs as a workspace entry and
+/// mirror a workspace directory named `blobs` into the blob store
+/// (`AgentHarborFS-Backing-Storage-Lifecycle.md` § 7, "Layout").
+pub fn path_mirrored_upper(root: &Path) -> std::path::PathBuf {
+    root.join("upper")
+}
+
 /// Create a backstore instance from configuration
 pub fn create_backstore(config: &BackstoreMode) -> FsResult<Box<dyn Backstore>> {
     match config {
         BackstoreMode::InMemory => Ok(Box::new(InMemoryBackstore::new())),
-        // A persistent store keeps file content in its blobs; the overlay
-        // backstore (path-mirrored copy-ups) lives beside them.
+        // A HostFs core and a persistent store keep file content in blobs
+        // under the root; the overlay backstore (path-mirrored copy-ups)
+        // lives beside them.
         BackstoreMode::Persistent { root } => {
-            Ok(Box::new(HostFsBackstore::new(root.join("upper"), false)?))
+            Ok(Box::new(HostFsBackstore::in_store(root.clone(), false)?))
         }
         BackstoreMode::HostFs {
             root,
             prefer_native_snapshots,
-        } => Ok(Box::new(HostFsBackstore::new(
+        } => Ok(Box::new(HostFsBackstore::in_store(
             root.clone(),
             *prefer_native_snapshots,
         )?)),
@@ -1611,6 +1659,60 @@ mod tests {
         assert!(
             backend.blob_ids().unwrap().is_empty(),
             "a failed reflink left a blob behind"
+        );
+    }
+
+    /// A HostFs core's backstore keeps the path-mirrored upper apart from the
+    /// content blobs and the materialized snapshots under one root
+    /// (`AgentHarborFS-Backing-Storage-Lifecycle.md` § 7, "Layout"): the
+    /// upper is what a branch lists, so a blob or a snapshot under it would
+    /// appear as a workspace entry (issue 2026-11-21 "a HostFs interpose
+    /// branch lists the backstore's blobs directory after a hard link"). A
+    /// snapshot of a blob still materializes, keyed by the blob's path
+    /// under the root. Real directories; no mocks.
+    #[test]
+    fn hostfs_core_backstore_keeps_the_upper_apart_from_blobs_and_snapshots() {
+        let dir = temp_root();
+        let root = dir.path().to_path_buf();
+        let backend = HostFsBackend::new(root.clone()).unwrap();
+        let backstore = create_backstore(&BackstoreMode::HostFs {
+            root: root.clone(),
+            prefer_native_snapshots: false,
+        })
+        .unwrap();
+        let upper = backstore.root_path();
+        assert_eq!(upper, path_mirrored_upper(&root));
+        assert!(upper.is_dir(), "the upper is made with the backstore");
+
+        let id = backend.allocate(b"content").unwrap();
+        let blob = backend.get_content_path(id).unwrap();
+        let snapshot = SnapshotId::new();
+        backstore
+            .snapshot_clonefile_materialize(snapshot, &[(blob.clone(), "/f.txt".into())])
+            .expect("a snapshot of a blob beside the upper materializes");
+
+        let snapshot_dir = root.join("snapshots").join(snapshot.to_string());
+        let relative = blob.strip_prefix(&root).unwrap();
+        assert_eq!(
+            fs::read_to_string(snapshot_dir.join(relative)).unwrap(),
+            "content"
+        );
+        assert!(!blob.starts_with(&upper), "a blob is in the upper");
+        assert!(
+            !snapshot_dir.starts_with(&upper),
+            "a snapshot is in the upper"
+        );
+        let mut top: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        top.sort();
+        assert_eq!(top, ["blobs", "snapshots", "upper"]);
+        assert_eq!(
+            fs::read_dir(&upper).unwrap().count(),
+            0,
+            "the upper is empty"
         );
     }
 

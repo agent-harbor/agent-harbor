@@ -435,6 +435,34 @@ fn an_env_file_that_became_invalid_is_drift_too() {
 }
 
 #[test]
+fn after_a_reset_a_stale_boot_drift_is_not_reported_as_a_recorded_choice() {
+    // Found on the real image (milestone M6, REAL IMAGE BOOT, DECISION A): the
+    // selection unit leaves its `drift` file in tmpfs, and `ah server hub-select
+    // --reset` removes the record but not the tmpfs outputs. Status then printed
+    // "selection: no record has been written" followed by "selection drift:
+    // changed ...; the recorded choice stays in force", which contradicts itself:
+    // there is no recorded choice any more to stay in force.
+    let hub = Hub::new();
+    hub.select("").unwrap();
+    hub.put_sqlite();
+    // A later boot with an edited file: the unit records the drift in tmpfs.
+    hub.select("AH_PUBLIC_DOMAIN=other.example.com\nAH_TLS_MODE=internal-ca\n")
+        .unwrap();
+    assert!(hub.root.join("run/selection/drift").exists());
+    // The operator's `hub-select --reset` removes the record only.
+    fs::remove_file(hub.state().join("config/hub-selection.toml")).unwrap();
+    let text = collect_sqlite(&hub).unwrap().render();
+    assert!(
+        text.contains("selection: no record has been written\n"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("the recorded choice stays in force"),
+        "{text}"
+    );
+}
+
+#[test]
 fn an_adopted_volume_names_its_source() {
     let hub = Hub::new();
     hub.put_sqlite();

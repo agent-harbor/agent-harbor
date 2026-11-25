@@ -5153,7 +5153,10 @@ test-check-nfpm-packages:
     @python3 "{{root-dir}}/tests/check_nfpm_packages_test.py"
 
 # The packages scripts/verify-electron-linux.sh mounts into its containers are
-# readable by a container user that is not the file owner (dry run 45320467851).
+# readable by a container user that is not the file owner, and the guests of
+# it and verify-{deb,rpm,arch,alpine}-install.sh refuse a package they cannot
+# read instead of passing an unexpanded glob on (dry runs 45320467851 and
+# 45414257822).
 test-verify-electron-linux-staging:
     @python3 -I "{{root-dir}}/tests/verify_electron_linux_staging_test.py"
 

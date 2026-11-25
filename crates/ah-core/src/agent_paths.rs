@@ -153,6 +153,7 @@ pub const ACP_AGENT_FORBIDDEN_ENV_KEYS: &[&str] = &[
     "AH_SOCKET_DIR",
     "AH_TASK_MANAGER_DIRECT_SOCKET",
     crate::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+    crate::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV,
     // The daemon the wrapper's daemon-client route reports to, handed over
     // past the `AH_HOME` scrub (`crate::task_manager_wire::AcpClientDaemon`).
     crate::task_manager_wire::ACP_CLIENT_DAEMON_PID_FILE_ENV,
