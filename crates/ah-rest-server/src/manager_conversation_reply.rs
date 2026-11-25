@@ -141,10 +141,9 @@ pub fn render_kickoff(
 }
 
 /// Post a `system` turn, logging (not failing) when even that cannot be stored.
-fn post_system(state: &AppState, conversation_id: &str, text: &str) {
+fn post_system(state: &AppState, tenant: &str, conversation_id: &str, text: &str) {
     if let Err(error) = state.config.manager_conversations.post_turn(
-        // Step (c): the reply runs for the tenant that posted the turn.
-        None,
+        Some(tenant),
         conversation_id,
         TurnAuthor::System,
         text,
@@ -155,17 +154,21 @@ fn post_system(state: &AppState, conversation_id: &str, text: &str) {
     }
 }
 
-/// Answer the conversation's last (operator) turn in the background.
-pub fn spawn_reply(state: AppState, conversation_id: String) {
+/// Answer the conversation's last (operator) turn in the background, on the
+/// Manager of `tenant`, the organization the conversation belongs to
+/// (installed now when the tenant has none yet).
+pub fn spawn_reply(state: AppState, tenant: String, conversation_id: String) {
     tokio::spawn(async move {
-        reply(&state, &conversation_id).await;
+        crate::manager_fresh_spawn::ensure_installed(&state, &tenant).await;
+        reply(&state, &tenant, &conversation_id).await;
     });
 }
 
-async fn reply(state: &AppState, conversation_id: &str) {
-    let Some(setup) = state.config.manager_evaluation.get() else {
+async fn reply(state: &AppState, tenant: &str, conversation_id: &str) {
+    let Some(setup) = crate::manager_fresh_spawn::slot_for(state, tenant).get() else {
         post_system(
             state,
+            tenant,
             conversation_id,
             "No Manager runs on this server (no `manager.agent`, or no Manager workspace), so \
              nobody will answer here yet. Your message is recorded.",
@@ -176,13 +179,14 @@ async fn reply(state: &AppState, conversation_id: &str) {
     else {
         post_system(
             state,
+            tenant,
             conversation_id,
             "The Manager has no seed configured; your message is recorded.",
         );
         return;
     };
     let conversation = match state.config.manager_conversations.get(
-        None,
+        Some(tenant),
         conversation_id,
         &|_| 0,
         Utc::now(),
@@ -207,6 +211,7 @@ async fn reply(state: &AppState, conversation_id: &str) {
         Err(error) => {
             post_system(
                 state,
+                tenant,
                 conversation_id,
                 &format!("The Manager's kick-off prompt is missing: {error}"),
             );
@@ -221,7 +226,7 @@ async fn reply(state: &AppState, conversation_id: &str) {
     match setup.llm.converse(conversation_id, &prompt, &follow_up(&conversation)).await {
         Ok(reply) if !reply.text.trim().is_empty() => {
             if let Err(error) = state.config.manager_conversations.post_turn(
-                None,
+                Some(tenant),
                 conversation_id,
                 TurnAuthor::Manager,
                 &reply.text,
@@ -233,11 +238,13 @@ async fn reply(state: &AppState, conversation_id: &str) {
         }
         Ok(_) => post_system(
             state,
+            tenant,
             conversation_id,
             &format!("The Manager's fork for turn {answered_seq} ended without an answer."),
         ),
         Err(error) => post_system(
             state,
+            tenant,
             conversation_id,
             &format!("The Manager could not answer turn {answered_seq}: {error}"),
         ),
