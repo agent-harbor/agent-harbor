@@ -68,13 +68,12 @@ use ah_rest_server::email_inbound::{
 use ah_rest_server::error::ServerError;
 use ah_rest_server::grantee_resolver::StubGranteeResolver;
 use ah_rest_server::handlers::approvals::{decide_approval_request, withdraw_approval_request};
+use ah_rest_server::handlers::capability_policy::put_capability_policy;
 use ah_rest_server::handlers::email_outbound::{
     deliver_first_email, get_first_email, lift_email_suppression, list_email_suppressions,
     send_first_email,
 };
-use ah_rest_server::handlers::session_capabilities::{
-    create_capability_grants, put_capability_policy,
-};
+use ah_rest_server::handlers::session_capabilities::create_capability_grants;
 use ah_rest_server::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use ah_rest_server::sdk_auth::SdkAuthContext;
 use ah_rest_server::state::AppState;
@@ -1210,25 +1209,29 @@ impl Harness {
             None,
             State(self.state.clone()),
             Path("workspace".to_string()),
+            axum::extract::Query(Default::default()),
             person_presence::person_headers(&self.state),
-            Json(CapabilityPolicyBody {
-                ceiling: vec![CeilingEntry {
-                    capability: Capability::MessageNew,
-                    limits: Default::default(),
-                    min_cancel_window_seconds: None,
-                    max_duration_seconds: None,
-                }],
-                templates: [(
-                    "intro-quote".to_string(),
-                    MessageTemplate {
-                        body: "Dear {{seller}}, we would like a quote for {{item}}.".to_string(),
-                        subject: Some("Quote request: {{item}}".to_string()),
-                    },
-                )]
-                .into_iter()
-                .collect(),
-                ..Default::default()
-            }),
+            Json(ah_rest_api_contract::CapabilityPolicyUpdate::from(
+                CapabilityPolicyBody {
+                    ceiling: vec![CeilingEntry {
+                        capability: Capability::MessageNew,
+                        limits: Default::default(),
+                        min_cancel_window_seconds: None,
+                        max_duration_seconds: None,
+                    }],
+                    templates: [(
+                        "intro-quote".to_string(),
+                        MessageTemplate {
+                            body: "Dear {{seller}}, we would like a quote for {{item}}."
+                                .to_string(),
+                            subject: Some("Quote request: {{item}}".to_string()),
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+            )),
         )
         .await
         .expect("set the workspace policy");

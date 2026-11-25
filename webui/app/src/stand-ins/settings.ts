@@ -10,6 +10,7 @@
  */
 
 import type {
+  CapabilityPolicy,
   ExtraDefaultsResponse,
   ExtraOptionsScope,
   ExtrasListResponse,
@@ -70,6 +71,23 @@ export interface StandInSettingsOptions {
 }
 
 const noVoiceService = () => Promise.reject(new Error('The stand-in has no voice service.'));
+const noPolicyService = () =>
+  Promise.reject(new Error('The stand-in has no capability-policy service.'));
+
+/** An empty `standard` policy of `scope`, as a server that never wrote one serves it. */
+const emptyPolicy = (scope: 'org' | 'workspace'): CapabilityPolicy => ({
+  scope,
+  inherited: false,
+  revision: 0,
+  ceiling: [],
+  defaults: [],
+  profiles: {},
+  templates: {},
+  preset: 'standard',
+  effects: {},
+  cap: {},
+  audit: [],
+});
 
 export function createStandInSettingsApi(options: StandInSettingsOptions = {}): SettingsApi {
   // Cloned, so a story's edits do not leak into the shared fixtures.
@@ -124,6 +142,16 @@ export function createStandInSettingsApi(options: StandInSettingsOptions = {}): 
       defaults[scope] = { ...current, scope, enabled };
       return defaults[scope]!;
     },
+    // The capability policy (Settings → Capability policy): an empty policy
+    // and no registry; a change, its preview and pending settlements say the
+    // stand-in has no service for them.
+    getCapabilityPolicy: async () => [emptyPolicy('org'), emptyPolicy('workspace')],
+    listCapabilities: async () => [],
+    listPolicyPresets: async () => [],
+    previewCapabilityPolicy: noPolicyService,
+    patchCapabilityPolicy: noPolicyService,
+    listPendingSettlements: noPolicyService,
+    settlePendingRequests: noPolicyService,
   };
   return api;
 }

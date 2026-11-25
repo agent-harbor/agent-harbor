@@ -552,6 +552,10 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
         // variables and reads only ZCODE_HTTP_PROXY / ZCODE_AGENT_CA_CERT
         // (specs/3rd-Party-Agents/Zai-ZCode.md § Credential switching).
         AgentSoftware::Zcode => &["AH_ZCODE_BINARY", "ZCODE_HTTP_PROXY", "ZCODE_AGENT_CA_CERT"],
+        // MiniMax Code's data dir is rebuilt by its adapter inside the
+        // recorded child; only the Token Plan key its built-in provider reads
+        // and the binary override come from the caller's environment.
+        AgentSoftware::MinimaxCode => &["MCODE_PROVIDER_API_KEY", "AH_MCODE_BINARY"],
         _ => &[],
     };
 
@@ -2505,11 +2509,33 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         return None;
     }
 
+    // Claude Code under an ACP adapter (`claude-code-acp`) is captured as
+    // Claude: its routes and its transport (below).
+    let acp_wraps_claude = matches!(agent, AgentSoftware::Acp)
+        && acp_wrapped_agent_software(agent, &args) == Some(AgentSoftware::Claude);
     let mut routes = match backend_override {
         Some(backend) => request_capture_routes_with_backend(agent, Some(backend)),
         None => request_capture_routes(agent),
     };
-    if matches!(agent, AgentSoftware::Claude) {
+    if acp_wraps_claude && routes.is_empty() {
+        routes = match backend_override {
+            Some(backend) => {
+                request_capture_routes_with_backend(AgentSoftware::Claude, Some(backend))
+            }
+            None => request_capture_routes(AgentSoftware::Claude),
+        };
+    }
+    // Claude Code refuses a MITM certificate named for `api.anthropic.com`,
+    // even with the per-session CA in `NODE_EXTRA_CA_CERTS`
+    // (`SELF_SIGNED_CERT_IN_CHAIN`), and trusts the same CA on a certificate
+    // for `127.0.0.1`. So it is captured by pointing `ANTHROPIC_BASE_URL` at
+    // the MITM's loopback address (the template below), not by redirecting
+    // its connects. The same holds for Claude Code under an ACP adapter
+    // (`claude-code-acp`), which inherits the wrapper's child environment
+    // through `ah tui acp-client`
+    // (`issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org`).
+    let claude_transport = matches!(agent, AgentSoftware::Claude) || acp_wraps_claude;
+    if claude_transport {
         append_loopback_mitm_route(&mut routes, "api.anthropic.com", "127.0.0.1");
     }
     if routes.is_empty() {
@@ -2704,7 +2730,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
             wrapper_args.push(flag.to_string());
         }
     }
-    if matches!(agent, AgentSoftware::Claude) {
+    if claude_transport {
         wrapper_args.push("--child-env-template".to_string());
         wrapper_args.push("ANTHROPIC_BASE_URL={mitm_url}".to_string());
     }
@@ -4637,6 +4663,12 @@ define_agent_launcher!(MuseArgs, AgentSoftware::Muse, "Launch Muse Code agent");
 define_agent_launcher!(ZcodeArgs, AgentSoftware::Zcode, "Launch ZCode (Z.ai) agent");
 
 define_agent_launcher!(
+    MinimaxCodeArgs,
+    AgentSoftware::MinimaxCode,
+    "Launch MiniMax Code agent"
+);
+
+define_agent_launcher!(
     AntigravityGuiArgs,
     AgentSoftware::Antigravity,
     "Launch the Antigravity GUI on the branch workspace"
@@ -5290,6 +5322,7 @@ mod tests {
             "grok" => GrokArgs, AgentSoftware::Grok;
             "muse" => MuseArgs, AgentSoftware::Muse;
             "zcode" => ZcodeArgs, AgentSoftware::Zcode;
+            "minimax-code" => MinimaxCodeArgs, AgentSoftware::MinimaxCode;
             "antigravity" => AntigravityGuiArgs, AgentSoftware::Antigravity;
             "agy" => AntiGravityArgs, AgentSoftware::AntiGravity;
         };
@@ -5411,6 +5444,7 @@ mod tests {
             "grok" => GrokArgs, AgentSoftware::Grok;
             "muse" => MuseArgs, AgentSoftware::Muse;
             "zcode" => ZcodeArgs, AgentSoftware::Zcode;
+            "minimax-code" => MinimaxCodeArgs, AgentSoftware::MinimaxCode;
             "antigravity" => AntigravityGuiArgs, AgentSoftware::Antigravity;
             "agy" => AntiGravityArgs, AgentSoftware::AntiGravity;
             "session new" => crate::session_cmd::SessionNewArgs, AgentSoftware::Claude;
@@ -6264,6 +6298,7 @@ mod tests {
             .collect();
         assert!(launched.contains(&AgentSoftware::Muse));
         assert!(launched.contains(&AgentSoftware::Zcode));
+        assert!(launched.contains(&AgentSoftware::MinimaxCode));
         for agent in launched {
             assert!(
                 subcommands.iter().any(|name| name == agent.cli_arg()),
@@ -6321,6 +6356,29 @@ mod tests {
                 || value.starts_with("ZHIPU_")
                 || value.starts_with("OPENAI_")),
             "ZCode's recorded child must not be handed a secret or a provider key: {env_vars:?}"
+        );
+    }
+
+    /// MiniMax Code campaign M6: the recorded `ah minimax-code` child gets the
+    /// Token Plan key and the binary override, and no other provider's key.
+    #[test]
+    #[serial_test::serial(env)]
+    fn minimax_code_recording_forwards_key_and_binary_override_only() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _key = EnvGuard::set("MCODE_PROVIDER_API_KEY", "invented-minimax-key");
+        let _binary = EnvGuard::set("AH_MCODE_BINARY", "/opt/invented/mcode");
+        let _openai = EnvGuard::set("OPENAI_API_KEY", "invented-openai-key");
+        let _anthropic = EnvGuard::set("ANTHROPIC_API_KEY", "invented-anthropic-key");
+
+        let env_vars = recording_env_vars_for_agent(AgentSoftware::MinimaxCode);
+
+        assert!(env_vars.contains(&"MCODE_PROVIDER_API_KEY=invented-minimax-key".to_string()));
+        assert!(env_vars.contains(&"AH_MCODE_BINARY=/opt/invented/mcode".to_string()));
+        assert!(
+            !env_vars
+                .iter()
+                .any(|value| value.starts_with("OPENAI_") || value.starts_with("ANTHROPIC_")),
+            "MiniMax Code's recorded child must not be handed another provider's key: {env_vars:?}"
         );
     }
 
@@ -8271,6 +8329,80 @@ mod tests {
             args.windows(2)
                 .any(|pair| { pair[0] == "--route" && pair[1].starts_with("127.0.0.1=") })
         );
+    }
+
+    /// Claude Code under its ACP adapter is captured the way native Claude
+    /// is: through `ANTHROPIC_BASE_URL` at the MITM's loopback address, with a
+    /// `127.0.0.1` route. A redirected connect to `api.anthropic.com` is
+    /// refused by Claude Code's certificate check
+    /// (`issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org`).
+    /// The routes are the ACP launch's defaults, not an override, so this
+    /// also shows they hold the `api.anthropic.com` route the loopback one
+    /// copies.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_gives_claude_code_acp_claudes_base_url_capture() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _node_shim = EnvGuard::set("AH_NODE_CONNECT_SHIM_PATH", &existing_file);
+        let _native_shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+
+        for adapter in [
+            "/nix/store/x/bin/claude-code-acp",
+            "claude-agent-acp --verbose",
+        ] {
+            let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+                AgentSoftware::Acp,
+                "ah".to_string(),
+                vec![
+                    "tui".to_string(),
+                    "acp-client".to_string(),
+                    "--acp-agent-cmd".to_string(),
+                    adapter.to_string(),
+                ],
+                "claude-acp-session",
+                None,
+            )
+            .expect("wrapper should be configured");
+            assert!(
+                args.windows(2).any(|pair| {
+                    pair[0] == "--child-env-template" && pair[1] == "ANTHROPIC_BASE_URL={mitm_url}"
+                }),
+                "{adapter}: the adapter's Claude Code is pointed at the MITM: {args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--route" && pair[1].starts_with("127.0.0.1=")),
+                "{adapter}: the loopback address is routed like api.anthropic.com: {args:?}"
+            );
+        }
+
+        // Another ACP agent is not given Claude's capture: with no routes of
+        // its own it gets no wrapper at all, and never the Anthropic base URL.
+        let other = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Acp,
+            "ah".to_string(),
+            vec![
+                "tui".to_string(),
+                "acp-client".to_string(),
+                "--acp-agent-cmd".to_string(),
+                "gemini --experimental-acp".to_string(),
+            ],
+            "gemini-acp-session",
+            None,
+        );
+        if let Some((_program, args, _socket)) = other {
+            assert!(
+                !args.iter().any(|arg| arg == "ANTHROPIC_BASE_URL={mitm_url}"),
+                "only Claude Code is given the Anthropic base URL: {args:?}"
+            );
+        }
     }
 
     // Runs on every supported host: transparent request capture is configured on

@@ -34,6 +34,9 @@ pub struct PathStats {
     pub name: String,
     pub count: usize,
     pub errors: u64,
+    /// Measured requests still in flight when the run's drain ended,
+    /// included in the percentiles at their elapsed time (a lower bound).
+    pub incomplete: u64,
     pub p50_ms: f64,
     pub p99_ms: f64,
     pub p999_ms: f64,
@@ -93,6 +96,7 @@ impl Report {
                     name: name.to_string(),
                     count: v.len(),
                     errors: outcome.errors.get(name).copied().unwrap_or(0),
+                    incomplete: outcome.incomplete.get(name).copied().unwrap_or(0),
                     p50_ms: ms(quantile(&v, 0.50)),
                     p99_ms,
                     p999_ms: ms(quantile(&v, 0.999)),
@@ -148,16 +152,17 @@ impl Report {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "{:<22} {:>7} {:>6} {:>10} {:>10} {:>10} {:>10} {:>10}  meets",
-            "path", "count", "errors", "p50 ms", "p99 ms", "p99.9 ms", "max ms", "target"
+            "{:<22} {:>7} {:>6} {:>6} {:>10} {:>10} {:>10} {:>10} {:>10}  meets",
+            "path", "count", "errors", "incmpl", "p50 ms", "p99 ms", "p99.9 ms", "max ms", "target"
         );
         for p in &self.paths {
             let _ = writeln!(
                 out,
-                "{:<22} {:>7} {:>6} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10}  {}",
+                "{:<22} {:>7} {:>6} {:>6} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10}  {}",
                 p.name,
                 p.count,
                 p.errors,
+                p.incomplete,
                 p.p50_ms,
                 p.p99_ms,
                 p.p999_ms,

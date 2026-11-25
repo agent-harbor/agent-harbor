@@ -403,6 +403,35 @@ pub fn read_outbox(recordings_dir: &Path, session_id: &str, server: &str) -> Opt
     serde_json::from_slice(&raw).ok()
 }
 
+/// The servers (catalog names) that **hold** `session_id`: those its outbox
+/// says acknowledged at least one of its records and did not give it up (a
+/// refused or deleted session is not held). Read from the outboxes the
+/// upload already keeps, so it survives a restart. The periodic badge
+/// detector delivers a request's merge observation only to these
+/// (`specs/Public-Telemetry-Badges.md` §2 item 2, D6). Sorted; empty when
+/// the session was streamed nowhere or its id is not a safe path component.
+pub fn servers_holding(recordings_dir: &Path, session_id: &str) -> Vec<String> {
+    if !ah_rest_server::ahr_events::is_safe_session_id_component(session_id) {
+        return Vec::new();
+    }
+    let Ok(outboxes) = std::fs::read_dir(recordings_dir.join(session_id).join("upstream")) else {
+        return Vec::new();
+    };
+    let mut servers: Vec<String> = outboxes
+        .flatten()
+        .filter_map(|outbox| {
+            let name = outbox.file_name();
+            let server = decode_server_name(name.to_str()?.strip_suffix(".json")?)?;
+            read_outbox(recordings_dir, session_id, &server)
+                .filter(|state| state.acked >= 1 && state.abandoned.is_none())
+                .map(|_| server)
+        })
+        .collect();
+    servers.sort();
+    servers.dedup();
+    servers
+}
+
 fn write_outbox(
     recordings_dir: &Path,
     session_id: &str,

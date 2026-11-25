@@ -31,6 +31,7 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
 import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
+import { CapabilityPolicySettings } from '~/components/settings/CapabilityPolicySettings';
 import type {
   ExtrasListResponse,
   ExtraDefaultsResponse,
@@ -265,6 +266,9 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
               <ExtrasSettings />
               <ExtrasDefaultEditors />
             </div>
+          </Show>
+          <Show when={activeTab() === 'capability-policy'}>
+            <CapabilityPolicySettings />
           </Show>
           <Show when={activeTab() === 'telemetry'}>
             <TelemetryHealthSettings />

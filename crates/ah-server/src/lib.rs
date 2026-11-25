@@ -10,6 +10,7 @@
 //! `ah-vault-sync-client`'s `run_interval` on the daemon's lifecycle.
 
 pub mod adaptive_stream;
+pub mod badge_delivery;
 pub mod client;
 pub mod current_build;
 pub mod daemon_spawn_route;

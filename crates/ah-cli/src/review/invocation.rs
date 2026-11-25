@@ -619,6 +619,11 @@ pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<Launche
             extra_args: &[],
             max_default_concurrent: None,
         },
+        AgentSoftware::MinimaxCode => LauncherCommand {
+            subcommand: "minimax-code",
+            extra_args: &[],
+            max_default_concurrent: None,
+        },
         AgentSoftware::AntiGravity => LauncherCommand {
             subcommand: "agy",
             extra_args: &[],
@@ -1238,6 +1243,9 @@ mod tests {
         }
         let muse = launcher_for_agent(AgentSoftware::Muse).expect("ah review --agent muse");
         assert_eq!(muse.subcommand, "muse");
+        let mcode = launcher_for_agent(AgentSoftware::MinimaxCode)
+            .expect("ah review --agent minimax-code (MiniMax Code M6)");
+        assert_eq!(mcode.subcommand, "minimax-code");
     }
 
     #[test]
