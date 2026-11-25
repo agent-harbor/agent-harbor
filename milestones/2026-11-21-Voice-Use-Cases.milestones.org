@@ -1166,19 +1166,20 @@
 
 ** VUC-I4: Anchoring without gaze (Voice-Dictation-Intents.md)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-T1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Anchors from selection, cursor and viewport on a fixture task-details page
+    - [x] Anchors from selection, cursor and viewport on a fixture task-details page: =PoC/voice-mode/intents/anchoring/= (generator =i4_corpus.py=, pre-registered in 5b2c3c9847b, =corpus/i4-manifest.json=), measured with =i4_measure.py=
 
 *** Verification
-    - test_name: vuc_i4_baseline_anchoring_accuracy
-      description: Anchoring accuracy per baseline signal; these become Eye-Tracking's baseline quality defaults
+    - test_name: python3 PoC/voice-mode/intents/anchoring/check_i4_results.py PoC/voice-mode/intents/results/2026-11-25-m4-i4.json
+      description: vuc_i4_baseline_anchoring_accuracy. Anchoring accuracy per baseline signal; these become Eye-Tracking's baseline quality defaults
       threshold: no pass/fail: each baseline signal's anchoring accuracy with its 95 % CI on ≥ 60 anchored feedback items; the figures replace Eye-Tracking.md's guessed defaults only by VUC-F1's approved rule; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: passing 2026-11-25 on m4 (checker exit 0, valid; no pass/fail). On 72 pre-registered feedback items (12 sessions of 6) over a geometric task-details page with synthetic interaction traces, no gaze: selection 17/72 = 23.6 % (Wilson 95 % CI 15.3-34.6 %; right when it names an object 17/28 = 60.7 %), cursor 38/72 = 52.8 % (41.4-63.9 %; 38/51 = 74.5 %), viewport 21/72 = 29.2 % (19.9-40.5 %); the combination with today's weights (0.7 / 0.5 / 0.2) 42/72 = 58.3 % (46.8-69.0 %), the fixed preference order 41/72 = 56.9 %. Under this behaviour model the cursor is more reliable than the selection, the reverse of today's weights, because kept selections go stale; with min_anchor_quality 0.5, 21 items would be offered rather than applied (4 of them right), and a viewport-only anchor is never applied. Synthetic traces: the figures describe the anchoring rule under an assumed behaviour model, not real users; items in a session share page state, so the intervals are narrower than they should be. Seven spec gaps between Voice-Dictation-Intents.md and Eye-Tracking.md (=PoC/voice-mode/intents/anchoring/README.md=) go to the operator; the defaults change only by VUC-F1's approved rule
+      allowed_mocks: none; the page and traces are a synthetic fixture by design (pre-registered generator)
 
 ** VUC-E1: Gaze record, detection and replay (Eye-Tracking.md)
    :PROPERTIES:
