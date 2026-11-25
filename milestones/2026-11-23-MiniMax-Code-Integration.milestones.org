@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: M5-M7 landed (ad39f17a01); M4/M8/M9 and the M10 writer land next; M10 forking waits on the foreign-SQLite decision; then M11 and M12.
   :last_updated: 2026-11-24
-  :current_milestone: M10
+  :current_milestone: M12
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard MiniMax's first-party agent MiniMax Code (`mcode`) as a native AgentSoftware::MinimaxCode adapter at tier-1 parity (ACP-first via `mcode acp`, plus Native TUI); close the OpenCode minimax mapping gaps alongside.
@@ -290,17 +290,17 @@
 
 ** M11: ACP Matrix Test Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M7
    :END:
 
    Add minimax-code to the ACP matrix vectors.
 
 *** Deliverables
-    - [ ] =matrix_simple=, =matrix_tools= and the other ACP vectors
+    - [X] =matrix_simple= and =matrix_tools= agent vectors list =AgentType::MinimaxCode=; =tests/minimax_code_matrix.rs= runs its cells (simple_text, tool_read_file, tool_write_file, tool_terminal) alone. The other ACP vectors follow in M20
 
 *** Verification
-    - Matrix cells pass where the binary is present; tracked skip otherwise
+    - Matrix cells pass where the binary is present; tracked skip otherwise: all four cells pass against 0.7.6 on nixos-ci-bare-001 (no skip recorded)
 
 ** M12: Native TUI Harness and Question-Automation Matrix
    :PROPERTIES:
