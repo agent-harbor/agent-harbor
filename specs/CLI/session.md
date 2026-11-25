@@ -1989,7 +1989,16 @@ so it costs about what `git status` costs in each repository plus hashing the
 files that differ from the index, never a read of every file. Untracked files
 that no ignore rule covers differ from the index too, so each one is read. The
 repositories are found and captured several at a time (at most eight), never
-one after another.
+one after another. This holds at the session's end too: its capture, the
+pinning of its objects and its badge attribution each go through the
+repositories several at a time. Pinning takes one Git command per repository.
+
+At the end, a repository in which nothing changed since launch costs about a
+`git status`. Every file it lists matches its launch fingerprint, and every
+file of its launch tree is still there. Its end is then its launch tree, and
+no index or tree is written for it. This is the common case in a workspace of
+many repositories (in the pin 25 trial, 286 repositories, most of them
+untouched).
 
 **Launch wait.** A foreground `ah <agent>` launch waits for the baseline before
 it starts the agent, but only for the **launch wait**: 5 s by default, set by
@@ -2058,7 +2067,9 @@ _Observed by:_ `session_git_end_waits_for_a_hung_launch_baseline_at_most_the_end
 `session_git_end_capture_stops_at_the_end_bound_and_records_what_it_captured`,
 `session_git_end_that_captured_nothing_within_the_end_bound_is_not_finalized`,
 `session_git_end_is_woken_when_the_launch_baseline_producer_dies`,
-`queuing_the_exit_status_behind_a_task_manager_that_stopped_reading_is_bounded`.
+`queuing_the_exit_status_behind_a_task_manager_that_stopped_reading_is_bounded`,
+`session_git_end_of_many_slow_repositories_fits_the_end_bound`,
+`session_git_end_whose_attribution_outruns_the_end_bound_is_still_recorded`.
 
 **Bounded exit** (serves SESSEND-AREQ1). The Git finalization at a session's
 end has a single bound, the **end bound**. That finalization is: finishing the
@@ -2098,7 +2109,11 @@ finalization would still have waited for.
   (the daemon's) can still record all of it. Pinning and badge attribution of
   the captured end run within the grace after the deadline. They stop when
   the grace runs out, and say so in the log. A repository whose objects were
-  not pinned reads later as unavailable, never as an empty diff.
+  not pinned reads later as unavailable, never as an empty diff. Attribution
+  that runs out does not undo the end: the end stays recorded and pinned,
+  and only the session's badge attribution is missing. (In the pin 25 trial,
+  an attribution that ran past the grace failed the whole end, and the
+  operator saw "could not freeze the session's Git diff".)
 - **Only the launching process.** The end bound applies to the end that the
   launching process records on its way out. The daemon's own recording of a
   session's end is on no process's exit path, so it still captures the whole
@@ -2109,7 +2124,10 @@ finalization would still have waited for.
   recording the session's Git changes and how much longer it will wait at
   most. A quick end says nothing. When a step is abandoned, the launch says
   which step and after how long. For the end capture it also says how many
-  repositories were not captured. The same facts go to the log.
+  repositories were not captured, names the first five, and says that the
+  others are recorded. An abandoned attribution says that the session's Git
+  changes are recorded. The log also names the five slowest repositories of
+  the end and how long each took.
 - **A producer that dies.** If the producer of a wait dies, the wait ends at
   once with the producer's failure. It does not wait for the deadline. A
   panicking capture is one case, a failed publication another.
