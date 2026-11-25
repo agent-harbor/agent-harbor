@@ -1575,7 +1575,7 @@ in this section differs from them, they win.
         - **Expand button** (▼): Toggle expanded/collapsed view
         - **Timestamp**: HH:MM format, dimmed
         - **Elapsed time** (hero card only): MM:SS format, shown alongside timestamp on hover
-      - **Forking Behavior**: Users can branch the session by repositioning the Instructions Card
+      - **Forking Behavior**: Users can branch the session by repositioning the Instructions Card (built as the inline fork composer, [TDP-AREQ7](WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar): Fork here moves the card into the feed at the point; scrolled away, it sticks to the feed's top or bottom edge with a "Fork Instructions · from HH:MM ↑/↓" label)
         - **Fork tooltip**: "Click here to fork" appears on hover between cards
         - **Dimmed events**: Events after fork point are rendered dimmed
         - **Branch creation**: Submitting instructions from a fork point creates a new session branch
