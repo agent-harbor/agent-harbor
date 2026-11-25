@@ -134,6 +134,8 @@ function prng(seed: number): () => number {
 }
 
 interface Session {
+  /** A stable id (`sim-0001`), for the inbox and the fixtures. */
+  id: string;
   machine: number;
   waiting: boolean;
   since: number;
@@ -158,6 +160,17 @@ export interface FleetSim {
   state(): SimState;
   /** The balance samples recorded every minute while advancing (the last hour). */
   balanceSamples(): BalanceSample[];
+  /** The sessions now: waiting ones with the time they started waiting. */
+  sessions(): Array<{ id: string; machine: string; waiting: boolean; since: number }>;
+  /** Every answer: when, and how long the session had waited (s). */
+  answers(): Array<{ at: number; seconds: number }>;
+  /** Each executor's busy cores and sessions, recorded every minute (the last hour). */
+  executorSamples(): Array<{
+    t: number;
+    rows: Array<{ executor: string; busy_cores: number | null; sessions: number }>;
+  }>;
+  /** The scenario's machines. */
+  machines(): Array<{ name: string; cores: number }>;
 }
 
 /** The simulation's state as the balance reads it (fleet-sim-balance.ts). */
@@ -215,6 +228,8 @@ export function createFleetSim(
   }));
   let ready = p.readyBase;
   const balanceRecord: BalanceSample[] = [];
+  const executorRecord: ReturnType<FleetSim['executorSamples']> = [];
+  let sessionCount = 0;
 
   const online = (i: number) => offlineUntil[i]! <= t;
   const load = (i: number) => sessions.filter(s => s.machine === i).length;
@@ -231,6 +246,7 @@ export function createFleetSim(
           (a, b) => load(a) / p.machines[a]!.cores - load(b) / p.machines[b]!.cores,
         )[0]!;
         sessions.push({
+          id: `sim-${String(++sessionCount).padStart(4, '0')}`,
           machine,
           waiting: false,
           since: t,
@@ -297,6 +313,15 @@ export function createFleetSim(
       while (cpuSamples.length > 60) cpuSamples.shift();
       balanceRecord.push(simSample(sim.state()));
       while (balanceRecord.length > 60) balanceRecord.shift();
+      executorRecord.push({
+        t,
+        rows: sim.executors().map(e => ({
+          executor: e.executor,
+          busy_cores: e.online ? e.cpu_util * e.cores : null,
+          sessions: load(p.machines.findIndex(m => m.name === e.executor)),
+        })),
+      });
+      while (executorRecord.length > 60) executorRecord.shift();
     }
   }
 
@@ -362,6 +387,16 @@ export function createFleetSim(
     history: () => samples.slice(),
     cpuHistory: () => cpuSamples.slice(),
     balanceSamples: () => balanceRecord.slice(),
+    sessions: () =>
+      sessions.map(s => ({
+        id: s.id,
+        machine: p.machines[s.machine]!.name,
+        waiting: s.waiting,
+        since: s.since,
+      })),
+    answers: () => answers.slice(),
+    executorSamples: () => executorRecord.slice(),
+    machines: () => p.machines.map(m => ({ ...m })),
     state() {
       const waitingNow = sessions.filter(s => s.waiting);
       const rt = sim.responseTimes();

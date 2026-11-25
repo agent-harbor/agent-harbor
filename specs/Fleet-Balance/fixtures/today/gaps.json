@@ -1,0 +1,12 @@
+{
+  "GET /api/v1/metrics/tokens/history": 404,
+  "GET /api/v1/fleet/balance": 404,
+  "GET /api/v1/fleet/balance/history": 404,
+  "GET /api/v1/fleet/balance/history?detail=executors": 404,
+  "GET /api/v1/fleet/executors/cpu": 404,
+  "GET /api/v1/fleet/executors/cpu/history": 404,
+  "GET /api/v1/fleet/remedies?status=offered": 404,
+  "GET /api/v1/inbox/response-times": 404,
+  "GET /api/v1/inbox/response-times/history": 404,
+  "GET /api/v1/operator/attention": 404
+}

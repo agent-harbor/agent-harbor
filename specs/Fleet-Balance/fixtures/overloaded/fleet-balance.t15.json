@@ -1,0 +1,109 @@
+{
+  "at": "2026-11-24T11:15:00.000Z",
+  "horizon_hours": 5,
+  "sample_interval_seconds": 60,
+  "pools": [
+    {
+      "pool": "any",
+      "label": "Any",
+      "compute": 13.5,
+      "inference": 24,
+      "backlog": 37,
+      "operator": 14.8,
+      "throughput": 13.5,
+      "state": "compute",
+      "deficit_sessions": 1.3,
+      "waiting_on_operator": {
+        "specs": 1,
+        "plans": 2,
+        "initiatives": 0,
+        "inbox": 9,
+        "issues": 0
+      },
+      "unknown": {
+        "executors": 0,
+        "accounts": 0,
+        "operator": 0
+      }
+    }
+  ],
+  "total": {
+    "compute": 13.5,
+    "inference": 24,
+    "backlog": 37,
+    "operator": 14.8,
+    "throughput": 13.5,
+    "waiting_on_operator": {
+      "specs": 1,
+      "plans": 2,
+      "initiatives": 0,
+      "inbox": 9,
+      "issues": 0
+    },
+    "unknown": {
+      "executors": 0,
+      "accounts": 0
+    }
+  },
+  "perishable": [
+    {
+      "kind": "quota_resetting_unused",
+      "account": "team-pool-b",
+      "window": "weekly",
+      "session_hours": 51.8,
+      "resets_at": "2026-11-25T07:00:00.000Z"
+    }
+  ],
+  "operator": {
+    "verdict": "ok",
+    "basis": "measured",
+    "attention_per_session_minutes": 1.2,
+    "attention_available_minutes_per_hour": 28,
+    "present_latency_p50_seconds": 221,
+    "target_response_seconds": 900,
+    "oldest_wait_seconds": 1986,
+    "capped": false
+  },
+  "fleet": {
+    "machines": {
+      "room": 0,
+      "ok": 4,
+      "full": 1,
+      "unknown": 0,
+      "offline": 0,
+      "executors": [
+        {
+          "name": "build-01",
+          "status": "ok"
+        },
+        {
+          "name": "build-02",
+          "status": "ok"
+        },
+        {
+          "name": "build-03",
+          "status": "full"
+        },
+        {
+          "name": "mac-01",
+          "status": "ok"
+        },
+        {
+          "name": "gpu-01",
+          "status": "ok"
+        }
+      ]
+    },
+    "accounts": {
+      "in_rotation": 4,
+      "exhausted": 2,
+      "soonest_reset_at": "2026-11-24T11:22:35.708Z",
+      "needs_login": 0
+    },
+    "work": {
+      "running": 22,
+      "ready": 15,
+      "waiting_on_operator": 9
+    }
+  }
+}
