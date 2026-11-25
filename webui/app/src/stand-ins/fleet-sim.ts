@@ -23,10 +23,13 @@
 import { createSignal } from 'solid-js';
 
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import { cpuStat, type CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 import type {
   ActivityFrame,
   ActivitySample,
+  BalanceSample,
   Feed,
+  FleetGap,
   ResponseTimes,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
@@ -34,7 +37,7 @@ import type {
   ActivitySink,
   FleetPulseServices,
 } from '../components/fleet-pulse/fleet-pulse-services';
-import { standInBalance } from './fleet-pulse';
+import { simAccounts, simBalance, simHistory, simRemedies, simSample } from './fleet-sim-balance';
 
 export type SimScenario = 'calm' | 'busy' | 'overloaded' | 'away';
 
@@ -48,6 +51,10 @@ interface Params {
   sessionCost: number;
   machines: Array<{ name: string; cores: number }>;
   away: boolean;
+  /** Ready work the planner keeps on hand, on average. */
+  readyBase: number;
+  /** Accounts in rotation (each serves about six sessions). */
+  accounts: number;
 }
 
 const MACHINES = [
@@ -70,6 +77,8 @@ const PARAMS: Record<SimScenario, Params> = {
     sessionCost: 0.12,
     machines: MACHINES,
     away: false,
+    readyBase: 1.5,
+    accounts: 5,
   },
   busy: {
     arrivalsPerMin: 1.2,
@@ -78,9 +87,11 @@ const PARAMS: Record<SimScenario, Params> = {
     finishMinutes: 25,
     answerMedianMin: 5,
     answerSigma: 0.8,
-    sessionCost: 0.17,
+    sessionCost: 0.13,
     machines: MACHINES,
     away: false,
+    readyBase: 12,
+    accounts: 4,
   },
   overloaded: {
     arrivalsPerMin: 1.6,
@@ -92,6 +103,8 @@ const PARAMS: Record<SimScenario, Params> = {
     sessionCost: 0.28,
     machines: MACHINES.slice(0, 5),
     away: false,
+    readyBase: 16,
+    accounts: 6,
   },
   away: {
     arrivalsPerMin: 0.9,
@@ -103,6 +116,8 @@ const PARAMS: Record<SimScenario, Params> = {
     sessionCost: 0.15,
     machines: MACHINES,
     away: true,
+    readyBase: 9,
+    accounts: 5,
   },
 };
 
@@ -137,6 +152,32 @@ export interface FleetSim {
   responseTimes(): ResponseTimes;
   /** The samples recorded every 15 s while advancing (the last hour). */
   history(): ActivitySample[];
+  /** The fleet's CPU recorded every minute while advancing (the last hour). */
+  cpuHistory(): CpuStat[];
+  /** What the balance reads: sessions, ready work, accounts, the operator's pace. */
+  state(): SimState;
+  /** The balance samples recorded every minute while advancing (the last hour). */
+  balanceSamples(): BalanceSample[];
+}
+
+/** The simulation's state as the balance reads it (fleet-sim-balance.ts). */
+export interface SimState {
+  t: number;
+  scenario: SimScenario;
+  working: number;
+  waiting: number;
+  oldestWaitSeconds: number | null;
+  ready: number;
+  /** Each account: usable now, or at a limit until a time, or signed out. */
+  accounts: Array<{ name: string; limitedUntil: number; signedOut: boolean }>;
+  /** The median answer time of the last day (s), `null` with none. */
+  medianAnswerSeconds: number | null;
+  away: boolean;
+  /** CPU per session on a 16-core machine (share of its cores). */
+  sessionCost: number;
+  executors: ExecutorCpu[];
+  /** Sessions per machine, by name. */
+  perMachine: Record<string, number>;
 }
 
 export function createFleetSim(
@@ -157,6 +198,23 @@ export function createFleetSim(
   let tokens = 0;
   const samples: ActivitySample[] = [];
   let lastSample = 0;
+  const cpuSamples: CpuStat[] = [];
+  let lastCpu = 0;
+  const ACCOUNT_NAMES = [
+    'team-pool-a',
+    'team-pool-b',
+    'ci-pool',
+    'review-pool',
+    'night-pool',
+    'spare-pool',
+  ];
+  const accounts = ACCOUNT_NAMES.slice(0, p.accounts).map(name => ({
+    name,
+    limitedUntil: 0,
+    signedOut: false,
+  }));
+  let ready = p.readyBase;
+  const balanceRecord: BalanceSample[] = [];
 
   const online = (i: number) => offlineUntil[i]! <= t;
   const load = (i: number) => sessions.filter(s => s.machine === i).length;
@@ -164,7 +222,9 @@ export function createFleetSim(
   function step() {
     t += 1000;
     // Arrivals.
-    if (sessions.length < p.cap && rnd() < p.arrivalsPerMin / 60) {
+    // A session starts only on a usable account (about six sessions each).
+    const usable = accounts.filter(a => a.limitedUntil <= t && !a.signedOut).length;
+    if (sessions.length < Math.min(p.cap, usable * 6) && rnd() < p.arrivalsPerMin / 60) {
       const candidates = p.machines.map((_, i) => i).filter(online);
       if (candidates.length > 0) {
         const machine = candidates.sort(
@@ -205,6 +265,15 @@ export function createFleetSim(
       offlineUntil[i] = t + (3 + rnd() * 5) * 60_000;
       for (const s of sessions) if (s.machine === i) s.machine = (i + 1) % p.machines.length;
     }
+    // An account reaches its window's limit now and then and is back an hour or three later;
+    // more often the busier the fleet.
+    if (rnd() < sessions.length / Math.max(1, p.cap) / (120 * 60)) {
+      const a = accounts[Math.floor(rnd() * accounts.length)]!;
+      if (a.limitedUntil <= t) a.limitedUntil = t + (40 + rnd() * 60) * 60_000;
+    }
+    if (rnd() < 1 / (6 * 3600)) accounts[accounts.length - 1]!.signedOut = true;
+    // Ready work drifts around what the planner keeps on hand.
+    ready = Math.max(0, ready + 0.002 * (p.readyBase - ready) + 0.05 * gauss());
     // Slow noise and bursts.
     for (let i = 0; i < noise.length; i++) noise[i] = noise[i]! * 0.98 + 0.02 * gauss() * 0.15;
     if (rnd() < 1 / 180) burst = burst > 1 ? 1 : 1.6;
@@ -221,6 +290,13 @@ export function createFleetSim(
         waiting: sessions.length - working.length,
       });
       while (samples.length > 240) samples.shift();
+    }
+    if (t - lastCpu >= 60_000) {
+      lastCpu = t;
+      cpuSamples.push(cpuStat(sim.executors(), t));
+      while (cpuSamples.length > 60) cpuSamples.shift();
+      balanceRecord.push(simSample(sim.state()));
+      while (balanceRecord.length > 60) balanceRecord.shift();
     }
   }
 
@@ -284,9 +360,32 @@ export function createFleetSim(
       };
     },
     history: () => samples.slice(),
+    cpuHistory: () => cpuSamples.slice(),
+    balanceSamples: () => balanceRecord.slice(),
+    state() {
+      const waitingNow = sessions.filter(s => s.waiting);
+      const rt = sim.responseTimes();
+      const perMachine: Record<string, number> = {};
+      p.machines.forEach((m, i) => (perMachine[m.name] = load(i)));
+      return {
+        t,
+        scenario: options.scenario ?? 'busy',
+        working: sessions.length - waitingNow.length,
+        waiting: waitingNow.length,
+        oldestWaitSeconds:
+          waitingNow.length > 0 ? (t - Math.min(...waitingNow.map(s => s.since))) / 1000 : null,
+        ready: Math.round(ready),
+        accounts: accounts.map(a => ({ ...a })),
+        medianAnswerSeconds: rt.median_seconds,
+        away: p.away,
+        sessionCost: p.sessionCost,
+        executors: sim.executors(),
+        perMachine,
+      };
+    },
   };
-  // Warm up an hour so the plots open full and the history is the stream's own past.
-  sim.advance(60 * 60_000);
+  // Warm up two hours so the plots open full and steady and the history is the stream's own past.
+  sim.advance(2 * 60 * 60_000);
   return sim;
 }
 
@@ -305,6 +404,12 @@ export function createSimFleetPulseServices(
     seed?: number;
     speed?: number;
     navigate?: (path: string) => void;
+    /**
+     * A server of today: the activity stream, the inbox, the executor count
+     * and the account limits are served; the balance, its history, the
+     * remedies, the CPU samples and the answer times are gaps.
+     */
+    today?: boolean;
   } = {},
 ): FleetPulseServices {
   const sim = createFleetSim({
@@ -323,6 +428,10 @@ export function createSimFleetPulseServices(
   };
   const ready = <T>(value: T): Promise<Feed<T>> =>
     Promise.resolve({ state: 'ready', value, asOf: sim.now() });
+  const gap = <T>(g: FleetGap): Promise<Feed<T>> =>
+    Promise.resolve({ state: 'unavailable', gap: g });
+  const today = options.today ?? false;
+  const scenario = options.scenario ?? 'busy';
   return {
     subscribeActivity(sink) {
       sinks.add(sink);
@@ -336,21 +445,29 @@ export function createSimFleetPulseServices(
         }
       };
     },
-    activityHistory: () => ready(sim.history()),
-    balance: () => ready(standInBalance('onTarget', sim.now())),
-    remedies: () => Promise.resolve({ state: 'unavailable', gap: 'remedies' }),
-    balanceHistory: () => Promise.resolve({ state: 'unavailable', gap: 'balance-history' }),
-    executorHistory: () => Promise.resolve({ state: 'unavailable', gap: 'executor-history' }),
-    operatorHistory: () => Promise.resolve({ state: 'unavailable', gap: 'operator-history' }),
-    accounts: () => Promise.resolve({ state: 'unavailable', gap: 'accounts' }),
-    accountHistory: () => Promise.resolve({ state: 'unavailable', gap: 'account-history' }),
+    activityHistory: () => (today ? gap('activity-history') : ready(sim.history())),
+    balance: () => (today ? gap('balance') : ready(simBalance(sim.state()))),
+    remedies: () =>
+      today ? gap('remedies') : ready(simRemedies(simBalance(sim.state()), sim.state())),
+    balanceHistory: range =>
+      today
+        ? gap('balance-history')
+        : ready(simHistory(scenario, range, sim.now(), sim.balanceSamples())),
+    executorHistory: () => gap('executor-history'),
+    operatorHistory: () => gap('operator-history'),
+    accounts: () => ready(simAccounts(sim.state())),
+    accountHistory: () => gap('account-history'),
     waiting,
-    responseTimes: () => ready(sim.responseTimes()),
+    responseTimes: () => (today ? gap('response-times') : ready(sim.responseTimes())),
     executorCount: () => {
       const rows = sim.executors();
       return ready({ available: rows.filter(r => r.online).length, total: rows.length });
     },
-    executorCpu: () => ready(sim.executors()),
+    executorCpu: () => (today ? gap('executor-cpu') : ready(sim.executors())),
+    executorCpuHistory: (from, to) =>
+      today
+        ? gap('executor-cpu-history')
+        : ready(sim.cpuHistory().filter(s => s.t >= from && s.t <= to)),
     navigate: options.navigate ?? (() => {}),
     now: () => sim.now(),
     // The CPU samples and answer times are re-read every 10 s of wall time.
