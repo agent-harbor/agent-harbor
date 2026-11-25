@@ -363,16 +363,18 @@ must ask first.
   ```
 
   It is a [security-critical](Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)
-  key with the `TrustedScopesOnly` rule, `"ask"` the stricter value. Its
-  layer is the user's own file (`~/.config/agent-harbor/config.toml` and the
-  other user locations of [Configuration.md § Locations](Configuration.md#locations-by-scope)),
-  where `ah config set intents.from-links.session-popup ask` writes it. The
-  system file and the account's managed file may set it too, and may pin it
-  with `enforced`. A value in any other layer (a repository's
-  `.agents/config.toml` or `.agents/config.user.toml`, a workspace file, a
-  database layer, the environment, `--config`, the command line) is ignored
-  and reported by `ah config --explain-security`, because an agent in a
-  session can write those. The URL handler, `ah open` and the Electron app
+  key on the ladder `"open"` < `"ask"`: the effective value is the strictest
+  any layer sets, so a layer can turn the confirmation on and none below a
+  stricter one can turn it off. Its layer is the user's own file
+  (`~/.config/agent-harbor/config.toml` and the other user locations of
+  [Configuration.md § Locations](Configuration.md#locations-by-scope)), where
+  `ah config set intents.from-links.session-popup ask` writes it. The system
+  file and the account's managed file may set it too, and may pin it with
+  `enforced`. A lower-trust layer (a repository's `.agents/config.toml` or
+  `.agents/config.user.toml`, a workspace file, the environment, `--config`,
+  the command line) may only make it `"ask"`; its `"open"` against a stricter
+  value is ignored and reported by `ah config --explain-security`, because an
+  agent in a session can write those layers. The URL handler, `ah open` and the Electron app
   read it each time a popup link arrives, so a change takes effect on the
   next link. It applies to `os` only: `surface` and `extension` are decided
   by the table above whatever it says.
@@ -449,8 +451,8 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   link arrives.
 - The session popup from `os`: a popup link opens the popup with no
   confirmation by default, and asks with `intents.from-links.session-popup =
-"ask"` in the user's file; the same value in a repository's
-  `.agents/config.toml` changes nothing and is reported by
+"ask"` in the user's file; `"open"` in a repository's
+  `.agents/config.toml` does not turn that off and is reported by
   `ah config --explain-security`.
 - A `drive` join from `os`: against a server that resolves the token to
   `drive`, the joiner asks and names the session and the grant; on cancel or
