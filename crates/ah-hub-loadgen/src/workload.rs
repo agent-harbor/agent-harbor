@@ -31,6 +31,9 @@ const HEADER_FRAME_COUNT: &str = "X-AH-Frame-Count";
 /// Unix nanoseconds, so a follower can time the delivery.
 const MARKER: &str = "hpb:";
 
+/// How long measured requests still in flight may finish after the window.
+const DRAIN: Duration = Duration::from_secs(60);
+
 /// Seeding appends batches of about this many bytes.
 const SEED_BATCH_BYTES: usize = 256 * 1024;
 
@@ -352,26 +355,125 @@ pub async fn seed(hub: &Arc<Hub>, plan: &Plan, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Latency samples and error counts per target, recorded only while
-/// measuring.
+/// Latency samples and error counts per target.
+///
+/// A request is measured when it *starts* inside the measurement window,
+/// however long it takes: counting only requests that complete inside the
+/// window would drop exactly the slow ones and report a hub as faster than
+/// it is. Each request takes a [`Ticket`] when it starts and hands it back
+/// with [`Recorder::finish`]; after the window the run drains in-flight
+/// requests for a while, and any still open are recorded at their elapsed
+/// time and counted as incomplete. Events that are not requests (fan-out
+/// deliveries, refusals) are recorded with [`Recorder::record`] while the
+/// window is open.
 #[derive(Default)]
 pub struct Recorder {
     measuring: AtomicBool,
+    window: Mutex<(Option<Instant>, Option<Instant>)>,
+    next_ticket: AtomicU64,
+    inflight: Mutex<HashMap<u64, (&'static str, Instant)>>,
     samples: Mutex<HashMap<&'static str, Vec<u64>>>,
     errors: Mutex<HashMap<&'static str, u64>>,
+    incomplete: Mutex<HashMap<&'static str, u64>>,
     ingested_bytes: AtomicU64,
 }
 
+/// A request in flight, from [`Recorder::begin`].
+pub struct Ticket {
+    id: u64,
+    target: &'static str,
+    started: Instant,
+}
+
+fn micros(elapsed: Duration) -> u64 {
+    elapsed.as_micros().min(u128::from(u64::MAX)) as u64
+}
+
 impl Recorder {
+    fn open_window(&self) {
+        *self.window.lock().expect("window lock") = (Some(Instant::now()), None);
+        self.measuring.store(true, Ordering::Relaxed);
+    }
+
+    fn close_window(&self) {
+        self.window.lock().expect("window lock").1 = Some(Instant::now());
+        self.measuring.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether a request that started at `at` is measured.
+    fn in_window(&self, at: Instant) -> bool {
+        match *self.window.lock().expect("window lock") {
+            (Some(start), end) => at >= start && end.is_none_or(|end| at <= end),
+            (None, _) => false,
+        }
+    }
+
+    fn begin(&self, target: &'static str) -> Ticket {
+        let id = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        self.inflight.lock().expect("inflight lock").insert(id, (target, started));
+        Ticket {
+            id,
+            target,
+            started,
+        }
+    }
+
+    /// The request of `ticket` ended, successfully or not.
+    fn finish(&self, ticket: Ticket, ok: bool) {
+        self.inflight.lock().expect("inflight lock").remove(&ticket.id);
+        if self.in_window(ticket.started) {
+            self.push(ticket.target, ticket.started.elapsed());
+            if !ok {
+                *self.errors.lock().expect("errors lock").entry(ticket.target).or_default() += 1;
+            }
+        }
+    }
+
+    /// The request of `ticket` ended without a result worth timing (the
+    /// follower left, the stream was refused by design).
+    fn forget(&self, ticket: Ticket) {
+        self.inflight.lock().expect("inflight lock").remove(&ticket.id);
+    }
+
+    /// Measured requests still in flight.
+    fn measured_inflight(&self) -> usize {
+        let open: Vec<Instant> = self
+            .inflight
+            .lock()
+            .expect("inflight lock")
+            .values()
+            .map(|(_, at)| *at)
+            .collect();
+        open.into_iter().filter(|at| self.in_window(*at)).count()
+    }
+
+    /// Record the measured requests still in flight at their elapsed time,
+    /// and count them as incomplete.
+    fn record_incomplete(&self) {
+        let open: Vec<(&'static str, Instant)> =
+            self.inflight.lock().expect("inflight lock").drain().map(|(_, v)| v).collect();
+        for (target, started) in open {
+            if self.in_window(started) {
+                self.push(target, started.elapsed());
+                *self.incomplete.lock().expect("incomplete lock").entry(target).or_default() += 1;
+            }
+        }
+    }
+
+    fn push(&self, target: &'static str, elapsed: Duration) {
+        self.samples
+            .lock()
+            .expect("samples lock")
+            .entry(target)
+            .or_default()
+            .push(micros(elapsed));
+    }
+
+    /// An event that is not a request, recorded while the window is open.
     fn record(&self, target: &'static str, elapsed: Duration) {
         if self.measuring.load(Ordering::Relaxed) {
-            let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
-            self.samples
-                .lock()
-                .expect("samples lock")
-                .entry(target)
-                .or_default()
-                .push(micros);
+            self.push(target, elapsed);
         }
     }
 
@@ -386,6 +488,8 @@ impl Recorder {
 pub struct Outcome {
     pub samples: HashMap<&'static str, Vec<u64>>,
     pub errors: HashMap<&'static str, u64>,
+    /// Measured requests still in flight when the drain ended.
+    pub incomplete: HashMap<&'static str, u64>,
     pub ingested_bytes: u64,
     pub measured: Duration,
     pub proc_start: Option<ProcSample>,
@@ -420,6 +524,7 @@ pub mod target {
         LIST_PAGE,
         INBOX,
         WATCH_FIRST_FRAME,
+        WATCH_REFUSED,
     ];
 }
 
@@ -473,21 +578,14 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
                 let size =
                     ((per_session_rate * interval.max(0.05) * burst) as usize).clamp(256, 1 << 20);
                 let batch = make_batch(&mut cursor, &mut rng, size);
-                let started = Instant::now();
-                match hub.append(&session, &batch).await {
-                    Ok(status) if status.is_success() => {
-                        recorder.record(target::APPEND, started.elapsed());
-                        if recorder.measuring.load(Ordering::Relaxed) {
-                            recorder
-                                .ingested_bytes
-                                .fetch_add(batch.bytes.len() as u64, Ordering::Relaxed);
-                        }
-                    }
-                    _ => {
-                        recorder.record(target::APPEND, started.elapsed());
-                        recorder.error(target::APPEND);
-                    }
+                let ticket = recorder.begin(target::APPEND);
+                let measured = recorder.in_window(ticket.started);
+                let ok =
+                    matches!(hub.append(&session, &batch).await, Ok(status) if status.is_success());
+                if ok && measured {
+                    recorder.ingested_bytes.fetch_add(batch.bytes.len() as u64, Ordering::Relaxed);
                 }
+                recorder.finish(ticket, ok);
             }
         });
     }
@@ -590,9 +688,13 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
             let session = plan.active[(c * args.watch_cards + k) % plan.active.len()].id.clone();
             let (hub, recorder, stop) =
                 (Arc::clone(&hub), Arc::clone(&recorder), Arc::clone(&stop));
+            let mut rng = Prng::fork(args.rng_seed, 40_000 + (c * args.watch_cards + k) as u64);
             tasks.spawn(async move {
                 while !stop.load(Ordering::Relaxed) {
-                    watch(&hub, &recorder, &stop, &session).await;
+                    // A card stays visible 30-120 s, then the dashboard is
+                    // scrolled and it is opened again.
+                    let lifetime = Duration::from_secs_f64(30.0 + 90.0 * rng.unit());
+                    watch(&hub, &recorder, &stop, &session, lifetime).await;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             });
@@ -665,7 +767,7 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
     crate::progress(&format!("warming up for {} s", args.warmup_secs));
     tokio::time::sleep(Duration::from_secs(args.warmup_secs)).await;
     let proc_start = args.hub_pid.and_then(proc_sample::sample);
-    recorder.measuring.store(true, Ordering::Relaxed);
+    recorder.open_window();
     let started = Instant::now();
     crate::progress(&format!("measuring for {} s", args.duration_secs));
     let mut max_rss_kb = proc_start.map(|s| s.rss_kb).unwrap_or(0);
@@ -675,18 +777,27 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
             max_rss_kb = max_rss_kb.max(s.rss_kb);
         }
     }
-    recorder.measuring.store(false, Ordering::Relaxed);
+    recorder.close_window();
     let measured = started.elapsed();
     let proc_end = args.hub_pid.and_then(proc_sample::sample);
+    // No new work, and let measured requests still in flight finish, for at
+    // most DRAIN; the rest are recorded at their elapsed time as incomplete.
     stop.store(true, Ordering::Relaxed);
+    let drain_until = Instant::now() + DRAIN.min(Duration::from_secs(args.request_timeout_secs));
+    while recorder.measured_inflight() > 0 && Instant::now() < drain_until {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    recorder.record_incomplete();
 
     let samples = std::mem::take(&mut *recorder.samples.lock().expect("samples lock"));
     let errors = std::mem::take(&mut *recorder.errors.lock().expect("errors lock"));
+    let incomplete = std::mem::take(&mut *recorder.incomplete.lock().expect("incomplete lock"));
     Ok(Outcome {
         samples,
         errors,
+        incomplete,
         ingested_bytes: recorder.ingested_bytes.load(Ordering::Relaxed),
         measured,
         proc_start,
@@ -721,7 +832,7 @@ fn spawn_poller(
 }
 
 async fn timed_get(hub: &Hub, recorder: &Recorder, target: &'static str, path: &str) {
-    let started = Instant::now();
+    let ticket = recorder.begin(target);
     let ok = match hub.request(Method::GET, path).send().await {
         Ok(response) => {
             let ok = response.status().is_success();
@@ -729,10 +840,7 @@ async fn timed_get(hub: &Hub, recorder: &Recorder, target: &'static str, path: &
         }
         Err(_) => false,
     };
-    recorder.record(target, started.elapsed());
-    if !ok {
-        recorder.error(target);
-    }
+    recorder.finish(ticket, ok);
 }
 
 /// Follow a session's SSE stream: time to the first event, then the
@@ -746,7 +854,9 @@ async fn follow(
     for_how_long: Option<Duration>,
 ) {
     let connected_ns = now_ns();
-    let started = Instant::now();
+    // Until the first event arrives, the connect is a request in flight: a
+    // run that ends first records it as incomplete.
+    let mut first_event = Some(recorder.begin(target::FOLLOW_FIRST_EVENT));
     let response = match hub
         .request(Method::GET, &format!("/sessions/{session}/events"))
         .header(reqwest::header::ACCEPT, "text/event-stream")
@@ -756,14 +866,14 @@ async fn follow(
     {
         Ok(response) if response.status().is_success() => response,
         _ => {
-            recorder.record(target::FOLLOW_FIRST_EVENT, started.elapsed());
-            recorder.error(target::FOLLOW_FIRST_EVENT);
+            if let Some(ticket) = first_event.take() {
+                recorder.finish(ticket, false);
+            }
             return;
         }
     };
     let mut stream = response.bytes_stream();
     let mut buffer: Vec<u8> = Vec::new();
-    let mut first = true;
     let deadline = for_how_long.map(|d| Instant::now() + d);
     loop {
         if stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() > d) {
@@ -773,17 +883,22 @@ async fn follow(
             Some(d) => match tokio::time::timeout_at(d.into(), stream.next()).await {
                 Ok(next) => next,
                 Err(_) => {
-                    if first {
+                    if let Some(ticket) = first_event.take() {
                         // No event within the late joiner's stay.
-                        recorder.record(target::FOLLOW_FIRST_EVENT, started.elapsed());
-                        recorder.error(target::FOLLOW_FIRST_EVENT);
+                        recorder.finish(ticket, false);
                     }
                     return;
                 }
             },
             None => stream.next().await,
         };
-        let Some(Ok(chunk)) = next else { return };
+        let Some(Ok(chunk)) = next else {
+            if let Some(ticket) = first_event.take() {
+                // The stream ended before its first event.
+                recorder.finish(ticket, false);
+            }
+            return;
+        };
         buffer.extend_from_slice(&chunk);
         while let Some(end) = find_event_end(&buffer) {
             let event: Vec<u8> = buffer.drain(..end).collect();
@@ -791,9 +906,8 @@ async fn follow(
             if !has_data {
                 continue;
             }
-            if first {
-                first = false;
-                recorder.record(target::FOLLOW_FIRST_EVENT, started.elapsed());
+            if let Some(ticket) = first_event.take() {
+                recorder.finish(ticket, true);
             }
             for sent_ns in markers(&event) {
                 // Only events sent after this follower connected are live;
@@ -811,9 +925,16 @@ async fn follow(
 }
 
 /// Open a `/watch` card stream and time its first frame, then keep it open
-/// as the WebUI does while the card is visible.
-async fn watch(hub: &Hub, recorder: &Recorder, stop: &AtomicBool, session: &str) {
-    let started = Instant::now();
+/// for `lifetime`, as the WebUI does while the card is visible; the caller
+/// opens it again, as when the operator scrolls the dashboard.
+async fn watch(
+    hub: &Hub,
+    recorder: &Recorder,
+    stop: &AtomicBool,
+    session: &str,
+    lifetime: Duration,
+) {
+    let ticket = recorder.begin(target::WATCH_FIRST_FRAME);
     let response = match hub
         // The WebUI's dashboard cards open the card level (`useSessionCardWatch`).
         .request(
@@ -830,26 +951,34 @@ async fn watch(hub: &Hub, recorder: &Recorder, stop: &AtomicBool, session: &str)
             // The hub's per-credential and per-session stream limits
             // (`ah_rest_server::watch`): a refusal by design, counted apart
             // from failures and not timed. Back off as its Retry-After asks.
+            recorder.forget(ticket);
             recorder.error(target::WATCH_REFUSED);
             tokio::time::sleep(Duration::from_secs(5)).await;
             return;
         }
         _ => {
-            recorder.record(target::WATCH_FIRST_FRAME, started.elapsed());
-            recorder.error(target::WATCH_FIRST_FRAME);
+            recorder.finish(ticket, false);
             return;
         }
     };
+    let mut first_frame = Some(ticket);
     let mut stream = response.bytes_stream();
-    let mut first = true;
+    let until = Instant::now() + lifetime;
     while !stop.load(Ordering::Relaxed) {
-        match stream.next().await {
-            Some(Ok(_)) if first => {
-                first = false;
-                recorder.record(target::WATCH_FIRST_FRAME, started.elapsed());
+        match tokio::time::timeout_at(until.into(), stream.next()).await {
+            Ok(Some(Ok(_))) => {
+                if let Some(ticket) = first_frame.take() {
+                    recorder.finish(ticket, true);
+                }
             }
-            Some(Ok(_)) => {}
-            _ => return,
+            // The card's lifetime ended, or the stream did: no first frame
+            // by then is a failure.
+            _ => {
+                if let Some(ticket) = first_frame.take() {
+                    recorder.finish(ticket, false);
+                }
+                return;
+            }
         }
     }
 }
@@ -882,6 +1011,36 @@ fn markers(event: &[u8]) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_are_measured_by_their_start_inside_the_window() {
+        let recorder = Recorder::default();
+        // Started before the window: never measured, even if it ends inside.
+        let before = recorder.begin(target::INBOX);
+        recorder.open_window();
+        recorder.finish(before, true);
+        // Started inside, ends after the window closed: measured.
+        let slow = recorder.begin(target::INBOX);
+        // Started inside and never ends: incomplete.
+        let _stuck = recorder.begin(target::LIST_SIDEBAR);
+        recorder.close_window();
+        recorder.finish(slow, false);
+        // Started after the window: not measured.
+        let after = recorder.begin(target::INBOX);
+        recorder.finish(after, true);
+        assert_eq!(recorder.measured_inflight(), 1);
+        recorder.record_incomplete();
+
+        let samples = recorder.samples.lock().unwrap();
+        assert_eq!(samples.get(target::INBOX).map(Vec::len), Some(1));
+        assert_eq!(samples.get(target::LIST_SIDEBAR).map(Vec::len), Some(1));
+        assert_eq!(recorder.errors.lock().unwrap().get(target::INBOX), Some(&1));
+        assert_eq!(
+            recorder.incomplete.lock().unwrap().get(target::LIST_SIDEBAR),
+            Some(&1)
+        );
+        assert_eq!(recorder.measured_inflight(), 0);
+    }
 
     #[test]
     fn markers_are_found_in_an_sse_event() {
