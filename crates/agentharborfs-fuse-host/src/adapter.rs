@@ -766,6 +766,49 @@ impl AgentHarborFsFuse {
         self.notifier_slot.lock().ok().and_then(|slot| slot.clone())
     }
 
+    /// Whether the kernel must not cache `attr`, or a name bound to it.
+    ///
+    /// A branch inode is derived from the path as well as the core's node
+    /// (`generate_inode`), so the names of a hard link are distinct kernel
+    /// inodes of one node, and a change through one name (a write, a
+    /// truncate, `chmod`) updates only that inode's cached size, times and
+    /// mode: the other name keeps reporting what it cached, for up to the
+    /// attribute TTL, and a reader sized by it (`tail`, `mmap`) reads stale
+    /// content (link(2): both names "refer to the same file",
+    /// <https://man7.org/linux/man-pages/man2/link.2.html>; issue
+    /// 2026-11-21 "over the FUSE branch view a write through a new hard
+    /// link to a baseline file is not seen through its other name"). The
+    /// core holds one node for every name, so a regular file with more
+    /// than one link is never cached: each stat and open asks the core.
+    /// Invalidating the other names' inodes instead would need a node to
+    /// inode index and `notify_inval_inode` traffic, which races passthrough
+    /// opens (see `maybe_refresh_passthrough_metadata`); hard-linked files
+    /// are rare enough that the extra round trips cost nothing measurable.
+    fn attr_is_uncacheable(attr: &FileAttr) -> bool {
+        attr.kind == FileType::RegularFile && attr.nlink > 1
+    }
+
+    /// The attribute TTL to reply with for `attr`; see
+    /// [`Self::attr_is_uncacheable`].
+    fn attr_ttl_for(&self, attr: &FileAttr) -> Duration {
+        if Self::attr_is_uncacheable(attr) {
+            Duration::ZERO
+        } else {
+            self.attr_ttl
+        }
+    }
+
+    /// The entry TTL to reply with for a name bound to `attr`: an entry
+    /// reply carries the attributes too, under the same TTL. See
+    /// [`Self::attr_is_uncacheable`].
+    fn entry_ttl_for(&self, attr: &FileAttr) -> Duration {
+        if Self::attr_is_uncacheable(attr) {
+            Duration::ZERO
+        } else {
+            self.entry_ttl
+        }
+    }
+
     fn invalidate_inode_metadata(&self, ino: u64) {
         if matches!(ino, FUSE_ROOT_ID | AGENTHARBORFS_DIR_INO | CONTROL_FILE_INO) {
             return;
@@ -2830,7 +2873,7 @@ impl fuser::Filesystem for AgentHarborFsFuse {
                         self.paths.insert(full_path, ino);
 
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
-                        reply.entry(&self.entry_ttl, &fuse_attr, 0);
+                        reply.entry(&self.entry_ttl_for(&fuse_attr), &fuse_attr, 0);
                         self.bump_lookup(ino, 1);
                     }
                     Err(FsError::NotFound) => reply.error(ENOENT),
@@ -2849,7 +2892,7 @@ impl fuser::Filesystem for AgentHarborFsFuse {
                     Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
                         Ok(ino) => {
                             let fuse_attr = self.attr_to_fuse(&attr, ino);
-                            reply.entry(&self.entry_ttl, &fuse_attr, 0);
+                            reply.entry(&self.entry_ttl_for(&fuse_attr), &fuse_attr, 0);
                             self.bump_lookup(ino, 1);
                         }
                         Err(err) => reply.error(errno_from_fs_error(&err)),
@@ -2902,7 +2945,7 @@ impl fuser::Filesystem for AgentHarborFsFuse {
             match self.core.fstat(&owner_pid, handle_id) {
                 Ok(stat) => {
                     let fuse_attr = self.stat_to_file_attr(&stat, ino);
-                    reply.attr(&self.attr_ttl, &fuse_attr);
+                    reply.attr(&self.attr_ttl_for(&fuse_attr), &fuse_attr);
                 }
                 Err(FsError::BadFileDescriptor) => reply.error(EBADF),
                 Err(FsError::NotFound) => reply.error(ENOENT),
@@ -2966,7 +3009,7 @@ impl fuser::Filesystem for AgentHarborFsFuse {
                 match self.core.getattr_in_branch(branch_id, &client_pid, branch_path) {
                     Ok(attr) => {
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
-                        reply.attr(&self.attr_ttl, &fuse_attr);
+                        reply.attr(&self.attr_ttl_for(&fuse_attr), &fuse_attr);
                     }
                     Err(FsError::NotFound) => reply.error(ENOENT),
                     Err(_) => reply.error(EIO),
@@ -2984,7 +3027,7 @@ impl fuser::Filesystem for AgentHarborFsFuse {
                 match self.core.getattr(&client_pid, path) {
                     Ok(attr) => {
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
-                        reply.attr(&self.attr_ttl, &fuse_attr);
+                        reply.attr(&self.attr_ttl_for(&fuse_attr), &fuse_attr);
                     }
                     Err(FsError::NotFound) => reply.error(ENOENT),
                     Err(_) => reply.error(EIO),
@@ -3320,7 +3363,7 @@ impl fuser::Filesystem for AgentHarborFsFuse {
                         // Clear any negative-dentry caching from earlier
                         // failed LOOKUPs of this name — see notes in `create`.
                         self.invalidate_entry(parent, name.as_bytes());
-                        reply.entry(&self.entry_ttl, &fuse_attr, 0);
+                        reply.entry(&self.entry_ttl_for(&fuse_attr), &fuse_attr, 0);
                         debug!(
                             target: "agentharborfs::fuse",
                             event = "mknod_success",
@@ -4079,7 +4122,7 @@ impl fuser::Filesystem for AgentHarborFsFuse {
                     // Clear any negative-dentry cache for this name — see
                     // notes in `create`.
                     self.invalidate_entry(parent, name.as_bytes());
-                    reply.entry(&self.entry_ttl, &fuse_attr, 0);
+                    reply.entry(&self.entry_ttl_for(&fuse_attr), &fuse_attr, 0);
                     self.bump_lookup(ino, 1);
                 }
                 Err(_) => reply.error(EIO),
@@ -4312,7 +4355,7 @@ impl fuser::Filesystem for AgentHarborFsFuse {
                             // Negative-dentry invalidate for symlink — see
                             // notes in `create`.
                             self.invalidate_entry(parent, name.as_bytes());
-                            reply.entry(&self.entry_ttl, &fuse_attr, 0);
+                            reply.entry(&self.entry_ttl_for(&fuse_attr), &fuse_attr, 0);
                             self.bump_lookup(ino, 1);
                         }
                         Err(err) => reply.error(errno_from_fs_error(&err)),
@@ -4343,8 +4386,10 @@ impl fuser::Filesystem for AgentHarborFsFuse {
             return;
         }
 
+        // Owned: the source's name is invalidated after the link, past the
+        // mutable borrows of `self` that record the new name.
         let old_path_bytes = match self.inode_to_path(ino) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 reply.error(ENOENT);
                 return;
@@ -4364,7 +4409,7 @@ impl fuser::Filesystem for AgentHarborFsFuse {
         }
         new_path.extend_from_slice(newname.as_bytes());
 
-        let old_path = self.path_from_bytes(old_path_bytes);
+        let old_path = self.path_from_bytes(&old_path_bytes);
         let new_path_obj = self.path_from_bytes(&new_path);
         let client_pid = self.get_client_pid(req);
 
@@ -4379,7 +4424,32 @@ impl fuser::Filesystem for AgentHarborFsFuse {
                     // Negative-dentry invalidate for the new hardlink path
                     // — see notes in `create`.
                     self.invalidate_entry(newparent, newname.as_bytes());
-                    reply.entry(&self.entry_ttl, &fuse_attr, 0);
+                    // And drop the kernel's view of the source name. A branch
+                    // inode is derived from the path and the core's node
+                    // (`generate_inode`), and a source only the lower layer
+                    // had has no node until the core copies it up for this
+                    // link: its name stays bound to the pre-copy-up inode,
+                    // whose cached size and pages describe the lower file,
+                    // while every later lookup of either name reaches the
+                    // copied-up node under another inode. Without this a
+                    // write through the new name is not seen through the
+                    // source's name until its entry expires (link(2): both
+                    // names "refer to the same file",
+                    // <https://man7.org/linux/man-pages/man2/link.2.html>;
+                    // issue 2026-11-21 "over the FUSE branch view a write
+                    // through a new hard link to a baseline file is not
+                    // seen through its other name"). For a source the
+                    // branch already had, the lookup this forces returns
+                    // the same inode, so it costs one lookup and nothing
+                    // else; link(2) changes the source's link count and
+                    // ctime anyway.
+                    if let Some((old_parent, old_name)) =
+                        self.resolve_parent_and_name(&old_path_bytes, None, None)
+                    {
+                        self.invalidate_entry(old_parent, old_name.as_bytes());
+                    }
+                    self.invalidate_inode_metadata(ino);
+                    reply.entry(&self.entry_ttl_for(&fuse_attr), &fuse_attr, 0);
                     self.bump_lookup(ino, 1);
                 }
                 Err(_) => reply.error(EIO),
@@ -5111,7 +5181,7 @@ impl fuser::Filesystem for AgentHarborFsFuse {
         match self.branch_getattr(&client_pid, path) {
             Ok(attr) => {
                 let fuse_attr = self.attr_to_fuse(&attr, ino);
-                reply.attr(&self.attr_ttl, &fuse_attr);
+                reply.attr(&self.attr_ttl_for(&fuse_attr), &fuse_attr);
             }
             Err(FsError::NotFound) => reply.error(ENOENT),
             Err(_) => reply.error(EIO),

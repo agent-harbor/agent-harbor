@@ -816,7 +816,9 @@ fn test_u18_fd_open_control_plane_logic() {
         match result {
             Ok(fd) => {
                 // Verify the file was copied to backstore and opened
-                let backstore_path = temp_dir.path().join("backstore1/small.txt");
+                let backstore_path =
+                    crate::storage::path_mirrored_upper(&temp_dir.path().join("backstore1"))
+                        .join("small.txt");
                 assert!(
                     backstore_path.exists(),
                     "File should be copied to backstore"
@@ -843,7 +845,9 @@ fn test_u18_fd_open_control_plane_logic() {
                 use std::io::Read;
                 use std::os::unix::io::FromRawFd;
 
-                let backstore_path = temp_dir.path().join("backstore1/large.txt");
+                let backstore_path =
+                    crate::storage::path_mirrored_upper(&temp_dir.path().join("backstore1"))
+                        .join("large.txt");
                 assert!(
                     !backstore_path.exists(),
                     "large read-only lower file should not be copied to backstore"
@@ -1076,7 +1080,9 @@ fn test_u18_fd_open_control_plane_logic() {
         match result {
             Ok(fd) => {
                 // Write succeeded - verify file was copied to backstore
-                let backstore_path = temp_dir.path().join("backstore4/small.txt");
+                let backstore_path =
+                    crate::storage::path_mirrored_upper(&temp_dir.path().join("backstore4"))
+                        .join("small.txt");
                 assert!(
                     backstore_path.exists(),
                     "File should be copied to backstore for write"
@@ -1145,7 +1151,7 @@ fn test_fd_open_write_existing_upper_truncate() {
     // makes the backstore visible at the workspace path via bind-mount;
     // in unit tests there's no sandbox, so we check the backstore path
     // explicitly to verify the spec contract.
-    let upper_file = backstore_dir.join("existing.txt");
+    let upper_file = crate::storage::path_mirrored_upper(&backstore_dir).join("existing.txt");
     let fd = core
         .fd_open(
             1,
@@ -1251,7 +1257,7 @@ fn test_fd_open_write_existing_upper_append() {
     let host_path = lower_dir.join("append_test.txt");
     // AgentHarborFS.md §"Kernel-Backstore Proxy": writes land on the backstore
     // upper layer — never on the workspace path directly.
-    let upper_file = backstore_dir.join("append_test.txt");
+    let upper_file = crate::storage::path_mirrored_upper(&backstore_dir).join("append_test.txt");
     let fd = core
         .fd_open(
             1,
@@ -1363,7 +1369,7 @@ fn test_fd_open_write_copyup_from_lower() {
     let core = FsCore::new(config).unwrap();
 
     // Verify the file does NOT exist in backstore yet
-    let upper_file = backstore_dir.join("lower_only.txt");
+    let upper_file = crate::storage::path_mirrored_upper(&backstore_dir).join("lower_only.txt");
     assert!(
         !upper_file.exists(),
         "File should not exist in backstore before copy-up"
@@ -1425,7 +1431,8 @@ fn test_fd_open_readonly_tolerates_existing_upper_copyup() {
     std::fs::create_dir_all(&backstore_dir).unwrap();
 
     let lower_file = lower_dir.join("source.c");
-    let upper_file = backstore_dir.join("source.c");
+    let upper_file = crate::storage::path_mirrored_upper(&backstore_dir).join("source.c");
+    std::fs::create_dir_all(upper_file.parent().unwrap()).unwrap();
     std::fs::write(&lower_file, b"int main(void) { return 0; }\n").unwrap();
     std::fs::write(&upper_file, b"int main(void) { return 0; }\n").unwrap();
 
@@ -1545,7 +1552,7 @@ fn test_fd_open_relative_symlink_parent_traversal_uses_passthrough_when_outside_
         "fd_open should read the lexically resolved symlink target"
     );
     assert!(
-        !backstore_dir.join("outside.txt").exists(),
+        !crate::storage::path_mirrored_upper(&backstore_dir).join("outside.txt").exists(),
         "outside symlink target must not be copied into the workspace overlay"
     );
 }
@@ -1624,7 +1631,7 @@ fn test_fd_open_create_new_file_with_write() {
     // backstore_root over the workspace path).  In a unit test there's
     // no sandbox bind-mount, so we check the backstore location
     // directly to verify the spec contract.
-    let created_file = backstore_dir.join("brand_new.txt");
+    let created_file = crate::storage::path_mirrored_upper(&backstore_dir).join("brand_new.txt");
     assert!(
         created_file.exists(),
         "New file should be created on the backstore upper layer"
@@ -2395,7 +2402,9 @@ fn test_mkdir_workspace_persists_to_disk_in_interpose() {
     let pid = PID::new(4242);
 
     let new_dir = lower_dir.join("freshly-created");
-    let upper_dir = temp_dir.path().join("agentharborfs-backstore").join("freshly-created");
+    let upper_dir =
+        crate::storage::path_mirrored_upper(&temp_dir.path().join("agentharborfs-backstore"))
+            .join("freshly-created");
     core.mkdir(&pid, &new_dir, 0o755).expect("mkdir workspace dir");
 
     // The directory MUST be observable in the upper on disk without any
@@ -2495,7 +2504,8 @@ fn test_drop_branch_with_hook_removes_exclusive_interpose_backstore_entries() {
         b"gitdir: ../../.git/modules/vendor/checksums\n",
     );
 
-    let backstore_root = temp_dir.path().join("agentharborfs-backstore");
+    let backstore_root =
+        crate::storage::path_mirrored_upper(&temp_dir.path().join("agentharborfs-backstore"));
     let upper_gitmodules = backstore_root.join("dist/nimble/.gitmodules");
     let upper_nested_git = backstore_root.join("dist/nimble/vendor/checksums/.git");
     assert!(
@@ -2565,7 +2575,9 @@ fn test_mkdir_relative_workspace_path_persists_under_lower_root() {
     core.mkdir(&pid, Path::new("csources_v3"), 0o755)
         .expect("relative mkdir workspace dir");
 
-    let created = temp_dir.path().join("agentharborfs-backstore").join("csources_v3");
+    let created =
+        crate::storage::path_mirrored_upper(&temp_dir.path().join("agentharborfs-backstore"))
+            .join("csources_v3");
     assert!(
         std::fs::symlink_metadata(&created).unwrap().is_dir(),
         "relative mkdir must persist under the upper"
@@ -2688,7 +2700,10 @@ fn test_fd_open_readonly_lower_directory_without_o_directory_succeeds() {
         libc::close(fd as libc::c_int);
     }
 
-    let backstore_bin = lower_dir.parent().unwrap().join("agentharborfs-backstore").join("bin");
+    let backstore_bin = crate::storage::path_mirrored_upper(
+        &lower_dir.parent().unwrap().join("agentharborfs-backstore"),
+    )
+    .join("bin");
     assert!(
         !backstore_bin.exists(),
         "readonly lower dir open must not copy the directory into backstore; log={}",
@@ -2732,7 +2747,8 @@ fn test_fd_open_recovers_existing_hostfs_upper_file_when_lower_misses() {
     core.mkdir(&pid, &git_dir, 0o755).expect("mkdir .git");
 
     let backstore_config =
-        temp_dir.path().join("agentharborfs-backstore").join("csources_v3/.git/config");
+        crate::storage::path_mirrored_upper(&temp_dir.path().join("agentharborfs-backstore"))
+            .join("csources_v3/.git/config");
     std::fs::create_dir_all(backstore_config.parent().unwrap()).unwrap();
     std::fs::write(
         &backstore_config,
@@ -2778,7 +2794,9 @@ fn test_stat_recovers_existing_hostfs_upper_file_when_lower_misses() {
     core.register_process(4242, 0, my_uid, my_gid);
     let pid = PID::new(4242);
 
-    let backstore_nim = temp_dir.path().join("agentharborfs-backstore").join("bin/nim");
+    let backstore_nim =
+        crate::storage::path_mirrored_upper(&temp_dir.path().join("agentharborfs-backstore"))
+            .join("bin/nim");
     std::fs::create_dir_all(backstore_nim.parent().unwrap()).unwrap();
     std::fs::write(&backstore_nim, b"#!/bin/sh\nexit 0\n").unwrap();
     let mut perms = std::fs::metadata(&backstore_nim).unwrap().permissions();
@@ -2823,7 +2841,8 @@ fn test_fd_open_recovers_existing_hostfs_upper_file_with_upper_only_parents() {
     core.register_process(4242, 0, my_uid, my_gid);
 
     let backstore_config =
-        temp_dir.path().join("agentharborfs-backstore").join("csources_v3/.git/config");
+        crate::storage::path_mirrored_upper(&temp_dir.path().join("agentharborfs-backstore"))
+            .join("csources_v3/.git/config");
     std::fs::create_dir_all(backstore_config.parent().unwrap()).unwrap();
     std::fs::write(
         &backstore_config,
@@ -2884,7 +2903,8 @@ fn test_readdir_merges_existing_hostfs_upper_entries_for_lower_only_directory() 
     let pid = PID::new(4242);
 
     let backstore_config =
-        temp_dir.path().join("agentharborfs-backstore").join("csources_v3/.git/config");
+        crate::storage::path_mirrored_upper(&temp_dir.path().join("agentharborfs-backstore"))
+            .join("csources_v3/.git/config");
     std::fs::create_dir_all(backstore_config.parent().unwrap()).unwrap();
     std::fs::write(
         &backstore_config,
@@ -2983,7 +3003,8 @@ fn test_lstat_returns_workspace_size_for_passthrough_file() {
     // applications see this via the sandbox bind-mount of
     // backstore_root over the workspace path).
     let backstore_file =
-        temp_dir.path().join("agentharborfs-backstore").join("created-passthrough.txt");
+        crate::storage::path_mirrored_upper(&temp_dir.path().join("agentharborfs-backstore"))
+            .join("created-passthrough.txt");
     let host_meta = std::fs::metadata(&backstore_file).unwrap();
     assert_eq!(host_meta.len(), payload.len() as u64);
 

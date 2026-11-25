@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-21
+  :resolved: 2026-11-25
   :observed_in: agent-harbor =bg-packaging= (the WA3e interpose fix, on =9ee44eadc44=), Linux, local debug build
   :area: =crates/agentharborfs-core/src/vfs.rs= (=link= and copy-up of a lower-layer file in a persistent store)
   :severity: medium (hard-link semantics differ between transports over the same core; tools that rely on a shared inode, such as Git's object and lock handling, can see stale content)
@@ -50,3 +51,35 @@
 
   - [[file:2026-11-21-the-interpose-shim-repeats-namespace-operations-on-the-baseline-without-a-branch-view.org]]
   - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3e
+
+* Resolution
+
+  Resolved 2026-11-25 (WA3e). The guess above was wrong: the core links
+  both names to one node over every transport. The FUSE adapter is where
+  they diverged, in the kernel's caches.
+  - A branch inode is derived from the path and the core's node
+    (=path_classify::generate_inode=), so the names of a hard link are
+    distinct kernel inodes of one node. A write through one name updated
+    only that inode's cached attributes; the other name kept reporting the
+    size it had cached (73 bytes for =.git/description=) for up to the
+    attribute TTL, and =tail= read only that much. A source the lower layer
+    alone had was worse: its name stayed bound to its pre-copy-up inode.
+  - The adapter now never lets the kernel cache the attributes of a regular
+    file with more than one link, or an entry bound to one (a zero TTL in
+    every entry and attribute reply that carries the node's attributes;
+    =attr_is_uncacheable=), so every stat and open asks the core. After a
+    =link= it also invalidates the source's entry and inode, so the name is
+    looked up again on the copied-up node. Invalidating the other names'
+    inodes after each write was not chosen: it needs a node-to-inode index
+    and =notify_inval_inode= traffic, which races passthrough opens
+    (=maybe_refresh_passthrough_metadata=).
+  - Still open, not part of this issue: the two names report different
+    =st_ino= over the FUSE branch view, since the inode number includes the
+    path
+    ([[file:2026-11-25-over-the-fuse-branch-view-the-names-of-a-hard-link-report-different-inode-numbers.org]]).
+
+  Tests: the mutation suite now reads the write back through both names
+  (=tail -n 1 .git/description=), after both names have been stat-ed so
+  their attributes are cached. Its =Persistent= case printed the old line
+  before the fix and passes after; with the zero TTL disabled (the
+  invalidation on =link= kept) it fails again.
