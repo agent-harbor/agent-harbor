@@ -1,0 +1,325 @@
+#+TITLE: Single-Instance Work Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: RA-M0 lands with this file. agent-upgrades launches the executors in the table below: RA-M1 once hub-perf-ingest's group committer (HHP-M5) is on =agents= (it sends the SHA), and the others at once. The audit's lead (ah-redundancy-audit) re-runs the idle-session bench after each milestone lands.
+  :last_updated: 2026-11-25
+  :current_milestone: RA-M0
+  :executive_summary: A host runs tens to 100+ interactive sessions, and each one is four Agent Harbor processes. Several kinds of work that are the same for all of them are done by each of them. The worst is the daemon's own database. Every session writes to it directly, and every event becomes several durable commits. At 37 sessions the daemon spends 1.2 cores, most of it waiting on locks. Other repeated work: polls of the hub, short-lived processes paying a full start per hook, per-session timers that fire while idle, a per-launch workspace hash, and process-table reads hidden in a library call. The plan makes the daemon the only writer first, with batching under synchronous=FULL. Then the shared work moves to the daemon, and the per-session work becomes event-driven.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement AD-AREQ9 (operator, 2026-11-25): work every concurrent =ah= process would repeat is done once, by the daemon.
+  :related_specs: [[file:../specs/Auto-Daemonization.md::### AD-AREQ9: Work every concurrent `ah` process would repeat is done once, by the daemon][Auto-Daemonization.md AD-AREQ9]], [[file:../specs/Auto-Daemonization.md::## Work that runs once per host][Auto-Daemonization.md § Work that runs once per host]] (the findings R1–R11, the measurements, the designs), [[file:../specs/AHR-Event-Fusion.md::#### Discovery wakeups][AHR-Event-Fusion.md § Discovery wakeups]], [[file:2026-11-24-Hub-Hot-Path-Performance.milestones.org][Hub Hot-Path Performance]] (HHP-M5's group committer)
+  :END:
+
+  Operator decision (2026-11-25), verbatim, recorded as AD-AREQ9: "We should
+  work on a quick fix and land it through the fast lane. I think we can land
+  the latest agents in the process. The correct solution here seems to be to
+  move the monitoring to the single instance of the daemon. An audit of the
+  codebase can also look for other things that are potentially being done
+  redundantly by concurrent instances where the single daemon instance can
+  handle them."
+
+  Durability: the daemon's SQLite keeps =synchronous=FULL=. The operator's
+  rule for the hub applies here too (relayed by agent-upgrades, 2026-11-25):
+  "let's try batching first and reassess".
+
+  Owner: =ah-redundancy-audit@agent-upgrades= (audit, bench, measurements,
+  coordination). Manager: agent-upgrades.
+
+  Outside this plan, because others own them:
+  - Native-session discovery and the transcript tail poll (R3, and the
+    discovery leftovers listed in the spec): =ingest-watch@ah-idle-cpu=,
+    IDLE2b.
+  - The launch-time Git baseline (R2): =ah-exit-hang@ah-idle-cpu= (EXIT2),
+    with =ah-mem-cap= (MEM3).
+  - What the landed fixes left behind: IDLE4(c).
+
+* Plan
+
+  The daemon must be able to carry the load before load moves to it, so
+  RA-M1 (the daemon is the only writer, batched) comes first. RA-M1 is cut
+  into a daemon-side half (M1a) and a half for the other processes (M1b),
+  which touch different crates and run in parallel. RA-M3 and RA-M7 add
+  subscriptions to the daemon and start after M1a. Every other milestone is
+  local to one process, and all of them start at once.
+
+** Executors
+
+   | Milestone | Track                                   | Executor (suggested window)                 | Starts                                       | Runs in parallel with        | Coordinates with                                                      |
+   |-----------+-----------------------------------------+---------------------------------------------+----------------------------------------------+------------------------------+-----------------------------------------------------------------------|
+   | RA-M0     | Audit, spec, bench                      | =ah-redundancy-audit= (this session)        | done with this file                          | —                            | —                                                                     |
+   | RA-M1a    | The daemon batches its own writes       | =ra-daemon-writer@agent-upgrades=           | when HHP-M5's committer is on =agents=       | M1b, M2, M4, M5, M6          | =arch:hub-perf-ingest@agent-upgrades= (the committer's API and any generalization) |
+   | RA-M1b    | Other processes stop writing the DB     | =ra-db-routing@agent-upgrades=              | at once                                      | M1a, M2, M4, M5, M6          | ra-daemon-writer (the daemon routes it calls); sds3 owners (the DB key) |
+   | RA-M2     | Cheap short-lived =ah=                  | =ra-cli-start@agent-upgrades=               | at once                                      | everything                   | the leak-sweeper owner                                                |
+   | RA-M3     | Hub traffic through the daemon          | =ra-hub-relay@agent-upgrades=               | after RA-M1a                                 | M2, M4, M5, M6               | =high-mem-server:hub-perf-lead@agent-upgrades= (HHP-M3/M4: the hub's cursor and usage filter) |
+   | RA-M4     | The idle session wakes on events        | =ra-idle-floor@agent-upgrades=              | at once                                      | everything                   | =ingest-watch@ah-idle-cpu= (R3 is theirs; the same files, =record.rs=) |
+   | RA-M5     | A quiet proxy                           | =ra-proxy-quiet@agent-upgrades=             | at once                                      | everything                   | the credential-broker owners (TPWI)                                   |
+   | RA-M6     | No hidden process-table walks           | =ra-proxy-quiet= (continues after RA-M5)    | after RA-M5                                  | everything                   | —                                                                     |
+   | RA-M7     | The monitor and injection are pushed to | =ra-db-routing= (continues after RA-M1b)    | after RA-M1a and RA-M1b                      | M2–M6                        | notification-routing owners                                           |
+   | RA-M8     | Launch without unused work              | =ra-cli-start= (continues after RA-M2)      | after RA-M2                                  | everything                   | —                                                                     |
+   | RA-M9     | Verified at 1, 10 and 50 sessions       | lead                                        | after each milestone, and at the end         | —                            | agent-upgrades (the pin to deploy)                                    |
+
+   Six executors at once at most (M1a, M1b, M2, M4, M5, and M3 after M1a).
+   Files more than one track touches:
+   - =ah-tui/src/record.rs=: M4 (its idle ticks), M3 (=account_tick=), and
+     ingest-watch (R3).
+   - =ah-server/src/recorder.rs=: M1a only.
+   - =llm-api-proxy/src/account_limits.rs=: M1b only.
+   Executors on a shared file merge =agents= into their branch before each
+   landing and keep their edits to their own functions.
+
+   Briefs (each executor reads the spec section
+   [[file:../specs/Auto-Daemonization.md::## Work that runs once per host][§ Work that runs once per host]]
+   and this file first, works in its own worktree from =agents=, lands
+   through the landing queue, and reports to =ah-redundancy-audit=). Heavy
+   builds run one at a time, under =systemd-run --user --scope -p
+   MemoryMax=24G -p MemorySwapMax=0= with =CARGO_BUILD_JOBS=8=. Each
+   executor runs the bench (=bench/idle-sessions/=) before and after its
+   change and puts the two tables in its commit message.
+   - =ra-daemon-writer= (RA-M1a): adopt =Database::bump_acknowledged_seq_grouped=
+     and =spawn_wal_checkpointer= from HHP-M5 (=wal_autocheckpoint= becomes
+     4000 for every connection; without the checkpointer the WAL grows to
+     about 16 MB). Keep each session's high-water mark in memory. Replace
+     the spawn per event with one bounded writer per session. Hold
+     checkpoint liveness in memory. If the checkpoint and
+     =agent_session_events= writes should share the committer, ask
+     hub-perf-ingest to generalize it; do not fork it.
+   - =ra-db-routing= (RA-M1b, then RA-M7): the wrappers' session registration
+     and updates, the proxy's account-limit observations (the
+     =IngestBufferSink= route exists) and the monitor's presence go through
+     the daemon socket. Each keeps a fallback for when the daemon is
+     unreachable. When the proxy no longer writes, the 1 s =data_version=
+     watcher goes.
+   - =ra-cli-start= (RA-M2, then RA-M8): a fast path in =main()= for the
+     recorder-only commands. Move the lease sweep to the daemon. Then the
+     launch-time items.
+   - =ra-hub-relay= (RA-M3): wrappers read account limits and usage from
+     the daemon. The hub endpoint's cursor and usage-only filter are agreed
+     with hub-perf-lead and land on the hub side under HHP.
+   - =ra-idle-floor= (RA-M4): each idle tick becomes event-driven, one commit
+     each, each with its test. R3 is not yours.
+   - =ra-proxy-quiet= (RA-M5, then RA-M6): the proxy's shutdown polls, its
+     runtime, the traffic report's connection; then the =sysinfo= call sites
+     and the stall diagnosis walk.
+
+* Milestones
+
+** RA-M0: The audit, the spec and the bench land
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] AD-AREQ9 with the operator's words, and § Work that runs once per host (findings R1–R11, measurements, designs, order of work) in =specs/Auto-Daemonization.md=.
+    - [X] =bench/idle-sessions/=: N idle =ah claude= sessions in an isolated home around a stand-in agent, a per-process and per-thread sampler, an optional transcript writer for the N × M case.
+    - [X] Measured at 1, 10 and 50 sessions on xps-nixos (pin 25), and in production on nixos-ci-bare-002.
+    - [X] Findings routed: R3 and the discovery leftovers to ingest-watch (IDLE2b); R2 to EXIT2 and MEM3; fix remainders to IDLE4(c); R4's hub side to hub-perf-lead.
+
+*** Verification
+    - test_name: bench_idle_sessions_runs
+      description: =bench/idle-sessions/driver.sh 1= starts one session, samples it, and writes a JSON result that =analyze.py= reads.
+      status: passed
+
+** RA-M1a: The daemon batches its own writes
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HHP-M5's group committer in ah-local-db on =agents=
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The recorder sink uses =bump_acknowledged_seq_grouped=. =ensure_row= runs on a session's first sight only, and the high-water mark is kept in memory (=ah-server/src/recorder.rs:257-262=).
+    - [ ] The daemon starts =spawn_wal_checkpointer=, and keeps =synchronous=FULL=.
+    - [ ] There is no =tokio::spawn= per event (=recorder.rs:1776=). Each session has one writer with a bounded queue. When the queue is full, the recorder's link is slowed (backpressure); no event is dropped.
+    - [ ] Checkpoint heartbeats (=checkpoint_publisher.rs:26=) update in-memory liveness. A checkpoint is persisted only when its content changes, and at shutdown, so =holds_since= survives a daemon restart (the upgrade decision reads it).
+    - [ ] The slow =UPDATE agent_session_events= statements are measured again after the batching. They are lock waits, not slow statements (=agent_event_queue.rs:954-964=).
+
+*** Verification
+    - test_name: idle_sessions_cost_the_daemon_no_commits
+      description: 20 idle recorders connected for 60 s produce no database commit after their first one each (a commit counter from hwm_commit_breakdown); the daemon still lists all 20 as live.
+      status: pending
+    - test_name: checkpoint_holds_since_survives_a_daemon_restart
+      description: A recorder's checkpoint is held 30 s; the daemon restarts; the restarted daemon reports the same holds_since.
+      status: pending
+    - test_name: a_full_session_queue_slows_its_recorder_and_drops_nothing
+      description: With the writer blocked (a test hook), a recorder sends 10,000 events; all are in the database in order after the writer resumes, and the daemon's task count stays bounded.
+      status: pending
+    - bench: the daemon's CPU, wakeups and pool waits at 50 idle sessions, before and after. In production (nixos-ci-bare-002 or m4) after deploy: the pool-acquire warnings are gone.
+
+** RA-M1b: Only the daemon writes daemon.sqlite
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The wrapper registers and updates its session through the daemon's socket. Its own pool (=run_sessions.rs:363=, up to 10 connections, plus =state.db=) is opened only when the daemon cannot be reached, with 1 connection, and is closed when idle.
+    - [ ] The proxy's account-limit observations go to the daemon (=llm-api-proxy/src/account_limits.rs:141-190=). The daemon de-duplicates them per account and window.
+    - [ ] With no foreign writer left, =account_limit_changes.rs= is notified by the daemon's own writes, and its 1 s =data_version= poll is removed.
+    - [ ] The monitor's presence (=agent_session_presence.rs:64=) is sent to the daemon, which keeps it in memory and persists it on change.
+
+*** Verification
+    - test_name: a_session_holds_no_daemon_db_connection_while_the_daemon_runs
+      description: With the daemon up, an `ah claude` session (stand-in agent) has no file descriptor on daemon.sqlite or its WAL, checked through /proc/<pid>/fd for each of its four processes.
+      status: pending
+    - test_name: a_session_registers_when_the_daemon_is_down
+      description: With no daemon, a session registers through the fallback pool, and the daemon adopts it on start.
+      status: pending
+    - test_name: account_limit_observations_of_one_account_are_one_write
+      description: 10 proxies report the same account's windows; the daemon commits each distinct window once.
+      status: pending
+
+** RA-M2: A short-lived =ah= costs only what it does
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =agent status-line=, =agent fs snapshot --activity= / =--subagent= and =agent turn-boundary= are dispatched before the tokio runtime, the config load and the lease sweep. They need only stdin, the environment and the recorder socket (=status_line.rs:47-75=). They keep their "always exit 0, never block" guarantee and their Windows quoting.
+    - [ ] =reap_orphaned_processes= runs in the daemon (on start and on its own interval), not at the start of every =ah= process. Without a daemon it runs at most once per interval, recorded in a stamp file.
+    - [ ] Commands that do not need many workers run on a small runtime.
+
+*** Verification
+    - test_name: status_line_reads_no_config_and_no_lease
+      description: With 200 lease files present and an unreadable config file, `ah agent status-line` answers from the recorder socket, and strace-free counters (a test hook) show no lease read and no config load.
+      status: pending
+    - test_name: lease_sweep_runs_once_per_interval
+      description: 50 `ah` invocations within one interval with no daemon run the sweep once.
+      status: pending
+    - bench: wall time and CPU of 100 `ah agent status-line` runs, before and after.
+
+** RA-M3: Wrappers read the hub's account limits and usage through the daemon
+   :PROPERTIES:
+   :status: planned
+   :depends_on: RA-M1a
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The account popup subscribes to the daemon's account-limits stream (=account_limits/relay.rs=, one upstream per query) instead of polling the hub every 30 s (=account_popup.rs:47=). Without a daemon, or when the daemon has no relay for the vouching hub, it polls every 5 minutes.
+    - [ ] Usage records reach the wrapper from one daemon subscription per hub, carrying a cursor; no wrapper holds a stream to the hub (=usage_feed.rs:139-185=).
+    - [ ] The fallback stream to the hub carries a cursor and asks for usage events only, so a reconnect replays nothing (the hub side lands under HHP with hub-perf-lead).
+    - [ ] The proxy's traffic report rides a kept-alive connection (=traffic_report.rs:353=, =relay.rs:1793=).
+
+*** Verification
+    - test_name: fifty_wrappers_make_one_hub_connection
+      description: Against a fake hub, 50 sessions in remote-proxy mode, idle for 5 minutes, open one long-lived connection (the daemon's), and make at most one account-limits request per 30 s between them.
+      status: pending
+    - test_name: a_usage_stream_reconnect_replays_nothing
+      description: The fallback stream drops and reconnects; the hub serves only events after the cursor.
+      status: pending
+    - production: =ss= on a fleet host shows no wrapper connection to the hub.
+
+** RA-M4: An idle session wakes only on events
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The question-pipe safety tick (=native_tui_question_pipe.rs:416-431=) builds no parser and replays nothing while no PTY bytes arrived since its last check.
+    - [ ] The checkpoint tick (=record.rs:12953=) classifies the screen when the PTY settles after output, not every second.
+    - [ ] The relay heartbeat (=live_relay.rs:42=) and its watchdog (=:452=) wake at the 2 s stall threshold, not at 4 Hz, or run on the event loop's own progress.
+    - [ ] The background-control accept loop (=ah-background-proc/src/control.rs:599-608=) blocks on the listener and an eventfd, with no 250 ms timeout.
+    - [ ] Anti-halting (=live_anti_halting.rs:1341=) sleeps to its next deadline while no command runs; the fusion flush (=record.rs:13446=) is armed only while something is pending.
+
+*** Verification
+    - test_name: an_idle_wrapper_has_no_periodic_wakeups_of_its_own
+      description: An `ah claude` wrapper around a stand-in agent, idle for 60 s, wakes fewer than 2 times a second in total, excluding R3's poll while it is still there (counted per thread from /proc/<pid>/task/*/status).
+      status: pending
+    - test_name: a_safety_prompt_is_still_recognized_after_an_idle_hour
+      description: A stand-in agent prints a safety prompt after a long idle period (the clock advanced in the test); the recognizer reports it within its deadline.
+      status: pending
+    - bench: per-thread wakeups of an idle wrapper, before and after.
+
+** RA-M5: The proxy is quiet when nothing passes through it
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The notification socket's accept loop and each client's writer wait on a cancellation token in their =select!= (=notification_socket.rs:1176=, =:1218=, =:1326=), with no shutdown-flag sleep. The same change applies to the command-trace allowlist accept loop (=ah-command-trace-server/src/lib.rs:233=).
+    - [ ] =raw-tls-mitm-launch= runs on two runtime workers, not one per CPU (=main.rs:1615=). The streaming throughput is measured before and after.
+
+*** Verification
+    - test_name: an_idle_proxy_has_no_timer_wakeups
+      description: A raw-tls-mitm-launch proxy with a connected recorder and no traffic, for 30 s, wakes under 1 time a second (per-thread counters).
+      status: pending
+    - test_name: the_proxy_shuts_down_promptly_without_its_poll
+      description: The child exits; the proxy exits within its current deadline with the capture flushed.
+      status: pending
+
+** RA-M6: No hidden process-table walks
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] No call to =refresh_processes_specifics(ProcessesToUpdate::Some(..))= remains for a liveness or identity check. Those calls use a pidfd and one =/proc/<pid>/stat= start-time read, at =workspace.rs:246-262= and =:561-575=, =detach.rs:218= and =:270-340=, =rest_branch_cmd.rs:1193-1214=, and =daemon/footprint.rs:515-530=. A clippy =disallowed-methods= entry keeps it out.
+    - [ ] Stall diagnosis walks the target's tree through =task/<tid>/children= (=ah-proc-inspect/src/linux/inspector.rs:230-275=).
+
+*** Verification
+    - test_name: a_pid_liveness_check_reads_one_process
+      description: The liveness helper on a host with a synthetic /proc of 2,000 processes reads only the target's entries (a counting /proc root in the test).
+      status: pending
+
+** RA-M7: The monitor and the injection peek are pushed to
+   :PROPERTIES:
+   :status: planned
+   :depends_on: RA-M1a, RA-M1b
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The daemon pushes "queue S changed" to the monitor's open connection, or to the drain endpoint for a sandboxed monitor. The 250 ms poll (=monitor.rs:142=) becomes a backstop of at least 30 s.
+    - [ ] Presence is the open connection, so the 5 s heartbeat is removed.
+    - [ ] The recorder's injection peek (=notification_inject.rs:115=) waits on the same push.
+    - [ ] Delivery stays at most once (=record_delivery=).
+
+*** Verification
+    - test_name: a_queued_notification_reaches_an_idle_monitor_without_a_poll
+      description: A monitor idle for 60 s makes no queue query; a notification queued then is delivered within 100 ms, once.
+      status: pending
+
+** RA-M8: A launch does no work its session does not use
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] A recording builds no in-memory database and no repository, workflow or agent catalogue it does not read (=tui.rs:3025-3105=). The viewer-on-demand path still gets the real ones.
+    - [ ] =claude --version= is probed once per launch. The result is cached host-wide, keyed by the binary's path, inode and modification time, and the daemon serves it when it runs.
+
+*** Verification
+    - test_name: a_recording_launch_runs_no_migrations
+      description: An `ah claude` launch with a stand-in agent logs no applied migration and runs the stand-in's --version at most once.
+      status: pending
+
+** RA-M9: Verified at 1, 10 and 50 sessions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: RA-M1a … RA-M8
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The bench at 1, 10 and 50 idle sessions on the reference host (xps-nixos), and with the transcript writer, after each milestone; the tables in Auto-Daemonization.md § Measurements updated.
+    - [ ] Production readings on a fleet host after the pin carrying RA-M1a, RA-M3 and RA-M4 is deployed.
+
+*** Verification
+    - bench: an idle session's own cost does not grow with N; the daemon's grows at most linearly with N; zero wrapper connections to the hub.
