@@ -58,10 +58,10 @@ describe('ContextFilesPanel', () => {
       expect(screen.getByText('No files')).toBeTruthy();
     });
 
-    it('shows count badge when files exist', () => {
+    it('shows the count once, as "N files", when files exist', () => {
       render(() => <ContextFilesPanel grouped={populatedGrouped} totalCount={5} />);
 
-      expect(screen.getByText('5')).toBeTruthy();
+      expect(screen.queryByText('5')).toBeNull();
       expect(screen.getByText('5 files')).toBeTruthy();
     });
 

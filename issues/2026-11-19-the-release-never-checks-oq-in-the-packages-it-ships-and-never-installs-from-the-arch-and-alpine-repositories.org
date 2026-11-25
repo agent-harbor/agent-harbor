@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (fix landed on agents (IS-M9); close after the next release dry run's Linux jobs pass)
+  :status: open (the package half is proven: release dry run 44977765846 passed check-nfpm-packages on the sixteen built packages. The repository half is not: a dry run skips build-and-upload-repos. Close condition, accepted by Zahary Karadjov on 2026-11-23 (G5C): a release.yml run that is not a dry run (a tag release, or a workflow_dispatch with republish_tag) whose build-and-upload-repos job passes all four repository installs; none has yet, see "2026-11-23")
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; the cited steps read the same on both)
   :area: =.github/workflows/release.yml= (=verify-linux-packages=, =build-and-upload-repos=); =scripts/verify-apt-repo.sh=, =scripts/verify-yum-repo.sh=, =scripts/verify-{deb,rpm,arch,alpine}-install.sh=
@@ -167,11 +167,59 @@
     script; the script did not exist before, so there was no earlier run.
     Pass: "Ran 5 tests in 2.132s OK".
 
+* 2026-11-22: release dry run 44977765846 proves the package half only
+
+  Dry run 44977765846 (=agents= @ =d5682cdb09ca=, which contains
+  =becde4386d2=) passed every Linux job.
+
+  - *Proven, the built packages:* in "Build Linux packages" (job
+    137120347269), =just check-nfpm-packages dist --ah-channel=release= ran
+    on the sixteen real nFPM packages (07:43:28 to 07:46:55 UTC) and printed
+    "nFPM packages in dist: four formats each, identical files, oq on PATH,
+    upgrade hooks, ah channel release". So =agent-harbor= and
+    =agent-harbor-cli= carry =/usr/bin/ah= and =/usr/bin/oq= with their
+    payloads in all four formats.
+  - *Not proven, the repository installs:* =build-and-upload-repos= was
+    skipped. Its =if:= (=.github/workflows/release.yml:2224=) starts with
+    =!inputs.dry_run=, so no dry run ever runs the four "Verify ... repository
+    installation" steps or =scripts/lib/verify-installed-cli.sh=. The old
+    close condition ("the next release dry run's Linux jobs pass") could not
+    test them; it is amended in the status line above. "Verify Linux
+    packages in containers" (job 137223116242) still installs only
+    =agent-harbor-fs= (.deb on Ubuntu, .rpm on Fedora), which has no =oq=.
+
+* 2026-11-23: the close condition is accepted; no run meets it yet
+
+  The operator accepted the amended close condition (G5C, Zahary Karadjov,
+  2026-11-23, =~/.local/state/voice-mgr/bpp-answers-2026-11-23.md= Part 2).
+  This issue, and G5's repository half in IS-M9
+  (=milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=),
+  close when one =release.yml= run that is not a dry run, either a tag
+  release or a =workflow_dispatch= with =republish_tag= set, finishes its
+  "Build and upload package repositories" job (=build-and-upload-repos=)
+  with all four of these steps passing:
+
+  - "Verify APT repository installation" (=scripts/verify-apt-repo.sh=)
+  - "Verify YUM repository installation" (=scripts/verify-yum-repo.sh=)
+  - "Verify Arch Linux repository installation" (=scripts/verify-arch-repo.sh=)
+  - "Verify Alpine APK repository installation" (=scripts/verify-alpine-repo.sh=)
+
+  Each of them runs =ah --version= and =oq --version= from the installed
+  package (=scripts/lib/verify-installed-cli.sh=).
+
+  Checked on 2026-11-23 with =gh run list -R agent-harbor/agent-harbor -w
+  release.yml=: no run meets it. Every run since the Arch and Alpine steps
+  were added either skipped =build-and-upload-repos= (the dry runs, among
+  them 44977765846 and the two in progress, 45043650560 and 45140727924) or
+  was cancelled before it finished (45039081892, 44868948987, 44838349318,
+  44821531150). The last run whose job passed, 43430295696 (2026-11-13),
+  had only the APT and YUM steps.
+
 * Related
 
   - =2026-11-19-the-yum-repository-serves-two-different-agent-harbor-0-6-17-1-x86-64-packages-and-electron-builders-installs-no-usr-bin-ah.org=
   - =2026-11-19-the-arch-repository-serves-no-agent-harbor-db-so-pacman-cannot-sync-it-and-the-channel-probe-does-not-notice.org=
-  - =2026-11-19-no-ci-workflow-runs-the-existing-oq-packaging-tests.org=
+  - =2026-11-19-no-ci-workflow-runs-the-existing-oq-packaging-tests.org= (resolved, in git history)
   - =2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org=
   - =2026-10-23-verify-linux-packages-downloads-the-whole-11-gb-artifact-to-check-three-files.org=
     (the same job, a different defect).

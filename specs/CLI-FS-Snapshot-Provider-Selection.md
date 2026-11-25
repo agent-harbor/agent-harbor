@@ -1,3 +1,5 @@
+<!-- cspell:words containerenv -->
+
 ## CLI Filesystem Snapshot Provider Selection
 
 ### Purpose
@@ -65,6 +67,120 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
   - `in-place`: Execute directly in the original working copy (no isolation). Must be explicitly requested.
 - Providers map unsupported modes to supported ones (e.g., Git maps `cow-overlay` and `isolated` to `worktree`). The CLI records the resolved `working_copy` and the selected `provider`.
 
+### Inside a devcontainer
+
+<!-- provenance: developer -->
+
+Approved by Zahary Karadjov, 2026-11-21 (D7″ of the G6 v5 draft, as drafted).
+
+In a devcontainer the container is already the isolation. An agent there
+cannot reach the user's machine outside the container, so a snapshot provider
+adds no protection to the session's own workspace. Agent Harbor therefore
+**prepares a session's workspace without a snapshot provider by default** in a
+devcontainer: the session works in place in the container's checkout.
+
+Branching is a different matter. `ah branch create` and `ah agent branch` must
+work in every devcontainer, whether or not the session requested fs-snapshots.
+Every devcontainer therefore runs AgentHarborFS over the **interpose**
+transport, on a persistent store, from the moment the container starts
+([Devcontainer-Design.md § Requirements on a devcontainer definition](Nix-Devcontainer/Devcontainer-Design.md#requirements-on-a-devcontainer-definition),
+item 5). It needs no device and no added capability. In a devcontainer,
+interpose is the provider that `auto` selects for those commands. It is not
+the experimental, named-only transport it is on a host.
+
+A fork of a session into a **new** devcontainer, rather than a branch in this one,
+is specified in [Devcontainer-Forking.md](Devcontainer-Forking.md).
+
+Agent Harbor runs agents in a devcontainer when `--sandbox` selects a container
+(`--sandbox-type devcontainer`). It starts that container itself and decides
+what the container holds.
+
+**Detecting a devcontainer.** Agent Harbor is in a devcontainer when:
+
+1. `AH_EXECUTION_ENVIRONMENT` (configuration key `execution-environment`) is
+   `devcontainer`. The Agent Harbor devcontainer images and the devcontainer
+   launcher set it. `host` forces host behaviour, whatever else holds.
+2. Otherwise, when it is `auto` or unset: `REMOTE_CONTAINERS=true` or
+   `CODESPACES=true` is in the environment.
+
+`/.dockerenv`, `/run/.containerenv` and container cgroups alone do not make a
+devcontainer. In such a container the host rules apply, and `ah health` says so.
+
+**Requesting fs-snapshots.** Fs-snapshots are requested when a provider is
+named: `--fs-snapshots <provider>` on the launch, or, when the flag is absent
+or `auto`, the `fs-snapshots` configuration key or `AH_FS_SNAPSHOTS` naming one.
+A REST session requests them by naming a provider in its workspace's
+`snapshot_provider`. An in-container executor requests them by a named
+`ExecuteAgentRequest.fs_snapshots`. This is the same test that opts a session
+into continuous snapshots
+([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in)).
+`auto` and `disable` request nothing.
+
+| In a devcontainer                               | A session's own workspace (`ah agent start`, a dispatched session)             | `ah branch create`, `ah agent branch`               |
+| ----------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------- |
+| nothing requested (`auto`, or no value)         | no provider; in place, in the container's checkout                             | AgentHarborFS, interpose; working copy a CoW branch |
+| `disable`                                       | no provider and no snapshot of any kind; in place                              | as on a host                                        |
+| `agentharborfs` or `agentharborfs-interpose`    | AgentHarborFS, interpose; as requested (default: CoW branch)                   | AgentHarborFS, interpose                            |
+| `agentharborfs-fuse`, `btrfs`, `zfs`, `git`     | exactly that provider (§ Error semantics: it fails rather than being replaced) | exactly that provider                               |
+| no provider named, `--working-copy cow-overlay` | AgentHarborFS, interpose                                                       | AgentHarborFS, interpose                            |
+| no provider named, `--working-copy worktree`    | Git                                                                            | Git                                                 |
+
+For a session in a devcontainer, `--working-copy auto` resolves to `in-place`
+when nothing is requested. The rule "isolated never falls back to in-place"
+(§ 4) does not apply there, because the container is the isolation. An
+explicit `--working-copy in-place|worktree|cow-overlay` is honoured as on a
+host. The branch commands keep their own default working copy.
+
+**The session workspace without a provider** is the checkout inside the
+container. When `--sandbox` starts the container, that is the copy of the
+session's starting point that Agent Harbor placed in the container's image. The
+agent's changes land there directly, and the session's diff and result are
+taken from it (`git diff` against the checkout's `HEAD`). An agent that wants
+isolation inside such a session runs `ah branch create` from that checkout.
+
+**A requested provider that cannot run fails the launch** with the provider's
+notes. It never falls back to the raw checkout. Interpose in a devcontainer
+runs without the FUSE branch view and is bound by
+[AgentHarborFS-Persistence.md § The interpose transport](AgentHarborFS/AgentHarborFS-Persistence.md):
+an operation the hooks do not reach (a static binary without the in-process
+injector, a raw system call) is refused, and it never reaches the checkout.
+When the AgentHarborFS daemon is not running in the container, `ah branch create`
+fails with "the container's AgentHarborFS daemon is not running", together with
+the reason the entrypoint recorded. It never falls back to Git.
+
+### Inside a VM guest
+
+<!-- provenance: developer -->
+
+Approved by Zahary Karadjov, 2026-11-21 (D10-a to D10-e of the G6 v5 draft,
+as drafted).
+
+A VM guest built from an Agent Harbor image declares itself with
+`execution-environment = "vm-guest"`, which the image sets at system scope
+(and as `AH_EXECUTION_ENVIRONMENT` in its services). Nothing else makes a VM
+guest: a machine enrolled with `ah executor provision` follows the host rules,
+whatever hypervisor it runs on. The images guarantee the guest OS's configured
+provider
+([Cloud-VM-Base-Images.md § 3.2](Cloud-VM-Base-Images.md#32-snapshot-provider-in-vm-guest-images)),
+so in a VM guest:
+
+| In a VM guest                                                      | Linux guest                                              | Windows guest         | macOS guest          |
+| ------------------------------------------------------------------ | -------------------------------------------------------- | --------------------- | -------------------- |
+| `auto`, or no value                                                | Btrfs or ZFS, whichever holds the path                   | AgentHarborFS, WinFsp | AgentHarborFS, FSKit |
+| `agentharborfs`                                                    | AgentHarborFS, FUSE                                      | AgentHarborFS, WinFsp | AgentHarborFS, FSKit |
+| `agentharborfs-interpose`                                          | AgentHarborFS, interpose (experimental; only when named) | same                  | same                 |
+| `zfs`, `btrfs`, `git`, `agentharborfs-fuse`, `agentharborfs-fskit` | exactly that provider (§ Error semantics)                | same                  | same                 |
+| `disable`                                                          | none; in place                                           | same                  | same                 |
+
+`auto` applies to a session's own workspace (a CoW branch by default) and to
+the branch commands alike. When `auto` finds the configured provider unusable
+for the session's path, the launch fails. The error names each provider's notes
+and states that the guest image does not meet Cloud-VM-Base-Images § 3.2. It
+does not fall back to Git or to interpose; on macOS it does not downgrade from
+FSKit to interpose as a macOS host does. A caller who wants to run in such a
+guest anyway names `--fs-snapshots git` or `disable`. `ah health` in the guest
+reports the environment, the marker, and every provider's notes.
+
 ### Error semantics
 
 - Provider detection or selection failures MUST emit actionable errors (e.g., permission issues on mount points, missing datasets/subvolumes, unsupported filesystem). JSON output in CLI should include an `error` field.
@@ -81,7 +197,11 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
   ([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in)).
 - Snapshots are provider‑authoritative. The CLI does not duplicate snapshot metadata in SQLite; minimal references may be emitted as session events (see [State Persistence](State-Persistence.md)).
 - Provider selection MUST NOT fall back to a copy‑based approach.
-- In-VM (guest) resolution of a bare `auto` / `agentharborfs` request follows the **guest** OS and matches the host default for that OS. A macOS guest defers to the provider's `Auto` resolution — FSKit on macOS 15.4+, interpose otherwise — exactly as the host `--fs-snapshots auto` path does, so the in-VM default does not silently diverge from the host default on a macOS target. Linux and Windows guests resolve to interpose, because their VM/devcontainer bases expose an `agentharborfs-daemon` interpose socket at boot rather than a pre-mounted FUSE/FSKit workspace (`crates/ah-cli/src/server/in_vm_local_services.rs`, `parse_agentharborfs_request` / `in_vm_default_agentharborfs_mode`).
+- In a VM guest, a bare `auto` or `agentharborfs` resolves by § Inside a VM
+  guest: the guest OS's configured provider, never interpose. A process serving
+  requests in a guest without the `vm-guest` marker (an enrolled host) resolves
+  by the host rules of § 3.
+  <!-- Replaces the bullet of 85445786f4a2 ("Linux and Windows guests resolve to interpose"); approved by Zahary Karadjov, 2026-11-21 (G6 v5). -->
 
 ### References
 

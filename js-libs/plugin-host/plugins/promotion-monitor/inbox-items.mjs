@@ -9,7 +9,9 @@
  *   step5-owed                  dev has commits agents lacks: merge back (Step 5)
  *   pr-closed-unmerged          the pull request was closed: retire or reopen
  *   pr-red                      checks red AND no push for `redQuietHours`
- *   stale-stabilising           no owning session is working on it
+ *   stale-stabilising           no owning session is working on it (raised only
+ *                               once sessions are read: before that the owner is
+ *                               unknown, not absent)
  *   awaiting-input              the owning session waits for input (one item per session)
  *
  * The host owns the card (LivePluginInbox renders title, urgency and actions;
@@ -21,9 +23,19 @@
  *
  * Each item id is stable for its condition and subject (`<condition>:<repo>`,
  * `awaiting-input:<session id>`), so re-raising upserts the same item and a
- * cleared condition is a retraction by that id (PMON-M3 wires both).
+ * cleared condition is a retraction by that id: {@link inboxChanges} computes
+ * both from the items held and the items raised now, and `index.mjs` sends them
+ * as `inbox/upsert` / `inbox/retract` (specs/Plugin-Framework.md § Extension
+ * Points, `inbox-item`).
  *
- * Pure: `inboxItems(state, options)` returns data and reads nothing else.
+ * While owning sessions are unknown (a failed sessions read), the two
+ * owner-dependent conditions cannot be decided either way: an item of theirs
+ * already held is kept ({@link heldWhileSessionsUnknown}), neither re-raised
+ * nor retracted, except a `stale-stabilising` item whose repository GitHub
+ * shows is no longer stale-stabilising.
+ *
+ * Pure: `inboxItems(state, options)`, `heldWhileSessionsUnknown(state, held)`
+ * and `inboxChanges(held, items, keep)` return data and read nothing else.
  */
 
 import {
@@ -43,12 +55,16 @@ import {
  *   title: string,
  *   body: string,
  *   urgency: 'critical' | 'high' | 'normal' | 'low',
+ *   state: 'pending',
  *   actions: { id: string, label: string, kind: 'open', href: string }[],
  * }} PromotionInboxItem
  */
 
-/** The inbox `contribution` id suffix the items are upserted under. */
+/** The inbox `contribution` id suffix the items are upserted under (`contributes.inboxItems[].id`). */
 export const INBOX_CONTRIBUTION = 'promotion-needs';
+
+/** The fully qualified inbox contribution id (`<plugin id>:<inbox id>`). */
+export const INBOX_CONTRIBUTION_ID = `promotion-monitor:${INBOX_CONTRIBUTION}`;
 
 /** Default quiet time after which a red pull request raises an item (hours). */
 export const DEFAULT_RED_QUIET_HOURS = 6;
@@ -92,6 +108,21 @@ function plural(n, one, many) {
 }
 
 /**
+ * How long a red pull request has gone without a push, in hours: the reader's
+ * head commit time (`pr.quietHours`, see `prQuietHours` in `phases.mjs`), or,
+ * for a row that lacks it (a promotion-status snapshot, a capture taken before
+ * the reader asked for it), the stabilisation branch's age, which is the same
+ * commit's date bounded by the branch's name date.
+ *
+ * @param {Row} row
+ * @returns {number | null}
+ */
+export function prQuietHours(row) {
+  const q = row.pr?.quietHours;
+  return typeof q === 'number' && !Number.isNaN(q) ? q : stabilisationAgeHours(row);
+}
+
+/**
  * The item a repository row raises, if any. Rows without a phase raise none:
  * their trouble is the read, which the panel reports.
  *
@@ -112,12 +143,13 @@ function rowItem(row, state, redQuietHours) {
         title: `${repo}: ${plural(open.length, 'unlanded promotion branch', 'unlanded promotion branches')}; report them (Step 1)`,
         body: `Unlanded: ${open.map(b => b.name).join(', ')}. The procedure allows one stabilisation branch at a time.`,
         urgency: 'high',
+        state: 'pending',
         actions: urls ? [openAction('Open branches', urls.stabilisationBranches)] : [],
       };
     }
     case 'pr-red': {
       if (!row.pr) return null;
-      const quiet = stabilisationAgeHours(row);
+      const quiet = prQuietHours(row);
       // Red checks right after a push are someone at work; only a red pull
       // request nobody has pushed to for a while needs attention.
       if (quiet === null || quiet < redQuietHours) return null;
@@ -127,6 +159,7 @@ function rowItem(row, state, redQuietHours) {
         title: `${repo}: PR #${row.pr.number} checks are red, no push for ${formatAge(quiet)}`,
         body: `Branch ${row.stabilisation ?? ''} into dev.`,
         urgency: 'high',
+        state: 'pending',
         actions: prActions(row.pr),
       };
     }
@@ -138,6 +171,7 @@ function rowItem(row, state, redQuietHours) {
         title: `${repo}: PR #${row.pr.number} was closed unmerged; retire the branch or reopen the PR`,
         body: `Branch ${row.stabilisation ?? ''} is still unlanded.`,
         urgency: 'high',
+        state: 'pending',
         actions: prActions(row.pr),
       };
     }
@@ -149,12 +183,14 @@ function rowItem(row, state, redQuietHours) {
         title: `${repo}: dev has ${plural(n, 'commit', 'commits')} agents lacks; merge dev back into agents (Step 5)`,
         body: 'A promotion landed without its Step 5 merge back into agents.',
         urgency: 'normal',
+        state: 'pending',
         actions: urls ? [openAction('Compare dev with agents', urls.devNotInAgents)] : [],
       };
     }
     case 'stale-stabilising': {
-      // Without the hub the owner is unknown, not absent: raise nothing.
-      if (state.hub === 'unreachable' || row.session?.id) return null;
+      // Without the hub, or before sessions are read at all, the owner is
+      // unknown, not absent: raise nothing.
+      if (!state.sessionsKnown || state.hub === 'unreachable' || row.session?.id) return null;
       const age = stabilisationAgeHours(row);
       return {
         id: `stale-stabilising:${repo}`,
@@ -164,6 +200,7 @@ function rowItem(row, state, redQuietHours) {
           ? `The campaign names ${row.session.window}, which is not running on the hub.`
           : 'No campaign session is assigned to this repository.',
         urgency: 'normal',
+        state: 'pending',
         actions:
           urls && row.stabilisation ? [openAction('Open branch', urls.branch(row.stabilisation))] : [],
       };
@@ -198,6 +235,7 @@ function awaitingItems(state) {
       (typeof s.idleHours === 'number' ? ` (idle ${formatAge(s.idleHours)})` : ''),
     body: `It owns ${repos.join(', ')}.`,
     urgency: 'critical',
+    state: 'pending',
     actions: [openAction('Open session', sessionHref(/** @type {string} */ (s.id)))],
   }));
 }
@@ -223,4 +261,57 @@ export function inboxItems(state, options = {}) {
     CONDITIONS.indexOf(i.kind.replace(/^promotion\./, ''));
   // Array.prototype.sort is stable, so rows keep their urgency order within a condition.
   return items.sort((a, b) => rank(a) - rank(b));
+}
+
+/**
+ * The held owner-dependent items to keep as they are because the state does
+ * not know the owners (`sessionsKnown` false, or the hub unreachable): every
+ * held `awaiting-input:` item, and every held `stale-stabilising:<repo>` item
+ * whose repository is still stale-stabilising in the state's rows. Empty when
+ * the owners are known (then the items raised decide) or the state is not
+ * ready (its rows are stale or absent, and no item is decided from it).
+ *
+ * @param {PanelState} state
+ * @param {ReadonlyMap<string, string>} held item id -> the JSON text of the item last upserted
+ * @returns {Map<string, string>}
+ */
+export function heldWhileSessionsUnknown(state, held) {
+  /** @type {Map<string, string>} */
+  const keep = new Map();
+  if (state.status !== 'ready' || (state.sessionsKnown && state.hub !== 'unreachable')) return keep;
+  const stale = new Set(state.rows.filter(r => r.phase === 'stale-stabilising').map(r => r.repo));
+  for (const [id, text] of held) {
+    if (id.startsWith('awaiting-input:')) keep.set(id, text);
+    else if (id.startsWith('stale-stabilising:') && stale.has(id.slice('stale-stabilising:'.length))) {
+      keep.set(id, text);
+    }
+  }
+  return keep;
+}
+
+/**
+ * What to send so the inbox holds exactly `items` plus the held items in
+ * `keep`: an upsert for every item that is new or differs from the one held
+ * (its JSON text), and a retraction for every held id neither raised nor
+ * kept, i.e. a condition that cleared. An unchanged item is not sent again,
+ * so a refresh that changes nothing sends nothing; a kept item is not sent at
+ * all (an item raised now wins over a kept one of the same id).
+ *
+ * @param {ReadonlyMap<string, string>} held item id -> the JSON text of the item last upserted
+ * @param {PromotionInboxItem[]} items the items raised now (ids unique)
+ * @param {ReadonlyMap<string, string>} [keep] held items to keep unsent (see {@link heldWhileSessionsUnknown})
+ * @returns {{ upserts: PromotionInboxItem[], retracts: string[], held: Map<string, string> }}
+ *   `held` is what the inbox holds once they are sent
+ */
+export function inboxChanges(held, items, keep = new Map()) {
+  /** @type {Map<string, string>} */
+  const next = new Map(keep);
+  const upserts = [];
+  for (const item of items) {
+    const text = JSON.stringify(item);
+    next.set(item.id, text);
+    if (held.get(item.id) !== text) upserts.push(item);
+  }
+  const retracts = [...held.keys()].filter(id => !next.has(id));
+  return { upserts, retracts, held: next };
 }

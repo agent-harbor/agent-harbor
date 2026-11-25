@@ -1,0 +1,52 @@
+#+TITLE: Over the FUSE branch view, a write through a new hard link to a baseline file is not seen through its other name
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor =bg-packaging= (the WA3e interpose fix, on =9ee44eadc44=), Linux, local debug build
+  :area: =crates/agentharborfs-core/src/vfs.rs= (=link= and copy-up of a lower-layer file in a persistent store)
+  :severity: medium (hard-link semantics differ between transports over the same core; tools that rely on a shared inode, such as Git's object and lock handling, can see stale content)
+  :END:
+
+* Observed
+
+  A persistent store served over the FUSE branch view (the =Persistent=
+  case of =agentharborfs-e2e-tests=
+  =tests::branch_mutations_never_reach_the_baseline=). In a workspace that
+  is a Git work tree:
+
+  #+begin_example
+  $ ln .git/description desc-link
+  $ echo linked >> desc-link
+  $ tail -n 1 .git/description
+  Unnamed repository; edit this file 'description' to name the repository.
+  #+end_example
+
+  The write through =desc-link= is not seen through =.git/description=.
+  The same session over interpose with no branch view
+  (=PersistentWithoutView=, the same core), and the =InMemory= and
+  =HostFs= interpose cores, print =linked=.
+
+* Expected
+
+  Two names of one hard link name one object: a write through either is
+  seen through the other, on every transport, as on any POSIX file system
+  (<https://man7.org/linux/man-pages/man2/link.2.html>: "Both the new and
+  the old name ... refer to the same file"). The core is shared by every
+  transport, so the semantics must not depend on it
+  (=specs/AgentHarborFS/AgentHarborFS.md=, interpose and FUSE serve the
+  same branch).
+
+* Evidence
+
+  A run of the mutation suite with =tail -n 1 .git/description= after the
+  write (the =Persistent= case failed, the other three passed); the suite
+  now reads the content back through =desc-link= and records this gap
+  here. Not investigated further: the cause (a copy-up of a lower-only
+  file for one name of the link only) is a guess.
+
+* Related
+
+  - [[file:2026-11-21-the-interpose-shim-repeats-namespace-operations-on-the-baseline-without-a-branch-view.org]]
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3e

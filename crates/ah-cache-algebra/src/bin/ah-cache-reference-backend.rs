@@ -14,7 +14,9 @@
 //! (the default backend) and to the synthetic builder for composable.
 //! `--fault` selects one of the deliberately broken backends the conformance
 //! suite must reject (`order-dependent-combine`, `contract-keeps-excluded`,
-//! `identity-omits-configuration`, `export-includes-unrequested`).
+//! `identity-omits-configuration`, `export-includes-unrequested`,
+//! `paths-cut-keeps-everything`, `inspect-skips-digest`,
+//! `delivery-answers-plain-bundle`).
 //! Exits 0 on success, 1 on a protocol error and 2 on a usage error or when
 //! the request could not be read.
 

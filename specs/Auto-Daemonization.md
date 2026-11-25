@@ -1099,6 +1099,26 @@ own passes: the daemon an `ah` command auto-starts logs to
 `$AH_HOME/daemon.log`
 ([Logging-Guidelines.md § Daemon log location](Logging-Guidelines.md#daemon-log-location)).
 
+**Never the real user's locations, namespaced or not.** The worktree-namespace
+exemption above holds only for a `HOME` that is not the real user's. Under the
+test harness a daemon also refuses to start when one of its state directories,
+its log file or the directory of the user configuration file it reads lies at
+or below one of the **real user's** own locations: the same resolvers asked
+with the real user's home instead of `HOME` (Linux also
+`~/.config/agent-harbor`, the default configuration directory), in a
+`{dirname}-{8 hex}` namespace or not. A namespace of the user's state root is
+not isolation from the user: the daemon reads the user's configuration beside
+it and connects to the `[servers.*]` it names, and on 2026-11-19 a test daemon
+in one replicated test sessions to the developer's hub (issue of
+2026-11-20, resolved).
+A test process gets no default state root at all
+([Local-State-Channels.md § Test processes](Local-State-Channels.md#test-processes),
+DBISO-AREQ4). The real user is never `HOME`, which a test may point anywhere:
+it is `ah_core::resolve_real_user_home` (the passwd entry, or the
+`_AH_TEST_HOME` stand-in a test supplies) and always the OS account's own home,
+which no variable moves. Outside the test harness the dev-mode namespace works
+as before.
+
 Three rules keep the binding effective. A test that scrubs its child's
 environment of `AH_*` variables keeps `AH_TEST_SUITE_*`. And a daemon of the
 run that is still running when the suite command ends outlived its test while
@@ -1115,7 +1135,11 @@ run even when every test passed. A daemon of the run found on the user's own
 state or log (its `AH_HOME`; without `AH_HOME` outside dev mode, the default
 its own `HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and `AH_DAEMON_DB_PATH`
 resolve; or a log file in the user's log directory) fails the run too, even if it has ended by the end
-of the grace period: the check that the daemon's own refusal held. Before
+of the grace period: the check that the daemon's own refusal held. So does
+one on the real user's locations, namespaced or not (its `AH_HOME` or log
+file in one of them, or, without `AH_HOME` in dev mode or not, its default
+state, data or configuration directory), the real homes being the guard's
+`_AH_TEST_HOME` and the account's own home from the user database. Before
 2026-11-05 the guard read `/proc` only and passed silently on macOS.
 Separately, a daemon under the test harness
 runs no host-wide ZFS pass unless its test asks for one
@@ -2189,6 +2213,14 @@ Because a user can be connected to multiple independent servers simultaneously (
 - Older GUI clients reading only the top-level numbers continue to work without modification. Full shape details are in [`Agent-Harbor-GUI.md`](Agent-Harbor-GUI.md) §_Data source_.
 
 ## Memory footprint and idle strategy
+
+> **Memory bound.** Whatever its idle strategy, the daemon may not grow
+> without bound and may not take its host down
+> ([Process-Memory-Bounds.md](Process-Memory-Bounds.md), PMB-AREQ1 and
+> PMB-AREQ2, operator 2026-11-23): `ah daemon serve` runs a memory guard
+> that stops it cleanly (`SIGTERM`, the shutdown phases below) when it
+> stays over its cap (`AH_MEMORY_CAP`), and the next `ah` that needs a
+> daemon starts a fresh one.
 
 The 24 h idle-shutdown default above is borrowed from `ah acp` without
 empirical justification. The right policy depends on the daemon's

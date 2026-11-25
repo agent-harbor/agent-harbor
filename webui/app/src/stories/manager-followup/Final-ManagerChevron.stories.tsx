@@ -78,8 +78,8 @@ function ManagerChevronGroup(props: ManagerChevronGroupProps): JSX.Element {
           transition-colors
           ${
             props.isOpen
-              ? 'bg-purple-400/15 border border-purple-400/50'
-              : 'bg-purple-400/[0.06] border border-purple-400/25 hover:bg-purple-400/10'
+              ? 'bg-brand-primary/15 border border-brand-primary/60'
+              : 'bg-surface-hover border border-bdr-interactive hover:bg-brand-primary/10'
           }
         `}
       >
@@ -87,7 +87,7 @@ function ManagerChevronGroup(props: ManagerChevronGroupProps): JSX.Element {
         <button
           type="button"
           onClick={() => props.onToggle()}
-          class="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-purple-200/80 hover:text-purple-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400"
+          class="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-secondary hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary"
           aria-label="Message Manager"
           aria-expanded={props.isOpen}
           aria-haspopup="dialog"
@@ -114,21 +114,22 @@ function ManagerChevronGroup(props: ManagerChevronGroupProps): JSX.Element {
       <Show when={props.isOpen}>
         <div
           ref={popoverRef}
-          class="absolute right-0 top-full z-40 mt-2 w-[640px] rounded-lg border border-purple-400/30 bg-surface-page shadow-lg shadow-black/40"
+          class="popup-surface absolute right-0 top-full z-50 mt-1 w-[640px] max-w-[calc(100vw-1rem)]"
           data-testid="manager-popover"
           role="dialog"
           aria-label="Message Manager"
         >
           <div
-            class="flex items-center gap-2 border-b border-white/[0.04] px-3 py-1.5 text-[10px] uppercase tracking-wider text-muted"
+            class="flex items-center gap-2 border-b border-bdr-subtle px-3 py-1.5 text-[13px] font-semibold text-heading"
             style={{
-              background: 'linear-gradient(90deg, rgba(192,132,252,0.08), transparent 60%)',
+              background:
+                'linear-gradient(90deg, color-mix(in oklab, var(--manager-accent) 8%, transparent), transparent 60%)',
             }}
           >
             <AgentAvatar agent={props.manager} size="sm" hideStatus />
-            <span class="text-purple-200/80">Manager — {props.manager.label}</span>
+            <span>Manager — {props.manager.label}</span>
             <span class="ml-auto text-muted">
-              ⇧ Appends to <code class="text-cyan-300">.ah/instructions.md</code>
+              ⇧ Appends to <code class="text-brand">.ah/instructions.md</code>
             </span>
             <button
               type="button"
@@ -219,7 +220,7 @@ function ElasticBreadcrumb(props: ElasticBreadcrumbProps): JSX.Element {
       <Chevron />
 
       {/* Fork name — fixed */}
-      <span class="flex-shrink-0 max-w-[140px] truncate font-medium text-cyan-300/70">
+      <span class="flex-shrink-0 max-w-[140px] truncate font-medium text-brand/70">
         Claude Opus 4.6
       </span>
 
@@ -228,19 +229,19 @@ function ElasticBreadcrumb(props: ElasticBreadcrumbProps): JSX.Element {
         class="flex flex-shrink-0 items-center gap-1 cursor-pointer group"
         title="2 of 5 milestones — click to view"
       >
-        <div class="h-1 w-14 overflow-hidden rounded-full bg-white/[0.08] group-hover:bg-white/[0.12] transition-colors">
-          <div class="h-full bg-blue-400/50" style={{ width: '40%' }} />
+        <div class="h-1 w-14 overflow-hidden rounded-full bg-bdr-interactive/40 group-hover:bg-bdr-interactive/60 transition-colors">
+          <div class="h-full bg-status-active/50" style={{ width: '40%' }} />
         </div>
-        <span class="text-[9px] text-muted">2/5</span>
+        <span class="text-[11px] text-muted">2/5</span>
       </button>
 
       {/* Live-agents row — fixed */}
       <div
-        class="ml-1 flex flex-shrink-0 items-center gap-1.5 rounded-full border border-white/[0.06] bg-surface-page/60 px-1.5 py-0.5"
+        class="ml-1 flex flex-shrink-0 items-center gap-1.5 rounded-full border border-bdr-subtle bg-surface-page/60 px-1.5 py-0.5"
         data-testid="active-agents-row"
         aria-label={`${props.agents.length} active agents`}
       >
-        <span class="pl-0.5 text-[8px] uppercase tracking-wider text-muted/70">
+        <span class="pl-0.5 text-[11px] uppercase tracking-wider text-muted/70">
           {props.agents.length} live
         </span>
         <For each={leaves()}>
@@ -336,9 +337,11 @@ function FinalShell(props: FinalShellProps): JSX.Element {
 
   return (
     <StorybookProviders>
-      <div class="flex h-[760px] flex-col bg-surface-page font-mono text-primary">
+      <div class="app-frame flex h-screen min-h-[760px] flex-col bg-surface-page text-primary">
         {/* ============ TOP BAR ============ */}
-        <header class="relative z-30 flex items-center gap-3 border-b border-white/[0.04] bg-surface-page px-4 py-2">
+        {/* In the macOS app the row sits on the lights' axis (y = 32): the bar is the
+            shared top bar's: a 10 px top edge, a 44 px row and its rule (TOP-57). */}
+        <header class="window-titlebar relative z-30 flex items-center gap-3 border-b border-bdr-subtle bg-surface-section px-4 py-2 window-inset:h-[calc(var(--window-titlebar-height)+1px)] window-inset:pt-2.5 window-inset:pb-0 window-inset:pl-[var(--window-controls-inset-start)]">
           {/* Sidebar toggle — fixed */}
           <button
             class="flex-shrink-0 rounded p-1.5 text-brand cursor-pointer"
@@ -354,7 +357,10 @@ function FinalShell(props: FinalShellProps): JSX.Element {
           <div class="flex flex-shrink-0 items-center gap-2">
             <span
               class="inline-block h-5 w-5 rounded"
-              style={{ background: 'radial-gradient(circle at 30% 30%, #67e8f9, #0e7490)' }}
+              style={{
+                background:
+                  'radial-gradient(circle at 30% 30%, var(--brand-primary), var(--brand-hover))',
+              }}
               aria-hidden="true"
             />
             <span class="hidden text-xs font-bold tracking-tight text-heading sm:inline">
@@ -375,7 +381,7 @@ function FinalShell(props: FinalShellProps): JSX.Element {
 
           {/* Right controls — fixed */}
           <div class="flex flex-shrink-0 items-center gap-2">
-            <div class="flex items-center gap-1.5 rounded-lg border border-white/[0.06] px-2 py-1">
+            <div class="flex items-center gap-1.5 rounded-lg border border-bdr-subtle px-2 py-1">
               <svg
                 class="h-3.5 w-3.5 text-muted"
                 fill="none"
@@ -394,7 +400,7 @@ function FinalShell(props: FinalShellProps): JSX.Element {
                 placeholder="Search…"
                 class="w-32 bg-transparent text-xs text-primary placeholder-muted outline-none"
               />
-              <kbd class="rounded border border-white/[0.08] bg-surface-hover px-1 py-0.5 text-[8px] text-muted">
+              <kbd class="rounded border border-bdr-interactive bg-surface-hover px-1 py-0.5 text-[11px] text-muted">
                 ⌘K
               </kbd>
             </div>
@@ -404,10 +410,10 @@ function FinalShell(props: FinalShellProps): JSX.Element {
         {/* "Opened via Ctrl+M" toast — only visible briefly after the shortcut */}
         <Show when={openedViaShortcut() || props.showShortcutBanner}>
           <div
-            class="border-b border-purple-400/30 bg-purple-400/[0.08] px-4 py-1 text-center text-[10px] text-purple-200"
+            class="border-b border-bdr-subtle bg-surface-section px-4 py-1 text-center text-xs text-secondary"
             data-testid="shortcut-banner"
           >
-            <kbd class="rounded border border-purple-300/30 bg-purple-400/15 px-1 py-0.5 text-[9px] text-purple-100">
+            <kbd class="rounded border border-bdr-interactive bg-surface-hover px-1 py-0.5 text-[11px] text-heading">
               Ctrl + M
             </kbd>{' '}
             Manager popup opened — textarea focused
@@ -417,7 +423,7 @@ function FinalShell(props: FinalShellProps): JSX.Element {
         {/* ============ BODY ============ */}
         <main class="flex flex-1 min-h-0">
           {/* LEFT SIDEBAR */}
-          <aside class="flex w-72 flex-shrink-0 flex-col border-r border-white/[0.04] bg-surface-overlay">
+          <aside class="flex w-72 flex-shrink-0 flex-col border-r border-bdr-subtle bg-surface-overlay">
             <div class="p-2">
               <button class="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-brand/15 px-3 py-2 text-xs font-medium text-brand/60 transition-colors hover:border-brand/30 hover:bg-brand/10 hover:text-brand">
                 <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -432,7 +438,7 @@ function FinalShell(props: FinalShellProps): JSX.Element {
               </button>
             </div>
             <div class="flex-1 overflow-y-auto px-2 pb-2">
-              <div class="px-1.5 pb-1 pt-1 text-[9px] uppercase tracking-wider text-muted">
+              <div class="px-1.5 pb-1 pt-1 text-[11px] uppercase tracking-wider text-muted">
                 Running tasks
               </div>
               <For each={demoRunningTasks}>
@@ -440,26 +446,26 @@ function FinalShell(props: FinalShellProps): JSX.Element {
                   <button
                     class={`mb-1 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors cursor-pointer ${
                       task.id === 'task-oauth'
-                        ? 'bg-cyan-500/10 text-cyan-200'
+                        ? 'bg-brand-primary/10 text-brand'
                         : 'text-secondary hover:bg-surface-hover/40'
                     }`}
                   >
                     <span
                       class={`h-1.5 w-1.5 flex-shrink-0 rounded-full ${
                         task.status === 'running'
-                          ? 'bg-cyan-400 animate-pulse'
+                          ? 'bg-status-active animate-pulse'
                           : task.status === 'paused'
-                            ? 'bg-yellow-400'
+                            ? 'bg-status-paused'
                             : task.status === 'failed'
-                              ? 'bg-red-400'
+                              ? 'bg-status-error'
                               : task.status === 'queued'
-                                ? 'bg-gray-500'
-                                : 'bg-green-400'
+                                ? 'bg-bdr-interactive'
+                                : 'bg-status-success'
                       }`}
                     />
                     <span class="flex-1 truncate text-[11px]">{task.prompt}</span>
                     <Show when={task.activeAgents > 0}>
-                      <span class="rounded bg-white/[0.06] px-1 text-[9px] text-muted">
+                      <span class="rounded bg-surface-hover px-1 text-[11px] text-muted">
                         {task.activeAgents}
                       </span>
                     </Show>
@@ -472,33 +478,33 @@ function FinalShell(props: FinalShellProps): JSX.Element {
           {/* CENTER: activity + leaf InstructionsCard */}
           <section class="flex min-w-0 flex-1 flex-col bg-surface-overlay">
             <div class="flex-1 overflow-y-auto p-4">
-              <div class="mb-3 text-[10px] uppercase tracking-wider text-muted">Activity</div>
+              <div class="mb-3 text-[11px] uppercase tracking-wider text-muted">Activity</div>
               <div class="space-y-3 text-[11px] text-secondary">
-                <div class="rounded border border-white/[0.04] bg-surface-page/40 p-3">
-                  <span class="text-cyan-300/80">YOU WROTE</span>
+                <div class="rounded border border-bdr-subtle bg-surface-page/40 p-3">
+                  <span class="text-brand/80">YOU WROTE</span>
                   <p class="mt-1 text-primary">
                     Implement OAuth2 authentication with refresh token rotation.
                   </p>
                 </div>
-                <div class="rounded border border-white/[0.04] bg-surface-page/40 p-3">
+                <div class="rounded border border-bdr-subtle bg-surface-page/40 p-3">
                   <span style={{ color: focusedRoleColor() }}>{focusedRoleLabel()}</span>
                   <p class="mt-1">
-                    Scanning <code class="text-cyan-300">src/auth/oauth2.ts</code> for token
-                    lifetime handling…
+                    Scanning <code class="text-brand">src/auth/oauth2.ts</code> for token lifetime
+                    handling…
                   </p>
                 </div>
-                <div class="rounded border border-white/[0.04] bg-surface-page/40 p-3">
+                <div class="rounded border border-bdr-subtle bg-surface-page/40 p-3">
                   <span style={{ color: focusedRoleColor() }}>{focusedRoleLabel()}</span>
                   <p class="mt-1">
                     Found 3 refresh-token paths. Verifying replay-attack protection on
-                    <code class="text-cyan-300"> POST /auth/refresh</code>.
+                    <code class="text-brand"> POST /auth/refresh</code>.
                   </p>
                 </div>
               </div>
             </div>
 
-            <div class="border-t border-white/[0.04] p-3">
-              <div class="mb-1 text-[9px] uppercase tracking-wider text-muted">
+            <div class="border-t border-bdr-subtle p-3">
+              <div class="mb-1 text-[11px] uppercase tracking-wider text-muted">
                 Send to:{' '}
                 <span style={{ color: focusedRoleColor() }}>
                   {focusedRoleLabel()} — {focusedAgent().label}
@@ -521,29 +527,29 @@ function FinalShell(props: FinalShellProps): JSX.Element {
         </main>
 
         {/* ============ FOOTER ============ */}
-        <footer class="flex items-center justify-between border-t border-white/[0.04] bg-surface-page px-4 py-1.5 text-[9px] text-muted/70">
+        <footer class="flex items-center justify-between border-t border-bdr-subtle bg-surface-page px-4 py-1.5 text-[11px] text-muted/70">
           <span class="flex items-center gap-3">
             <span>
-              <kbd class="rounded border border-white/[0.08] bg-surface-hover px-1 py-0.5 text-[8px]">
+              <kbd class="rounded border border-bdr-interactive bg-surface-hover px-1 py-0.5 text-[11px]">
                 ↑↓
               </kbd>{' '}
               Navigate
             </span>
             <span>
-              <kbd class="rounded border border-white/[0.08] bg-surface-hover px-1 py-0.5 text-[8px]">
+              <kbd class="rounded border border-bdr-interactive bg-surface-hover px-1 py-0.5 text-[11px]">
                 Enter
               </kbd>{' '}
               Expand
             </span>
             <span>
-              <kbd class="rounded border border-white/[0.08] bg-surface-hover px-1 py-0.5 text-[8px]">
+              <kbd class="rounded border border-bdr-interactive bg-surface-hover px-1 py-0.5 text-[11px]">
                 Ctrl+F
               </kbd>{' '}
               Search
             </span>
             {/* The new one */}
-            <span class="text-purple-200/80">
-              <kbd class="rounded border border-purple-300/30 bg-purple-400/15 px-1 py-0.5 text-[8px] text-purple-100">
+            <span class="text-secondary">
+              <kbd class="rounded border border-bdr-interactive bg-surface-hover px-1 py-0.5 text-[11px] text-heading">
                 Ctrl+M
               </kbd>{' '}
               Message manager
@@ -564,7 +570,6 @@ export default {
   title: 'Prototypes/Manager Followup/Final — Chevron + Popup + Ctrl+M',
   parameters: {
     layout: 'fullscreen',
-    backgrounds: { options: { dark: { name: 'dark', value: '#030712' } } },
     docs: {
       description: {
         component:

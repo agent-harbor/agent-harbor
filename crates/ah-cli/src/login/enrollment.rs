@@ -188,7 +188,14 @@ pub async fn run_command(
                 Some(server) => {
                     super::user_login_cmd::run_status(&server, enrollments.json, config).await
                 }
-                None => crate::enroll::run_status(&paths, enrollments).await,
+                None => {
+                    // Self-Hosted-Fleet.md §3.2.2: the declared vault join's last
+                    // pass, read from its status record without the daemon.
+                    let vault_join = crate::login::credentials_dir(config)
+                        .ok()
+                        .and_then(|dir| crate::fleet::vault_join::read_status(&dir));
+                    crate::enroll::run_status(&paths, enrollments, vault_join.as_ref()).await
+                }
             }
         }
         LoginCommands::Approve(mut args) => {

@@ -616,7 +616,11 @@ pub(crate) async fn run_list(paths: &paths::EnrollmentPaths) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn run_status(paths: &paths::EnrollmentPaths, args: StatusArgs) -> Result<()> {
+pub(crate) async fn run_status(
+    paths: &paths::EnrollmentPaths,
+    args: StatusArgs,
+    vault_join: Option<&crate::fleet::vault_join::VaultJoinStatus>,
+) -> Result<()> {
     let live = LiveViews::query(paths).await?;
     let registry = load_registry_for_report(paths, live.any_answered())?;
     let rows = union_rows(&live, &registry, args.name.as_deref());
@@ -627,7 +631,10 @@ pub(crate) async fn run_status(paths: &paths::EnrollmentPaths, args: StatusArgs)
         }
     }
     if args.json {
-        let docs: Vec<serde_json::Value> = rows.iter().map(ReportRow::to_json).collect();
+        let mut docs: Vec<serde_json::Value> = rows.iter().map(ReportRow::to_json).collect();
+        if let Some(status) = vault_join {
+            attach_vault_join(&mut docs, status, args.name.is_none());
+        }
         crate::rest_cli::print_json(&serde_json::Value::Array(docs))?;
         return Ok(());
     }
@@ -644,7 +651,47 @@ pub(crate) async fn run_status(paths: &paths::EnrollmentPaths, args: StatusArgs)
     if rows.is_empty() {
         println_line("(no enrollments registered)");
     }
+    // Self-Hosted-Fleet.md §3.2.2: the declared vault join, with the
+    // fingerprint to approve while a request waits.
+    if let Some(status) = vault_join {
+        let shown = args.name.is_none()
+            || rows.iter().any(|row| same_url(&row.remote_server(), &status.server));
+        if shown {
+            println_line(&status.status_line());
+        }
+    }
     Ok(())
+}
+
+/// Attach the declared vault join's status to the JSON rows: as `vault_join`
+/// on each row of its server, or, when no row is for that server (no session
+/// yet, remote tasks off) and no name filter applies, as an element of its
+/// own (`{"kind": "vault_join", "remote_server": …, "vault_join": …}`).
+fn attach_vault_join(
+    docs: &mut Vec<serde_json::Value>,
+    status: &crate::fleet::vault_join::VaultJoinStatus,
+    unfiltered: bool,
+) {
+    let mut attached = false;
+    for doc in docs.iter_mut() {
+        let server = doc.get("remote_server").and_then(serde_json::Value::as_str).unwrap_or("");
+        if same_url(server, &status.server) {
+            doc["vault_join"] = status.to_json();
+            attached = true;
+        }
+    }
+    if !attached && unfiltered {
+        docs.push(serde_json::json!({
+            "kind": "vault_join",
+            "remote_server": status.server,
+            "vault_join": status.to_json(),
+        }));
+    }
+}
+
+/// Whether two server URLs name the same server (a trailing `/` aside).
+fn same_url(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
 /// Load the registry for a reporting subcommand (`list` / `status`).
@@ -718,6 +765,14 @@ enum ReportRow<'a> {
 }
 
 impl ReportRow<'_> {
+    /// The server the row enrolls with.
+    fn remote_server(&self) -> String {
+        match self {
+            Self::Live(st) => st.remote_server.clone(),
+            Self::Registry { entry, .. } => entry.remote_server.clone(),
+        }
+    }
+
     /// The `--json` document: the live status row as its daemon answered it
     /// (Fleet-Observability.md §4: "each command's `--json` output is its
     /// RPC's answer, unchanged"), or the same fields read from the registry
@@ -823,6 +878,12 @@ fn union_rows<'a>(
 pub(crate) fn dialed_address(entry: &EnrollmentEntry) -> String {
     let raw = entry.fleet_url.as_deref().unwrap_or(&entry.remote_server);
     match url::Url::parse(raw) {
+        // A URL with no host (`user:pw@hub:443` parses as scheme `user` with
+        // the path `pw@hub:443`) cannot have its userinfo removed, so it is
+        // treated like an unparseable one below.
+        Ok(parsed) if parsed.host_str().is_none() => {
+            raw.rsplit('@').next().unwrap_or_default().to_string()
+        }
         Ok(mut parsed) => {
             let _ = parsed.set_username("");
             let _ = parsed.set_password(None);
@@ -1941,6 +2002,9 @@ mod tests {
         assert_eq!(super::dialed_address(&entry), "https://hub.example:4433");
         entry.fleet_url = Some("not a url with user:pw@host:1".to_string());
         assert!(!super::dialed_address(&entry).contains("pw"));
+        // Parses, as scheme `user` with the path `pw@hub.example:4433`.
+        entry.fleet_url = Some("user:pw@hub.example:4433".to_string());
+        assert_eq!(super::dialed_address(&entry), "hub.example:4433");
     }
 
     /// `--bootstrap-token-file` is read trimmed, and an empty file is refused

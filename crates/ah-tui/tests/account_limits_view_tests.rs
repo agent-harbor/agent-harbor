@@ -916,3 +916,70 @@ fn test_al48_an_account_with_no_five_hour_limit_reads_no_5h_cap() {
         "{text:#?}"
     );
 }
+
+/// M11 (AUL-AREQ2): an `agent-harbor://portal/account-limits?surface=tui` link
+/// the daemon delivers to this dashboard opens the limits page; a dashboard
+/// without the page says so in the status bar instead of failing silently.
+#[tokio::test]
+async fn a_delivered_limits_target_opens_the_page() {
+    use ah_core::dashboard_wire::OpenTarget;
+    let target = OpenTarget::Portal {
+        page: "account-limits".into(),
+    };
+
+    let mut without = common::build_view_model();
+    without.update(Msg::OpenTarget(target.clone())).expect("a target");
+    assert!(!without.account_limits_open());
+    assert!(
+        without
+            .status_bar
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("limits page")),
+        "the user is told: {:?}",
+        without.status_bar.error_message
+    );
+
+    let mut vm = common::build_view_model();
+    let now = Arc::new(AtomicI64::new(NOW_MS));
+    vm.set_account_limits_source(AccountLimitsSource {
+        api: Arc::new(MockAccountLimitsApi::new(list())),
+        prefs: Arc::new(MemoryOrder::default()) as Arc<dyn OrderPreference>,
+        zone: UTC,
+        clock: fixed_clock(&now),
+    });
+    vm.update(Msg::OpenTarget(target)).expect("a target");
+    assert!(vm.account_limits_open(), "the target opens the page");
+
+    // A task target returns to the task feed: the page closes.
+    vm.update(Msg::OpenTarget(OpenTarget::Task {
+        task_id: "01JNOT-ON-THIS-DASHBOARD".into(),
+    }))
+    .expect("a target");
+    assert!(!vm.account_limits_open());
+}
+
+/// M11: a shared target runs `ah session join` from an argument vector built
+/// from the validated fields; nothing in it reaches a shell.
+#[test]
+fn the_joiner_window_runs_ah_session_join_from_an_argument_vector() {
+    use ah_core::dashboard_wire::OpenTarget;
+    let target = OpenTarget::Shared {
+        session_id: "s-1".into(),
+        share_token: "tok".into(),
+        host: None,
+    };
+    let link = target.joiner_link().expect("a shared target has a link");
+    assert_eq!(
+        ah_tui::view_model::joiner_window_args("/opt/ah/bin/ah", &link),
+        [
+            "new-window",
+            "-n",
+            "ah-join",
+            "/opt/ah/bin/ah",
+            "session",
+            "join",
+            "agent-harbor://shared/s-1?st=tok",
+        ]
+    );
+}

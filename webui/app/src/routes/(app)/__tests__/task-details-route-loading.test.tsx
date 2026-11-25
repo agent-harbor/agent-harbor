@@ -31,6 +31,8 @@ const apiClientMock = vi.hoisted(() => ({
   promptSession: vi.fn(),
   exportConversationDocument: vi.fn(),
   subscribeToSessionEvents: vi.fn(),
+  // The workspace switcher's counters: none here (WSIX-AREQ2 shows no counts).
+  getWorkspaceIndex: vi.fn(() => Promise.reject(new Error('no workspace index'))),
 }));
 
 function writeTestLog(name: string, body: string): string {
@@ -144,8 +146,8 @@ vi.mock('../../../components/task-details/TaskDetailsShell', () => ({
   ),
 }));
 
-vi.mock('../../../components/task-details/ActivityTimeline', () => ({
-  ActivityTimeline: (props: { sessionId: string }) => (
+vi.mock('../../../components/task-details/ActivityFeed', () => ({
+  ActivityFeed: (props: { sessionId: string }) => (
     <div data-testid="activity-timeline">activity:{props.sessionId}</div>
   ),
 }));

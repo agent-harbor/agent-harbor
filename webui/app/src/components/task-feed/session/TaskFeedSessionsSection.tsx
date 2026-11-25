@@ -8,7 +8,7 @@ import type { Session } from '../../../lib/api.js';
 import type { SessionsResponse } from '../../../lib/server-data.js';
 
 import { SessionCard } from './SessionCard';
-import { useDrafts } from '../../../contexts/DraftContext';
+import { BLANK_DRAFT, useDrafts } from '../../../contexts/DraftContext';
 import { SESSIONS_MAX_LOADED, useSession } from '../../../contexts/SessionContext';
 import { useInbox } from '../../../contexts/InboxContext';
 import { sortByInbox } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
@@ -27,7 +27,7 @@ interface TaskFeedSessionsSectionProps {
 }
 
 export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => {
-  const { drafts } = useDrafts();
+  const { drafts, createDraft } = useDrafts();
   const {
     filteredSessions: contextFilteredSessions,
     sessionsData: contextSessionsData,
@@ -113,7 +113,7 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
             <button
               type="button"
               data-testid="sessions-show-more"
-              class="rounded border border-default px-2 py-0.5 text-secondary hover:text-primary"
+              class="btn btn-secondary btn-sm"
               onClick={() => loadMoreSessions()}
             >
               Show more
@@ -133,7 +133,8 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
       </Show>
 
       <Show when={!props.besideTasks && sessionsInfo().items.length === 0 && draftsCount() === 0}>
-        <div class="py-8 text-center" role="status">
+        {/* DASH-27: in the upper third, with the primary action (a new draft). */}
+        <div class="pt-12 pb-8 text-center" role="status">
           <svg
             class="mx-auto h-12 w-12 text-secondary"
             fill="none"
@@ -148,8 +149,16 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
               d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
             />
           </svg>
-          <h3 class="mt-2 text-sm font-medium text-gray-900">No tasks</h3>
-          <p class="mt-1 text-sm text-muted">Get started by creating a new task.</p>
+          <h3 class="mt-2 text-sm font-semibold text-heading">No tasks</h3>
+          <p class="mt-1 text-sm text-secondary">Get started by creating a new task.</p>
+          <button
+            type="button"
+            class="btn btn-primary mt-4"
+            data-testid="dashboard-empty-new"
+            onClick={() => void createDraft(BLANK_DRAFT)}
+          >
+            New conversation
+          </button>
         </div>
       </Show>
     </>

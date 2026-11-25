@@ -16,6 +16,7 @@ export {
   PasswordField,
   SetPasswordCommand,
   SIGN_IN_INPUT_CLASS,
+  SIGN_IN_LINK_CLASS,
   SignInButton,
   SignInMessage,
   type KeepSignedInCheckboxProps,
@@ -32,6 +33,21 @@ export {
   SIGN_IN_CONTEXT,
   type PasswordSignInViewProps,
 } from './PasswordSignInView.js';
+export {
+  DeviceVerificationView,
+  type DeviceVerificationViewProps,
+  type DeviceVerificationViewState,
+} from './DeviceVerificationView.js';
+export {
+  InviteAcceptView,
+  type InviteAcceptViewProps,
+  type InviteAcceptViewState,
+} from './InviteAcceptView.js';
+export {
+  VerifyEmailView,
+  type VerifyEmailViewProps,
+  type VerifyEmailViewState,
+} from './VerifyEmailView.js';
 export {
   PASSKEY_INSECURE_WARNING,
   PasskeySignInView,

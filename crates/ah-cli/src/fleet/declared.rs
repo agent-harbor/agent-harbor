@@ -57,43 +57,49 @@ impl DeclaredEnrollment {
     /// Read the API key, trimmed. An unreadable or empty file is an error that
     /// names the file and never contains its contents.
     pub fn read_api_key(&self) -> Result<String, String> {
-        let path = self.key_path();
-        let text = std::fs::read_to_string(&path).map_err(|err| {
-            format!(
-                "server '{}': cannot read api_key_file '{}': {}",
-                self.catalog_name,
-                path.display(),
-                err.kind()
-            )
-        })?;
-        let key = text.trim();
-        if key.is_empty() {
-            return Err(format!(
-                "server '{}': api_key_file '{}' is empty",
-                self.catalog_name,
-                path.display()
-            ));
-        }
-        Ok(key.to_string())
+        read_api_key_file(&self.catalog_name, &self.api_key_file)
     }
 
     /// Size and modification time of the key file, so a rotated key can cut a
     /// retry wait short. `None` when the file cannot be inspected.
     pub fn key_stamp(&self) -> Option<(u64, SystemTime)> {
-        let meta = std::fs::metadata(self.key_path()).ok()?;
+        let meta = std::fs::metadata(key_path(&self.api_key_file)).ok()?;
         Some((meta.len(), meta.modified().ok()?))
     }
+}
 
-    /// The key file with a leading `~/` expanded against `HOME`, as
-    /// `ServerEntry::resolve_api_key` expands it.
-    fn key_path(&self) -> PathBuf {
-        match self.api_key_file.strip_prefix("~") {
-            Ok(rest) => match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-                Some(home) => PathBuf::from(home).join(rest),
-                None => self.api_key_file.clone(),
-            },
-            Err(_) => self.api_key_file.clone(),
-        }
+/// Read the API key in `file` (a declaration's `api_key_file`), trimmed. An
+/// unreadable or empty file is an error that names the server and the file
+/// and never contains its contents. Shared by the declared enrollment and the
+/// declared vault join (§3.2.2), so both read the key the same way.
+pub(crate) fn read_api_key_file(catalog_name: &str, file: &Path) -> Result<String, String> {
+    let path = key_path(file);
+    let text = std::fs::read_to_string(&path).map_err(|err| {
+        format!(
+            "server '{catalog_name}': cannot read api_key_file '{}': {}",
+            path.display(),
+            err.kind()
+        )
+    })?;
+    let key = text.trim();
+    if key.is_empty() {
+        return Err(format!(
+            "server '{catalog_name}': api_key_file '{}' is empty",
+            path.display()
+        ));
+    }
+    Ok(key.to_string())
+}
+
+/// A key file with a leading `~/` expanded against `HOME`, as
+/// `ServerEntry::resolve_api_key` expands it.
+fn key_path(file: &Path) -> PathBuf {
+    match file.strip_prefix("~") {
+        Ok(rest) => match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+            Some(home) => PathBuf::from(home).join(rest),
+            None => file.to_path_buf(),
+        },
+        Err(_) => file.to_path_buf(),
     }
 }
 
@@ -118,7 +124,13 @@ pub struct DeclaredEnrollments {
     pub entries: Vec<DeclaredEnrollment>,
     /// The entries that set `enroll` and cannot be honoured.
     pub errors: Vec<DeclarationError>,
-    /// Present only in the per-user daemon: the authority to exchange keys.
+    /// The `[servers.<name>] join_vault = true` declaration, if exactly one
+    /// valid entry makes it (Self-Hosted-Fleet.md §3.2.2).
+    pub vault_join: Option<super::vault_join::DeclaredVaultJoin>,
+    /// The entries that declare a vault join and cannot be honoured.
+    pub vault_join_errors: Vec<DeclarationError>,
+    /// Present only in the per-user daemon: the authority to exchange keys
+    /// and to join the vault.
     exchange: Option<Arc<ExchangeState>>,
 }
 
@@ -127,6 +139,8 @@ impl std::fmt::Debug for DeclaredEnrollments {
         f.debug_struct("DeclaredEnrollments")
             .field("entries", &self.entries)
             .field("errors", &self.errors)
+            .field("vault_join", &self.vault_join)
+            .field("vault_join_errors", &self.vault_join_errors)
             .field("exchanges", &self.exchange.is_some())
             .finish()
     }
@@ -140,6 +154,8 @@ struct ExchangeState {
     /// renews (or re-exchanges) even an unexpired one, because the failure may
     /// have been the server refusing it.
     failed: Mutex<BTreeSet<String>>,
+    /// The declared vault join's schedule and pass lock (§3.2.2).
+    vault_join: super::vault_join::Runner,
 }
 
 /// The layers a declaration is read from: the machine's, the account's managed
@@ -190,13 +206,16 @@ impl DeclaredEnrollments {
             return declared;
         };
         let servers: BTreeMap<&String, &serde_json::Value> = servers.iter().collect();
-        for (name, value) in servers {
+        for (name, value) in &servers {
             match parse_declaration(name, value) {
                 Ok(Some(entry)) => declared.entries.push(entry),
                 Ok(None) => {}
                 Err(error) => declared.errors.push(error),
             }
         }
+        let (vault_join, vault_join_errors) = super::vault_join::parse_declarations(&servers);
+        declared.vault_join = vault_join;
+        declared.vault_join_errors = vault_join_errors;
         declared
     }
 
@@ -206,8 +225,70 @@ impl DeclaredEnrollments {
         self.exchange = Some(Arc::new(ExchangeState {
             credentials_dir,
             failed: Mutex::new(BTreeSet::new()),
+            vault_join: super::vault_join::Runner::default(),
         }));
         self
+    }
+
+    /// Whether the configuration declares a vault join (valid or not).
+    pub fn declares_vault_join(&self) -> bool {
+        self.vault_join.is_some() || !self.vault_join_errors.is_empty()
+    }
+
+    /// Whether a scheduled pass of the declared vault join is due: never on a
+    /// host that settled as a device, else every [`super::vault_join::PENDING_POLL`]
+    /// while a request waits and on the failure backoff otherwise. Always
+    /// false without the daemon's authority.
+    pub fn vault_join_due(&self) -> bool {
+        match &self.exchange {
+            Some(state) if self.declares_vault_join() => {
+                state.vault_join.due(&state.credentials_dir)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a declared vault join has not settled yet (no pass found this
+    /// host a device of its vault): what holds the daemon up while it waits.
+    pub fn vault_join_unsettled(&self) -> bool {
+        match &self.exchange {
+            Some(state) if self.vault_join.is_some() => state.vault_join.unsettled(),
+            _ => false,
+        }
+    }
+
+    /// Run one pass of the declared vault join with the passphrase of the
+    /// daemon's environment (`AH_VAULT_PASSPHRASE_FILE`, §3.2.1 "Vault").
+    /// See [`Self::run_vault_join_with`].
+    pub async fn run_vault_join(&self, force: bool) -> super::vault_join::VaultJoinOutcome {
+        self.run_vault_join_with(ah_vault::require_passphrase_from_environment(), force)
+            .await
+    }
+
+    /// Run one pass of the declared vault join (Self-Hosted-Fleet.md §3.2.2)
+    /// with `passphrase`, or the reason there is none. `force` runs it before
+    /// its scheduled time (a daemon start, an `ah` poke); a host that settled
+    /// as a device is never passed again while its vault files are
+    /// unchanged. A no-op without the daemon's authority or a declaration.
+    pub async fn run_vault_join_with(
+        &self,
+        passphrase: Result<String, String>,
+        force: bool,
+    ) -> super::vault_join::VaultJoinOutcome {
+        let Some(state) = &self.exchange else {
+            return super::vault_join::VaultJoinOutcome::NotDue;
+        };
+        if !self.declares_vault_join() {
+            return super::vault_join::VaultJoinOutcome::NotDue;
+        }
+        Box::pin(state.vault_join.run(
+            self.vault_join.as_ref(),
+            &self.vault_join_errors,
+            &state.credentials_dir,
+            passphrase,
+            force,
+        ))
+        .await
     }
 
     /// Keep the exchange state of `previous` (the backoff memory) while taking
@@ -484,6 +565,9 @@ pub(crate) fn needs_attention(ctx: &super::FleetContext) -> bool {
 /// and starts over at once when a key file changes, so a rotated key is tried
 /// without waiting out the backoff. Each pass re-reads the host configuration
 /// for `daemon.accept-remote-tasks` and the declarations.
+///
+/// The same loop runs the declared vault join's passes (Self-Hosted-Fleet.md
+/// §3.2.2) on that join's own schedule.
 pub async fn maintain(
     mut ctx: super::FleetContext,
     pool: Arc<crate::server::enrollment_pool::EnrollmentPool>,
@@ -493,6 +577,16 @@ pub async fn maintain(
     let mut stamps = key_stamps(&ctx);
     loop {
         tokio::time::sleep(RETRY_TICK).await;
+        // The declared vault join (§3.2.2) keeps a schedule of its own: every
+        // 30 s while a request waits for its approval, the failure backoff
+        // otherwise, and nothing once this host is a device of its vault. Its
+        // pass never waits for the approval (it asks the relay once) and is
+        // bounded by its own timeout, so it delays the enrollment's retry
+        // below by at most that much.
+        if ctx.declared.vault_join_due() {
+            ctx.refresh_from_host_config();
+            ctx.declared.run_vault_join(false).await;
+        }
         let now = tokio::time::Instant::now();
         let current = key_stamps(&ctx);
         let rotated = current != stamps;

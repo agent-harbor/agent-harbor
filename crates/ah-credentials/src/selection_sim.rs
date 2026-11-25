@@ -878,9 +878,12 @@ pub enum PlacementKind {
     /// Step 4: the scored selection (admitted by the gate, or under the cap
     /// while the gate is unavailable).
     Scored,
-    /// Step 4 when the gate admitted no account and the opening is never
-    /// refused: the denied account with the lowest load
-    /// (`five_hour_override`, `#mas-admission` § When no account passes).
+    /// The reasoned override of an opening that is never refused: step 4
+    /// when the gate admitted no account (the denied account with the lowest
+    /// load, `five_hour_override` or `weekly_override`), or step 5 when every
+    /// account is at its concurrency bound (`cap_override`); the placement's
+    /// admission outcome says which (`#mas-admission` § When no account
+    /// passes).
     FiveHourOverride,
     /// Step 5: the load fallback, with the key that put the account first.
     LoadFallback(LoadFallbackDecider),
@@ -1018,6 +1021,29 @@ pub fn place_admitted(view: &DecisionView<'_>) -> AdmittedPlacement {
     }
     let eligible: Vec<usize> =
         view.eligible().into_iter().filter(|i| !out.denied.contains(i)).collect();
+    // A new binding of step 5 is bound below its account's concurrency bound
+    // only, as the proxy host's `rank_candidates` binds it (the fail-safe cap
+    // holds at every binding path); a runtime switch moves a live session and
+    // keeps the shipped fallback.
+    let new_binding = view.admission.filter(|_| !view.alternates_only());
+    let (eligible, at_bound): (Vec<usize>, Vec<usize>) =
+        eligible.into_iter().partition(|i| match new_binding {
+            Some(admission) => crate::selection::within_new_binding_bound(
+                &view.candidates[*i],
+                view.weights,
+                admission,
+                view.now,
+            ),
+            None => true,
+        });
+    // A held account is a last resort only while no account that is not held
+    // is merely at its bound, as at the proxy host.
+    let held = |i: &usize| view.limited.get(*i).copied().unwrap_or(false);
+    let eligible: Vec<usize> = if new_binding.is_some() && at_bound.iter().any(|i| !held(i)) {
+        eligible.into_iter().filter(|i| !held(i)).collect()
+    } else {
+        eligible
+    };
     let (rest, rest_tiers) = view.subset(&eligible);
     let flags: Vec<bool> = eligible
         .iter()
@@ -1030,6 +1056,31 @@ pub fn place_admitted(view: &DecisionView<'_>) -> AdmittedPlacement {
             account: eligible[index],
             kind: PlacementKind::LoadFallback(decider),
         });
+    if let Some(admission) = new_binding.filter(|_| out.placement.is_none()) {
+        let (capped, capped_tiers) = view.subset(&at_bound);
+        let capped_flags: Vec<bool> = at_bound
+            .iter()
+            .map(|i| view.limited.get(*i).copied().unwrap_or(false))
+            .collect();
+        match crate::selection::bound_exhausted_outcome(
+            &capped,
+            &capped_flags,
+            &capped_tiers,
+            view.weights,
+            admission,
+            view.now,
+        ) {
+            Some(crate::selection::BoundExhausted::Override { index, admission }) => {
+                out.admission = Some(admission);
+                out.placement = Some(Placement {
+                    account: at_bound[index],
+                    kind: PlacementKind::FiveHourOverride,
+                });
+            }
+            Some(crate::selection::BoundExhausted::Wait(wait)) => out.deferred = Some(wait),
+            None => {}
+        }
+    }
     out
 }
 

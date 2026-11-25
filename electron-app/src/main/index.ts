@@ -35,6 +35,8 @@ import {
   type WebuiConfig,
 } from './config';
 import { registerGlobalShortcuts, unregisterGlobalShortcuts } from './shortcuts';
+import { execFile } from 'node:child_process';
+import { deliverToDashboard, deliveryNotice, type AhRunner } from './tui-delivery';
 import {
   parseAgentHarborUrl,
   getWebuiRoute,
@@ -354,6 +356,22 @@ const APP_NAME = 'Agent Harbor';
 const WINDOW_WIDTH = 1200;
 const WINDOW_HEIGHT = 800;
 
+/**
+ * Where macOS draws the window controls (the traffic lights) over the WebUI
+ * under the `hiddenInset` title bar: the cluster's top-left corner, in px from
+ * the window's top-left. y = 25 centres the 14 px button frames (12 px lights)
+ * on y = 32, the centre of the WebUI top bar's control row (a 10 px edge strip
+ * and a 44 px row); x = 16 puts the lights' centres at 23, 43 and 63, so the
+ * cluster ends at x ~= 70. The WebUI's CSS twin of these numbers is
+ * `--window-controls-inset-start` (80 px) and `--window-controls-center-y`
+ * (32 px) in webui/app/src/app.css (specs/Agent-Harbor-GUI.md § Window
+ * Management); change them together.
+ */
+const TRAFFIC_LIGHT_POSITION = { x: 16, y: 25 } as const;
+
+/** The channel telling the WebUI the window entered or left full screen. */
+const WINDOW_FULL_SCREEN_CHANNEL = 'window:full-screen';
+
 /** Log tags for the `level` of a WebContents `console-message` event. */
 const CONSOLE_MESSAGE_TAGS: Readonly<Record<string, string>> = {
   debug: '[verbose]',
@@ -496,7 +514,13 @@ function createMainWindow(): void {
     x: windowState?.x,
     y: windowState?.y,
     title: APP_NAME,
+    // macOS: no title bar, the traffic lights over the WebUI's top-left corner;
+    // the WebUI reserves that corner and provides the drag area (its
+    // `data-window-controls="macos-inset"` safe area). No `titleBarOverlay`:
+    // the lights' position is fixed here, so the WebUI does not need the
+    // `titlebar-area-*` env() variables. Windows and Linux keep the native frame.
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    ...(process.platform === 'darwin' ? { trafficLightPosition: TRAFFIC_LIGHT_POSITION } : {}),
     // The WebUI's page colour, so no frame is ever painted in another
     // colour between the loading page and the WebUI (DAPP-AREQ2).
     backgroundColor: LOADING_PAGE_BACKGROUND,
@@ -678,6 +702,19 @@ function createMainWindow(): void {
     }
   });
 
+  // In full screen macOS hides the traffic lights, so the WebUI drops its
+  // window-controls safe area (src/lib/window-controls.ts in the WebUI).
+  if (process.platform === 'darwin') {
+    const sendFullScreen = () => {
+      if (mainWindow) {
+        mainWindow.webContents.send(WINDOW_FULL_SCREEN_CHANNEL, mainWindow.isFullScreen());
+      }
+    };
+    mainWindow.on('enter-full-screen', sendFullScreen);
+    mainWindow.on('leave-full-screen', sendFullScreen);
+    mainWindow.webContents.on('did-finish-load', sendFullScreen);
+  }
+
   mainWindow.on('maximize', () => {
     if (mainWindow) {
       saveWindowState(mainWindow);
@@ -804,6 +841,51 @@ function openFeedbackInApp(link: string): void {
 function handleDeepLink(url: string): void {
   console.log(`[main] Handling deep link: ${url}`);
 
+  // A link that asks for the TUI goes to the user's primary dashboard when one
+  // runs (AUL-AREQ2). The parser is first asked as if a dashboard were
+  // available; `ah tui open` then finds out whether one is, and when none is
+  // (or the dashboard cannot show the target) the link opens in the app with a
+  // notice, as below.
+  const asTui = parseAgentHarborUrl(url, { tuiAvailable: true });
+  if (asTui.success && asTui.surface === 'tui') {
+    void deliverToDashboard(asTui.action, runAh).then(delivery => {
+      if (delivery?.kind === 'delivered') {
+        console.log(`[main] Deep link delivered to the dashboard ${delivery.beacon}`);
+        showLinkNotice(deliveryNotice(delivery));
+        return;
+      }
+      if (delivery !== null) {
+        console.log(`[main] Deep link not delivered to a dashboard (${delivery.kind})`);
+        showLinkNotice(deliveryNotice(delivery));
+        openLinkInApp(url, { noticeShown: true });
+        return;
+      }
+      openLinkInApp(url, { noticeShown: false });
+    });
+    return;
+  }
+  openLinkInApp(url, { noticeShown: false });
+}
+
+/** Runs the bundled `ah` with an argument vector, bounded to 10 s. */
+const runAh: AhRunner = args =>
+  new Promise(resolve => {
+    execFile(
+      getAhBinaryPath(),
+      [...args],
+      { timeout: 10_000, windowsHide: true },
+      (error, stdout, stderr) => {
+        const code = error && typeof error.code === 'number' ? error.code : error ? null : 0;
+        resolve({ exitCode: code, stdout: String(stdout), stderr: String(stderr) });
+      },
+    );
+  });
+
+/**
+ * Opens a link in the app's window (the app surface). `noticeShown` is set
+ * when the caller already told the user why a TUI link opened here.
+ */
+function openLinkInApp(url: string, { noticeShown }: { noticeShown: boolean }): void {
   const result = parseAgentHarborUrl(url);
   if (!result.success) {
     // Unknown and malformed links open nothing (Handling-AH-URL-Scheme.md
@@ -833,8 +915,8 @@ function handleDeepLink(url: string): void {
   }
 
   // A link that asked for the TUI opens in the app with a notice (AUL-AREQ2,
-  // fail-soft). The notice is shown, never dropped.
-  if (result.notice) {
+  // fail-soft). The notice is shown, never dropped, and only once.
+  if (result.notice && !noticeShown) {
     console.log(`[main] Deep link opened in ${result.surface} instead: ${result.notice.message}`);
     showLinkNotice(result.notice.message);
   }

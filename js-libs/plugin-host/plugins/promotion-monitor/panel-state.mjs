@@ -21,7 +21,16 @@ import { PHASES, UNCLASSIFIED, byUrgency } from './phases.mjs';
 import { parseRepo } from './github-graphql.mjs';
 
 /**
- * @typedef {{ number: number, state: string, url: string, checks: string | null }} RowPr
+ * @typedef {{
+ *   number: number,
+ *   state: string,
+ *   url: string,
+ *   checks: string | null,
+ *   quietHours?: number | null,
+ * }} RowPr
+ *   `quietHours`: hours since the head's last push (`prQuietHours` in
+ *   `phases.mjs`); null or absent when the facts lack the head commit date (a
+ *   promotion-status snapshot, the 2026-11-04 capture).
  * @typedef {{ name: string, tipAgeHours: number, landed: boolean, pr: RowPr | null }} RowBranch
  * @typedef {{
  *   window: string,
@@ -51,11 +60,20 @@ import { parseRepo } from './github-graphql.mjs';
  *   status: PanelStatus,
  *   rows: Row[],
  *   refreshedAt: string | null,
+ *   nextRefreshAt: string | null,
  *   message: string | null,
  *   hub: HubReachability,
  *   hubName: string | null,
  *   filter: string | null,
+ *   sessionsKnown: boolean,
  * }} PanelState
+ *   `nextRefreshAt` is when the live panel reads again (null when it does not
+ *   poll, as for a snapshot). `sessionsKnown` is false while owning sessions are
+ *   not known (the live panel before its first sessions read succeeds, after a
+ *   failed one, or on a host with no session source), so the renderers show the
+ *   session as unknown ("—") rather than as "no session", and the inbox raises
+ *   no new item that needs the owner (stale-stabilising with no owning session,
+ *   awaiting input) and keeps those it holds.
  */
 
 /** The panel statuses a state can carry. */
@@ -188,10 +206,12 @@ export function toneOf(key) {
  *   rows?: Row[],
  *   status?: PanelStatus,
  *   refreshedAt?: string | null,
+ *   nextRefreshAt?: string | null,
  *   message?: string | null,
  *   hub?: HubReachability,
  *   hubName?: string | null,
  *   filter?: string | null,
+ *   sessionsKnown?: boolean,
  * }} [init]
  * @returns {PanelState}
  */
@@ -204,10 +224,12 @@ export function panelState(init = {}) {
     status,
     rows: byUrgency(init.rows ?? []),
     refreshedAt: init.refreshedAt ?? null,
+    nextRefreshAt: init.nextRefreshAt ?? null,
     message: init.message ?? null,
     hub: init.hub === 'unreachable' ? 'unreachable' : 'reachable',
     hubName: init.hubName ?? null,
     filter: normaliseFilter(init.filter ?? null),
+    sessionsKnown: init.sessionsKnown !== false,
   };
 }
 
@@ -256,16 +278,36 @@ export function phaseCounts(rows) {
 }
 
 /**
- * Attach the owning session to each row (PMON-M3 reads them from the
- * server's session list through a campaign map; until then the map is empty
- * and every row has none).
+ * Attach the owning session to each row. `sessionsByRepo` is keyed by the
+ * repository as the campaign map writes it (`owner/name`); a row whose
+ * repository is a bare name (in `metacraft-labs`, see `parseRepo`) is looked up
+ * under its `owner/name` too. `sessions.mjs` `joinSessions` builds the map.
  *
  * @param {Row[]} rows
- * @param {Map<string, RowSession | null>} sessionsByRepo
+ * @param {ReadonlyMap<string, RowSession | null>} sessionsByRepo
  * @returns {Row[]}
  */
 export function withSessions(rows, sessionsByRepo) {
-  return rows.map(r => ({ ...r, session: sessionsByRepo.get(r.repo) ?? null }));
+  return rows.map(r => ({
+    ...r,
+    session: sessionsByRepo.get(r.repo) ?? sessionsByRepo.get(canonicalRepo(r.repo)) ?? null,
+  }));
+}
+
+/**
+ * A repository spec as `owner/name` (a bare name is in `metacraft-labs`), or
+ * the spec unchanged when it is not one.
+ *
+ * @param {string} spec
+ * @returns {string}
+ */
+export function canonicalRepo(spec) {
+  try {
+    const { owner, name } = parseRepo(spec);
+    return `${owner}/${name}`;
+  } catch {
+    return spec;
+  }
 }
 
 /**

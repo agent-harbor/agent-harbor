@@ -1,0 +1,586 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Regression tests for CTL-AREQ11 (specs/Cargo-Target-Lifetime.md): neither
+# deleting cargo-target script may hold its locks for ever --
+# scripts/sweep-cargo-target-lru.sh its `<root>/.lru-sweep/lock`, and
+# scripts/prune-cargo-target-units.sh its `<target>/.unit-prune/lock` and,
+# while it prunes a profile, that profile's `.cargo-lock`, which every build
+# into the target waits for. Both use scripts/lib/cargo-target-run-bound.sh.
+#
+# On m3 a sweep started on 2026-11-15 held it for six days, so every later
+# sweep logged "another sweep holds ... lock; skipping" while the root grew.
+# Its command substitution of the holder scan (pid 638) sat with no children
+# and no CPU time, holding both ends of a 16 KiB pipe and the lock fd: bash
+# feeds a here-string of up to 64 KiB through a pipe that the same process
+# writes in full before it reads it, and a macOS pipe that the kernel does not
+# grow past 16 KiB blocks that write for ever (the mechanism and the evidence
+# are at ah_split_lines in scripts/lib/cargo-target-holders.sh). The cases:
+#
+#   1. Neither script nor the libraries they source feed a here-string to
+#      anything, and the splitters that replace them parse exactly what
+#      `read` did, on large and awkward input, without globbing.
+#   2. A holder listing far larger than any pipe buffer (hundreds of open
+#      files under one dir) is read whole: the sweep finishes and keeps that
+#      dir. The kernel's pipe sizing cannot be forced from a test, so this
+#      shows the listing path is sound at that size, not that it once hung.
+#   3. The old hang itself, reproduced: a command substitution of the sweep
+#      deadlocks on its own FIFO the way pid 638 did on its pipe
+#      (AH_CARGO_TARGET_LRU_TEST_SELF_DEADLOCK). The lock holder records
+#      itself; a sweep meanwhile skips and names it; --max-run-seconds stops
+#      the stuck run and everything it started at its bound (HANG_BOUND, 90 s:
+#      on m3 at load 50 a second sweep took 26 s to start, and it must start
+#      while the first still hangs); the lock is free afterwards.
+#   4. A lock held past its holder's bound is reported loudly (exit 75) and
+#      never broken: by a live holder, and by a process that inherited the
+#      lock from a holder that has exited. Within the bound it is an ordinary
+#      skip.
+#   5. The unit pruner, hung the same way while holding a profile's
+#      .cargo-lock (AH_CARGO_TARGET_UNITS_TEST_SELF_DEADLOCK), is stopped at
+#      its bound, and both its run lock and the .cargo-lock are free
+#      afterwards; a run meanwhile skips naming the holder; a run lock held
+#      past its bound is reported as stale.
+#
+# STUB, justified: cases 4 and 5c's "holder" is a python process that takes the flock
+# and a lock-holder record the test writes, with an acquisition time in the
+# past. A real sweep would have to hang for the bound (2 h by default) to get
+# there; what is under test is how a later sweep reads the record and the
+# lock, which is exactly what the stub presents. Everything else is the real
+# script against a throwaway root under $TMPDIR, never the real
+# ~/.cache/ah/cargo-target (the sweep refuses one under its test hooks).
+#
+# Runs on Linux and macOS, inside the dev shell (GNU coreutils, flock(1),
+# timeout(1), lsof on macOS, python3).
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+sweeper="$repo_root/scripts/sweep-cargo-target-lru.sh"
+pruner="$repo_root/scripts/prune-cargo-target-units.sh"
+
+log_dir="${AH_TEST_LOG_DIR:-$repo_root/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$log_dir/cargo-target-run-bound-$$-$(date +%Y%m%d%H%M%S).log"
+: >"$log_file"
+
+failures=0
+case_count=0
+log() { printf '%s\n' "$*" >>"$log_file"; }
+
+check() {
+  local name="$1" ok="$2" detail="$3"
+  case_count=$((case_count + 1))
+  if [[ "$ok" == "yes" ]]; then
+    log "PASS $name"
+  else
+    log "FAIL $name: $detail"
+    failures=$((failures + 1))
+  fi
+}
+
+finish() {
+  if ((failures == 0)); then
+    echo "cargo-target-run-bound-test: ${case_count} case(s) passed"
+    exit 0
+  fi
+  echo "cargo-target-run-bound-test: ${failures} of ${case_count} case(s) FAILED" >&2
+  echo "  full output: $log_file ($(wc -c <"$log_file" | tr -d ' ') bytes)" >&2
+  grep '^FAIL ' "$log_file" >&2
+  exit 1
+}
+
+missing=""
+for tool in flock timeout python3 mkfifo; do
+  command -v "$tool" >/dev/null 2>&1 || missing+=" $tool"
+done
+[[ "$(uname -s)" == Darwin ]] && ! command -v lsof >/dev/null 2>&1 && missing+=" lsof"
+if [[ -n "$missing" ]]; then
+  check "the_tools_this_test_needs_are_on_path" no "missing:$missing; run it from the dev shell (just test-sweep-cargo-target)"
+  finish
+fi
+
+# shellcheck source=scripts/lib/cargo-target-holders.sh
+. "$repo_root/scripts/lib/cargo-target-holders.sh"
+# shellcheck source=scripts/lib/test-started-processes.sh
+. "$repo_root/scripts/lib/test-started-processes.sh"
+
+workdir="$(mktemp -d "${TMPDIR:-/tmp}/cargo-target-run-bound-test.XXXXXX")" || {
+  echo "cargo-target-run-bound-test: could not create a work directory" >&2
+  exit 1
+}
+# The fixture root must be named `cargo-target`: the sweep refuses any other.
+root="$workdir/cargo-target"
+lock="$root/.lru-sweep/lock"
+record="$root/.lru-sweep/lock-holder"
+ah_started_mark_run
+trap 'ah_started_stop_all; rm -rf -- "${workdir:?}"' EXIT
+
+# ── Fixture helpers (as in tests/sweep-cargo-target-lru-test) ─────────────
+make_dir() {
+  local d="$root/$1"
+  mkdir -p "$d/debug/deps" "$d/debug/.fingerprint"
+  : >"$d/debug/.cargo-lock"
+  head -c 65536 /dev/urandom >"$d/debug/deps/libblob.rlib"
+}
+# Every path Cargo writes on a build, $2 hours old.
+age_dir() {
+  local stamp=$(($(date +%s) - $2 * 3600))
+  find "$root/$1" -maxdepth 2 -exec touch -h -d "@$stamp" {} +
+}
+new_root() {
+  ah_started_stop_all
+  rm -rf -- "${root:?}"
+  mkdir -p "$root/.lru-sweep"
+  : >>"$lock"
+}
+exists() { [[ -d "$root/$1" ]]; }
+# The lock file $1 (default: the sweep's) is free.
+lock_is_free() { flock -n -x "${1:-$lock}" true 2>/dev/null; }
+wait_for() {
+  local tries=$(($1 * 10))
+  while ((tries-- > 0)); do
+    if eval "$2"; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+# Below the floor with no idle gate, so only "held" and "current" keep a dir.
+EVICT_ALL=(--cap=0 --free-floor-gb=100 --assume-free-gb=10 --min-idle-hours-below-floor=0)
+# The --max-run-seconds of a run made to hang (see the header), and the bound
+# its lock record states: that plus the 30 s kill grace and 60 s of slack.
+HANG_BOUND=90
+HANG_RECORD_BOUND=$((HANG_BOUND + 90))
+
+# ── Case 1a: no here-string feeds anything ────────────────────────────────
+# A `<<<` outside a comment, in either script or the libraries they share.
+ok=yes
+detail=""
+for f in "$sweeper" "$pruner" "$repo_root/scripts/lib/cargo-target-holders.sh" \
+  "$repo_root/scripts/lib/cargo-target-run-bound.sh"; do
+  hits="$(grep -n '<<<' "$f" | grep -v -E '^[0-9]+:[[:space:]]*#')" || true
+  if [[ -n "$hits" ]]; then
+    ok=no
+    detail+="; ${f#"$repo_root/"}: $hits"
+  fi
+done
+check "no_here_string_in_the_sweep_the_pruner_or_their_libraries" "$ok" "${detail#; }"
+
+# ── Case 1b: the splitters parse what `read` did ──────────────────────────
+ok=yes
+detail=""
+big=""
+for ((i = 0; i < 4000; i++)); do big+="$i"$'\t'"how $i"$'\t'"/a path/with  spaces/and*glob?[x]/$i"$'\n'; done
+# Larger than any pipe buffer: 64 KiB is macOS's largest.
+((${#big} > 200000)) || {
+  ok=no
+  detail+="; the fixture is only ${#big} bytes"
+}
+lines=()
+ah_split_lines lines $'\n\n'"$big"$'\n\n'
+((${#lines[@]} == 4000)) || {
+  ok=no
+  detail+="; ah_split_lines gave ${#lines[@]} lines, not 4000"
+}
+ah_split_record "${lines[1234]}"
+[[ "$_rec_a" == 1234 && "$_rec_b" == "how 1234" && "$_rec_c" == "/a path/with  spaces/and*glob?[x]/1234" ]] || {
+  ok=no
+  detail+="; ah_split_record: [$_rec_a] [$_rec_b] [$_rec_c]"
+}
+ah_split_record $'ALL\tthe reason'
+[[ "$_rec_a" == ALL && "$_rec_b" == "the reason" && -z "$_rec_c" ]] || {
+  ok=no
+  detail+="; a two-field record: [$_rec_a] [$_rec_b] [$_rec_c]"
+}
+ah_split_record $'1\tpath\twith\ttabs'
+[[ "$_rec_c" == $'with\ttabs' ]] || {
+  ok=no
+  detail+="; the last field lost its tabs: [$_rec_c]"
+}
+# Globbing stays as it was: on here, and off when the caller had it off.
+touch "$workdir/glob-a" "$workdir/glob-b"
+words=()
+ah_split_words words "  R  1 2 3   4 5 0x00200000 $workdir/glob-* "
+[[ "${words[0]}" == R && "${words[6]}" == 0x00200000 && "${words[7]}" == "$workdir/glob-*" && ${#words[@]} == 8 ]] || {
+  ok=no
+  detail+="; ah_split_words: ${words[*]}"
+}
+globbed=("$workdir"/glob-*)
+((${#globbed[@]} == 2)) || {
+  ok=no
+  detail+="; globbing was left off"
+}
+set -f
+ah_split_lines lines "x"
+[[ $- == *f* ]] || {
+  ok=no
+  detail+="; globbing was turned back on for a caller that had it off"
+}
+set +f
+check "the_splitters_parse_large_and_awkward_input_like_read" "$ok" "${detail#; }"
+
+# ── Case 2: a holder listing larger than any pipe buffer is read whole ────
+# Hundreds of open files with long names under one dir: the holder listing
+# (an lsof listing on macOS, /proc fds on Linux) runs to well over 64 KiB.
+new_root
+make_dir held-many
+make_dir unheld
+long="$(printf 'f%.0s' {1..200})"
+mkdir -p "$root/held-many/debug/many"
+for ((i = 0; i < 400; i++)); do : >"$root/held-many/debug/many/$long-$i"; done
+(cd / && exec python3 -c '
+import os, resource, sys, time
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+want = 600 if hard == resource.RLIM_INFINITY else min(600, hard)
+if soft < want:
+    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+d = sys.argv[1]
+files = [open(os.path.join(d, n)) for n in sorted(os.listdir(d))]
+open(sys.argv[2], "w").write(str(len(files)))
+time.sleep(300)' "$root/held-many/debug/many" "$workdir/many-ready") &
+ah_started_record "$!"
+# shellcheck disable=SC2016 # evaluated later by wait_for
+wait_for 30 '[[ -s "$workdir/many-ready" ]]' || log "the many-files holder never became ready"
+for id in held-many unheld; do age_dir "$id" 200; done
+started=$SECONDS
+# The process probe only: it is what reads the big listing, and the flock
+# and checkout probes would only add lsof passes on a busy macOS host.
+AH_CARGO_TARGET_LRU_PROBES=proc timeout 300 "$sweeper" --root="$root" "${EVICT_ALL[@]}" \
+  --max-run-seconds=240 >"$workdir/out" 2>&1
+status=$?
+elapsed=$((SECONDS - started))
+log "--- case 2 exit=$status in ${elapsed}s, holder opened $(cat "$workdir/many-ready" 2>/dev/null) files"
+log "$(cat "$workdir/out")"
+ok=yes
+detail=""
+((status == 0)) || {
+  ok=no
+  detail+="; exit $status, not 0"
+}
+exists held-many || {
+  ok=no
+  detail+="; the dir with hundreds of open files was evicted"
+}
+! exists unheld || {
+  ok=no
+  detail+="; the unheld dir was not evicted"
+}
+grep -q 'keep   held-many .* held: pid ' "$workdir/out" || {
+  ok=no
+  detail+="; the keep does not name the holder"
+}
+lock_is_free || {
+  ok=no
+  detail+="; the lock is still held after the run"
+}
+check "a_holder_listing_larger_than_a_pipe_buffer_is_read_whole" "$ok" "${detail#; }"
+ah_started_stop_all
+
+# ── Case 3: a sweep that hangs is stopped, and the lock released ──────────
+new_root
+make_dir victim
+age_dir victim 200
+started=$SECONDS
+AH_CARGO_TARGET_LRU_TEST_SELF_DEADLOCK=1 "$sweeper" --root="$root" "${EVICT_ALL[@]}" \
+  --max-run-seconds="$HANG_BOUND" >"$workdir/hung.out" 2>&1 &
+hung_pid=$!
+ah_started_record "$hung_pid"
+ok=yes
+detail=""
+# shellcheck disable=SC2016 # evaluated later by wait_for
+if wait_for 25 '[[ -e "$root/.lru-sweep/test-self-deadlock.fifo" && -s "$record" ]]'; then
+  rec="$(cat "$record")"
+  log "--- case 3 record: ${rec//$'\n'/ }"
+  holder_pid="$(sed -n 's/^pid=//p' "$record")"
+  [[ "$rec" == *"start=$(ah_process_start_identity "$holder_pid")"* && "$rec" == *acquired=* && "$rec" == *"bound=$HANG_RECORD_BOUND"* ]] || {
+    ok=no
+    detail+="; the record lacks the holder's start identity, acquisition time or bound ($HANG_BOUND + 30 + 60 s): ${rec//$'\n'/ }"
+  }
+  lock_is_free && {
+    ok=no
+    detail+="; the hung sweep does not hold the lock"
+  }
+  # Another sweep meanwhile: an ordinary skip that names the holder.
+  "$sweeper" --root="$root" "${EVICT_ALL[@]}" --max-run-seconds=600 >"$workdir/second.out" 2>&1
+  second=$?
+  log "--- case 3 second sweep exit=$second"
+  log "$(cat "$workdir/second.out")"
+  if ((second != 0)) || ! grep -q "another sweep holds .*(pid $holder_pid, for [0-9]*s); skipping" "$workdir/second.out"; then
+    ok=no
+    detail+="; a sweep during the hang did not skip naming the holder (exit $second): $(tr '\n' ' ' <"$workdir/second.out")"
+  fi
+else
+  ok=no
+  detail+="; the hung sweep never took the lock and reached the hook"
+fi
+# shellcheck disable=SC2016 # evaluated later by wait_for
+wait_for $((HANG_BOUND + 60)) '! kill -0 "$hung_pid" 2>/dev/null' || {
+  ok=no
+  detail+="; the hung sweep was still running after $((HANG_BOUND + 60)) s"
+}
+wait "$hung_pid"
+status=$?
+elapsed=$((SECONDS - started))
+log "--- case 3 exit=$status in ${elapsed}s"
+log "$(cat "$workdir/hung.out")"
+((status == 124)) || {
+  ok=no
+  detail+="; exit $status, not 124"
+}
+((elapsed < HANG_BOUND + 45)) || {
+  ok=no
+  detail+="; it took ${elapsed}s to stop a run bounded at ${HANG_BOUND} s"
+}
+if ! grep -q "exceeded its bound of ${HANG_BOUND}s" "$workdir/hung.out" || ! grep -q "$lock released" "$workdir/hung.out"; then
+  ok=no
+  detail+="; the cut-off and the release were not reported: $(tr '\n' ' ' <"$workdir/hung.out")"
+fi
+lock_is_free || {
+  ok=no
+  detail+="; the lock is still held"
+}
+if command -v lsof >/dev/null 2>&1; then
+  left="$(lsof -t -- "$lock" "$root/.lru-sweep/test-self-deadlock.fifo" 2>/dev/null | tr '\n' ' ')"
+  [[ -z "$left" ]] || {
+    ok=no
+    detail+="; still open by pid(s) $left: the deadlocked subshell survived"
+  }
+fi
+exists victim || {
+  ok=no
+  detail+="; the hung run evicted something"
+}
+check "a_hung_sweep_is_stopped_within_its_bound_and_releases_the_lock" "$ok" "${detail#; }"
+# The next run is not blocked by what the hung one left.
+"$sweeper" --root="$root" "${EVICT_ALL[@]}" --max-run-seconds=120 >"$workdir/after.out" 2>&1
+status=$?
+log "--- case 3 next run exit=$status"
+log "$(cat "$workdir/after.out")"
+ok=yes
+detail=""
+if ((status != 0)) || exists victim; then
+  ok=no
+  detail="the run after a hung one did not sweep (exit $status): $(tr '\n' ' ' <"$workdir/after.out")"
+fi
+check "the_run_after_a_stopped_one_sweeps" "$ok" "$detail"
+
+# ── Case 4: a lock held past its bound is reported, never broken ──────────
+# The stub holder (see the header): a python process holding the flock, and
+# a record of it.
+# Hold the lock file $1 (default: the sweep's) from a python process: $holder.
+start_lock_holder() {
+  holder_lock="${1:-$lock}"
+  (cd / && exec python3 -c 'import fcntl, sys, time
+f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(300)' "$holder_lock") &
+  holder=$!
+  ah_started_record "$holder"
+  # shellcheck disable=SC2016 # evaluated later by wait_for
+  wait_for 10 '! lock_is_free "$holder_lock"' || log "the stub lock holder never took $holder_lock"
+}
+# Write a holder record: PID START ACQUIRED BOUND [RECORD FILE].
+write_record() {
+  printf 'pid=%s\nstart=%s\nacquired=%s\nbound=%s\n' "$1" "$2" "$3" "$4" >"${5:-$record}"
+}
+
+new_root
+make_dir victim
+age_dir victim 200
+start_lock_holder
+now=$(date +%s)
+
+# 4a. A live holder within its bound: an ordinary skip.
+write_record "$holder" "$(ah_process_start_identity "$holder")" "$((now - 30))" 7290
+"$sweeper" --root="$root" "${EVICT_ALL[@]}" >"$workdir/out" 2>&1
+status=$?
+log "--- case 4a exit=$status"
+log "$(cat "$workdir/out")"
+ok=yes
+if ((status != 0)) || ! grep -q "another sweep holds .*(pid $holder, for " "$workdir/out" || grep -q STALE "$workdir/out"; then
+  ok=no
+fi
+check "a_lock_within_its_bound_is_an_ordinary_skip" "$ok" "exit $status: $(tr '\n' ' ' <"$workdir/out")"
+
+# 4b. A live holder past its bound: loud, exit 75, the holder left alone.
+write_record "$holder" "$(ah_process_start_identity "$holder")" "$((now - 100000))" 7290
+"$sweeper" --root="$root" "${EVICT_ALL[@]}" >"$workdir/out" 2>&1
+status=$?
+log "--- case 4b exit=$status"
+log "$(cat "$workdir/out")"
+ok=yes
+detail=""
+((status == 75)) || {
+  ok=no
+  detail+="; exit $status, not 75"
+}
+if ! grep -q "STALE LOCK: $lock has been held since .*(100[0-9]*s, past the holder's 7290s bound)" "$workdir/out" ||
+  ! grep -q "The holder, pid $holder .* is still running: it is probably hung" "$workdir/out" ||
+  ! grep -q "NOT stopped automatically" "$workdir/out"; then
+  ok=no
+  detail+="; the report does not say the lock is stale, by whom, and that it was left alone"
+fi
+if ! kill -0 "$holder" 2>/dev/null || lock_is_free; then
+  ok=no
+  detail+="; the holder was stopped or the lock broken"
+fi
+exists victim || {
+  ok=no
+  detail+="; it swept while the lock was held"
+}
+check "a_live_holder_past_its_bound_is_reported_and_left_alone" "$ok" "${detail#; }"
+
+# 4c. The recorded holder has exited but the lock is still held -- by a
+# process that inherited it, as pid 638 did from the sweep.
+gone_pid="$(sh -c 'echo $$')"
+write_record "$gone_pid" "Thu Jan  1 00:00:00 1970 UTC" "$((now - 100000))" 7290
+"$sweeper" --root="$root" "${EVICT_ALL[@]}" >"$workdir/out" 2>&1
+status=$?
+log "--- case 4c exit=$status"
+log "$(cat "$workdir/out")"
+ok=yes
+detail=""
+((status == 75)) || {
+  ok=no
+  detail+="; exit $status, not 75"
+}
+grep -q "The recorded holder, pid $gone_pid, has exited, but the lock is still held" "$workdir/out" || {
+  ok=no
+  detail+="; the report does not say the recorded holder is gone and the lock still held"
+}
+if command -v lsof >/dev/null 2>&1; then
+  grep -q "pid(s) .*\b$holder\b" "$workdir/out" || {
+    ok=no
+    detail+="; the report does not name the process holding the lock ($holder)"
+  }
+fi
+kill -0 "$holder" 2>/dev/null || {
+  ok=no
+  detail+="; the process holding the lock was stopped"
+}
+check "a_lock_held_after_its_recorded_holder_exited_is_reported" "$ok" "${detail#; }"
+ah_started_stop_all
+
+# 4d. The holder gone and the lock free: the record is history, the run sweeps.
+lock_is_free || wait_for 5 'lock_is_free'
+"$sweeper" --root="$root" "${EVICT_ALL[@]}" >"$workdir/out" 2>&1
+status=$?
+log "--- case 4d exit=$status"
+log "$(cat "$workdir/out")"
+ok=yes
+if ((status != 0)) || exists victim || [[ -e "$record" ]]; then
+  ok=no
+fi
+check "a_record_left_by_a_holder_that_is_gone_does_not_block" "$ok" "exit $status, victim $(exists victim && echo kept || echo evicted), record $([[ -e "$record" ]] && echo left || echo removed)"
+
+# ── Case 5: the unit pruner, hung holding a profile's .cargo-lock ─────────
+# A target dir with one profile and one unit, over a 1 KiB cap. The hook
+# hangs the pruner right after it has taken the profile's .cargo-lock, in a
+# command substitution that inherits both locks, as pid 638 inherited the
+# sweep's.
+new_root
+target="$root/00000000000000aa"
+mkdir -p "$target/debug/.fingerprint/blob-0123456789abcdef" "$target/debug/deps"
+printf '0123456789abcdef' >"$target/debug/.fingerprint/blob-0123456789abcdef/lib-blob"
+head -c 65536 /dev/urandom >"$target/debug/deps/libblob-0123456789abcdef.rlib"
+unit_lock="$target/.unit-prune/lock"
+unit_record="$target/.unit-prune/lock-holder"
+cargo_lock="$target/debug/.cargo-lock"
+PRUNE_ARGS=("--target=$target" --cap=1K --min-age-minutes=0)
+started=$SECONDS
+AH_CARGO_TARGET_UNITS_TEST_SELF_DEADLOCK=1 "$pruner" "${PRUNE_ARGS[@]}" --max-run-seconds="$HANG_BOUND" \
+  >"$workdir/hung-pruner.out" 2>&1 &
+hung_pid=$!
+ah_started_record "$hung_pid"
+ok=yes
+detail=""
+# shellcheck disable=SC2016 # evaluated later by wait_for
+if wait_for 25 '[[ -e "$target/.unit-prune/test-self-deadlock.fifo" && -s "$unit_record" ]]'; then
+  holder_pid="$(sed -n 's/^pid=//p' "$unit_record")"
+  log "--- case 5 record: $(tr '\n' ' ' <"$unit_record")"
+  grep -qx "bound=$HANG_RECORD_BOUND" "$unit_record" || {
+    ok=no
+    detail+="; the record's bound is not $HANG_BOUND + 30 + 60 s: $(tr '\n' ' ' <"$unit_record")"
+  }
+  if lock_is_free "$cargo_lock" || lock_is_free "$unit_lock"; then
+    ok=no
+    detail+="; the hung pruner does not hold both the .cargo-lock and its run lock"
+  fi
+  "$pruner" "${PRUNE_ARGS[@]}" --max-run-seconds=600 >"$workdir/second.out" 2>&1
+  second=$?
+  log "--- case 5 second run exit=$second"
+  log "$(cat "$workdir/second.out")"
+  if ((second != 0)) || ! grep -q "another run holds .*(pid $holder_pid, for [0-9]*s); skipping" "$workdir/second.out"; then
+    ok=no
+    detail+="; a run during the hang did not skip naming the holder (exit $second): $(tr '\n' ' ' <"$workdir/second.out")"
+  fi
+else
+  ok=no
+  detail+="; the hung pruner never reached the hook holding its locks"
+fi
+# shellcheck disable=SC2016 # evaluated later by wait_for
+wait_for $((HANG_BOUND + 60)) '! kill -0 "$hung_pid" 2>/dev/null' || {
+  ok=no
+  detail+="; the hung pruner was still running after $((HANG_BOUND + 60)) s"
+}
+wait "$hung_pid"
+status=$?
+elapsed=$((SECONDS - started))
+log "--- case 5 exit=$status in ${elapsed}s"
+log "$(cat "$workdir/hung-pruner.out")"
+((status == 124)) || {
+  ok=no
+  detail+="; exit $status, not 124"
+}
+((elapsed < HANG_BOUND + 45)) || {
+  ok=no
+  detail+="; it took ${elapsed}s to stop a run bounded at ${HANG_BOUND} s"
+}
+if ! grep -q "exceeded its bound of ${HANG_BOUND}s" "$workdir/hung-pruner.out" || ! grep -q "$unit_lock released" "$workdir/hung-pruner.out"; then
+  ok=no
+  detail+="; the cut-off and the release were not reported: $(tr '\n' ' ' <"$workdir/hung-pruner.out")"
+fi
+lock_is_free "$cargo_lock" || {
+  ok=no
+  detail+="; the profile's .cargo-lock is still held: every build into the target would wait"
+}
+lock_is_free "$unit_lock" || {
+  ok=no
+  detail+="; the pruner's run lock is still held"
+}
+if command -v lsof >/dev/null 2>&1; then
+  left="$(lsof -t -- "$cargo_lock" "$unit_lock" "$target/.unit-prune/test-self-deadlock.fifo" 2>/dev/null | tr '\n' ' ')"
+  [[ -z "$left" ]] || {
+    ok=no
+    detail+="; still open by pid(s) $left: the deadlocked subshell survived"
+  }
+fi
+check "a_hung_pruner_is_stopped_within_its_bound_and_releases_the_cargo_lock" "$ok" "${detail#; }"
+
+# The run after it prunes, and a run lock held past its bound is stale.
+"$pruner" "${PRUNE_ARGS[@]}" >"$workdir/out" 2>&1
+status=$?
+log "--- case 5b next run exit=$status"
+log "$(cat "$workdir/out")"
+ok=yes
+if ((status != 0)) || ! grep -q "pruned 1 unit(s)" "$workdir/out" || [[ -e "$target/debug/.fingerprint/blob-0123456789abcdef" ]]; then
+  ok=no
+fi
+check "the_prune_after_a_stopped_one_prunes" "$ok" "exit $status: $(tr '\n' ' ' <"$workdir/out")"
+
+start_lock_holder "$unit_lock"
+write_record "$holder" "$(ah_process_start_identity "$holder")" "$(($(date +%s) - 100000))" 3690 "$unit_record"
+"$pruner" "${PRUNE_ARGS[@]}" >"$workdir/out" 2>&1
+status=$?
+log "--- case 5c exit=$status"
+log "$(cat "$workdir/out")"
+ok=yes
+if ((status != 75)) || ! grep -q "prune-cargo-target-units: STALE LOCK: $unit_lock has been held since" "$workdir/out" ||
+  ! kill -0 "$holder" 2>/dev/null; then
+  ok=no
+fi
+check "a_pruner_lock_held_past_its_bound_is_reported_and_left_alone" "$ok" "exit $status: $(tr '\n' ' ' <"$workdir/out")"
+ah_started_stop_all
+
+# ── Final case: nothing this run started is still running (Linux) ─────────
+ah_started_check_no_leftovers
+
+finish

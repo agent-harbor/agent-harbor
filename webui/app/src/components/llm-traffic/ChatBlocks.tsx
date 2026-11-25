@@ -31,7 +31,13 @@ import {
   type ToolLinks,
   type TurnDelta,
 } from '~/viewmodel/llm-traffic-turn';
-import { compactNumber } from '~/viewmodel/llm-traffic-table';
+import { compactNumber, formatCost } from '~/viewmodel/llm-traffic-table';
+import {
+  cachedPrefix,
+  cachedPrefixLabel,
+  rebilledTokens,
+  type CachedPrefix,
+} from '~/viewmodel/llm-traffic-cache';
 import { JsonTree } from './BodyViewer';
 
 /** How an exchange is named in the detail: `#14`, never its raw id. */
@@ -45,11 +51,11 @@ const ROLE_RULE: Record<string, string> = {
   developer: 'border-l-status-warning',
   user: 'border-l-brand',
   assistant: 'border-l-status-success',
-  tool: 'border-l-purple-400',
+  tool: 'border-l-cmd-op',
   response: 'border-l-status-success',
 };
 const ruleOf = (role: string, block: LlmTrafficBlock) =>
-  block.kind === 'tool_result' ? 'border-l-purple-400' : (ROLE_RULE[role] ?? 'border-l-bdr');
+  block.kind === 'tool_result' ? 'border-l-cmd-op' : (ROLE_RULE[role] ?? 'border-l-bdr');
 
 /** About four characters a token. */
 export const estimateTokens = (chars: number) => Math.round(chars / 4);
@@ -61,14 +67,14 @@ function ClampedText(props: { text: string; mono?: boolean }): JSX.Element {
   return (
     <>
       <div
-        class={`${props.mono ? 'font-mono text-[11px]' : 'text-xs'} whitespace-pre-wrap break-words text-primary`}
+        class={`${props.mono ? 'font-mono text-[11px]' : 'max-w-[75ch] text-xs'} whitespace-pre-wrap break-words text-primary`}
       >
         {clamped() ? lines().slice(0, CLAMP_LINES).join('\n') : props.text}
       </div>
       <Show when={clamped()}>
         <button
           type="button"
-          class="mt-0.5 text-[10px] text-brand hover:underline"
+          class="mt-0.5 text-[11px] text-brand hover:underline"
           onClick={() => setAll(true)}
         >
           show all ({lines().length.toLocaleString()} lines)
@@ -104,7 +110,7 @@ export function ChatBlock(props: {
       {target => (
         <button
           type="button"
-          class="ml-auto flex-none text-[10px] text-brand hover:underline"
+          class="ml-auto flex-none text-[11px] text-brand hover:underline"
           data-testid="tool-link"
           onClick={() => props.onOpenExchange?.(target())}
         >
@@ -135,10 +141,10 @@ export function ChatBlock(props: {
       data-role={props.role}
       data-kind={b().kind}
     >
-      <div class="flex items-center gap-2 text-[10px] text-muted">
+      <div class="flex items-center gap-2 text-[11px] text-secondary">
         <span class="font-semibold uppercase tracking-wide">{props.role}</span>
         <Show when={kindLabel()}>
-          <span classList={{ 'text-status-error': !!b().isError }}>{kindLabel()}</span>
+          <span classList={{ 'text-status-error-text': !!b().isError }}>{kindLabel()}</span>
         </Show>
         <Show when={b().kind === 'tool_use'}>
           {link(props.links?.resultIn.get(b().toolId ?? ''), 'result in {id} →')}
@@ -243,7 +249,7 @@ function Messages(props: {
 }
 
 const SectionTitle = (props: { children: JSX.Element }) => (
-  <h3 class="mt-1 mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
+  <h3 class="mt-1 mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
     {props.children}
   </h3>
 );
@@ -262,7 +268,7 @@ function ResponseBlocks(props: {
       <Show when={response()?.error}>
         {error => (
           <div
-            class="border-l-2 border-l-status-error py-0.5 pl-2 text-xs text-status-error"
+            class="border-l-2 border-l-status-error py-0.5 pl-2 text-xs text-status-error-text"
             data-kind="error"
           >
             error · {error()}
@@ -270,7 +276,7 @@ function ResponseBlocks(props: {
               {next => (
                 <button
                   type="button"
-                  class="ml-2 text-[10px] text-brand hover:underline"
+                  class="ml-2 text-[11px] text-brand hover:underline"
                   onClick={() => props.onOpenExchange?.(next())}
                 >
                   retried as {nameOf(next())} →
@@ -304,7 +310,7 @@ function ResponseBlocks(props: {
         </For>
       </Show>
       <Show when={response()?.stopReason}>
-        {stop => <p class="mt-1 text-[10px] text-muted">stop: {stop()}</p>}
+        {stop => <p class="mt-1 text-[11px] text-muted">stop: {stop()}</p>}
       </Show>
     </>
   );
@@ -350,12 +356,26 @@ export function TurnTab(props: {
             data-testid="turn-rewritten"
           >
             <span>
-              Prompt rewritten: {rewriteReason(props.delta)}. The cache could not reuse it.
+              Prompt rewritten: {rewriteReason(props.delta)}. The cache could not reuse it
+              <Show when={rebilledTokens(props.detail.summary)} fallback=".">
+                {tokens => (
+                  <span data-testid="turn-rebilled">
+                    : {compactNumber(tokens())} prompt tokens were billed uncached
+                    {props.detail.summary.costBreakdown
+                      ? ` (${formatCost(
+                          props.detail.summary.costBreakdown.uncachedInput.usd +
+                            props.detail.summary.costBreakdown.cacheWrite.usd,
+                        )})`
+                      : ''}
+                    .
+                  </span>
+                )}
+              </Show>
             </span>
             <Show when={props.onShowDiff}>
               <button
                 type="button"
-                class="ml-auto text-brand hover:underline"
+                class="btn btn-ghost btn-sm ml-auto -my-0.5 text-brand"
                 onClick={() => props.onShowDiff?.()}
               >
                 Show diff
@@ -436,6 +456,31 @@ function Collapsible(props: {
 const messageChars = (message: LlmTrafficMessage) =>
   message.blocks.reduce((n, b) => n + (b.text ?? b.input ?? b.raw ?? '').length, 0);
 
+const CACHED_RAIL: JSX.CSSProperties = {
+  'border-color': 'color-mix(in oklab, var(--brand-primary) 45%, transparent)',
+};
+
+/** `— cached above (12.3k tokens) —`: where the provider's cache stopped matching. */
+function CachedDivider(props: { prefix: CachedPrefix }): JSX.Element {
+  return (
+    <div
+      class="flex items-center gap-2 text-[11px] text-muted"
+      role="separator"
+      aria-label={cachedPrefixLabel(props.prefix)}
+      title={
+        props.prefix.atBreakpoint
+          ? `The provider served the prompt up to this cache_control breakpoint from its cache${props.prefix.written ? `; it wrote ${compactNumber(props.prefix.written)} tokens after it` : ''}.`
+          : `The provider served the leading ${compactNumber(props.prefix.tokens)} prompt tokens from its cache; where they end is estimated from the messages' sizes.`
+      }
+      data-testid="conversation-cached-divider"
+    >
+      <span class="h-px flex-1" style={{ 'background-color': CACHED_RAIL['border-color'] }} />
+      <span>{cachedPrefixLabel(props.prefix)}</span>
+      <span class="h-px flex-1" style={{ 'background-color': CACHED_RAIL['border-color'] }} />
+    </div>
+  );
+}
+
 export function ConversationTab(props: {
   detail: LlmTrafficExchangeDetail;
   links: ToolLinks | undefined;
@@ -446,12 +491,43 @@ export function ConversationTab(props: {
     (conversation()?.messages ?? []).map((message, index) => ({ index, message })),
   );
   const recent = () => Math.min(indexed().length, 4);
-  const groups = createMemo(() => {
-    const earlier = indexed().slice(0, indexed().length - recent());
-    const out: IndexedMessage[][] = [];
-    for (let i = 0; i < earlier.length; i += GROUP) out.push(earlier.slice(i, i + GROUP));
+  // Where the provider's cache stopped matching (LTV-AREQ10): the messages
+  // before it ride a quiet "cached" rail, a divider marks the stop.
+  const prefix = createMemo(() => cachedPrefix(props.detail));
+  /**
+   * The messages in chunks: the earlier ones in collapsed groups, the last
+   * few open; no chunk straddles the cached prefix's end.
+   */
+  const chunks = createMemo(() => {
+    const all = indexed();
+    const stop = prefix()?.messages ?? -1;
+    const open = all.length - recent();
+    const out: { messages: IndexedMessage[]; collapsed: boolean; cached: boolean }[] = [];
+    let current: IndexedMessage[] = [];
+    const flush = (collapsed: boolean) => {
+      if (current.length)
+        out.push({ messages: current, collapsed, cached: current[0]!.index < stop });
+      current = [];
+    };
+    for (const item of all) {
+      const collapsed = item.index < open;
+      if (
+        current.length &&
+        (item.index === stop || item.index === open || (collapsed && current.length >= GROUP))
+      )
+        flush(current[0]!.index < open);
+      current.push(item);
+    }
+    flush((current[0]?.index ?? 0) < open);
     return out;
   });
+  /** The divider goes before this chunk (`chunks().length`: after the last). */
+  const dividerAt = () => {
+    const stop = prefix()?.messages;
+    if (stop === undefined) return -1;
+    const at = chunks().findIndex(chunk => chunk.messages[0]!.index >= stop);
+    return at < 0 ? chunks().length : at;
+  };
   const systemText = () => (conversation()?.system ?? []).map(b => b.text ?? '').join('\n\n');
   return (
     <div class="flex flex-col gap-1.5 p-2" data-testid="conversation-tab">
@@ -462,7 +538,7 @@ export function ConversationTab(props: {
         {c => (
           <>
             <Show when={c().parseError}>
-              <p class="text-xs text-status-warning">
+              <p class="text-xs text-status-warning-text">
                 Request not parsed: {c().parseError} (see the Request tab)
               </p>
             </Show>
@@ -487,27 +563,48 @@ export function ConversationTab(props: {
                 </For>
               </Collapsible>
             </Show>
-            <For each={groups()}>
-              {group => (
-                <Collapsible
-                  testId="conversation-earlier"
-                  title={`${group.length} earlier message${group.length === 1 ? '' : 's'} (#${group[0]!.index + 1}–${group[group.length - 1]!.index + 1}), ~${compactNumber(estimateTokens(group.reduce((n, m) => n + messageChars(m.message), 0)))} tokens`}
-                >
-                  <Messages
-                    messages={group}
-                    links={props.links}
-                    onOpenExchange={props.onOpenExchange}
-                    pair
-                  />
-                </Collapsible>
+            <For each={chunks()}>
+              {(chunk, index) => (
+                <>
+                  <Show when={index() === dividerAt()}>
+                    <CachedDivider prefix={prefix()!} />
+                  </Show>
+                  <div
+                    class="flex flex-col gap-1.5"
+                    classList={{ 'border-l-2 pl-1.5': chunk.cached }}
+                    style={chunk.cached ? CACHED_RAIL : {}}
+                    data-cached={chunk.cached ? 'true' : undefined}
+                  >
+                    <Show
+                      when={chunk.collapsed}
+                      fallback={
+                        <Messages
+                          messages={chunk.messages}
+                          links={props.links}
+                          onOpenExchange={props.onOpenExchange}
+                          pair
+                        />
+                      }
+                    >
+                      <Collapsible
+                        testId="conversation-earlier"
+                        title={`${chunk.messages.length} earlier message${chunk.messages.length === 1 ? '' : 's'} (#${chunk.messages[0]!.index + 1}–${chunk.messages[chunk.messages.length - 1]!.index + 1}), ~${compactNumber(estimateTokens(chunk.messages.reduce((n, m) => n + messageChars(m.message), 0)))} tokens`}
+                      >
+                        <Messages
+                          messages={chunk.messages}
+                          links={props.links}
+                          onOpenExchange={props.onOpenExchange}
+                          pair
+                        />
+                      </Collapsible>
+                    </Show>
+                  </div>
+                </>
               )}
             </For>
-            <Messages
-              messages={indexed().slice(indexed().length - recent())}
-              links={props.links}
-              onOpenExchange={props.onOpenExchange}
-              pair
-            />
+            <Show when={dividerAt() === chunks().length}>
+              <CachedDivider prefix={prefix()!} />
+            </Show>
           </>
         )}
       </Show>

@@ -1141,10 +1141,13 @@ impl OrgContextAuthority2 {
 // (`milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org`, M1-M5).
 // [`CircuitBreakerPolicy`] is the thin, consumer-facing view of the two
 // ceilings a workspace template configures, and [`CircuitBreakerPolicy::evaluate`]
-// is a pure function of a caller-supplied spent-so-far amount: the caller (the
-// ledger, once it lands) owns where that number comes from. When Spend M1
-// lands, its effective daily/monthly org ceiling should populate this policy
-// rather than introduce a second ceiling type; the state names here
+// is a pure function of a caller-supplied spent-so-far amount: the caller owns
+// where that number comes from. Spend M6 supplies it from the ledger's
+// organization windows at the dispatch gate
+// (`crates/ah-rest-server/src/workspace_breaker.rs`) and keeps this policy's
+// ceilings apart from that plan's `[spend]` caps (work must fit both;
+// `specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker",
+// pending review). The state names here
 // (`unlimited` / `armed` / `tripped`) are the Org-Chart vocabulary and map onto
 // that plan's `ok` / `warning` / `tripped` status (`armed` = `ok` or `warning`).
 
@@ -1214,10 +1217,32 @@ pub struct SpentSoFar {
 }
 
 impl SpentSoFar {
+    /// The amounts the spend ledger keeps, integer microdollars
+    /// (`specs/Spend-Circuit-Breakers.md` §"Precision and Accounting Rules"),
+    /// as the USD this policy evaluates: the nearest `f64` to the exact
+    /// amount (most USD amounts, such as 0.1, have no exact `f64`). Below
+    /// 2^53 microdollars (about nine billion dollars) the integer converts
+    /// exactly and the division is correctly rounded, so a total equal to a
+    /// ceiling written with at most six decimals converts to exactly that
+    /// ceiling's `f64`, and the order of two totals is kept (equal totals stay
+    /// equal; distinct totals stay distinct below about eight billion
+    /// dollars).
+    pub fn from_microdollars(daily: u64, monthly: u64) -> SpentSoFar {
+        SpentSoFar {
+            daily_usd: usd_of_microdollars(daily),
+            monthly_usd: usd_of_microdollars(monthly),
+        }
+    }
+
     /// Whether both amounts are finite and non-negative.
     fn is_valid(&self) -> bool {
         [self.daily_usd, self.monthly_usd].iter().all(|v| v.is_finite() && *v >= 0.0)
     }
+}
+
+/// Microdollars as USD (one dollar is 1,000,000 microdollars).
+pub fn usd_of_microdollars(microdollars: u64) -> f64 {
+    microdollars as f64 / 1_000_000.0
 }
 
 /// One window's reading against its ceiling.
@@ -1338,6 +1363,30 @@ impl Default for CircuitBreakerPolicy {
 }
 
 impl CircuitBreakerPolicy {
+    /// This policy with each configured ceiling raised by the USD a
+    /// `spend.approve` holder approved for that window
+    /// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit
+    /// Breaker"): the ceiling in force is the configured one plus the
+    /// window's top-ups. A window without a ceiling stays without one, so a
+    /// top-up never turns an `unlimited` window into a capped one. Negative or
+    /// non-finite top-ups are ignored rather than lowering a ceiling.
+    pub fn with_top_ups(&self, daily_usd: f64, monthly_usd: f64) -> CircuitBreakerPolicy {
+        let raise = |ceiling: Option<f64>, top_up: f64| {
+            ceiling.map(|c| {
+                if top_up.is_finite() && top_up > 0.0 {
+                    c + top_up
+                } else {
+                    c
+                }
+            })
+        };
+        CircuitBreakerPolicy {
+            daily_ceiling_usd: raise(self.daily_ceiling_usd, daily_usd),
+            monthly_ceiling_usd: raise(self.monthly_ceiling_usd, monthly_usd),
+            ..self.clone()
+        }
+    }
+
     /// Evaluate the breaker over `spent`. Deterministic and side-effect free.
     ///
     /// A window trips when its spend **reaches** its ceiling (`spent >=
@@ -1475,6 +1524,27 @@ fn usd_option(opts: Option<&serde_json::Value>, key: &str) -> Result<Option<f64>
 }
 
 impl OrgContext {
+    /// The organization context of a merged workspace configuration (JSON),
+    /// with its governance attached: its `org` section through
+    /// [`OrgContext::from_config`] (the solo context when it has none), then
+    /// [`OrgContext::with_governance_from_config`]. The one resolution every
+    /// server-side consumer of a workspace's breaker uses
+    /// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit
+    /// Breaker"). Fail-closed: an `org` section that does not parse is an
+    /// error, never the solo context.
+    pub fn from_workspace_config(
+        config: &serde_json::Value,
+    ) -> Result<OrgContext, OrgContextError> {
+        let org = match config.get("org") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(
+                serde_json::from_value::<ah_config_types::org::OrgConfig>(value.clone())
+                    .map_err(|error| governance_error("org", error.to_string()))?,
+            ),
+        };
+        OrgContext::from_config(org.as_ref())?.with_governance_from_config(config)
+    }
+
     /// Resolve the workspace configuration's governance keys and attach them.
     ///
     /// `config` is the merged workspace configuration as JSON (the shape
@@ -3065,6 +3135,87 @@ roles = ["r1"]
         assert_eq!(
             daily_only.evaluate(spent(9.0, 1e9)).state,
             CircuitBreakerState::Armed
+        );
+    }
+
+    /// Spend M6: the ledger's microdollars, the approved top-ups of a window
+    /// and the one workspace-configuration resolution the server uses.
+    #[test]
+    fn ledger_amounts_top_ups_and_the_workspace_resolution() {
+        // A ledger total equal to the ceiling converts to exactly the
+        // ceiling, so it trips, and one microdollar less does not.
+        let at_ceiling = SpentSoFar::from_microdollars(0, 2_500_000_000);
+        assert_eq!(at_ceiling.monthly_usd, 2500.0);
+        assert_eq!(at_ceiling.daily_usd, 0.0);
+        let policy = CircuitBreakerPolicy {
+            monthly_ceiling_usd: Some(2500.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.evaluate(at_ceiling).state,
+            CircuitBreakerState::Tripped
+        );
+        assert_eq!(
+            policy.evaluate(SpentSoFar::from_microdollars(0, 2_499_999_999)).state,
+            CircuitBreakerState::Armed
+        );
+
+        // A top-up raises the configured ceiling of its window only, and the
+        // raised ceiling is the one in force.
+        let raised = policy.with_top_ups(7.0, 50.0);
+        assert_eq!(raised.monthly_ceiling_usd, Some(2550.0));
+        assert_eq!(
+            raised.daily_ceiling_usd, None,
+            "a top-up never caps an uncapped window"
+        );
+        assert_eq!(
+            raised.evaluate(at_ceiling).state,
+            CircuitBreakerState::Armed
+        );
+        assert_eq!(
+            raised.min_consensus_vendors, policy.min_consensus_vendors,
+            "the rest of the policy is kept"
+        );
+        // Nothing negative or non-finite lowers a ceiling.
+        for bad in [-1.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            assert_eq!(
+                policy.with_top_ups(bad, bad).monthly_ceiling_usd,
+                Some(2500.0),
+                "{bad}"
+            );
+        }
+
+        // The workspace resolution reads the org section and the governance
+        // keys together, exactly as from_config + with_governance_from_config.
+        let config = json!({
+            "org": {
+                "roles": [{ "id": "founder", "grants": ["*"] }],
+                "escalation": { "spend.approve": ["founder"] },
+            },
+            "workspace_template": { "name": "solo" },
+            "extensions": { "solo": { "options": { "monthly_spend_cap_usd": 40 } } },
+        });
+        let ctx = OrgContext::from_workspace_config(&config).expect("resolves");
+        let policy = ctx.circuit_breaker_policy().expect("governance attached");
+        assert_eq!(policy.monthly_ceiling_usd, Some(40.0));
+        assert_eq!(policy.escalation_target_role.as_deref(), Some("founder"));
+        // No org section: the solo context, unlimited.
+        let solo_ws = OrgContext::from_workspace_config(&json!({})).expect("solo");
+        assert_eq!(
+            solo_ws
+                .circuit_breaker_status(SpentSoFar::from_microdollars(u64::MAX / 2, 0))
+                .state,
+            CircuitBreakerState::Unlimited
+        );
+        // Fail-closed: an org section that does not parse is refused.
+        assert!(OrgContext::from_workspace_config(&json!({ "org": { "roles": 7 } })).is_err());
+        // A malformed ceiling is refused too (with_governance_from_config).
+        assert!(
+            OrgContext::from_workspace_config(&json!({
+                "workspace_template": { "name": "solo" },
+                "extensions": { "solo": { "options": { "monthly_spend_cap_usd": -1 } } },
+            }))
+            .is_err()
         );
     }
 

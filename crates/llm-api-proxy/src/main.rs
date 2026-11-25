@@ -2299,6 +2299,9 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         "serve-remote injects credentials from this host's registry"
     );
     let first_public_name = args.public_names.first().cloned();
+    // LRC-AREQ1: the usage feed keeps what the hub has not taken in this
+    // directory while the hub is down, so a restart keeps it too.
+    let usage_backlog_dir = state_dir.clone();
     let server = RemoteProxyServer::bind(RemoteProxyConfig {
         listen_addr: args.listen,
         state_dir,
@@ -2356,9 +2359,17 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         // LRC-AREQ1: the usage record of every request it serves goes to the
         // same server, which forwards it on the session's event stream; the
         // service token needs the `llm-usage:write` scope for them.
-        server.set_usage_sink(llm_api_proxy::remote::UsageForwarder::start(
+        // What the hub does not take waits in a bounded backlog, kept in the
+        // state directory during an outage (REST-Service/API.md, "The
+        // proxy's backlog", "Kept across a restart").
+        server.set_usage_sink(llm_api_proxy::remote::UsageForwarder::start_configured(
             client.clone(),
-            llm_api_proxy::remote::usage_feed::USAGE_QUEUE_CAPACITY,
+            llm_api_proxy::remote::UsageFeedConfig {
+                state_dir: Some(usage_backlog_dir),
+                ..llm_api_proxy::remote::UsageFeedConfig::new(
+                    llm_api_proxy::remote::usage_feed::USAGE_QUEUE_CAPACITY,
+                )
+            },
         ));
         // LRC-AREQ4: the latest request bodies of each capture session stay in
         // this process's memory, and the hub's asks for a session's context
@@ -2407,6 +2418,13 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         ca_sha256 = %metadata.sha256,
         generated = server.generated_ca(),
         "serve-remote listening"
+    );
+    // serve-remote always authenticates its clients (a device token), so it
+    // is never `llm_proxy_exposed`.
+    llm_api_proxy::log_events::log_started(
+        "serve-remote",
+        &addr,
+        server.admin_local_addr().is_some(),
     );
     #[allow(clippy::disallowed_methods)]
     {
@@ -5145,6 +5163,8 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
     let proxy = proxy.with_overload_policy(overload);
     let actual_addr = proxy.local_addr()?;
     tracing::info!("Raw TLS MITM listener on {}", actual_addr);
+    // The MITM forwards the agent's own credentials; it holds no provider key.
+    llm_api_proxy::log_events::log_started("raw-tls-mitm", &actual_addr, false);
     #[allow(clippy::disallowed_methods)]
     {
         println!("[llm-api-proxy] Raw TLS MITM listening on {}", actual_addr);
@@ -5538,6 +5558,11 @@ async fn run_proxy_server(
     // notification socket bound below; the LLM spans parent under it.
     let recorder_turn = llm_api_proxy::otel::RecorderTurn::default();
 
+    // Any provider the proxy can route to with its own key spends that key
+    // for whoever reaches it (`llm_proxy_exposed`), not only the default one.
+    let holds_provider_key =
+        api_key_configured || config.providers.values().any(|provider| provider.api_key.is_some());
+
     // Create the proxy
     tracing::info!("Creating proxy in live mode");
     let proxy = match LlmApiProxy::new(config).await {
@@ -5803,6 +5828,12 @@ async fn run_proxy_server(
         guard.set_exchange_monitors(monitors);
     }
 
+    // `llm_proxy_request_completed` / `llm_proxy_upstream_failed`: each
+    // request is logged once its handler has chosen the client's status.
+    let app = app.layer(axum::middleware::from_fn(
+        llm_api_proxy::request_log::log_request_outcomes,
+    ));
+
     // HD-AREQ5 and HD-AREQ2: observe every exchange — capture it, redacted,
     // for the session's AHR file, and watch for the session going silent.
     let monitors = proxy.read().await.exchange_monitors().clone();
@@ -5859,6 +5890,11 @@ async fn run_proxy_server(
     }
 
     tracing::info!("Server listening on {}:{}", host, actual_port);
+    let bound = SocketAddr::new(bind_host, actual_port);
+    llm_api_proxy::log_events::log_started("proxy", &bound, admin_auth.is_enabled());
+    // The forwarding proxy has no client authentication: an unknown key is
+    // served with the configured provider key.
+    llm_api_proxy::log_events::warn_if_exposed("proxy", &bound, holds_provider_key, false);
 
     // Print port announcement to stdout for programmatic discovery by test harnesses.
     // This is not a log message - it's a machine-readable interface for discovering the
@@ -6154,6 +6190,9 @@ async fn run_test_server(
         request_log_path.as_deref(),
         &notification_event_tx,
     );
+    let app = app.layer(axum::middleware::from_fn(
+        llm_api_proxy::request_log::log_request_outcomes,
+    ));
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
@@ -12959,6 +12998,7 @@ timeline:
                 response_body_bytes: 34,
                 timing: llm_api_proxy::mitm::RequestTiming::default(),
                 usage_headers: Default::default(),
+                local_answer: false,
             })
             .expect("capture receiver must be live");
 

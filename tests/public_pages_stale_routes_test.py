@@ -27,8 +27,15 @@ leads anywhere a reader can follow:
   ``metacraft-labs/metacraft-desktop-packages`` holds no Agent Harbor
   manifest, winget-pkgs has no ``AgentHarbor`` entry, and release.yml publishes
   to neither.
-- ``ghcr.io/blocksense-network/agent-harbor`` -- the image is pushed to
-  ``ghcr.io/agent-harbor/agent-harbor`` (release.yml, ``github.repository_owner``).
+- ``ghcr.io/blocksense-network/agent-harbor`` -- an image Agent Harbor never
+  published under that name.
+- ``ghcr.io/agent-harbor/agent-harbor`` -- the end-user Docker image is
+  discontinued (specs/Packaging.md, "Discontinued: the Docker image"; approved
+  by Zahary Karadjov, 2026-11-21). No release job builds or pushes it, and the
+  tags already pushed get no updates. Linux users install the portable tarball
+  or a native package. The pattern ends at the repository name, so the
+  devcontainer base images (``ghcr.io/agent-harbor/agent-harbor-nixos-
+  devcontainer-base`` and the like) are not taken for it.
 
 A line that names one of them fails the test unless ALLOWED lists it, by file
 and by an exact substring of the line, with the reason. An ALLOWED entry that
@@ -99,7 +106,9 @@ STALE = (
     Stale("a Winget package", re.compile(r"winget\s+install\b.*AgentHarbor", re.IGNORECASE),
           "nothing: Agent Harbor is not in winget-pkgs"),
     Stale("the blocksense-network image", re.compile(r"ghcr\.io/blocksense-network/agent-harbor"),
-          "ghcr.io/agent-harbor/agent-harbor"),
+          "the portable tarball or a native package (https://install.agent-harbor.com)"),
+    Stale("the discontinued Docker image", re.compile(r"ghcr\.io/agent-harbor/agent-harbor(?![\w-])"),
+          "the portable tarball or a native package (https://install.agent-harbor.com)"),
     # install.agent-harbor.com/windows serves the POSIX install script, so
     # `irm ... | iex` fails (issues/2026-11-20-install-agent-harbor-com-windows-
     # serves-the-posix-install-script-so-the-documented-powershell-install-fails.org).
@@ -142,6 +151,17 @@ ALLOWED = (
             "the Nix-built macOS app, for organisation members"),
     Allowed("docs/vm-setup-guide.md", "nix build github:agent-harbor/agent-harbor#ah-followerd",
             "a fleet-testing VM built by organisation members, not a user install"),
+    # IS-M11 (milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org)
+    # added these contributor guides for the PowerShell installer it is
+    # building. They tell release engineers how to host and sign it, and say
+    # that no release is installable through it yet; they offer no user a
+    # route. docs/ is not published.
+    Allowed("docs/contributors/how-to-add-windows-signing-secrets.md",
+            "script** (`irm https://install.agent-harbor.com/windows | iex`): the script",
+            "the IS-M11 signing guide, for release engineers"),
+    Allowed("docs/contributors/how-to-set-up-install-script-hosting.md",
+            "(`irm https://install.agent-harbor.com/windows | iex`).",
+            "the IS-M11 hosting guide, for release engineers"),
 )
 
 
@@ -223,6 +243,7 @@ def case_scanner_catches_every_stale_name() -> None:
         "a Scoop bucket": "scoop install metacraft/agent-harbor",
         "a Winget package": "winget install AgentHarbor.AgentHarbor",
         "the blocksense-network image": "docker pull ghcr.io/blocksense-network/agent-harbor:latest",
+        "the discontinued Docker image": "docker pull ghcr.io/agent-harbor/agent-harbor:latest",
         "the unpublished PowerShell installer": "irm https://install.agent-harbor.com/windows | iex",
     }
     assert set(samples) == {s.name for s in STALE}, "every stale name needs a fixture line"
@@ -232,7 +253,9 @@ def case_scanner_catches_every_stale_name() -> None:
         "brew install agent-harbor/tap/agent-harbor",
         'inputs.nixpkgs.url = "github:agent-harbor/nixpkgs/nixos-26.05-agent-harbor";',
         "git clone https://github.com/agent-harbor/agent-harbor-public.git",
-        "docker pull ghcr.io/agent-harbor/agent-harbor:latest",
+        # The devcontainer base images and the executor image are kept.
+        "FROM ghcr.io/agent-harbor/agent-harbor-nixos-devcontainer-base:latest",
+        "docker pull ghcr.io/agent-harbor/executor:latest",
         "Visit https://get.agent-harbor.com for the website.",
     ]
     with tempfile.TemporaryDirectory() as tmp:

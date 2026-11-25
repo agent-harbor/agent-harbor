@@ -76,6 +76,11 @@ import type {
   CreateWorkspaceRequest,
   CatalogWorkspace,
   WorkspaceOrgChartResponse,
+  WorkspaceIndexSummary,
+  WorkspaceIssueList,
+  WorkspaceIssueDetail,
+  WorkspaceAreqList,
+  WorkspaceAreqDetail,
   WorkspaceTemplateCatalogResponse,
   ConnectorCatalogResponse,
   ExtensionCredentialStatusResponse,
@@ -3668,6 +3673,39 @@ export class ApiClient {
   }
 
   /**
+   * The workspace index's counts (`GET /api/v1/workspaces/{id}/index`,
+   * `specs/Workspace-Index.md`): live issues by status and outstanding AREQs.
+   * `409` when the server does not host the workspace's checkout.
+   *
+   * @param id - Workspace identity (`ws_<ULID>`)
+   */
+  async getWorkspaceIndex(id: string): Promise<WorkspaceIndexSummary> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/index`);
+  }
+
+  /** Every issue file of the workspace's checkout (`GET .../issues`). */
+  async listWorkspaceIssues(id: string): Promise<WorkspaceIssueList> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/issues`);
+  }
+
+  /** One issue with its org source (`GET .../issues/{name}`). */
+  async getWorkspaceIssue(id: string, name: string): Promise<WorkspaceIssueDetail> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/issues/${encodeURIComponent(name)}`);
+  }
+
+  /** Every AREQ card of the workspace's checkout (`GET .../areqs`). */
+  async listWorkspaceAreqs(id: string): Promise<WorkspaceAreqList> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/areqs`);
+  }
+
+  /** One AREQ with its card text and spec section (`GET .../areqs/{areqId}`). */
+  async getWorkspaceAreq(id: string, areqId: string): Promise<WorkspaceAreqDetail> {
+    return this.request(
+      `/workspaces/${encodeURIComponent(id)}/areqs/${encodeURIComponent(areqId)}`,
+    );
+  }
+
+  /**
    * Lists the installed and built-in Workspace Templates
    * (`GET /api/v1/extensions?category=workspace-template`).
    *
@@ -3700,10 +3738,13 @@ export class ApiClient {
 
   /**
    * Reads the state of each credential an Extension declares in the
-   * server's device vault (`GET /api/v1/extensions/{name}/credential-status`):
-   * sealed, missing, ambiguous or unknown, with the OAuth expiry and the
-   * intersected egress hosts. Never carries a secret or token. A multi-tenant
-   * server, or one with no device vault, answers 404.
+   * server's device vault (`GET /api/v1/extensions/{name}/credential-status`),
+   * the session's and then the executor's, each with its `role`: sealed,
+   * missing, ambiguous or unknown, with the OAuth expiry and the intersected
+   * egress hosts. The answer is returned as sent: an older server's entries
+   * carry no `role`, which a reader takes as `session`. Never carries a
+   * secret or token. A multi-tenant server, or one with no device vault,
+   * answers 404.
    *
    * @param name - The Extension name
    * @returns The declared credentials' states

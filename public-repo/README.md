@@ -52,8 +52,8 @@ You can run Agent Harbor fully locally or connect it to an **on-prem execution c
 #### macOS
 
 ```bash
-# Via Homebrew
-brew install agent-harbor/tap/agent-harbor
+# Via Homebrew (the same app as the DMG, with `ah` on PATH)
+brew install --cask agent-harbor/tap/agent-harbor
 ```
 
 #### Nix-enabled OS (macOS, Linux)
@@ -65,19 +65,6 @@ nix profile install github:agent-harbor/agent-harbor
 ```
 
 > **Note:** Make sure you have enabled [flake support](https://wiki.nixos.org/wiki/Flakes#Setup).
-
-#### Docker
-
-```bash
-# Pull the image
-docker pull ghcr.io/agent-harbor/agent-harbor-public:latest
-
-# Run ah --version
-docker run --rm ghcr.io/agent-harbor/agent-harbor-public --version
-
-# Start the WebUI on port 3000
-docker run -d -p 3000:3000 ghcr.io/agent-harbor/agent-harbor-public webui --host 0.0.0.0
-```
 
 ### Launch the TUI Dashboard
 

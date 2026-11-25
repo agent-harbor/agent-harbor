@@ -279,6 +279,20 @@ pub enum CloseDelete {
     Deferred,
 }
 
+/// Whether `pid` is `ancestor` or a descendant of it, by the kernel's parent
+/// links. Without them (Windows, until the interpose daemon there attests
+/// parents: WA3d) only `ancestor` itself qualifies, which fails closed.
+fn pid_is_self_or_descendant(pid: u32, ancestor: u32) -> bool {
+    #[cfg(unix)]
+    {
+        crate::peer_credentials::is_self_or_descendant(pid, ancestor)
+    }
+    #[cfg(not(unix))]
+    {
+        pid == ancestor
+    }
+}
+
 fn get_client_pid_helper(daemon: &Arc<Mutex<AgentHarborFsDaemon>>, client_pid: u32) -> PID {
     let daemon_guard = daemon.lock().unwrap();
     daemon_guard.registered_pid(client_pid).unwrap_or_else(|| PID::new(client_pid))
@@ -969,6 +983,10 @@ pub struct AgentHarborFsDaemon {
     /// run during `drop_branch_with_hook` can evict cached fds in a
     /// single linear pass.
     sessions: HashMap<Vec<u8>, SessionState>,
+    /// Which bound connection created each branch and snapshot: the scope
+    /// a connection from a bound process is confined to
+    /// (`crate::bound_scope`).
+    scope_records: crate::bound_scope::ScopeRecords,
     /// Windows cross-process HANDLE tracking (M3.10).  Keyed by
     /// `(target_pid, target_handle)`; populated by
     /// `Request::AnnounceCrossProcessHandle` and consulted by
@@ -1159,6 +1177,7 @@ impl AgentHarborFsDaemon {
             process_owners: HashMap::new(),
             default_owner: None,
             sessions: HashMap::new(),
+            scope_records: crate::bound_scope::ScopeRecords::default(),
             #[cfg(windows)]
             cross_proc_handles: HashMap::new(),
             #[cfg(windows)]
@@ -1353,6 +1372,7 @@ impl AgentHarborFsDaemon {
             process_owners: HashMap::new(),
             default_owner: owner_override,
             sessions: HashMap::new(),
+            scope_records: crate::bound_scope::ScopeRecords::default(),
             #[cfg(windows)]
             cross_proc_handles: HashMap::new(),
             #[cfg(windows)]
@@ -3361,27 +3381,41 @@ impl AgentHarborFsDaemon {
         Ok(resolved_path.to_string_lossy().to_string())
     }
 
+    /// Snapshot the branch `requested`, or the caller's own branch when the
+    /// request names none: the branch `pid` is bound to, or the default
+    /// branch for an unbound caller.
+    ///
+    /// `bound` is the caller's binding as [`Self::bound_connection_gate`]
+    /// decided it (that gate refuses a bound caller's branch outside its
+    /// scope); a snapshot taken on a bound connection joins its scope.
     pub fn handle_snapshot_create(
         &mut self,
         pid: u32,
         name: Option<String>,
+        requested: Option<BranchId>,
+        bound: Option<BranchId>,
         session_id: &str,
     ) -> Result<ProtoSnapshotInfo, String> {
         let pid = PID::new(pid);
         let name_bytes = name.as_ref().map(|s| s.as_bytes().to_vec());
+        let target = requested.or(bound).unwrap_or(BranchId::DEFAULT);
 
         let snapshot_id = self
             .core
             .lock()
             .unwrap()
-            .snapshot_create(name.as_deref())
+            .snapshot_create_for_branch(target, name.as_deref())
             .map_err(|e| format!("snapshot_create failed: {:?}", e))?;
+        if let Some(root) = bound {
+            self.scope_records.record_snapshot(snapshot_id, root);
+        }
 
         debug!(
             component = COMPONENT,
             session_id = %session_id,
             operation = "snapshot_create",
             pid = pid.as_u32(),
+            branch_id = %target,
             snapshot_id = %snapshot_id,
             "snapshot created"
         );
@@ -3392,10 +3426,19 @@ impl AgentHarborFsDaemon {
         })
     }
 
-    pub fn handle_snapshot_list(&self) -> Result<Vec<ProtoSnapshotInfo>, String> {
+    /// The snapshots the caller may see: all of them for an unbound caller,
+    /// those in its scope for a bound one (`bound`, from
+    /// [`Self::bound_connection_gate`]).
+    pub fn handle_snapshot_list(
+        &self,
+        bound: Option<BranchId>,
+    ) -> Result<Vec<ProtoSnapshotInfo>, String> {
         let snapshots = self.core.lock().unwrap().snapshot_list();
         Ok(snapshots
             .into_iter()
+            .filter(|(id, _)| {
+                bound.is_none_or(|root| self.scope_records.snapshot_in_scope(root, *id))
+            })
             .map(|(id, name)| ProtoSnapshotInfo {
                 id: snapshot_id_to_vec(id),
                 name: name.map(|s| s.into_bytes()),
@@ -3526,16 +3569,187 @@ impl AgentHarborFsDaemon {
         }
     }
 
-    pub fn handle_branch_list(&self) -> Vec<ProtoBranchInfo> {
+    /// The branches the caller may see: all of them for an unbound caller,
+    /// those in its scope for a bound one (`bound`, from
+    /// [`Self::bound_connection_gate`]).
+    pub fn handle_branch_list(&self, bound: Option<BranchId>) -> Vec<ProtoBranchInfo> {
         let branches = self.core.lock().unwrap().branch_list();
         branches
             .into_iter()
+            .filter(|b| bound.is_none_or(|root| self.scope_records.branch_in_scope(root, b.id)))
             .map(|b| ProtoBranchInfo {
                 id: branch_id_to_vec(b.id),
                 name: b.name.map(|s| s.into_bytes()),
                 parent: b.parent.map(snapshot_id_to_vec).unwrap_or_else(|| vec![0u8; 16]),
             })
             .collect()
+    }
+
+    /// `branch.create` on a connection bound to `root`: a branch of
+    /// `snapshot_id` (which the gate found in `root`'s scope) that takes
+    /// `root`'s path policy and workspace prefix, and joins `root`'s scope.
+    ///
+    /// A child cannot carry a policy of its own: a branch made with the
+    /// host's policy would let the session loosen its own confinement by
+    /// binding itself into it.
+    pub fn handle_bound_branch_create(
+        &mut self,
+        root: BranchId,
+        snapshot_id: SnapshotId,
+        name: Option<String>,
+        session_id: &str,
+    ) -> Result<BranchCreateOutcome, String> {
+        let (workspace_prefix, path_policy) = {
+            let core = self.core.lock().unwrap();
+            (
+                core.branch_workspace_prefix(root),
+                core.branch_path_policy(root),
+            )
+        };
+        let outcome = self.handle_branch_create_with_policy(
+            snapshot_id,
+            name,
+            workspace_prefix,
+            path_policy,
+            session_id,
+        )?;
+        let branch_id = parse_branch_id_bytes(&outcome.info.id)?;
+        self.scope_records.record_branch(branch_id, root);
+        Ok(outcome)
+    }
+
+    /// The branch the process `pid` is bound to, which makes its
+    /// connections *bound* (`crate::bound_scope`); `None` when it is not
+    /// bound.
+    pub fn bound_branch_of(&self, pid: u32) -> Option<BranchId> {
+        self.core.lock().unwrap().interpose_bound_branch(pid)
+    }
+
+    /// Whether `request` is a branch or snapshot request that
+    /// [`Self::bound_connection_gate`] must decide. Checked before taking
+    /// any lock, so file operations do not pay for the gate.
+    pub fn is_scoped_control_request(request: &Request) -> bool {
+        matches!(
+            request,
+            Request::SnapshotCreate(_)
+                | Request::SnapshotList(_)
+                | Request::SnapshotExport(_)
+                | Request::SnapshotInfo(_)
+                | Request::BranchCreate(_)
+                | Request::BranchList(_)
+                | Request::BranchBind(_)
+                | Request::BranchUnbind(_)
+        )
+    }
+
+    /// Decide a branch or snapshot request from `client_pid`, whose pid the
+    /// kernel attested (`crate::peer_credentials`).
+    ///
+    /// Returns the caller's binding (`None`: an unbound caller, which this
+    /// gate does not restrict) for the request's handler to act on, or the
+    /// response refusing the request. A bound caller is confined to its
+    /// branch's scope (`crate::bound_scope`):
+    ///
+    /// - `snapshot.create` of a branch outside the scope, and
+    ///   `snapshot.export` or `snapshot.info` of a snapshot outside it, are
+    ///   `outside_branch_scope`;
+    /// - `branch.create` with an empty `from` (a blank branch reads the lower
+    ///   layer: the baseline under interpose) or from a snapshot outside the
+    ///   scope is `outside_branch_scope`; one naming a path policy or a
+    ///   workspace prefix is `branch_policy_inherited`;
+    /// - `branch.bind` to a branch outside the scope, or of a process that is
+    ///   not the caller or its descendant, and every `branch.unbind`, are
+    ///   `bound_connection_rebind`.
+    ///
+    /// An id the daemon does not hold is outside every scope, so the answer
+    /// reveals nothing about other sessions.
+    pub fn bound_connection_gate(
+        &self,
+        client_pid: u32,
+        request: &Request,
+    ) -> Result<Option<BranchId>, Box<Response>> {
+        use crate::bound_scope::{BoundRefusal, REFUSAL_CODE};
+        let Some(root) = self.bound_branch_of(client_pid) else {
+            return Ok(None);
+        };
+        let refuse = |refusal: BoundRefusal| {
+            warn!(
+                component = COMPONENT,
+                client_pid,
+                bound_branch = %root,
+                refusal = %refusal.message(),
+                "refused a request from a bound connection"
+            );
+            Err(Box::new(Response::error(
+                refusal.message(),
+                Some(REFUSAL_CODE),
+            )))
+        };
+        let invalid = |err: String| Err(Box::new(Response::error(err, Some(22))));
+        let snapshot_in_scope = |bytes: &[u8]| match parse_snapshot_id_bytes(bytes) {
+            Ok(id) => Ok(self.scope_records.snapshot_in_scope(root, id)),
+            Err(err) => Err(err),
+        };
+
+        match request {
+            Request::SnapshotCreate((_, req)) => {
+                if let Some(bytes) = &req.branch_id {
+                    match parse_branch_id_bytes(bytes) {
+                        Ok(id) if !self.scope_records.branch_in_scope(root, id) => {
+                            return refuse(BoundRefusal::OutsideScope);
+                        }
+                        Ok(_) => {}
+                        Err(err) => return invalid(err),
+                    }
+                }
+            }
+            Request::SnapshotExport((_, req)) => match snapshot_in_scope(&req.snapshot) {
+                Ok(true) => {}
+                Ok(false) => return refuse(BoundRefusal::OutsideScope),
+                Err(err) => return invalid(err),
+            },
+            Request::SnapshotInfo((_, req)) => match snapshot_in_scope(&req.id) {
+                Ok(true) => {}
+                Ok(false) => return refuse(BoundRefusal::OutsideScope),
+                Err(err) => return invalid(err),
+            },
+            Request::BranchCreate((_, req)) => {
+                if req.path_policy_json.is_some() || req.workspace_prefix.is_some() {
+                    return refuse(BoundRefusal::PolicyInherited);
+                }
+                if req.from.is_empty() {
+                    return refuse(BoundRefusal::OutsideScope);
+                }
+                match snapshot_in_scope(&req.from) {
+                    Ok(true) => {}
+                    Ok(false) => return refuse(BoundRefusal::OutsideScope),
+                    Err(err) => return invalid(err),
+                }
+            }
+            Request::BranchBind((_, req)) => {
+                match parse_branch_id_bytes(&req.branch) {
+                    Ok(id) if !self.scope_records.branch_in_scope(root, id) => {
+                        return refuse(BoundRefusal::Rebind(
+                            "a bound process may bind only to its own branch or below it",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) => return invalid(err),
+                }
+                let target = req.pid.unwrap_or(client_pid);
+                if !pid_is_self_or_descendant(target, client_pid) {
+                    return refuse(BoundRefusal::Rebind(
+                        "a bound process may bind only itself or its descendants",
+                    ));
+                }
+            }
+            Request::BranchUnbind(_) => {
+                return refuse(BoundRefusal::Rebind("a bound process cannot unbind"));
+            }
+            // Lists are filtered by their handlers.
+            _ => {}
+        }
+        Ok(Some(root))
     }
 
     pub fn handle_branch_bind(&mut self, branch_id: BranchId, pid: u32) -> Result<(), String> {
@@ -4109,7 +4323,49 @@ pub fn handle_client_connection_with_options(
         _ => return,
     };
 
-    let client_pid = handshake.process.pid;
+    // Who the client is. On Unix the kernel says so (`SO_PEERCRED`,
+    // `LOCAL_PEERPID`, and the kernel's parent link): the pid decides which
+    // branch the connection is bound to, and the parent decides which
+    // binding a new process inherits, so neither may come from the
+    // handshake, which the client writes (`crate::peer_credentials`). A
+    // connection whose peer the kernel cannot name is refused.
+    //
+    // A remote-mode daemon is reached through an SSH stream-forward, so its
+    // socket peer is the forwarder, not the remote process; there the
+    // handshake's values are all there is (`specs/SSH-Remote-Sessions.md`).
+    // On Windows the handshake pid is kept here; the requests that act on a
+    // process use `GetNamedPipeClientProcessId` themselves (`windows_fd_open`).
+    #[cfg(unix)]
+    let (client_pid, client_ppid) = if options.remote_mode {
+        (handshake.process.pid, handshake.process.ppid)
+    } else {
+        match crate::peer_credentials::peer_process(&stream) {
+            Ok(peer) => {
+                if peer.pid != handshake.process.pid || peer.ppid != handshake.process.ppid {
+                    debug!(
+                        component = COMPONENT,
+                        kernel_pid = peer.pid,
+                        kernel_ppid = peer.ppid,
+                        claimed_pid = handshake.process.pid,
+                        claimed_ppid = handshake.process.ppid,
+                        "the handshake's pid or ppid differs from the kernel's; using the kernel's"
+                    );
+                }
+                (peer.pid, peer.ppid)
+            }
+            Err(err) => {
+                error!(
+                    component = COMPONENT,
+                    error = %err,
+                    claimed_pid = handshake.process.pid,
+                    "refusing a connection whose peer process the kernel does not name"
+                );
+                return;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let (client_pid, client_ppid) = (handshake.process.pid, handshake.process.ppid);
     let session_id = String::from_utf8_lossy(&handshake.session_id).to_string();
 
     info!(
@@ -4154,7 +4410,7 @@ pub fn handle_client_connection_with_options(
         let mut daemon = daemon.lock().unwrap();
         if let Err(err) = daemon.register_process(
             client_pid,
-            handshake.process.ppid,
+            client_ppid,
             handshake.process.uid,
             handshake.process.gid,
         ) {
@@ -4287,6 +4543,27 @@ pub fn handle_client_connection_with_options(
                                 break 'dispatch;
                             }
                         }
+                        // A connection from a process bound to a branch is
+                        // confined to that branch's scope
+                        // (`crate::bound_scope`). The gate decides each
+                        // branch and snapshot request once, and its handler
+                        // acts on the binding the gate checked.
+                        let request_bound =
+                            if AgentHarborFsDaemon::is_scoped_control_request(&request) {
+                                let gate = daemon
+                                    .lock()
+                                    .unwrap()
+                                    .bound_connection_gate(client_pid, &request);
+                                match gate {
+                                    Ok(bound) => bound,
+                                    Err(response) => {
+                                        send_response(&mut stream, &response);
+                                        break 'dispatch;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
                         match request {
                             Request::SnapshotExport((_, export_req)) => {
                                 let snapshot_id =
@@ -4394,9 +4671,25 @@ pub fn handle_client_connection_with_options(
                                     None => None,
                                 };
 
+                                // The branch to snapshot; none means the
+                                // caller's own (the gate checked a bound
+                                // caller's request against its scope).
+                                let requested = match snapshot_req.branch_id.as_deref() {
+                                    None => None,
+                                    Some(bytes) => match parse_branch_id_bytes(bytes) {
+                                        Ok(id) => Some(id),
+                                        Err(err) => {
+                                            let response = Response::error(err, Some(22));
+                                            send_response(&mut stream, &response);
+                                            break 'dispatch;
+                                        }
+                                    },
+                                };
                                 match daemon.lock().unwrap().handle_snapshot_create(
                                     pid.as_u32(),
                                     name,
+                                    requested,
+                                    request_bound,
                                     "unused-session",
                                 ) {
                                     Ok(snapshot_info) => {
@@ -5799,6 +6092,47 @@ pub fn handle_client_connection_with_options(
                                     }
                                 }
                             }
+                            // macOS `renameatx_np(2)` (the shim's `renameatx_np`
+                            // hook; Apple's `rename(2)` man page,
+                            // <https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/rename.2.html>).
+                            // The shim resolves both paths. `RENAME_EXCL` fails
+                            // with EEXIST when the new name exists, checked and
+                            // applied under one core lock; `RENAME_SWAP` and any
+                            // other flag are not supported (ENOTSUP). The rename
+                            // itself is the core's, as for `renameat`, so it
+                            // lands in the branch.
+                            Request::RenameatxNp((_version, req)) => {
+                                const RENAME_SWAP: u32 = 0x0000_0002;
+                                const RENAME_EXCL: u32 = 0x0000_0004;
+                                let pid = get_client_pid_helper(&daemon, client_pid);
+                                let old_path = String::from_utf8_lossy(&req.old_path).to_string();
+                                let new_path = String::from_utf8_lossy(&req.new_path).to_string();
+                                let result = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    if req.flags & !(RENAME_SWAP | RENAME_EXCL) != 0
+                                        || req.flags & RENAME_SWAP != 0
+                                    {
+                                        Err(agentharborfs_core::error::FsError::Unsupported)
+                                    } else if req.flags & RENAME_EXCL != 0
+                                        && core.lstat(&pid, new_path.as_ref()).is_ok()
+                                    {
+                                        Err(agentharborfs_core::error::FsError::AlreadyExists)
+                                    } else {
+                                        core.rename(&pid, old_path.as_ref(), new_path.as_ref())
+                                    }
+                                };
+                                match result {
+                                    Ok(()) => send_response(&mut stream, &Response::renameatx_np()),
+                                    Err(e) => send_response(
+                                        &mut stream,
+                                        &Response::error(
+                                            format!("renameatx_np failed: {}", e),
+                                            Some(fs_error_to_errno(&e)),
+                                        ),
+                                    ),
+                                }
+                            }
                             Request::Link((_version, link_req)) => {
                                 let pid = get_client_pid_helper(&daemon, client_pid);
                                 let old_path =
@@ -6457,7 +6791,7 @@ pub fn handle_client_connection_with_options(
                                 }
                             }
                             Request::SnapshotList(_version) => {
-                                match daemon.lock().unwrap().handle_snapshot_list() {
+                                match daemon.lock().unwrap().handle_snapshot_list(request_bound) {
                                     Ok(snapshots) => {
                                         let response = Response::snapshot_list(snapshots);
                                         send_response(&mut stream, &response);
@@ -6512,7 +6846,22 @@ pub fn handle_client_connection_with_options(
                                         }
                                     });
 
-                                let result = if branch_req.from.is_empty() {
+                                let result = if let Some(root) = request_bound {
+                                    // A bound caller: the gate refused an
+                                    // empty `from`, a snapshot outside its
+                                    // scope and a policy of its own.
+                                    match parse_snapshot_id_bytes(&branch_req.from) {
+                                        Ok(snapshot_id) => {
+                                            daemon.lock().unwrap().handle_bound_branch_create(
+                                                root,
+                                                snapshot_id,
+                                                name,
+                                                "unused-session",
+                                            )
+                                        }
+                                        Err(err) => Err(err),
+                                    }
+                                } else if branch_req.from.is_empty() {
                                     daemon.lock().unwrap().handle_branch_create_blank_with_policy(
                                         name,
                                         path_policy,
@@ -6559,7 +6908,8 @@ pub fn handle_client_connection_with_options(
                                 }
                             }
                             Request::BranchList(_version) => {
-                                let branch_infos = daemon.lock().unwrap().handle_branch_list();
+                                let branch_infos =
+                                    daemon.lock().unwrap().handle_branch_list(request_bound);
                                 let response = Response::branch_list(branch_infos);
                                 send_response(&mut stream, &response);
                             }
@@ -6601,6 +6951,15 @@ pub fn handle_client_connection_with_options(
                                         send_response(&mut stream, &response);
                                     }
                                 }
+                            }
+                            Request::BranchUnbind(_) => {
+                                // The gate refused it for a bound caller.
+                                // Unbinding is not served otherwise either.
+                                let response = Response::error(
+                                    "unsupported request (lib)".to_string(),
+                                    Some(3),
+                                );
+                                send_response(&mut stream, &response);
                             }
                             Request::CloseSession((_version, close_req)) => {
                                 // Stage-A close-session (Milestone 1, 2026-06-01).

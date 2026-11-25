@@ -89,11 +89,77 @@ const REMOTE_REST_HANDOFF_CLEANUP_COMPLETED_KIND: &str = "remote_rest_handoff_cl
 /// for its verdict (`RECONNECT_MAX`, `VERDICT_TIMEOUT` in
 /// `crates/ah-tui/src/recorder_control_link.rs`), so one that is still alive
 /// attaches well within this. The bound keeps the kept stops few, and narrows
-/// to this interval the case where a recorder that never attached is
-/// followed by a resume whose new recorder attaches while the row still
-/// reads `stopped`.
+/// to this interval the stops a recorder that never attached leaves behind.
+/// A resume within it does not receive such a stop: the stop is kept with
+/// its time, and one that a resume recorded its start after is dropped
+/// ([`KeptRecorderStop`]).
 #[cfg(unix)]
 const UNDELIVERED_RECORDER_STOP_TTL: Duration = Duration::from_secs(60);
+
+/// A stop kept for a session's recorder whose control connection was not
+/// attached when the stop was made (`TaskExecutor::send_stop_to_recorder`).
+///
+/// The recorder the stop was meant for cannot be named when the stop is
+/// kept: a recorder mints its own identity
+/// (`ah_core::recorder_control::RecorderControlCapability`), and the daemon
+/// first learns it when the recorder attaches. What ties the stop to its
+/// execution is the session's log instead: every resume records its start
+/// there before the session runs again (the reservation's `resuming`, a
+/// delivery's `session_resumed`, a local fork's attempt-started marker;
+/// `specs/Session-Activity-States.md` § "A stop or a lost execution does not
+/// end a session"), so a resume recorded at or after `made_at_ms` started a
+/// later execution, which the stop was not made for
+/// ([`records_a_resume`]). The row's status alone could not tell: a resume
+/// whose recorder attaches before the resume writes the row finds the row
+/// still `stopped`.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct KeptRecorderStop {
+    /// When the stop was made, for [`UNDELIVERED_RECORDER_STOP_TTL`].
+    made_at: tokio::time::Instant,
+    /// The same moment on the wall clock, in the milliseconds since the Unix
+    /// epoch that the session log's own event timestamps use.
+    made_at_ms: u64,
+}
+
+impl KeptRecorderStop {
+    /// A stop made now.
+    #[cfg(unix)]
+    fn now() -> Self {
+        Self {
+            made_at: tokio::time::Instant::now(),
+            made_at_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+        }
+    }
+}
+
+/// Whether `event` is a resume's record of its start: a `resuming` status
+/// (the reservation), a `session_resumed` event (a delivery), or a local
+/// fork's resume attempt-started marker. Every resume path appends one of
+/// them before the session runs again (`specs/Session-Activity-States.md`
+/// § "A stop or a lost execution does not end a session"; the daemon's
+/// start-up reconciliation reads the same records,
+/// `crate::startup_reconciliation`).
+///
+/// A `running` status is not one: activation appends it after the
+/// reservation, and a recorder appends its own on its first connection,
+/// which may come after a stop made for that very recorder. Nor is a local
+/// fork's attempt-launched marker
+/// ([`crate::session_delivery::RESUME_ATTEMPT_LAUNCHED`]): it closes an
+/// attempt whose start (its reservation's `resuming`, its attempt-started
+/// marker) is already in the log, and is appended only once the launch
+/// returns, so a stop made while that execution was launching precedes it.
+#[cfg(unix)]
+fn records_a_resume(event: &SessionEvent) -> bool {
+    match event {
+        SessionEvent::Status(status) => matches!(status.status, SessionStatus::Resuming),
+        SessionEvent::SessionResumed(_) => true,
+        SessionEvent::Orchestration(marker) => {
+            marker.kind.as_slice() == crate::session_delivery::RESUME_ATTEMPT_STARTED.as_bytes()
+        }
+        _ => false,
+    }
+}
 
 /// Request cooperative retirement and join it.
 ///
@@ -1091,13 +1157,14 @@ fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
 }
 
 /// The sandbox posture a session's task asked for, as launcher flags: the
-/// mode (`--sandbox-mode static`), each `rw-paths` entry (`--mount-rw`) and a
-/// read-only workspace (`--read-only-workspace`).
+/// mode (`--sandbox-mode static`), each `rw-paths` entry (`--mount-rw`), a
+/// read-only workspace (`--read-only-workspace`), each `blacklist-paths` entry
+/// (`--blacklist`) and each `ro-paths` entry (`--mount-ro`).
 ///
 /// `ah agent start` and the direct launchers (`ah claude`, …) accept them;
 /// `ah acp client` does not, so an ACP session gets none, as before (the
-/// server refuses `read-only-workspace` for one at task creation,
-/// `handlers::tasks::validate_sandbox_posture`). Before these were emitted a
+/// server refuses `read-only-workspace`, `blacklist-paths` and `ro-paths` for
+/// one at task creation, `handlers::tasks::validate_sandbox_posture`). Before these were emitted a
 /// task's `mode` and `rw-paths` were stored on the session and never reached
 /// the sandbox, so every launcher session ran in the dynamic posture whatever
 /// the task said (`specs/REST-Service/API.md` documents both keys).
@@ -1119,6 +1186,18 @@ fn sandbox_posture_cli_args(
     }
     if config.read_only_workspace == Some(true) {
         args.push("--read-only-workspace".to_string());
+    }
+    // Before these two were passed, a task's `blacklist-paths` was kept on the
+    // session and never reached the sandbox, so nothing it named was hidden.
+    // The task route has checked them (`handlers::tasks::validate_sandbox_posture`),
+    // and the launcher refuses a launch that could not enforce them.
+    for path in &config.blacklist_paths {
+        args.push("--blacklist".to_string());
+        args.push(path.clone());
+    }
+    for path in &config.ro_paths {
+        args.push("--mount-ro".to_string());
+        args.push(path.clone());
     }
     args
 }
@@ -1837,7 +1916,11 @@ fn rest_provider_credential_transport(
         // stored login (specs/3rd-Party-Agents/AntiGravity.md), and its
         // launcher never read the `--llm-api-key` it was handed.
         | AgentSoftware::AntiGravity => RestProviderCredentialTransport::EnvironmentComplete,
-        AgentSoftware::Cursor
+        // ZCode reads no key variable (its endpoint and key live in
+        // `provider_config.json`, which the adapter writes); its REST launch
+        // contract arrives with the ZCode campaign's M19.
+        AgentSoftware::Zcode
+        | AgentSoftware::Cursor
         | AgentSoftware::Antigravity
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
@@ -2421,14 +2504,16 @@ pub struct TaskExecutor {
     recorder_control_attachments: Arc<Mutex<HashMap<String, RecorderControlAttachment>>>,
     /// Sessions an operator stopped or cancelled while no recorder control
     /// connection was attached ([`Self::send_stop_to_recorder`]), with when
-    /// the stop was made: the stop is delivered to the session's recorder
-    /// when its connection attaches ([`Self::attach_recorder_control`])
-    /// within [`UNDELIVERED_RECORDER_STOP_TTL`]. Written under the
+    /// the stop was made ([`KeptRecorderStop`]): the stop is delivered to the
+    /// session's recorder when its connection attaches
+    /// ([`Self::attach_recorder_control`]) within
+    /// [`UNDELIVERED_RECORDER_STOP_TTL`], unless a resume was recorded since.
+    /// Written under the
     /// `recorder_senders` lock, so a stop and an attach that race cannot both
     /// miss each other. In memory only: a daemon restart forgets these, which
     /// leaves such a stop undelivered (as it was before stops were kept) and
     /// never stops a run nobody asked to stop.
-    undelivered_recorder_stops: Arc<Mutex<HashMap<String, tokio::time::Instant>>>,
+    undelivered_recorder_stops: Arc<Mutex<HashMap<String, KeptRecorderStop>>>,
     /// Whether command tracing is enabled for spawned agents.
     /// When enabled, a CommandTraceBridge is started for each task to capture
     /// command execution events from the shim and forward them to SSE clients.
@@ -4271,19 +4356,21 @@ impl TaskExecutor {
 
     /// Deliver a stop [`Self::send_stop_to_recorder`] kept for `session_id`
     /// to the recorder control connection `sender` that just attached, if the
-    /// row still holds that stop (`stopping`, `stopped` or `cancelled`). A row
-    /// that reads anything else was resumed since, and the connection belongs
-    /// to the new execution, which nobody asked to stop.
+    /// stop is still the execution's that `sender` belongs to: the row still
+    /// holds it (`stopping`, `stopped` or `cancelled`), and no resume has
+    /// recorded its start since the stop was made ([`KeptRecorderStop`]). A
+    /// row that reads anything else, or a resume recorded since, means the
+    /// connection belongs to a new execution, which nobody asked to stop.
     #[cfg(unix)]
     async fn deliver_undelivered_stop(
         &self,
         session_id: &str,
         sender: &mpsc::UnboundedSender<TaskManagerMessage>,
     ) {
-        let Some(made_at) = self.undelivered_recorder_stops.lock().await.remove(session_id) else {
+        let Some(kept) = self.undelivered_recorder_stops.lock().await.remove(session_id) else {
             return;
         };
-        if made_at.elapsed() > UNDELIVERED_RECORDER_STOP_TTL {
+        if kept.made_at.elapsed() > UNDELIVERED_RECORDER_STOP_TTL {
             debug!(%session_id, "a kept stop outlived its bound; it is dropped");
             return;
         }
@@ -4302,13 +4389,42 @@ impl TaskExecutor {
             debug!(%session_id, ?status, "the session was resumed; its kept stop is dropped");
             return;
         }
+        // The row is not enough: a resume whose recorder attaches before the
+        // resume writes the row finds it still `stopped`. Its start is in the
+        // log already (every resume records one before it runs).
+        match self.session_store.get_session_events(session_id).await {
+            Ok(events) => {
+                if events
+                    .iter()
+                    .any(|event| records_a_resume(event) && event.timestamp() >= kept.made_at_ms)
+                {
+                    debug!(
+                        %session_id,
+                        "a resume was recorded after the stop; its kept stop is dropped"
+                    );
+                    return;
+                }
+            }
+            Err(error) => {
+                // Which execution the connection belongs to cannot be told,
+                // so it is not stopped: a stop reaches only the execution it
+                // was made for.
+                warn!(
+                    %session_id,
+                    %error,
+                    "could not read the log of a session with a stop kept for its recorder; the \
+                     stop is dropped"
+                );
+                return;
+            }
+        }
         if sender.send(TaskManagerMessage::Signal(libc::SIGTERM as u32)).is_err() {
             // Closed again already: keep the stop, with its original time,
             // for its next attach.
             self.undelivered_recorder_stops
                 .lock()
                 .await
-                .insert(session_id.to_string(), made_at);
+                .insert(session_id.to_string(), kept);
         }
     }
 
@@ -4319,8 +4435,8 @@ impl TaskExecutor {
     #[cfg(unix)]
     async fn keep_undelivered_stop(&self, session_id: &str) {
         let mut kept = self.undelivered_recorder_stops.lock().await;
-        kept.retain(|_, made_at| made_at.elapsed() <= UNDELIVERED_RECORDER_STOP_TTL);
-        kept.insert(session_id.to_string(), tokio::time::Instant::now());
+        kept.retain(|_, stop| stop.made_at.elapsed() <= UNDELIVERED_RECORDER_STOP_TTL);
+        kept.insert(session_id.to_string(), KeptRecorderStop::now());
     }
 
     async fn transition_session_status(

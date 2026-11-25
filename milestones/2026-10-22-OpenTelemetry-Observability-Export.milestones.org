@@ -1313,10 +1313,8 @@
    The vendor presets' credentials reach every process =ah= launches, the agent
    included, though only the exporting processes need them
    (=issues/2026-11-12-an-agent-inherits-the-operators-telemetry-vendor-keys.org=). A
-   server-launched session's agent is the case that matters: codetracer-pm
-   Threat-Model.md C-AH-12. Recorded by HS-M4 unit U4 (review round 9); delivered by
-   HS-M4 unit U7 (codetracer-pm milestones/Self-Healing-Pipeline.milestones.org), which
-   settles the nested =ah= question with this spec.
+   server-launched session's agent is the case that matters: it is code the server
+   does not trust. This milestone also settles the nested =ah= question with this spec.
 
 *** Deliverables
     - [ ] Decide, in specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle", how a nested =ah= the agent starts exports, if it does, without the agent's environment holding the operator's keys.

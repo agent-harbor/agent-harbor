@@ -37,7 +37,7 @@ export function StartingPointSummary(props: StartingPointSummaryProps): JSX.Elem
         <div
           class={`
             inline-flex max-w-full min-w-0 items-center gap-1.5 rounded border
-            border-cyan-500/25 bg-cyan-500/10 px-2 py-1 text-[11px]
+            border-brand-primary/25 bg-brand-primary/10 px-2 py-1 text-[11px]
             leading-none text-secondary
             ${props.compact ? 'flex-none whitespace-nowrap [&>*:not(:first-child):not([data-keep])]:hidden' : ''}
             ${props.class ?? ''}

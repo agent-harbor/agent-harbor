@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's keys (specs/LLM-Traffic-Visualizer.md LTV-AREQ6),
+ * The LLM view's keys (specs/LLM-Traffic-Visualizer.md LTV-AREQ6),
  * shared with the terminal view's: one table the view's key handler reads and
  * All shortcuts lists, so the two never disagree.
  */
@@ -25,6 +25,7 @@ export type TrafficKeyAction =
   | 'gui'
   | 'tui'
   | 'copy'
+  | 'row-menu'
   | 'maximize';
 
 export interface TrafficKey {
@@ -64,13 +65,21 @@ export const TRAFFIC_KEYS: readonly TrafficKey[] = [
   { keys: ['g'], label: 'g', action: 'gui', help: 'This moment in the GUI' },
   { keys: ['T'], label: 'T', action: 'tui', help: 'This moment in the TUI' },
   { keys: ['c'], label: 'c', action: 'copy', help: 'Copy menu' },
+  {
+    keys: ['ContextMenu'],
+    label: 'Menu / ⇧F10',
+    action: 'row-menu',
+    help: "The exchange's menu: this moment in the GUI feed or the TUI",
+  },
   { keys: ['z'], label: 'z', action: 'maximize', help: 'Maximize the detail' },
 ];
 
 /** The action of a key press, ignoring presses with Ctrl, Alt or Meta. */
 export function trafficKeyAction(
-  event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'altKey' | 'metaKey'>,
+  event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'altKey' | 'metaKey'> & { shiftKey?: boolean },
 ): TrafficKey | undefined {
   if (event.ctrlKey || event.altKey || event.metaKey) return undefined;
+  if (event.key === 'F10' && event.shiftKey)
+    return TRAFFIC_KEYS.find(entry => entry.action === 'row-menu');
   return TRAFFIC_KEYS.find(entry => entry.keys.includes(event.key));
 }

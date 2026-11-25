@@ -81,7 +81,7 @@ describe('center view', () => {
     expect(readCenterViewPreference(undefined)).toBeNull();
   });
 
-  it('RAW LLM is remembered and shown with or without a terminal (TDP-AREQ24)', () => {
+  it('LLM is remembered and shown with or without a terminal (TDP-AREQ24)', () => {
     const storage = memoryStorage();
     writeCenterViewPreference('raw-llm', storage);
     expect(readCenterViewPreference(storage)).toBe('raw-llm');

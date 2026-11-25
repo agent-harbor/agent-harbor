@@ -1,0 +1,188 @@
+#+TITLE: Without a branch view, the interpose shim repeats rename, unlink, mkdir, link and symlink on the baseline
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix landed on agents, verified on Linux; close after macOS and Windows verification)
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor =agents= @ =9ee44eadc44= (citations checked there); reproduced in an unprivileged container with a 2026-11-15 debug build, and on the host with a build of =9ee44eadc44=
+  :area: =crates/agentharborfs-interpose-shim/src/unix/mod.rs= (=mirror_to_host= and every namespace hook; =renameat2=); =crates/agentharborfs-core/src/vfs.rs= (the scratch interpose core's host-side writes)
+  :severity: high, security-relevant. An interposed process in a session with no branch view and no sandbox (an unprivileged container, a launcher without the sandbox, macOS) deletes, moves and creates entries in the baseline workspace.
+  :END:
+
+* Observed
+
+** The shim repeats every namespace operation on the caller's path
+
+  =unix/mod.rs:63-71= at =9ee44eadc44=: =mirror_to_host()= is true whenever
+  =AGENTHARBORFS_INTERPOSE_BRANCH_VIEW= is unset. After the daemon has
+  applied the operation, each hook calls the real syscall on the caller's
+  path: =rename= (=:9402-9406=, "Also rename on real filesystem to keep it
+  in sync."), =renameat= (=:9454=), =renameatx_np= (=:9510=), =link=
+  (=:9558=), =linkat= (=:9595=), =symlink= (=:9632=), =symlinkat=
+  (=:9669=), =unlink= (=:9720-9725=, "Also remove from workspace
+  lower_dir"), =unlinkat= (=:9776=), =remove= (=:9831=), =mkdir= (=:9877=),
+  =rmdir= (=:9922=) and =mkdirat= (=:9971=).
+
+  This was written for a scratch session whose sandbox binds the
+  path-mirrored upper over the workspace, where the caller's path *is* the
+  upper. Without that bind it is the baseline.
+
+** =renameat2= is not hooked
+
+  GNU coreutils =mv= renames through =renameat2(…, RENAME_NOREPLACE)=
+  (gnulib =renameatu=). The shim has no =renameat2= hook, so =mv= renamed
+  in the baseline directly, with or without mirroring.
+
+** The scratch daemon core writes namespace changes to the workspace too
+
+  In a scratch interpose core (=HostFs= or =InMemory=, =interpose_upper()=)
+  at =9ee44eadc44=:
+  - =FsCore::mkdir= creates the directory at =lower_root/<path>= ("Linux
+    sandboxes bind-mount the workspace path onto the AgentHarborFS overlay
+    BEFORE the sandboxed process starts"), =vfs.rs:12576-12610=;
+  - =FsCore::link= calls =hard_link(old_path, new_path)= on the workspace
+    paths, =vfs.rs:17400-17405=, which also links the baseline's own inode;
+  - with an =InMemory= backstore (empty root), =interpose_upper_path= and
+    =backstore_path_for_vfs_path= join the empty root into *relative* paths
+    (=vfs.rs:3974-3986=, =:1932-1935=), which the daemon resolves against
+    its own working directory. Started from the workspace, it renamed and
+    removed baseline entries itself.
+
+  The daemon runs outside any sandbox's mount namespace, so these writes
+  reach the host workspace even under the sandbox bind.
+
+** Reproduction
+
+  Plain container (=mcr.microsoft.com/devcontainers/base:ubuntu=, no
+  =/dev/fuse=, =CapEff 00000000a80425fb=, =Seccomp: 2=),
+  =agentharborfs-daemon <sock> --backstore-mode HostFs --backstore-root <bs>
+  --lower-dir <ws>=, the shim through =LD_PRELOAD=: =rm del.txt=, =mv
+  sub/keep.txt sub/moved.txt= and =mkdir newdir= changed the host
+  workspace (see
+  [[file:2026-11-21-linux-interpose-runs-only-over-a-fuse-branch-view.org]]).
+  The tests below reproduce it on the host.
+
+* Expected
+  An interposed process never changes the baseline: every rename, unlink,
+  mkdir, rmdir, link, symlink, write, create, chmod and utimes lands in the
+  branch, through the core, in every backstore mode and with or without a
+  branch view (=specs/AgentHarborFS/AgentHarborFS.md= § Interpose Mode:
+  Critical Requirements, items 2 and 3, "Read-only baseline";
+  =AgentHarborFS-Persistence.md= § The interpose transport, item 2, as
+  amended by D5 (a)).
+
+* Evidence
+
+  - =agentharborfs-interpose-shim=:
+    =unix::tests::namespace_operations_are_not_mirrored_onto_the_baseline=,
+    =unix::tests::unknown_directory_identities_never_prove_a_bind=, and
+    =unix::tests::namespace_hooks_without_a_branch_view_never_change_the_baseline=,
+    which drives every namespace hook (=rename=, =renameat=, =renameat2=
+    with and without a flag, =unlink=, =unlinkat= of a file and a
+    directory, =remove=, =mkdir=, =mkdirat=, =rmdir=, =link=, =linkat=,
+    =symlink=, =symlinkat=) against a daemon end that answers success and
+    applies nothing, and checks the host.
+  - =agentharborfs-e2e-tests=: =tests::branch_mutations_never_reach_the_baseline=
+    (=InMemory=, =HostFs=, =PersistentWithoutView= over interpose with no
+    branch view and no sandbox; =Persistent= over the FUSE branch view): a
+    real =sh= and GNU coreutils make edits, creates, =rm=, =mv= of a file and
+    a directory, =mkdir=, =rmdir=, =rm -r=, hard and symbolic links,
+    =chmod=, =touch -d= and exec of a branch-made and a baseline script; the
+    baseline (a Git work tree) is unchanged byte for byte and the branch
+    shows every change. The interpose matrix (=interpose_end_to_end_*=,
+    =remote_fs_*=, =agentharborfs= =shared_fs_tests= =case_1_interpose=)
+    runs in its original backstore modes; =file_operations= and
+    =readlink_operations= assert success instead of accepting exit status 1.
+  - =agentharborfs-core=: the three bench-nim =mkdir= regressions now
+    assert the directory in the upper and its absence from the baseline.
+
+* Related
+
+  - [[file:2026-11-21-linux-interpose-runs-only-over-a-fuse-branch-view.org]]
+    (also records the =__readlink_chk= read gap and the macOS
+    =renameatx_np= gap)
+  - [[file:2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org]]
+
+* Why this is security-relevant
+
+  The baseline is read-only to a session: "The host filesystem must be
+  treated as read-only; all writes go to the overlay"
+  (=specs/AgentHarborFS/AgentHarborFS.md:164=, Critical Requirements
+  rationale), and "All path-based operations (open, stat, readdir, rename,
+  unlink, etc.) must be routed through AgentHarborFS" (=:160=,
+  requirement 3). D5 (a), approved by Zahary Karadjov on 2026-11-21, makes
+  the Linux FUSE branch view an optional safety net and requires that
+  "anything unhooked is refused rather than reaching the baseline"
+  (=AgentHarborFS-Persistence.md= § The interpose transport, item 2, as
+  amended). Interpose without a branch view is the mode D5 (a) and D6 make
+  the Linux default where =/dev/fuse= is missing; in it, the shim itself
+  wrote to the baseline. The operator scheduled this fix first.
+
+* Fix
+
+  1. *Shim.* =mirror_to_host()= repeats an operation only where the
+     caller's path is the bound upper: no branch view, and the workspace
+     root and =AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT= are one directory on
+     the host (same device and inode, from the real =stat=). Fail-safe: an
+     undeclared or missing root proves no bind, so nothing is repeated.
+     With a branch view nothing was repeated before and nothing is now.
+  2. *Shim, =renameat2= (Linux).* Hooked. With no flags it is =renameat=
+     (to the daemon). The protocol carries no rename flags, so a flagged
+     rename of a mediated path fails with =EINVAL=, the errno the kernel
+     gives on a file system that does not support the flag; gnulib's
+     =renameatu= then emulates =RENAME_NOREPLACE= with =fstatat= and
+     =renameat=, both hooked. =EPERM= was rejected because callers treat it
+     as final, and =EXDEV= because =mv= answers it by copying and unlinking
+     across "devices", which is more work for the same result.
+  3. *Daemon (scratch core).* =mkdir='s synchronous on-disk directory goes
+     to the upper (=interpose_upper_path=), never =lower_root=; =link= no
+     longer links the workspace paths (the backstore link that follows
+     keeps =fd_open= working); an empty backstore root yields no path at
+     all instead of a relative one.
+
+  4. *The core and daemon never write the workspace path (operator ruling,
+     Zahary Karadjov, 2026-11-21: "the interpose mode is just a thin
+     alternative layer for talking to the core"; fix, do not disable).* In
+     every backstore mode:
+     - an open whose upper has no copy is served from the lower copy only
+       for reading; an open that may write copies the lower file up first
+       (=fd_open_copy_up=) and is served from the upper;
+     - =O_CREAT= with a parent in neither the branch nor the lower layer is
+       =ENOENT= (no parent walk on the lower root);
+     - =chmod= and =utimensat= reach only the upper's copy;
+     - an InMemory interpose core keeps its upper in a private directory of
+       its own (=FsCore::new_core_backstore=), so no create lands on the
+       workspace path.
+     And in the shim, without a branch view: exec of a workspace file runs
+     a private copy of the branch's file, opened through the daemon, in
+     =<tmp>/.agentharborfs-exec-<uid>= (it was staged in the upper, where the
+     branch showed it, and could not be staged at all without
+     =AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT=); a forked child reconnects with
+     its own image when the launcher declared none (a shell's =$(...)= lost
+     every file operation); a created file gets =mode & ~umask=; a directory
+     of a store is served by the daemon (=DirOpen= / =DirRead=) through an
+     empty, read-only placeholder descriptor.
+
+     A Linux refusal of HostFs and InMemory without a bind
+     (=ERR baseline-unprotected=) was written as a temporary guard while
+     these fixes were made. It is removed in the same change, so it never
+     ships.
+
+  The existing behaviour with a branch view or a sandbox bind is unchanged
+  in the shim. In the daemon, the on-disk directory a scratch =mkdir=
+  makes, and the =link= of a session file, now live in the upper the
+  sandbox binds, which is where the sandboxed process looks.
+
+* Remaining gaps
+
+  - *No rename flags in the protocol.* =RENAME_NOREPLACE=, =RENAME_EXCHANGE=
+    and =RENAME_WHITEOUT= cannot be forwarded; the shim refuses them with
+    =EINVAL= and gnulib emulates =RENAME_NOREPLACE=.
+  - *Exec copies the file* until =execveat= on the core's descriptor lands
+    (FUSE issue, item 2).
+  - Fortified =readlink= and macOS =renameatx_np= (now handled by the
+    daemon) are recorded in the FUSE issue.
+  - macOS and Windows: the fixes are in the shared core, daemon and Unix
+    shim, but are verified on Linux only. No CI job runs the AgentHarborFS
+    e2e suites on macOS (=RUST_TEST_UNIT_FILTER= excludes them from the PR
+    unit shards).

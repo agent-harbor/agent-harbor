@@ -1,0 +1,114 @@
+#+TITLE: Cloud Coding-Agent Sessions (`ah cloud`) Milestones
+
+* Document
+  :PROPERTIES:
+  :last_updated: 2026-11-19
+  :current_milestone: CLD-M1
+  :manager: @cloud-mgr
+  :executive_summary: Agent Harbor runs, watches and lands batches of Claude Code cloud sessions on any account without the operator: a session registry with fixed states, a preflight per account, vault-held full logins, a launcher with a depletion policy, and landing from a fleet host.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Close the seven gaps found in the manual 280-session run (visibility, preflight, operator-free login, launching, multi-repo, account draining, waiting states).
+  :related_specs: [[file:../specs/3rd-Party-Agents/Claude-Code-Web.md][Claude-Code-Web.md]] (CLD-AREQ1..13), [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]], [[file:../specs/Browser-Session-Migration.md][Browser-Session-Migration.md]]
+  :END:
+
+  Requirements live in Claude-Code-Web.md; this file only plans and verifies them.
+
+** Executor table
+   | Milestone | Executor (host:window@manager) | Workspace | Depends on |
+   |-----------+--------------------------------+-----------+------------|
+   | CLD-M1 login | to launch: login-driver@cloud-mgr | ~/ah/cloud-login | none |
+   | CLD-M2 API client + registry | to launch: registry-driver@cloud-mgr | ~/ah/cloud-registry | none |
+   | CLD-M3 preflight + launcher + depletion | after M1 and M2 | | M1, M2 |
+   | CLD-M4 events + waiting states | after M2 | | M2 |
+   | CLD-M5 land + multi-repo | after M2 | | M2 |
+
+* Milestones
+
+** CLD-M1: Full-login custody and unattended re-login
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Verify with a throwaway =CLAUDE_CONFIG_DIR= whether =CLAUDE_CODE_OAUTH_REFRESH_TOKEN= plus the full scope list gives a working =claude --cloud= and =GET /v1/code/sessions= login (CLD-AREQ6). Record the answer in Claude-Code-Web.md.
+    - [ ] Extend the CDP consent mint to the full-login scopes (=claude auth login=) through an AH-managed browser profile; store the refresh token in the vault; refresh under the held-login lock and journal.
+    - [ ] Email magic-link re-login through the dedicated AH Gmail channel, sender-scoped, on expiry.
+    - [ ] Find whether Claude offers passkey sign-in and whether an AH soft-passkey can use it; report to the manager for an operator decision.
+    - [ ] Needs the operator's one-time logins only through =fleet-campaign ask-creds=.
+
+*** Verification
+    - test_name: full_login_from_vault_runs_cloud_api
+      description: a vault-held login materialised into a per-account config dir lists sessions with HTTP 200 and no operator step
+      status: planned
+    - test_name: expired_session_relogs_through_email_channel
+      description: hermetic mock of the login mail; the live run is an operator-observed step
+      status: planned
+
+** CLD-M2: Cloud API client, registry, `list` / `status` / `log` / `send`
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] A Rust client crate for the verified endpoints (list, get, events with cursor, post events), recorded against hermetic fixtures captured from real, scrubbed responses.
+    - [ ] The state mapping function of CLD-AREQ2 and the registry store (hub store plus local fallback).
+    - [ ] =ah cloud list|status|log|send= with =--json=.
+    - [ ] Live-verify, on a canary session of an account the operator has cleared: answering a =can_use_tool= =control_request=; creating a session over HTTP; archive or delete; multi-repo attach; =GET /sessions/watch=. Update the "verified surface" table with each result.
+
+*** Verification
+    - test_name: state_mapping_table
+      description: every observed worker_status and rate_limit_event combination maps to exactly one state; unknown maps to unknown
+      status: planned
+    - test_name: events_cursor_roundtrip
+      description: pagination over a fixture returns every event once, in order
+
+** CLD-M3: Preflight, launcher, depletion policy
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M1, CLD-M2
+   :END:
+
+*** Deliverables
+    - [ ] =ah cloud preflight= (CLD-AREQ5) with the canary push and delete in the designated scratch repository.
+    - [ ] =ah cloud launch= with pty runner, shared clones, per-host spacing and load limits (CLD-AREQ7), registry record per launch.
+    - [ ] Depletion policy (CLD-AREQ10) as a pure function with table tests; stale-reading refresh.
+
+*** Verification
+    - test_name: preflight_catches_missing_github_connection
+      description: a mock account without the GitHub connection fails the named check
+    - test_name: depletion_policy_table
+      description: chosen account for fixed utilization and reset inputs
+
+** CLD-M4: Events and waiting states
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M2
+   :END:
+
+*** Deliverables
+    - [ ] Watcher publishing state transitions to the coordinator and fleet-attention (CLD-AREQ4); silent-session detection.
+    - [ ] Limit follow-up, approval surfacing and =ah cloud approve= under policy, archive after landing (CLD-AREQ11).
+
+*** Verification
+    - test_name: waiting_approval_reaches_fleet_attention
+    - test_name: limit_followup_after_reset
+
+** CLD-M5: Land and multi-repo
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M2
+   :END:
+
+*** Deliverables
+    - [ ] =ah cloud land= for a branch and for a patch bundle (CLD-AREQ9); multi-repo launch or the patch fallback (CLD-AREQ8).
+
+*** Verification
+    - test_name: land_never_forces_or_skips_hooks
+    - test_name: land_applies_patch_bundle_on_fleet_host

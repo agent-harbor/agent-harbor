@@ -123,6 +123,7 @@ impl Fleet {
             policy: None,
             default_account: None,
             session_affinity: None,
+            session_affinity_live: false,
             native_session_affinity: None,
             associated_account: None,
             exclude: &[],

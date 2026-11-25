@@ -106,6 +106,22 @@ if is_final_removal "$@"; then
   fi
 fi
 
+# The AppArmor profile postinstall.sh copied in (BPP-M2p): no package owns
+# it, so the final removal unloads it from the running kernel and deletes it,
+# as electron-builder's after-remove.tpl does
+# (https://wiki.debian.org/AppArmor/HowToUse). An upgrade keeps it: the new
+# version's postinstall replaces it. AH_NFPM_APPARMOR_DIR is a test seam.
+if is_final_removal "$@" && [ "$(id -u)" = "0" ]; then
+  apparmor_profile="${AH_NFPM_APPARMOR_DIR:-/etc/apparmor.d}/agent-harbor"
+  if [ -f "$apparmor_profile" ]; then
+    if command -v apparmor_status >/dev/null 2>&1 && apparmor_status --enabled >/dev/null 2>&1 &&
+      ! { [ -x /usr/bin/ischroot ] && /usr/bin/ischroot; } && command -v apparmor_parser >/dev/null 2>&1; then
+      apparmor_parser --remove "$apparmor_profile" >/dev/null 2>&1 || true
+    fi
+    rm -f "$apparmor_profile" 2>/dev/null || true
+  fi
+fi
+
 # Clean up any legacy ld.so.conf file from older package versions
 rm -f /etc/ld.so.conf.d/agent-harbor.conf 2>/dev/null || true
 

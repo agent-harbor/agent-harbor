@@ -5807,6 +5807,7 @@ pub fn create_sandbox_from_args(
         )?
         .hidden,
         &[],
+        &[],
         acquire_delegated_cgroup_root()?,
         SandboxMode::Dynamic,
         None,
@@ -5853,6 +5854,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     ipc_endpoint_dirs: &[PathBuf],
     data_source_hidden: &[PathBuf],
     data_source_read_only: &[PathBuf],
+    blacklist: &[PathBuf],
     delegated_cgroup_root: PathBuf,
     mode: SandboxMode,
     agent_harbor_daemon_dir: Option<&Path>,
@@ -5884,7 +5886,10 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         // static posture (`--sandbox-mode static`), and then live with a
         // sealed `$HOME`.
         static_mode: mode == SandboxMode::Static,
-        blacklist: &[],
+        // `ah agent start --blacklist`, a REST task's `blacklist-paths`. Hidden
+        // in the static posture only, which the launcher requires for it
+        // (`agent::start::sandbox_path_classes_problem`).
+        blacklist,
         ipc_endpoint_dirs,
         data_source_hidden,
         data_source_read_only,
@@ -12140,6 +12145,7 @@ exit 0"#;
             &[],
             &[],
             &[],
+            &[],
             cgroup_root,
             SandboxMode::Dynamic,
             Some(&start_root),
@@ -12151,5 +12157,53 @@ exit 0"#;
         // owner created: it is never replaced.
         initialize_connector_proposal_dir(Some(&run_root)).expect("again");
         assert_eq!(assert_proposal_dir(&run_root, "a later launch"), first);
+    }
+
+    /// `ah agent start`'s sandbox (a REST task's `blacklist-paths` and `ro-paths`
+    /// through `--blacklist` / `--mount-ro`) is built hiding the blacklisted
+    /// paths and binding the read-only ones read-only. Before, the builder
+    /// passed an empty blacklist whatever it was given, so a task's hidden
+    /// paths stayed readable. What the mounts then do is
+    /// `sandbox-core`'s `carve_outs_under_a_hidden_root_keep_their_class_and_hide_their_siblings`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agent_start_builds_its_sandbox_with_the_blacklist_and_the_read_only_paths() {
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let cgroup_root = scratch.path().join("cgroup");
+        let workspace = scratch.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let hidden = scratch.path().join("traces");
+        let own = hidden.join("own");
+        let sandbox = create_sandbox_from_args_with_cgroup_root(
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            &[],
+            Some(&workspace),
+            &[],
+            &[],
+            std::slice::from_ref(&own),
+            std::slice::from_ref(&hidden),
+            cgroup_root,
+            SandboxMode::Static,
+            Some(&scratch.path().join("state")),
+        )
+        .expect("ah agent start builds its sandbox");
+        let fs = sandbox.filesystem_config().expect("a filesystem configuration");
+        let text = |p: &std::path::Path| p.to_string_lossy().to_string();
+        assert!(fs.static_mode, "the static posture, the one that hides");
+        assert_eq!(
+            fs.blacklist_paths,
+            vec![text(&hidden)],
+            "the blacklist reaches the sandbox"
+        );
+        assert!(
+            fs.readonly_bind_mounts.contains(&(text(&own), text(&own))),
+            "the read-only path is bound read-only onto itself: {:?}",
+            fs.readonly_bind_mounts
+        );
     }
 }

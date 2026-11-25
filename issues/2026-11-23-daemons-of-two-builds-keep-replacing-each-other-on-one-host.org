@@ -1,0 +1,34 @@
+#+TITLE: Daemons of two different builds keep replacing each other on one host
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: nixos-ci-bare-004: =agent-harbor-fleet-server= (=/nix/store/xqpnsnz4…-agent-harbor-cli-0.6.17=) and pin 24.1 (=/nix/store/8rdjfbc8…-agent-harbor-cli-0.6.17=, agent-harbor =4b3c1a2f6c=)
+  :area: daemon start/replace (specs/Auto-Daemonization.md)
+  :END:
+
+* Observed
+
+  On 2026-11-23 the user daemon on nixos-ci-bare-004 started 4 times within
+  the minute 20:48 UTC, twice at 20:42, and again at 20:29, 19:20, 18:20,
+  17:50 and 17:22 (=daemon.log=: =daemon started event="daemon_started"=,
+  each preceded by =received shutdown signal; exiting daemon signal="SIGTERM"=).
+  The =ah daemon serve --daemon-child= processes alternate between the
+  =agent-harbor-fleet-server= build and the pin 24.1 =ah= that the agent
+  wrappers on the host run, and each new daemon is a child of whichever
+  wrapper spawned it (=ppid= an =ah claude= recorder). A freshly started daemon
+  held 450-700 MB within its first minutes.
+
+* Expected
+
+  One daemon per user and host that stays up across wrapper launches
+  (Auto-Daemonization.md). Wrappers of a different build should reuse or
+  adopt the running daemon, not replace it every few minutes.
+
+* Notes
+
+  Found while measuring daemon memory for AH-MEM-CAP
+  (specs/Process-Memory-Bounds.md). Besides the churn itself, every
+  replacement repeats the daemon's start-up allocation and drops whatever
+  the old daemon held for its sessions.

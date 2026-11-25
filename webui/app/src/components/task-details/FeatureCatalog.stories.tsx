@@ -520,7 +520,6 @@ export default {
 
   parameters: {
     layout: 'fullscreen',
-    backgrounds: { options: { dark: { name: 'dark', value: '#030712' } } },
   },
 
   globals: { backgrounds: { value: 'dark' } },
@@ -577,7 +576,7 @@ export const Interactive: Story = {
           onClose={() => setLastAction('Close')}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
+          Action: <span class="text-brand">{lastAction() || '—'}</span>
         </div>
       </div>
     );

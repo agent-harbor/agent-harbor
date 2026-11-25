@@ -720,7 +720,7 @@ Request (current `CreateTaskRequest` contract):
     "mode": "static",
     "allow-network": true,
     "containers": true,
-    "blacklist-paths": ["~/.ssh", "~/.gnupg"],
+    "blacklist-paths": ["/home/user/.ssh", "/home/user/.gnupg"],
     "limits": {
       "pids-max": 2048,
       "memory-max": "4G"
@@ -941,9 +941,10 @@ Notes:
     - `false`: ptrace disabled.
   - `rw-paths`: Array of paths to bind-mount read-write (e.g., `["/home/user/project"]`)
   - `overlay-paths`: Array of paths to mount as overlayfs for apparent writes without modifying host
-  - `blacklist-paths`: Array of paths blocked/hidden from the sandbox (e.g., `["~/.ssh", "~/.gnupg"]`)
+  - `blacklist-paths`: Array of paths hidden from the sandbox (e.g., `["/home/user/.ssh", "/home/user/.gnupg"]`): a directory is covered by an empty one, a file by an empty file. An `rw-paths` or `ro-paths` entry or the workspace below a hidden directory keeps its own class ([Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md), "Path classes nested in a hidden path"). Needs `mode: "static"`, the only posture that hides: a task with `blacklist-paths` in another posture is refused with `400`. Each entry must be an absolute path without a `.` or `..` component and not `/`; a `~` is not expanded (the agent's `HOME` is a managed directory, not the caller's), so `"~/.ssh"` is refused with `400`. Linux sandbox only; refused with `400` for an agent launched over ACP.
+  - `ro-paths`: Array of paths bound read-only onto themselves, sealed after the writable areas are opened, so nothing the agent runs can change them; below a `blacklist-paths` entry each stays readable while its siblings are hidden, which is how one session is shown its own directory of a root holding every session's data. Each entry must be an absolute path (the rules above). Linux sandbox only; refused with `400` for an agent launched over ACP.
   - `read-only-workspace`: `true` binds the session's workspace read-only onto itself, sealed after the writable areas are opened, so nothing the agent runs can change it; `rw-paths` outside it stay writable. For a session that reads a repository and only reports (an investigation): with `mode: "static"` the agent then writes only to its `rw-paths`, the private `/tmp` and its own managed home. Linux sandbox only (`ah agent start --read-only-workspace` refuses a launch without it); refused with `400` for an agent launched over ACP, whose launcher carries no sandbox posture.
-  - How the posture reaches the agent: `mode`, each `rw-paths` entry and `read-only-workspace` are passed to the session's launcher (`--sandbox-mode`, `--mount-rw`, `--read-only-workspace`), for every agent except one launched over ACP (`ah acp client`). Before the per-task tool allow-list was added they were stored on the session and never passed, so every launcher session ran in the dynamic posture whatever the task said.
+  - How the posture reaches the agent: `mode`, each `rw-paths` entry, `read-only-workspace`, each `blacklist-paths` entry and each `ro-paths` entry are passed to the session's launcher (`--sandbox-mode`, `--mount-rw`, `--read-only-workspace`, `--blacklist`, `--mount-ro`), for every agent except one launched over ACP (`ah acp client`). Before the per-task tool allow-list was added they were stored on the session and never passed, so every launcher session ran in the dynamic posture whatever the task said; `blacklist-paths` was accepted and never passed until 2026-11-18, so nothing it named was hidden.
   - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`). Default: host-relative (below).
   - `limits`: Resource limits via cgroups v2: `pids-max`, `memory-max`, `memory-high`, `cpu-max`, `io-max`. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
   - Omitted `tmpfs-size` and `limits` keys are resolved at task creation against the executor host's capacity by the [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults), the same resolution the local CLI uses; the session record carries the resolved values. Explicit values are kept.
@@ -2074,6 +2075,10 @@ part of the session event stream.
     "cacheWrite1hTokens": 0,
     "cacheWriteDefaultTokens": 0,
     "outputTokens": 287,
+    "cacheReadPercent": 99,
+    "cacheWritePercent": 0,
+    "uncachedInputPercent": 0,
+    "outputPercent": 1,
     "compactions": [
       {
         "requestId": "req_011CW...",
@@ -2091,6 +2096,12 @@ part of the session event stream.
   client shows no cost or context chip. `requests` is the number of counted
   requests, and `0` with `usageSource: true` is the `0% ctx` of a session
   before its first main request.
+- `context`'s shares (`cacheReadPercent`, `cacheWritePercent`,
+  `uncachedInputPercent`, `outputPercent`) are each part's whole percent of
+  `tokens`, computed as the TUI computes the `Cached`, `Written`, `Uncached` and
+  `Output` rows of its context breakdown (rounded half up, at most 100).
+  `cacheWritePercent` covers all three cache lifetimes. Each share rounds alone,
+  so the four need not sum to 100.
 - `partial`, `estimated` and `unpricedRequests` are the ledger's
   ([LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)): a gap marker, a cut
   stream's estimated usage and requests the price table cannot price, which
@@ -4401,6 +4412,10 @@ Implemented M10 session branching endpoint:
 
 - `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentHarborFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. M12 adds the richer `POST /api/v1/sessions/{id}/session-branch` endpoint for branching by timeline timestamp, moment, or filesystem snapshot.
 
+  ☐ Planned: a `targetProfile` with `sandbox.kind: "devcontainer"` and
+  `executor.selector: "new"` forks into a new devcontainer
+  ([Devcontainer-Forking.md](../Devcontainer-Forking.md)).
+
   **Hosted deployments.** A hosted branch runs on its parent's executor, which holds the parent's snapshot. The snapshot is resolved against the parent's timeline (the server's registry of the snapshots that executor holds); the executor then forks it into a new workspace beside the parent's (`<parent of the workspace>/.ah-session-branches/<child>`) with an AgentHarborFS branch of its own, and the child is placed on that executor, and only there, atomically with its row. `workspaceMount` and `branchId` are the executor's. The server never materializes a snapshot or runs a branch itself. Another organization's session is `404`; a parent whose executor is not connected is `503 {"code": "executor_unavailable"}`, before any session exists. The child carries its parent's conversation by prompt replay: the parent's executor answers the user turns its own recording of the parent holds, the child is launched with them and then the injected message, and the response carries `"contextReconstruction": "replay"` with a warning (an executor's launch cannot resume a native session); a parent its executor recorded nothing for leaves both absent. A branch that fails after the fork (its placement, or a dropped request) has its fork discarded on the executor ([Hosted-Tenant-Isolation.md §Branches](../Hosted-Tenant-Isolation.md#branches)).
 
   Request:
@@ -4621,6 +4636,17 @@ are updated.
     chip of a task card or list row show the real figure when it is `true` and
     the API-equivalent one when it is `false`
     ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
+  - ☐ `ui_activity` (operator, 2026-11-23) is, on a multi-user server,
+    the user's copy of their personal `[ui.activity]` configuration table
+    (the saved GUI style, the style rules, each style's overrides and the
+    Executive trigger and budget), with the schema of
+    [Executive-Turn-Summary.md → ETS-AREQ15, ETS-AREQ16](../Executive-Turn-Summary.md#ets-areq15-the-gui-style-settings-are-personal-configuration).
+    A local server reads and writes that table in the user's configuration
+    file instead. The server reads it to decide whether a parked turn gets
+    an executive summary. A `PUT` whose `ui_activity` fails the schema is
+    `400` with the offending keys named. `GET /api/v1/user/reader-hints` ☐
+    returns the reader hints of ETS-AREQ6 that do not depend on a view
+    (`presence`, `quiet_hours`, `busyness` with its figures, `local_time`).
 
 - `PUT /api/v1/user/preferences` - Update user preferences (merge).
 
@@ -5159,7 +5185,7 @@ updates. Interventions record consent-aware proposed actions; consented
 ##### Voice Input, TTS, and Calls
 
 - `POST /api/v1/voice/transcriptions` — transcribe raw WAV bytes (`audio/wav` or `audio/x-wav`).
-- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`. Optional fields: `promptContext`, the identifiers for the ASR prompt ([Voice Transcription](../Voice-Transcription.md)); `gaze`, semantic gaze records for the utterance's span, per [Eye Tracking](../Eye-Tracking.md) (raw coordinates are refused); `readBack: true`, which returns a `ReadBack` ([Voice Read-Back](../Voice-Read-Back.md)) instead of a bare transcript.
+- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`. Optional fields: `promptContext`, the identifiers for the ASR prompt ([Voice Transcription](../Voice-Transcription.md)); `gaze`, semantic gaze records for the utterance's span, per [Eye Tracking](../Eye-Tracking.md) (raw coordinates are refused), with `gazeContext` (`{ "session": "...", "page": "..." }`), the session and page they were captured on, against which each record's `ref` is resolved, required when `gaze` is given; `readBack: true`, which returns a `ReadBack` ([Voice Read-Back](../Voice-Read-Back.md)) instead of a bare transcript.
 - `POST /api/v1/voice/readbacks/{readBackId}/answer` — an utterance or text answering a pending read-back; returns the amended read-back, or the commit.
 - `POST /api/v1/voice/readbacks/{readBackId}/confirm` — OK, with the committed text; returns the destination's id: a session message, a task or a draft ([Voice Dictation Intents](../Voice-Dictation-Intents.md#what-ok-commits)).
 - `GET /api/v1/voice/tts/backends` — list configured TTS engines, voices, availability, and the default engine.
@@ -5544,7 +5570,7 @@ sidebar's data in the Manager-conversation and branch-session scopes, are owned 
 ux-changes and built on the review record (`crates/ah-rest-server/src/review_record.rs`).
 Their shapes are specified with the sidebar
 ([Task-Details-Review-Sidebar.md → RS-AREQ10](../Task-Details-Review-Sidebar.md#rs-areq10-the-scope-follows-the-page-branches-for-the-manager-milestones-or-commits-for-a-branch)),
-not here. Their AREQs category reads this ledger (`GET /api/v1/areqs`).
+not here. Their Requirements category (the AREQs) reads this ledger (`GET /api/v1/areqs`).
 
 #### TaskOrchestrationSDK
 
@@ -6691,6 +6717,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `GET /api/v1/workspaces/{id}/starting-points` → `NamedStartingPointList { workspaceId, startingPoints: [{ name, originScope, originSource?, definition, valid, refusals: [{ field, reason, message }] }], diagnostics }`: the named starting-point definitions of the workspace's DB workspace layer ([Named Starting Points → Definition](../Named-Starting-Points.md#definition-serves-nsp-areq1-nsp-areq2-nsp-areq5)). `GET .../starting-points/{name}` → one `NamedStartingPoint`. `GET .../starting-points/{name}/resolution` → `NamedStartingPointResolution { workspaceId, name, definitionDigest, cacheKey, descriptor, selected, focus?, cacheMode, trackedRefs, snapshotId }`, planned from the snapshot the server recorded for the enrolled commit (never fetched; `409` when none was recorded, `422` for a refused definition or a selection that does not resolve). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
 - `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (an organization owner or operator, the local owner, with no team); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
+- ☐ `GET /api/v1/workspaces/{id}/index`, `GET .../issues`, `GET .../issues/{name}`, `GET .../areqs` and `GET .../areqs/{areqId}` → the workspace index, served from the daemon's in-memory index of the checkout the server hosts ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](../Agentic-Issue-Tracking.md#the-daemons-in-memory-index); rules: [Workspace-Index.md](../Workspace-Index.md) WSIX-AREQ5 and WSIX-AREQ6). Any team member; `400` for a malformed identity, `404` for another team's workspace or a missing issue or card, `409` when the server does not host the checkout (always, multi-tenant). Every answer carries `revision` (a digest of the indexed files' paths and stamps) and `computedAt`. `WorkspaceIndexSummary { workspaceId, issues { live, total, byStatus, legacyMarkdown }, areqs { outstanding, total, byStatus, uncarded } }`; `WorkspaceIssueList { items: [WorkspaceIssue { name, path, title, status, statusText, recorded, observedIn, area }], truncated }`, newest recorded first; `WorkspaceIssueDetail` adds `text` (the org source, up to 256 KiB) and `truncated`; `WorkspaceAreqList { items: [WorkspaceAreq { id, title, specPath, line, status, statusTag, outstanding, text, milestones: [{ file, id, title, status }] }], truncated }`, in id order; `WorkspaceAreqDetail` adds `section { heading, startLine, text, truncated }`. Issue `status` is `filed`, `provisional`, `open`, `in_progress` or `nonconforming`; AREQ `status` is `proposed`, `approved`, `planned`, `implemented`, `rejected`, `superseded` or `withdrawn` (`ah_rest_api_contract::workspace_index`).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
 - `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
 
@@ -7157,37 +7184,63 @@ by an admin removal), surfaced here from the merged configuration.
   It is absent when no `ah-mcp-connector` server takes a `--mode` argument
   (another server's `--mode` is not read as an access mode). It is the mode
   a launch uses when no option value overrides it, not the effective value at
-  any scope. The listing reports nothing about credentials: whether a
-  connector's credentials are sealed, expired or missing is the
+  any scope. `credentials` and `executorCredentials` (connectors only, each
+  omitted when empty) are the manifest's `[[credentials]]` and
+  `[[executor_credentials]]` as written, in manifest order, for the WebUI's
+  **Configure Credentials** wizard: `name`, `service`, `kind`, `scopes`, and
+  `addCommand`, the `ah credentials add` command that seals the credential,
+  the same text the `ah workspace init --with` setup hint prints (M6,
+  operator decision H; this wording agent-proposed, pending human approval):
+
+  ```json
+  "executorCredentials": [
+    {
+      "name": "qbo-write-oauth",
+      "service": "quickbooks",
+      "kind": "oauth_subscription",
+      "scopes": ["com.intuit.quickbooks.accounting"],
+      "addCommand": "ah credentials add --service quickbooks --credential qbo-write-oauth --kind oauth_subscription --client-id <ID>"
+    }
+  ]
+  ```
+
+  They are declarations, never a credential's state, and hold no secret:
+  whether a connector's credentials are sealed, expired or missing is the
   credential status below, read one Extension at a time.
   `problems` is as for the template listing. The endpoint reads; it applies
   nothing.
 
 - `GET /api/v1/extensions/{name}/credential-status` → the state of each
-  credential the Extension's manifest declares (`[[credentials]]`) in the
-  daemon's device vault, for the vault credential health badges of the WebUI
-  **Department Connectors** tab. (M6, operator decision R, approved
-  2026-11-15; this wording agent-proposed, pending human approval.) Any
-  authenticated caller, as for the catalog. Response `200 OK`,
-  `ExtensionCredentialStatusResponse`:
+  credential the Extension's manifest declares, the session's
+  (`[[credentials]]`) and the approved-call executor's
+  (`[[executor_credentials]]`), in the daemon's device vault, for the vault
+  credential health badges of the WebUI **Department Connectors** tab. (M6,
+  operator decision R, approved 2026-11-15; the executor credentials and
+  `role` by the operator's ruling on M4's QuickBooks credential-card
+  question, approved 2026-11-23 by operator (relayed by fm-mgr); this wording
+  agent-proposed, pending human approval.) Any authenticated caller, as for
+  the catalog. Response `200 OK`, `ExtensionCredentialStatusResponse`:
 
   ```json
   {
-    "name": "google-workspace-docs",
+    "name": "stripe-finance",
     "vault": "readable",
     "credentials": [
       {
-        "name": "google-workspace-oauth",
-        "kind": "oauth_subscription",
+        "name": "stripe-restricted-key",
+        "role": "session",
+        "kind": "api_key",
         "state": "sealed",
-        "service": "google-workspace",
-        "oauth": { "expiresAt": 1794916800, "expired": false, "refreshTokenStored": true },
-        "intersectedHosts": ["www.googleapis.com", "docs.googleapis.com", "sheets.googleapis.com"]
-      }
+        "service": "stripe",
+        "intersectedHosts": ["api.stripe.com"]
+      },
+      { "name": "stripe-write-key", "role": "executor", "kind": "api_key", "state": "missing" }
     ]
   }
   ```
 
+  An OAuth bundle's entry also carries `oauth`, e.g.
+  `"oauth": { "expiresAt": 1794916800, "expired": false, "refreshTokenStored": true }`.
   - **It never returns a secret.** No access token, refresh token, API key,
     bearer token or OAuth client secret is part of the response, nor anything
     derived from one; only the facts listed here are. The vault is read with
@@ -7214,6 +7267,37 @@ by an admin removal), surfaced here from the merged configuration.
     `ambiguous` for several (a launch refuses both); it is `unknown` when
     `vault` is not `readable`. `service` is the matched entry's vault
     service, present only when `sealed`.
+  - **`role`** says who uses the credential: `session` for a
+    `[[credentials]]` entry, which a launch gives the agent's session as a
+    placeholder, and `executor` for an `[[executor_credentials]]` entry,
+    which only the executor of an approved call binds
+    ([Department-SaaS-Connectors.md → Extension Manifest Schema](../Department-SaaS-Connectors.md#extension-manifest-schema-connector_policy--trigger_adapters),
+    "The executor's write credential"). The list holds every session
+    credential in manifest order and then every executor credential in
+    manifest order; the manifest validation rules keep the two roles' names
+    apart, so `name` and `role` together name one declaration. A connector
+    that declares only executor credentials (`quickbooks-accounting`) is
+    therefore listed with them, not as declaring nothing. An executor
+    credential is matched to its vault entry by the rule above, as the
+    approved-call executor binds it, and every other field means the same
+    for both roles; `intersectedHosts` is computed by the
+    rule the executor's broker binds with, against the same manifest list.
+  - **Versioning.** This document states no versioning policy beyond the
+    one version in the path (`/api/v1`, under
+    [API Conventions](#api-conventions)), and `info.version` of the
+    generated OpenAPI document is the server build's package version, not a
+    contract version. Within `v1`, earlier changes were made additively: a
+    new field that one side may lack, with the reading of its absence
+    stated beside it (the daemon registration's `daemonVersion`, "a daemon
+    from before that decision sends none of them"). `role` follows that
+    practice: the server always sends it, and a client accepts its absence.
+    A server from before it sends no `role` and lists session credentials
+    only, so a client reads an entry without
+    `role` as `session`, and a declared executor credential missing from
+    such an answer as not reported by that server rather than as missing.
+    A client from before it ignores the field (no contract type here
+    refuses unknown fields), and reads the executor entries as further
+    declared credentials, which its badge rules treat like session ones.
   - **`oauth`** is present when the matched entry is an OAuth bundle (the
     sealed `oauth` object, [Department-SaaS-Connectors.md → Vault Sealing &
     OAuth2 Flows](../Department-SaaS-Connectors.md#vault-sealing--oauth2-flows-ah-credentials)):
@@ -7234,8 +7318,8 @@ allowed_egress_hosts` name, in the sealed list's order; a static
     daemon cannot unlock it; `unreadable` when a sealed service credential
     does not open or parse (a launch fails on the same vault). For `locked`
     and `unreadable`, `vaultProblem` says why, never with a secret. The
-    vault is not read for an Extension that declares no credentials
-    (`credentials` is empty and `vault` is `readable`).
+    vault is not read for an Extension that declares no credentials of
+    either role (`credentials` is empty and `vault` is `readable`).
   - **Freshness.** Unlocking is a deliberately slow key derivation, and the
     WebUI asks once per connector, so the server keeps the secret-free facts
     of one vault read for up to 15 seconds and every request in that window
@@ -7854,31 +7938,77 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   holding a pooled connection. Every read of one session's launch parameters
   is an index search (`idx_task_launch_params_session`), never a scan.
 
-  **Re-posts.** The proxy posts a batch again when it got no answer (a
-  timeout, a refused or reset connection) or a transient one (`408`, `429`,
-  `5xx`): the same batch, at most five posts in all, 1, 2, 4 and 8 s apart.
-  Any other answer is final. It cannot tell whether the hub took a post it got
-  no answer for, so the hub takes a re-post idempotently, by the record's
-  `requestId`: a record whose request id the session's backlog already holds
-  is counted in `accepted` and neither queued nor forwarded again. Each
-  record is therefore forwarded once whether or not the hub took the first
-  post, or took part of it (the server drops a handler whose client went
-  away, and the items it attached stay). A record no longer in the backlog
-  (dropped off its front by the bounds, or lost with a restart) is not
-  recognized; readers still count each request id once. No field carries
-  this: every proxy sends a `requestId` and the hub has always required one,
-  so a proxy and a hub of either version work together, and against a hub
-  that does not de-duplicate a re-posted record is forwarded twice and
-  counted once.
+  **The proxy's backlog.** The proxy holds every item it has not delivered
+  in a backlog, in the order it produced them, and each post carries the
+  oldest of them: at most 500 items and 1 MiB of their JSON (one item
+  alone may be larger). A post that got no answer (a timeout, a refused or
+  reset connection) or a transient one (`408`, `429`, `5xx`) leaves its
+  items at the front of the backlog, and the proxy posts the front again
+  after a wait of 1 s, doubling after each failed post to at most 30 s. Once
+  the hub takes a post, the wait is over: the next items go at once. The
+  proxy gives up on no item for its number of posts or its age, so an outage
+  of any length loses only what the backlog has no room for. Any other answer
+  is final: a refusal (`401`, `403`) or another status drops the post's
+  items. While it waits, and while a post is in flight, the proxy keeps
+  moving items from its request-side queue (4096 items; a full queue drops
+  and counts an item, never delaying a request) into the backlog.
+
+  The backlog holds at most 32,768 items and 32 MiB (each item counted at its
+  JSON size). That is eight times the queue, and at one proxy's rate during
+  the outage of 2026-11-22 (395 records in under six minutes) about seven
+  hours of records; the byte bound caps its memory, and its file below, even
+  when records are at their 32 KiB bound. An item that does not fit drops the
+  oldest items not in a post in flight first; they are counted and logged.
+
+  **Kept across a restart.** While the hub does not take its posts, the
+  proxy keeps the backlog in `usage-backlog.json` in `serve-remote
+  --state-dir`, the directory `serve-remote` already requires: from the first
+  failed post until the backlog is empty again it rewrites the file at most
+  every 5 seconds when the backlog changed, and removes it once the backlog
+  is empty. The file is `{"format": "ah-usage-backlog/v1", "items": [...]}`,
+  the items as posted, oldest first, written atomically (a fresh temporary
+  file at mode `0600`, synced and renamed over the old one). A proxy that
+  starts with the file posts its items before any new one. A file that
+  cannot be read safely (a symlink, a file of another owner or with a group
+  or other permission bit, one larger than 64 MiB), that does not parse or
+  that has another format is logged and removed, and a malformed item in it is
+  dropped and counted; neither stops the proxy from starting. The file adds
+  no item to the bounds: what it lists beyond them drops its oldest items, as
+  above. A crash during an outage loses at most the items of its last 5
+  seconds.
+
+  **Re-posts.** The proxy cannot tell whether the hub took a post it got no
+  answer for, and a proxy that restarts re-posts what its file lists even
+  when a post took some of it before the restart; so the hub takes a re-post
+  idempotently, by the record's `requestId`: a record
+  whose request id the session's backlog on the hub already holds is counted
+  in `accepted` and neither queued nor forwarded again. Each record is
+  therefore forwarded once whether or not the hub took the first post, or
+  took part of it (the server drops a handler whose client went away, and the
+  items it attached stay). A record no longer in the session's backlog on the
+  hub (dropped off its front by the bounds, or lost with a hub restart) is not
+  recognized; readers still count each request id once. A post that the hub
+  refused at connect time never reached it, so its re-post is a first
+  delivery. The proxy posts its backlog in order, so a session's notice and
+  records reach the hub in the order it produced them, however long the
+  outage. No field carries this: every proxy sends a `requestId` and the hub
+  has always required one, so a proxy and a hub of either version work
+  together, and against a hub that does not de-duplicate a re-posted record
+  is forwarded twice and counted once.
 
   **Diagnostics.** The proxy logs every post that got no answer with its
-  whole error chain (whether it timed out, was refused or was reset), every
-  transient answer with its status, and a batch it gives up on with its
-  record and notice counts, its last error and up to eight of its sessions.
-  The hub logs at warn level every post that fails (with its error), that
-  takes 2 seconds or longer (a fifth of the proxy's limit), or that it drops
-  unanswered because the client went away, each with its latency in
-  milliseconds and its item count; other posts at debug level.
+  whole error chain (whether it timed out, was refused or was reset) and the
+  number of failed posts in a row, every transient answer with its status,
+  the hub's first final answer after failed posts (how many failed, and how
+  many items the backlog holds), the first refusal (naming the scope the
+  token needs), a post another final answer drops with its record and notice
+  counts, the answer and up to eight of its sessions, and the items the
+  backlog drops for room with the same counts, at most once per post. A
+  backlog file it cannot write is logged at warn level once, until a write
+  succeeds again. The hub logs at warn level every post that fails (with its
+  error), that takes 2 seconds or longer (a fifth of the proxy's limit), or
+  that it drops unanswered because the client went away, each with its
+  latency in milliseconds and its item count; other posts at debug level.
 
 - `GET /api/v1/llm-proxy/context-requests[?wait=<seconds, 0..30>]` (**proxy
   service token with the `llm-usage:write` scope**; tenant-exempt, the handler

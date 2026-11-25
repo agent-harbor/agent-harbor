@@ -1,0 +1,263 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The Developer ID signing credentials of a macOS job, in the forms its
+# signing tools read: the certificate as a PEM bundle for `rcodesign sign
+# --pem-source` and in a temporary keychain for Apple's tools, the
+# provisioning profiles as files, and the App Store Connect key for
+# `notarytool`. Shared by release.yml's `build-macos` and
+# fleet-pin-sign-macos.yml (specs/Packaging.md § Code Signing and
+# Notarization, PKG-AREQ9 item 3), so that both jobs prepare the credentials
+# the same way. The steps are release.yml's, moved here unchanged; the
+# locations are inputs because the release keeps its historical ones and the
+# fleet job keeps everything under RUNNER_TEMP (PKG-AREQ7 item 2).
+#
+# Pair it with ./.github/actions/macos-signing-cleanup in an `if: always()`
+# step, given the same locations, so nothing outlives the job.
+#
+# Uses /bin/bash and absolute /usr/bin paths: `security` and Apple's LibreSSL
+# are not inside the Nix dev shell.
+# Reference: https://gregoryszorc.com/docs/apple-codesign/stable/
+
+name: 'macOS signing credentials'
+description: 'Import the Developer ID certificate, provisioning profiles and notarization key into temporary files'
+
+inputs:
+  certificate:
+    description: 'Base64 Developer ID Application .p12 (PROD_MACOS_CERTIFICATE)'
+    required: true
+  certificate-password:
+    description: 'Password of the .p12 (PROD_MACOS_CERTIFICATE_PWD)'
+    required: true
+  cert-dir:
+    description: 'Directory for the PEM bundle and the temporary keychain (default: $RUNNER_TEMP/codesign)'
+    required: false
+    default: ''
+  profile-app:
+    description: 'Base64 host-app provisioning profile (PROVISION_PROFILE_APP)'
+    required: false
+    default: ''
+  profile-extension:
+    description: 'Base64 FSKit-extension provisioning profile (PROVISION_PROFILE_EXTENSION)'
+    required: false
+    default: ''
+  profile-dir:
+    description: 'Directory the profiles are written to; a leading ~/ is the home directory'
+    required: false
+    default: '~/Library/Developer/Xcode/UserData/Provisioning Profiles'
+  require-profiles:
+    description: "'true' fails when a profile secret is empty; 'false' skips it, as the release does"
+    required: false
+    default: 'false'
+  notary-api-key:
+    description: 'Base64 App Store Connect API key (NOTARY_API_KEY)'
+    required: false
+    default: ''
+  notary-key-path:
+    description: 'Where the .p8 is written; a leading ~/ is the home directory'
+    required: false
+    default: '~/private_keys/AuthKey.p8'
+
+outputs:
+  cert-dir:
+    description: 'The directory holding cert-and-key.pem and the keychain'
+    value: ${{ steps.certificate.outputs.cert-dir }}
+  pem:
+    description: 'The PEM bundle rcodesign --pem-source reads'
+    value: ${{ steps.certificate.outputs.pem }}
+  keychain:
+    description: 'The temporary keychain'
+    value: ${{ steps.certificate.outputs.keychain }}
+  identity:
+    description: 'The code-signing identity the keychain holds'
+    value: ${{ steps.certificate.outputs.identity }}
+  profile-app-path:
+    description: 'The host-app profile file (absent when skipped)'
+    value: ${{ steps.profiles.outputs.profile-app-path }}
+  profile-extension-path:
+    description: 'The extension profile file (absent when skipped)'
+    value: ${{ steps.profiles.outputs.profile-extension-path }}
+  notary-key-path:
+    description: 'The .p8 notarytool reads'
+    value: ${{ steps.notary.outputs.notary-key-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    # Prepare the Developer ID Application certificate in two forms:
+    #   - a PEM bundle for rcodesign (used for the host app and DMG)
+    #   - a temporary keychain entry for Apple's codesign (used for the
+    #     ExtensionKit .appex bundle that rcodesign does not recognize)
+    - name: Prepare Code Signing Certificate
+      id: certificate
+      shell: /bin/bash -eo pipefail {0}
+      env:
+        CERTIFICATE: ${{ inputs.certificate }}
+        CERTIFICATE_PWD: ${{ inputs.certificate-password }}
+        CERT_DIR_INPUT: ${{ inputs.cert-dir }}
+      run: |
+        CERT_DIR="${CERT_DIR_INPUT:-${RUNNER_TEMP:-/tmp}/codesign}"
+        mkdir -p "$CERT_DIR"
+        KEYCHAIN_PATH="$CERT_DIR/app-signing.keychain-db"
+        KEYCHAIN_PASSWORD="$(/usr/bin/openssl rand -hex 12)"
+
+        echo "$CERTIFICATE" | base64 --decode > "$CERT_DIR/cert-modern.p12"
+
+        # The .p12 in GitHub Secrets uses modern AES-256 encryption.
+        # rcodesign's PFX parser may not handle modern formats, so we
+        # extract to PEM using macOS LibreSSL (/usr/bin/openssl) which
+        # reads modern PKCS12 natively.
+        /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
+            -out "$CERT_DIR/cert-and-key.pem" \
+            -nodes -passin pass:"$CERTIFICATE_PWD"
+
+        # Split the bundle into leaf cert, private key, and chain certs, then
+        # re-export a normalized PKCS#12 bundle for Apple's `security import`.
+        # The secret blob can be read by `openssl pkcs12`, but `security import`
+        # rejects it on the macOS runner with a PKCS#12 MAC verification error.
+        # Preserving the certificate chain avoids "no valid identity" after
+        # import when macOS evaluates the code-signing trust chain.
+        /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
+            -clcerts -nokeys \
+            -out "$CERT_DIR/leaf-cert.pem" \
+            -passin pass:"$CERTIFICATE_PWD"
+        /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
+            -nocerts -nodes \
+            -out "$CERT_DIR/private-key.pem" \
+            -passin pass:"$CERTIFICATE_PWD"
+        if ! /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
+            -cacerts -nokeys \
+            -out "$CERT_DIR/chain.pem" \
+            -passin pass:"$CERTIFICATE_PWD"; then
+          : > "$CERT_DIR/chain.pem"
+        fi
+
+        if [[ -s "$CERT_DIR/chain.pem" ]]; then
+          /usr/bin/openssl pkcs12 -export \
+              -inkey "$CERT_DIR/private-key.pem" \
+              -in "$CERT_DIR/leaf-cert.pem" \
+              -certfile "$CERT_DIR/chain.pem" \
+              -out "$CERT_DIR/cert-keychain.p12" \
+              -passout pass:"$KEYCHAIN_PASSWORD"
+        else
+          /usr/bin/openssl pkcs12 -export \
+              -inkey "$CERT_DIR/private-key.pem" \
+              -in "$CERT_DIR/leaf-cert.pem" \
+              -out "$CERT_DIR/cert-keychain.p12" \
+              -passout pass:"$KEYCHAIN_PASSWORD"
+        fi
+
+        /usr/bin/security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+        /usr/bin/security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+        /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+        EXISTING_KEYCHAINS=$(
+          /usr/bin/security list-keychains -d user \
+            | /usr/bin/sed 's/^[[:space:]]*"//; s/"$//'
+        )
+        /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" $EXISTING_KEYCHAINS
+        /usr/bin/security import "$CERT_DIR/cert-keychain.p12" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$KEYCHAIN_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+        if [[ -s "$CERT_DIR/chain.pem" ]]; then
+          /usr/bin/security import "$CERT_DIR/chain.pem" \
+              -k "$KEYCHAIN_PATH" \
+              -T /usr/bin/codesign \
+              -T /usr/bin/security || true
+        fi
+        /usr/bin/security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+        IDENTITY_OUTPUT="$(
+          /usr/bin/security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
+        )"
+        echo "$IDENTITY_OUTPUT"
+        printf '%s\n' "$IDENTITY_OUTPUT" > "$CERT_DIR/find-identity.txt"
+        SIGNING_IDENTITY=$(
+          printf '%s\n' "$IDENTITY_OUTPUT" \
+            | /usr/bin/sed -n 's/.*"\([^"]*\)".*/\1/p' \
+            | /usr/bin/head -1
+        )
+        if [[ -z "$SIGNING_IDENTITY" ]]; then
+          echo "::error::No macOS code signing identity was imported into $KEYCHAIN_PATH"
+          exit 1
+        fi
+
+        # The app is signed with rcodesign --pem-source (keychain-free), so the
+        # keychain identity below is not used for signing on the headless
+        # runner; we still surface the path/identity for any diagnostics.
+        {
+          echo "MACOS_KEYCHAIN_PATH=$KEYCHAIN_PATH"
+          echo "MACOS_SIGNING_IDENTITY=$SIGNING_IDENTITY"
+        } >> "$GITHUB_ENV"
+        {
+          echo "cert-dir=$CERT_DIR"
+          echo "pem=$CERT_DIR/cert-and-key.pem"
+          echo "keychain=$KEYCHAIN_PATH"
+          echo "identity=$SIGNING_IDENTITY"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "PEM certificate extracted to $CERT_DIR/"
+        echo "Imported signing identity: $SIGNING_IDENTITY"
+
+    # Provisioning profiles. The release places them in the Xcode 16+ standard
+    # directory (the legacy ~/Library/MobileDevice/Provisioning Profiles/ is
+    # deprecated) and skips a profile whose secret is not configured, which
+    # builds without an embedded profile (development mode). The fleet job
+    # requires both (PKG-AREQ9 item 3).
+    - name: Install Provisioning Profiles
+      id: profiles
+      shell: bash
+      env:
+        PROFILE_APP: ${{ inputs.profile-app }}
+        PROFILE_EXT: ${{ inputs.profile-extension }}
+        PROFILE_DIR_INPUT: ${{ inputs.profile-dir }}
+        REQUIRE_PROFILES: ${{ inputs.require-profiles }}
+      run: |
+        set -euo pipefail
+        PROFILE_DIR="$PROFILE_DIR_INPUT"
+        if [[ "$PROFILE_DIR" == "~/"* ]]; then
+          PROFILE_DIR="$HOME/${PROFILE_DIR#\~/}"
+        fi
+        mkdir -p "$PROFILE_DIR"
+
+        install_profile() {
+          local secret="$1" name="$2" label="$3" output="$4" what="$5"
+          if [[ -n "$secret" ]]; then
+            echo "$secret" | base64 --decode > "$PROFILE_DIR/$name"
+            echo "$output=$PROFILE_DIR/$name" >> "$GITHUB_OUTPUT"
+            echo "Installed $what provisioning profile"
+          elif [[ "$REQUIRE_PROFILES" == "true" ]]; then
+            echo "::error::$label is not configured; this job needs the $what provisioning profile"
+            return 1
+          else
+            echo "Skipping $what profile ($label secret not configured)"
+          fi
+        }
+
+        # Install host app profile if secret is configured
+        install_profile "$PROFILE_APP" AgentHarbor.provisionprofile \
+            PROVISION_PROFILE_APP profile-app-path "host app"
+        # Install extension profile if secret is configured
+        install_profile "$PROFILE_EXT" AgentHarborFS.provisionprofile \
+            PROVISION_PROFILE_EXTENSION profile-extension-path "FSKit extension"
+
+    # The App Store Connect API key authenticates notarytool without
+    # requiring an Apple ID password or interactive login.
+    - name: Prepare Notarization Key
+      id: notary
+      shell: bash
+      env:
+        API_KEY: ${{ inputs.notary-api-key }}
+        NOTARY_KEY_PATH_INPUT: ${{ inputs.notary-key-path }}
+      run: |
+        set -euo pipefail
+        KEY_PATH="$NOTARY_KEY_PATH_INPUT"
+        if [[ "$KEY_PATH" == "~/"* ]]; then
+          KEY_PATH="$HOME/${KEY_PATH#\~/}"
+        fi
+        mkdir -p "$(dirname "$KEY_PATH")"
+        echo "$API_KEY" | base64 --decode > "$KEY_PATH"
+        echo "notary-key-path=$KEY_PATH" >> "$GITHUB_OUTPUT"

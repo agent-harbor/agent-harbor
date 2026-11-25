@@ -11,6 +11,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 import type { JSX } from 'solid-js';
 
 import { ChangesSidebar } from './ChangesSidebar';
@@ -122,6 +123,16 @@ export const BranchCodeFiltered: Story = {
  */
 export const ManagerFilterShortcuts: Story = {
   render: () => sidebar(640, MANAGER, { filter: '!proposed' }),
+};
+
+/** `?` typed in the filter box: the menu of the filter language's keys. */
+export const FilterKeyMenuOpen: Story = {
+  render: () => sidebar(640, MANAGER),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await canvas.findByTestId('changes-filter-input'), '?');
+    await expect(await canvas.findByTestId('history-completion-popup')).toBeVisible();
+  },
 };
 
 /** A branch session's Specs: the spec diff and the wide-blast-radius files. */

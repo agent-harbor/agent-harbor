@@ -235,10 +235,18 @@ async fn test_session_supervision_effect_namespaces_signed_request_role_pg() {
             let recovery_session = uuid::Uuid::new_v4().to_string();
             store.admit_start(&launch(&recovery_session, "identical-recovery-start")?).await?;
             let authority = store.claim_recovery(&recovery_session, 0, "signed-owner", 60, RecoveryCause::AgentCrash).await?.authority.context("claim authority")?;
-            let attempt = store.record_recovery_attempt(&recovery_session, &authority, RecoveryCause::AgentCrash, "identical-provider-root", Some("resume")).await?;
+            // A recovery attempt persists the generation's instruction (SS-12).
+            let instruction = ah_domain_types::session_supervision::RecoveryInstruction::new(
+                ah_domain_types::session_supervision::RecoveryInstructionIdentity { session_id: recovery_session.clone(), recovery_generation: authority.recovery_attempt },
+                ah_domain_types::session_supervision::RecoveryEvidence::new(ah_domain_types::session_supervision::RecoveryEvidenceRecord::Crash {
+                    crash: ah_domain_types::session_supervision::CrashEvidence::AbnormalExit { code: 3 },
+                })?,
+                None,
+            )?;
+            let attempt = store.record_recovery_attempt(&recovery_session, &authority, RecoveryCause::AgentCrash, "identical-provider-root", Some(&instruction)).await?;
             ensure!(attempt.provider_effect_id != "identical-provider-root");
             ensure!(keys.insert(attempt.recovery_attempt_id.clone()) && keys.insert(attempt.provider_effect_id.clone()));
-            ensure!(store.record_recovery_attempt(&recovery_session, &authority, RecoveryCause::AgentCrash, "identical-provider-root", Some("resume")).await? == attempt);
+            ensure!(store.record_recovery_attempt(&recovery_session, &authority, RecoveryCause::AgentCrash, "identical-provider-root", Some(&instruction)).await? == attempt);
             let mut tx = database.begin_tenant_tx(contexts[1-index].org_id().as_str()).await?;
             let leaked: i64 = sqlx::query_scalar("SELECT count(*) FROM session_obligations WHERE session_id = $1").bind(&session).fetch_one(&mut *tx).await?;
             ensure!(leaked == 0, "database RLS, not just store predicates, must deny cross-tenant reads");

@@ -1727,6 +1727,9 @@ and is reclaimed after its last canonical/parent alias is deleted; the next
 store mutation also sweeps temporary and unreferenced bundle files left by an
 interrupted publication.
 
+A devcontainer started for a session fork is such an ephemeral executor
+([Devcontainer-Forking.md](Devcontainer-Forking.md)).
+
 This durability boundary is intentionally per alias, not a transactional
 multi-alias commit: a crash can expose the completed canonical alias before its
 parent aliases are published. Fresh failed-capture reservation markers have no
@@ -2587,6 +2590,13 @@ asks for `cow-overlay` is told which of `snapshot.zfs`, `snapshot.btrfs` and
 `snapshot.agentharborfs` would have satisfied it, which of them the executor
 advertises, and — separately, because the remedy differs — which are present
 and `unavailable` with the reason the operator gave.
+
+An Agent Harbor VM guest advertises its configured provider as `Available`
+from its image manifest: `snapshot.btrfs` or `snapshot.zfs` on Linux, and
+`snapshot.agentharborfs` on Windows and macOS
+([Cloud-VM-Base-Images.md § 3.2](Cloud-VM-Base-Images.md#32-snapshot-provider-in-vm-guest-images)).
+
+<!-- Added by G6 v5 N5; approved by Zahary Karadjov, 2026-11-21. -->
 
 **`session.root_access` is a non-canonical convention in use today.** Every
 enrollment daemon advertises it (version `1.0.0`, `SystemWide`, `Available`)

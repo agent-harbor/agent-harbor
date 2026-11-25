@@ -11,6 +11,7 @@
  */
 
 import { createSignal, For, Show, type JSX } from 'solid-js';
+import { STATUS_DOT_CLASS } from '../common/status-tone.js';
 import {
   buildDSM,
   computeFeatureCatalogStats,
@@ -37,29 +38,30 @@ export interface FeatureCatalogProps {
 // Constants
 // =============================================================================
 
+/** A feature's dot, in the shared status tones (common/status-tone). */
 const STATUS_DOT: Record<FeatureStatus, string> = {
-  proposed: 'bg-gray-500',
-  approved: 'bg-blue-400',
-  in_progress: 'bg-cyan-400 animate-pulse',
-  completed: 'bg-green-400',
-  deferred: 'bg-gray-600 opacity-50',
+  proposed: STATUS_DOT_CLASS.neutral,
+  approved: STATUS_DOT_CLASS.queued,
+  in_progress: `${STATUS_DOT_CLASS.active} animate-pulse`,
+  completed: STATUS_DOT_CLASS.success,
+  deferred: STATUS_DOT_CLASS.skipped,
 };
 
 function priorityColor(p: FeaturePriority): string {
   const n = parseInt(p.slice(1), 10);
-  if (n <= 2) return 'text-red-400 bg-red-500/20';
-  if (n <= 4) return 'text-orange-400 bg-orange-500/15';
-  if (n <= 6) return 'text-yellow-400 bg-yellow-500/10';
-  if (n <= 8) return 'text-gray-400 bg-gray-500/10';
-  return 'text-gray-500 bg-gray-700/10';
+  if (n <= 2) return 'text-status-error bg-status-error/20';
+  if (n <= 4) return 'text-status-warning-text bg-status-warning/15';
+  if (n <= 6) return 'text-status-waiting-text bg-status-waiting/10';
+  if (n <= 8) return 'text-secondary bg-surface-hover';
+  return 'text-muted bg-surface-hover/50';
 }
 
 const COMPLEXITY_LABEL: Record<FeatureComplexity, { text: string; cls: string }> = {
-  trivial: { text: 'T', cls: 'text-green-500' },
-  low: { text: 'L', cls: 'text-green-400' },
-  medium: { text: 'M', cls: 'text-yellow-400' },
-  high: { text: 'H', cls: 'text-orange-400' },
-  very_high: { text: 'XH', cls: 'text-red-400' },
+  trivial: { text: 'T', cls: 'text-status-success' },
+  low: { text: 'L', cls: 'text-status-success' },
+  medium: { text: 'M', cls: 'text-status-waiting-text' },
+  high: { text: 'H', cls: 'text-status-warning-text' },
+  very_high: { text: 'XH', cls: 'text-status-error' },
 };
 
 const ROW_HEIGHT = 26;
@@ -225,7 +227,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
       onPointerUp={onGlobalPointerUp}
     >
       {/* Header */}
-      <div class="flex items-center justify-between px-3 py-1.5 border-b border-white/[0.06] flex-shrink-0">
+      <div class="flex items-center justify-between px-3 py-1.5 border-b border-bdr flex-shrink-0">
         <div class="flex items-center gap-3">
           <span class="text-[10px] font-bold uppercase tracking-wider text-muted">
             Feature Catalog
@@ -234,7 +236,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
             {stats().total} features · {stats().dependencyCount} deps · {stats().completionPercent}%
           </span>
           <Show when={stats().highPriorityCount > 0}>
-            <span class="text-[8px] px-1 rounded bg-red-500/20 text-red-400">
+            <span class="text-[8px] px-1 rounded bg-status-error/20 text-status-error">
               {stats().highPriorityCount} high-pri
             </span>
           </Show>
@@ -246,8 +248,8 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
             onClick={() => sortNow()}
             class={`text-[8px] px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
               needsSort()
-                ? 'border-cyan-500/30 text-cyan-400 bg-cyan-500/10'
-                : 'border-white/[0.06] text-muted hover:text-primary'
+                ? 'border-brand-primary/30 text-brand bg-brand-primary/10'
+                : 'border-bdr text-muted hover:text-primary'
             }`}
             title="Re-sort features by priority and dependencies"
           >
@@ -258,8 +260,8 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
             onClick={() => setFinePriority(v => !v)}
             class={`text-[8px] px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
               finePriority()
-                ? 'border-cyan-500/30 text-cyan-400 bg-cyan-500/10'
-                : 'border-white/[0.06] text-muted hover:text-primary'
+                ? 'border-brand-primary/30 text-brand bg-brand-primary/10'
+                : 'border-bdr text-muted hover:text-primary'
             }`}
             title={
               finePriority() ? 'Priority: P1-P10 (fine)' : 'Priority: P1,P3,P5,P7,P10 (coarse)'
@@ -273,7 +275,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
             placeholder="Filter..."
             value={filter()}
             onInput={e => setFilter(e.currentTarget.value)}
-            class="text-[10px] bg-transparent border border-white/[0.06] rounded px-2 py-0.5 text-primary placeholder-muted w-28 outline-none focus:border-cyan-500/30"
+            class="text-[10px] bg-transparent border border-bdr rounded px-2 py-0.5 text-primary placeholder-muted w-28 outline-none focus:border-brand-primary/30"
           />
           <Show when={props.onClose}>
             <button
@@ -291,7 +293,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
         <div class="flex-1 overflow-y-auto min-w-0">
           {/* Column headers */}
           <div
-            class="flex items-center px-3 text-[8px] font-bold uppercase tracking-wider text-muted border-b border-white/[0.04] sticky top-0 bg-surface-page z-10"
+            class="flex items-center px-3 text-[8px] font-bold uppercase tracking-wider text-muted border-b border-bdr-subtle sticky top-0 bg-surface-page z-10"
             style={{ height: `${ROW_HEIGHT}px` }}
           >
             <span class="w-4" />
@@ -325,10 +327,10 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
                   }}
                   class={`
                     flex items-center w-full text-left px-3 font-mono
-                    transition-colors cursor-pointer border-b border-white/[0.02]
-                    ${isSelected() ? 'bg-cyan-500/10 text-cyan-300' : ''}
-                    ${isDep() ? 'bg-blue-500/8 text-blue-300' : ''}
-                    ${isDependent() ? 'bg-green-500/8 text-green-300' : ''}
+                    transition-colors cursor-pointer border-b border-bdr-subtle
+                    ${isSelected() ? 'bg-brand-primary/10 text-brand' : ''}
+                    ${isDep() ? 'bg-[var(--lane-5)]/8 text-[var(--lane-5)]' : ''}
+                    ${isDependent() ? 'bg-[var(--lane-4)]/8 text-[var(--lane-4)]' : ''}
                     ${!isSelected() && !isDep() && !isDependent() ? 'text-secondary hover:bg-surface-hover/30' : ''}
                     ${feature.status === 'deferred' ? 'opacity-40' : ''}
                   `}
@@ -343,7 +345,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
                   {/* Priority — click-and-drag to scrub */}
                   <span
                     class={`text-[8px] font-bold px-1 rounded w-7 text-center inline-block select-none ${priorityColor(displayPriority())} ${
-                      scrubPreview() ? 'ring-1 ring-cyan-400/50' : ''
+                      scrubPreview() ? 'ring-1 ring-brand-primary/50' : ''
                     }`}
                     style={{ cursor: 'grab' }}
                     onPointerDown={e =>
@@ -364,12 +366,12 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
 
                   {/* Dep counts */}
                   <span
-                    class={`text-[9px] w-6 text-center flex-shrink-0 ${depCount() > 0 ? 'text-blue-400' : 'text-gray-700'}`}
+                    class={`text-[9px] w-6 text-center flex-shrink-0 ${depCount() > 0 ? 'text-[var(--lane-5)]' : 'text-muted'}`}
                   >
                     {depCount() > 0 ? depCount() : '·'}
                   </span>
                   <span
-                    class={`text-[9px] w-6 text-center flex-shrink-0 ${revDepCount() > 0 ? 'text-green-400' : 'text-gray-700'}`}
+                    class={`text-[9px] w-6 text-center flex-shrink-0 ${revDepCount() > 0 ? 'text-[var(--lane-4)]' : 'text-muted'}`}
                   >
                     {revDepCount() > 0 ? revDepCount() : '·'}
                   </span>
@@ -383,8 +385,8 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
         <Show when={selectedFeature()}>
           {/* Divider handle */}
           <div
-            class={`w-1 flex-shrink-0 cursor-col-resize hover:bg-cyan-500/20 transition-colors ${
-              isDraggingDivider() ? 'bg-cyan-500/30' : 'bg-white/[0.04]'
+            class={`w-1 flex-shrink-0 cursor-col-resize hover:bg-brand-primary/20 transition-colors ${
+              isDraggingDivider() ? 'bg-brand-primary/30' : 'bg-bdr'
             }`}
             onPointerDown={onDividerPointerDown}
             title="Drag to resize"
@@ -423,7 +425,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
 
                   <Show when={f.dependsOn.length > 0}>
                     <div class="text-[9px]">
-                      <span class="text-blue-400 font-bold">
+                      <span class="text-[var(--lane-5)] font-bold">
                         Depends on ({f.dependsOn.length}):
                       </span>
                       <div class="mt-1 space-y-0.5">
@@ -432,7 +434,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
                             const dep = props.features.find(x => x.id === depId);
                             return (
                               <button
-                                class="block text-blue-300 hover:text-blue-200 cursor-pointer text-left"
+                                class="block text-[var(--lane-5)] hover:text-primary cursor-pointer text-left"
                                 onClick={e => {
                                   e.stopPropagation();
                                   setSelectedId(depId);
@@ -449,7 +451,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
 
                   <Show when={(reverseDeps().get(f.id) ?? []).length > 0}>
                     <div class="text-[9px]">
-                      <span class="text-green-400 font-bold">
+                      <span class="text-[var(--lane-4)] font-bold">
                         Depended on by ({(reverseDeps().get(f.id) ?? []).length}):
                       </span>
                       <div class="mt-1 space-y-0.5">
@@ -458,7 +460,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
                             const rev = props.features.find(x => x.id === revId);
                             return (
                               <button
-                                class="block text-green-300 hover:text-green-200 cursor-pointer text-left"
+                                class="block text-[var(--lane-4)] hover:text-primary cursor-pointer text-left"
                                 onClick={e => {
                                   e.stopPropagation();
                                   setSelectedId(revId);

@@ -114,7 +114,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
   return (
     <Show when={props.isOpen ?? true}>
       {/* Modal Backdrop */}
-      <div class="fixed inset-0 bg-black/50 z-40" onClick={handleClose} />
+      <div class="modal-backdrop fixed inset-0 z-40" onClick={handleClose} />
 
       {/* Modal Content */}
       <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -151,7 +151,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
               class="w-full px-3 py-2 border border-bdr rounded-md
                      bg-surface-hover text-heading
                      placeholder-muted dark:placeholder-muted
-                     focus:outline-none focus:ring-2 focus:ring-blue-500"
+                     focus:outline-none focus:ring-2 focus:ring-brand-primary"
             />
           </div>
 
@@ -185,7 +185,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                           type="checkbox"
                           checked={viewModel.isFileSelected(file.path)}
                           onChange={() => handleFileToggle(file.path)}
-                          class="mr-3 h-4 w-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500"
+                          class="mr-3 h-4 w-4 accent-brand-primary rounded border-bdr-interactive focus:ring-brand-primary"
                         />
                         <div class="flex-1 min-w-0">
                           <div class="flex items-center justify-between">
@@ -244,7 +244,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                               onClick={() => handleInclusionModeChange(file.path, 'full')}
                               class={`px-3 py-1 text-xs rounded ${
                                 viewModel.getInclusionMode(file.path) === 'full'
-                                  ? 'bg-blue-600 text-heading'
+                                  ? 'bg-brand-primary text-inverse'
                                   : 'bg-surface-hover text-primary'
                               }`}
                             >
@@ -254,7 +254,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                               onClick={() => handleInclusionModeChange(file.path, 'sections')}
                               class={`px-3 py-1 text-xs rounded ${
                                 viewModel.getInclusionMode(file.path) === 'sections'
-                                  ? 'bg-blue-600 text-heading'
+                                  ? 'bg-brand-primary text-inverse'
                                   : 'bg-surface-hover text-primary'
                               }`}
                             >
@@ -264,7 +264,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                               onClick={() => handleInclusionModeChange(file.path, 'range')}
                               class={`px-3 py-1 text-xs rounded ${
                                 viewModel.getInclusionMode(file.path) === 'range'
-                                  ? 'bg-blue-600 text-heading'
+                                  ? 'bg-brand-primary text-inverse'
                                   : 'bg-surface-hover text-primary'
                               }`}
                             >
@@ -291,8 +291,8 @@ export function FileContextSelector(props: FileContextSelectorProps) {
             </button>
             <button
               onClick={handleClose}
-              class="px-4 py-2 text-sm bg-blue-600 text-heading
-                     hover:bg-blue-700 rounded-md"
+              class="px-4 py-2 text-sm bg-brand-primary text-inverse
+                     hover:bg-brand-hover rounded-md"
             >
               Apply Selection
             </button>

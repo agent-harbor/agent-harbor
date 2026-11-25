@@ -12,8 +12,15 @@
 // BI2 — Phase-1 oneshot bootstrap (the `ExecStart` of
 // `ah-bootstrap.service`). Not user-facing.
 pub mod bootstrap_from_carrier;
+// Decision A of the cloud launchers: runtime selection of the OSS Hub
+// appliance's TLS mode and database (library; the hidden command is
+// `ah server hub-select`).
 #[cfg(unix)]
 pub mod drop_privs_exec;
+#[cfg(unix)]
+pub mod hub_select;
+#[cfg(unix)]
+pub mod hub_selection;
 // M13 — the Windows counterpart of `drop-privs-exec`: obtain a primary
 // token for the resolved user (no stored credential), load their
 // profile, and `CreateProcessAsUserW` the agent.
@@ -82,6 +89,7 @@ pub mod service_activator;
 pub mod safety_controller;
 
 /// `ah server set-password`: the WebUI sign-in password (Self-Hosted-Fleet §3.9).
+pub mod maintenance;
 pub mod set_password;
 
 pub mod bootstrap_token;
@@ -230,6 +238,9 @@ pub enum ServerCommands {
     /// an argument or an environment variable; stores only its hash.
     #[command(name = "set-password")]
     SetPassword(set_password::SetPasswordArgs),
+    /// Offline maintenance of `daemon.sqlite` (drop the migrated legacy
+    /// history tables, `VACUUM`), for a stopped server.
+    Maintenance(maintenance::MaintenanceArgs),
     /// Generate (`--init`) or show the one-time token with which a freshly
     /// booted self-hosted hub is claimed by its owner
     /// (`ah login --server <url> --bootstrap-token <token>`).
@@ -240,6 +251,14 @@ pub enum ServerCommands {
     /// fingerprint, the `_fp_` suffix of the bootstrap token.
     #[command(name = "tls-internal")]
     TlsInternal(tls_internal::TlsInternalArgs),
+    /// Decision A of the cloud launchers: at boot, read the launcher's
+    /// `/etc/ah/hub-launcher.env`, select the TLS mode and the database of the
+    /// OSS Hub appliance, record the choice on the data volume and publish it
+    /// as markers on tmpfs. The `ExecStart` of `ah-hub-selection.service`.
+    /// NOT user-facing.
+    #[cfg(unix)]
+    #[command(name = "hub-select", hide = true)]
+    HubSelect(hub_select::HubSelectArgs),
 }
 
 impl ServerArgs {
@@ -296,8 +315,11 @@ impl ServerArgs {
             Some(ServerCommands::ActivateRoot(args)) => args.run().await,
             Some(ServerCommands::Footprint(args)) => args.run().await,
             Some(ServerCommands::SetPassword(args)) => args.run(config).await,
+            Some(ServerCommands::Maintenance(args)) => args.run().await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
+            #[cfg(unix)]
+            Some(ServerCommands::HubSelect(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.

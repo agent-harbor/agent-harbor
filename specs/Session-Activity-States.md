@@ -432,10 +432,18 @@ that publishes no state at all.
      connection is not attached when the stop is made (it is still
      connecting, or reconnecting) is sent the stop when it attaches within
      a minute of the stop, while the row still holds the stop (`stopping`,
-     `stopped` or `cancelled`); a row a resume has moved on since is not
-     stopped again (amended 2026-11-15 when building it: a recorder that
-     starts the daemon itself connects with backoff, and its agent can
-     already run);
+     `stopped` or `cancelled`) and no resume has recorded its start in the
+     session's log since the stop (a `resuming` status, a `session_resumed`
+     event or a local fork's attempt-started marker, the starts every
+     resume path records before the session runs again,
+     [§ A stop or a lost execution does not end a session](#a-stop-or-a-lost-execution-does-not-end-a-session));
+     a session a resume has moved on since is not stopped again, even when
+     the resumed execution's recorder attaches before the resume writes the
+     row (amended 2026-11-15 when building it:
+     a recorder that starts the daemon itself connects with backoff, and its
+     agent can already run; amended 2026-11-24: the row alone let a kept
+     stop reach a resume whose recorder attached first, and the stop cannot
+     name its recorder, which mints its own identity when it attaches);
    - every other stop the daemon makes (a stop or cancel of a session whose
      launch it signals, `DetachedOwnerStop`) writes `stopping` to the
      session row before it signals anything. A row that reads `stopping` (or
@@ -1247,7 +1255,10 @@ grants are designed, and its reads stay as they were.
   ("inbox backfill: 4380/4612 sessions indexed, 232 not yet indexed"),
   and the WebUI's inbox line as "232 sessions not yet indexed
   (4380/4612)"; while the line shows, the bell's empty list does not say
-  "Nothing waits for you".
+  "Nothing waits for you". A read-only server (one built without the
+  task executor, to replay or inspect a database) runs no backfill: it
+  starts no background task, and a session without a row shows
+  `unknown` there.
 
 Amendments made by the M16 implementation (2026-11-18), against the design
 note and plan this section was written from:

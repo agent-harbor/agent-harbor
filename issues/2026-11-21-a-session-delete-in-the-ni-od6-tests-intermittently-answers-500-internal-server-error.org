@@ -1,0 +1,137 @@
+#+TITLE: A session DELETE in the NI-OD6 tests intermittently answers 500 "Internal server error"
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-23
+  :resolved_in: 02ee70a7be
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor origin/agents @ 43cd90f38ce and @ 55d105819ed (cause measured), and spend-otel @ da78fdda4c6 (the same code merged)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (delete_session, delete_held_session; tests::ChannelHub::delete_in_team and the test_ni_od6_* tests), crates/ah-rest-server/src/session_deletion.rs
+  :END:
+
+* Observed
+
+  The =handlers::sessions::tests::test_ni_od6_*= group fails intermittently
+  in =ah-rest-server='s lib tests. The test's =DELETE /api/v1/sessions/{id}=
+  (routed straight to =delete_session= by =ChannelHub::delete_in_team=)
+  answers =500= with the problem document's generic detail
+  ="Internal server error"=. The test's =status.is_success()= assertion fails
+  and the rest of the test never runs.
+
+  Run four times on each tree with
+  =just test-rust-package-focused ah-rest-server -E 'test(test_ni_od6_) | test(test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel)'=:
+  - On =origin/agents= @ 43cd90f38ce,
+    =test_ni_od6_a_parent_in_another_team_is_told_nothing= failed in 4 of 4
+    runs and =test_ni_od6_a_deleted_sub_session_keeps_the_outcome_it_had= in
+    2 of 4.
+  - On the Spend-Circuit-Breakers merge of that tree (spend-otel @
+    da78fdda4c6), =test_ni_od6_a_parent_in_another_team_is_told_nothing=
+    failed in 3 of 4 and =test_ni_od6_deleting_a_sub_session_tells_its_parent_why=
+    in 1 of 4. In another run =test_ni_od6_a_deleted_session_is_in_no_channel_whatever_its_status=
+    failed the same way.
+
+  The other od6 tests passed in those runs. Which tests fail changes from run
+  to run, so the failure depends on timing, not on any one test's data.
+  Spend-Circuit-Breakers did not cause it: it fails the same way on
+  =origin/agents= without that campaign's changes, and the spend tables have
+  no foreign key to =sessions=.
+
+* Expected
+
+  =specs/Session-Activity-States.md= § "Abandoning a session is deleting it"
+  (operator decision NI-OD6, 2026-11-10):
+  - *Deletion.* =DELETE /api/v1/sessions/{id}= cancels the session and removes
+    it. Once it answers, the session is in no channel. Only a body that is
+    neither empty nor ={ "reason": ... }= is refused, with =400=.
+  - *A sub-session's reason reaches its parent.* The parent is told only when
+    the deleting caller's team scope can see it (the S2 case these tests
+    check).
+
+  None of the od6 tests sends a refused body, and none of them sets up a
+  failure (no executor route, no unavailable database). Each deletion should
+  succeed every time.
+
+* Evidence
+
+  - Logs of the four-run loops:
+    =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/land/a2-flaky.log=
+    (=origin/agents=) and =.../land/m2-flaky.log= (the merge). The summary
+    is in =.../land/merge-report.md=.
+  - Each test writes its own report of both DELETE answers to its test log
+    (=create_test_log("ni_od6_cross_team_parent")= and the like).
+
+  The cause, measured on 2026-11-21 (nixos-ci-bare-002, origin/agents @
+  55d105819ed): with a temporary =tracing_subscriber::fmt= (filter
+  =warn,ah_rest_server=debug=) installed in =ChannelHub::new= and the od6
+  group run four times under =--no-capture= with =RUST_MIN_STACK=16777216=
+  (so the separate test-stack overflow does not abort it), three of the four
+  runs failed one or two od6 tests, and every failing DELETE logged:
+
+  #+begin_example
+  ERROR ah_rest_server::error: internal server error suppressed from client response
+    error=failed to cancel session: Database error: error returned from database: (code: 5) database is locked
+  ERROR ah_rest_server::error: internal server error suppressed from client response
+    error=failed to cancel session: Database error: error returned from database: (code: 517) database is locked
+  #+end_example
+
+  The text "failed to cancel session: <error>" comes from
+  =maybe_safety_fallback_stop(state, session_id, &e, "cancel session")=, not
+  from the =controller.cancel_task= branch (that one says "...; it was not
+  deleted"). In =delete_held_session= that call follows a failed
+  =state.session_store.add_session_event(session_id, event)=, the session's
+  cancelled status event. =is_db_unavailable= does not classify
+  =SQLITE_BUSY= as an outage, so =maybe_safety_fallback_stop= returns
+  =ServerError::Internal= and the client sees the generic 500. Code 5 is
+  =SQLITE_BUSY= and code 517 is =SQLITE_BUSY_SNAPSHOT=: a transaction that
+  began as a reader tried to write after another connection committed, which
+  no busy timeout can wait out. So the cancelled-status append runs a
+  deferred read-then-write transaction (the session event append, and the
+  persisted wait-state row it advances in the same transaction) that races
+  another writer of the deletion. The temporary subscriber was removed
+  afterwards (=cmp= identical); the log is
+  =nixos-ci-bare-002:~/ah/fixes/spend-otel-b2/scratch/od6/diag.log=.
+
+* Suggested direction
+
+  Fix the session event append's transaction, which is where the measured
+  failure is: begin the read-then-write transaction of
+  =add_session_event= (and the wait-state advance inside it) =IMMEDIATE=, or
+  retry the whole transaction on =SQLITE_BUSY= / =SQLITE_BUSY_SNAPSHOT=, as
+  the 2026-11-09 issue proposes for the workspace delete. A busy SQLite is
+  also no reason for a delete to answer 500 with a generic detail: the
+  handler could retry the append before failing. A test retry would only
+  hide it.
+
+* Related
+
+  - =issues/2026-11-09-a-workspace-delete-racing-another-sqlite-writer-answers-500-database-is-locked.org=
+    (the same 500 shape on another delete route).
+  - =issues/2026-10-16-a-channel-update-fails-with-busy-snapshot-under-concurrent-writes.org=
+    (the read-then-write window).
+  - =specs/Session-Activity-States.md= § "Abandoning a session is deleting it".
+
+* Resolution
+
+  Fixed in =02ee70a7be=, for the row delete. The logged text "failed to cancel
+  session: ... database is locked" is =maybe_safety_fallback_stop='s with op
+  "cancel session", and =delete_held_session= passes that same op for a failed
+  =add_session_event= and for a failed =session_store.delete_session=, so the
+  measurement above does not tell the two apart. =SessionStore::delete= read the
+  session's placement before its =DELETE= wrote, in a deferred SQLite
+  transaction; a concurrent commit then made the promotion to a writer fail with
+  =SQLITE_BUSY= / =SQLITE_BUSY_SNAPSHOT=, whatever the busy timeout. It now
+  starts with a no-op =UPDATE= of the session row ("A transaction that will
+  write must write first", =specs/State-Persistence.md=).
+
+  Regression tests: =crates/ah-local-db/tests/session_delete_write_first.rs=
+  holds the SQLite writer lock while the delete starts; both tests failed with
+  "database is locked" before the change and pass after. The =test_ni_od6_*=
+  group passed 20 of 20 runs after it.
+
+  Not shown: the group's failure rate on the unfixed tree in this session, and
+  that the delete (not the event append) was the failing statement in the
+  original captures. =SessionEventStore::append= is a single =INSERT ... SELECT=
+  and takes the write lock at its start, so it is not a read-then-write
+  transaction; the issue's suggestion about it was not acted on. If the 500
+  recurs, capture which call fails.

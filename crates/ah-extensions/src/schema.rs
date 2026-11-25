@@ -119,6 +119,18 @@ pub enum CredentialKind {
     BearerToken,
 }
 
+impl CredentialKind {
+    /// The manifest spelling of the kind (`api_key`, `oauth_subscription`,
+    /// `bearer_token`), which is also the `--kind` of `ah credentials add`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiKey => "api_key",
+            Self::OauthSubscription => "oauth_subscription",
+            Self::BearerToken => "bearer_token",
+        }
+    }
+}
+
 /// Where a resolved credential is materialized into the launched agent's
 /// sandbox. Serialized as a single-key inline table, e.g.
 /// `inject_as = { env = "FIGMA_API_KEY" }`.
@@ -269,6 +281,43 @@ pub struct Credential {
 
     /// Where the resolved secret is materialized into the agent sandbox.
     pub inject_as: InjectTarget,
+}
+
+impl Credential {
+    /// The `ah credentials add` command that seals this credential, as every
+    /// setup hint prints it: the `ah workspace init --with` hint
+    /// (`specs/Workspace-Templates.md`) and the WebUI's **Configure
+    /// Credentials** wizard, through the Department Connector catalog
+    /// (`specs/Department-SaaS-Connectors.md` § "WebUI Surface"). One function,
+    /// so the two surfaces cannot word it differently.
+    ///
+    /// The service is the one the manifest declares (operator decision H),
+    /// which is what the launch and the broker look the credential up under;
+    /// it is never the Extension's name, which no vault entry is keyed by. A
+    /// credential that declares none (only outside `saas-connector`s) gets the
+    /// placeholder `<service>`. An OAuth credential signs in, which takes the
+    /// operator's registered `--client-id`
+    /// (`specs/Department-SaaS-Connectors.md` § "Vault Sealing & OAuth2
+    /// Flows"). The flag is printed for every `oauth_subscription`, including
+    /// the services `ah credentials add` has no sign-in profile for, which
+    /// ignore it; whether to print it only for those with a profile is an open
+    /// operator question
+    /// (`issues/2026-11-19-connector-hints-pass-client-id-to-services-without-an-oauth-sign-in-profile.org`).
+    /// The command carries no secret: `ah credentials add` prompts for it or
+    /// runs the sign-in.
+    pub fn add_command(&self) -> String {
+        let service = self.service.as_deref().unwrap_or("<service>");
+        let client_id = if self.kind == CredentialKind::OauthSubscription {
+            " --client-id <ID>"
+        } else {
+            ""
+        };
+        format!(
+            "ah credentials add --service {service} --credential {} --kind {}{client_id}",
+            self.name,
+            self.kind.as_str()
+        )
+    }
 }
 
 /// The `[pricing]` table — declares that an Extra is a **paid** Extra whose
@@ -3245,6 +3294,25 @@ forbidden_tools = ["*"]
         match parse(text) {
             Ok(_) => panic!("expected a rejection for:\n{text}"),
             Err(error) => error.to_string(),
+        }
+    }
+
+    /// `CredentialKind::as_str` is the serde (manifest) spelling of every
+    /// kind. `Credential::add_command` prints it as `--kind`, where the
+    /// `ah workspace init --with` hint used to print the serde value, so this
+    /// pins the hint's text to what it was before the generator moved here.
+    #[test]
+    fn credential_kind_as_str_is_its_manifest_spelling() {
+        for kind in [
+            CredentialKind::ApiKey,
+            CredentialKind::OauthSubscription,
+            CredentialKind::BearerToken,
+        ] {
+            assert_eq!(
+                serde_json::to_value(kind).expect("serializes"),
+                serde_json::Value::String(kind.as_str().to_string()),
+                "{kind:?}"
+            );
         }
     }
 

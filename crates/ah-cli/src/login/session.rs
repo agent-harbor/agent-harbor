@@ -434,7 +434,7 @@ impl SessionStore {
 /// unlinked first, while a symlink or anything else at the path is refused.
 /// The reclaim stays fail-closed — losing the race to a planted path can only
 /// make the create fail, never make it follow a link.
-fn create_private_file(path: &Path) -> Result<fs::File> {
+pub(crate) fn create_private_file(path: &Path) -> Result<fs::File> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => fs::remove_file(path)
             .with_context(|| format!("reclaim stale temp file {}", path.display()))?,

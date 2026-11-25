@@ -102,6 +102,10 @@ ah claude "prompt" --no-sandbox         # disable sandbox
 - If not in a branch, the named provider is used
 - `--no-snapshots` and `--fs-snapshots disable` disable snapshot creation entirely
 
+In a devcontainer, `ah branch` creates the branch in the same container. A
+session fork into a new container is specified in
+[Devcontainer-Forking.md](Devcontainer-Forking.md).
+
 ### `ah branch exec` — Execute in Branch
 
 Runs a command in the context of a branch without entering an interactive
@@ -123,8 +127,10 @@ This:
    compatibility aliases above)
 3. Sets CWD to the branch path. When the branch's working copy is a CoW clone
    elsewhere, Linux builds a path-preserving view first — the clone's dataset
-   root is bind-mounted over the source dataset's mount point in a private
-   mount namespace — so the branch path **is** the repository's usual path,
+   root is bind-mounted over the source dataset's mount point in a mount
+   namespace of the command's own, whose tree is a recursive slave of the
+   caller's (the bind never leaks out; the host's later unmounts still reach the
+   view) — so the branch path **is** the repository's usual path,
    absolute paths stay valid, and the repository's siblings in the dataset are
    the branch's copies too. Agent launchers given `--branch` enter the same
    view, and a nested launch confirms by inode that it is inside the view

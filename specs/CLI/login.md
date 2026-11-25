@@ -497,6 +497,25 @@ same fields as `connection=`, `dialed=`, `connecting-since=` with `attempt=`,
 `identity-not-after=` with `identity-expired=`, and `(daemon offline)` or
 `(no live status; its daemon is not running it)`.
 
+A host whose configuration declares a vault join (`[servers.<name>]
+join_vault = true`, [Self-Hosted-Fleet.md §3.2.2](../Self-Hosted-Fleet.md#322-declared-vault-device-enrollment-through-the-per-user-daemon))
+also gets the join's state from its status record (`vault/join-status.json`,
+written by the per-user daemon, read without it). The text form adds a line
+`vault join (<name>, <url>): …`: `waiting for approval`, `joined the vault
+<FP> as device <id>` or `error: <reason>`, and while a request waits its
+fingerprint (`XXXX:XXXX:XXXX:XXXX`) and word phrase, when it was posted and
+when the server drops it, and the command to run on a trusted device,
+`ah credentials device approve <FP>`. With `--json`, the object of the row
+whose `remote_server` is that server carries it as `vault_join` (`state`,
+`server`, `catalog_name`, `updated_at_ms`, `request` with `device_id`,
+`device_name`, `fingerprint`, `fingerprint_phrase`, `posted_at_ms` and
+`expires_at_ms`, `pinned_vault_fingerprint`, `device_id`,
+`vault_fingerprint`, `moved_aside`, `pulled`, `last_error`, and
+`approve_command` while a request waits). When no row is for that server (no
+session yet, or remote tasks off), the array gets an element of its own,
+`{"kind": "vault_join", "remote_server": <url>, "vault_join": {…}}`, unless a
+`<NAME>` filter is given. Nothing in it is secret.
+
 The operator forms (the unattended form, `pause`, `resume`, `set-default`,
 `reload`, `service`, `ah logout --enrollment`) are gated by the
 `ah-enroll-admin` Unix group, as `ah enroll` was: the registry and the

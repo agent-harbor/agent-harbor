@@ -43,8 +43,8 @@ pub struct PortalPage {
     pub page: &'static str,
     /// The WebUI route. Always starts with `/portal/`.
     pub route: &'static str,
-    /// Whether the TUI dashboard shows this page. No page does yet (M11 does
-    /// not add a TUI page; the limits page is AL43).
+    /// Whether the TUI dashboard shows this page. The limits page does (AL43's
+    /// page, opened in the dashboard by an M11 `OpenTarget`).
     pub tui: bool,
 }
 
@@ -53,7 +53,7 @@ pub struct PortalPage {
 pub const PORTAL_PAGES: &[PortalPage] = &[PortalPage {
     page: "account-limits",
     route: "/portal/account-limits",
-    tui: false,
+    tui: true,
 }];
 
 /// Looks a page up by exact name. Names such as `constructor` never resolve.

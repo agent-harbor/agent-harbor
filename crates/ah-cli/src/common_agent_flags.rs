@@ -437,6 +437,17 @@ pub struct CommonAgentFlags {
     #[arg(long = "read-only-workspace", hide = true)]
     pub read_only_workspace: bool,
 
+    /// Paths hidden in the sandbox (`ah agent start --blacklist`). Hidden: the
+    /// REST server's launch surface for a task's `sandbox.blacklist-paths`.
+    #[arg(long = "blacklist", value_name = "PATH", hide = true)]
+    pub blacklist: Vec<std::path::PathBuf>,
+
+    /// Paths bound read-only in the sandbox (`ah agent start --mount-ro`).
+    /// Hidden: the REST server's launch surface for a task's
+    /// `sandbox.ro-paths`.
+    #[arg(long = "mount-ro", value_name = "PATH", hide = true)]
+    pub mount_ro: Vec<std::path::PathBuf>,
+
     /// Enable desktop automation session.
     /// Use without a value for auto-allocation, or specify a session name.
     #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "auto")]
@@ -1137,6 +1148,8 @@ impl CommonAgentFlags {
             no_sudo_daemon: self.no_sudo_daemon,
             allow_dynamic_domains: self.allow_dynamic_domains,
             read_only_workspace: self.read_only_workspace,
+            blacklist: self.blacklist,
+            mount_ro: self.mount_ro,
         })
     }
 }
@@ -2556,6 +2569,8 @@ mod tests {
             sandbox_mode: None,
             mount_rw: Vec::new(),
             read_only_workspace: false,
+            blacklist: Vec::new(),
+            mount_ro: Vec::new(),
             data_sources: Vec::new(),
         }
     }

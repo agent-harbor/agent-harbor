@@ -7,8 +7,8 @@
 Release dry run 44565465437 lost its macOS job to GitHub's default 360-minute
 limit while it built `codex-0.128.0` (nixpkgs' `pkgs.codex`) from source: that
 derivation is not on cache.nixos.org, release jobs cannot push to Attic, and
-the build took one to more than three hours
-(issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
+the build took one to more than three hours (resolved issue, in git history:
+issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
 The operator decided (C1 (a), Zahary Karadjov, 2026-11-20) that the bundle
 takes upstream's prebuilt codex at 0.154.0, today's `codex-default`, through
 `mkCodexVersionEntry` (nix/package-sets/tools.nix), and that `build-macos`
@@ -32,7 +32,8 @@ This contract checks:
    `--static-only` skips this part, for hosts without Nix.
 
 It also checks that the files the bundle ships run without Nix
-(issues/2026-11-20-the-macos-app-bundles-a-codex-wrapper-that-execs-a-nix-store-path.org).
+(resolved issue, in git history:
+issues/2026-11-20-the-macos-app-bundles-a-codex-wrapper-that-execs-a-nix-store-path.org).
 In the Nix package `bin/codex` is a `makeBinaryWrapper` wrapper that execs an
 absolute /nix/store path, and codex >= 0.143.0 needs `codex-code-mode-host`
 beside its real executable:
@@ -43,7 +44,7 @@ beside its real executable:
    mutated copy that must be rejected.
 4. Against a fixture output shaped like the real one (a wrapper `bin/codex`
    naming a store path, the real `bin/.codex-wrapped`, `codex-code-mode-host`,
-   `codex-acp` and a script `claude-code-acp`), that the staging script ships
+   `codex-acp` and the smallest valid `claude-code-acp`), that the staging script ships
    the real executable as `codex`, ships `codex-code-mode-host`, and refuses
    each broken shape: the wrapper copied as `codex`, no code-mode host, a
    wrapped `codex-acp`.
@@ -111,6 +112,19 @@ def static_violations(workflow: dict, packages_nix: str) -> list[str]:
         found.append(
             f"{JOB}: timeout-minutes must be an integer of at least {MIN_TIMEOUT_MINUTES}, is {timeout!r}"
         )
+    setup_nix = [
+        step
+        for step in job.get("steps") or []
+        if "setup-nix" in str(step.get("uses", ""))
+    ]
+    if not setup_nix:
+        found.append(f"{JOB}: no setup-nix step")
+    elif (setup_nix[0].get("with") or {}).get("nix-github-token") != "${{ steps.submodule-token.outputs.token }}":
+        found.append(
+            f"{JOB}: Setup Nix must pass `nix-github-token: ${{{{ steps.submodule-token.outputs.token }}}}`; "
+            "without it Nix fetches the private platform input anonymously and gets a 404 "
+            "whenever the pin is not already in the runner's store"
+        )
     paths = ai_coding_agents_paths(packages_nix)
     if paths is None:
         found.append("nix/packages.nix: no `ai-coding-agents = pkgs.symlinkJoin { ... paths = [ ... ]; }`")
@@ -131,6 +145,11 @@ def static_mutations(workflow: dict, packages_nix: str):
     default = copy.deepcopy(workflow)
     default["jobs"][JOB]["timeout-minutes"] = 360
     yield f"{JOB} at GitHub's default 360 minutes", default, packages_nix
+    anonymous = copy.deepcopy(workflow)
+    for step in anonymous["jobs"][JOB].get("steps") or []:
+        if "setup-nix" in str(step.get("uses", "")):
+            (step.get("with") or {}).pop("nix-github-token", None)
+    yield f"{JOB} Setup Nix without nix-github-token", anonymous, packages_nix
     reverted = re.sub(
         r"(ai-coding-agents = pkgs\.symlinkJoin \{.*?paths = \[\s*)\S*codex-default-package",
         r"\1pkgs.codex",
@@ -247,7 +266,19 @@ def make_fixture(root: Path, store: Path) -> Path:
     for name in ("codex", ".codex-wrapped", "codex-code-mode-host"):
         (out / "bin" / name).symlink_to(pkg / "bin" / name)
     (out / "bin" / "codex-acp").write_bytes(b"\x7fELF codex-acp")
-    (out / "bin" / "claude-code-acp").write_text(f"#! {store}/bash/bin/bash -e\nexec node index.js\n")
+    # The smallest claude-code-acp the staging script accepts: the adapter's
+    # npm tree and a wrapper naming the pinned Claude Code
+    # (tests/macos_claude_code_acp_contract.py tests these shapes).
+    adapter = out / "lib/node_modules/@agentclientprotocol/claude-agent-acp"
+    (adapter / "dist").mkdir(parents=True)
+    (adapter / "package.json").write_text('{"name": "@agentclientprotocol/claude-agent-acp", "version": "0.52.0"}')
+    (adapter / "dist/index.js").write_text("export {};\n")
+    claude = store / "11111111111111111111111111111111-claude-code-2.1.322/bin"
+    claude.mkdir(parents=True)
+    (claude / ".claude-wrapped").write_bytes(b"\xcf\xfa\xed\xfe upstream claude")
+    (out / "bin" / "claude-code-acp").write_text(
+        f"#! {store}/bash/bin/bash -e\nexport CLAUDE_CODE_EXECUTABLE='{claude}/claude'\nexec node index.js\n"
+    )
     return out
 
 

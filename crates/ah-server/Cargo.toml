@@ -62,6 +62,9 @@ async-trait = { workspace = true }
 axum = { version = "0.7", features = ["tokio", "json"] }
 base64 = { workspace = true }
 chrono = { workspace = true }
+# The test-harness guard on a daemon (`primary_state_guard`) checks where the
+# user configuration it reads resolves.
+config-core = { workspace = true }
 dirs = { workspace = true }
 fs2 = { workspace = true }
 futures-util = "0.3"

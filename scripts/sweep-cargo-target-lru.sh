@@ -120,7 +120,15 @@ set -euo pipefail
 # corrupts its heap and aborts, about one run in ten, when a `while read` loop
 # fed by a process substitution runs external commands while the substituted
 # process is still alive -- `scan_flocks` and scripts/sweep-cargo-target.sh
-# both hit it. Command substitutions into here-strings do not.
+# both hit it.
+#
+# And no here-string (`<<<`) or here-document carrying a listing either: a
+# loop walks one with ah_split_lines, which does no I/O. Bash writes such a
+# text into a pipe that the same process reads only afterwards, so a text
+# larger than the kernel lets that pipe hold blocks the writer for ever --
+# with this sweep's lock held. That hung a sweep on m3 for six days
+# (2026-11-15..21); scripts/lib/cargo-target-holders.sh, at ah_split_lines,
+# has the mechanism and the evidence.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
@@ -128,6 +136,8 @@ self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
 # --help prints, so sourced before the arguments are read.
 # shellcheck source=scripts/lib/cargo-target-holders.sh
 . "$script_dir/lib/cargo-target-holders.sh"
+# shellcheck source=scripts/lib/cargo-target-run-bound.sh
+. "$script_dir/lib/cargo-target-run-bound.sh"
 
 cap_spec=""
 cap_percent=40
@@ -138,6 +148,7 @@ active_checkout_hours=72
 max_idle_days=""
 report_file=""
 min_interval_minutes=""
+max_run_seconds=7200
 assume_free_gb=""
 dry_run=0
 background=0
@@ -198,6 +209,11 @@ Usage: scripts/sweep-cargo-target-lru.sh [options]
                         Skip the run if the last one started under N minutes
                         ago (default 0; 60 with --background). Below the floor
                         the interval is at most 5 minutes.
+  --max-run-seconds=N   Stop the run, and every process it started, after N
+                        seconds (default 7200; 0 turns the bound off), which
+                        releases the lock. Needs timeout(1). A later run that
+                        finds the lock held past its holder's bound reports it
+                        as stale and exits 75; it never stops the holder.
   --keep=ID|PATH        Never evict this dir. The dirs named by
                         CARGO_TARGET_DIR and AH_DEV_SHELL_ROOT are always kept.
   --background          Launch detached (niced, idle I/O class), log to
@@ -234,6 +250,7 @@ for arg in "$@"; do
   --max-idle-days=*) max_idle_days="${arg#*=}" ;;
   --report=*) report_file="${arg#*=}" ;;
   --min-interval-minutes=*) min_interval_minutes="${arg#*=}" ;;
+  --max-run-seconds=*) max_run_seconds="${arg#*=}" ;;
   --assume-free-gb=*) assume_free_gb="${arg#*=}" ;;
   --keep=*) keep_args+=("${arg#*=}") ;;
   --root=*) root_override="${arg#*=}" ;;
@@ -275,6 +292,7 @@ require_whole --min-idle-hours "$min_idle_hours"
 require_whole --min-idle-hours-below-floor "$min_idle_hours_below_floor"
 require_whole --active-checkout-hours "$active_checkout_hours"
 [[ -z "$min_interval_minutes" ]] || require_whole --min-interval-minutes "$min_interval_minutes"
+require_whole --max-run-seconds "$max_run_seconds"
 if [[ -n "$max_idle_days" ]]; then
   require_whole --max-idle-days "$max_idle_days"
   # 0 would evict every dir not held the moment its build ends.
@@ -393,7 +411,9 @@ size_cache="$state_dir/sizes"
 
 # ── Volume ────────────────────────────────────────────────────────────────
 # POSIX `df -P`: 1024-byte blocks; fields 2/3/4 are size/used/available.
-read -r vol_total_kib vol_used_kib vol_free_kib <<<"$(df -Pk "$target_root" | awk 'NR == 2 { print $2, $3, $4 }')"
+df_fields=()
+ah_split_words df_fields "$(df -Pk "$target_root" | awk 'NR == 2 { print $2, $3, $4 }')"
+vol_total_kib="${df_fields[0]:-}" vol_used_kib="${df_fields[1]:-}" vol_free_kib="${df_fields[2]:-}"
 if [[ -n "$assume_free_gb" ]]; then
   vol_free_kib=$((assume_free_gb * 1024 * 1024))
 fi
@@ -469,12 +489,22 @@ if ! command -v flock >/dev/null 2>&1; then
   echo "sweep-cargo-target-lru: flock(1) not found; cannot take the sweep lock or test .cargo-lock files; nothing evicted"
   exit 0
 fi
+
+# ── A bound on the whole run, and the lock (CTL-AREQ11) ───────────────────
+# A sweep that hangs must not hold the lock for ever: every later sweep only
+# logs "another sweep holds the lock" and the root grows unchecked (m3,
+# 2026-11-15..21: six days, until someone killed it by hand). So the run
+# proper is this script again under timeout(1), which stops it and every
+# process it started after --max-run-seconds; and the holder records itself
+# in <root>/.lru-sweep/lock-holder, so that a later run can report a holder
+# past its bound -- without ever stopping it. Both are in
+# scripts/lib/cargo-target-run-bound.sh, shared with the unit pruner.
+lock_for_report=""
+((dry_run)) || lock_for_report="$lock_file"
+ah_run_bounded sweep-cargo-target-lru "$max_run_seconds" "$lock_for_report" "$BASH" "$self" "$@"
 if ((!dry_run)); then
-  exec 9>>"$lock_file"
-  if ! flock -n 9; then
-    echo "sweep-cargo-target-lru: another sweep holds $lock_file; skipping"
-    exit 0
-  fi
+  ah_run_lock_take sweep-cargo-target-lru "$lock_file" "$state_dir/lock-holder" sweep
+  trap ah_run_lock_drop_record EXIT
 fi
 if ! run_is_due; then
   echo "sweep-cargo-target-lru: rate limit: last run $(minutes_since_last_run) min ago (< ${effective_interval} min); skipping"
@@ -491,6 +521,14 @@ mode=""
 ((dry_run)) && mode=" DRY RUN"
 echo "== sweep-cargo-target-lru $(date '+%F %T %z') pid $$$mode"
 sleep "${AH_CARGO_TARGET_LRU_TEST_HOLD_SECONDS:-0}"
+# Test hook: hang the way the m3 sweep did (scripts/lib/cargo-target-holders.sh,
+# at ah_split_lines). A command substitution's subshell -- which inherits the
+# lock fd -- opens both ends of a FIFO and writes more into it than it holds,
+# with no children, while this shell waits to read its output. Only under a
+# throwaway root (ah_cargo_target_root_allowed_under_test_hooks).
+if [[ -n "${AH_CARGO_TARGET_LRU_TEST_SELF_DEADLOCK:-}" ]] && ((!dry_run)); then
+  ah_test_self_deadlock "$state_dir/test-self-deadlock.fifo"
+fi
 cd /
 
 shopt -s nullglob
@@ -588,23 +626,25 @@ note_path() {
 }
 
 scan_processes() {
-  local pid how path
-  while IFS=$'\t' read -r pid how path; do
-    [[ -n "$pid" ]] || continue
-    if [[ "$pid" == ALL ]]; then
-      hold_all="$how"
+  local entry entries=() _rec_a _rec_b _rec_c
+  ah_split_lines entries "$(ah_holder_scan "$canonical_root/" "$target_root/")"
+  for entry in "${entries[@]}"; do
+    ah_split_record "$entry"
+    [[ -n "$_rec_a" ]] || continue
+    if [[ "$_rec_a" == ALL ]]; then
+      hold_all="$_rec_b"
       continue
     fi
-    note_path "$pid" "$how" "$path"
-  done <<<"$(ah_holder_scan "$canonical_root/" "$target_root/")"
+    note_path "$_rec_a" "$_rec_b" "$_rec_c"
+  done
   return 0
 }
 
 # A mount point at or below a dir (ah_mount_points_under).
 scan_mounts() {
-  local mp prefix rest id
-  while IFS= read -r mp; do
-    [[ -n "$mp" ]] || continue
+  local mp prefix rest id mps=()
+  ah_split_lines mps "$(ah_mount_points_under "$canonical_root/" "$target_root/")"
+  for mp in "${mps[@]}"; do
     for prefix in "$canonical_root/" "$target_root/"; do
       [[ "$mp" == "$prefix"?* ]] || continue
       rest="${mp#"$prefix"}"
@@ -613,22 +653,22 @@ scan_mounts() {
       [[ -n "${held_by[$id]:-}" ]] || held_by[$id]="mount point ${rest%/}"
       break
     done
-  done <<<"$(ah_mount_points_under "$canonical_root/" "$target_root/")"
+  done
   return 0
 }
 
 # A `.cargo-lock` someone holds.
 scan_flocks() {
-  local id lock
+  local id lock locks=()
   for id in "${!is_dir[@]}"; do
     [[ -d "$target_root/$id" ]] || continue
-    while IFS= read -r lock; do
-      [[ -n "$lock" ]] || continue
+    ah_split_lines locks "$(find "$target_root/$id" -xdev -maxdepth 3 -name .cargo-lock -type f 2>/dev/null)"
+    for lock in "${locks[@]}"; do
       if ah_flock_is_held "$lock"; then
         [[ -n "${held_by[$id]:-}" ]] || held_by[$id]="flock on ${lock#"$target_root/$id/"}"
         break
       fi
-    done <<<"$(find "$target_root/$id" -xdev -maxdepth 3 -name .cargo-lock -type f 2>/dev/null)"
+    done
   done
   return 0
 }
@@ -645,9 +685,14 @@ for id in "${!is_dir[@]}"; do
   dirs_of_wid[${BASH_REMATCH[1]}]+="$id"$'\n'
 done
 scan_checkout_processes() {
-  local pid cwd path wid id
+  local pid cwd path wid id entry entries=() ids_of_wid=() _rec_a _rec_b _rec_c
   ((${#dirs_of_wid[@]})) || return 0
-  while IFS=$'\t' read -r pid cwd; do
+  ah_split_lines entries "$(ah_process_cwds)"
+  for entry in "${entries[@]}"; do
+    # `<pid> TAB <cwd>`: the cwd keeps any tab in it, as `read -r pid cwd` did.
+    ah_split_record "$entry"
+    pid="$_rec_a"
+    cwd="$_rec_b${_rec_c:+$'\t'$_rec_c}"
     [[ -n "$pid" ]] || continue
     if [[ "$pid" == ALL ]]; then
       hold_all="$cwd"
@@ -665,14 +710,15 @@ scan_checkout_processes() {
       # The caller's own tree is excluded only on a match: with lsof each
       # check costs a ps per ancestor, and most cwds match nothing.
       if [[ -n "${dirs_of_wid[$wid]:-}" ]] && ! ah_holder_is_ours "$pid"; then
-        while IFS= read -r id; do
-          [[ -n "$id" && -z "${held_by[$id]:-}" ]] || continue
+        ah_split_lines ids_of_wid "${dirs_of_wid[$wid]}"
+        for id in "${ids_of_wid[@]}"; do
+          [[ -z "${held_by[$id]:-}" ]] || continue
           held_by[$id]="checkout $path in use: pid $pid ($(ah_holder_comm "$pid")) cwd"
-        done <<<"${dirs_of_wid[$wid]}"
+        done
       fi
       path="${path%/*}"
     done
-  done <<<"$(ah_process_cwds)"
+  done
   return 0
 }
 # Git activity is read once per run: it moves in hours, not seconds.
@@ -748,7 +794,13 @@ kept_recent=0
 kept_unneeded=0
 planned_stale=0
 report=()
-while read -r lw id; do
+ranked=()
+ah_split_lines ranked "$(for id in "${ids[@]:-}"; do [[ -n "$id" ]] && printf '%s %s\n' "${last_write[$id]}" "$id"; done | sort -n)"
+for entry in "${ranked[@]}"; do
+  # `<last write> <id>`; an id may contain spaces.
+  lw="${entry%% *}"
+  id="${entry#"$lw"}"
+  id="${id# }"
   [[ -n "$id" ]] || continue
   kib="${size_kib[$id]}"
   age_h=$(((now - lw) / 3600))
@@ -774,7 +826,7 @@ while read -r lw id; do
     planned+=("$id")
     planned_kib=$((planned_kib + kib))
   fi
-done <<<"$(for id in "${ids[@]:-}"; do [[ -n "$id" ]] && printf '%s %s\n' "${last_write[$id]}" "$id"; done | sort -n)"
+done
 
 printf '%s\n' "${report[@]:-}" | sed '/^$/d'
 

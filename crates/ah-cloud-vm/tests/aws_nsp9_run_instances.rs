@@ -22,7 +22,10 @@
 //! parameters; a describe response without `ipAddress` yields no public IP.
 //! Falsifying mutations (performed by hand during NSP9): omitting `KeyName`
 //! turns the parameter test red; answering `get_vm` from a cached empty
-//! value turns the describe test red.
+//! value turns the describe test red. Passing `terminate_on_guest_shutdown:
+//! false` in `create_with_image` again (the defect of
+//! 2026-11-22, "an AWS session image launch does not terminate on guest
+//! shutdown") turns the shutdown-behavior test red.
 
 mod support;
 
@@ -31,7 +34,9 @@ use std::collections::BTreeMap;
 use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
 };
+use ah_cloud_vm::CloudOrchestrator;
 use ah_cloud_vm::aws::{AwsCredentials, AwsEc2Config, AwsEc2Orchestrator, AwsLaunchOptions};
+use ah_cloud_vm::aws_images::Ec2Image;
 use ah_cloud_vm::mock_http::{CannedResponse, CapturedRequest, Method, MockServer};
 use ah_cloud_vm::sigv4::{
     SessionTokenPlacement, SignableRequest, SignatureLocation, SigningCredentials, SigningParams,
@@ -238,6 +243,7 @@ fn e2e_nsp9_run_instances_request_carries_every_parameter() {
         architecture: Some("arm64".into()),
         require_imdsv2: Some(true),
         associate_public_ip: Some(true),
+        plain_base_ah_binary: None,
     };
 
     // ---- Launch A: configured parameters + per-launch overrides. ----
@@ -554,4 +560,82 @@ fn e2e_nsp9_describe_fills_public_ip() {
     );
     assert_eq!(by_id["i-0nsp9launched"].arch.as_deref(), Some("aarch64"));
     assert!(by_id["i-0nsp9private"].ssh_endpoint.is_none());
+}
+
+/// Every enrollment (session image) launch entry point sends
+/// `InstanceInitiatedShutdownBehavior=terminate`, so the in-guest TTL
+/// backup's power-off terminates the instance and its volume
+/// (`specs/Cloud-VM-Adapters.md` § "Running a session on a plain base
+/// instance (CVA-AREQ3)", "Launching": "as for a session image").
+#[test]
+fn e2e_session_image_launches_terminate_on_guest_shutdown() {
+    let log = TestLog::new("e2e_session_image_launches_terminate_on_guest_shutdown");
+    type Launch = fn(&AwsEc2Orchestrator) -> Result<String, ah_vm::VmError>;
+    let launches: [(&str, Launch); 4] = [
+        ("create_vm_with_bootstrap", |orch| {
+            orch.create_vm_with_bootstrap(
+                &opts("vm-term-a", "ami-0term", None),
+                &payload("vm-term-a"),
+                &BTreeMap::new(),
+            )
+        }),
+        ("create_vm_with_idempotency", |orch| {
+            orch.create_vm_with_idempotency(
+                &opts("vm-term-b", "ami-0term", None),
+                &payload("vm-term-b"),
+                &BTreeMap::new(),
+                "op-token-term",
+            )
+        }),
+        ("create_vm_with_launch_options", |orch| {
+            orch.create_vm_with_launch_options(
+                &opts("vm-term-c", "ami-0term", None),
+                &payload("vm-term-c"),
+                &BTreeMap::new(),
+                Some("op-token-term"),
+                &AwsLaunchOptions::default(),
+            )
+        }),
+        ("create_vm_with_resolved_image", |orch| {
+            let image = Ec2Image {
+                image_id: "ami-0term".to_string(),
+                root_device_name: Some("/dev/xvda".to_string()),
+                ..Ec2Image::default()
+            };
+            orch.create_vm_with_resolved_image(
+                &opts("vm-term-d", "ami-0term", None),
+                &image,
+                &payload("vm-term-d"),
+                &BTreeMap::new(),
+                Some("op-token-term"),
+                &AwsLaunchOptions::default(),
+            )
+        }),
+    ];
+    for (name, launch) in launches {
+        let server = start_ec2("<DescribeInstancesResponse/>");
+        let orch = orchestrator(&server, AwsLaunchOptions::default());
+        let id = launch(&orch).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(id, "i-0nsp9launched", "{name}");
+        let captured = server.captured();
+        let runs = requests_for(&captured, "RunInstances");
+        // Vacuity guard: the launch reached the wire as one parsed request.
+        assert_eq!(runs.len(), 1, "{name}: one RunInstances request");
+        let run = &runs[0];
+        log.line(format!("{name}: {run:?}"));
+        assert_eq!(
+            run.get("ImageId").map(String::as_str),
+            Some("ami-0term"),
+            "{name}"
+        );
+        assert!(
+            run.get("UserData").is_some_and(|u| !u.is_empty()),
+            "{name}: an enrollment launch carries the BI1 payload"
+        );
+        assert_eq!(
+            run.get("InstanceInitiatedShutdownBehavior").map(String::as_str),
+            Some("terminate"),
+            "{name}: a session image launch terminates on guest shutdown"
+        );
+    }
 }

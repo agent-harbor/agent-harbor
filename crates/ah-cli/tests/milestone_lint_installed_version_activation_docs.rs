@@ -59,7 +59,6 @@ fn verify_packaging_spec_describes_installed_version_activation() {
         "macOS DMG/cask",
         "Homebrew formula",
         "Windows NSIS/MSI",
-        "Docker image",
     ];
     for channel in expected_channels {
         assert!(
@@ -143,11 +142,14 @@ fn verify_packaging_spec_describes_installed_version_activation() {
         ],
         &log,
     );
-    assert_row_mentions(
-        &canonical_by_channel,
-        "Docker image",
-        &["Immutable image layer", "Not hot-upgrade capable in-place"],
-        &log,
+    // The end-user Docker image is discontinued (Packaging.md, "Discontinued:
+    // the Docker image"; approved by Zahary Karadjov, 2026-11-21), so it is
+    // no activation channel and has no Canonical Locations row.
+    assert!(
+        !canonical_by_channel.contains_key("Docker image"),
+        "Packaging.md Canonical Locations still lists the discontinued `Docker image`; rows={:?}; {}",
+        canonical_by_channel.keys().collect::<Vec<_>>(),
+        log.failure_hint()
     );
 
     let procedure = markdown_section(&packaging, "### Activation Procedure")
@@ -1015,7 +1017,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "core DEB/apt upgrade path only",
             "real version N and N+1 `.deb` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "`apt`",
             "`ah agent record`",
             "prepared Ubuntu Incus snapshot recipe is a separate maintained artifact",
@@ -1043,6 +1047,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus DEB upgrade design",
+        &incus_deb_design,
+        &["agent-harbor-cli"],
+        &log,
+    );
     let incus_deb_rollback_design = read_repo(
         "tests/native-linux-package-upgrade/Incus-DEB-Rollback-Upgrade-Test-Design.md",
         &log,
@@ -1056,7 +1068,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "`after-successor-before-publication`",
             "real version N and N+1 `.deb` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "production nFPM manifests",
             "real `apt` and `dpkg`",
             "real daemon and real `ah agent record` runner processes",
@@ -1101,6 +1115,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus DEB rollback design",
+        &incus_deb_rollback_design,
+        &["agent-harbor-cli"],
+        &log,
+    );
     let incus_rpm_design = read_repo(
         "tests/native-linux-package-upgrade/Incus-RPM-Upgrade-Test-Design.md",
         &log,
@@ -1112,7 +1134,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "core RPM/dnf upgrade path only",
             "real version N and N+1 `.rpm` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "production nFPM",
             "real `dnf` and `rpm`",
             "`guest-rpm-upgrade-driver.sh`",
@@ -1143,6 +1167,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus RPM upgrade design",
+        &incus_rpm_design,
+        &["agent-harbor-cli"],
+        &log,
+    );
     let incus_pacman_design = read_repo(
         "tests/native-linux-package-upgrade/Incus-Pacman-Upgrade-Test-Design.md",
         &log,
@@ -1154,7 +1186,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "core Pacman/Arch upgrade path only",
             "real version N and N+1 `.pkg.tar.zst` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "production nFPM",
             "real `pacman -U`",
             "`guest-pacman-upgrade-driver.sh`",
@@ -1184,6 +1218,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "Windows package workloads",
             "full M6/M7 completion",
         ],
+        &log,
+    );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus Pacman upgrade design",
+        &incus_pacman_design,
+        &["agent-harbor-cli"],
         &log,
     );
     let package_test_log_hygiene_design = read_repo(
@@ -3630,18 +3672,6 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             final_terms: &["stable `ah.exe` launchers", "installer registry entries"],
             forced_terms: &["unmount WinFsp mounts", "`MoveFileEx` delayed deletion"],
         },
-        CleanupRequirement {
-            channel: "Docker image",
-            normal_terms: &[
-                "outside the in-place hot-upgrade contract",
-                "live containers",
-            ],
-            final_terms: &["orchestrator's final removal policy"],
-            forced_terms: &[
-                "Force-remove running containers",
-                "bind mounts are not removed unless separately named",
-            ],
-        },
     ];
     assert_eq!(
         cleanup_by_channel.len(),
@@ -3691,16 +3721,25 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "macOS app bundle, DMG, or cask",
             "Windows NSIS",
             "Windows MSI",
-            "Docker rolling replacement",
             "container, VM, or disposable",
             "`coverage.rollback`",
             "`coverage.post_takeover_rollback`",
             "post-takeover publication-failure rollback coverage",
-            "boundary-only",
             "local-simulator-only evidence",
             "wrong family or producer evidence",
-            "in-place hot-upgrade claims",
+            "The end-user Docker image is discontinued",
             "must not be cited as real macOS, Windows, VM, or package-manager evidence",
+        ],
+        &log,
+    );
+    // The Docker rolling-replacement family left the gate with the end-user
+    // image (Packaging.md, "Discontinued: the Docker image", 2026-11-21).
+    assert_all_absent(
+        "Package activation release gate design after the Docker image discontinuation",
+        &package_activation_release_gate_design,
+        &[
+            "Docker rolling replacement (`docker-rolling-replacement`",
+            "boundary-only",
         ],
         &log,
     );
@@ -3724,9 +3763,19 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "release-failing-rollback-coverage",
             "release-missing-post-takeover-rollback-coverage",
             "release-failing-post-takeover-rollback-coverage",
-            "release-docker-in-place",
+            "release-retired-docker-family",
+            "unexpected package family/channel evidence docker-rolling-replacement/docker-image",
             "post_takeover_rollback",
+        ],
+        &log,
+    );
+    assert_all_absent(
+        "Package activation release gate script after the Docker image discontinuation",
+        &package_activation_release_gate_script,
+        &[
+            "release-docker-in-place",
             "Docker boundary proof must be an object",
+            "RequiredFamily(\"docker-rolling-replacement\"",
         ],
         &log,
     );
@@ -3740,7 +3789,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "- [X] Add fixture-backed release-gate policy checks that fail when a standard non-Docker package family lacks passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover rollback, and cleanup evidence, or when Docker lacks rolling-replacement boundary evidence.",
             "- [X] Update user-facing installation and upgrade docs.",
             "- [X] Run the full repository validation suite for the reviewed change set.",
-            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard non-Docker release package family, plus passing Docker rolling-replacement boundary evidence.",
+            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard release package family. The Docker rolling-replacement family left the gate with the end-user Docker image (specs/Packaging.md, \"Discontinued: the Docker image\", approved by Zahary Karadjov, 2026-11-21).",
         ],
         &log,
     );
@@ -3986,8 +4035,8 @@ fn verify_installed_version_milestones_do_not_overclaim_completion() {
         m7,
         &[
             ":status: planned",
-            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard non-Docker release package family, plus passing Docker rolling-replacement boundary evidence.",
-            "- [ ] Keep `verify_all_package_activation_gates_green` pending until every standard non-Docker release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup evidence, and Docker has passing rolling-replacement boundary evidence.",
+            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard release package family. The Docker rolling-replacement family left the gate with the end-user Docker image (specs/Packaging.md, \"Discontinued: the Docker image\", approved by Zahary Karadjov, 2026-11-21).",
+            "- [ ] Keep `verify_all_package_activation_gates_green` pending until every standard release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup evidence.",
             "- [X] Audit completed milestone/status consistency for this 2026-05-28 Linux-verifiable documentation slice.",
             "- [ ] Keep future completed milestones limited to slices with verified passing tests and no unchecked outstanding work.",
         ],
@@ -4048,17 +4097,34 @@ fn verify_user_install_upgrade_docs_describe_installed_version_model() {
     let readme = read_repo("README.md", &log);
     let guide = read_repo("docs/Installing-And-Upgrading.md", &log);
 
+    // The README's upgrade text is the public one: re-run the installer, or
+    // upgrade through the package manager, with the public install docs for
+    // the rest (operator decision RD1 (a), Zahary Karadjov, 2026-11-23). The
+    // Home Manager flow over the product flake and the pointer to
+    // docs/Installing-And-Upgrading.md left the README under IS-M2 D8 and
+    // IS-M8 Q5, and H1 (2026-11-21) keeps the Home Manager pointer removed
+    // (milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org).
+    // The installed-version model itself is checked in the guide below.
     assert_all_present(
         "README.md install/upgrade pointers",
         &readme,
         &[
-            "[Installing and Upgrading](./docs/Installing-And-Upgrading.md)",
-            "smooth-upgrade path is the normal Nix flow",
-            "nix flake update",
-            "source checkout input",
-            "home-manager switch",
-            "installed-version activation model",
+            "curl -fsSL https://install.agent-harbor.com | sh",
+            "To upgrade, run the install script again",
+            "or use your package manager",
+            "`apt upgrade`",
+            "`dnf upgrade`",
+            "`pacman -Syu`",
+            "`apk upgrade`",
+            "`brew upgrade`",
+            "[Installation](https://docs.agent-harbor.com/getting-started/installation)",
         ],
+        &log,
+    );
+    assert_all_absent(
+        "README.md after the Home Manager pointer's removal (IS-M8 Q5, H1)",
+        &readme,
+        &["home-manager switch"],
         &log,
     );
 
@@ -4136,8 +4202,19 @@ fn verify_user_install_upgrade_docs_describe_installed_version_model() {
             "Homebrew, macOS app or cask installs, and Windows NSIS/MSI installs",
             "side-by-side/stable launcher behavior",
             "Package-family release evidence is required before claiming production smooth upgrade",
+        ],
+        &log,
+    );
+    // The guide's Docker section went with the end-user image (Packaging.md,
+    // "Discontinued: the Docker image", 2026-11-21).
+    assert_all_absent(
+        "Installing and Upgrading guide after the Docker image discontinuation",
+        &guide,
+        &[
+            "## Docker",
             "Docker uses rolling replacement only.",
             "does not provide an in-place daemon hot upgrade inside a running Docker container",
+            "ghcr.io/agent-harbor/agent-harbor",
         ],
         &log,
     );

@@ -1,0 +1,65 @@
+#+TITLE: The pre-commit hook's nested cargo deadlocks on the shared target dir again after the command-trace shim fix
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :reopens: 1b74c0a937f (closed by 56ad9f5aee9 as fixed by 6b0c64351b)
+  :observed_in: agent-harbor worktree fm5-review-sidebar (branch fm5-review-sidebar)
+  :area: pre-commit hook (repro-managed prek hook that builds =ah= and runs =ah lint=), cargo target directory sharing
+  :owner: unassigned (route via agent-upgrades; evidence goes to ux-hunt)
+  :END:
+
+* Observed
+
+  This is the third recurrence of the nested-cargo self-deadlock recorded in
+  the closed issue above. The first two were recorded in that issue before its
+  closure. The third came from the hook step that resolves the =ah= binary
+  through =CARGO_TARGET_DIR= (=cargo build --locked -p ah-cli --bin ah=, then
+  =exec "$AH_BIN" lint=), not from the clippy step.
+
+  The hook run was started by a =git commit= in the worktree. Its process
+  tree, as recorded during the hang:
+
+  - A nested =cargo= with the same argv and =CARGO_TARGET_DIR= as its parent,
+    holding no CPU progress.
+  - The parent =cargo= held the write lock on the target directory's
+    =.cargo-lock=. The child opened the same lock file and blocked on it.
+  - Recorded =wchan= values for the blocked PIDs were 2700562, 2700563,
+    2754345 and 2767805.
+
+  The tree was killed after its evidence was captured. The shell
+  output file holding the argv and the parent chain to =git commit= was
+  lost when the host rebooted, so the PIDs and =wchan= values above come from
+  the session notes and have not been re-checked against raw output.
+
+  The commit then ran with a private =CARGO_TARGET_DIR= for the worktree and
+  did not hang.
+
+* Expected
+
+  Same as the closed issue: a hook run must finish or fail, and a cargo
+  invocation must not spawn a second cargo on a target directory whose lock it
+  already holds. Fix =6b0c64351b= was meant to remove this. Whether it covers
+  this step is not verified.
+
+* Not yet established
+
+  - Whether the observation happened before or after =6b0c64351b= landed. The
+    session notes do not record the time.
+  - Which process spawns the nested cargo for the =ah= build step. The clippy
+    step's spawner is also unknown.
+
+* Next step
+
+  Reproduce on =origin/agents= at or after =6b0c64351b= with the hook's
+  =ah= build step alone, watching =ps --ppid= for a child cargo with the same
+  argv. If the nested cargo still appears, the shim fix does not cover this
+  path. Attach the =/proc/<pid>/cmdline=, =environ= (CARGO_* and RUSTC* only)
+  and =wchan= values for each process from that run.
+
+* Workaround in use
+
+  The hook is not bypassed. If it deadlocks again, run the commit with a
+  private =CARGO_TARGET_DIR= for the worktree and keep that directory until
+  the hook stopgap lands. Treat it as a diagnostic step, not a fix.

@@ -3,6 +3,15 @@
 
 appId: com.agentharbor.AgentHarbor
 productName: Agent Harbor
+# The Chromium locale files the app keeps (locales/*.pak on Linux and Windows,
+# *.lproj on macOS). The UI is English only, so the other 54 of Electron's
+# locales (about 14 MB of each Linux tree, carried by every package) are left
+# out (BPP-M2p size follow-ups, approved by Zahary Karadjov, 2026-11-21).
+# Chromium falls back to en-US for any other system locale.
+# scripts/check_nfpm_packages.py refuses an agent-harbor package whose
+# Electron tree carries another locale.
+electronLanguages:
+  - en-US
 copyright: Copyright © 2025 Schelling Point Labs Inc
 directories:
   output: release/${version}
@@ -166,12 +175,25 @@ mac:
       to: cli/codex-acp
       filter:
         - '**/*'
+    # claude-code-acp is a /bin/sh launcher that runs the adapter's JS in
+    # claude-code-acp-runtime/ with this app's executable as Node.js
+    # (ELECTRON_RUN_AS_NODE=1), and claude-code-acp-runtime/claude is the
+    # pinned Claude Code it uses (K1 (a); specs/Packaging.md "Bundled AI
+    # agents"). Both are staged by scripts/stage-macos-ai-agents.sh.
     - from: ../target/aarch64-apple-darwin/release/claude-code-acp
       to: cli/claude-code-acp
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/claude-code-acp
       to: cli/claude-code-acp
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-apple-darwin/release/claude-code-acp-runtime
+      to: cli/claude-code-acp-runtime
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/claude-code-acp-runtime
+      to: cli/claude-code-acp-runtime
       filter:
         - '**/*'
     # Privileged sandbox daemon (required for chroot-based isolation)
@@ -286,15 +308,18 @@ pkg:
 #               See docs/contributors/how-to-set-up-production-code-signing.md.
 #
 win:
+  # No `arch` here: the recipe's --x64 / --arm64 flag decides. electron-builder
+  # builds a target that lists its own `arch` for exactly those archs whenever
+  # the command line names no target, so `--win --x64` with `arch: [x64,
+  # arm64]` built an arm64 app as well, from whatever binaries were on disk
+  # (app-builder-lib targetFactory.js computeArchToTargetNamesMap; issue
+  # 2026-11-12, the Windows x64 release job also builds arm64 installers).
+  # Each Windows recipe builds the installers of one architecture, the one
+  # whose CLI it built (tests/electron_build_outputs_test.py,
+  # windows_recipes_build_only_their_own_arch).
   target:
     - target: nsis
-      arch:
-        - x64
-        - arm64
     - target: msi
-      arch:
-        - x64
-        - arm64
   icon: assets/icon.ico
   # Code signing is intentionally NOT configured here. Setting
   # `win.signtoolOptions.sign` to a custom hook makes electron-builder use
@@ -492,16 +517,15 @@ msi:
 # Linux configuration
 # Reference: https://www.electron.build/linux
 linux:
+  # The AppImage is electron-builder's only Linux output (BPP-M2p;
+  # specs/Packaging.md PKG-AREQ10 and § Package Hierarchy). The .deb, .rpm,
+  # Arch and .apk `agent-harbor` packages are nFPM's
+  # (packaging/nfpm/agent-harbor.yaml), which carry this app's linux-unpacked
+  # tree and install its desktop integration themselves. electron-builder's own
+  # .deb and .rpm, also named agent-harbor, put two agent-harbor 0.6.17 x86_64
+  # packages in the v0.6.17 YUM repository.
   target:
     - target: AppImage
-      arch:
-        - x64
-        - arm64
-    - target: deb
-      arch:
-        - x64
-        - arm64
-    - target: rpm
       arch:
         - x64
         - arm64
@@ -632,36 +656,6 @@ appImage:
     - '--no-sandbox'
   # Use Type=2 AppImage format (better compatibility)
   # artifactName: Agent-Harbor-${version}-${arch}.AppImage
-
-deb:
-  # M2: Package name changed from agent-harbor-gui to agent-harbor.
-  # The CLI/GUI split has been retired — this is now the unified package.
-  # electron-builder Linux outputs are used for AppImage only (self-contained).
-  # For .deb/.rpm distribution, use nfpm (packaging/nfpm/agent-harbor.yaml)
-  # which produces a lightweight package with proper system dependencies.
-  packageName: agent-harbor
-  # Priority for Debian package metadata
-  priority: optional
-  depends:
-    - libgtk-3-0
-    - libnotify4
-    - libnss3
-    - libxtst6
-    - xdg-utils
-    - libsecret-1-0
-    - libappindicator3-1
-
-rpm:
-  # M2: Package name changed from agent-harbor-gui to agent-harbor.
-  packageName: agent-harbor
-  depends:
-    - gtk3
-    - libnotify
-    - nss
-    - libXtst
-    - xdg-utils
-    - libsecret
-    - libappindicator-gtk3
 
 # Protocol handler registration
 protocols:

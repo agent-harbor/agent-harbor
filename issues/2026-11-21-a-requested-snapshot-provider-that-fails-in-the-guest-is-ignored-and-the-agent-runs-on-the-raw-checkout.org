@@ -1,0 +1,57 @@
+#+TITLE: A requested snapshot provider that fails in the guest is ignored, and the agent runs on the raw checkout
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix planned in WA3g, milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org; filed with the G6 v5 approval of Zahary Karadjov, 2026-11-21)
+  :recorded: 2026-11-21
+  :observed_in: source read at agent-harbor @ origin/agents 2df97e48e4b1; unchanged at 777ceebd36ef
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (execute_agent, prepare_agentharborfs_session)
+  :END:
+
+* Observed
+  - =prepare_agentharborfs_session= returns =Ok(None)= when the provider scores
+    0 (=:2232-2242=), and when preparation fails with a message containing
+    "not found", "control file", "no daemon", "FUSE mount unavailable", "FUSE
+    mode failed", "Failed to connect" or "connection refused" (=:2268-2283=).
+  - =execute_agent= logs =Ok(None)= and =Err(_)= alike with =warn!= and runs the
+    agent in the raw cwd (=:5652-5670=).
+  - A named =btrfs=, =zfs= or =git= is logged at =debug!= and runs in the raw
+    cwd (=:5671-5682=).
+  - =sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent=
+    (=:14456-14479=) pins the fallback.
+  - The "In-VM coverage" paragraph of AgentHarborFS.md described the fallback
+    as intended until the G6 v5 text replaced it on 2026-11-21.
+
+* Expected
+  CLI-FS-Snapshot-Provider-Selection.md § Error semantics: "An explicitly
+  requested provider … MUST NOT be silently replaced". § Inside a devcontainer
+  (D7″, approved 2026-11-21): "A requested provider that cannot run fails the
+  launch with the provider's notes. It never falls back to the raw checkout".
+  § Inside a VM guest (D10-b, approved 2026-11-21) says the same for an
+  =auto=-selected provider in a VM guest, and AgentHarborFS.md § In-VM
+  coverage: "the dispatcher never runs the agent on the unprepared checkout".
+  =execute_agent= returns a =PullRpcError= naming the provider, the mode and
+  the notes; the checkout is not touched and no agent is spawned.
+
+* Fix plan (test first)
+  1. *Tests first.*
+     - Replace the fallback test with
+       =prepare_named_provider_without_daemon_is_an_error=, which asserts
+       =Err= carrying the notes.
+     - Add =execute_agent_with_unpreparable_named_provider_fails_before_spawn=.
+       It uses a real =tempdir= checkout and a socket with no listener, and
+       asserts a =PullRpcError=, an empty session map, and a clean
+       =git status=.
+     - Cover =agentharborfs=, =agentharborfs-interpose=, =agentharborfs-fuse=,
+       =btrfs= (on =tmpfs=) and =zfs= (no =/dev/zfs=).
+     - Add the vm-guest =auto= case, which must also fail.
+  2. *Implementation.*
+     - Delete the "benign" string match.
+     - Return =Ok(None)= only when the shared selector of
+       =issues/2026-11-21-the-in-guest-dispatcher-maps-auto-to-agentharborfs-by-guest-os-instead-of-by-execution-environment.org=
+       selected nothing.
+     - Make any failure of a selected provider an =Err=.
+     - Replace the two log lines.
+  3. *Interaction.* =issues/2026-10-30-an-isolated-working-copy-launch-degrades-to-in-place-in-the-canonical-checkout-when-the-snapshot-provider-cannot-allocate.org=
+     is the same defect on the host path. Check whether the shared selector
+     fixes both, and note the result in both issues.
