@@ -9,10 +9,12 @@
 > [Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md#read-only-default-vs-write-gated-tool-policies);
 > the server side is
 > [REST-Service/API.md](../REST-Service/API.md#proposals-write-gated-connector-tool-calls).
-> ☐ Proposed, approval pending (2026-11-16): `list` shows each proposal's
-> capability in place of its approval category, with a `--capability <NAME>`
-> filter, and `show` prints the capability, its grant bundle and the condition
-> that selected it
+> ☐ Proposed, approval pending (2026-11-16, revised 2026-11-24): `list` shows
+> each proposal's capability in place of its approval category, its context
+> (`session` or `trigger`) and who settled it (`person`, `grant:<id>` or
+> `policy:<id>@<revision>`), with `--capability <NAME>`, `--context` and
+> `--settled-by` filters, and `show` prints the capability, its grant bundle,
+> the condition that selected it and the settlement
 > ([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
 
 A write-gated tool of a Department SaaS connector (a Stripe refund, a QuickBooks
@@ -68,9 +70,12 @@ DESCRIPTION
   The receipt of an executed call carries the connector's whole answer
   (`execution.receipt.response` in `--json`), so this is how a session reads
   the result of a call that ran only on approval, such as a QuickBooks read
+  or a WordPress.com read
   (Department-SaaS-Connectors.md § Approval Proposals, "What the session
   receives"; M4, operator option 4, approved 2026-11-21 by operator, relayed
-  by fm-mgr; this paragraph pending approval).
+  by fm-mgr; this paragraph approved 2026-11-23 by operator (relayed by
+  fm-mgr); the WordPress.com example M5, operator option 2, approved
+  2026-11-23 by operator (relayed by fm-mgr), pending).
 
 OPTIONS
   --json                     Print the REST `Proposal` object instead of text

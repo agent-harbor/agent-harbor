@@ -74,9 +74,18 @@
 //! variable, under the same pairing rule as the database. The endpoint is
 //! scoped on the trusted side to the bound session and organization and
 //! drains through the same cursor. Only when it **cannot be reached** (nothing
-//! listening, so nothing was drained) does the hook fall back to the direct
-//! database route; a refusal or a failed exchange delivers nothing in this run
-//! rather than risking a second route.
+//! listening, so nothing was drained) does the hook fall back; a refusal or a
+//! failed exchange delivers nothing in this run rather than risking a second
+//! route.
+//!
+//! Outside an agent's sandbox the fallback is the direct database route.
+//! Inside one (`AH_AGENT_SANDBOX=1`) the hook never opens the daemon database:
+//! the file may be encrypted under the daemon key, which a sandbox never
+//! holds (`specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon
+//! key", item 9). Its fallback there is the daemon's session-queue route
+//! (`POST /api/v1/session-queue/native-hook` on the session listener, with the
+//! session's capability token; `ah_notification_routing::session_reader`),
+//! and with neither route it delivers nothing.
 //!
 //! ## Tenancy
 //!
@@ -96,7 +105,10 @@ use ah_agents::notification_capability::{HookFormat, HookInvocation, HookNotice,
 use anyhow::Result;
 
 use crate::notification_drain::{
-    DrainClientError, DrainResponse, QueueDrain, drain_session_queue, request_drain,
+    DrainClientError, DrainRequest, DrainResponse, QueueDrain, drain_session_queue, request_drain,
+};
+use ah_notification_routing::session_reader::{
+    DaemonQueueReader, DaemonQueueRoute, DrainRoute, exchange_route,
 };
 use clap::{Args, ValueEnum};
 use tracing::{debug, info, warn};
@@ -176,6 +188,14 @@ pub struct HookEnvironment {
     /// The drain endpoint bound for the session, preferred over `database`
     /// (module docs, "Which route").
     pub endpoint: Option<PathBuf>,
+    /// Whether this process runs in an agent's sandbox
+    /// (`ah_local_db::daemon_db_key::process_runs_in_agent_sandbox`): it then
+    /// never takes the database route.
+    pub sandboxed: bool,
+    /// The daemon's session-queue route of the session this process runs
+    /// inside, the route inside a sandbox when `endpoint` is absent or
+    /// unreachable.
+    pub daemon: Option<DaemonQueueRoute>,
 }
 
 impl HookEnvironment {
@@ -209,7 +229,18 @@ impl HookEnvironment {
             org_id: location.tenant.unwrap_or(org_id),
             database: location.database.or(default_database),
             endpoint,
+            sandboxed: false,
+            daemon: None,
         }
+    }
+
+    /// The same environment as a process in an agent's sandbox sees it: no
+    /// database route, and `daemon` as the route after the endpoint.
+    #[must_use]
+    pub fn in_sandbox(mut self, daemon: Option<DaemonQueueRoute>) -> Self {
+        self.sandboxed = true;
+        self.daemon = daemon;
+        self
     }
 }
 
@@ -245,12 +276,17 @@ impl AgentNotificationHookArgs {
             );
             payload.clear();
         }
-        let environment = HookEnvironment::resolve(
+        let mut environment = HookEnvironment::resolve(
             &self,
             |name| std::env::var(name).ok(),
             super::monitor::session_database_path().ok(),
             super::monitor::authenticated_org(),
         );
+        if ah_local_db::daemon_db_key::process_runs_in_agent_sandbox() {
+            environment = environment.in_sandbox(crate::notification_drain::daemon_queue_route(
+                DaemonQueueReader::Hook,
+            ));
+        }
         let outcome = deliver(self.format.into(), &payload, &environment).await;
         let mut stdout = std::io::stdout().lock();
         // The batch is already marked delivered: a write failure here loses it
@@ -374,17 +410,21 @@ async fn drain(
                 return Ok(HookOutcome::noop());
             }
             Err(error @ DrainClientError::Unreachable { .. }) => {
-                // Nothing was drained. The database route is what the agent's
-                // own privileges allow; where the sandbox denies its write it
-                // fails and is logged like any other drain failure.
+                // Nothing was drained. Inside an agent's sandbox the daemon's
+                // route is tried next; outside one, the database route, which
+                // the agent's own privileges allow.
                 warn!(
                     component = "ah-cli",
                     operation = "agent_notification_hook",
                     session_id,
-                    "falling back to the session database: {error}"
+                    sandboxed = environment.sandboxed,
+                    "the drain endpoint is unreachable; trying the next route: {error}"
                 );
             }
         }
+    }
+    if environment.sandboxed {
+        return Ok(drain_through_daemon(format, event, environment, session_id).await);
     }
     let Some(database) = environment.database.as_deref() else {
         debug!(
@@ -425,6 +465,86 @@ async fn drain(
                 "no such session in this organization; nothing to deliver"
             );
             Ok(HookOutcome::noop())
+        }
+    }
+}
+
+/// The route inside an agent's sandbox after the endpoint: the daemon's
+/// session-queue route, scoped by the session's capability token. A process
+/// in a sandbox never opens the daemon database
+/// (`specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon key",
+/// item 9), so without this route the run delivers nothing.
+async fn drain_through_daemon(
+    format: HookFormat,
+    event: &str,
+    environment: &HookEnvironment,
+    session_id: &str,
+) -> HookOutcome {
+    let Some(route) = environment.daemon.clone() else {
+        warn!(
+            component = "ah-cli",
+            operation = "agent_notification_hook",
+            session_id,
+            "inside the agent's sandbox with no drain endpoint answering and no daemon session \
+             listener to reach; delivering nothing (a sandboxed hook never opens the daemon \
+             database)"
+        );
+        return HookOutcome::noop();
+    };
+    let route = DrainRoute::Daemon(route);
+    match exchange_route(&route, &DrainRequest::current()).await {
+        Ok(DrainResponse::Drained {
+            session_id: drained_for,
+            notices,
+            remaining,
+        }) if drained_for == session_id => {
+            delivered(format, event, &drained_for, &notices, remaining, "daemon")
+        }
+        Ok(DrainResponse::Drained {
+            session_id: drained_for,
+            notices,
+            ..
+        }) => {
+            // The token names another session than the hook was bound to:
+            // those events are that session's, not this agent's.
+            warn!(
+                component = "ah-cli",
+                operation = "agent_notification_hook",
+                session_id,
+                token_session = %drained_for,
+                lost = ?notices.iter().map(|notice| notice.id).collect::<Vec<_>>(),
+                "the daemon drained the capability token's session, not the hook's; delivering \
+                 nothing"
+            );
+            HookOutcome::noop()
+        }
+        Ok(DrainResponse::Refused { reason }) => {
+            warn!(
+                component = "ah-cli",
+                operation = "agent_notification_hook",
+                session_id,
+                "the daemon's session-queue route refused the drain; delivering nothing: {reason}"
+            );
+            HookOutcome::noop()
+        }
+        Ok(other) => {
+            warn!(
+                component = "ah-cli",
+                operation = "agent_notification_hook",
+                session_id,
+                "the daemon's session-queue route answered with another reader's reply; \
+                 delivering nothing: {other:?}"
+            );
+            HookOutcome::noop()
+        }
+        Err(error) => {
+            warn!(
+                component = "ah-cli",
+                operation = "agent_notification_hook",
+                session_id,
+                "delivering nothing: {error}"
+            );
+            HookOutcome::noop()
         }
     }
 }
@@ -477,6 +597,8 @@ mod tests {
             org_id: "org".to_string(),
             database: None,
             endpoint: None,
+            sandboxed: false,
+            daemon: None,
         };
         let post_tool_use = r#"{"hook_event_name":"PostToolUse"}"#;
         assert_eq!(
@@ -719,6 +841,8 @@ mod tests {
             org_id: "org".to_string(),
             database: Some(scratch.path().join("absent.sqlite")),
             endpoint: Some(scratch.path().join("nobody-listens.sock")),
+            sandboxed: false,
+            daemon: None,
         };
         assert_eq!(
             deliver(

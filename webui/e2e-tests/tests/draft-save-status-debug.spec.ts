@@ -7,7 +7,7 @@ import { test, expect } from '@playwright/test';
 
 test.describe('Draft Save Status Debug Tests', () => {
   test('debug - check initial state and component structure', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
     await page.waitForSelector('[data-testid="draft-task-card"]');
 
     // Check that we have the draft card
@@ -35,7 +35,7 @@ test.describe('Draft Save Status Debug Tests', () => {
   });
 
   test('debug - monitor status changes during typing', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
     await page.waitForSelector('[data-testid="draft-task-card"]');
 
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
@@ -65,7 +65,7 @@ test.describe('Draft Save Status Debug Tests', () => {
   });
 
   test('debug - check save status visual changes', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
     await page.waitForSelector('[data-testid="draft-task-card"]');
 
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
@@ -103,7 +103,7 @@ test.describe('Draft Save Status Debug Tests', () => {
   });
 
   test('debug - focus behavior during typing', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
     await page.waitForSelector('[data-testid="draft-task-card"]');
 
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
@@ -126,7 +126,7 @@ test.describe('Draft Save Status Debug Tests', () => {
   });
 
   test('debug - rapid typing and status transitions', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
     await page.waitForSelector('[data-testid="draft-task-card"]');
 
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
@@ -179,7 +179,7 @@ test.describe('Draft Save Status Debug Tests', () => {
       console.log('PAGE ERROR:', error.message);
     });
 
-    await page.goto('/');
+    await page.goto('/dashboard');
     await page.waitForSelector('[data-testid="draft-task-card"]');
 
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
@@ -208,7 +208,7 @@ test.describe('Draft Save Status Debug Tests', () => {
   });
 
   test('debug - check DOM structure and reactivity', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
     await page.waitForSelector('[data-testid="draft-task-card"]');
 
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();

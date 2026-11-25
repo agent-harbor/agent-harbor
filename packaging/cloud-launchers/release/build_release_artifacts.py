@@ -11,7 +11,6 @@ writes into --out
                        and a copy of terraform/oci as module/)
   cloudformation.yaml  the AWS CloudFormation template (Launch Stack)
   azuredeploy.json     the Azure ARM template (Deploy to Azure)
-  deployment.yaml      the GCP Deployment Manager configuration
   image-manifest.json  the release manifest (see MANIFEST_SCHEMA)
   SHA256SUMS           sha256sum-format digests of the files above
 
@@ -60,8 +59,13 @@ HERE = Path(__file__).resolve().parent
 LAUNCHERS = HERE.parent
 
 # The image each launcher resolves, per provider and architecture. This table
-# mirrors LAUNCHER_IMAGES in crates/ah-cloud-bootstrap/src/launcher.rs and the
-# validation test compares the two; "kind" says how the cloud resolves the ref.
+# mirrors LAUNCHER_IMAGES in crates/ah-cloud-bootstrap/src/launcher.rs. The two
+# cannot drift silently: the committed image-manifest.json must equal this
+# script's output, and `check_image_manifest` in
+# crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs requires that
+# manifest to hold exactly the LAUNCHER_IMAGES rows (provider, arch, machine
+# type, ref). Changing a row in only one place fails that test. "kind" says how
+# the cloud resolves the ref and exists only here.
 IMAGES = [
     ("aws", "x86_64", "ssm-parameter", "t3.medium", "/agent-harbor/oss-hub/ami/x86_64/latest"),
     ("aws", "arm64", "ssm-parameter", "t4g.medium", "/agent-harbor/oss-hub/ami/arm64/latest"),
@@ -87,14 +91,13 @@ IMAGES = [
 COPIED = {
     "cloudformation.yaml": "aws/cloudformation.yaml",
     "azuredeploy.json": "azure/azuredeploy.json",
-    "deployment.yaml": "gcp/deployment.yaml",
 }
 ARTIFACT_NAMES = ["stack.zip", *COPIED]
 
 # The one entrypoint of each provider that a documentation button or snippet uses.
 ENTRYPOINTS = {
     "aws": ["aws/cloudformation.yaml", "terraform/aws"],
-    "gcp": ["gcp/deployment.yaml", "terraform/gcp"],
+    "gcp": ["terraform/gcp/tutorial.md", "terraform/gcp"],
     "azure": ["azure/azuredeploy.json", "azure/main.bicep", "terraform/azure"],
     "oci": ["oci/main.tf", "oci/schema.yaml", "terraform/oci"],
     "hetzner": ["hetzner/cloud-init.yaml", "hetzner/launch-hcloud.sh", "terraform/hetzner"],
@@ -131,7 +134,6 @@ def build_manifest(tag: str, ids: dict | None = None) -> dict:
             {"name": name, "provider": provider}
             for name, provider in (
                 ("cloudformation.yaml", "aws"),
-                ("deployment.yaml", "gcp"),
                 ("azuredeploy.json", "azure"),
                 ("stack.zip", "oci"),
             )

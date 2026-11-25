@@ -141,7 +141,7 @@ Replay Pipeline:
 - **Single vt100 parser instance:** There is only one vt100 parser, stored in TerminalState, ensuring consistency between recording and display.
 - **Unified state:** TerminalState maintains both the terminal display state and snapshot positioning information.
 - **Live updates:** The viewer renders directly from TerminalState; storage is not consulted during live recording.
-- **Pipeline capture:** The command-trace shim records every shell pipeline (`cmd1 | cmd2 | …`) by emitting `REC_PIPELINE_*` records that describe the pipeline id, each step’s command/argv, PID, start/end timestamps, and byte offsets into the parent execution. Each child process’ stdout/stderr range is tagged so higher-level tools can stream an individual step without replaying the whole execution. This metadata feeds both the REST/ACP APIs and the SessionViewer pipeline explorer.
+- **Pipeline capture:** The command-trace shim records every shell pipeline (`cmd1 | cmd2 | …`) by emitting `REC_PIPELINE_*` records that describe the pipeline id, each step’s command/argv, PID, start/end timestamps, and byte offsets into the parent execution. Each child process’ stdout/stderr range is tagged so higher-level tools can stream an individual step without replaying the whole execution. This metadata feeds both the REST/ACP APIs and the SessionViewer pipeline explorer. ☐ Not built (checked 2026-11-24): no `REC_PIPELINE_*` record exists in the code, and the shim does not identify pipes or count reads. The per-stage counts are specified as [Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](Command-Execution-Tracing.md#pipeline-byte-counts).
 - **Session/follower sockets:** `ah agent record --passthrough` keeps two sockets alive: `--parent-recorder-socket` (used by the session recorder to persist `.ahr`) and `--session-socket` (allows multiple followers to attach, receive backlog output, stream live bytes, and inject input back into the PTY).
 - **Write to local database & encrypted archive:** Storage consists of the Brotli-compressed `.ahr` recording blob (sealed at rest in an `AHRE` v1 AEAD envelope under `K_ahr_dek`) plus an encrypted full-text summary/turn entry in `chat_sessions` + `chat_blind_index` (`session_kind = 'coding'`).
 - On shutdown (child exit, SIGINT), we flush/finish the last Brotli block, seal/persist the `.ahr` archive and unified encrypted search index entry, and then fsync.
@@ -226,6 +226,37 @@ master, the child's `pidfd` and a wake-up descriptor. The process group is
 refreshed once, when the child exit is reported and before the leader is reaped
 (a zombie leader still pins the group), not on a timer.
 
+#### PTYE-AREQ2: The Linux event-driven path is verified on Linux
+
+_Authoritative requirement (operator, 2026-11-18)._ The Linux half of
+PTYE-AREQ1 (`poll(2)` on the master, a `pidfd`, an `eventfd`) is built, run and
+measured on Linux, and each Linux-specific hazard below is pinned by a Linux
+test in `ah-recorder`:
+
+- **No `pidfd_open`.** On a kernel without it (`ENOSYS`, before 5.3) or where
+  a seccomp profile denies it (`EPERM`), registration fails and the recorder
+  keeps the timed path: it still delivers all output before `Exit`, reports
+  the status, and ends promptly on shutdown.
+- **Signals.** A signal that interrupts the wait (`EINTR`) neither ends it nor
+  stretches it: an unbounded wait keeps waiting, and a bounded one (the
+  post-exit quiet period) still ends at its original deadline.
+- **Hang-up.** When the slave closes with output still buffered, Linux reports
+  `POLLIN|POLLHUP`: that output is read first, and only then is the bare
+  hang-up (reads failing with `EIO`) treated as the end of the stream.
+- **Early exits.** An exit before registration is reported at once (zombie:
+  readable `pidfd`; already reaped: `ESRCH`), and the wait reports an exit
+  even when somebody else reaped the child after registration (the `pidfd`
+  stays readable). The wait never blocks on an exit that already happened.
+  (What the recorder then sends when the status is gone is not settled here:
+  see `issues/2026-11-20-recorder-sends-no-exit-when-its-child-was-reaped-elsewhere.md`.)
+- **Wake-ups.** A shutdown wake-up sent at any moment around a wait is never
+  lost.
+- **Descriptors.** The `pidfd` and `eventfd` are close-on-exec, and a finished
+  recorder leaves no descriptor open in the recording process.
+
+_Observed by:_ `pty_wait::tests` and the Linux tests in `pty::tests`, and the
+idle measurement in the commit that verified this requirement.
+
 While the relay is degraded the live viewer's footer says so, at its left
 edge in the warning color, in both the native view and the Agent Activity
 view. Each indication appears once its condition has lasted 1 s and clears
@@ -268,6 +299,42 @@ struct AhrBlockHeader {
 ```
 
 Immediately after the header, `compressed_len` bytes of Brotli payload follow.
+
+#### 5.1.3 Tail hint (`<recording>.tail`)
+
+<!-- cspell:words AHRTAIL -->
+
+A writer that appends to an existing recording must know where its complete
+blocks end and the PTY byte offset after them. Without help that means decoding
+every block, which is seconds for a recording of hundreds of MB and is paid on
+every reopen. A writer configured with `WriterConfig::with_tail_hint(true)` (the
+hub's event writers) keeps a **tail hint** next to the recording, in a file named
+after it with `.tail` appended (`events.ahr.tail`):
+
+```
+struct AhrTailHint {      // 56 bytes, little-endian
+  u8  magic[8];           // "AHRTAIL1"
+  u64 device, inode;      // the recording's identity; 0, 0 where there is none
+  u64 verified_len;       // the prefix made only of complete, valid blocks
+  u64 last_block_offset;  // where the prefix's last block starts
+  u64 byte_off;           // the PTY byte offset after the prefix
+  u64 checksum;           // 64-bit FNV-1a of the 48 bytes before it
+}
+```
+
+- **A hint, not an authority.** A reopen uses the hint only when it decodes, names
+  the same file, the file is at least `verified_len` long, and the block at
+  `last_block_offset` is complete and ends exactly at `verified_len`. It then
+  validates the blocks after `verified_len` as a full scan would, torn-tail
+  handling included. Otherwise it scans the whole file. A missing, torn, stale or
+  copied hint costs a full scan, never a wrong append position.
+- **When it is written.** After a flush, at most once per MiB appended; on close
+  and on finalize after the recording is synced; and on open after a scan that
+  went past the old hint. It is never synced and never creates a directory. A
+  writer whose file grew behind its back (another writer appended) stops writing
+  hints, because it no longer knows the file's PTY byte offset. The last hint
+  stays a valid checkpoint.
+- **Removal.** Creating (truncating) a recording removes its hint.
 
 #### 5.1.2 Records Segment (uncompressed, then Brotli-compressed)
 
@@ -403,7 +470,7 @@ earlier moment, the viewer:
    agent's TUI looked at that time" view, and the session is ready to be forked from
    there.
 
-2. **Marks the branch point** with a full-width highlighted line, so the user sees
+2. **Marks the fork point** with a full-width highlighted line, so the user sees
    that the instructions they type continue the session from this moment. The line
    has:
    - A distinct background color (e.g., amber/warning theme color) that is visually
@@ -432,7 +499,7 @@ the viewport to the agent's current terminal.
 ├──────────────────────────────────────────────────────────────────────────────────┤
 │ ░░░░░░░░░░░░░░░░ The agent session will be branched here ░░░░░░░░░░░░░░░░░░░░░ │
 ├──────────────────────────────────────────────────────────────────────────────────┤
-│ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB • $3.12            45% ctx │
+│ ? All shortcuts     opus-4 • $3.12 • 45% ctx • 3 halts • 5 changes · 412 MB      │
 ├──────────────────────────────────────────────────────────────────────────────────┤
 │ > Enter branching instructions here...                                         │
 │                                                                                │
@@ -462,7 +529,7 @@ hidden while its row is cut off. When the box needs at least as many rows as
 the pane has above the status row, it takes all of them, starting on the
 pane's top row, and no terminal lines are shown above it. A box that fits
 leaves the rows above it to the terminal lines, and a jump to a moment
-positions them so that the moment's line, drawn as the branch point, is the
+positions them so that the moment's line, drawn as the fork point, is the
 last of them, right above the box; a moment with fewer lines before it than
 those rows shows the oldest held line on the top row.
 
@@ -604,9 +671,10 @@ to composite an overlay over an external multiplexer, and no overlay fallback.
 **Status bar:** the status bar (footer) is shared by the native view and the
 Agent Activity view and is specified in
 [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md): its segments
-(prevented halts, recorded changes, cost, runway, `N% ctx`, the switch
-affordance, the leader caption), when each is shown, the drop order and the
-popups they open. `keys:show-recorded-changes` (default `Ctrl+Shift+S`) opens
+(the global shortcuts with the inbox bell, the indicators: model, cost,
+runway, `N% ctx`, prevented halts, recorded changes; the contextual shortcuts,
+the switch affordance and the leader caption), when each is shown, the drop
+order and the popups they open. `keys:show-recorded-changes` (default `Ctrl+Shift+S`) opens
 the recorded-changes management modal.
 
 - **Task Entry UI:** The instruction entry UI (task_entry) is a fixed-position box at
@@ -801,12 +869,18 @@ search field. While the palette is open:
 
 #### LRK-AREQ5: The status bar names the leader
 
-The native view's status bar always names the resolved leader
-(`Ctrl+6 to execute AH commands`), and clicking that caption enters leader
-mode. While leader mode is active the status bar lists the most prominent
+The native view's status bar always names the resolved leader in its
+rightmost item, `Ctrl+6 then key` (compact `Ctrl+6 …`), and clicking that
+caption enters leader mode. Each command in the row shows only its
+post-leader key before its label (`n New conversation`, `? All shortcuts`,
+`t Shell`); keys that need no leader are written whole
+(`Alt+] Next in inbox`). Clicking a label runs its command without the
+leader. While leader mode is active the status bar lists the most prominent
 followers instead. The bare-key hints of earlier versions (`F4 Switch to AH
 TUI`, `F10 Close session`) are not shown: their keys are followers now. The
-caption never pushes the session indicators off the row. The caption's forms,
+caption is shown while any leader command is shown and drops after all of
+them; shortcuts drop before the session indicators, by tier
+([SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14)). The caption's forms,
 its place, the leader-mode row and the drop order are in
 [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#leader-mode).
 
@@ -819,19 +893,31 @@ no switch affordance
 offers the switch, and the Agent Activity view's affordance flips back.
 Everything else in §6.0.2 holds.
 
-#### LRK-AREQ7: Inbox next/prev need no leader and are status-bar buttons
+#### LRK-AREQ7: Inbox next/prev need no leader; Next is a status-bar button
 
 `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`) are the one
 exception to LRK-AREQ1: while inbox navigation is available to the viewer
 (an inbox source is attached: the server's inbox order of
 [Inbox-Prioritization.md](Inbox-Prioritization.md)), they act without the
-leader, and the status bar shows the inbox segment `‹ N ›` of
-[Agent-Activity-TUI-PRD.md → Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line),
-whose `‹` and `›` are click targets that do what the keys do (placed per
-[Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)). While
-no inbox source is attached (a session with no server inbox, and every session
-until `ah inbox` ships) the segment is absent and `Alt+]`/`Alt+[` are the
-agent's like any other key. They are listed in the palette while available.
+leader, and the status bar's left group shows the bell with its count
+(`🔔 N`) and `Alt+] Next in inbox` of
+[Agent-Activity-TUI-PRD.md → Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line);
+a click on `Next in inbox` does what `Alt+]` does, and Prev has no button
+(placed per [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments),
+SVSB-AREQ14). While
+no inbox source is attached the two widgets are absent and `Alt+]`/`Alt+[` are
+the agent's like any other key. They are listed in the palette while available.
+
+**Not yet wired.** The widgets, the keys, the bell's inbox list and Next's
+focus of an item's own pane are implemented (`SwitchableSession` in
+`crates/ah-tui/src/switchable.rs`), but no production viewer attaches an
+inbox source: `SwitchableSession::set_inbox_source` is called only from
+tests, and the live recorder (`crates/ah-tui/src/record.rs`) attaches none.
+So today every session behaves as one with no inbox source. The server's
+inbox exists (`GET /api/v1/inbox`, read by `ah inbox list`); planned is an
+inbox source adapter over it through the daemon, attached by the live
+recorder and the session viewers
+([Session-Viewer-Status-Bar.md → SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14)).
 
 #### LRK-AREQ8: The mouse follows the agent's mouse tracking
 
@@ -1475,6 +1561,14 @@ This approach ensures that snapshot positioning reflects the actual terminal sta
 - **Unified pipeline**: Same events processed by recording, storage, and display components
 
 ### 7.7 Line Numbering and the Scrollback Cap
+
+> **Memory bound.** The scrollback cap is one of the bounds that keep a
+> recorder's memory from growing with the output it reads
+> ([Process-Memory-Bounds.md](Process-Memory-Bounds.md), PMB-AREQ1,
+> operator 2026-11-23); the terminal parser also limits the payload it
+> keeps for one OSC sequence. Should a recorder still exceed its memory cap,
+> its memory guard stops it cleanly through the `SIGTERM` path, which stops
+> the agent and keeps the recording (PMB-AREQ2, PMB-AREQ3).
 
 `TerminalState` keeps a bounded scrollback above the screen (10,000 lines in
 the live recorder, `LIVE_SCROLLBACK_LINES`). Once it is full, every new line

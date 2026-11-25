@@ -556,7 +556,7 @@ impl MockServerDependencies {
             // unrelated tests don't accidentally exercise the launch
             // path.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -569,6 +569,9 @@ impl MockServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
+            capability_registry: std::sync::Arc::new(
+                ah_rest_api_contract::CapabilityRegistry::default(),
+            ),
         };
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.
@@ -2485,7 +2488,7 @@ impl RealAgentDependencies {
             // LR3: default launcher; tests inject a stub via post-build
             // AppState mutation.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -2498,6 +2501,9 @@ impl RealAgentDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
+            capability_registry: std::sync::Arc::new(
+                ah_rest_api_contract::CapabilityRegistry::default(),
+            ),
         };
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.

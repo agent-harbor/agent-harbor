@@ -120,9 +120,9 @@ args = []
 [connector_policy]
 department = "finance"
 allowed_egress_hosts = ["{LEDGER_HOST}", "{QBO_HOST}"]
-read_only_tools = ["ledger.balance.get"]
+read_only_tools = [{{ tool = "ledger.balance.get", capability = "ledger.read" }}]
 write_gated_tools = [
-  {{ tool = "ledger.refunds.create", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/refunds" }},
+  {{ tool = "ledger.refunds.create", capability = "ledger.categorize", artifact_dir = "departments/finance/outbox/refunds" }},
 ]
 forbidden_tools = ["ledger.accounts.delete"]
 

@@ -52,6 +52,12 @@ export interface CapabilityGrants {
   network: Set<string>;
   webhook: boolean;
   poll: boolean;
+  /**
+   * `capabilities.sessions` contains `"read"`: read-only visibility of the
+   * tenant's sessions (protocol 1.3, `sessions.read`). Granted only by that
+   * explicit declaration; `data.read` never implies it.
+   */
+  sessionsRead: boolean;
 }
 
 /** Parse grants from a manifest `capabilities` object. Missing keys → not granted. */
@@ -64,6 +70,7 @@ export function grantsFromManifest(capabilities: unknown): CapabilityGrants {
     network: new Set<string>(),
     webhook: false,
     poll: false,
+    sessionsRead: false,
   };
   if (!capabilities || typeof capabilities !== 'object') return g;
   const caps = capabilities as Record<string, unknown>;
@@ -77,6 +84,9 @@ export function grantsFromManifest(capabilities: unknown): CapabilityGrants {
       : [];
     g.scopes = new Set(parsed.length > 0 ? parsed : ALL_SCOPES);
   }
+  // sessions: ["read"] — its own capability, never implied by `data`.
+  const sessions = caps['sessions'];
+  g.sessionsRead = Array.isArray(sessions) && sessions.includes('read');
   g.timeseries = caps['timeseries'] === true;
   g.webhook = caps['webhook'] === true;
   g.poll = caps['poll'] === true;
@@ -100,7 +110,8 @@ export type Capability =
   | { kind: 'secret'; name: string }
   | { kind: 'network'; host: string }
   | { kind: 'webhook' }
-  | { kind: 'poll' };
+  | { kind: 'poll' }
+  | { kind: 'sessions.read' };
 
 /**
  * A resolved call context binding a request to a **tier** and a plugin (X9b).
@@ -165,6 +176,8 @@ function capabilityLabel(capability: Capability): string {
       return 'webhook';
     case 'poll':
       return 'poll';
+    case 'sessions.read':
+      return 'sessions.read';
   }
 }
 
@@ -319,6 +332,9 @@ export class CapabilityBroker {
         break;
       case 'poll':
         if (!grants.poll) return notGranted(ctx, 'poll');
+        break;
+      case 'sessions.read':
+        if (!grants.sessionsRead) return notGranted(ctx, 'sessions.read');
         break;
     }
     return { ok: true, grants };

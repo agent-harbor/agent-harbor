@@ -23,6 +23,7 @@ import type { StepUpRequirement } from '../../lib/data-access';
 import type { CenterView } from '../../viewmodel/center-view-vm';
 import type { SessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import type { subscribeToSession } from '../../lib/sse-manager.js';
+import type { ComposerAutocompleteService } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import type { ContextBreakdownServices } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
 import type { AccountPopupServices } from '@agent-harbor/webui-shared/viewmodel/account-popup-vm';
@@ -102,6 +103,11 @@ export interface TaskDetailsServices {
    */
   account?: AccountPopupServices;
   router: RouterService;
+  /**
+   * The composer's completion (WAC-AREQ6): production, the REST routes;
+   * Storybook, the stand-in. Absent: no completion.
+   */
+  autocomplete?: ComposerAutocompleteService;
   /** The workspace switcher, the breadcrumb's first crumb; absent: the task's workspace alone. */
   workspaceSwitcher?: WorkspaceSwitcherServices;
   /**
@@ -131,7 +137,7 @@ export interface TaskDetailsServices {
    */
   models?: SessionModelsService;
   /**
-   * The session's LLM traffic (the RAW LLM view, TDP-AREQ24, and the view
+   * The session's LLM traffic (the LLM view, TDP-AREQ24, and the view
    * switch's availability check). Production: the REST routes; Storybook: a
    * recorded run. Absent: read through `api`.
    */

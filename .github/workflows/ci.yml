@@ -191,8 +191,20 @@ jobs:
       - name: Verify the four nFPM formats of each package install the same files
         run: just test-nfpm-format-parity
 
-      - name: Verify agent-harbor and agent-harbor-cli cannot be installed together
+      - name: Verify the staged nFPM packages are readable by a container user
+        run: just test-verify-electron-linux-staging
+
+      - name: Verify the nFPM package's app links its CLI to the payload instead of copying it
+        run: just test-stage-nfpm-electron-tree
+
+      - name: Verify the CLI-only Homebrew formula is retired in favour of the cask
+        run: just test-homebrew-formula-retired
+
+      - name: Verify the nFPM packages' relations, dependency tiers and file ownership
         run: just test-nfpm-package-relations
+
+      - name: Verify the native-package upgrade harnesses install agent-harbor and its components
+        run: just test-native-linux-package-upgrade-harnesses
 
       # No Nix build: the packaging script's attribute mode and the workflow.
       - name: Verify the release's nFPM packages carry release-channel binaries
@@ -200,6 +212,9 @@ jobs:
 
       - name: Verify the release's check of the nFPM packages it built
         run: just test-check-nfpm-packages
+
+      - name: Verify the release's check that the unified packages carry the Electron x64 app
+        run: just test-electron-linux-app-artifact
 
       - name: Verify the portable Linux tarball carries the polkit policy, oq, ah-mcp-connector and llm-api-proxy
         run: just test-portable-linux-tarball-contents
@@ -215,6 +230,9 @@ jobs:
 
       - name: Verify Windows installer collection needs only pwsh
         run: just test-collect-windows-artifacts
+
+      - name: Verify the MSI puts the CLI on the user Path
+        run: just test-msi-user-path-hook
 
       - name: Verify Electron Linux collection takes each architecture's AppImage
         run: just test-collect-electron-artifacts
@@ -265,6 +283,9 @@ jobs:
       - name: Verify CI runs the served install script
         run: just test-install-script-ci-contract
 
+      - name: Verify the distro test runs nightly and on release dry runs only
+        run: just test-install-script-distro-schedule-contract
+
       # The Windows install script (IS-M11): Pester under the dev shell's pwsh,
       # the /windows rewrite of the bundle, and the release's signing gate and
       # channel 3 upload. No Windows host, no network.
@@ -276,6 +297,9 @@ jobs:
 
       - name: Verify the Windows signing gate and the channel 3 upload
         run: just test-windows-release-publishing
+
+      - name: Verify Windows binaries are signed inside electron-builder
+        run: just test-windows-signing
 
       - name: Verify the public pages name only install routes that exist
         run: just test-public-pages-stale-routes
@@ -322,6 +346,12 @@ jobs:
       - name: Verify the macOS release bundles the prebuilt codex and sets a time limit
         run: just test-macos-release-codex-contract
 
+      - name: Verify the macOS app's claude-code-acp runs from the bundle
+        run: just test-macos-claude-code-acp-contract
+
+      - name: Verify the fleet-pin signing workflow (PKG-AREQ9)
+        run: just test-macos-fleet-signing-contract
+
       - name: Verify the release gate and daily check workflow structure
         run: just test-public-channels-workflow-contract
 
@@ -330,6 +360,9 @@ jobs:
 
       - name: Verify Electron release builds carry every preload and renderer
         run: just test-electron-build-outputs --contract-only
+
+      - name: Verify the release jobs check the app's version and revision stamp
+        run: just test-electron-app-stamp-check
 
       - name: Verify release builds hold a GC root until their outputs are copied
         run: just test-nix-gc-roots
@@ -342,6 +375,9 @@ jobs:
 
       - name: Verify workflows pass repro no `..` paths
         run: just test-workflow-reprobuild-paths-contract
+
+      - name: Verify workflows pin metacraft-github-actions to commits
+        run: just test-workflow-action-pins-contract
 
       - name: Verify release publisher least privilege
         run: just test-publish-release-workflow-contract
@@ -1393,10 +1429,10 @@ jobs:
       # log said `submodules: false` and `+1d53feb3af8d... platform`, the `+`
       # being git's note that the checkout disagrees with the gitlink. It had
       # passed on earlier runs for no better reason than a newer leftover.
-      # `commitlint`'s own comment says the same thing about the same
-      # directory: "The Linux jobs only got through because a persistent
-      # self-hosted workspace kept a stale `platform` from an earlier
-      # recursive checkout."
+      # `webui`'s comment on the private submodules says the same thing about
+      # the same directory: "The Linux jobs only got through because a
+      # persistent self-hosted workspace kept a stale `platform` from an
+      # earlier recursive checkout."
       - name: Generate token for internal submodules
         if: matrix.name == 'embed-protocol'
         id: submodule-token
@@ -1538,90 +1574,6 @@ jobs:
       - name: Run Playwright mock-site test
         run: just test-cloud-automation-playwright-mock
 
-  commitlint:
-    runs-on: [self-hosted, linux, x64]
-    # This job has never succeeded. It was cancelled by its own cap on every
-    # run on record -- 39966817296 (20m), 40068765958, 40337148530,
-    # 40518663612, 40853255413 and 40975859051 (15m each) -- and nobody saw it,
-    # because linting commit messages is not a required check.
-    #
-    # The cause is not the linting. On 40975859051 `Setup Nix` took 12.6 of the
-    # 15 minutes and the job was killed in `Install JS deps` two minutes later.
-    # A warm store does that step in about a minute, which is why 15 looked
-    # sufficient; a cold one does not, and a cap that only holds when the cache
-    # is warm is a cap that fails whenever it is most needed.
-    #
-    # 40 is the measured cold path with room: 12.6 Nix + ~2 yarn + the lint
-    # itself, times roughly two. It is a cap, not a reservation -- a warm run
-    # still finishes in about three minutes.
-    timeout-minutes: 40
-
-    steps:
-      # Every job from here on that runs `yarn install` needs the private
-      # `platform` submodule. Yarn turns on immutable installs whenever `CI`
-      # is set, and yarn.lock lists the `platform` workspace, so without the
-      # submodule the install stops with YN0028 ("The lockfile would have
-      # been modified by this install"). The Linux jobs only got through
-      # because a persistent self-hosted workspace kept a stale `platform`
-      # from an earlier recursive checkout. The ephemeral Windows runners have
-      # no such leftover, so their jobs failed at that step. The default
-      # GITHUB_TOKEN cannot clone a sibling private repository, so each of
-      # these jobs mints the same short-lived, read-only CI Token Provider
-      # installation token as the `lint` and `test` jobs above, scoped to
-      # the three repositories the recursive checkout reads, and checkout
-      # drops it again (`persist-credentials: false`).
-      #
-      # The token step is defined once, here, as the YAML anchor
-      # `private-submodules-token`. The matching checkout step is defined
-      # once in `webui` as `private-submodules-checkout`. Later jobs reuse
-      # both through aliases (`- *name`), so the scope and the credential
-      # handling cannot drift apart. GitHub Actions resolves anchors, but not
-      # `<<:` merge keys, so a job whose checkout differs, such as this one
-      # with its full history, spells its checkout out in full.
-      #
-      # This workflow triggers on `pull_request`, never on
-      # `pull_request_target`, so a fork PR runs without repository secrets.
-      # The token step then fails before any PR code runs, exactly as it
-      # already does in `lint` and `test`.
-      - &private-submodules-token
-        name: Generate token for internal submodules
-        id: submodule-token
-        uses: actions/create-github-app-token@v3
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: |
-            agent-harbor
-            agent-harbor-public
-            platform
-          permission-contents: read
-
-      # Full history for the commitlint range below. Otherwise this is
-      # `*private-submodules-checkout`.
-      - name: Checkout code with internal submodules
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          submodules: recursive
-          token: ${{ steps.submodule-token.outputs.token }}
-          persist-credentials: false
-
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
-
-      - name: Install JS deps
-        run: yarn install
-
-      - name: Validate PR commits with commitlint
-        if: github.event_name == 'pull_request'
-        run: yarn commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
-
   webui:
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
     # `nix build`, so Attic cannot cache its output — only a persistent
@@ -1649,8 +1601,45 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      # See `commitlint` for why this job needs the private submodules.
-      - *private-submodules-token
+      # Every job from here on that runs `yarn install` needs the private
+      # `platform` submodule. Yarn turns on immutable installs whenever `CI`
+      # is set, and yarn.lock lists the `platform` workspace, so without the
+      # submodule the install stops with YN0028 ("The lockfile would have
+      # been modified by this install"). The Linux jobs only got through
+      # because a persistent self-hosted workspace kept a stale `platform`
+      # from an earlier recursive checkout. The ephemeral Windows runners have
+      # no such leftover, so their jobs failed at that step. The default
+      # GITHUB_TOKEN cannot clone a sibling private repository, so each of
+      # these jobs mints the same short-lived, read-only CI Token Provider
+      # installation token as the `lint` and `test` jobs above, scoped to
+      # the three repositories the recursive checkout reads, and checkout
+      # drops it again (`persist-credentials: false`).
+      #
+      # The token step and the checkout step are defined once, here, as the
+      # YAML anchors `private-submodules-token` and
+      # `private-submodules-checkout`. Later jobs reuse both through aliases
+      # (`- *name`), so the scope and the credential handling cannot drift
+      # apart. GitHub Actions resolves anchors, but not `<<:` merge keys, so a
+      # job whose checkout differs spells its checkout out in full.
+      #
+      # This workflow triggers on `pull_request`, never on
+      # `pull_request_target`, so a fork PR runs without repository secrets.
+      # The token step then fails before any PR code runs, exactly as it
+      # already does in `lint` and `test`.
+      - &private-submodules-token
+        name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
       - &private-submodules-checkout
         name: Checkout code with internal submodules
         uses: actions/checkout@v5
@@ -1737,7 +1726,7 @@ jobs:
       PREK_HOME: ${{ github.workspace }}/.tmp/prek-home
 
     steps:
-      # See `commitlint` for why this job needs the private submodules.
+      # See `webui` for why this job needs the private submodules.
       - *private-submodules-token
       - *private-submodules-checkout
 
@@ -1805,7 +1794,7 @@ jobs:
 
     steps:
       # `dev-exec yarn install --immutable` below needs the private `platform`
-      # workspace. See `commitlint` for why and for how the token is scoped.
+      # workspace. See `webui` for why and for how the token is scoped.
       # The Cargo build of the bundled `ah` CLI needs it too: crates such as
       # ah-rest-server have `path` dependencies into `platform/crates/`.
       - *private-submodules-token
@@ -1916,7 +1905,7 @@ jobs:
       # `test-rust-windows`; 50 stays inside this job's 120 min budget.
       - name: Set up the Reprobuild dev environment
         timeout-minutes: 75
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
         with:
           env-flavor: reprobuild
           repro-version: v0.2.10
@@ -2009,26 +1998,15 @@ jobs:
         shell: bash
         run: dev-exec yarn install --immutable
 
-      - name: Build Windows Electron installers (NSIS + MSI)
+      - name: Build the Windows Electron installer (MSI)
         shell: bash
         run: dev-exec just build-electron-windows-x64
 
+      # The same collection as the release: the top-level MSIs only, never
+      # the unpacked app's executables.
       - name: Collect Windows artifacts
         run: |
-          $version = node -p "require('./electron-app/package.json').version"
-          $releaseDir = Join-Path "electron-app/release" $version
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-
-          if (-not (Test-Path $releaseDir)) {
-            throw "Release directory not found: $releaseDir"
-          }
-
-          Get-ChildItem -Path $releaseDir -Recurse -File |
-            Where-Object { $_.Extension -in @(".exe", ".msi") } |
-            Copy-Item -Destination dist -Force
-
-          Write-Host "Collected Windows artifacts:"
-          Get-ChildItem dist
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
 
       - name: Upload Windows Electron artifacts
         uses: actions/upload-artifact@v4
@@ -2075,7 +2053,7 @@ jobs:
 
     steps:
       # `dev-exec yarn install --immutable` below needs the private `platform`
-      # workspace. See `commitlint` for why and for how the token is scoped.
+      # workspace. See `webui` for why and for how the token is scoped.
       # The Cargo build needs it too: crates such as ah-rest-server have
       # `path` dependencies into `platform/crates/`. The shards still run
       # only this Cargo workspace. `commercial-platform-pg` tests the
@@ -2246,7 +2224,7 @@ jobs:
       # reaches ah-local-db.
       - name: Set up the Reprobuild dev environment
         timeout-minutes: 90
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
         with:
           env-flavor: reprobuild
           repro-version: v0.2.10
@@ -2727,7 +2705,7 @@ jobs:
       REPRO_DAEMON: 'off'
 
     steps:
-      # The dev env compiles `repro.nim`; see `commitlint` for the token.
+      # The dev env compiles `repro.nim`; see `webui` for the token.
       - *private-submodules-token
       - *private-submodules-checkout
 
@@ -2845,7 +2823,7 @@ jobs:
           & (Join-Path $prefix 'bin\repro.exe') --version
 
       - name: Set up the Reprobuild dev environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
         with:
           env-flavor: reprobuild
           repro-version: ${{ env.CACHE_CHECK_REPRO_VERSION }}
@@ -2970,7 +2948,7 @@ jobs:
     timeout-minutes: 150
 
     steps:
-      # See `commitlint` for why this job needs the private submodules.
+      # See `webui` for why this job needs the private submodules.
       - *private-submodules-token
       - *private-submodules-checkout
 

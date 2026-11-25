@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 # Regression test for scripts/collect-windows-artifacts.ps1, the release step
-# that copies the electron-builder installers into dist/.
+# that copies the electron-builder installers into dist/: only the top-level
+# installers (*.msi, the only Windows installer), never a file of the unpacked
+# apps.
 #
 # The v0.6.10 release built and verified its Windows installers, then failed
 # here: the script read the version with `node -p`, and the Windows release VM
@@ -42,24 +44,64 @@ mkdir -p "$bin"
 ln -s "$pwsh_path" "${bin}/pwsh"
 
 tree="${work}/tree"
-mkdir -p "${tree}/electron-app/release/9.8.7/nested" "${tree}/scripts"
+rel="${tree}/electron-app/release/9.8.7"
+mkdir -p "${rel}/win-unpacked/resources/voice-models/piper/runtime/windows-x86_64" \
+  "${rel}/win-arm64-unpacked" "${tree}/scripts"
 printf '{ "name": "agent-harbor-gui", "version": "9.8.7" }\n' >"${tree}/electron-app/package.json"
-: >"${tree}/electron-app/release/9.8.7/Agent Harbor Setup 9.8.7.exe"
-: >"${tree}/electron-app/release/9.8.7/nested/Agent Harbor 9.8.7.msi"
-: >"${tree}/electron-app/release/9.8.7/latest.yml"
+# The top-level installers electron-builder writes for both architectures,
+# and an NSIS installer of an older build, which is no longer collected.
+: >"${rel}/Agent Harbor Setup 9.8.7.exe"
+: >"${rel}/Agent Harbor 9.8.7.msi"
+: >"${rel}/Agent Harbor 9.8.7 arm64.msi"
+: >"${rel}/latest.yml"
+: >"${rel}/Agent Harbor Setup 9.8.7.exe.blockmap"
+# The unpacked apps beside them, whose internals v0.6.16 and v0.6.17 published
+# as loose release assets (issues/2026-11-12-the-windows-release-uploads-every-
+# exe-under-the-electron-release-directory-including-unpacked-app-internals.org).
+for f in "Agent Harbor.exe" ah.exe ah-background.exe llm-api-proxy.exe \
+  agentharborfs-winfsp-host.exe elevate.exe; do
+  : >"${rel}/win-unpacked/${f}"
+  : >"${rel}/win-arm64-unpacked/${f}"
+done
+: >"${rel}/win-unpacked/resources/voice-models/piper/runtime/windows-x86_64/piper.exe"
+# An installer-looking file below the top level is not an installer of this
+# build either.
+: >"${rel}/win-unpacked/Stray 9.8.7.msi"
 cp "${root}/scripts/collect-windows-artifacts.ps1" "${tree}/scripts/"
 
-if ! (cd "$tree" && env -i PATH="$bin" HOME="$work" pwsh -NoProfile -File scripts/collect-windows-artifacts.ps1) >"$log_file" 2>&1; then
+run_collector() {
+  (cd "$tree" && env -i PATH="$bin" HOME="$work" pwsh -NoProfile -File scripts/collect-windows-artifacts.ps1)
+}
+
+if ! run_collector >"$log_file" 2>&1; then
   fail "the script failed with only pwsh on PATH"
 fi
 collected="$(cd "${tree}/dist" && ls -1 | sort | tr '\n' '|')"
-[ "$collected" = "Agent Harbor 9.8.7.msi|Agent Harbor Setup 9.8.7.exe|" ] ||
+[ "$collected" = "Agent Harbor 9.8.7 arm64.msi|Agent Harbor 9.8.7.msi|" ] ||
   fail "collected the wrong files: ${collected}"
+
+# dist/ holding anything but installers fails the step, so a release cannot
+# upload a stray file that an earlier step left there.
+rm -rf "${tree:?}/dist"
+mkdir -p "${tree}/dist"
+: >"${tree}/dist/ah.exe"
+if run_collector >>"$log_file" 2>&1; then
+  fail "accepted a dist/ that holds a file other than an installer"
+fi
+grep -q "ah.exe" "$log_file" || fail "the refusal does not name the stray file"
+
+# A release directory without an installer fails rather than upload nothing.
+rm -rf "${tree:?}/dist"
+rm -f "${rel}/Agent Harbor 9.8.7.msi" "${rel}/Agent Harbor 9.8.7 arm64.msi"
+if run_collector >>"$log_file" 2>&1; then
+  fail "accepted a release directory with no installer (only an NSIS .exe)"
+fi
+: >"${rel}/Agent Harbor 9.8.7.msi"
 
 # A package.json without a version must fail rather than look in release/.
 printf '{ "name": "agent-harbor-gui" }\n' >"${tree}/electron-app/package.json"
-rm -rf "${tree}/dist"
-if (cd "$tree" && env -i PATH="$bin" HOME="$work" pwsh -NoProfile -File scripts/collect-windows-artifacts.ps1) >>"$log_file" 2>&1; then
+rm -rf "${tree:?}/dist"
+if run_collector >>"$log_file" 2>&1; then
   fail "accepted a package.json with no version"
 fi
 

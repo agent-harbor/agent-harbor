@@ -92,9 +92,9 @@ UNCHANNELLED = {
     "ah-mcp-connector": "ah-mcp-connector-portable",
     "ai-coding-agents": "ai-coding-agents-portable",
 }
-# The steps that build an nFPM package: `just bundle-<format>[-fs|-cli]` and
+# The steps that build an nFPM package: `just bundle-<format>[-fs]` and
 # `just bundle-ai-tools-<format>`, not the Nix bundler's `bundle-*-nix`.
-NFPM_STEP = re.compile(r"\bjust bundle-(?:(?:deb|rpm|apk|archlinux)(?:-fs|-cli)?|ai-tools-(?:deb|rpm|apk|arch))\s*$",
+NFPM_STEP = re.compile(r"\bjust bundle-(?:(?:deb|rpm|apk|archlinux)(?:-fs)?|ai-tools-(?:deb|rpm|apk|arch))\s*$",
                        re.M)
 EMBED_STEP = re.compile(r"\bjust build-webui-csr-embed\s*$", re.M)
 CHANNEL_OUTPUT_SCRIPT = ROOT / "scripts/build-channel-output.sh"
@@ -215,8 +215,9 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertRegex(header, r"(?m)^      AH_BUILD_CHANNEL: release$")
         nfpm = [index for index, step in enumerate(steps) if NFPM_STEP.search(step)]
         embed = [index for index, step in enumerate(steps) if EMBED_STEP.search(step)]
-        # Vacuity guard: 4 packages (fs, cli, ai-tools, unified) x 4 formats.
-        self.assertEqual(len(nfpm), 16, nfpm)
+        # Vacuity guard: 3 packages (fs, ai-tools, agent-harbor) x 4 formats;
+        # the CLI-only agent-harbor-cli is retired (BPP-M2p).
+        self.assertEqual(len(nfpm), 12, nfpm)
         self.assertEqual(len(embed), 1, embed)
         late = [steps[index].splitlines()[0] for index in nfpm if index > embed[0]]
         self.assertEqual(late, [], "nFPM package steps after the WebUI embed evaluate the release outputs "
@@ -226,9 +227,36 @@ class ReleaseWorkflowTest(unittest.TestCase):
         justfile = (ROOT / "Justfile").read_text()
         recipes = re.findall(r"^(bundle-[a-z-]+):\n((?:    .*\n)+)", justfile, re.M)
         lightweight = {name: body for name, body in recipes if "build-lightweight-packages.sh" in body}
-        self.assertGreaterEqual(len(lightweight), 16, sorted(lightweight))
+        self.assertGreaterEqual(len(lightweight), 12, sorted(lightweight))
         for name, body in lightweight.items():
             self.assertNotIn("AH_BUILD_CHANNEL", body, name)
+
+
+class MacosFirstLaunchLogTest(unittest.TestCase):
+    """NT1: the macOS WebUI check keeps the unified log of the first launch.
+
+    scripts/assert-ah-webui-embedded.sh captures it on macOS (tests/assert-
+    webui-sh-test cases 9-12); the release job must also keep it as an
+    artifact, uploaded even when the check fails, because a failing first
+    launch is the case it explains
+    (issues/2026-11-22-the-macos-release-webui-check-counts-a-slow-first-launch-and-hides-the-servers-log.org).
+    """
+
+    def test_the_macos_webui_step_saves_and_uploads_the_first_launch_log(self) -> None:
+        _, steps = job_steps("build-macos")
+        checks = [index for index, step in enumerate(steps)
+                  if step.startswith("name: Verify macOS ah serves the embedded WebUI")]
+        self.assertEqual(len(checks), 1, "vacuity guard: the macOS WebUI step is found")
+        step = steps[checks[0]]
+        self.assertIn("./scripts/assert-ah-webui-embedded.sh", step)
+        saved = re.search(r"AH_WEBUI_FIRST_LAUNCH_LOG_FILE: (\S+)", step)
+        self.assertIsNotNone(saved, "the step does not save the capture (AH_WEBUI_FIRST_LAUNCH_LOG_FILE)")
+        self.assertNotIn("AH_WEBUI_FIRST_LAUNCH_LOG: ", step, "the step overrides the macOS default capture")
+        uploads = [later for later in steps[checks[0] + 1:]
+                   if "actions/upload-artifact" in later and saved.group(1) in later]
+        self.assertEqual(len(uploads), 1, f"no upload-artifact step uploads {saved.group(1)}")
+        self.assertRegex(uploads[0], r"(?m)^        if: always\(\)$")
+        self.assertRegex(uploads[0], r"(?m)^          if-no-files-found: (warn|ignore)$")
 
 
 class TarballChannelTest(unittest.TestCase):

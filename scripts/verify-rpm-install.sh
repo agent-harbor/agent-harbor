@@ -12,7 +12,6 @@
 # The script detects which package is being tested based on the package name
 # and runs appropriate tests:
 #   - agent-harbor-fs:  Tests agentharborfs-fuse --version and --help
-#   - agent-harbor-cli: Tests ah --version, ah-fs-snapshots-daemon --help, ah webui
 #   - agent-harbor-ai-tools: Tests codex, codex-acp, claude-code-acp (M20)
 #   - agent-harbor:     Tests all components (combined package)
 #   - agent-harbor-gui: Tests GUI package (Electron, separate verification script)
@@ -21,7 +20,6 @@
 #   ./scripts/verify-rpm-install.sh <path-to-rpm>
 #   ./scripts/verify-rpm-install.sh --distro rockylinux:9 <path-to-rpm>
 #   ./scripts/verify-rpm-install.sh --test-fs <path-to-agent-harbor-fs.rpm>
-#   ./scripts/verify-rpm-install.sh --test-cli <path-to-agent-harbor-cli.rpm>
 #   ./scripts/verify-rpm-install.sh --test-ai-tools <path-to-agent-harbor-ai-tools.rpm>
 #   ./scripts/verify-rpm-install.sh --test-combined <path-to-agent-harbor.rpm>
 #   ./scripts/verify-rpm-install.sh --test-all <directory-with-rpms>
@@ -45,11 +43,13 @@
 #   - e2e_webui_smoke_test: Verify ah webui serves index.html (CLI/full only)
 #   - e2e_rpm_uninstall_clean: Verify rpm -e leaves no orphaned files
 #   - test_fs_package: Test agent-harbor-fs installation and verification
-#   - test_cli_package: Test agent-harbor-cli installation and verification
 #   - test_ai_tools_package: Test agent-harbor-ai-tools installation (M20)
 #   - test_combined_package: Test agent-harbor (full) installation
 
 set -euo pipefail
+
+# shellcheck source=lib/verify-install-components.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/verify-install-components.sh"
 
 # Default distro for testing (can be overridden with --distro flag)
 DEFAULT_DISTRO="fedora:40"
@@ -91,7 +91,6 @@ Options:
   --distro DISTRO  Use a specific distro for testing (default: ${DEFAULT_DISTRO})
                    Supported: ${SUPPORTED_DISTROS[*]}
   --test-fs        Test agent-harbor-fs package specifically
-  --test-cli       Test agent-harbor-cli package specifically
   --test-ai-tools  Test agent-harbor-ai-tools package specifically (M20)
   --test-combined  Test agent-harbor (combined) package specifically
   --test-all       Test all package variants in a directory
@@ -116,8 +115,6 @@ detect_package_type() {
     echo "ai-tools"
   elif [[ "${basename}" == *"agent-harbor-fs"* ]] && [[ "${basename}" != *"agent-harbor-fs-"* || "${basename}" == *"agent-harbor-fs-"[0-9]* ]]; then
     echo "fs"
-  elif [[ "${basename}" == *"agent-harbor-cli"* ]]; then
-    echo "cli"
   else
     echo "full"
   fi
@@ -204,177 +201,6 @@ test_fs_package() {
     '
 
   success "agent-harbor-fs package verification complete."
-}
-
-# Test agent-harbor-cli package
-# Verifies: ah --version, ah-fs-snapshots-daemon --help, ah webui smoke test, clean uninstall
-# M20: AI tools are now in the separate agent-harbor-ai-tools package
-test_cli_package() {
-  local rpm_path="$1"
-  local rpm_abs
-  rpm_abs="$(cd "$(dirname "${rpm_path}")" && pwd)/$(basename "${rpm_path}")"
-
-  info "Testing agent-harbor-cli package: ${rpm_path}"
-
-  docker run --rm --network host \
-    -v "${rpm_abs}:/pkg/agent-harbor-cli.rpm:ro" \
-    "${DISTRO}" \
-    bash -c '
-      set -euo pipefail
-
-      echo "[1/7] Installing agent-harbor-cli.rpm..."
-      # Use dnf to install, which handles dependency resolution automatically
-      dnf install -y /pkg/agent-harbor-cli.rpm
-      echo "      Package installed successfully."
-      echo ""
-
-      echo "[2/7] Testing ah --version..."
-      if ! command -v ah >/dev/null 2>&1; then
-        echo "ERROR: ah not found in PATH" >&2
-        exit 1
-      fi
-      VERSION_OUTPUT=$(ah --version)
-      echo "      ${VERSION_OUTPUT}"
-      if [[ -z "${VERSION_OUTPUT}" ]]; then
-        echo "ERROR: ah --version returned empty output" >&2
-        exit 1
-      fi
-      echo "      PASSED: ah --version works."
-      echo ""
-
-      echo "[3/7] Testing ah-fs-snapshots-daemon --help..."
-      if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
-        HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
-        if [[ -z "${HELP_OUTPUT}" ]]; then
-          echo "WARNING: ah-fs-snapshots-daemon --help returned empty output" >&2
-        else
-          echo "      PASSED: ah-fs-snapshots-daemon --help works."
-        fi
-      else
-        echo "      SKIPPED: ah-fs-snapshots-daemon not found (may be in separate package)"
-      fi
-      echo ""
-
-      echo "[4/7] Testing ah webui smoke test..."
-      # Install curl if not present (try curl-minimal for RHEL-based distros first)
-      if ! command -v curl >/dev/null 2>&1; then
-        if ! dnf install -y curl-minimal 2>/dev/null && ! dnf install -y curl 2>/dev/null; then
-          echo "      SKIPPED: curl not available for webui smoke test"
-          echo ""
-        fi
-      fi
-
-        # Job control (set -m) starts the server in a process group of its own,
-        # so the cleanup below signals exactly that group (PGID = WEBUI_PID) and
-        # never matches processes by name or pattern.
-        set -m
-        if ah server start --help >/dev/null 2>&1; then
-          ah server start --no-access-point-loop --rest-port 18080 --rest-host 127.0.0.1 &
-          WEBUI_PID=$!
-        else
-          ah webui --port 18080 --host 127.0.0.1 &
-          WEBUI_PID=$!
-        fi
-        set +m
-
-        # Wait for the HTTP listener to come up (up to 30s)
-        up=0
-        for _ in $(seq 1 30); do
-          ROOT_CODE=$(curl --max-time 5 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
-          if [[ "${ROOT_CODE}" == "200" ]]; then
-            up=1
-            break
-          fi
-          if [ -n "${WEBUI_PID}" ] && ! kill -0 "${WEBUI_PID}" 2>/dev/null; then
-            if ! curl --max-time 2 -s -o /dev/null http://127.0.0.1:18080/ 2>/dev/null; then
-              echo "ERROR: server process exited and nothing is listening on port 18080" >&2
-              exit 1
-            fi
-          fi
-          sleep 1
-        done
-
-        ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
-
-        # Force kill with SIGKILL after SIGTERM to ensure cleanup
-        kill -TERM -- "-${WEBUI_PID}" 2>/dev/null || true
-        sleep 1
-        kill -KILL -- "-${WEBUI_PID}" 2>/dev/null || true
-        wait ${WEBUI_PID} 2>/dev/null || true
-
-        if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
-          echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
-          exit 1
-        elif [[ "${ROOT_CODE}" != "200" ]]; then
-          echo "ERROR: ah webui GET / returned HTTP ${ROOT_CODE} (expected 200)" >&2
-          exit 1
-        elif echo "${ROOT_BODY}" | grep -q 'id="app"' && echo "${ROOT_BODY}" | grep -q 'type="module"'; then
-          echo "      PASSED: ah webui serves the embedded WebUI (real CSR shell at /)."
-        else
-          echo "ERROR: ah webui GET / missing SPA markers (#app / module script) - embed incomplete" >&2
-          exit 1
-        fi
-        echo ""
-      fi
-
-      echo "[5/7] Testing ah --help..."
-      HELP_OUTPUT=$(ah --help 2>&1 || true)
-      if [[ -z "${HELP_OUTPUT}" ]]; then
-        echo "ERROR: ah --help returned empty output" >&2
-        exit 1
-      fi
-      echo "      PASSED: ah --help works."
-      echo ""
-
-      # M20: Verify CLI package does NOT contain AI tools (they are in agent-harbor-ai-tools)
-      echo "[6/7] Verifying CLI package does NOT contain AI agents..."
-      AI_AGENTS_FOUND=""
-      for tool in codex codex-acp claude-code-acp; do
-        if command -v "${tool}" >/dev/null 2>&1; then
-          AI_AGENTS_FOUND="${AI_AGENTS_FOUND} ${tool}"
-        fi
-      done
-
-      if [[ -n "${AI_AGENTS_FOUND}" ]]; then
-        echo "ERROR: CLI package should NOT contain AI agents (found:${AI_AGENTS_FOUND})" >&2
-        echo "       AI tools should be in the separate agent-harbor-ai-tools package" >&2
-        exit 1
-      fi
-      echo "      PASSED: CLI package does not contain AI agents (codex, codex-acp, claude-code-acp)."
-      echo ""
-
-      echo "[7/7] Testing clean uninstall..."
-      PKG_NAME=$(rpm -qp /pkg/agent-harbor-cli.rpm --queryformat "%{NAME}" 2>/dev/null || echo "agent-harbor-cli")
-      rpm -ql "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
-      rpm -e "${PKG_NAME}"
-      # Clear bash path cache after uninstall
-      hash -r
-
-      if command -v ah >/dev/null 2>&1; then
-        echo "ERROR: ah command still exists after uninstall" >&2
-        exit 1
-      fi
-      echo "      PASSED: ah binary removed."
-
-      ORPHANS=""
-      while IFS= read -r file; do
-        if [[ -f "${file}" ]]; then
-          ORPHANS="${ORPHANS}${file}\n"
-        fi
-      done < /tmp/installed-files.txt
-
-      if [[ -n "${ORPHANS}" ]]; then
-        echo "ERROR: Orphaned files found after uninstall:" >&2
-        echo -e "${ORPHANS}" >&2
-        exit 1
-      fi
-      echo "      PASSED: No orphaned files after uninstall."
-      echo ""
-
-      echo "=== agent-harbor-cli verification PASSED ==="
-    '
-
-  success "agent-harbor-cli package verification complete."
 }
 
 # Test agent-harbor-ai-tools package (M20)
@@ -492,18 +318,37 @@ test_combined_package() {
   local rpm_path="$1"
   local rpm_abs
   rpm_abs="$(cd "$(dirname "${rpm_path}")" && pwd)/$(basename "${rpm_path}")"
+  # agent-harbor depends on agent-harbor-fs and agent-harbor-ai-tools of
+  # its own version (BPP-M2p): install the three files together.
+  local component_mounts_text
+  component_mounts_text=$(agent_harbor_component_mounts "${rpm_abs}") || return 1
+  local -a component_mounts
+  mapfile -t component_mounts <<<"${component_mounts_text}"
 
   info "Testing agent-harbor (combined) package: ${rpm_path}"
 
   docker run --rm --network host \
     -v "${rpm_abs}:/pkg/agent-harbor.rpm:ro" \
+    "${component_mounts[@]}" \
     "${DISTRO}" \
     bash -c '
       set -euo pipefail
 
       echo "[1/9] Installing agent-harbor.rpm..."
       # Use dnf to install, which handles dependency resolution automatically
-      dnf install -y /pkg/agent-harbor.rpm
+      # The two components the host mounted (agent_harbor_component_mounts),
+      # each readable here: an unreadable /pkg/components would leave the glob
+      # literal, and an empty list would install agent-harbor without them.
+      components=""
+      for component in /pkg/components/*; do
+        if [ ! -f "$component" ] || [ ! -r "$component" ]; then
+          ls -la /pkg/components >&2 || true
+          echo "      FAILED: component package $component is not readable by uid $(id -u) in the container" >&2
+          exit 1
+        fi
+        components="$components $component"
+      done
+      dnf install -y $components /pkg/agent-harbor.rpm
       echo "      Package installed successfully."
       echo ""
 
@@ -742,11 +587,10 @@ test_all_packages() {
   info "Testing all package variants in: ${dir}"
 
   # Look for each package type (M20: added ai-tools)
-  for pkg_type in fs cli ai-tools full; do
+  for pkg_type in fs ai-tools full; do
     local pattern
     case "${pkg_type}" in
     fs) pattern="agent-harbor-fs*.rpm" ;;
-    cli) pattern="agent-harbor-cli*.rpm" ;;
     ai-tools) pattern="agent-harbor-ai-tools*.rpm" ;;
     full) pattern="agent-harbor-[0-9]*.rpm" ;;
     esac
@@ -769,7 +613,6 @@ test_all_packages() {
 
       case "${pkg_type}" in
       fs) test_fs_package "${rpm_file}" || failed_packages=$((failed_packages + 1)) ;;
-      cli) test_cli_package "${rpm_file}" || failed_packages=$((failed_packages + 1)) ;;
       ai-tools) test_ai_tools_package "${rpm_file}" || failed_packages=$((failed_packages + 1)) ;;
       full) test_combined_package "${rpm_file}" || failed_packages=$((failed_packages + 1)) ;;
       esac
@@ -789,189 +632,6 @@ test_all_packages() {
   fi
 
   success "All ${found_packages} package(s) passed verification"
-}
-
-# Legacy single-package test (backwards compatible)
-test_single_package() {
-  local rpm_path="$1"
-  local package_type="$2"
-
-  local rpm_abs
-  rpm_abs="$(cd "$(dirname "${rpm_path}")" && pwd)/$(basename "${rpm_path}")"
-
-  info "Verifying .rpm installation in ${DISTRO} container"
-  info "Package: ${rpm_abs}"
-  info "Package type: ${package_type}"
-  echo ""
-
-  docker run --rm --network host \
-    -v "${rpm_abs}:/pkg/agent-harbor.rpm:ro" \
-    -e PACKAGE_TYPE="${package_type}" \
-    "${DISTRO}" \
-    bash -c '
-    set -euo pipefail
-
-    PACKAGE_TYPE="${PACKAGE_TYPE:-full}"
-
-    echo "[1/5] Installing .rpm package..."
-    # Use dnf to install, which handles dependency resolution automatically
-    dnf install -y /pkg/agent-harbor.rpm
-    echo "      Package installed successfully."
-    echo ""
-
-    # Test agentharborfs-fuse binary (present in fs and full packages)
-    if [[ "${PACKAGE_TYPE}" == "fs" ]] || [[ "${PACKAGE_TYPE}" == "full" ]]; then
-      echo "[2/5] Testing agentharborfs-fuse --version..."
-      if command -v agentharborfs-fuse >/dev/null 2>&1; then
-        VERSION_OUTPUT=$(agentharborfs-fuse --version 2>&1 || true)
-        echo "      ${VERSION_OUTPUT}"
-        # agentharborfs-fuse --version should output version info
-        if [[ -z "${VERSION_OUTPUT}" ]]; then
-          echo "WARNING: agentharborfs-fuse --version returned empty output" >&2
-        else
-          echo "      PASSED: agentharborfs-fuse --version works."
-        fi
-      else
-        echo "      SKIPPED: agentharborfs-fuse not found in PATH (may not be in this package)"
-      fi
-      echo ""
-    else
-      echo "[2/5] SKIPPED: agentharborfs-fuse test (not in cli-only package)"
-      echo ""
-    fi
-
-    # Test ah binary (present in cli and full packages)
-    if [[ "${PACKAGE_TYPE}" == "cli" ]] || [[ "${PACKAGE_TYPE}" == "full" ]]; then
-      echo "[3/5] Testing ah --version..."
-      VERSION_OUTPUT=$(ah --version)
-      echo "      ${VERSION_OUTPUT}"
-      if [[ -z "${VERSION_OUTPUT}" ]]; then
-        echo "ERROR: ah --version returned empty output" >&2
-        exit 1
-      fi
-      echo "      PASSED: ah --version works."
-      echo ""
-
-      echo "[4/5] Testing ah webui smoke test..."
-      # Install curl if not present (try curl-minimal for RHEL-based distros first)
-      if ! command -v curl >/dev/null 2>&1; then
-        if ! dnf install -y curl-minimal 2>/dev/null && ! dnf install -y curl 2>/dev/null; then
-          echo "      SKIPPED: curl not available for webui smoke test"
-          echo ""
-        fi
-      fi
-
-      if command -v curl >/dev/null 2>&1; then
-        # Job control (set -m) starts the server in a process group of its own,
-        # so the cleanup below signals exactly that group (PGID = WEBUI_PID) and
-        # never matches processes by name or pattern.
-        set -m
-        if ah server start --help >/dev/null 2>&1; then
-          ah server start --no-access-point-loop --rest-port 18080 --rest-host 127.0.0.1 &
-          WEBUI_PID=$!
-        else
-          ah webui --port 18080 --host 127.0.0.1 &
-          WEBUI_PID=$!
-        fi
-        set +m
-
-        # Wait for the HTTP listener to come up (up to 30s)
-        up=0
-        for _ in $(seq 1 30); do
-          ROOT_CODE=$(curl --max-time 5 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
-          if [[ "${ROOT_CODE}" == "200" ]]; then
-            up=1
-            break
-          fi
-          if [ -n "${WEBUI_PID}" ] && ! kill -0 "${WEBUI_PID}" 2>/dev/null; then
-            if ! curl --max-time 2 -s -o /dev/null http://127.0.0.1:18080/ 2>/dev/null; then
-              echo "ERROR: server process exited and nothing is listening on port 18080" >&2
-              exit 1
-            fi
-          fi
-          sleep 1
-        done
-
-        ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
-
-        # Force kill with SIGKILL after SIGTERM to ensure cleanup
-        kill -TERM -- "-${WEBUI_PID}" 2>/dev/null || true
-        sleep 1
-        kill -KILL -- "-${WEBUI_PID}" 2>/dev/null || true
-        wait ${WEBUI_PID} 2>/dev/null || true
-
-        if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
-          echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
-          exit 1
-        elif [[ "${ROOT_CODE}" != "200" ]]; then
-          echo "ERROR: ah webui GET / returned HTTP ${ROOT_CODE} (expected 200)" >&2
-          exit 1
-        elif echo "${ROOT_BODY}" | grep -q 'id="app"' && echo "${ROOT_BODY}" | grep -q 'type="module"'; then
-          echo "      PASSED: ah webui serves the embedded WebUI (real CSR shell at /)."
-        else
-          echo "ERROR: ah webui GET / missing SPA markers (#app / module script) - embed incomplete" >&2
-          exit 1
-        fi
-        echo ""
-      fi
-    else
-      echo "[3/5] SKIPPED: ah --version test (not in fs-only package)"
-      echo ""
-      echo "[4/5] SKIPPED: ah webui test (not in fs-only package)"
-      echo ""
-    fi
-
-    echo "[5/5] Testing uninstall leaves no orphaned files..."
-    # Get the package name (may differ from filename)
-    PKG_NAME=$(rpm -qp /pkg/agent-harbor.rpm --queryformat "%{NAME}" 2>/dev/null || echo "agent-harbor")
-    echo "      Package name: ${PKG_NAME}"
-
-    # Record installed files before removal
-    rpm -ql "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
-
-    # Remove the package
-    rpm -e "${PKG_NAME}"
-    # Clear bash path cache after uninstall
-    hash -r
-
-    # Verify binaries are gone based on package type
-    if [[ "${PACKAGE_TYPE}" == "cli" ]] || [[ "${PACKAGE_TYPE}" == "full" ]]; then
-      if command -v ah >/dev/null 2>&1; then
-        echo "ERROR: ah command still exists after uninstall" >&2
-        exit 1
-      fi
-      echo "      PASSED: ah binary removed."
-    fi
-
-    if [[ "${PACKAGE_TYPE}" == "fs" ]] || [[ "${PACKAGE_TYPE}" == "full" ]]; then
-      if command -v agentharborfs-fuse >/dev/null 2>&1; then
-        echo "ERROR: agentharborfs-fuse command still exists after uninstall" >&2
-        exit 1
-      fi
-      echo "      PASSED: agentharborfs-fuse binary removed."
-    fi
-
-    # Check for orphaned files (files that were installed but still exist)
-    # Skip entries that say "is not installed" or similar
-    ORPHANS=""
-    while IFS= read -r file; do
-      if [[ -f "${file}" ]]; then
-        ORPHANS="${ORPHANS}${file}\n"
-      fi
-    done < /tmp/installed-files.txt
-
-    if [[ -n "${ORPHANS}" ]]; then
-      echo "ERROR: Orphaned files found after uninstall:" >&2
-      echo -e "${ORPHANS}" >&2
-      exit 1
-    fi
-    echo "      PASSED: No orphaned files after uninstall."
-    echo ""
-
-    echo "=== All verification tests passed ==="
-  '
-
-  success ".rpm package verification complete."
 }
 
 # Global distro variable (set via --distro flag)
@@ -996,10 +656,6 @@ main() {
       ;;
     --test-fs)
       test_mode="fs"
-      shift
-      ;;
-    --test-cli)
-      test_mode="cli"
       shift
       ;;
     --test-ai-tools)
@@ -1052,12 +708,6 @@ main() {
       exit 1
     fi
     test_fs_package "${target_path}"
-  elif [[ "${test_mode}" == "cli" ]]; then
-    if [[ ! -f "${target_path}" ]]; then
-      error "File not found: ${target_path}"
-      exit 1
-    fi
-    test_cli_package "${target_path}"
   elif [[ "${test_mode}" == "ai-tools" ]]; then
     if [[ ! -f "${target_path}" ]]; then
       error "File not found: ${target_path}"
@@ -1085,7 +735,6 @@ main() {
     # Route to specific test functions for clearer output
     case "${package_type}" in
     fs) test_fs_package "${target_path}" ;;
-    cli) test_cli_package "${target_path}" ;;
     ai-tools) test_ai_tools_package "${target_path}" ;;
     gui)
       warn "GUI package testing should use scripts/verify-electron-linux.sh"

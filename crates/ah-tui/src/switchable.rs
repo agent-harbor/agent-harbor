@@ -591,6 +591,11 @@ pub struct SwitchableSession {
     /// The status row widgets Extensions contribute, whose panels open as
     /// status-row popups (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ9).
     status_widgets: crate::status_widgets::StatusWidgetHost,
+    /// The id of the session this viewer shows, which each contributed
+    /// widget's plugin is told with the view (protocol 1.4,
+    /// `specs/Plugin-Framework.md` § Per-viewer slot content); `None` until
+    /// the launcher names it, and then no plugin is told anything.
+    viewed_session: Option<String>,
     /// The attached inbox order (LRK-AREQ7); `None` until `ah inbox` ships.
     inbox: Option<Box<dyn InboxSource>>,
     /// What brings an inbox item's own pane to the front before Next
@@ -641,6 +646,44 @@ pub struct ExternalOpen {
     pub command: Vec<String>,
     /// Working directory for the launch (workspace root).
     pub cwd: Option<PathBuf>,
+}
+
+/// What the open status-row popup's content is built from this frame.
+struct StatusPopupSources<'a> {
+    usage: &'a crate::view_model::context_breakdown::SessionUsage,
+    widgets: &'a mut crate::status_widgets::StatusWidgetHost,
+    versions: Option<&'a crate::view_model::version_popup::VersionPopupModel>,
+    /// The inbox list's rows while it is open.
+    inbox: Option<&'a [crate::live_keys::InboxListItem]>,
+}
+
+/// Draw the open status-row popup: the inbox list from the inbox source's
+/// items, every other popup from [`render_status_popup`].
+fn draw_status_popup(
+    f: &mut ratatui::Frame<'_>,
+    popup: &mut StatusPopup,
+    anchor: Option<Rect>,
+    sources: StatusPopupSources<'_>,
+    theme: &Theme,
+) {
+    match sources.inbox {
+        Some(items) => {
+            let area = f.area();
+            let content = crate::view::inbox_popup::inbox_popup_content(items, area.width, theme);
+            popup.render(f, area, anchor, &content, theme);
+        }
+        None => {
+            render_status_popup(
+                f,
+                popup,
+                anchor,
+                sources.usage,
+                sources.widgets,
+                sources.versions,
+                theme,
+            );
+        }
+    }
 }
 
 /// Overlay id of the click-to-open disambiguation popup.
@@ -777,6 +820,7 @@ impl SwitchableSession {
             account_switch_layout: None,
             versions: crate::view_model::version_popup::VersionPopupModel::default(),
             status_widgets: crate::status_widgets::StatusWidgetHost::from_env(),
+            viewed_session: None,
             inbox: None,
             navigator: None,
             frame_cursor: FrameCursor::default(),
@@ -1021,6 +1065,49 @@ impl SwitchableSession {
             PopupAction::RefreshContextBreakdown => self.activity.refresh_context_breakdown(),
             PopupAction::ToggleRealCost => self.toggle_real_cost(),
             PopupAction::SwitchAccount => self.open_account_switch(),
+            PopupAction::OpenInboxItem(index) => {
+                self.close_status_popup();
+                self.go_to_inbox_item(index);
+            }
+        }
+    }
+
+    /// Whether the inbox list is open (operator decision Q1 of 2026-11-21).
+    pub fn inbox_list_open(&self) -> bool {
+        self.status_popup_is(&StatusPopupKind::Inbox)
+    }
+
+    /// Open the inbox list over either view: a click on the bell. Its rows
+    /// are the attached inbox source's items; nothing opens without a
+    /// source (the bell is not drawn then).
+    pub fn open_inbox_list(&mut self) {
+        if self.inbox.is_none() {
+            return;
+        }
+        self.status_popup = Some(StatusPopup::open_list(StatusPopupKind::Inbox));
+    }
+
+    /// Go to the inbox's `index`-th item, as Next goes to the next one: under
+    /// a navigator its own pane first, else here.
+    fn go_to_inbox_item(&mut self, index: usize) {
+        let Some(inbox) = self.inbox.as_mut() else {
+            return;
+        };
+        let target = self.navigator.as_ref().and_then(|_| inbox.item_target(index));
+        if let (Some(navigator), Some(target)) = (self.navigator.as_ref(), target) {
+            match navigator.focus(&target) {
+                crate::external_focus::FocusOutcome::Focused => {
+                    inbox.select(index);
+                    self.set_navigation_notice(None);
+                    return;
+                }
+                crate::external_focus::FocusOutcome::NotFocused { notice } => {
+                    self.set_navigation_notice(notice);
+                }
+            }
+        }
+        if let Some(inbox) = self.inbox.as_mut() {
+            inbox.show(index);
         }
     }
 
@@ -1150,9 +1237,17 @@ impl SwitchableSession {
         &mut self.status_widgets
     }
 
+    /// Name the session this viewer shows (`None`: none), which each
+    /// contributed widget's plugin is told with the view from the next frame
+    /// on (`specs/Session-Viewer-Status-Bar.md` § Contributed widgets).
+    pub fn set_viewed_session(&mut self, session: Option<String>) {
+        self.viewed_session = session.filter(|s| !s.is_empty());
+    }
+
     /// Apply what the plugin host sent since the last frame and give both
-    /// views the widgets their rows may show. Returns whether anything
-    /// changed.
+    /// views the widgets their rows may show, then tell the host which
+    /// widgets the active view shows, for which session and in which view
+    /// (protocol 1.4). Returns whether anything changed.
     pub fn pump_status_widgets(&mut self) -> bool {
         let open_panel = match self.status_popup.as_ref().map(StatusPopup::kind) {
             Some(StatusPopupKind::Panel {
@@ -1160,11 +1255,49 @@ impl SwitchableSession {
             }) => Some(contribution_id.as_str()),
             _ => None,
         };
-        let changed = self.status_widgets.pump(std::time::Instant::now(), open_panel);
+        let now = std::time::Instant::now();
+        let changed = self.status_widgets.pump(now, open_panel);
         if changed {
             self.sync_status_widgets();
         }
+        let (template, view) = self.active_status_template(now);
+        self.status_widgets.sync_viewer(
+            self.viewed_session.as_deref(),
+            view,
+            &template,
+            self.native.terminal_cols,
+        );
         changed
+    }
+
+    /// The template the active view lays its row out from now, and the view.
+    fn active_status_template(
+        &self,
+        now: std::time::Instant,
+    ) -> (
+        crate::view::status_bar::StatusTemplate,
+        crate::view::status_bar::StatusView,
+    ) {
+        match self.active {
+            ActiveUi::Native => {
+                let view = self.native.status_view();
+                let template = self
+                    .native
+                    .status_template()
+                    .resolve(view, self.native.contributed_widgets(), now)
+                    .0;
+                (template, view)
+            }
+            ActiveUi::Activity => {
+                let view = crate::view::status_bar::StatusView::Activity;
+                let template = self
+                    .activity
+                    .status_template()
+                    .resolve(view, self.activity.contributed_widgets(), now)
+                    .0;
+                (template, view)
+            }
+        }
     }
 
     fn sync_status_widgets(&mut self) {
@@ -1177,29 +1310,7 @@ impl SwitchableSession {
     /// view's template (SVSB-AREQ9); a panel opens as the status-row popup
     /// anchored to the widget.
     fn activate_contributed_widget(&mut self, index: usize) {
-        let now = std::time::Instant::now();
-        let template = match self.active {
-            ActiveUi::Native => {
-                self.native
-                    .status_template()
-                    .resolve(
-                        self.native.status_view(),
-                        self.native.contributed_widgets(),
-                        now,
-                    )
-                    .0
-            }
-            ActiveUi::Activity => {
-                self.activity
-                    .status_template()
-                    .resolve(
-                        crate::view::status_bar::StatusView::Activity,
-                        self.activity.contributed_widgets(),
-                        now,
-                    )
-                    .0
-            }
-        };
+        let (template, _) = self.active_status_template(std::time::Instant::now());
         match self.status_widgets.activate(&template, index) {
             crate::status_widgets::WidgetActionOutcome::PanelOpened(contribution_id) => {
                 self.status_popup = Some(crate::status_widgets::StatusWidgetHost::panel_popup(
@@ -1257,9 +1368,10 @@ impl SwitchableSession {
         // The post-record viewer's and the Activity view's affordances name
         // the bare key.
         let agent = self.agent_display_name.as_deref();
-        // The live recorder's native view shows the switch too (SVSB-AREQ1:
-        // both views show the same row), by its post-leader key: there every
-        // bare key is the agent's.
+        // The live recorder's native view names the switch by its
+        // post-leader key (every bare key is the agent's there), although its
+        // status row leaves the switch out (SVSB-AREQ4; operator,
+        // 2026-11-21): the leader and the palette reach it.
         let native_key = if self.live {
             crate::live_keys::command_key_label(
                 &self.settings.keymap(),
@@ -1268,7 +1380,7 @@ impl SwitchableSession {
         } else {
             key.clone()
         };
-        self.native.switch_after_leader = self.live;
+        self.native.switch_hidden_in_row = self.live;
         self.native.switch_affordance_label = switch_label_to_activity(native_key.as_deref());
         self.native.switch_affordance_short = switch_label_to_activity_short();
         self.activity
@@ -1936,6 +2048,11 @@ impl SwitchableSession {
         // The open status-row popup (SVSB-AREQ11), its content drawn from
         // the Activity model's usage source in either view: the one view
         // model the `F2` sidebar reads too.
+        // The inbox list's rows (operator decision Q1 of 2026-11-21), read
+        // from the inbox source while the list is open.
+        let inbox_items = (self.status_popup.as_ref().map(StatusPopup::kind)
+            == Some(&StatusPopupKind::Inbox))
+        .then(|| self.inbox.as_ref().map(|inbox| inbox.items()).unwrap_or_default());
         let status_popup = &mut self.status_popup;
         // The account picker over the account popup (SVSB-AREQ7), a dialog
         // drawn above it with the zones it reports.
@@ -1980,13 +2097,16 @@ impl SwitchableSession {
                     }
                     if let Some(popup) = status_popup.as_mut() {
                         let anchor = find_anchor(reg.zones(), popup);
-                        render_status_popup(
+                        draw_status_popup(
                             f,
                             popup,
                             anchor,
-                            usage,
-                            status_widgets,
-                            versions,
+                            StatusPopupSources {
+                                usage,
+                                widgets: status_widgets,
+                                versions,
+                                inbox: inbox_items.as_deref(),
+                            },
                             theme,
                         );
                         render_account_switch(
@@ -2027,13 +2147,16 @@ impl SwitchableSession {
                     }
                     if let Some(popup) = status_popup.as_mut() {
                         let anchor = find_anchor(reg.zones(), popup);
-                        render_status_popup(
+                        draw_status_popup(
                             f,
                             popup,
                             anchor,
-                            usage,
-                            status_widgets,
-                            versions,
+                            StatusPopupSources {
+                                usage,
+                                widgets: status_widgets,
+                                versions,
+                                inbox: inbox_items.as_deref(),
+                            },
                             theme,
                         );
                         render_account_switch(
@@ -2562,6 +2685,10 @@ impl SwitchableSession {
                             self.step_inbox(InboxStep::Next);
                             return Ok(SwitchMouseOutcome::Composited);
                         }
+                        AgentSessionMouseAction::OpenInbox => {
+                            self.open_inbox_list();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
                         AgentSessionMouseAction::NewConversation => {
                             self.new_conversation(switch)?;
                             return Ok(SwitchMouseOutcome::Composited);
@@ -2607,6 +2734,12 @@ impl SwitchableSession {
                         }
                         SessionViewerMouseAction::InboxNext => {
                             self.step_inbox(InboxStep::Next);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // The bell opens the inbox list (operator decision Q1
+                        // of 2026-11-21).
+                        SessionViewerMouseAction::OpenInbox => {
+                            self.open_inbox_list();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         // `n New conversation` and `? All shortcuts` run
@@ -2724,7 +2857,7 @@ impl SwitchableSession {
         if self.active.is_activity() {
             self.set_active(ActiveUi::Native, switch)?;
         }
-        let _ = self.native.run_operation(KeyboardOperation::DraftNewTask);
+        let _ = self.native.run_operation(KeyboardOperation::NewConversation);
         Ok(())
     }
 
@@ -3023,8 +3156,8 @@ impl SwitchableSession {
         }
         // New conversation's post-leader key acts over either view, as its
         // widget says in both (SVSB-AREQ14).
-        if keymap.matches(KeyboardOperation::DraftNewTask, &key) {
-            return self.run_live_command(KeyboardOperation::DraftNewTask, switch);
+        if keymap.matches(KeyboardOperation::NewConversation, &key) {
+            return self.run_live_command(KeyboardOperation::NewConversation, switch);
         }
         if self.active.is_activity() {
             return self.handle_activity_key(key, keymap, switch);

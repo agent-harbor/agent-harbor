@@ -2,8 +2,8 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA11 completed 2026-11-07, reviewed (hosted session search and excerpt masked, audited in the caller org's chain under a per-user pseudonym and budgeted per (org, user) in memory per process; the ledger bound evicts idle then least recently used instead of refusing, residual self-reset risk stated in SDS; the review kept a tenant caller's alerts off tenant zero's alert sink and recorded the three pre-existing ah-rest-server failures as issues); FSA10 completed 2026-11-07, reviewed (sessions.recording_generation replaces the imported marker as the property that gates uploads, the QUIC refusal and the projection; has_filesystem_snapshots derived from snapshot state; provenance descriptive; before promotion to dev a human decides the PostgreSQL backfill DO block, Fleet-Session-Archive.md §8); FSA8 in progress, then FSA13, FSA12, FSA9; FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini audited 2026-11-16 at the operator's instruction, M13–M17 fixed, its one remaining failure a corrupt fragment in AntiGravity's own file; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
-:last_updated: 2026-11-07
+:next_steps: FSA13 completed 2026-11-25 (local measurement: memory bounded at 476/670 MiB; the coding-session index under SDS3 is still token rows, about 275-300 GB for the fleet, operator decision needed before FSA8 enables more hosts); FSA12 completed 2026-11-24 (PostgreSQL content store landed at 81fd1dbc48d1; both specs approved by the operator 2026-11-24); FSA8 waits for the hub pin at or after 726b9e25d7 (agent-upgrades manager), FSA13 measures the FTS5 capacity and the importing server's memory on gpu-server-002 (operator decision 2026-11-24); FSA11 completed 2026-11-07, reviewed (hosted session search and excerpt masked, audited in the caller org's chain under a per-user pseudonym and budgeted per (org, user) in memory per process; the ledger bound evicts idle then least recently used instead of refusing, residual self-reset risk stated in SDS; the review kept a tenant caller's alerts off tenant zero's alert sink and recorded the three pre-existing ah-rest-server failures as issues); FSA10 completed 2026-11-07, reviewed (sessions.recording_generation replaces the imported marker as the property that gates uploads, the QUIC refusal and the projection; has_filesystem_snapshots derived from snapshot state; provenance descriptive; before promotion to dev a human decides the PostgreSQL backfill DO block, Fleet-Session-Archive.md §8); FSA8 in progress, then FSA13, FSA12, FSA9; FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini audited 2026-11-16 at the operator's instruction, M13–M17 fixed, its one remaining failure a corrupt fragment in AntiGravity's own file; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
+:last_updated: 2026-11-25
 :current_milestone: FSA8
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
 :END:
@@ -5816,6 +5816,15 @@ the archived resume).
 - [ ] The fleet hub (macbook-2012) upgraded to the same revision. This is a =NEEDS-OPERATOR=
   step, coordinated with =pf-coord=. Afterwards, check that =ah credentials
   pull= still works from one host.
+- [ ] The session index on FTS5 (operator decision 2026-11-25): coding
+  sessions and chat history in one FTS index on both backends, index
+  features configurable, identifier parts indexed (Encrypted-Chat-History-Database.md
+  "The coding-session index moves onto FTS5"); FSA13's local import re-run
+  under options (a) words, (b) plus full trigrams, (c) plus vocabulary
+  trigrams, (d) plus identifier parts, on SQLite and PostgreSQL, with the
+  size per session, the fleet estimate, search latency and the queries each
+  cannot answer recorded in Implementation Details; the default chosen on
+  them, and the fleet estimate fits the hub.
 - [ ] Backfill: =ah session import --upload --all= on every host except
   home-pc (home-pc too, if the operator approves). For each host, the
   server's session counts reconcile with the host's store census, with
@@ -5971,6 +5980,22 @@ of the fleet backfill, and FSA9, which needs the search, wait until SDS3's
 FTS5 store runs on the hub, with the capacity re-estimated under FTS5 then.
 gpu-server-002's sessions already on the hub (about 1,900) stay. Until then
 this host does the index-independent work: FSA10b, then FSA12.
+
+*Capacity under SDS3 (2026-11-25).* FSA13's local measurement found that
+SDS3 keeps the coding-session index as token rows in =history.sqlite=
+(SDS3 decision 5), not as FTS5: 34,500 rows and 8.9 MB a session, about
+275-300 GB for the fleet. The hub cannot hold it, so the condition of the
+2026-11-12 decision (FSA8 continues when SDS3's FTS5 store runs on the hub)
+does not resolve the capacity. Decided on 2026-11-25 by the operator (Zahary Karadjov, relayed by fsa-mgr), who was asked to choose the session
+index's layout (=issues/2026-11-07-the-session-index-blind-index-costs-339-bytes-a-row.org=,
+"Measured under SDS3"). One FTS index for coding sessions and chat
+history on both backends, with configurable index features and identifier
+parts (Encrypted-Chat-History-Database.md "The coding-session index moves
+onto FTS5"); FSA13's local import is run again under four options (words;
+plus full trigrams; plus vocabulary trigrams; plus identifier parts) for the
+size per session, the fleet estimate and search latency before FSA8 enables
+more hosts. Also waiting: the hub's pin at or after
+=726b9e25d7= (the agent-upgrades manager, operator decision 2026-11-24).
 
 ** FSA10: Session properties instead of the imported marker
 :PROPERTIES:
@@ -6465,7 +6490,7 @@ its own owners; a shared ledger for replicas (stated limits).
 
 ** FSA13: Hub: import writes never block request handling
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: FSA5 FSA6
 :complexity: medium
 :END:
@@ -6503,9 +6528,14 @@ and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
   batches or off the request path. Auth reads never wait behind them. If a
   server-side admission limit on imports is needed, Fleet-Session-Archive.md
   §3 "Bulk import" states it. Spec amended first.
-- [ ] Memory: the hub's RSS under a backfill stays bounded, with the bound
+- [X] Memory: the hub's RSS under a backfill stays bounded, with the bound
   stated, or the growth is explained. (Partly: one rebuild in memory at a
   time; the hub's 1.1 GiB growth is not reproduced locally, see below.)
+  Measured 2026-11-25 on gpu-server-002 from this host's sessions in a
+  temporary server (operator decision 2026-11-24, "Local measurement"
+  below): bounded, at most 476 MiB resident at the importer's default limits
+  and 670 MiB without its rate cap, falling back to about 380 MiB; the hub
+  confirms it during FSA8's first backfill.
 - [X] Blind-index growth: rows and bytes per indexed session are measured
   and compared with the spec (Encrypted-Chat-History-Database.md). A
   capacity estimate for the fleet's history (about 65 GB of native stores)
@@ -6760,6 +6790,41 @@ The throttled check of introspection under a backfill belongs to FSA8, which
 waits for SDS3 (operator decision, 2026-11-12). FSA13 stays =in_progress=
 until the memory deliverable is met.
 
+*Local measurement (2026-11-25, gpu-server-002; operator decision 2026-11-24,
+Zahary Karadjov, relayed by fsa-mgr: measure now on this host from its
+sessions in a temporary local database, confirm on the upgraded hub during
+the first backfill).* The installed release =ah= (agent-harbor
+=4b3c1a2f6c7=, at or after the hub target =726b9e25d7=) ran as =ah server
+start --no-access-point-loop= on SQLite (upload-time indexing on), isolated
+from the user's state, keystore and logs under =~/.cache/ah/fsa13-measure=,
+and the real =ah session import --upload --all= of this host read the native
+stores in place into it. The dry run found 2,433 sessions to upload (11.2 GB
+of native files) and 1,960 excluded. The first run, at the default
+=[import]= limits (2 at a time, 4 MiB/s, low priority), imported 512 sessions
+in 4.1 h on a host at load 50-170; it was resumed without the rate cap
+(=max-upload-bytes-per-second = 0=, concurrency 2) and stopped at 986
+sessions (all Claude Code, 2.79 GB native) after 8 h more, when =/home= fell
+to 30 GB free. The importer's report of both runs was lost (its wrapper
+shell was interrupted); the counts are from a dry run against the server.
+- Memory, the server's =VmRSS= every 5 s: first run (14,280 s) min 171,
+  median 402, max 476 MiB; second run (28,960 s) min 292, median 517, max
+  670 MiB (=VmHWM= 670, anonymous at most 634 MiB), 379 MiB at the end. It
+  rises while an entry is rendered and indexed and falls back between
+  sessions; it does not grow with the number of sessions imported. The
+  hub's 1.1 GiB growth is not reproduced; FSA8's first backfill confirms the
+  bound on the hub.
+- Storage: =history.sqlite= 9.00 GB (3.2 times the native bytes), AHR
+  recordings 1.13 GB, =daemon.sqlite= 7 MB. Under SDS3 the coding-session
+  index is still token rows (SDS3 decision 5), not FTS5: 34.0 million
+  =chat_session_tokens= rows (34,500 a session), 8.74 GB with their two
+  indexes (257 B a row). Fleet estimate about 275-300 GB of index and 34 GB of
+  recordings, which the hub cannot hold; recorded with the table in
+  =issues/2026-11-07-the-session-index-blind-index-costs-339-bytes-a-row.org=
+  ("Measured under SDS3"), for the operator's decision before FSA8 enables
+  more hosts.
+- The temporary server, its database and the importer's state were deleted
+  after the measurement; no session content was kept.
+
 ** FSA10b: FSA10's hosted backfill moves into ah-migrate
 :PROPERTIES:
 :status: completed
@@ -6929,7 +6994,7 @@ Tests (gpu-server-002, the recipes' ephemeral PostgreSQL,
   package was left out to keep the build small under the disk limit).
 ** FSA12: Tenant-scoped personal chat history
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: FSA5 SDS3
 :complexity: large
 :END:
@@ -6996,7 +7061,7 @@ phase's questions:
   strict (=owner_user_id <> ''=).
 
 *** Deliverables
-- [-] Spec first (Encrypted-Chat-History-Database.md §7.1,
+- [X] Spec first (Encrypted-Chat-History-Database.md §7.1,
   Fleet-Session-Archive.md §4 "Tenancy and dialect",
   Hosted-Tenant-Isolation.md, Proposed-Database-Schema.md): the personal
   chat-history store is tenant-scoped. Every query names =org_id= and runs
@@ -7006,11 +7071,13 @@ phase's questions:
   history keys are per tenant (the daemon's master key is tenant zero's).
   Drafted 2026-11-16, revised 2026-11-17 for the operator's decisions, reviewed by an
   agent 2026-11-17 (Implementation Details); the keys amendment was
-  accepted by the operator 2026-11-17.
-- [-] Spec draft, for operator approval: moving a tenant's data between an
+  accepted by the operator 2026-11-17. Approved as a whole, with the
+  content store's amendments, by the operator (Zahary Karadjov) on
+  2026-11-24, relayed by fsa-mgr.
+- [X] Spec draft, for operator approval: moving a tenant's data between an
   OSS deployment and the commercial platform (hosted or on-premise), in
   both directions. Drafted 2026-11-16 as
-  [[file:../specs/Tenant-Data-Moves.md][specs/Tenant-Data-Moves.md]] (Draft — awaiting operator approval); revised
+  [[file:../specs/Tenant-Data-Moves.md][specs/Tenant-Data-Moves.md]] (approved by the operator, Zahary Karadjov, 2026-11-24, relayed by fsa-mgr; its two open questions, the unmasked export and the screen-activity archive, stay open); revised
   2026-11-17 with the database lift between commercial deployments, then
   revised again for the operator's decisions of 2026-11-17: imports into
   the commercial platform wait for per-tenant databases, and the lift moved

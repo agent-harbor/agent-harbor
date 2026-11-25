@@ -628,11 +628,12 @@ Describe 'Existing installation and the rerun prompt' {
         Should -Invoke Invoke-AhMsiexec -Times 0
     }
     It 'refuses a per-machine installation (<Label>)' -ForEach @(
-        @{ Label = 'the NSIS installer'; P = [pscustomobject]@{ DisplayName = 'Agent Harbor 0.6.17'; DisplayVersion = '0.6.17'; Scope = 'Machine'; WindowsInstaller = $false; InstallLocation = 'C:\Program Files\Agent Harbor' } }
-        @{ Label = 'an MSI an administrator pushed'; P = [pscustomobject]@{ DisplayName = 'Agent Harbor'; DisplayVersion = '0.6.17'; Scope = 'Machine'; WindowsInstaller = $true; InstallLocation = 'C:\Program Files\Agent Harbor' } }
+        @{ Label = 'the legacy NSIS installer'; How = 'for all users, by the Agent Harbor Setup (NSIS) installer of an earlier release'; P = [pscustomobject]@{ DisplayName = 'Agent Harbor 0.6.17'; DisplayVersion = '0.6.17'; Scope = 'Machine'; WindowsInstaller = $false; InstallLocation = 'C:\Program Files\Agent Harbor' } }
+        @{ Label = 'an MSI installed for all users'; How = 'by an MSI installed for all users'; P = [pscustomobject]@{ DisplayName = 'Agent Harbor'; DisplayVersion = '0.6.17'; Scope = 'Machine'; WindowsInstaller = $true; InstallLocation = 'C:\Program Files\Agent Harbor' } }
     ) {
         $script:Products = @($P)
         Invoke-Install -Arguments @('-Yes') | Should -Be 1
+        Get-OutText | Should -Match ([regex]::Escape("Agent Harbor 0.6.17 is installed $How."))
         Get-OutText | Should -Match 'Settings'
         Get-OutText | Should -Match 'Nothing was installed\.'
         Should -Invoke Invoke-AhMsiexec -Times 0
@@ -684,6 +685,32 @@ Describe 'WinFsp' {
         Invoke-Install -Arguments @('-Yes') | Should -Be 0
         Should -Invoke Invoke-AhMsiexec -Times 1 -ParameterFilter { -not $Elevate }
         Get-OutText | Should -Match 'WinFsp is not installed: AgentHarborFS'
+    }
+    # R3 (a), Approved by Zahary Karadjov, 2026-11-23: a WinFsp download that
+    # cannot be fetched stops the installer with exit status 1, as a failed
+    # check does, instead of installing Agent Harbor without its driver.
+    It 'stops with exit status 1 when GitHub is unreachable for the WinFsp download, before msiexec' {
+        Mock Test-AhWinFsp { $false }
+        Mock Invoke-AhWebRequest -ParameterFilter { $Uri -match 'winfsp-.*\.msi$' } { throw [System.Net.WebException]::new('The remote name could not be resolved: github.com') }
+        Invoke-Install -Arguments @('-Yes') | Should -Be 1
+        Should -Invoke Invoke-AhWebRequest -Times 3 -ParameterFilter { $Uri -match 'winfsp-.*\.msi$' }
+        Should -Invoke Invoke-AhMsiexec -Times 0
+        $text = Get-OutText
+        $text | Should -Match ([regex]::Escape('https://github.com/winfsp/winfsp/releases/download/v2.1/winfsp-2.1.25156.msi'))
+        $text | Should -Match 'could not be reached'
+        $text | Should -Match 'remote name could not be resolved'
+        $text | Should -Not -Match 'HTTP 0'
+        $text | Should -Match ([regex]::Escape('https://winfsp.dev/'))
+        $text | Should -Match 'Nothing was installed'
+    }
+    It 'stops with exit status 1 when the WinFsp download answers an HTTP error, before msiexec' {
+        Mock Test-AhWinFsp { $false }
+        Mock Invoke-AhWebRequest -ParameterFilter { $Uri -match 'winfsp-.*\.msi$' } { throw (New-HttpError 404) }
+        Invoke-Install -Arguments @('-Yes') | Should -Be 1
+        Should -Invoke Invoke-AhMsiexec -Times 0
+        $text = Get-OutText
+        $text | Should -Match 'HTTP 404'
+        $text | Should -Match ([regex]::Escape('https://winfsp.dev/'))
     }
     It 'stops when the WinFsp download fails its checksum, before msiexec' {
         Mock Test-AhWinFsp { $false }

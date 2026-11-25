@@ -28,9 +28,11 @@ dependencies = [
  "ah-agent-activity",
  "ah-agents",
  "ah-analytics",
+ "ah-cache-algebra",
  "ah-cli",
  "ah-config-types",
  "ah-core",
+ "ah-credentials",
  "ah-domain-types",
  "ah-egress-broker",
  "ah-execution-profiles",
@@ -45,6 +47,7 @@ dependencies = [
  "ah-manager-agent",
  "ah-migrate",
  "ah-mux-core",
+ "ah-named-starting-points",
  "ah-notification-routing",
  "ah-platform-api",
  "ah-proc-contain",
@@ -61,6 +64,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-server",
+ "ah-session-view",
  "ah-sudo-broker",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -821,6 +825,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "sqlx",
  "tempfile",
  "tokio",
  "tracing",
@@ -964,6 +969,7 @@ dependencies = [
  "exec-image-compat",
  "flate2",
  "fs2",
+ "fsevent-sys 4.1.0",
  "futures",
  "hex",
  "inotify",
@@ -1103,10 +1109,10 @@ dependencies = [
 name = "ah-areq-ledger"
 version = "0.6.17"
 dependencies = [
+ "ah-domain-types",
  "ah-process-output",
  "ah-rest-api-contract",
  "chrono",
- "fs2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1393,13 +1399,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ah-bundled-oq"
-version = "0.6.17"
-dependencies = [
- "org-query-cli",
-]
-
-[[package]]
 name = "ah-cache-algebra"
 version = "0.6.17"
 dependencies = [
@@ -1412,6 +1411,23 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "ah-claude-cloud"
+version = "0.6.17"
+dependencies = [
+ "axum 0.7.9",
+ "chrono",
+ "dirs 5.0.1",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -1445,6 +1461,7 @@ dependencies = [
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-browser-detect",
+ "ah-claude-cloud",
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
  "ah-cmdtrace-allowlist",
@@ -1478,9 +1495,12 @@ dependencies = [
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-git-materializer",
+ "ah-git-remote-identity",
  "ah-hang-diag",
  "ah-history-adapters",
+ "ah-hub-metrics",
  "ah-identity-provider",
+ "ah-intents",
  "ah-ipc",
  "ah-key-custody",
  "ah-lib-loader",
@@ -1490,9 +1510,11 @@ dependencies = [
  "ah-local-db",
  "ah-logging",
  "ah-m15-substrate",
+ "ah-macos-install-check",
  "ah-macos-keychain",
  "ah-macos-launcher",
  "ah-manager-agent",
+ "ah-memory-guard",
  "ah-migrate",
  "ah-mux",
  "ah-mux-core",
@@ -1518,6 +1540,7 @@ dependencies = [
  "ah-remote-session-daemon",
  "ah-repo",
  "ah-repo-providers",
+ "ah-repository-fetcher",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-mock-client",
@@ -1927,6 +1950,13 @@ dependencies = [
 [[package]]
 name = "ah-command-trace-shim-static"
 version = "0.6.17"
+
+[[package]]
+name = "ah-composer-complete"
+version = "0.6.17"
+dependencies = [
+ "nucleo-matcher",
+]
 
 [[package]]
 name = "ah-config-types"
@@ -2885,6 +2915,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-hub-loadgen"
+version = "0.6.17"
+dependencies = [
+ "ah-recorder",
+ "ah-rest-api-contract",
+ "anyhow",
+ "chrono",
+ "clap",
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "ah-hub-metrics"
+version = "0.6.17"
+dependencies = [
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ah-identifiers"
 version = "0.6.17"
 dependencies = [
@@ -2942,6 +2997,15 @@ dependencies = [
  "ah-llm-cost",
  "chrono",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ah-intents"
+version = "0.6.17"
+dependencies = [
+ "ah-config-types",
+ "ah-link-surface",
  "serde_json",
 ]
 
@@ -3058,6 +3122,7 @@ dependencies = [
  "ah-domain-types",
  "ah-foreign-sqlite",
  "ah-llm-cost",
+ "ah-proc-contain",
  "ah-process-output",
  "ah-recorder",
  "ah-recovery-capability",
@@ -3099,6 +3164,7 @@ name = "ah-logging"
 version = "0.6.17"
 dependencies = [
  "ah-domain-types",
+ "ah-hub-metrics",
  "ah-process-output",
  "ah-rest-api-contract",
  "anyhow",
@@ -3206,6 +3272,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-macos-install-check"
+version = "0.6.17"
+dependencies = [
+ "ah-fs-snapshots-traits",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-macos-keychain"
 version = "0.6.17"
 dependencies = [
@@ -3289,6 +3366,15 @@ dependencies = [
  "ah-mcp-egress",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ah-memory-guard"
+version = "0.6.17"
+dependencies = [
+ "libc",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3467,6 +3553,7 @@ dependencies = [
  "ah-db-migrations",
  "ah-domain-types",
  "ah-hang-diag",
+ "ah-proc-contain",
  "ah-rest-api-contract",
  "anyhow",
  "async-trait",
@@ -3674,6 +3761,7 @@ dependencies = [
  "ah-process-output",
  "ci-skip-tracker",
  "libc",
+ "libtest-mimic",
  "nix 0.30.1",
  "serde",
  "serde_json",
@@ -3753,6 +3841,7 @@ name = "ah-proxy-ca-custody"
 version = "0.6.17"
 dependencies = [
  "ah-macos-keychain",
+ "ah-proc-contain",
  "ah-vault",
  "hex",
  "keyring-core",
@@ -3854,6 +3943,7 @@ name = "ah-remote-exec"
 version = "0.6.17"
 dependencies = [
  "ah-domain-types",
+ "ah-proc-contain",
  "ah-process-output",
  "anyhow",
  "async-trait",
@@ -3999,6 +4089,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4178,6 +4269,7 @@ dependencies = [
  "ah-cache-algebra",
  "ah-cli",
  "ah-command-trace-proto",
+ "ah-composer-complete",
  "ah-config-types",
  "ah-connectivity",
  "ah-context-channel",
@@ -4201,6 +4293,7 @@ dependencies = [
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-history-adapters",
+ "ah-hub-metrics",
  "ah-inbox",
  "ah-ipc",
  "ah-lib-loader",
@@ -4282,6 +4375,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac",
+ "http-body 1.0.1",
  "httpdate",
  "hyper 1.10.1",
  "iana-time-zone",
@@ -4633,6 +4727,7 @@ name = "ah-server"
 version = "0.6.17"
 dependencies = [
  "ah-activation-store",
+ "ah-badge-attribution",
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
@@ -4642,6 +4737,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-logging",
+ "ah-memory-guard",
  "ah-notification-routing",
  "ah-passthrough-protocol",
  "ah-proc-contain",
@@ -4649,6 +4745,7 @@ dependencies = [
  "ah-process-output",
  "ah-recorder",
  "ah-recovery-capability",
+ "ah-repository-fetcher",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-server",
@@ -4660,6 +4757,7 @@ dependencies = [
  "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
+ "config-core",
  "dirs 5.0.1",
  "fs2",
  "futures-util",
@@ -4739,11 +4837,16 @@ dependencies = [
  "ah-domain-types",
  "ah-fs-snapshots",
  "ah-local-db",
+ "ah-proc-contain",
  "ah-recorder",
  "anyhow",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "which 7.0.3",
 ]
 
@@ -4964,6 +5067,7 @@ dependencies = [
  "ah-client-api",
  "ah-command-trace-proto",
  "ah-command-trace-server",
+ "ah-composer-complete",
  "ah-config-types",
  "ah-context-channel",
  "ah-core",
@@ -5106,6 +5210,7 @@ dependencies = [
 name = "ah-vault"
 version = "0.6.17"
 dependencies = [
+ "ah-proc-contain",
  "ah-process-output",
  "ah-vault-crypto",
  "apple-native-keyring-store",
@@ -7150,6 +7255,7 @@ dependencies = [
  "ah-credentials",
  "ah-foreign-helper",
  "ah-foreign-sqlite",
+ "ah-proc-contain",
  "ah-process-output",
  "cbc",
  "chrono",
@@ -15136,16 +15242,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "org-query-cli"
-version = "0.1.0"
-source = "git+https://github.com/agent-harbor/oq.git?rev=e6c2c57710ef913763614c1070a932de73ea91ab#e6c2c57710ef913763614c1070a932de73ea91ab"
-dependencies = [
- "org-query",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "orgize"
 version = "0.10.0-alpha.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -20861,7 +20957,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 [[package]]
 name = "vt100"
 version = "0.16.2"
-source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#bdca3e6f0502bed2cc3cf0e520e254c1ea84034e"
+source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#9a86ff9e45be3cf68e7b20f18f6c59362525d688"
 dependencies = [
  "itoa",
  "unicode-segmentation",

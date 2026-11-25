@@ -323,8 +323,11 @@ pub enum AgentSessionMouseAction {
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]). The
     /// switchable session runs the action the widget's plugin declared.
     ContributedWidget(usize),
-    /// Click on the bell or on `Alt+] Next in inbox` (SVSB-AREQ14).
+    /// Click on `Alt+] Next in inbox` (SVSB-AREQ14).
     InboxNext,
+    /// Click on the bell (SVSB-AREQ14, operator decision Q1 of 2026-11-21):
+    /// the inbox list.
+    OpenInbox,
     /// Click on `<key> New conversation` (SVSB-AREQ14).
     NewConversation,
     /// Click on `<key> All shortcuts` (SVSB-AREQ14): the `?` help modal.
@@ -1712,7 +1715,7 @@ impl AgentSessionViewModel {
             // The cost and account popups, the contributed widgets' actions, the inbox,
             // New conversation and the leader belong to the switchable
             // session, which takes the click before the model sees it.
-            OpenCostPopup | OpenAccountPopup | ContributedWidget(_) | InboxNext
+            OpenCostPopup | OpenAccountPopup | ContributedWidget(_) | InboxNext | OpenInbox
             | NewConversation | EnterLeader => None,
         }
     }

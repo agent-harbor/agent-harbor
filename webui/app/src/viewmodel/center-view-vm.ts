@@ -15,7 +15,7 @@
  * - A click on any tab is the viewer's choice. It is kept per browser and
  *   wins over the default on every session page afterwards, except that a
  *   session with no terminal shows Rich Text for a Terminal choice.
- * - The third view, RAW LLM (`raw-llm`, TDP-AREQ24), is the session's LLM
+ * - The third view, LLM (`raw-llm`, TDP-AREQ24), is the session's LLM
  *   traffic in the centre column; every session can show it.
  */
 
@@ -95,7 +95,7 @@ export function centerViewFor(input: {
   preference: CenterView | null;
 }): CenterView | null {
   if (input.hasTerminal === undefined) return null;
-  // RAW LLM needs no terminal; a session without one shows GUI in its place.
+  // LLM needs no terminal; a session without one shows GUI in its place.
   if (!input.hasTerminal) return input.preference === 'raw-llm' ? 'raw-llm' : 'activity';
   return input.preference ?? 'terminal';
 }

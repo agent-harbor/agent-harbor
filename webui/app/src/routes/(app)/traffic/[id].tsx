@@ -5,7 +5,7 @@
  * `/traffic/{sessionId}` — the session's LLM traffic
  * (`specs/LLM-Traffic-Visualizer.md` § "WebUI page").
  *
- * The view model (`createLlmTrafficPageVM`, shared with the task page's RAW
+ * The view model (`createLlmTrafficPageVM`, shared with the task page's
  * LLM view) owns the data over the page's services; this route keeps the
  * query and the selection in the URL (`?q=…&x=…`), so a view can be bookmarked.
  */

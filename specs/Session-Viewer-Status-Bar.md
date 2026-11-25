@@ -1,7 +1,7 @@
 ---
 title: Session Viewer Status Bar
 status: Approved (operator, 2026-11-05)
-last_updated: 2026-11-17
+last_updated: 2026-11-24
 ---
 
 # Session Viewer Status Bar
@@ -60,9 +60,24 @@ stays put across a runtime UI switch
 Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05
 (SVSB-AREQ1 to SVSB-AREQ10), and of 2026-11-15, approved 2026-11-15
 (SVSB-AREQ11, SVSB-AREQ12), with SVSB-AREQ12's replay-viewer and
-attach-viewer parts approved 2026-11-17.
+attach-viewer parts approved 2026-11-17; and of 2026-11-19, refined
+2026-11-21 (SVSB-AREQ14, implemented). SVSB-AREQ13 is still proposed and
+not built.
 
 <a id="svsb-areq1"></a>
+
+> **One status row for both renderings (operator, 2026-11-19).** "the status
+> line is shared between our own agent activity and the third-party TUI (and we
+> have the shortcuts that switch between them). The TUI and WebUI should use
+> consistent workflows and terminology, so feel free to align the design of
+> the TUI to the latest changes to the WebUI." The Agent Activity view and the
+> agent's native TUI show the same row, from the same template and
+> SVSB-AREQ14 groups. Its leader caption `<leader> then key` is shown in both,
+> and only the switch affordance's destination differs. Where this document's
+> per-view templates or "Shown when" rules differ between the two, they are to
+> be aligned to this rule. The TUI follows the WebUI's workflows and terms:
+> Questions, Next in inbox, New conversation, All shortcuts, GUI/TUI/LLM,
+> and the indicator order.
 
 ### SVSB-AREQ1: The changes segment follows the snapshot mode
 
@@ -139,6 +154,11 @@ Activity view and the post-record viewer keep their affordance. _Why_: the
 leader already reaches it, and the row needs the width. _Observed_: the
 native live row contains no `Switch to AH TUI`.
 
+Operator decision (2026-11-21, Q2): "\"Switch to AH TUI\" is hidden in the
+native live recorder (SVSB-AREQ4 stands). Remove the affordance from the
+recorder's status row only; the Agent Activity view and the post-record viewer
+keep it. It stays reachable through the leader key and the command palette."
+
 <a id="svsb-areq5"></a>
 
 ### SVSB-AREQ5: The row's gutter matches the agent's
@@ -196,7 +216,9 @@ configuration, naming each widget by its name
 [default templates](#layout). A template can omit any widget except the relay
 notice and the leader-mode row, which Agent Harbor always shows because the
 operator must not lose them. A template that names an unknown widget is a
-configuration error that names it; the row shows the rest. _Why_: users want
+configuration error that names it, except that a contributed widget no
+enabled Extension declares is a warning in `ah config` (operator, 2026-11-23;
+[Configuration](#configuration)); the row shows the rest. _Why_: users want
 different things in the row, and extensions add their own. _Observed_: a
 template of `{cost} {spacer} {context}` renders exactly those two widgets.
 
@@ -283,43 +305,230 @@ row reads the version the recording holds.
 
 ☐ Proposed (2026-10-23; the operator's request is quoted in
 [TUI-PRD.md § Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)).
+**Not built.** The `tools` widget name parses and every default template
+places it ([Layout](#layout)), but no view supplies the widget, so it renders
+nothing and takes no space (`crates/ah-tui/src/view/status_bar.rs`,
+`WidgetKind::Tools`). What follows is the planned behaviour.
 The `tools` widget shows one chip per configured workspace tool (terminal,
 changes viewer, editor), each with its follower from the live keymap after the
-resolved leader (`Ctrl+6: t Shell  g Changes  e Editor`; ah-agent-record.md
-§6.0.5 LRK-AREQ2), and a click on a chip does what its key does: it opens the tool in the task's workspace, or
+resolved leader (`t Shell  g Changes  e Editor`, the leader named once by the
+caption at the row's right end, SVSB-AREQ14; ah-agent-record.md §6.0.5 LRK-AREQ2), and a click on a chip does what its key does: it opens the tool in the task's workspace, or
 focuses it when it is already open (TWT-AREQ2). A tool with no command
 configured has no chip. The post-record viewer has no leader, and the `.ahr`
 replay viewer's leader opens only its popups (ah-agent-record.md LRK-AREQ9):
-there the chips carry no keys (`Shell  Changes  Editor`) and are clicked. This widget is the one place shortcut keys appear in the
-ordinary row ([Agent-Activity-TUI-PRD.md § Footer Shortcuts](Agent-Activity-TUI-PRD.md#footer-shortcuts--help-modal)
-keeps the others in the `?` modal): a task's window runs only the session TUI
+there the chips carry no keys (`Shell  Changes  Editor`) and are clicked. It is
+one of the row's contextual shortcut widgets (SVSB-AREQ14;
+[Agent-Activity-TUI-PRD.md § Footer Shortcuts](Agent-Activity-TUI-PRD.md#footer-shortcuts--help-modal)
+keeps every shortcut in the `?` modal): a task's window runs only the session TUI
 (TWT-AREQ1), so the row is where these tools are discovered. _Why_: the
 operator asked for the shortcuts to be listed in the session's status bar.
 _Observed_: with `terminal` and `editor` configured, the Agent Activity view's
-row reads `Ctrl+6: t Shell  e Editor` before `N% ctx`; a click on `e Editor`
+row's right group reads `t Shell  e Editor`; a click on `e Editor`
 opens the editor pane, and a second click focuses it.
+
+<a id="svsb-areq14"></a>
+
+### SVSB-AREQ14: Global shortcuts left, indicators centred, contextual shortcuts right
+
+Requested by the operator 2026-11-19, refined by the operator's decisions of
+2026-11-21 (below), and implemented in `crates/ah-tui/src/view/status_bar.rs`
+(the default templates, the three groups, the tiers, the leader caption and
+the shortcut widgets' click targets). Two parts are not live yet: the `tools`
+widget (SVSB-AREQ13, not built) and the inbox widgets, which are built but
+not yet wired to a live inbox source (see the inbox note below).
+
+The operator, 2026-11-19: "In the session viewer TUI, we can
+similarly place the shortcuts (the same global ones on the left, context
+specific ones on the right). In the middle, we'll have the indicators that
+are currently on the left (model, spend, etc). When squeezed shortcuts drop
+before indicators, context-specific shortcuts drop first (or perhaps we need
+to define some tiers system, so some shortcuts can drop before others)." It
+mirrors the WebUI's status bar
+([WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
+
+- **Three groups.** The template has two spacers. The widgets before the
+  first are left-aligned, the ones between them are centred in the free
+  room, and the ones after the second are right-aligned.
+- **Left (global shortcuts)**, in order:
+  - `inbox`: the bell with its count, replacing the `‹ N ›` segment;
+  - `next`: `Alt+] Next in inbox`;
+  - `new`: `<key> New conversation`;
+  - `help`: `<key> All shortcuts`.
+- **Centre (indicators)**, in the WebUI's order:
+  - `model`: a new widget, the session's current model;
+  - `cost` and `cost-rate`;
+  - `context`;
+  - `halts`;
+  - `changes`.
+- **Right (contextual shortcuts):** `tools`, `switch`, `acp` (the ACP label,
+  in the switch affordance's slot) and `leader`, and any shortcut widget an
+  extension contributes as contextual. `switch`, `acp` and `leader` are
+  docked: two spaces separate them from their neighbors instead of `•`.
+- **Every command shows its keys** (operator, 2026-11-19: "The TUI status row
+  should still show shortcuts for all commands"). Each shortcut widget shows
+  the full key sequence that runs it, and is a click target doing what the
+  keys do, as in the WebUI.
+- **Post-leader keys, and the leader once at the right end.** Agent
+  Harbor's commands in the session TUI need the leader
+  ([ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder));
+  only `keys:inbox-next` and `keys:inbox-prev` do not (LRK-AREQ7). The
+  operator: "the strategy could be displaying the post-leader key before
+  each shortcut and stating at the rightmost items "Press Ctrl+6 before any
+  AH shortcut" (or something shorter that you can propose)".
+  - Each leader command shows only its post-leader key before its label
+    (`n New conversation`, `? All shortcuts`, `t Shell`).
+  - Keys that need no leader are written whole (`Alt+] Next in inbox`,
+    `F4 Switch to Claude TUI`).
+  - The rightmost item is the leader caption, shortened to
+    `<leader> then key` (for example `Ctrl+6 then key`; compact
+    `<leader> …`). It replaces `<leader> to execute AH commands`. It is shown
+    while any leader command is shown, and it drops after all of them. The
+    wording is the default; the operator may revise.
+  - Example, with an inbox source and workspace tools (both not yet live,
+    above):
+    `🔔 3 • Alt+] Next in inbox • n New conversation • ? All shortcuts     opus-4 • $3.12 • $4.20/h • 45% ctx     t Shell • e Editor  F4 Switch to Claude TUI  Ctrl+6 then key`
+  - Clicking a label runs its command, whether or not it needs the leader:
+    a click never needs the leader. Clicking the caption enters leader mode,
+    as before (operator: "all commands are still executable by clicking in
+    the terminal on the respective label").
+  - The keys are the user's bindings (`keys:*`), never hard-coded.
+- The default templates are those of [Layout](#layout)
+  (`StatusView::default_template_text()`):
+
+  | View                      | Default template                                                                                                                                         |
+  | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | Native live recorder      | `{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}`       |
+  | Native post-record viewer | `{help} {spacer} {model} {cost} {cost-rate} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}`                                     |
+  | Agent Activity view       | `{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {acp} {leader}` |
+
+  `{tools}` and `{shared}` are in every template but render nothing yet
+  ([Segments](#segments)). A template with one spacer keeps the two-group
+  layout, so user templates of that shape keep working.
+
+- **Inbox widgets not yet live.** `inbox` and `next`, the bell's inbox list
+  (decision Q1) and Next's focus of an item's own pane are implemented, but
+  shown only while an inbox source is attached, and no production viewer
+  attaches one yet: `SwitchableSession::set_inbox_source`
+  (`crates/ah-tui/src/switchable.rs`) is called only from tests, and the
+  live recorder (`crates/ah-tui/src/record.rs`) attaches none. So today the
+  bell and Next in inbox never appear and `Alt+]`/`Alt+[` are the agent's.
+  Planned: an inbox source adapter over the server's inbox
+  (`GET /api/v1/inbox`, which `ah inbox list` already reads) through the
+  daemon, attached by the live recorder and the session viewers
+  (ah-agent-record.md LRK-AREQ7).
+
+- **Dropping by tier.** Every shortcut widget has a tier
+  (`WidgetKind::default_tier`):
+  - 1, essential: `inbox`, `next`;
+  - 2, primary: `help`, `switch`, and `acp` in the switch affordance's slot;
+  - 3, secondary: `new`, `tools`, `leader`, and contributed shortcuts.
+
+  When the row is too narrow, after the shortening steps of
+  [When the row is too narrow](#when-the-row-is-too-narrow), the row gives
+  up whole widgets in this order:
+  1. contextual shortcuts of tier 3, the rightmost first;
+  2. global shortcuts of tier 3;
+  3. contextual shortcuts of tier 2;
+  4. global shortcuts of tier 2;
+  5. the indicators, in the order of step 11 of
+     [When the row is too narrow](#when-the-row-is-too-narrow);
+  6. the tier-1 shortcuts, last of all.
+
+  The leader caption is exempt from its tier while a leader command is
+  shown: it drops with the last of them.
+
+  `tui.status-bar.tiers` overrides a widget's tier, e.g.
+  `tiers = { tools = 2 }`. `drop-order`, when set, still wins over tiers
+  for the widgets it lists. The tier numbers are defaults; the operator may
+  revise them.
+
+- _Observed by:_ layout tests at 80, 120 and 200 columns, with the centre
+  group's midpoint at the free room's midpoint within one column; a drop-order
+  test for each tier; a click test on each shortcut widget.
+
+Operator decision (2026-11-19), the indicator order, to match the WebUI's
+indicator group
+([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)):
+"The TUI indicators can be re-ordered to match the GUI"; and "we don't need
+the shield-like symbol in front of N. It can be removed from the TUI as
+well". The indicators are model · spend (cost, then spending rate) · context ·
+halts prevented · changes recorded; the Halts segment reads
+`N halts prevented` (compact `N halts`) and the Changes segment
+`N changes recorded · S MB`, with no symbol (`StatusWidget::halts`,
+`StatusWidget::changes`; `SessionIndicatorsViewModel::halts_label`,
+`changes_label`).
+
+Operator decisions (2026-11-21):
+
+- **Q1, the bell opens the inbox list.** "Today the bell in the TUI status
+  row jumps to the next item. Make it open a list of the inbox items (what
+  needs the operator: questions, approvals, feedback requests), as the WebUI
+  bell popup does: navigate with arrows, Enter goes to the item, Esc closes.
+  Prev/Next (`⌥[` / `⌥]` equivalents) keep jumping item by item." The list is
+  the [shared popup](#the-shared-status-row-popup) anchored to the bell, its
+  rows the attached inbox source's items in the server's order, one row per
+  item with its kind and its session's title; `Up`/`Down` move the
+  highlight, `Enter` (or a click on a row) goes to the item as Next does
+  (its own pane first under a navigator), `Esc` closes.
+- **Q3, New conversation is `n`.** "New conversation key in the TUI is `n`
+  only. Replace `Ctrl+N` with `n` where the spec says `n` (no text field
+  focused)." `keys:new-conversation` defaults to `n`: bare in the post-record
+  viewer and the Agent Activity view, after the leader in the live recorder,
+  where every bare key is the agent's. `Ctrl+N` stays the dashboard's
+  `keys:draft-new-task` (New task).
+  _Known gap:_ the standalone Agent Activity view (outside the live
+  recorder) shows no New conversation widget, and so offers no bare `n`
+  from the row: its view model starts with
+  `StatusShortcuts::without_leader(None)`
+  (`crates/ah-tui/src/view_model/agent_session_model.rs`), and only the
+  live recorder (`SwitchableSession`) replaces that with shortcuts that
+  include New conversation.
 
 ## Segments
 
-| Segment           | Full label                               | Compact label                           | Shown when                                                                     | Click / key                                                          | Meaning                                                                                                       |
-| ----------------- | ---------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| Relay notice      | `⚠ <notice>`                            | clipped at its end                      | the relay is degraded, or a moment jump lands past the scrollback              | none                                                                 | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                   |
-| Inbox             | `‹ N ›`                                  | same                                    | an inbox source is attached (LRK-AREQ7)                                        | `‹` / `›` click; `keys:inbox-prev` / `keys:inbox-next`, no leader    | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)          |
-| Halts             | `⛨ N halts prevented`                    | `⛨ N`                                   | always                                                                         | opens the Session Analytics session view                             | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                        |
-| Changes           | `◳ N changes recorded · S MB`            | `◳ N · S MB`, then `◳ N`                | snapshots enabled (SVSB-AREQ1)                                                 | opens the recorded-changes modal; `keys:show-recorded-changes`       | [Session-Analytics.md](Session-Analytics.md)                                                                  |
-| Cost              | `$12.34` / `~$12.34`                     | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                                  | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
-| Spending rate     | `$4.20/h` / `~$4.20/h`                   | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                                  | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
-| Runway            | `⟳ 1h40m` / `⟳ resets 2h`                | same                                    | the account has window observations                                            | opens the [account popup](#account-popup)                            | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-areq13)                                          |
-| Shared            | `shared · N`                             | same                                    | a share of the session is active                                               | opens the Share popup                                                | [Session-Sharing.md](Session-Sharing.md)                                                                      |
-| Tools             | `<leader>: t Shell  g Changes  e Editor` | `<leader>: t g e`                       | at least one workspace tool is configured (SVSB-AREQ13)                        | a chip opens or focuses its tool; `keys:open-workspace-*`            | [TUI-PRD.md § Task Window](TUI-PRD.md#task-window-and-workspace-tools)                                        |
-| Context           | `N% ctx`                                 | same                                    | a usage source is attached                                                     | opens the [context breakdown](#context-breakdown)                    | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                    |
-| Switch affordance | `<key> Switch to <destination> TUI`      | `<destination> TUI`                     | the session has a native view, except in the native live recorder (SVSB-AREQ4) | flips views                                                          | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
-| ACP label         | `<agent> (ACP)`                          | same                                    | a structured-only ACP session                                                  | none (passive)                                                       | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
-| Leader caption    | `<leader> to execute AH commands`        | `<leader> AH commands`, then `<leader>` | native live recorder (LRK-AREQ5); `.ahr` replay viewer (LRK-AREQ9)             | enters leader mode                                                   | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder) |
-| Version           | `Agent Harbor <version>`                 | `<version>`                             | leader mode is active (SVSB-AREQ12): the leader-mode row's right end           | opens the [version popup](#version-popup); `keys:show-version-popup` | [The version item](#the-version-item)                                                                         |
+| Segment             | Full label                                   | Compact label                        | Shown when                                                                                                                                                                        | Click / key                                                                                                                                                                | Meaning                                                                                                                               |
+| ------------------- | -------------------------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Relay notice        | `⚠ <notice>`                                | clipped at its end                   | the relay is degraded, or a moment jump lands past the scrollback                                                                                                                 | none                                                                                                                                                                       | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                                           |
+| Inbox               | `🔔 N`                                       | same                                 | an inbox source is attached (LRK-AREQ7); no production viewer attaches one yet, so today it is never shown ([SVSB-AREQ14](#svsb-areq14))                                          | opens the inbox list in the [shared popup](#the-shared-status-row-popup), as the WebUI bell does (default); Prev is `keys:inbox-prev` (`Alt+[`), no leader, with no button | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                  |
+| Next in inbox       | `Alt+] Next in inbox`                        | same                                 | an inbox source is attached (LRK-AREQ7); not yet in production, as Inbox                                                                                                          | goes to the next waiting item; `keys:inbox-next`, no leader                                                                                                                | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                  |
+| New conversation    | `<key> New conversation`                     | same                                 | always                                                                                                                                                                            | `keys:new-conversation` (default `n`; after the leader in the live recorder); does what its key does                                                                       | [SVSB-AREQ14](#svsb-areq14)                                                                                                           |
+| All shortcuts       | `<key> All shortcuts`                        | same                                 | always                                                                                                                                                                            | opens the list of every shortcut; `keys:show-help`                                                                                                                         | [Agent-Activity-TUI-PRD.md § Footer Shortcuts](Agent-Activity-TUI-PRD.md#footer-shortcuts--help-modal)                                |
+| GUI style (planned) | `[E] Executive` (padded to the longest name) | `[E]`                                | planned, not built: the Agent Activity view only, never the native views, which keep its slot blank (ETS-AREQ17, ETS-AREQ18)                                                      | planned: opens the GUI style picker in the [shared popup](#the-shared-status-row-popup); `keys:pick-gui-style` (default `v`); `keys:cycle-gui-style` (`Alt+V`) cycles      | [Executive-Turn-Summary.md → ETS-AREQ17](Executive-Turn-Summary.md#ets-areq17-a-gui-style-picker-in-the-agent-harbor-tuis-status-row) |
+| Model               | `<model>`                                    | same                                 | a usage source is attached                                                                                                                                                        | opens the [cost popup](#cost-popup) at its per-model spend, with the model switch of Agent-Session-Supervision.md §7.5 where the agent supports it (default)               | [SVSB-AREQ14](#svsb-areq14)                                                                                                           |
+| Cost                | `$12.34` / `~$12.34`                         | same                                 | a usage source is attached                                                                                                                                                        | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                                            |
+| Spending rate       | `$4.20/h` / `~$4.20/h`                       | same                                 | a usage source is attached                                                                                                                                                        | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                                            |
+| Runway              | `⟳ 1h40m` / `⟳ resets 2h`                    | same                                 | the account has window observations                                                                                                                                               | opens the [account popup](#account-popup)                                                                                                                                  | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-areq13)                                                                  |
+| Context             | `N% ctx`                                     | same                                 | a usage source is attached                                                                                                                                                        | opens the [context breakdown](#context-breakdown)                                                                                                                          | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                                            |
+| Halts               | `N halts prevented`                          | `N halts`                            | always                                                                                                                                                                            | opens the Session Analytics session view                                                                                                                                   | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                                |
+| Changes             | `N changes recorded · S MB`                  | `N changes · S MB`, then `N changes` | snapshots enabled (SVSB-AREQ1)                                                                                                                                                    | opens the recorded-changes modal; `keys:show-recorded-changes`                                                                                                             | [Session-Analytics.md](Session-Analytics.md)                                                                                          |
+| Shared              | `shared · N`                                 | same                                 | not built: every default template names `{shared}`, but no view supplies the widget, so it renders nothing; planned: while a share of the session is active                       | planned: opens the Share popup                                                                                                                                             | [Session-Sharing.md](Session-Sharing.md)                                                                                              |
+| Tools               | `t Shell  g Changes  e Editor`               | `t g e`                              | not built (SVSB-AREQ13): every default template names `{tools}`, but no view supplies the widget, so it renders nothing; planned: while at least one workspace tool is configured | planned: a chip opens or focuses its tool; `keys:open-workspace-*`                                                                                                         | [TUI-PRD.md § Task Window](TUI-PRD.md#task-window-and-workspace-tools)                                                                |
+| Switch affordance   | `<key> Switch to <destination> TUI`          | `<destination> TUI`                  | the session has a native view, except in the native live recorder (SVSB-AREQ4)                                                                                                    | flips views                                                                                                                                                                | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)                                      |
+| ACP label           | `<agent> (ACP)`                              | same                                 | a structured-only ACP session                                                                                                                                                     | none (passive)                                                                                                                                                             | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)                                      |
+| Leader caption      | `<leader> then key`                          | `<leader> …`                         | native live recorder (LRK-AREQ5); `.ahr` replay viewer (LRK-AREQ9); while any leader command is shown                                                                             | enters leader mode                                                                                                                                                         | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)                         |
+| Version             | `Agent Harbor <version>`                     | `<version>`                          | leader mode is active (SVSB-AREQ12): the leader-mode row's right end                                                                                                              | opens the [version popup](#version-popup); `keys:show-version-popup`                                                                                                       | [The version item](#the-version-item)                                                                                                 |
+
+The rows are in the default templates' order ([Layout](#layout)): the
+global shortcuts, the indicators (model · spend · context · halts prevented ·
+changes recorded, the order of the WebUI's indicator group, decided by the
+operator 2026-11-19, [SVSB-AREQ14](#svsb-areq14)), then the contextual
+shortcuts. Neither the Halts nor the Changes label has a symbol before its
+count.
 
 Label details:
 
+- **Shortcut widgets** (`inbox`, `next`, `new`, `help`, `tools`, `switch`,
+  `leader`; SVSB-AREQ14). Each shows the keys that run its command, from the
+  user's bindings (`keys:*`), never hard-coded. A command that needs the
+  leader shows only its post-leader key (`n New conversation`,
+  `? All shortcuts`, `t Shell`); a key that needs no leader is written whole
+  (`Alt+] Next in inbox`, `F4 Switch to Claude TUI`). Clicking a label runs
+  its command, whether or not its key needs the leader: a click never needs
+  the leader. In a view with no leader (the native post-record viewer) the
+  keys shown are the view's own.
+- **Inbox.** The bell with the count of inbox items waiting for the operator.
+  Prev (`keys:inbox-prev`, `Alt+[`) stays a key with no button.
+- **Model.** The session's current model.
 - **Switch affordance.** `<key>` is the key bound to
   `keys:toggle-agent-activity-ui` (user overrides honored), omitted when none
   is bound. In the native post-record viewer the destination is `AH`; in the
@@ -353,6 +562,10 @@ Label details:
   place. The durations are the account limits page's (`1h40m`, `2h`, `<1m`).
 - **Leader caption.** `<leader>` is the key the operator types: `Ctrl+6`, or
   `Ctrl+Shift+6` in hosts that deliver only the shifted form (LRK-AREQ2).
+  `<leader> then key` says that the post-leader key shown before a label is
+  typed after the leader. It is the row's rightmost item, shown while any
+  leader command is shown, and it drops after all of them. Clicking it
+  enters leader mode.
 - **Version.** It is an item of the leader-mode row, not of the ordinary row,
   and not a template widget; `<version>` is defined in
   [The version item](#the-version-item).
@@ -362,43 +575,90 @@ Label details:
 
 ## Layout
 
-The row is laid out from its view's template (SVSB-AREQ8). Widgets left of
-`{spacer}` form the left group, those right of it are right-aligned, and
-adjacent widgets in a group are separated by `•` (docked widgets: `switch`,
-`acp`, `leader`, by two spaces). The spacer is at least two columns wide, so
-the two groups never read as one. A widget that is not shown at the moment (the
-segment table's "Shown when") takes no space and no separator. The relay
-notice is not a template widget: it always takes the left edge.
+The row is laid out from its view's template (SVSB-AREQ8) in three groups
+(SVSB-AREQ14). The template has two `{spacer}`s: the widgets before the first
+form the left group (the global shortcuts), left-aligned; those between the
+two form the centre group (the indicators), centred in the free room between
+the other two groups; and those after the second form the right group (the
+contextual shortcuts), right-aligned. A template with one `{spacer}` keeps the
+two-group layout: the widgets before it are left-aligned and those after it
+right-aligned, so user templates of that shape keep working. Adjacent widgets
+in a group are separated by `•` (docked widgets: `switch`, `acp`, `leader`, by
+two spaces). Each spacer is at least two columns wide, so the groups never read
+as one. A widget that is not shown at the moment (the segment table's "Shown
+when") takes no space and no separator. The relay notice is not a template
+widget: it always takes the left edge.
 
-The default templates:
+The default templates are the authoritative defaults of the three views. They
+are the templates `default_template_text()` returns in
+`crates/ah-tui/src/view/status_bar.rs`, in the order
+the operator chose on 2026-11-23: the global shortcuts, then the model, the
+spend (the cost, its rate and the runway), the context, the halts prevented and
+the changes recorded, then the contextual shortcuts.
 
-| View                      | Default template                                                                                           |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Native live recorder      | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {tools} {context} {leader}`       |
-| Native post-record viewer | `{halts} {changes} {cost} {cost-rate} {shared} {spacer} {tools} {context} {switch} {leader}`               |
-| Agent Activity view       | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {tools} {context} {switch} {acp}` |
+| View                      | Default template                                                                                                                                         |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Native live recorder      | `{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}`       |
+| Native post-record viewer | `{help} {spacer} {model} {cost} {cost-rate} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}`                                     |
+| Agent Activity view       | `{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {acp} {leader}` |
+
+☐ Planned, not built: the GUI style picker (operator decision 2026-11-23,
+[Executive-Turn-Summary.md → ETS-AREQ17, ETS-AREQ18](Executive-Turn-Summary.md#ets-areq17-a-gui-style-picker-in-the-agent-harbor-tuis-status-row)).
+No `gui-style` widget exists in the code yet, and the templates above do not
+name it. The operator, 2026-11-23: "Just to clarify the UI style button is
+present only when the agent harbor TUI is used, not when the native
+third-party TUI is used, so actually, it should probably not be the leftmost
+item. I don't want to have the status bar items be reshuffled too much when
+changing modes". When it is built:
+
+- every default template gains `{gui-style}` as the last widget of the left
+  group, right after `{help}`
+  (`{inbox} {next} {new} {help} {gui-style} {spacer} …`);
+- the widget is drawn only in the Agent Activity view (the Agent Harbor
+  TUI), never in the native views, which show the third-party agent's own
+  TUI;
+- the native views draw its slot as blank cells of the same width (a
+  reserved slot), and the views' right-end widgets share one slot as wide as
+  the wider of them, so that switching views moves no widget the two views
+  share (ETS-AREQ18). A reserved slot is not "not shown": it keeps its width
+  and its separator;
+- it is a tier-2 shortcut widget (ETS-AREQ17).
+
+The example layouts below show widgets and their look; their left-to-right
+order is not the default order above.
 
 The `.ahr` replay viewer is laid out from the native post-record viewer's
 template (`template-post-record`): it shows the leader caption where the
 post-record viewer shows the switch affordance, and neither viewer shows the
 other's widget.
 
-Native live recorder of a Claude Code session, 202 columns:
+Native live recorder of a Claude Code session, with an inbox source and the
+`terminal` and `editor` tools configured (neither is live yet:
+[SVSB-AREQ14](#svsb-areq14), [SVSB-AREQ13](#svsb-areq13)), 202 columns:
 
 ```text
-  ⛨ 0 halts prevented • $3.12 • $4.20/h • ⟳ 1h40m                                                               34% ctx  Ctrl+6 to execute AH commands
+  🔔 3 • Alt+] Next in inbox • n New conversation • ? All shortcuts                 opus-4 • $3.12 • $4.20/h • ⟳ 1h40m • 34% ctx • 0 halts prevented                  t Shell  e Editor  Ctrl+6 then key
 ```
 
-Native post-record viewer with snapshots:
+The same row at 120 columns: the caption, the halts label and the tools
+widget take their compact forms, then the tools widget (tier 3, contextual)
+and New conversation (tier 3, global) drop ([When the row is too narrow](#when-the-row-is-too-narrow)):
 
 ```text
- ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB • $3.12 • $0.00/h                       45% ctx  F4 Switch to AH TUI
+  🔔 3 • Alt+] Next in inbox • ? All shortcuts     opus-4 • $3.12 • $4.20/h • ⟳ 1h40m • 34% ctx • 0 halts     Ctrl+6 …
 ```
 
-Agent Activity view:
+Native post-record viewer with snapshots, 160 columns:
 
 ```text
- ⛨ 3 halts prevented • $3.12 • $4.20/h • ⟳ 1h40m                                           45% ctx  F4 Switch to Claude TUI
+ ? All shortcuts                    opus-4 • $3.12 • $0.00/h • 45% ctx • 3 halts prevented • 5 changes recorded · 412 MB                    F4 Switch to AH TUI
+```
+
+Agent Activity view of the live recorder, with an inbox source (not yet live,
+[SVSB-AREQ14](#svsb-areq14)), 160 columns:
+
+```text
+ 🔔 3 • Alt+] Next in inbox • n New conversation • ? All shortcuts   opus-4 • $3.12 • $4.20/h • ⟳ 1h40m • 45% ctx • 3 halts prevented   F4 Switch to Claude TUI
 ```
 
 ### Gutters
@@ -463,39 +723,48 @@ views' gutter instead of measuring it; the Agent Activity view keeps 1.
 
 ### When the row is too narrow
 
-The row never cuts a label mid-word. When everything does not fit, it gives
-up whole segments, in this order:
+Serves: SVSB-AREQ14.
 
-1. the leader caption shortens to `<leader> AH commands`;
+The row never cuts a label mid-word. When everything does not fit, it first
+shortens labels, in this order:
+
+1. the leader caption shortens to `<leader> …`;
 2. the switch affordance shortens to `<destination> TUI`;
-3. the halts and changes labels take their compact forms;
-4. the changes segment drops its disk size;
-5. the leader caption shortens to `<leader>`;
-6. the tools widget takes its compact form (keys only);
-7. contributed widgets take their shorter forms, then drop, the rightmost
-   first;
-8. the tools widget;
-9. the spending rate;
-10. the runway;
-11. the shared badge;
-12. the changes segment, then the halts segment;
-13. the cost;
-14. `N% ctx`, last of all.
+3. the halts and changes labels take their compact forms (`N halts`,
+   `N changes · S MB`);
+4. the changes segment drops its disk size (`N changes`);
+5. the tools widget takes its compact form (keys only);
+6. contributed widgets take their shorter forms.
 
-`tui.status-bar.drop-order` ([Configuration](#configuration)) replaces steps
-7 to 14 with the user's own order of widget names; a widget it does not list
-drops before every listed one. The unlisted widgets of steps 7 to 14 drop in
-the default order; a listed contributed widget takes its shorter forms before
-it drops, like in step 7; and a listed widget outside steps 7 to 14 (the
-leader caption, say) drops at its place in the list.
+When the shortest forms still do not fit, it gives up whole widgets by tier.
+Every shortcut widget has a tier: 1, essential (`inbox`, `next`); 2, primary
+(`help`, `switch`, and `acp` in the switch affordance's slot); 3, secondary (`new`, `tools`, `leader`, and contributed
+shortcuts). The widgets drop in this order:
 
-A row too narrow for the short forms with no indicator at all gives up the
-switch affordance, then the inbox segment, then the leader caption, and the
-rest lays out in the room left. The relay notice has priority over every
-other segment: on a row too narrow for both it keeps the whole row, clipped at
-its end. At 120 columns, with the inbox segment absent, every segment is shown
-(the leader caption may take its short form). The leader-mode row narrows by
-its own rule ([The version item](#the-version-item)).
+7. the contextual (right-group) shortcuts of tier 3, the rightmost first;
+8. the global (left-group) shortcuts of tier 3, the rightmost first;
+9. the contextual shortcuts of tier 2;
+10. the global shortcuts of tier 2;
+11. the indicators: contributed widgets that are not shortcuts, the rightmost
+    first; then the spending rate; the runway; the shared badge; the changes
+    segment, then the halts segment; the model; the cost; and `N% ctx`, last
+    of the indicators;
+12. the tier-1 shortcuts, last of all: `next`, then `inbox`.
+
+The leader caption is not dropped by its tier while a leader command is
+shown: it drops with the last of them. (Before SVSB-AREQ14 the indicators were
+steps 9 to 14 of a single list, in the order of step 11.)
+
+`tui.status-bar.tiers` ([Configuration](#configuration)) overrides a widget's
+tier. `tui.status-bar.drop-order` replaces steps 7 to 12 for the widgets it
+lists: a widget it does not list drops before every listed one, in the order
+above; a listed contributed widget takes its shorter forms before it drops,
+like in step 6; and a listed shortcut widget drops at its place in the list,
+whatever its tier.
+
+The relay notice has priority over every other segment: on a row too narrow
+for both it keeps the whole row, clipped at its end. The leader-mode row
+narrows by its own rule ([The version item](#the-version-item)).
 
 ## Leader mode
 
@@ -607,7 +876,9 @@ Serves: SVSB-AREQ12.
 ## Click targets and mouse
 
 Every segment with a click target in the [segment table](#segments) registers a
-hit zone for exactly the cells it is drawn in. In the native live recorder the
+hit zone for exactly the cells it is drawn in. A click on a shortcut widget's
+label runs its command without the leader, whether or not its key needs the
+leader; a click on the leader caption enters leader mode (SVSB-AREQ14). In the native live recorder the
 row's events are the recorder's even while the agent tracks the mouse
 ([ah-agent-record.md §6.0.5 LRK-AREQ8](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder));
 each popup is also reachable as a leader follower and from the command palette.
@@ -635,7 +906,12 @@ Every popup the status row and its leader-mode row open is the
 [shared status-row popup](#the-shared-status-row-popup) (SVSB-AREQ11): the
 cost popup, the context breakdown, the account popup, the version popup and a
 contributed widget's panel popup ([Contributed widgets](#contributed-widgets)).
-The sections after the first give each popup's content only. The Share popup
+The sections after the first give each popup's content only. The WebUI opens
+the cost popup and the context breakdown from the spend and context indicators
+of the task page's Instructions Card, and its spend popup also holds the choice
+of agents
+([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons),
+operator 2026-11-18/19). The Share popup
 the shared badge opens ([Session-Sharing.md](Session-Sharing.md)), the
 recorded-changes modal and the command palette (LRK-AREQ4) are dialogs centred
 on the screen, not status-row popups, and the account picker the account
@@ -751,6 +1027,18 @@ Title `Session cost`, 56 columns wide.
   the configured window, the sparkline, then the breakdowns by model, role,
   token kind (API-equivalent) and account in the shown figure, and notes for
   unpriced, partial or estimated figures.
+- **The WebUI's cost popup (2026-11-25, [WUI-AREQ1](WebUI-PRD.md#wui-areq1)).**
+  The real figure is the subscription-equivalent one: its name's tooltip says
+  so, and its basis adds `subscription: share of the plan price (N requests)`
+  for the requests served on a plan with a plan-cost estimate. The
+  API-equivalent figure's name and rate row carry the tooltip "API-rate
+  equivalent: what the same tokens would cost at the provider's API list
+  prices. Not what a subscription pays." Below the figures a **Saved vs API
+  rates** row gives the API-equivalent figure minus the real one (`~` when
+  the real one is), **Cost more than API rates** when that is negative, and
+  no row when the two are equal. With **Show real cost** unchecked, every
+  breakdown heading reads `(API-equivalent)`, so no API-rate figure is
+  unlabelled.
 - The choice is written to the user configuration file through the
   configuration writer, keeping the file's other keys and comments; a viewer
   whose settings did not come from configuration keeps it for its life.
@@ -1095,17 +1383,20 @@ the same popup.
 
 ## Configuration
 
-Serves: SVSB-AREQ5, SVSB-AREQ8, SVSB-AREQ10.
+Serves: SVSB-AREQ5, SVSB-AREQ8, SVSB-AREQ10, SVSB-AREQ14.
 
 ```toml
 [tui.status-bar]
 # One template for every view, or per view (the per-view key wins).
-template = "{halts} {cost} {cost-rate} {spacer} {context} {leader}"
+template = "{inbox} {next} {help} {spacer} {model} {cost} {context} {spacer} {leader}"
 template-native-live = "..."
 template-post-record = "..."
 template-activity = "..."
 # Optional: the order widgets give up their space in (see "When the row is too narrow").
 drop-order = ["repo-stats.ci", "cost-rate", "runway", "shared", "changes", "halts", "cost", "context"]
+# Optional: a shortcut widget's tier, 1 (dropped last) to 3 (dropped first),
+# overriding its default (SVSB-AREQ14; see "When the row is too narrow").
+tiers = { tools = 2 }
 # Which figure `cost` and `cost-rate` show (the cost popup's checkbox writes it).
 cost = "real"   # or "api-equivalent"
 # The spending rate's trailing window, 1 to 5 minutes (LLM-Request-Capture.md LRC-AREQ2).
@@ -1135,37 +1426,54 @@ fault ([Configuration.md § A layer that does not load](Configuration.md#a-layer
 Whether a `<plugin-id>.<widget-id>` is contributed by an enabled Extension the
 viewer learns from the plugin host's `hello`
 ([Contributed widgets](#contributed-widgets)), so the viewer rejects a
-template naming an undeclared one; `ah config` checks only the name's shape
-(issues/2026-11-13-ah-config-cannot-tell-whether-a-template-names-a-widget-an-enabled-extension-contributes.org). The viewer says a
+template naming an undeclared one. `ah config` checks it too, as a warning
+(decided by the operator on 2026-11-23): it reads the enabled Extensions'
+plugin manifests (each `[[ui_plugins]]` part's `ah-plugin.json`, which the
+Extension's install already validates) and their `contributes.slots[]` of
+location `session-viewer.status-bar`, and reports each template key,
+`drop-order` entry or `tiers` key of the user file that names a contributed
+widget no enabled Extension declares as a line
+`warning: <file>: tui.status-bar.<key> names the status row widget {<plugin-id>.<widget-id>}, which no enabled Extension contributes; ...`
+on standard error. It is a warning and not a fault: the configuration still
+loads, because a shared configuration may name an Extension that is not
+installed on every machine. As implemented (M9b):
+`ah_extensions::status_bar_widgets`, called by `ah config` and
+`ah config show`. The viewer says a
 template was rejected for 10 seconds from the first frame it is rejected in,
 as `tui.status-bar.<key> rejected: <reason>`, and not again while the
 rejection is the same. A template is the widgets' names in braces, in order,
 separated by spaces:
 
-| Widget                    | Segment                                                      |
-| ------------------------- | ------------------------------------------------------------ |
-| `inbox`                   | inbox                                                        |
-| `halts`                   | halts                                                        |
-| `changes`                 | changes                                                      |
-| `cost`                    | cost                                                         |
-| `cost-rate`               | spending rate                                                |
-| `runway`                  | runway                                                       |
-| `shared`                  | shared badge                                                 |
-| `context`                 | context                                                      |
-| `switch`                  | switch affordance                                            |
-| `acp`                     | ACP label                                                    |
-| `leader`                  | leader caption                                               |
-| `spacer`                  | the point where the right-aligned group starts (at most one) |
-| `<plugin-id>.<widget-id>` | a [contributed widget](#contributed-widgets)                 |
+| Widget                    | Segment                                                          |
+| ------------------------- | ---------------------------------------------------------------- |
+| `inbox`                   | inbox                                                            |
+| `next`                    | next in inbox                                                    |
+| `new`                     | new conversation                                                 |
+| `help`                    | all shortcuts                                                    |
+| `model`                   | model                                                            |
+| `halts`                   | halts                                                            |
+| `changes`                 | changes                                                          |
+| `cost`                    | cost                                                             |
+| `cost-rate`               | spending rate                                                    |
+| `runway`                  | runway                                                           |
+| `shared`                  | shared badge (not built: renders nothing)                        |
+| `context`                 | context                                                          |
+| `tools`                   | workspace tools (not built, SVSB-AREQ13: renders nothing)        |
+| `switch`                  | switch affordance                                                |
+| `acp`                     | ACP label                                                        |
+| `leader`                  | leader caption                                                   |
+| `spacer`                  | the boundary between two groups (at most two; [Layout](#layout)) |
+| `<plugin-id>.<widget-id>` | a [contributed widget](#contributed-widgets)                     |
 
 A widget in a view where it means nothing (`leader` outside the native live
 recorder and the `.ahr` replay viewer, `switch` in either of them) is shown
-nowhere and is not an error. A name that is
-neither built in nor contributed by an enabled Extension, a second `{spacer}`,
-or text outside braces is a configuration error: `ah config` reports it with
-the key's origin, the viewer shows the default template's widgets for that
-view and says once, in the relay-notice place, that the template was
-rejected. A widget named twice is shown once, at its first place.
+nowhere and is not an error. A third `{spacer}`, text outside braces, or a
+name that is neither built in nor of the `<plugin-id>.<widget-id>` shape is a
+configuration error: `ah config` reports it with the key's origin. A
+contributed name that no enabled Extension declares is a warning in
+`ah config`, as above. In every one of these cases the viewer shows the
+default template's widgets for that view and says once, in the relay-notice
+place, that the template was rejected. A widget named twice is shown once, at its first place.
 
 ## Contributed widgets
 
@@ -1189,9 +1497,23 @@ degrading every widget the same way:
   `{ "kind": "command", "command": "<name>" }` or
   `{ "kind": "link", "href": "<url>" }`. A link of another scheme is no action:
   a plugin cannot make the viewer open a local file or a custom scheme.
+  A fourth kind, `{ "kind": "intent", "url": "agent-harbor://..." }`
+  (approved by the operator on 2026-11-25; ☐ not implemented yet), sends an
+  Agent Harbor intent with the widget's Extension as its origin. It runs only
+  when that Extension holds the grant for the intent's form, and with no
+  confirmation then ([Intents.md](Intents.md), INT-AREQ3 and INT-AREQ7). Until
+  it is built (the plan's M9c), a widget with this action has none. The `command` action stays as specified and waits for
+  [Input Commands](Input-Commands.md); a click on it does nothing until they
+  are implemented.
 
-The plugin receives the viewed session's id and the view, and updates the
-widget by sending new content; the host redraws at most once per frame and
+The plugin is told the viewed session's id and the view (`native-live`,
+`post-record` or `activity`) when a viewer opens the widget, and again
+whenever either changes. It updates the widget by sending new content, which
+it may address to that viewer, and then only that viewer draws it
+([Plugin-Framework.md § Per-viewer slot content](Plugin-Framework.md#per-viewer-slot-content);
+decided by the operator on 2026-11-23). Two viewers of different sessions
+each draw the content sent for their own session and view, and a viewer of
+another session never shows it. The host redraws at most once per frame and
 drops a plugin's updates beyond 4 per second. A widget whose plugin has not
 answered, or whose plugin is unhealthy
 ([Plugin-Framework.md § Restarts, circuits and health](Plugin-Framework.md#restarts-circuits-and-health)),
@@ -1216,11 +1538,20 @@ it has none), at most 60 columns wide and 12 rows tall with its border; the
 host is told the content's box (`contribution/resize`) and the plugin renders
 the panel for it, so the panel popup never scrolls.
 
+As implemented (M9b): the viewer's feed (`StatusWidgetFeed`) names its
+viewer on the stream and opens each contributed widget its active view's
+template names and the host declares (`StatusWidgetHost::sync_viewer`, each
+frame, sending only what changed). The live recorder and `ah session view`
+name the launch's session; the `.ahr` replay viewer names the session its
+recording's `session_metadata` event names. A viewer that names no session
+opens nothing, and its plugins send it only unaddressed content.
+
 ## Not in the row
 
 - The vi-style `EDITING`/`SEARCH`/`NORMAL` mode indicator.
-- Inline shortcut chips; shortcuts live in the `?` help modal, and in the
-  native live recorder in the command palette.
+- Shortcuts other than the shortcut widgets (SVSB-AREQ14); every shortcut is
+  listed in the `?` help modal, and in the native live recorder in the
+  command palette.
 - The `Target: <branch>` label.
 - The scroll position (SVSB-AREQ2).
 

@@ -58,10 +58,9 @@ describe('SharedSessionView — read-only shared viewer', () => {
         ts: new Date().toISOString(),
       } as SessionEvent,
       {
-        type: 'orchestration',
-        kind: 'session_metadata',
-        targetSessionId: 'shared-session-1',
-        description: 'Shared session activity streamed read-only',
+        type: 'thought',
+        sessionId: 'shared-session-1',
+        thought: 'Shared session activity streamed read-only',
         timestamp: Date.now(),
       } as SessionEvent,
     ]);

@@ -7,6 +7,13 @@
 import 'solid-devtools';
 import { mount, StartClient } from '@solidjs/start/client';
 
+import { applyWindowControls } from './lib/window-controls';
+
+// The OS window controls' safe area (the desktop app on every OS: the
+// controls overlay a corner of the window), before the first render, so the
+// top bars never lay out under them.
+applyWindowControls();
+
 // SolidStart's mount hydrates the server-rendered application. Electron swaps
 // this file for entry-client-csr.tsx during its static client build.
 export default mount(() => <StartClient />, document.getElementById('app')!);

@@ -13,10 +13,11 @@ use agentharborfs_daemon::{
     encode_ssz_message,
 };
 use agentharborfs_proto::{
-    BranchCreateResponse, BranchInfo as ProtoBranchInfo, BranchListResponse, CloseSessionResponse,
-    Request, Response, SnapshotCreateResponse, SnapshotExportReleaseResponse,
-    SnapshotExportResponse, SnapshotInfo as ProtoSnapshotInfo, SnapshotInfoResponse,
-    SnapshotListResponse,
+    BranchCreateResponse, BranchGenesisInfo, BranchInfo as ProtoBranchInfo, BranchListResponse,
+    BranchListWithGenesisResponse, CloseSessionResponse, Request, Response, SnapshotCreateResponse,
+    SnapshotExportReleaseResponse, SnapshotExportResponse, SnapshotGenesisInfo,
+    SnapshotInfo as ProtoSnapshotInfo, SnapshotInfoResponse, SnapshotListResponse,
+    SnapshotListWithGenesisResponse,
 };
 use anyhow::{Context, Result, anyhow};
 use std::fs;
@@ -394,7 +395,11 @@ impl AgentHarborFsClient {
     /// Create a snapshot via the daemon.
     ///
     /// When `branch_id` is `Some`, the snapshot captures the state of that
-    /// specific branch. When `None`, the daemon's default branch is used.
+    /// specific branch. When `None`, the daemon snapshots the caller's own
+    /// branch: the branch this process is bound to under interpose, or the
+    /// default branch when it is not bound. A process bound to a branch may
+    /// name only a branch in its own scope (`outside_branch_scope`
+    /// otherwise).
     pub fn snapshot_create(
         &mut self,
         name: Option<String>,
@@ -416,10 +421,19 @@ impl AgentHarborFsClient {
         }
     }
 
-    /// List snapshots from the daemon.
+    /// List snapshots from the daemon, each with the branch it was taken of
+    /// and its orphan flag.
+    ///
+    /// It asks at version 2 (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+    /// § Versioning). A daemon that predates version 2 answers the version-1
+    /// list, whose records carry no genesis facts
+    /// ([`SnapshotRecord::genesis_reported`] is `false`).
     pub fn snapshot_list(&mut self) -> Result<Vec<SnapshotRecord>> {
-        let response = self.send_request(Request::snapshot_list())?;
+        let response = self.send_request(Request::snapshot_list_with_genesis())?;
         match response {
+            Response::SnapshotListWithGenesis(SnapshotListWithGenesisResponse { snapshots }) => {
+                Ok(snapshots.into_iter().map(SnapshotRecord::from_genesis).collect())
+            }
             Response::SnapshotList(SnapshotListResponse { snapshots }) => {
                 Ok(snapshots.into_iter().map(SnapshotRecord::from_proto).collect())
             }
@@ -566,10 +580,17 @@ impl AgentHarborFsClient {
         }
     }
 
-    /// List branches from the daemon.
+    /// List branches from the daemon, each with its genesis parent.
+    ///
+    /// It asks at version 2, as [`Self::snapshot_list`] does; from a daemon
+    /// that predates it every record's `parent_branch` is `None` and
+    /// [`BranchRecord::genesis_reported`] is `false`.
     pub fn branch_list(&mut self) -> Result<Vec<BranchRecord>> {
-        let response = self.send_request(Request::branch_list())?;
+        let response = self.send_request(Request::branch_list_with_genesis())?;
         match response {
+            Response::BranchListWithGenesis(BranchListWithGenesisResponse { branches }) => {
+                Ok(branches.into_iter().map(BranchRecord::from_genesis).collect())
+            }
             Response::BranchList(BranchListResponse { branches }) => Ok(branches
                 .into_iter()
                 .map(|branch| BranchRecord::from_proto(branch, None))
@@ -592,6 +613,50 @@ impl AgentHarborFsClient {
                 String::from_utf8_lossy(&err.error)
             )),
             other => Err(anyhow!("unexpected response for branch_bind: {:?}", other)),
+        }
+    }
+
+    /// Delete `branch` (`branch.delete`), returning the bytes reclaimed.
+    ///
+    /// Only that branch is deleted: branches made from its snapshots stay
+    /// (`specs/CLI/snapshot.md` § `delete`). Without `force` the daemon
+    /// refuses (`EBUSY`) while a live process is bound to it. On a bound
+    /// connection only a strict descendant of the caller's branch may be
+    /// deleted (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+    /// § Bound control channels).
+    pub fn branch_delete(&mut self, branch: &str, force: bool) -> Result<u64> {
+        let response = self.send_request(Request::branch_delete(branch.to_string(), force))?;
+        match response {
+            Response::BranchDelete(reply) => Ok(reply.bytes_reclaimed),
+            Response::Error(err) => Err(anyhow!(
+                "AgentHarborFS branch_delete failed: {}",
+                String::from_utf8_lossy(&err.error)
+            )),
+            other => Err(anyhow!(
+                "unexpected response for branch_delete: {:?}",
+                other
+            )),
+        }
+    }
+
+    /// The scoped endpoint of `branch` (`branch.endpoint`): a socket on
+    /// which every connection is bound to `branch`'s scope. A launcher asks
+    /// for it before it starts a hosted session and gives the session that
+    /// path as its daemon socket.
+    pub fn branch_endpoint(&mut self, branch: &str) -> Result<PathBuf> {
+        let response = self.send_request(Request::branch_endpoint(branch.to_string()))?;
+        match response {
+            Response::BranchEndpoint(reply) => Ok(PathBuf::from(
+                String::from_utf8_lossy(&reply.path).into_owned(),
+            )),
+            Response::Error(err) => Err(anyhow!(
+                "AgentHarborFS branch_endpoint failed: {}",
+                String::from_utf8_lossy(&err.error)
+            )),
+            other => Err(anyhow!(
+                "unexpected response for branch_endpoint: {:?}",
+                other
+            )),
         }
     }
 
@@ -680,6 +745,14 @@ impl AgentHarborFsClient {
 pub struct SnapshotRecord {
     pub id: String,
     pub name: Option<String>,
+    /// The branch the snapshot was taken of; `None` for the lower layer, or
+    /// when the daemon did not report it.
+    pub source_branch: Option<String>,
+    /// The source branch was deleted and the snapshot remains as an orphan.
+    pub orphaned: bool,
+    /// Whether the daemon reported the genesis facts above (a daemon that
+    /// predates version 2 of `snapshot.list` does not).
+    pub genesis_reported: bool,
 }
 
 /// Per-snapshot disk-cost figures returned by
@@ -715,6 +788,19 @@ impl SnapshotRecord {
         Self {
             id: bytes_to_string(proto.id),
             name: proto.name.map(bytes_to_string),
+            source_branch: None,
+            orphaned: false,
+            genesis_reported: false,
+        }
+    }
+
+    fn from_genesis(proto: SnapshotGenesisInfo) -> Self {
+        Self {
+            id: bytes_to_string(proto.id),
+            name: proto.name.map(bytes_to_string),
+            source_branch: Some(bytes_to_string(proto.source_branch)).filter(|s| !s.is_empty()),
+            orphaned: proto.orphaned,
+            genesis_reported: true,
         }
     }
 }
@@ -724,8 +810,14 @@ impl SnapshotRecord {
 pub struct BranchRecord {
     pub id: String,
     pub parent: Option<String>,
+    /// The branch's genesis parent, when it has one; it may be deleted.
+    /// `None` also when the daemon did not report it.
+    pub parent_branch: Option<String>,
     pub name: Option<String>,
     pub cleanup_token: Option<String>,
+    /// Whether the daemon reported `parent_branch` (`branch.list` at
+    /// version 2; neither `branch.create` nor an older daemon does).
+    pub genesis_reported: bool,
 }
 
 impl BranchRecord {
@@ -733,8 +825,21 @@ impl BranchRecord {
         Self {
             id: bytes_to_string(proto.id),
             parent: Some(bytes_to_string(proto.parent)).filter(|s| !s.is_empty()),
+            parent_branch: None,
             name: proto.name.map(bytes_to_string),
             cleanup_token: cleanup_token.map(bytes_to_string),
+            genesis_reported: false,
+        }
+    }
+
+    fn from_genesis(proto: BranchGenesisInfo) -> Self {
+        Self {
+            id: bytes_to_string(proto.id),
+            parent: Some(bytes_to_string(proto.parent)).filter(|s| !s.is_empty()),
+            parent_branch: Some(bytes_to_string(proto.parent_branch)).filter(|s| !s.is_empty()),
+            name: proto.name.map(bytes_to_string),
+            cleanup_token: None,
+            genesis_reported: true,
         }
     }
 }

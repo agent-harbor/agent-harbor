@@ -13,7 +13,8 @@ of the 12 situations:
    situation's record alone;
 2. the reader (prompts/reader.txt) answers each of the 5 questions from the
    brief alone, one fresh conversation per question;
-3. the grader (prompts/grader.txt) grades each answer against the key, and
+3. the grader (prompts/grader.txt; in run 3, prompts/grader_run2.txt,
+   preregistration/run3.md) grades each answer against the key, and
    check_coverage.exact_check() checks the identifiers and figures;
 4. secondary, exploratory: steps 2-3 again with the talker summary in place
    of the brief.
@@ -73,10 +74,10 @@ def parse_grade(text: str) -> dict | None:
     return {"verdict": data["verdict"], "reason": str(data.get("reason", ""))}
 
 
-def grade(client: Client, question: str, key: str, answer: str) -> dict:
+def grade(client: Client, question: str, key: str, answer: str, prompt_path: Path | None = None) -> dict:
     """The grader's verdict; an unparsable reply is retried once, then
     counted `incorrect` and flagged (judging.md, "Model and settings")."""
-    text = writer.fill(cc.PREREG_FILES["grader_prompt"].read_text(), question=question, key=key, answer=answer)
+    text = writer.fill((prompt_path or cc.PREREG_FILES["grader_prompt"]).read_text(), question=question, key=key, answer=answer)
     raw = []
     for _ in range(2):
         reply = client.chat([{"role": "user", "content": text}], GRADER_MAX_TOKENS)
@@ -87,25 +88,25 @@ def grade(client: Client, question: str, key: str, answer: str) -> dict:
     return {"verdict": "incorrect", "reason": "grader reply did not parse", "unparsed": True, "raw": raw}
 
 
-def judge(client: Client, document: str, situation: dict) -> list[dict]:
+def judge(client: Client, document: str, situation: dict, grader_prompt: Path | None = None) -> list[dict]:
     """Read and grade the situation's questions against `document`."""
     records = []
     for q in situation["questions"]:
         r = read(client, document, q["text"])
-        g = grade(client, q["text"], q["key"], r["answer"])
+        g = grade(client, q["text"], q["key"], r["answer"], prompt_path=grader_prompt)
         exact = cc.exact_check(r["answer"], q["must_contain"])
         records.append({"question_id": q["id"], "question": q["text"], **r, "grader": g, "exact": exact,
                         "answered": cc.answered(g["verdict"], exact)})
     return records
 
 
-def run_one(client: Client, situation: dict, tok, log) -> dict:
+def run_one(client: Client, situation: dict, tok, log, grader_prompt: Path | None = None) -> dict:
     t0 = time.monotonic()
     out = writer.write(client, situation, tok.talker_item_tokens)
     log(f"{situation['id']}: brief {tok.count(out.markdown)} tokens, summary {out.summary_tokens} tokens "
         f"({out.summary_attempts} attempt(s)), written in {out.secs:.0f}s")
-    primary = judge(client, out.markdown, situation)
-    secondary = judge(client, out.summary, situation)
+    primary = judge(client, out.markdown, situation, grader_prompt)
+    secondary = judge(client, out.summary, situation, grader_prompt)
     log(f"{situation['id']}: answered from the brief {sum(r['answered'] for r in primary)} of {len(primary)}, "
         f"from the summary {sum(r['answered'] for r in secondary)} of {len(secondary)}")
     return {"id": situation["id"], "kind": situation["kind"], "brief_markdown": out.markdown,
@@ -129,6 +130,9 @@ def main(argv=None) -> int:
                         help="output path without extension (results/<date>-<host>-brief-coverage)")
     parser.add_argument("--base", default=None, help="the OpenAI-compatible server (default: llm.DEFAULT_BASE)")
     parser.add_argument("--only", default="", help="comma-separated situation ids (a trial; not a result)")
+    parser.add_argument("--run", type=int, choices=(1, 3), default=1,
+                        help="1: VUC-C1's first run (grader.txt); 3: VUC-C9's run 3 (preregistration/run3.md: "
+                             "Expected questions, grader_run2.txt)")
     parser.add_argument("--situations", type=Path, default=None,
                         help="another situations file, e.g. tests/fixtures/dev-situation.json (a trial; not a result)")
     args = parser.parse_args(argv)
@@ -159,7 +163,8 @@ def main(argv=None) -> int:
         "endpoint": client.base,
         "seed": SEED,
         "props_start": client.props(),
-        "prereg_sha256": cc.prereg_hashes(),
+        "run": args.run,
+        "prereg_sha256": cc.prereg_hashes(args.run),
         "writer_prompts_sha256": {p.name: cc.sha256(p) for p in sorted((HERE / "prompts").glob("writer_*.txt"))},
         "tokenizer": {"model": "openbmb/MiniCPM-o-4_5", "revision": __import__("tokens").REVISION,
                       "tokenizer_json_sha256": tok.sha256},
@@ -167,7 +172,9 @@ def main(argv=None) -> int:
         "trial": trial,
     }
     log(f"start: {len(situations)} situations; model {meta['props_start']}")
-    results = [run_one(client, s, tok, log) for s in situations]
+    grader_prompt = cc.run_files(args.run)["grader_prompt"]
+    log(f"run {args.run}: grader {grader_prompt.name}")
+    results = [run_one(client, s, tok, log, grader_prompt) for s in situations]
     meta.update(finished=dt.datetime.now().astimezone().isoformat(timespec="seconds"), load_1m_end=load_1m(),
                 props_end=client.props())
     meta["props_stable"] = meta["props_start"] == meta["props_end"]

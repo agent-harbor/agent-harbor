@@ -62,7 +62,9 @@
 //! - The recording endpoint (`ah_cloud_vm::mock_http`, catalog in
 //!   `nsp10_ec2_support`) stands in for EC2, which costs money and cannot
 //!   run here. A `RunInstances` of a Canonical image boots the stand-in VM
-//!   from exactly the request's `UserData`. Any other `RunInstances` is
+//!   from exactly the request's `UserData`, after answering, as EC2 answers
+//!   with a pending instance (so how long the host takes to prepare a VM
+//!   never reaches the adapter's request timeout). Any other `RunInstances` is
 //!   recorded and boots nothing. `DescribeInstances` reports the launched
 //!   instances running at `127.0.0.1`. `TerminateInstances` kills a
 //!   stand-in, except in the route tests, which keep it running after the
@@ -182,6 +184,52 @@ struct Endpoint {
     keep_terminated: bool,
     /// Stand-ins of terminated instances, kept for inspection.
     terminated: BTreeMap<String, VmProcess>,
+    /// Plain instances whose stand-in is still being prepared or started
+    /// ([`boot_stand_in`]); it joins `stand_ins` (or, if the instance was
+    /// terminated meanwhile, `terminated` or nothing) once it has started.
+    booting: std::collections::BTreeSet<String>,
+}
+
+/// Prepare and start the stand-in VM of the plain instance `id`, after its
+/// `RunInstances` was answered, then file it as `TerminateInstances` would
+/// have had it been there already: under `stand_ins` while the instance is
+/// launched, under `terminated` if it was terminated meanwhile and the test
+/// keeps terminated stand-ins, otherwise dropped (which kills it). A failed
+/// start is recorded in `unexpected`, which the tests check, as well as
+/// noted; the launch then fails to reach the instance.
+fn boot_stand_in(
+    state: &Mutex<Endpoint>,
+    id: &str,
+    disk: Option<&Path>,
+    user_data: &str,
+    port: u16,
+) {
+    let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match disk {
+        Some(disk) => VmProcess::start_on(disk, id, user_data, port),
+        None => VmProcess::start(id, user_data, port),
+    }));
+    let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.booting.remove(id);
+    let vm = match started {
+        Ok(vm) => vm,
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            note(format!(
+                "[nsp10] the stand-in for {id} did not start: {why}"
+            ));
+            state.unexpected.push(format!("the stand-in for {id} did not start: {why}"));
+            return;
+        }
+    };
+    if state.instances.iter().any(|(launched, _)| launched == id) {
+        state.stand_ins.insert(id.to_string(), vm);
+    } else if state.keep_terminated {
+        state.terminated.insert(id.to_string(), vm);
+    }
 }
 
 struct RecordingEc2 {
@@ -230,11 +278,19 @@ impl RecordingEc2 {
                             "[nsp10] booting the stand-in for {id} from the launch's user data ({} bytes)",
                             user_data.len()
                         ));
-                        let vm = match &stand_in_disk {
-                            Some(disk) => VmProcess::start_on(disk, &id, &user_data, state.next_port),
-                            None => VmProcess::start(&id, &user_data, state.next_port),
-                        };
-                        state.stand_ins.insert(id.clone(), vm);
+                        // EC2 answers `RunInstances` at once with a pending
+                        // instance and boots it afterwards. Preparing and
+                        // starting the stand-in takes tens of seconds on a
+                        // loaded host, close to the adapter's request
+                        // timeout, so it happens on a thread of its own,
+                        // after the answer, and outside the state lock.
+                        state.booting.insert(id.clone());
+                        let port = state.next_port;
+                        let disk = stand_in_disk.clone();
+                        let (boot_state, boot_id) = (shared.clone(), id.clone());
+                        std::thread::spawn(move || {
+                            boot_stand_in(&boot_state, &boot_id, disk.as_deref(), &user_data, port);
+                        });
                     }
                     state.instances.push((id.clone(), image));
                     CannedResponse::ok_xml(run_instances_xml(&id))
@@ -1046,7 +1102,7 @@ fn e2e_nsp10_plain_instance_runner_refuses_a_changed_ah() {
         Some("i-0nsp10plain1")
     );
     assert!(
-        ec2.with(|s| s.stand_ins.is_empty()),
+        ec2.with(|s| s.stand_ins.is_empty() && s.booting.is_empty()),
         "the stand-in was terminated"
     );
     for kept in LAUNCH_FILES {
@@ -1139,7 +1195,10 @@ fn e2e_nsp10_vm_sessions_launch_falls_back_to_plain_ami() {
         runs.is_empty() && !plain_lookup,
         "a non-base reference never falls back: {runs:?}"
     );
-    assert!(ec2.with(|s| s.stand_ins.is_empty()), "nothing was booted");
+    assert!(
+        ec2.with(|s| s.stand_ins.is_empty() && s.booting.is_empty()),
+        "nothing was booted"
+    );
 
     // ── The fallback. ──
     let from = ec2.server.captured().len();
@@ -1521,7 +1580,7 @@ fn e2e_nsp10_rest_cloud_image_route_falls_back_to_plain_ami() {
     assert!(http.starts_with('2'), "create task: HTTP {http} {body}");
     let created: serde_json::Value = serde_json::from_str(&body).expect("JSON");
     let ami_session = created["session_ids"][0].as_str().unwrap_or_default().to_string();
-    let stand_ins_before = ec2.with(|s| s.stand_ins.len());
+    let stand_ins_before = ec2.with(|s| s.stand_ins.len() + s.booting.len());
     let deadline = Instant::now() + Duration::from_secs(120);
     let runs = loop {
         let (runs, _) = ec2.since(from);
@@ -1547,7 +1606,7 @@ fn e2e_nsp10_rest_cloud_image_route_falls_back_to_plain_ami() {
         "an artifact's own AMI is launched, never the plain base"
     );
     assert_eq!(
-        ec2.with(|s| s.stand_ins.len()),
+        ec2.with(|s| s.stand_ins.len() + s.booting.len()),
         stand_ins_before,
         "nothing was booted for it"
     );

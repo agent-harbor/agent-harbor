@@ -81,6 +81,10 @@ pub enum StatusPopupKind {
         /// index its hit zone carries.
         widget: usize,
     },
+    /// The inbox list (operator decision Q1 of 2026-11-21), anchored to the
+    /// bell: one row per item waiting on the operator, a highlight the arrows
+    /// move, `Enter` going to the highlighted item.
+    Inbox,
 }
 
 /// What a content key or a content click target does. The hosting viewer
@@ -95,6 +99,9 @@ pub enum PopupAction {
     /// Open the account picker to switch the session's account (the account
     /// popup's **Switch Account** button, its `Enter` and its click target).
     SwitchAccount,
+    /// Go to the inbox list's `n`-th item (its `Enter` and its rows' click
+    /// targets).
+    OpenInboxItem(usize),
 }
 
 /// A key a popup's content acts on besides the shared ones.
@@ -256,6 +263,10 @@ pub struct StatusPopup {
     targets: Vec<Option<PopupAction>>,
     /// Where the last frame drew it.
     layout: Option<PopupLayout>,
+    /// A list popup's highlighted row (the inbox list): `Up`/`Down` move it
+    /// instead of scrolling, the scroll follows it, and `Enter` runs its
+    /// row's target. `None` for the other popups.
+    selected: Option<usize>,
 }
 
 impl StatusPopup {
@@ -279,7 +290,23 @@ impl StatusPopup {
             scroll: 0,
             targets: Vec::new(),
             layout: None,
+            selected: None,
         }
+    }
+
+    /// A list popup of `kind` (the inbox list): its rows are choices, the
+    /// first highlighted; `Up`/`Down` move the highlight, `Enter` runs the
+    /// highlighted row's target.
+    pub fn open_list(kind: StatusPopupKind) -> Self {
+        Self {
+            selected: Some(0),
+            ..Self::open(kind, &[])
+        }
+    }
+
+    /// A list popup's highlighted row; `None` for the other popups.
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
     }
 
     /// Which popup this is.
@@ -308,6 +335,34 @@ impl StatusPopup {
         let shown = self.layout.map_or(0, |layout| layout.shown_rows);
         let max = self.layout.map_or(0, |layout| layout.max_scroll());
         let page = shown.saturating_sub(1).max(1);
+        if let Some(selected) = self.selected {
+            let last = self.targets.len().saturating_sub(1);
+            let moved = match key.code {
+                KeyCode::Up => Some(selected.saturating_sub(1)),
+                KeyCode::Down => Some((selected + 1).min(last)),
+                KeyCode::PageUp => Some(selected.saturating_sub(page)),
+                KeyCode::PageDown => Some((selected + page).min(last)),
+                KeyCode::Home => Some(0),
+                KeyCode::End => Some(last),
+                KeyCode::Enter => {
+                    return match self.targets.get(selected).copied().flatten() {
+                        Some(action) => PopupKeyOutcome::Action(action),
+                        None => PopupKeyOutcome::Taken,
+                    };
+                }
+                _ => None,
+            };
+            if let Some(row) = moved {
+                self.selected = Some(row);
+                // The scroll follows the highlight.
+                if row < self.scroll {
+                    self.scroll = row;
+                } else if shown > 0 && row >= self.scroll + shown {
+                    self.scroll = row + 1 - shown;
+                }
+                return PopupKeyOutcome::Taken;
+            }
+        }
         match key.code {
             KeyCode::Esc => return PopupKeyOutcome::Close,
             KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
@@ -394,10 +449,31 @@ impl StatusPopup {
         self.scroll = self.scroll.min(layout.max_scroll());
         layout.first_row = self.scroll;
         self.targets.clear();
+        if let PopupBody::Rows(rows) = &content.body {
+            // A list's highlight stays on a row as the rows change.
+            if let Some(selected) = self.selected.as_mut() {
+                *selected = (*selected).min(rows.len().saturating_sub(1));
+            }
+        }
         if let (Some(body), PopupBody::Rows(rows)) = (body, &content.body) {
             self.targets = rows.iter().map(|row| row.target).collect();
             let shown = &rows[layout.first_row..layout.first_row + shown_rows];
-            let lines: Vec<Line<'static>> = shown.iter().map(|row| row.line.clone()).collect();
+            let highlight = Style::default().fg(theme.bg).bg(theme.accent);
+            let lines: Vec<Line<'static>> = shown
+                .iter()
+                .enumerate()
+                .map(|(offset, row)| {
+                    if self.selected == Some(layout.first_row + offset) {
+                        let mut line = row.line.clone();
+                        for span in &mut line.spans {
+                            span.style = span.style.patch(highlight);
+                        }
+                        line.style(highlight)
+                    } else {
+                        row.line.clone()
+                    }
+                })
+                .collect();
             frame.render_widget(Paragraph::new(lines), body);
             for (offset, row) in shown.iter().enumerate() {
                 let Some(RowWidget::Sparkline(values)) = &row.widget else {
@@ -478,6 +554,7 @@ impl OpensStatusPopup for SessionViewerMouseAction {
             (Self::OpenCostPopup, StatusPopupKind::Cost) => true,
             (Self::OpenVersionPopup, StatusPopupKind::Version) => true,
             (Self::OpenAccountPopup, StatusPopupKind::Account) => true,
+            (Self::OpenInbox, StatusPopupKind::Inbox) => true,
             (Self::ContributedWidget(index), StatusPopupKind::Panel { widget, .. }) => {
                 index == widget
             }
@@ -494,6 +571,7 @@ impl OpensStatusPopup for AgentSessionMouseAction {
             (Self::OpenContextBreakdown, StatusPopupKind::ContextBreakdown) => true,
             (Self::OpenCostPopup, StatusPopupKind::Cost) => true,
             (Self::OpenAccountPopup, StatusPopupKind::Account) => true,
+            (Self::OpenInbox, StatusPopupKind::Inbox) => true,
             (Self::ContributedWidget(index), StatusPopupKind::Panel { widget, .. }) => {
                 index == widget
             }
@@ -574,6 +652,12 @@ pub fn status_popup_content(
         StatusPopupKind::Panel {
             contribution_id, ..
         } => widgets.panel_content(contribution_id),
+        // The host that holds the inbox source builds the list
+        // ([`crate::view::inbox_popup::inbox_popup_content`]); a viewer with
+        // no inbox has nothing to list.
+        StatusPopupKind::Inbox => {
+            crate::view::inbox_popup::inbox_popup_content(&[], screen_width, theme)
+        }
     }
 }
 

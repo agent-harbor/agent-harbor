@@ -14,11 +14,12 @@
  * bar (TDP-AREQ5, `TaskPriorityLight`), which also owns the keys 1 to 4.
  */
 
-import { Present } from '../../lib/Present';
-import { createEffect } from 'solid-js';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
+import { Show, createEffect } from 'solid-js';
 
 import type { SessionCacheWarmth } from '@agent-harbor/rest-client';
 import { WarmthChip } from '@agent-harbor/webui-shared/components/inbox/InboxChips';
+import { StatusBarDivider } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { useInbox } from '../../contexts/InboxContext';
 
@@ -50,7 +51,7 @@ export function InboxItemStrip(props: InboxItemStripProps) {
     <div
       class={
         props.variant === 'inline'
-          ? 'flex flex-none items-center gap-1.5 whitespace-nowrap text-[11px]'
+          ? 'flex flex-none items-center gap-1.5 whitespace-nowrap text-xs'
           : 'flex flex-wrap items-center gap-2 border-b border-bdr-subtle bg-surface-page/60 px-4 py-1.5 text-xs'
       }
       data-testid="inbox-item-strip"
@@ -59,14 +60,22 @@ export function InboxItemStrip(props: InboxItemStripProps) {
       <WarmthChip warmth={warmth()} serverNowMs={serverNow()} />
       <Present when={item()}>
         {current => (
-          <span
-            class="min-w-0 truncate text-secondary"
-            classList={{ 'max-w-[22rem]': props.variant === 'inline' }}
-            title={liveExplanation(current(), serverNow())}
-            data-testid="inbox-explanation"
-          >
-            {liveExplanation(current(), serverNow())}
-          </span>
+          <>
+            {/* In the status bar it is a labelled item of its own, after a
+                divider, at the bar's 12 px: not loose text after the hints. */}
+            <Show when={props.variant === 'inline'}>
+              <StatusBarDivider />
+              <span class="flex-none text-muted">Inbox</span>
+            </Show>
+            <span
+              class="min-w-0 truncate text-secondary"
+              classList={{ 'max-w-[22rem]': props.variant === 'inline' }}
+              title={liveExplanation(current(), serverNow())}
+              data-testid="inbox-explanation"
+            >
+              {liveExplanation(current(), serverNow())}
+            </span>
+          </>
         )}
       </Present>
       <Present when={inbox?.arrivedByNavigation() && inbox.position()}>

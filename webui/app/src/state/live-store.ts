@@ -13,7 +13,7 @@ import type {
   SessionEvent,
 } from '~/lib/api';
 import { subscribeToSession as subscribeToSessionSSE } from '~/lib/sse-manager';
-import { Clock, type TimeoutHandle } from '~/services/clock';
+import { Clock, type TimeoutHandle } from '@agent-harbor/webui-shared/services/clock';
 import { ApiClient } from '~/services/api-client';
 import {
   type DraftSaveState,
@@ -23,7 +23,7 @@ import {
   formatActivityRow,
   initialActivityFromRecentEvents,
   isActiveStatus,
-} from './types';
+} from '@agent-harbor/webui-shared/state/types/index';
 
 /**
  * LiveStore options for configuration.

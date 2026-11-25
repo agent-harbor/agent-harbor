@@ -59,13 +59,13 @@ department = "finance"
 allowed_egress_hosts = ["api.mercury.com", "platform.brexapis.com"]
 shield_patterns = ["routing_number", "iban", "tax_id_ein_ssn"]
 read_only_tools = [
-  "mercury.accounts.list",
-  "mercury.accounts.get",
-  "mercury.transactions.list",
-  "brex.cash_accounts.list",
-  "brex.cash_transactions.list",
-  "brex.card_accounts.list",
-  "brex.card_transactions.list",
+  { tool = "mercury.accounts.list", capability = "treasury.read" },
+  { tool = "mercury.accounts.get", capability = "treasury.read" },
+  { tool = "mercury.transactions.list", capability = "treasury.read" },
+  { tool = "brex.cash_accounts.list", capability = "treasury.read" },
+  { tool = "brex.cash_transactions.list", capability = "treasury.read" },
+  { tool = "brex.card_accounts.list", capability = "treasury.read" },
+  { tool = "brex.card_transactions.list", capability = "treasury.read" },
 ]
 forbidden_tools = ["*"]
 

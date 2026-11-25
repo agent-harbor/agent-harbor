@@ -1,38 +1,33 @@
 /**
- * Copyright 2025 Schelling Point Labs Inc
+ * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Onboarding Page (thin route shell).
  *
- * Gates on the `auth` platform capability (UpgradeCTA in local/non-platform
- * mode) and, in commercial mode, renders the real `OnboardingWizard` from the
- * platform submodule via the `@agent-harbor/platform-contract/onboarding` seam.
- * The shell injects the apiClient and the router navigate; all wizard logic
- * (step state machine, validation, create-org → invite-team submission) lives in
- * the commercial component + its viewmodel.
- *
- * Multi-step wizard shown after first sign-up when the user has no organization:
- * Create Organization → Choose Plan → Invite Team (optional).
+ * Supplies the page's services (the organization calls) and the router's
+ * navigate; the page is pages/onboarding/OnboardingPageView, which gates on
+ * the `auth` platform capability and renders the platform's
+ * `OnboardingWizard` through the `@agent-harbor/platform-contract/onboarding`
+ * seam. The platform submodule's stories import this module's default
+ * export.
  */
 
 import { Title } from '@solidjs/meta';
 import { useNavigate } from '@solidjs/router';
-import { OnboardingWizard } from '@agent-harbor/platform-contract/onboarding';
-import { apiClient } from '~/lib/api';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
 
-function OnboardingFlow() {
-  const navigate = useNavigate();
-  return <OnboardingWizard api={apiClient} navigate={navigate} successPath="/portal" />;
-}
+import { OnboardingPageView } from '~/pages/onboarding/OnboardingPageView';
+import { createOnboardingPageVM } from '~/pages/onboarding/onboarding-page-vm';
+import { useOnboardingPageServices } from '~/pages/onboarding/services-context';
 
 export default function OnboardingRoute() {
+  const navigate = useNavigate();
+  const vm = createOnboardingPageVM(useOnboardingPageServices(), {
+    navigate: (path, options) => navigate(path, options),
+  });
   return (
     <>
       <Title>Get Started - Agent Harbor</Title>
-      <PlatformOnly feature="auth" featureLabel="Onboarding">
-        <OnboardingFlow />
-      </PlatformOnly>
+      <OnboardingPageView vm={vm} />
     </>
   );
 }

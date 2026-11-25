@@ -1,0 +1,35 @@
+{
+  "data": [
+    {
+      "sequence_num": 7,
+      "event_type": "control_request",
+      "payload": {
+        "type": "control_request",
+        "request_id": "req_push1",
+        "request": {
+          "subtype": "can_use_tool",
+          "tool_name": "Bash",
+          "input": {
+            "command": "git push origin HEAD:claude/fix-test-a1b2c3"
+          }
+        }
+      },
+      "created_at": "2026-11-20T10:07:00Z",
+      "source": "worker",
+      "sent_by_account_id": null,
+      "event_id": "evt_0007"
+    },
+    {
+      "sequence_num": 8,
+      "event_type": "env_manager_log",
+      "payload": {
+        "type": "env_manager_log",
+        "message": "environment ready"
+      },
+      "created_at": "2026-11-20T10:08:00Z",
+      "source": "worker",
+      "sent_by_account_id": null,
+      "event_id": "evt_0008"
+    }
+  ]
+}

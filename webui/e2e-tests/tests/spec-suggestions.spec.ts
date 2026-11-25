@@ -16,6 +16,7 @@
 
 import { test, expect } from '@playwright/test';
 import { MockServerClient } from '../test-helpers/mock-server';
+import { ModelsDropdownDriver } from '../test-helpers/models-dropdown';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -64,8 +65,7 @@ const DEBOUNCE_WAIT = 1200;
 // ---------------------------------------------------------------------------
 
 // TODO: Tom Select dropdowns do not respond reliably to Playwright interactions
-// in headless mode — the Models multi-select auto-expands during hydration,
-// steals focus, and the Repository selector cannot be set programmatically due
+// in headless mode — the Repository selector cannot be set programmatically due
 // to SolidJS reactive effects resetting the value. This blocks the semantic
 // search from firing (requires repo?.url). Fix by either making the draft card
 // suppress auto-expand on hydration, or by adding a data-testid hook that
@@ -87,8 +87,7 @@ test.describe.skip('Spec Suggestions', () => {
 
     await context.gotoWithMockData(page, '/', '[data-testid="draft-task-card"]');
 
-    // Click the textarea first to focus it and dismiss any open dropdowns
-    // (the Models multi-select may auto-expand on page load, stealing focus).
+    // Click the textarea first to focus it and dismiss any open dropdowns.
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
     await textarea.click();
     await page.waitForTimeout(300);
@@ -312,14 +311,16 @@ test.describe.skip('Spec Suggestions', () => {
       }
     }
 
-    // Select agent/model
-    const modelSelect = page.locator('[data-testid="model-selector"]');
-    if (await modelSelect.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await modelSelect.click();
-      const firstModelOption = page.locator('.ts-dropdown .option').first();
+    // Select agent/model: one instance of the first listed agent
+    const models = new ModelsDropdownDriver(page.getByTestId('draft-task-card').first());
+    if (await models.toggle.isVisible({ timeout: 3000 }).catch(() => false)) {
+      await models.open();
+      const firstModelOption = models.options.first();
       if (await firstModelOption.isVisible({ timeout: 2000 }).catch(() => false)) {
-        await firstModelOption.click();
+        await models.optionIncrement(firstModelOption).click();
+        await expect(models.chips).toHaveCount(1);
       }
+      await models.close();
     }
 
     // Type prompt

@@ -20,7 +20,7 @@ import { DraftTaskCard } from '../../components/task-feed/draft/DraftTaskCard';
 import {
   NO_REPOSITORY,
   type DraftRepository,
-} from '../../components/task-feed/draft/draftCardUtils';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
 
 const mocks = vi.hoisted(() => ({
   getLiveStore: vi.fn(),

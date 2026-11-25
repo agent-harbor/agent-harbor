@@ -79,6 +79,155 @@ pub(crate) struct Inspection {
     /// not be captured; the session then has no usable baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baseline_error: Option<String>,
+    /// Tells this inspection's capture work to stop (SESSEND-AREQ1). Never
+    /// stored; a loaded or cloned inspection that is not given one runs to
+    /// completion.
+    #[serde(skip)]
+    abandon: Abandon,
+}
+
+/// Capture work that was told to stop because the session's end gave up
+/// waiting for it (SESSEND-AREQ1, `specs/CLI/session.md` § "Bounded exit").
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("abandoned: the session's end stopped waiting for it at the end bound")]
+pub struct Abandoned;
+
+/// Whether `error` is, or was caused by, an [`Abandoned`] step.
+#[must_use]
+pub fn is_abandoned(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<Abandoned>())
+}
+
+/// Tells capture work on the blocking pool to stop: set by whoever stops
+/// waiting for it, or reached at its deadline. The work checks it between
+/// files and between Git commands, and each Git command has its own deadline
+/// ([`git_output`]), so stopping takes at most one Git command. A default
+/// value is never set: live captures and tests run to completion.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Abandon {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deadline: Option<std::time::Instant>,
+}
+
+impl Abandon {
+    /// Set at `deadline`, or earlier by [`Self::set`].
+    fn at(deadline: std::time::Instant) -> Self {
+        Self {
+            flag: std::sync::Arc::default(),
+            deadline: Some(deadline),
+        }
+    }
+
+    /// The same flag without the deadline: for the steps after the capture
+    /// (pinning, attribution), which get the grace after the deadline and
+    /// stop only when whoever waits for them gives up.
+    fn without_deadline(&self) -> Self {
+        Self {
+            flag: self.flag.clone(),
+            deadline: None,
+        }
+    }
+
+    /// Tell the work sharing this value to stop.
+    fn set(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_set(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::SeqCst)
+            || self.deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
+
+    /// `Err(Abandoned)` once the work has been told to stop.
+    fn check(&self) -> Result<()> {
+        if self.is_set() {
+            return Err(Abandoned.into());
+        }
+        Ok(())
+    }
+}
+
+/// The end bound when `AH_SESSION_END_GIT_TIMEOUT_MS` is not set
+/// (SESSEND-AREQ1). A workspace of a few repositories finishes its end well
+/// within it. A campaign root of hundreds of repositories may not, and then
+/// it records the repositories it captured and exits instead of holding its
+/// terminal pane.
+pub const DEFAULT_SESSION_END_GIT_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The most grace an abandoned step gets to stop and say so after the end
+/// bound ran out (`specs/CLI/session.md` § "Bounded exit").
+const MAX_ABANDON_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A duration in milliseconds from the environment variable `name`, or
+/// `default` when it is unset or not a number (which is reported).
+fn duration_ms_from_env(name: &str, default: std::time::Duration) -> std::time::Duration {
+    let Ok(value) = std::env::var(name) else {
+        return default;
+    };
+    value.trim().parse::<u64>().map_or_else(
+        |_| {
+            tracing::warn!(
+                value,
+                variable = name,
+                default_ms = default.as_millis() as u64,
+                "not a number of milliseconds; using the default"
+            );
+            default
+        },
+        std::time::Duration::from_millis,
+    )
+}
+
+/// When a session's end Git finalization (finishing the launch baseline,
+/// capturing the end, pinning and attributing it) must give up
+/// (SESSEND-AREQ1). One value is shared by every step of one end, so the end
+/// as a whole is bounded, not each step.
+#[derive(Debug, Clone, Copy)]
+pub struct EndDeadline {
+    at: tokio::time::Instant,
+    bound: std::time::Duration,
+}
+
+impl EndDeadline {
+    /// The deadline `bound` from now.
+    #[must_use]
+    pub fn after(bound: std::time::Duration) -> Self {
+        Self {
+            at: tokio::time::Instant::now() + bound,
+            bound,
+        }
+    }
+
+    /// The deadline the end bound from now: `AH_SESSION_END_GIT_TIMEOUT_MS`
+    /// when set, else [`DEFAULT_SESSION_END_GIT_BOUND`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::after(duration_ms_from_env(
+            "AH_SESSION_END_GIT_TIMEOUT_MS",
+            DEFAULT_SESSION_END_GIT_BOUND,
+        ))
+    }
+
+    /// The whole bound this deadline was set with.
+    #[must_use]
+    pub fn bound(&self) -> std::time::Duration {
+        self.bound
+    }
+
+    /// How long remains before the deadline (zero once it passed).
+    #[must_use]
+    pub fn remaining(&self) -> std::time::Duration {
+        self.at.saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    /// How long a step told to stop at the deadline is still waited for.
+    fn grace(&self) -> std::time::Duration {
+        self.bound.min(MAX_ABANDON_GRACE)
+    }
+
+    fn abandon(&self) -> Abandon {
+        Abandon::at(self.at.into_std())
+    }
 }
 
 /// Whether a session's stored launch baseline can be inspected.
@@ -555,17 +704,86 @@ fn index_matches(entry: &IndexEntry, metadata: &fs::Metadata, written: (i64, i64
 /// generation left behind would make every newer file look racy. When Git
 /// writes a split index it smudges a racy entry whose content changed, so an
 /// entry that came from the shared part is as safe as any other.
-fn index_written(index: &Path) -> Option<(i64, i64)> {
+/// What the user's index file looked like when a capture read it: when it was
+/// written (the bound [`index_matches`] holds entries to) and when its inode
+/// last changed. A capture compares two stamps to tell that the index was not
+/// rewritten while it listed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IndexStamp {
+    written: (i64, i64),
+    changed: (i64, i64),
+    ino: u64,
+    size: u64,
+}
+
+impl IndexStamp {
+    /// The index was last changed at least [`AGENT_START_MARGIN`] before
+    /// `agent_start`, so nothing the agent did is in it. The inode change
+    /// time is set by the kernel on every write, rename and `utimensat`, and
+    /// an unprivileged process cannot set it back, unlike the modification
+    /// time. The margin covers the kernel's coarse clock, which can stamp a
+    /// write slightly earlier than the moment the launch read.
+    fn predates(&self, agent_start: std::time::SystemTime) -> bool {
+        let (Ok(seconds), Ok(nanos)) =
+            (u64::try_from(self.changed.0), u32::try_from(self.changed.1))
+        else {
+            return false;
+        };
+        let changed = std::time::UNIX_EPOCH + std::time::Duration::new(seconds, nanos);
+        changed + AGENT_START_MARGIN <= agent_start
+    }
+}
+
+/// How long before the agent may start an index must have last changed for an
+/// after-launch capture to trust it ([`IndexStamp::predates`]).
+const AGENT_START_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn index_stamp(index: &Path) -> Option<IndexStamp> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let metadata = fs::metadata(index).ok()?;
-        Some((metadata.mtime(), metadata.mtime_nsec()))
+        Some(IndexStamp {
+            written: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            ino: metadata.ino(),
+            size: metadata.len(),
+        })
     }
     #[cfg(not(unix))]
     {
         let _ = index;
         None
+    }
+}
+
+/// When a launch stopped waiting for its baseline and let the agent start
+/// (`specs/CLI/session.md` § "Capture cost", "After launch"). Unset while the
+/// launch still waits: the agent cannot be running yet.
+#[derive(Debug, Default)]
+pub(crate) struct Launch(std::sync::OnceLock<std::time::SystemTime>);
+
+impl Launch {
+    /// The agent may start from now on. Marked before the agent is started,
+    /// so whatever the agent writes is later than this moment.
+    fn start(&self) {
+        let _ = self.0.set(std::time::SystemTime::now());
+    }
+
+    /// A launch whose agent may have started at `at`.
+    #[cfg(test)]
+    fn started_at(at: std::time::SystemTime) -> Self {
+        let launch = Self::default();
+        let _ = launch.0.set(at);
+        launch
+    }
+
+    fn started(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    fn agent_start(&self) -> Option<std::time::SystemTime> {
+        self.0.get().copied()
     }
 }
 
@@ -659,6 +877,10 @@ fn valid_lfs_pointer(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 thread_local! { static GIT_COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; static HASHED_FILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// The repositories whose end [`Inspection::capture_with`] took from the launch
+/// tree unchanged, by path; tests running at once each look for their own.
+#[cfg(test)]
+static UNCHANGED_ENDS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 /// How many progress reports the launch's reporter thread has logged, so a
 /// test can hold a capture open until one arrives.
 #[cfg(test)]
@@ -672,6 +894,102 @@ thread_local! {
     /// Runs right after the launch read the index listing, where a concurrent
     /// Git command could rewrite the index.
     static INDEX_LISTED: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test seam: how every repository capture in one workspace behaves, so a
+/// test can stand in for a producer that is slow, never completes, or dies.
+/// Keyed by the canonical workspace, so tests running at once do not see each
+/// other's holds; the captures run on worker threads, which a thread-local
+/// would not reach.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+enum CaptureHold {
+    /// Block until the test removes the hold, ignoring every request to stop:
+    /// a producer that never completes.
+    Forever,
+    /// Take this long per repository, or less once the capture is told to
+    /// stop.
+    Each(std::time::Duration),
+    /// Panic: the producer dies before it publishes anything.
+    Panic,
+    /// Capture at full speed, but take this long per repository in badge
+    /// attribution, or less once it is told to stop ([`held_attribution`]).
+    AttributeEach(std::time::Duration),
+}
+
+/// Each held workspace, its hold, and how many of its captures are inside
+/// the hold right now.
+#[cfg(test)]
+type HeldWorkspace = (
+    PathBuf,
+    CaptureHold,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+);
+
+#[cfg(test)]
+static CAPTURE_HOLDS: std::sync::Mutex<Vec<HeldWorkspace>> = std::sync::Mutex::new(Vec::new());
+
+/// Apply the workspace's [`CaptureHold`], if a test set one; `stop` says
+/// whether the capture has been told to stop.
+#[cfg(test)]
+fn held_capture(workspace: &Path, stop: &dyn Fn() -> bool) {
+    let find = || {
+        CAPTURE_HOLDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(held, _, _)| held == workspace)
+            .map(|(_, hold, inside)| (*hold, inside.clone()))
+    };
+    let hold = || find().map(|(hold, _)| hold);
+    let Some((first, inside)) = find() else {
+        return;
+    };
+    /// Counts this capture as inside the hold until it leaves, unwinding
+    /// included.
+    struct Inside(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for Inside {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    inside.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _inside = Inside(inside);
+    let tick = std::time::Duration::from_millis(10);
+    match first {
+        CaptureHold::AttributeEach(_) => {}
+        CaptureHold::Panic => panic!("test: the session's Git capture died"),
+        CaptureHold::Each(each) => {
+            let until = std::time::Instant::now() + each;
+            while std::time::Instant::now() < until && !stop() {
+                std::thread::sleep(tick);
+            }
+        }
+        CaptureHold::Forever => {
+            while hold().is_some() {
+                std::thread::sleep(tick);
+            }
+        }
+    }
+}
+
+/// Apply the workspace's [`CaptureHold::AttributeEach`], if a test set one,
+/// to one repository's badge attribution; `stop` says whether attribution
+/// has been told to stop.
+#[cfg(test)]
+fn held_attribution(workspace: &Path, stop: &dyn Fn() -> bool) {
+    let hold = CAPTURE_HOLDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(held, _, _)| held == workspace)
+        .map(|(_, hold, _)| *hold);
+    if let Some(CaptureHold::AttributeEach(each)) = hold {
+        let until = std::time::Instant::now() + each;
+        while std::time::Instant::now() < until && !stop() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }
 
 fn command(repo: &Path) -> Command {
@@ -779,6 +1097,27 @@ fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// [`git`] with `input` on its standard input, from a file so that a large
+/// input cannot deadlock against Git's output.
+fn git_with_input(repo: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    use std::io::{Seek, Write};
+    let mut stdin = tempfile::tempfile()?;
+    stdin.write_all(input)?;
+    stdin.rewind()?;
+    let output = git_output(
+        command(repo).args(args).stdin(std::process::Stdio::from(stdin)),
+        None,
+    )?;
+    ensure!(
+        output.status.success(),
+        "git {} in {}: {}",
+        args.join(" "),
+        repo.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output.stdout)
+}
+
 fn text(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&git(repo, args)?).into_owned())
 }
@@ -802,7 +1141,9 @@ fn repo_path(workspace: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn discover(workspace: &Path) -> Vec<PathBuf> {
+/// Every repository in `workspace`. `stop` ends the walk early (the caller
+/// was told to stop; what was found so far is returned).
+fn discover(workspace: &Path, stop: &(dyn Fn() -> bool + Sync)) -> Vec<PathBuf> {
     // The supplied mount is the session's own branch. Do not walk upward
     // from it and accidentally select a host workspace outside that branch.
     let mut paths = ah_core::workspace::enumerate_repos(workspace);
@@ -824,8 +1165,11 @@ fn discover(workspace: &Path) -> Vec<PathBuf> {
     // repositories spends minutes here when they are listed one by one.
     let mut known = paths.iter().cloned().collect::<std::collections::HashSet<_>>();
     let mut frontier = paths.clone();
-    while !frontier.is_empty() {
+    while !frontier.is_empty() && !stop() {
         let found = in_parallel(frontier.len(), |index| {
+            if stop() {
+                return Vec::new();
+            }
             nested_repositories(&frontier[index], workspace)
         });
         frontier = found.into_iter().flatten().filter(|path| known.insert(path.clone())).collect();
@@ -910,29 +1254,35 @@ fn in_parallel<R: Send>(count: usize, work: impl Fn(usize) -> R + Sync) -> Vec<R
 
 /// Capture before work starts; a launcher registering the same session again
 /// keeps the original baseline. A copied manifest from another branch does not.
-/// Production launches go through [`capture_launch`] with their own flag.
+/// Production launches go through [`capture_launch_until`] with their own flag.
 #[cfg(test)]
 fn capture_start(workspace: &Path, session_id: &str) -> Result<Inspection> {
-    capture_launch(
-        workspace,
-        session_id,
-        &std::sync::atomic::AtomicBool::new(false),
-    )
+    capture_launch(workspace, session_id, &Launch::default())
 }
 
 /// [`capture_start`], for a launch that may stop waiting for it: once
 /// `launched` is set the agent may be running, and every repository whose
 /// capture finishes from then on is marked [`Repository::after_launch`].
-fn capture_launch(
+/// Launches go through [`capture_launch_until`]; tests call this.
+#[cfg(test)]
+fn capture_launch(workspace: &Path, session_id: &str, launched: &Launch) -> Result<Inspection> {
+    capture_launch_until(workspace, session_id, launched, Abandon::default())
+}
+
+/// [`capture_launch`] that stops, failing with [`Abandoned`], once `abandon`
+/// is set: a partial launch baseline is never published.
+fn capture_launch_until(
     workspace: &Path,
     session_id: &str,
-    launched: &std::sync::atomic::AtomicBool,
+    launched: &Launch,
+    abandon: Abandon,
 ) -> Result<Inspection> {
     let workspace = dunce::canonicalize(workspace)?;
     // Commits made before this moment are never the session's.
     let started_at = ah_badge_attribution::unix_now();
     let started = std::time::Instant::now();
-    let paths = discover(&workspace);
+    let paths = discover(&workspace, &|| abandon.is_set());
+    abandon.check()?;
     // Discovery lists every repository's untracked files; on a workspace of
     // hundreds of repositories it was the launch's longest silent phase.
     tracing::info!(
@@ -943,10 +1293,11 @@ fn capture_launch(
         "found the session's Git repositories"
     );
     let found = in_parallel(paths.len(), |index| -> Result<Option<Repository>> {
+        abandon.check()?;
         let path = &paths[index];
         // Read after the agent may have started, the launch HEAD and ref tips
         // can already hold the agent's commits.
-        let after_launch = launched.load(std::sync::atomic::Ordering::SeqCst);
+        let after_launch = launched.started();
         let relative = path.strip_prefix(&workspace)?.to_path_buf();
         if repo_path(&workspace, &relative).is_err() {
             return Ok(None);
@@ -997,6 +1348,7 @@ fn capture_launch(
         started_at,
         pending_owner: None,
         baseline_error: None,
+        abandon,
     };
     capture_baseline(inspection, BASELINE_PROGRESS_INTERVAL, launched)
 }
@@ -1011,7 +1363,7 @@ fn capture_launch(
 fn capture_baseline(
     mut inspection: Inspection,
     interval: std::time::Duration,
-    launched: &std::sync::atomic::AtomicBool,
+    launched: &Launch,
 ) -> Result<Inspection> {
     let total = inspection.repositories.len();
     let started = std::time::Instant::now();
@@ -1079,10 +1431,11 @@ fn capture_baseline(
                     .fetch_max(progress.running.len(), std::sync::atomic::Ordering::SeqCst);
             }
             // Once the agent may be running, the user's index is
-            // agent-writable and is not trusted for this repository either.
-            let trust_index = !launched.load(std::sync::atomic::Ordering::SeqCst);
-            let result = shared.capture_with(index, trust_index);
-            let after_launch = launched.load(std::sync::atomic::Ordering::SeqCst);
+            // agent-writable: it is trusted only if it predates the agent.
+            let agent_start = launched.agent_start();
+            let result =
+                shared.abandon.check().and_then(|()| shared.capture_with(index, agent_start));
+            let after_launch = launched.started();
             let mut progress = lock();
             progress.running.remove(&index);
             progress.captured += 1;
@@ -1109,6 +1462,17 @@ fn capture_baseline(
         drop(stop);
         captured
     });
+    // A repository dropped because the capture was abandoned is not one that
+    // cannot be captured: the baseline is incomplete, and is never published.
+    if inspection.abandon.is_set() {
+        tracing::warn!(
+            session_id = %inspection.session_id,
+            repositories = total,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "abandoned the session's Git baseline: the session's end stopped waiting for it"
+        );
+        return Err(Abandoned.into());
+    }
     let valid = captured.into_iter().flatten().collect::<Vec<_>>();
     let after_launch = valid.iter().filter(|repository| repository.after_launch).count();
     let (hashed, reused) = {
@@ -1127,6 +1491,9 @@ fn capture_baseline(
     inspection.repositories = valid;
     Ok(inspection)
 }
+
+/// How many of the slowest repositories the end names in its log.
+const SLOWEST_REPORTED: usize = 5;
 
 /// How often a running launch capture reports its progress.
 const BASELINE_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1176,80 +1543,165 @@ impl Inspection {
         }
     }
 
+    /// Capture the end of every repository that has none yet, adding the
+    /// repositories that appeared since the baseline. Repositories are
+    /// captured [`in_parallel`], as the launch baseline is ("Capture cost"):
+    /// one slow repository holds one worker, not the whole end. Once
+    /// [`Self::abandon`] is set, every repository not captured by then carries
+    /// an [`Abandoned`] capture error instead (SESSEND-AREQ1): the end records
+    /// what it captured, and says what it did not.
     fn refresh(&mut self) -> Result<()> {
-        for path in discover(&self.workspace) {
+        let discovered = discover(&self.workspace, &|| self.abandon.is_set());
+        let mut joined = Vec::new();
+        for path in discovered {
             let relative = path.strip_prefix(&self.workspace)?.to_path_buf();
             if !self.repositories.iter().any(|r| r.path == relative) {
-                let Ok(empty) = text(&path, &["mktree"]) else {
-                    continue;
-                };
-                self.repositories.push(Repository {
-                    path: relative,
-                    head: None,
-                    start: empty.trim().to_owned(),
-                    end: None,
-                    capture_error: None,
-                    stat: None,
-                    end_head: None,
-                    start_tips: Vec::new(),
-                    at_launch: false,
-                    after_launch: false,
-                });
+                joined.push((path, relative));
             }
         }
-        for index in 0..self.repositories.len() {
-            if self.repositories[index].end.is_some() {
+        // A repository that joined during the session starts from the empty
+        // tree, which `mktree` writes from no input.
+        let empties = in_parallel(joined.len(), |index| {
+            text(&joined[index].0, &["mktree"]).ok()
+        });
+        for ((_, relative), empty) in joined.into_iter().zip(empties) {
+            let Some(empty) = empty else {
                 continue;
-            }
-            match self.capture(index) {
+            };
+            self.repositories.push(Repository {
+                path: relative,
+                head: None,
+                start: empty.trim().to_owned(),
+                end: None,
+                capture_error: None,
+                stat: None,
+                end_head: None,
+                start_tips: Vec::new(),
+                at_launch: false,
+                after_launch: false,
+            });
+        }
+        let pending = (0..self.repositories.len())
+            .filter(|index| self.repositories[*index].end.is_none())
+            .collect::<Vec<_>>();
+        let this = &*self;
+        let captured = in_parallel(pending.len(), |at| {
+            let index = pending[at];
+            let started = std::time::Instant::now();
+            let captured = this.abandon.check().and_then(|()| this.capture(index));
+            let end_head = captured.is_ok().then(|| {
+                repo_path(&this.workspace, &this.repositories[index].path)
+                    .ok()
+                    .and_then(|repo| ah_badge_attribution::git::head(&repo))
+            });
+            (captured, end_head.flatten(), started.elapsed())
+        });
+        let mut slowest = Vec::new();
+        for (index, (captured, end_head, took)) in pending.into_iter().zip(captured) {
+            let repository = &mut self.repositories[index];
+            match captured {
                 Ok(captured) => {
-                    self.repositories[index].end = Some(captured.tree);
-                    self.repositories[index].capture_error = None;
-                    self.repositories[index].end_head =
-                        repo_path(&self.workspace, &self.repositories[index].path)
-                            .ok()
-                            .and_then(|repo| ah_badge_attribution::git::head(&repo));
+                    repository.end = Some(captured.tree);
+                    repository.capture_error = None;
+                    repository.end_head = end_head;
+                    slowest.push((took, repository.path.clone()));
+                }
+                Err(error) if is_abandoned(&error) => {
+                    repository.capture_error = Some(format!("{Abandoned}"));
                 }
                 Err(error) => {
-                    self.repositories[index].capture_error = Some(format!("{error:#}"));
+                    repository.capture_error = Some(format!("{error:#}"));
                 }
             }
+        }
+        // Which repositories cost the end its time, for an operator tuning a
+        // workspace (or the end bound) to fit.
+        slowest.sort_by(|a, b| b.0.cmp(&a.0));
+        slowest.truncate(SLOWEST_REPORTED);
+        if !slowest.is_empty() {
+            tracing::info!(
+                session_id = %self.session_id,
+                slowest = %slowest
+                    .iter()
+                    .map(|(took, path)| format!("{} ({} ms)", path.display(), took.as_millis()))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                "the slowest repositories of the session's final Git state"
+            );
         }
         Ok(())
     }
 
+    /// The repositories whose ends [`Self::refresh`] abandoned, by path.
+    pub(crate) fn abandoned_paths(&self) -> Vec<PathBuf> {
+        let abandoned = Abandoned.to_string();
+        self.repositories
+            .iter()
+            .filter(|repository| {
+                repository.end.is_none()
+                    && repository.capture_error.as_deref() == Some(abandoned.as_str())
+            })
+            .map(|repository| repository.path.clone())
+            .collect()
+    }
+
+    /// Pin every captured endpoint with a private ref: one `update-ref
+    /// --stdin` per repository, the repositories [`in_parallel`]. Stops with
+    /// [`Abandoned`] once [`Self::abandon`] is set: the repositories left
+    /// unpinned then read as unavailable, never as an empty diff.
     fn pin(&self) -> Result<()> {
-        for repository in &self.repositories {
+        let key = ah_local_db::session_git_state::ref_key(&self.workspace, &self.session_id);
+        let pinned = in_parallel(self.repositories.len(), |index| -> Result<bool> {
+            let repository = &self.repositories[index];
             if repository.capture_error.is_some() {
-                continue;
+                return Ok(false);
             }
+            self.abandon.check()?;
             let repo = repo_path(&self.workspace, &repository.path)?;
             // The fingerprint blob is pinned like the trees, so garbage
             // collection keeps it for as long as the session's record.
+            let mut updates = String::new();
             for (endpoint, oid) in [
                 ("start", Some(&repository.start)),
                 ("end", repository.end.as_ref()),
                 ("stat", repository.stat.as_ref()),
             ] {
                 if let Some(oid) = oid {
-                    git(
-                        &repo,
-                        &[
-                            "update-ref",
-                            &format!(
-                                "refs/ah/session-git/{}/{endpoint}",
-                                ah_local_db::session_git_state::ref_key(
-                                    &self.workspace,
-                                    &self.session_id
-                                )
-                            ),
-                            oid,
-                        ],
-                    )?;
+                    updates.push_str(&format!(
+                        "update refs/ah/session-git/{key}/{endpoint} {oid}\n"
+                    ));
+                }
+            }
+            git_with_input(&repo, &["update-ref", "--stdin"], updates.as_bytes())?;
+            Ok(true)
+        });
+        let mut failure = None;
+        let mut done = 0;
+        for result in pinned {
+            match result {
+                Ok(pinned) => done += usize::from(pinned),
+                Err(error) => {
+                    // An abandoned pin says so; any other failure wins over it.
+                    if failure.as_ref().is_none_or(is_abandoned) {
+                        failure = Some(error);
+                    }
                 }
             }
         }
-        Ok(())
+        match failure {
+            None => Ok(()),
+            Some(error) => {
+                if is_abandoned(&error) {
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        pinned = done,
+                        repositories = self.repositories.len(),
+                        "stopped pinning the session's Git objects at the session's end bound"
+                    );
+                }
+                Err(error)
+            }
+        }
     }
 
     fn verify_refs(&self) -> Result<()> {
@@ -1319,18 +1771,31 @@ impl Inspection {
     /// are: this process's recent captures, the fingerprints recorded with the
     /// launch baseline, or, at launch only, the user's index stat data.
     fn capture(&self, index: usize) -> Result<Captured> {
-        self.capture_with(index, true)
+        self.capture_with(index, None)
     }
 
-    /// [`Self::capture`]; `trust_index` false keeps even a launch capture from
-    /// taking blobs from the user's index (the agent may already be writing
-    /// it), so it re-reads every file.
-    fn capture_with(&self, index: usize, trust_index: bool) -> Result<Captured> {
+    /// [`Self::capture`] for a launch whose agent may have started at
+    /// `agent_start`. The user's index is then agent-writable, so a launch
+    /// capture takes blobs from it only when the index file last changed
+    /// before the agent could start, and did not change while it was listed
+    /// ([`IndexStamp::predates`]); otherwise it re-reads every file. Before
+    /// AH-IDLE-CPU every after-launch capture re-read every file, which on a
+    /// workspace of hundreds of repositories (where discovery alone outlasts
+    /// the launch wait) re-hashed all 349 k files and kept the wrapper busy
+    /// for minutes after the agent's first reply.
+    fn capture_with(
+        &self,
+        index: usize,
+        agent_start: Option<std::time::SystemTime>,
+    ) -> Result<Captured> {
         use std::io::{Read, Seek, Write};
         use std::process::Stdio;
 
         let repository = &self.repositories[index];
         let repo = repo_path(&self.workspace, &repository.path)?;
+        #[cfg(test)]
+        held_capture(&self.workspace, &|| self.abandon.is_set());
+        self.abandon.check()?;
         // Only the launch capture may start from the user's index, because the
         // agent has not run yet. Every later capture treats the index as
         // agent-written and relies on host-owned fingerprints alone.
@@ -1340,16 +1805,25 @@ impl Inspection {
             caches.retain(|_, (time, _)| time.elapsed() < std::time::Duration::from_secs(60));
             caches.remove(&repo).map(|(_, entries)| entries)
         };
+        // How many launch fingerprints the reuse table holds, when it holds
+        // exactly the launch's (the unchanged end below).
+        let mut launch_fingerprints = None;
         let mut cached = match (recent, &repository.stat) {
             (Some(entries), _) => entries,
-            (None, Some(stat)) => load_fingerprints(&repo, stat).unwrap_or_else(|error| {
-                tracing::warn!(
-                    error = %format!("{error:#}"),
-                    path = ?repository.path,
-                    "launch fingerprints unavailable; re-reading every file"
-                );
-                StatCache::new()
-            }),
+            (None, Some(stat)) => match load_fingerprints(&repo, stat) {
+                Ok(fingerprints) => {
+                    launch_fingerprints = Some(fingerprints.len());
+                    fingerprints
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        path = ?repository.path,
+                        "launch fingerprints unavailable; re-reading every file"
+                    );
+                    StatCache::new()
+                }
+            },
             (None, None) => StatCache::new(),
         };
         let mut next_cache = StatCache::new();
@@ -1415,8 +1889,9 @@ impl Inspection {
         // concurrent `git status` refresh) is never older than this stamp,
         // while a later stamp could trust an entry the listed version had
         // not yet smudged.
-        let written = if launch && trust_index && index_exists {
-            index_written(&real_index)
+        let stamp = if launch && index_exists {
+            index_stamp(&real_index)
+                .filter(|stamp| agent_start.is_none_or(|start| stamp.predates(start)))
         } else {
             None
         };
@@ -1429,6 +1904,12 @@ impl Inspection {
         if let Some(hook) = INDEX_LISTED.with(std::cell::Cell::get) {
             hook(&real_index);
         }
+        // Once the agent may be running it can rewrite the index while it is
+        // listed: the listing is trusted only if the index is still the one
+        // stamped before it.
+        let written = stamp
+            .filter(|stamp| agent_start.is_none() || index_stamp(&real_index) == Some(*stamp))
+            .map(|stamp| stamp.written);
         let (index_modes, index_entries) = if index_exists {
             parse_index_listing(&listing)
         } else {
@@ -1443,12 +1924,15 @@ impl Inspection {
         };
         let trust_file_mode = text(&repo, &["config", "--bool", "core.filemode"])
             .map_or(true, |value| value.trim() != "false");
+        let mut start_entries = None;
         if !repository.start.is_empty() {
             let tracked = text(
                 &repo,
                 &["ls-tree", "-r", "--name-only", "-z", &repository.start],
             )?;
+            let before = paths.len();
             paths.extend(tracked.split('\0').filter(|p| !p.is_empty()).map(str::to_owned));
+            start_entries = Some(paths.len() - before);
         }
         paths.sort();
         paths.dedup();
@@ -1556,6 +2040,8 @@ impl Inspection {
         let mut pending = Vec::new();
         let mut hash_paths = String::new();
         for path in paths {
+            // Checked per file: one large repository can take minutes.
+            self.abandon.check()?;
             let relative = repository.path.join(&path);
             if relative.ancestors().any(|ancestor| {
                 ancestor.file_name().is_some_and(|name| name == "session-git")
@@ -1678,6 +2164,7 @@ impl Inspection {
             });
             pending.push((mode.to_owned(), path, signature));
         }
+        self.abandon.check()?;
         let hashes = if pending.is_empty() {
             String::new()
         } else {
@@ -1703,8 +2190,30 @@ impl Inspection {
         }
         #[cfg(test)]
         HASHED_FILES.with(|count| count.set(pending.len()));
-        run(&["update-index", "-z", "--index-info"], &entries)?;
-        let tree = run(&["write-tree"], &[])?.trim().to_owned();
+        // An end in which every file is one the launch fingerprinted, unchanged,
+        // and every file of the launch tree is still there, is the launch tree:
+        // the fingerprints hold exactly the entries the launch wrote it from
+        // (each with its mode and blob), and nothing else was found. Most
+        // repositories of a large workspace end like this, and writing their
+        // index and tree again is most of what their end costs.
+        let unchanged = !launch
+            && pending.is_empty()
+            && launch_fingerprints.is_some_and(|fingerprinted| {
+                reused == fingerprinted && start_entries == Some(fingerprinted)
+            });
+        #[cfg(test)]
+        if unchanged {
+            UNCHANGED_ENDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(repo.clone());
+        }
+        let tree = if unchanged {
+            repository.start.clone()
+        } else {
+            run(&["update-index", "-z", "--index-info"], &entries)?;
+            run(&["write-tree"], &[])?.trim().to_owned()
+        };
         // The launch fingerprints outlive this process, so a later capture,
         // in whichever process records the end, re-reads only what changed.
         let stat = if launch && !next_cache.is_empty() {
@@ -1977,14 +2486,16 @@ impl Inspection {
     pub(crate) fn badge_attribution(&self) -> Vec<ah_rest_api_contract::SessionEvent> {
         let timestamp = ah_badge_attribution::unix_now();
         let started_at = i64::try_from(self.started_at).ok().filter(|at| *at > 0);
-        let mut events = Vec::new();
-        for repository in &self.repositories {
-            if repository.capture_error.is_some() {
-                continue;
+        // Repositories are attributed [`in_parallel`]; their events keep the
+        // repositories' order.
+        let attributed = in_parallel(self.repositories.len(), |index| {
+            let repository = &self.repositories[index];
+            if repository.capture_error.is_some() || self.abandon.is_set() {
+                return None;
             }
-            let Ok(repo) = repo_path(&self.workspace, &repository.path) else {
-                continue;
-            };
+            let repo = repo_path(&self.workspace, &repository.path).ok()?;
+            #[cfg(test)]
+            held_attribution(&self.workspace, &|| self.abandon.is_set());
             let baseline = repository.at_launch.then(|| ah_badge_attribution::RangeBaseline {
                 start_head: repository.head.as_deref(),
                 start_tips: &repository.start_tips,
@@ -1999,15 +2510,26 @@ impl Inspection {
                 repository.end.as_deref(),
                 timestamp,
             ) {
-                Ok(repository_events) => events.extend(repository_events),
-                Err(error) => tracing::warn!(
-                    %error,
-                    path = ?repository.path,
-                    "session repository badge attribution unavailable"
-                ),
+                Ok(repository_events) => Some(repository_events),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = ?repository.path,
+                        "session repository badge attribution unavailable"
+                    );
+                    None
+                }
             }
+        });
+        if self.abandon.is_set() {
+            tracing::warn!(
+                session_id = %self.session_id,
+                attributed = attributed.iter().filter(|events| events.is_some()).count(),
+                repositories = self.repositories.len(),
+                "stopped attributing the session's commits at the session's end bound"
+            );
         }
-        events
+        attributed.into_iter().flatten().flatten().collect()
     }
 
     /// The merges a finalized inspection's checkout shows
@@ -2031,6 +2553,13 @@ impl Inspection {
         let mut events = Vec::new();
         for repository in &self.repositories {
             if pending.is_empty() {
+                break;
+            }
+            if self.abandon.is_set() {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    "stopped looking for the session's merges at the session's end bound"
+                );
                 break;
             }
             if repository.capture_error.is_some() {
@@ -2118,8 +2647,9 @@ pub async fn record_start(
         store,
         workspace.to_path_buf(),
         session_id.to_owned(),
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::sync::Arc::new(Launch::default()),
         None,
+        Abandon::default(),
     )
     .await
 }
@@ -2149,14 +2679,17 @@ async fn publish_start(
     store: &(impl ah_local_db::session_git_state::Store + ?Sized),
     workspace: PathBuf,
     session_id: String,
-    launched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    launched: std::sync::Arc<Launch>,
     expected: Option<String>,
+    abandon: Abandon,
 ) -> Result<()> {
     let id = session_id.clone();
+    let capturing = abandon.clone();
     let published = async {
-        let inspection =
-            tokio::task::spawn_blocking(move || capture_launch(&workspace, &id, &launched))
-                .await??;
+        let inspection = tokio::task::spawn_blocking(move || {
+            capture_launch_until(&workspace, &id, &launched, capturing)
+        })
+        .await??;
         let value = serde_json::to_string(&inspection)?;
         let won = store.inspection_cas(&session_id, expected.as_deref(), &value).await?;
         // Without a marker another launcher may simply have published first;
@@ -2170,8 +2703,10 @@ async fn publish_start(
     .await;
     if let Err(error) = published {
         // Whatever failed after the marker was published, readers are told
-        // instead of waiting on a marker whose owner is still alive.
-        if let Some(marker) = expected.as_deref() {
+        // instead of waiting on a marker whose owner is still alive. An
+        // abandoned capture is recorded by whoever abandoned it
+        // ([`PendingBaseline::finish_by`]), which knows after how long.
+        if let Some(marker) = expected.as_deref().filter(|_| !is_abandoned(&error)) {
             if let Err(marking) = mark_baseline_failed(store, &session_id, marker, &error).await {
                 tracing::warn!(
                     session_id,
@@ -2181,9 +2716,10 @@ async fn publish_start(
         }
         return Err(error);
     }
-    if let Some(winner) = load(store, &session_id).await? {
+    if let Some(mut winner) = load(store, &session_id).await? {
         let started = std::time::Instant::now();
         let repositories = winner.repositories.len();
+        winner.abandon = abandon;
         tokio::task::spawn_blocking(move || winner.pin()).await??;
         // One private ref per repository: minutes on a workspace of hundreds.
         tracing::info!(
@@ -2218,20 +2754,7 @@ async fn mark_baseline_failed(
 /// [`DEFAULT_LAUNCH_BASELINE_WAIT`] (`specs/CLI/session.md` § "Capture cost").
 #[must_use]
 pub fn launch_baseline_wait() -> std::time::Duration {
-    let Ok(value) = std::env::var("AH_LAUNCH_BASELINE_WAIT_MS") else {
-        return DEFAULT_LAUNCH_BASELINE_WAIT;
-    };
-    value.trim().parse::<u64>().map_or_else(
-        |_| {
-            tracing::warn!(
-                value,
-                default_ms = DEFAULT_LAUNCH_BASELINE_WAIT.as_millis() as u64,
-                "AH_LAUNCH_BASELINE_WAIT_MS is not a number of milliseconds; using the default"
-            );
-            DEFAULT_LAUNCH_BASELINE_WAIT
-        },
-        std::time::Duration::from_millis,
-    )
+    duration_ms_from_env("AH_LAUNCH_BASELINE_WAIT_MS", DEFAULT_LAUNCH_BASELINE_WAIT)
 }
 
 /// The launch wait when `AH_LAUNCH_BASELINE_WAIT_MS` is not set. A workspace
@@ -2242,15 +2765,95 @@ pub const DEFAULT_LAUNCH_BASELINE_WAIT: std::time::Duration = std::time::Duratio
 /// A launch baseline the launcher stopped waiting for: the capture goes on in
 /// the background. The session's end must [`finish`](Self::finish) it before
 /// it captures the end, or the end finds no baseline to finalize.
-#[derive(Debug)]
 pub struct PendingBaseline {
     task: tokio::task::JoinHandle<Result<()>>,
+    /// Tells the capture to stop when the session's end gives up on it.
+    abandon: Abandon,
+    /// Where the pending `marker` was published, so an abandoned capture can
+    /// be recorded as failed in its place.
+    store: std::sync::Arc<dyn ah_local_db::session_git_state::Store>,
+    session_id: String,
+    marker: String,
+}
+
+impl std::fmt::Debug for PendingBaseline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingBaseline")
+            .field("session_id", &self.session_id)
+            .field("finished", &self.task.is_finished())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PendingBaseline {
-    /// Wait for the capture to be published (or to fail).
+    /// [`Self::finish_by`] the end bound from now ([`EndDeadline::from_env`]).
     pub async fn finish(self) -> Result<()> {
-        self.task.await?
+        self.finish_by(EndDeadline::from_env()).await
+    }
+
+    /// Wait for the capture to be published (or to fail), until `end`
+    /// (SESSEND-AREQ1). A capture that fails or dies, panics included, ends
+    /// the wait at once with its failure. At the deadline the capture is told
+    /// to stop and is waited for at most the deadline's grace; one that has
+    /// not stopped by then is left to stop on its own, its publication
+    /// cancelled. Either way the baseline is then recorded as failed, saying
+    /// after how long it was abandoned, and this returns an [`Abandoned`]
+    /// error. A capture that completes within the grace is kept.
+    pub async fn finish_by(mut self, end: EndDeadline) -> Result<()> {
+        let started = tokio::time::Instant::now();
+        if let Ok(joined) = tokio::time::timeout_at(end.at, &mut self.task).await {
+            return joined?;
+        }
+        self.abandon.set();
+        tracing::warn!(
+            bound_ms = end.bound().as_millis() as u64,
+            grace_ms = end.grace().as_millis() as u64,
+            "the session's end stopped waiting for its Git launch baseline; abandoning the capture"
+        );
+        match tokio::time::timeout(end.grace(), &mut self.task).await {
+            // It finished as it was told to stop: the baseline is complete.
+            Ok(Ok(Ok(()))) => return Ok(()),
+            Ok(Ok(Err(error))) if !is_abandoned(&error) => return Err(error),
+            Ok(Ok(Err(_)) | Err(_)) => {}
+            Err(_) => {
+                // The capture runs on the blocking pool, which an abort does
+                // not reach: it stops at its next check, within one Git
+                // command. Only its publication is cancelled here.
+                self.task.abort();
+                tracing::warn!(
+                    grace_ms = end.grace().as_millis() as u64,
+                    "the session's Git launch baseline did not stop within its grace; \
+                     leaving it behind"
+                );
+            }
+        }
+        let error = anyhow::Error::from(Abandoned).context(format!(
+            "the session's end abandoned its Git launch baseline after {} ms (end bound {} ms)",
+            started.elapsed().as_millis(),
+            end.bound().as_millis()
+        ));
+        // Replaces only this launch's own marker: a baseline published
+        // meanwhile is kept. The capture no longer publishes (it stopped or
+        // was cancelled), so nothing replaces this afterwards. A store that
+        // does not answer within the grace leaves the marker, which reads as
+        // interrupted once this process exits.
+        match tokio::time::timeout(
+            end.grace(),
+            mark_baseline_failed(&*self.store, &self.session_id, &self.marker, &error),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(marking)) => tracing::warn!(
+                session_id = %self.session_id,
+                "could not record that the session's Git baseline was abandoned: {marking:#}"
+            ),
+            Err(_) => tracing::warn!(
+                session_id = %self.session_id,
+                "the session store did not record the abandoned Git baseline within the grace"
+            ),
+        }
+        Err(error)
     }
 }
 
@@ -2286,18 +2889,33 @@ where
         started_at: ah_badge_attribution::unix_now(),
         pending_owner: Some(std::process::id()),
         baseline_error: None,
+        abandon: Abandon::default(),
     })?;
     if !store.inspection_cas(session_id, None, &marker).await? {
         return Ok(None); // Another process records this session's baseline.
     }
-    let launched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let store: std::sync::Arc<dyn ah_local_db::session_git_state::Store> =
+        std::sync::Arc::new(store);
+    let launched = std::sync::Arc::new(Launch::default());
+    let abandon = Abandon::default();
     let mut task = tokio::spawn(
         {
             let launched = launched.clone();
             let workspace = workspace.to_path_buf();
             let session_id = session_id.to_owned();
+            let abandon = abandon.clone();
+            let store = store.clone();
+            let marker = marker.clone();
             async move {
-                publish_start(&store, workspace, session_id, launched, Some(marker)).await
+                publish_start(
+                    &*store,
+                    workspace,
+                    session_id,
+                    launched,
+                    Some(marker),
+                    abandon,
+                )
+                .await
             }
         }
         .in_current_span(),
@@ -2307,14 +2925,20 @@ where
         Err(_) => {
             // Set before the agent can start, so a repository finished after
             // this point is never taken for one captured before the agent ran.
-            launched.store(true, std::sync::atomic::Ordering::SeqCst);
+            launched.start();
             tracing::info!(
                 session_id,
                 wait_ms = wait.as_millis() as u64,
                 "the agent starts while the session's Git baseline is still being captured or \
                  pinned; repositories captured from now on are recorded as captured after launch"
             );
-            Ok(Some(PendingBaseline { task }))
+            Ok(Some(PendingBaseline {
+                task,
+                abandon,
+                store,
+                session_id: session_id.to_owned(),
+                marker,
+            }))
         }
     }
 }
@@ -2331,20 +2955,110 @@ pub async fn record_end(
     workspace: &Path,
     session_id: &str,
 ) -> Result<Vec<ah_rest_api_contract::SessionEvent>> {
-    let Some(winner) = finalize_end(store, workspace, session_id).await? else {
-        return Ok(Vec::new());
+    Ok(
+        record_end_by(store, workspace, session_id, EndDeadline::from_env())
+            .await?
+            .events,
+    )
+}
+
+/// What [`record_end_by`] recorded.
+#[derive(Debug, Default)]
+pub struct RecordedEnd {
+    /// The session's badge attribution events ([`record_end`]).
+    pub events: Vec<ah_rest_api_contract::SessionEvent>,
+    /// Repositories whose end was not captured because the end bound ran out
+    /// (SESSEND-AREQ1); they carry an [`Abandoned`] capture error.
+    pub abandoned: usize,
+    /// The first few of those repositories, by path in the workspace.
+    pub abandoned_paths: Vec<PathBuf>,
+    /// Whether badge attribution was abandoned at the end bound. The end is
+    /// recorded either way; `events` then holds none.
+    pub attribution_abandoned: bool,
+}
+
+/// [`record_end`], bounded by `end` (SESSEND-AREQ1): capture, pinning and
+/// attribution stop at the deadline, recording what was captured by then,
+/// and the whole call returns within the deadline's grace after it. When
+/// capture and pinning ran out even of that, it fails with [`Abandoned`].
+/// Attribution that runs out does not: the end is recorded, without the
+/// session's attribution ([`RecordedEnd::attribution_abandoned`]).
+pub async fn record_end_by(
+    store: &(impl ah_local_db::session_git_state::Store + ?Sized),
+    workspace: &Path,
+    session_id: &str,
+    end: EndDeadline,
+) -> Result<RecordedEnd> {
+    let abandon = end.abandon();
+    let (winner, abandoned, abandoned_paths) = within_end(end, &abandon, session_id, async {
+        finalize_end(store, workspace, session_id, &abandon).await
+    })
+    .await?;
+    let mut recorded = RecordedEnd {
+        events: Vec::new(),
+        abandoned,
+        abandoned_paths,
+        attribution_abandoned: false,
     };
-    Ok(tokio::task::spawn_blocking(move || winner.badge_attribution()).await?)
+    let Some(winner) = winner else {
+        return Ok(recorded);
+    };
+    let attribution = tokio::task::spawn_blocking(move || winner.badge_attribution());
+    match tokio::time::timeout_at(end.at + end.grace(), attribution).await {
+        Ok(events) => recorded.events = events?,
+        Err(_) => {
+            // The blocking attribution stops at its next repository.
+            abandon.set();
+            tracing::warn!(
+                session_id,
+                bound_ms = end.bound().as_millis() as u64,
+                "stopped attributing the session's commits at the session's end bound; its Git \
+                 end is recorded"
+            );
+            recorded.attribution_abandoned = true;
+        }
+    }
+    Ok(recorded)
+}
+
+/// Run `recording`, a session's end Git finalization whose blocking work
+/// stops at `abandon`, for at most `end`'s deadline plus its grace
+/// (SESSEND-AREQ1). When that runs out, `abandon` is set and an [`Abandoned`]
+/// error is returned: the blocking work stops at its next check, and nothing
+/// waits for it any longer.
+async fn within_end<T>(
+    end: EndDeadline,
+    abandon: &Abandon,
+    session_id: &str,
+    recording: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout_at(end.at + end.grace(), recording).await {
+        Ok(recorded) => recorded,
+        Err(_) => {
+            abandon.set();
+            tracing::warn!(
+                session_id,
+                bound_ms = end.bound().as_millis() as u64,
+                "stopped waiting to record the session's Git end at the session's end bound"
+            );
+            Err(anyhow::Error::from(Abandoned).context(format!(
+                "the session's Git end was not recorded within the end bound ({} ms)",
+                end.bound().as_millis()
+            )))
+        }
+    }
 }
 
 /// Record the session's end ([`record_end`]'s capture and publication) and
 /// return the finalized inspection when this call is the one that finalized
-/// it, `None` otherwise; the published end is pinned either way.
+/// it, `None` otherwise; the published end is pinned either way. Also returns
+/// how many repositories' ends were abandoned at `abandon`.
 async fn finalize_end(
     store: &(impl ah_local_db::session_git_state::Store + ?Sized),
     workspace: &Path,
     session_id: &str,
-) -> Result<Option<Inspection>> {
+    abandon: &Abandon,
+) -> Result<(Option<Inspection>, usize, Vec<PathBuf>)> {
     let cleanup_workspace = workspace.to_path_buf();
     let cleanup_id = session_id.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -2353,12 +3067,13 @@ async fn finalize_end(
     .await??;
 
     let Some(expected) = store.inspection_load(session_id).await? else {
-        return Ok(None);
+        return Ok((None, 0, Vec::new()));
     };
     let mut inspection: Inspection = serde_json::from_str(&expected)?;
     if inspection.finalized {
-        return Ok(None);
+        return Ok((None, 0, Vec::new()));
     }
+    inspection.abandon = abandon.clone();
     match inspection.status() {
         BaselineStatus::Ready => {}
         BaselineStatus::Capturing => anyhow::bail!(
@@ -2387,6 +3102,37 @@ async fn finalize_end(
         Ok(inspection)
     })
     .await??;
+    let mut abandoned_paths = inspection.abandoned_paths();
+    let abandoned = abandoned_paths.len();
+    abandoned_paths.truncate(ABANDONED_NAMED);
+    let captured = inspection.repositories.iter().filter(|r| r.end.is_some()).count();
+    if abandoned > 0 && captured == 0 {
+        // Nothing to record: leave the end unfinalized, so a later end (the
+        // daemon's) can still capture all of it.
+        tracing::warn!(
+            session_id,
+            abandoned,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "the session's end bound ran out before any repository's final Git state was \
+             captured; its end is not recorded"
+        );
+        return Ok((None, abandoned, abandoned_paths));
+    }
+    if abandoned > 0 {
+        tracing::warn!(
+            session_id,
+            abandoned,
+            first_abandoned = %abandoned_paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            repositories = inspection.repositories.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "the session's end bound ran out: recorded the final Git state of the repositories \
+             captured by then and marked the rest abandoned"
+        );
+    }
     tracing::info!(
         session_id,
         elapsed_ms = started.elapsed().as_millis() as u64,
@@ -2399,15 +3145,23 @@ async fn finalize_end(
             &serde_json::to_string(&inspection)?,
         )
         .await?;
-    let Some(winner) = load(store, session_id).await? else {
-        return Ok(None);
+    let Some(mut winner) = load(store, session_id).await? else {
+        return Ok((None, abandoned, abandoned_paths));
     };
-    tokio::task::spawn_blocking(move || -> Result<Option<Inspection>> {
+    // Pinning and attribution run past the capture's deadline, within the
+    // grace: a finalized end whose objects are not pinned could lose them.
+    winner.abandon = abandon.without_deadline();
+    let winner = tokio::task::spawn_blocking(move || -> Result<Option<Inspection>> {
         winner.pin()?;
         Ok((won && winner.finalized).then_some(winner))
     })
-    .await?
+    .await??;
+    Ok((winner, abandoned, abandoned_paths))
 }
+
+/// How many of the repositories whose end was abandoned [`RecordedEnd`]
+/// names; the log and the operator message say how many there were in all.
+const ABANDONED_NAMED: usize = 5;
 
 /// The session owner's requests that no session has seen merged yet, as
 /// merge candidates for the finalizing session's checkout
@@ -2436,20 +3190,100 @@ where
             return Vec::new();
         }
     };
+    open_requests_of(&sessions)
+        .into_iter()
+        .map(|(candidate, _)| candidate)
+        .collect()
+}
+
+/// The open requests of a badge owner, folded from the stored request
+/// events of their sessions (`sessions`, by session id) as the ledger folds
+/// them ([`ah_analytics::open_pull_requests`]), as merge candidates, each
+/// with the time a session first opened it (Unix seconds). The one fold
+/// both detectors use (`specs/Public-Telemetry-Badges.md` §1 item 5): the
+/// finalization check ([`open_badge_requests`]) and the periodic detector
+/// (`crate::badge_periodic_merge`). A request of an unknown forge is
+/// dropped.
+pub(crate) fn open_requests_of(
+    sessions: &[(String, Vec<ah_rest_api_contract::SessionEvent>)],
+) -> Vec<(ah_badge_attribution::MergeCandidate, u64)> {
+    open_requests_with_sessions_of(sessions)
+        .into_iter()
+        .map(|(candidate, opened_at, _)| (candidate, opened_at))
+        .collect()
+}
+
+/// [`open_requests_of`], each request also with **its own sessions**: the
+/// ids of the given sessions whose events opened or updated it or named its
+/// base branch. The periodic detector delivers a request's observation only
+/// to the servers that hold one of them (`specs/Public-Telemetry-Badges.md`
+/// §2 item 2, "Session-less merge observations", D6).
+pub(crate) fn open_requests_with_sessions_of(
+    sessions: &[(String, Vec<ah_rest_api_contract::SessionEvent>)],
+) -> Vec<(
+    ah_badge_attribution::MergeCandidate,
+    u64,
+    std::collections::BTreeSet<String>,
+)> {
+    use ah_domain_types::telemetry_badge::BadgePullRequestAction;
     let observations: Vec<ah_analytics::BadgeObservations> = sessions
         .iter()
         .map(|(id, events)| ah_analytics::ledger_observations(id, events))
         .collect();
+    let mut owners: std::collections::BTreeMap<
+        (String, String, u64),
+        std::collections::BTreeSet<String>,
+    > = std::collections::BTreeMap::new();
+    for ((session_id, _), session) in sessions.iter().zip(&observations) {
+        let requests = session
+            .pull_requests
+            .iter()
+            .filter(|request| {
+                matches!(
+                    request.action,
+                    BadgePullRequestAction::Opened | BadgePullRequestAction::Updated
+                )
+            })
+            .map(|request| {
+                (
+                    request.repo_fingerprint.clone(),
+                    request.forge_kind.clone(),
+                    request.pr_number,
+                )
+            });
+        let bases = session.pull_request_bases.iter().map(|base| {
+            (
+                base.repo_fingerprint.clone(),
+                base.forge_kind.clone(),
+                base.pr_number,
+            )
+        });
+        for key in requests.chain(bases) {
+            owners.entry(key).or_default().insert(session_id.clone());
+        }
+    }
     ah_analytics::open_pull_requests(&observations)
         .into_iter()
         .filter_map(|request| {
-            Some(ah_badge_attribution::MergeCandidate {
-                forge_kind: ah_rest_api_contract::BadgeForgeKind::parse(&request.forge_kind)?,
-                repo_fingerprint: request.repo_fingerprint,
-                number: request.pr_number,
-                head_sha: request.head_sha,
-                base_branch: request.base_branch,
-            })
+            let own = owners
+                .get(&(
+                    request.repo_fingerprint.clone(),
+                    request.forge_kind.clone(),
+                    request.pr_number,
+                ))
+                .cloned()
+                .unwrap_or_default();
+            Some((
+                ah_badge_attribution::MergeCandidate {
+                    forge_kind: ah_rest_api_contract::BadgeForgeKind::parse(&request.forge_kind)?,
+                    repo_fingerprint: request.repo_fingerprint,
+                    number: request.pr_number,
+                    head_sha: request.head_sha,
+                    base_branch: request.base_branch,
+                },
+                request.opened_at,
+                own,
+            ))
         })
         .collect()
 }
@@ -2465,7 +3299,12 @@ async fn record_end_with_merges<S>(
 where
     S: ah_local_db::session_git_state::Store + crate::models::SessionStore + ?Sized,
 {
-    let Some(winner) = finalize_end(store, workspace, session_id).await? else {
+    // The daemon's end is not on any process's exit path and nothing waits
+    // for it at a terminal: it captures the whole end, however long that
+    // takes (the end bound, SESSEND-AREQ1, is the launching process's).
+    let (Some(winner), _, _) =
+        finalize_end(store, workspace, session_id, &Abandon::default()).await?
+    else {
         return Ok(Vec::new());
     };
     let candidates = open_badge_requests(store, session_id).await;
@@ -2808,6 +3647,7 @@ mod tests {
             started_at: 0,
             pending_owner: None,
             baseline_error: None,
+            abandon: Abandon::default(),
         };
         // Hold the capture open until the reporter has spoken: on a loaded host
         // the reporter thread can first run after a short capture has ended, so
@@ -2827,7 +3667,7 @@ mod tests {
         let saved = capture_baseline(
             inspection,
             std::time::Duration::from_millis(1),
-            &std::sync::atomic::AtomicBool::new(false),
+            &Launch::default(),
         )
         .unwrap();
         INDEX_LISTED.with(|hook| hook.set(None));
@@ -3273,6 +4113,7 @@ mod tests {
             started_at: 0,
             pending_owner: Some(pid),
             baseline_error: None,
+            abandon: Abandon::default(),
         })
         .unwrap();
         assert!(f.store.inspection_cas(&f.session, None, &marker).await.unwrap());
@@ -3290,25 +4131,86 @@ mod tests {
     }
 
     /// Once the agent may be running, a launch capture re-reads every file
-    /// instead of taking blobs from the (now agent-writable) user's index.
+    /// of a repository whose index changed after the agent could start,
+    /// instead of taking blobs from an index the agent may have written.
     #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn session_git_launch_capture_after_the_agent_started_does_not_trust_the_index() {
+    async fn session_git_launch_capture_after_the_agent_started_does_not_trust_an_index_it_wrote() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
         committed_files(&repo, 20).await;
+        let launch = Launch::default();
+        launch.start();
+        // The agent stages a file: Git rewrites the index after the start.
+        fs::write(repo.join("tracked-0"), "agent 0\n").unwrap();
+        git(&repo, &["add", "--", "tracked-0"]).unwrap();
         new_process();
-        let saved = capture_launch(
-            f.directory.path(),
-            &f.session,
-            &std::sync::atomic::AtomicBool::new(true),
-        )
-        .unwrap();
+        let saved = capture_launch(f.directory.path(), &f.session, &launch).unwrap();
         assert!(saved.repositories[0].after_launch);
         assert_eq!(
             HASHED_FILES.with(std::cell::Cell::get),
             21,
-            "the capture reused blobs from the user's index"
+            "the capture reused blobs from an index written after the agent could start"
+        );
+    }
+
+    /// AH-IDLE-CPU: a repository captured after the agent may have started
+    /// still takes its unchanged files from an index last written before the
+    /// agent could start, as a capture within the launch wait does. Before,
+    /// every after-launch capture re-hashed every file.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_capture_after_the_agent_started_trusts_an_index_older_than_it() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        committed_files(&repo, 20).await;
+        new_process();
+        let within_wait =
+            capture_launch(f.directory.path(), &f.session, &Launch::default()).unwrap();
+        let reused_within_wait = HASHED_FILES.with(std::cell::Cell::get);
+        new_process();
+        // committed_files waited 2 s after writing the index.
+        let launch = Launch::started_at(std::time::SystemTime::now());
+        let saved = capture_launch(f.directory.path(), &f.session, &launch).unwrap();
+        assert!(saved.repositories[0].after_launch);
+        assert_eq!(
+            HASHED_FILES.with(std::cell::Cell::get),
+            reused_within_wait,
+            "the after-launch capture re-hashed files an index older than the agent describes"
+        );
+        assert!(
+            reused_within_wait < 21,
+            "the fixture's index was not reused at all"
+        );
+        assert_eq!(
+            saved.repositories[0].start,
+            within_wait.repositories[0].start
+        );
+    }
+
+    /// An index rewritten while an after-launch capture lists it is not
+    /// trusted, even though it predated the agent when it was first stamped.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_capture_does_not_trust_an_index_rewritten_while_listed() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        committed_files(&repo, 20).await;
+        new_process();
+        fn rewrite(index: &Path) {
+            let repo = index.parent().and_then(Path::parent).unwrap();
+            fs::write(repo.join("tracked-1"), "agent 1\n").unwrap();
+            git(repo, &["add", "--", "tracked-1"]).unwrap();
+        }
+        INDEX_LISTED.with(|hook| hook.set(Some(rewrite)));
+        let launch = Launch::started_at(std::time::SystemTime::now());
+        let saved = capture_launch(f.directory.path(), &f.session, &launch);
+        INDEX_LISTED.with(|hook| hook.set(None));
+        assert!(saved.unwrap().repositories[0].after_launch);
+        assert_eq!(
+            HASHED_FILES.with(std::cell::Cell::get),
+            21,
+            "the capture reused blobs from an index rewritten while it was listed"
         );
     }
 
@@ -3357,6 +4259,466 @@ mod tests {
         assert_eq!(saved.repositories.len(), 8);
         let most = MOST_CAPTURES_AT_ONCE.load(std::sync::atomic::Ordering::SeqCst);
         assert!(most > 1, "the repositories were captured one at a time");
+    }
+
+    /// Holds every capture in one workspace ([`CaptureHold`]) until dropped.
+    struct HeldCaptures(PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl HeldCaptures {
+        fn new(f: &Fixture, hold: CaptureHold) -> Self {
+            let workspace = dunce::canonicalize(f.directory.path()).unwrap();
+            let inside = std::sync::Arc::default();
+            CAPTURE_HOLDS.lock().unwrap().push((
+                workspace.clone(),
+                hold,
+                std::sync::Arc::clone(&inside),
+            ));
+            Self(workspace, inside)
+        }
+        /// How many captures are inside the hold right now.
+        fn inside(&self) -> usize {
+            self.1.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        /// Wait up to `within` for every held capture to leave the hold.
+        async fn all_left(&self, within: std::time::Duration) -> bool {
+            let until = std::time::Instant::now() + within;
+            while self.inside() > 0 && std::time::Instant::now() < until {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            self.inside() == 0
+        }
+    }
+    impl Drop for HeldCaptures {
+        fn drop(&mut self) {
+            CAPTURE_HOLDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(held, _, _)| *held != self.0);
+        }
+    }
+
+    /// The stored launch baseline's status.
+    async fn stored_status(f: &Fixture) -> BaselineStatus {
+        load(&f.store, &f.session).await.unwrap().unwrap().status()
+    }
+
+    /// Sets `AH_SESSION_END_GIT_TIMEOUT_MS` until dropped. Its tests are
+    /// serialized on `env`.
+    struct EndBound;
+    impl EndBound {
+        fn set(ms: u64) -> Self {
+            // SAFETY: serialized with the other tests that touch the environment.
+            unsafe { std::env::set_var("AH_SESSION_END_GIT_TIMEOUT_MS", ms.to_string()) };
+            Self
+        }
+    }
+    impl Drop for EndBound {
+        fn drop(&mut self) {
+            // SAFETY: as in `set`.
+            unsafe { std::env::remove_var("AH_SESSION_END_GIT_TIMEOUT_MS") };
+        }
+    }
+
+    /// AH-EXIT-HANG (`specs/CLI/session.md` § "Bounded exit"): a launch
+    /// baseline whose capture never completes, and ignores being told to
+    /// stop, holds the session's end at most the end bound plus the grace it
+    /// gives an abandoned step. On the unbounded wait this test fails by
+    /// its own timeout.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(env)]
+    async fn session_git_end_waits_for_a_hung_launch_baseline_at_most_the_end_bound() {
+        let f = Fixture::new().await;
+        f.repo("repo");
+        let held = HeldCaptures::new(&f, CaptureHold::Forever);
+        let pending = record_start_for_launch(
+            launch_store(&f),
+            f.directory.path(),
+            &f.session,
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap()
+        .expect("a held baseline finished within the launch wait");
+        let bound = EndBound::set(500);
+        let started = std::time::Instant::now();
+        let finished =
+            tokio::time::timeout(std::time::Duration::from_secs(20), pending.finish()).await;
+        let waited = started.elapsed();
+        drop(bound);
+        drop(held);
+        let Ok(finished) = finished else {
+            panic!("the session's end waited {waited:?} for a launch baseline that never completes")
+        };
+        let error = finished.expect_err("a baseline that never completed reported success");
+        assert!(
+            format!("{error:#}").contains("abandoned"),
+            "the error does not say the wait was abandoned: {error:#}"
+        );
+        // 500 ms bound, at most as much grace, and slack for a loaded host.
+        assert!(
+            waited < std::time::Duration::from_secs(4),
+            "the session's end waited {waited:?} with a 500 ms bound"
+        );
+        // Recorded as failed, saying why, never left "still capturing" while
+        // this (long-lived) process goes on.
+        match stored_status(&f).await {
+            BaselineStatus::Interrupted(reason) => {
+                assert!(reason.contains("abandoned"), "{reason}");
+            }
+            status => panic!("an abandoned baseline is stored as {status:?}"),
+        }
+    }
+
+    /// AH-EXIT-HANG: at the end bound a launch baseline capture that is
+    /// still running is told to stop, and stops; the baseline is recorded as
+    /// failed, never published partial.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(env)]
+    async fn session_git_end_tells_a_running_launch_baseline_to_stop_at_the_end_bound() {
+        let f = Fixture::new().await;
+        f.repo("repo");
+        let held = HeldCaptures::new(&f, CaptureHold::Each(std::time::Duration::from_secs(60)));
+        let pending = record_start_for_launch(
+            launch_store(&f),
+            f.directory.path(),
+            &f.session,
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap()
+        .expect("a held baseline finished within the launch wait");
+        let _bound = EndBound::set(500);
+        let finished =
+            tokio::time::timeout(std::time::Duration::from_secs(20), pending.finish()).await;
+        let finished = finished.expect("the session's end waited past its bound");
+        let error = finished.expect_err("an abandoned baseline reported success");
+        assert!(is_abandoned(&error), "{error:#}");
+        assert!(
+            held.all_left(std::time::Duration::from_secs(5)).await,
+            "the baseline capture was not told to stop: it is still running"
+        );
+        match stored_status(&f).await {
+            BaselineStatus::Interrupted(reason) => {
+                assert!(reason.contains("abandoned"), "{reason}");
+            }
+            status => panic!("an abandoned baseline is stored as {status:?}"),
+        }
+    }
+
+    /// AH-EXIT-HANG: an end bound that runs out before any repository's end
+    /// was captured records no end, leaving it to a later one, rather than
+    /// finalizing an end with nothing in it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(env)]
+    async fn session_git_end_that_captured_nothing_within_the_end_bound_is_not_finalized() {
+        let f = Fixture::new().await;
+        f.repo("repo");
+        f.start().await;
+        let held = HeldCaptures::new(&f, CaptureHold::Each(std::time::Duration::from_secs(60)));
+        let _bound = EndBound::set(300);
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            record_end(&f.store, f.directory.path(), &f.session),
+        )
+        .await
+        .expect("the session's end capture ran past its bound");
+        ended.unwrap();
+        assert!(held.all_left(std::time::Duration::from_secs(5)).await);
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert!(
+            !inspection.finalized,
+            "an end with nothing captured was finalized"
+        );
+        drop(held);
+        // A later end, given the time, records all of it.
+        f.finish().await;
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert!(inspection.finalized);
+        assert!(inspection.repositories.iter().all(|r| r.end.is_some()));
+    }
+
+    /// AH-EXIT-HANG: the end capture of a workspace that cannot be captured
+    /// within the end bound (here forty repositories of one second each, at
+    /// most eight at a time) stops when the bound runs out, records the
+    /// repositories it captured, marks the rest abandoned, and returns. On the
+    /// unbounded capture this test fails by its own timeout.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(env)]
+    async fn session_git_end_capture_stops_at_the_end_bound_and_records_what_it_captured() {
+        let f = Fixture::new().await;
+        const REPOSITORIES: usize = 40;
+        many_repositories(&f, REPOSITORIES, 1);
+        f.start().await;
+        for index in 0..REPOSITORIES {
+            fs::write(
+                f.directory.path().join(format!("repo-{index:02}/file")),
+                "agent work\n",
+            )
+            .unwrap();
+        }
+        let _held = HeldCaptures::new(&f, CaptureHold::Each(std::time::Duration::from_secs(1)));
+        let _bound = EndBound::set(2500);
+        let started = std::time::Instant::now();
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            record_end(&f.store, f.directory.path(), &f.session),
+        )
+        .await;
+        let waited = started.elapsed();
+        let Ok(ended) = ended else {
+            panic!("the session's end capture ran {waited:?} with a 2.5 s bound")
+        };
+        ended.unwrap();
+        assert!(
+            waited < std::time::Duration::from_millis(2500 + 3000),
+            "the session's end capture ran {waited:?} with a 2.5 s bound"
+        );
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert!(
+            inspection.finalized,
+            "the end that was captured is not recorded"
+        );
+        let captured = inspection.repositories.iter().filter(|r| r.end.is_some()).count();
+        let abandoned = inspection
+            .repositories
+            .iter()
+            .filter(|r| {
+                r.end.is_none()
+                    && r.capture_error.as_deref().is_some_and(|error| error.contains("abandoned"))
+            })
+            .count();
+        assert!(captured >= 1, "no repository's end was recorded");
+        assert!(abandoned >= 1, "no repository is marked abandoned");
+        assert_eq!(
+            captured + abandoned,
+            REPOSITORIES,
+            "a repository is neither captured nor abandoned: {:?}",
+            inspection.repositories
+        );
+        // What was captured is pinned, so it stays inspectable.
+        inspection.verify_refs().expect("the captured ends were not pinned");
+        // The session's diff names an abandoned repository as not captured,
+        // as for any capture failure: never an empty or partial diff.
+        let Err(refused) = inspection.diff(f.directory.path(), true) else {
+            panic!("the diff of an end with abandoned repositories succeeded")
+        };
+        assert!(
+            matches!(
+                refused.downcast_ref::<IncompleteInspection>(),
+                Some(IncompleteInspection::CaptureFailed(_))
+            ),
+            "{refused:#}"
+        );
+    }
+
+    /// EXIT2 (pin 25 trial, `specs/CLI/session.md` "Capture cost"): the
+    /// end of a many-repository workspace is captured several repositories
+    /// at a time, as the baseline is, so it fits the end bound that a
+    /// capture one after another would overrun. Here three repositories per
+    /// worker take one second each: about three seconds in parallel, against
+    /// a seven-second bound that a serial end (one second per repository)
+    /// runs out of with most of them abandoned.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(env)]
+    async fn session_git_end_of_many_slow_repositories_fits_the_end_bound() {
+        let workers =
+            std::thread::available_parallelism().map_or(1, usize::from).min(CAPTURE_WORKERS);
+        // Fewer workers cannot show a parallel end within its bound; such a
+        // host has nothing to observe here.
+        if workers < 4 {
+            return;
+        }
+        let f = Fixture::new().await;
+        let repositories = 3 * workers;
+        many_repositories(&f, repositories, 1);
+        f.start().await;
+        for index in 0..repositories {
+            fs::write(
+                f.directory.path().join(format!("repo-{index:02}/file")),
+                "agent work\n",
+            )
+            .unwrap();
+        }
+        let _held = HeldCaptures::new(&f, CaptureHold::Each(std::time::Duration::from_secs(1)));
+        let _bound = EndBound::set(7000);
+        let started = std::time::Instant::now();
+        let recorded = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            record_end_by(
+                &f.store,
+                f.directory.path(),
+                &f.session,
+                EndDeadline::from_env(),
+            ),
+        )
+        .await
+        .expect("the end ran past its bound and grace")
+        .unwrap();
+        let took = started.elapsed();
+        assert_eq!(
+            recorded.abandoned, 0,
+            "{} of {repositories} one-second repositories were abandoned at a 7 s bound after \
+             {took:?}: the end is not captured in parallel",
+            recorded.abandoned
+        );
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert!(inspection.finalized);
+        assert_eq!(
+            inspection.repositories.iter().filter(|r| r.end.is_some()).count(),
+            repositories
+        );
+        assert!(took < std::time::Duration::from_secs(7), "{took:?}");
+        let diff = inspection.diff(f.directory.path(), true).unwrap();
+        assert_eq!(diff.files.len(), repositories, "{:?}", diff.files);
+    }
+
+    /// EXIT2: in the pin 25 trial the end captured what it could within its
+    /// bound, but pinning and attributing it ran past the grace, and the
+    /// whole end was reported as not recorded ("could not freeze the
+    /// session's Git diff"). Attribution that runs out now stops without
+    /// losing the end: it is finalized, pinned and diffable, and only the
+    /// session's attribution is missing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(env)]
+    async fn session_git_end_whose_attribution_outruns_the_end_bound_is_still_recorded() {
+        let f = Fixture::new().await;
+        many_repositories(&f, 3, 1);
+        f.start().await;
+        fs::write(f.directory.path().join("repo-00/file"), "agent work\n").unwrap();
+        let _held = HeldCaptures::new(
+            &f,
+            CaptureHold::AttributeEach(std::time::Duration::from_secs(60)),
+        );
+        let _bound = EndBound::set(1000);
+        let started = std::time::Instant::now();
+        let recorded = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            record_end_by(
+                &f.store,
+                f.directory.path(),
+                &f.session,
+                EndDeadline::from_env(),
+            ),
+        )
+        .await
+        .expect("the end ran past its bound and grace");
+        let took = started.elapsed();
+        let recorded = recorded.expect("an end whose attribution ran out was not recorded");
+        assert!(recorded.attribution_abandoned);
+        assert!(recorded.events.is_empty());
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert!(inspection.finalized);
+        inspection.verify_refs().expect("the recorded end was not pinned");
+        let diff = inspection.diff(f.directory.path(), true).unwrap();
+        assert_eq!(diff.files.len(), 1, "{:?}", diff.files);
+    }
+
+    /// EXIT2: a repository nothing changed in since launch ends at its launch
+    /// tree without writing an index or a tree again; one with an edited, a
+    /// new or a deleted file is captured in full, and so is one that lost a
+    /// file its launch had no fingerprint for (a symlink).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_end_of_an_unchanged_repository_is_its_launch_tree() {
+        let f = Fixture::new().await;
+        let names = ["same", "edited", "added", "deleted", "unlinked"];
+        for name in names {
+            committed_files(&f.repo(name), 3).await;
+        }
+        std::os::unix::fs::symlink("tracked-0", f.directory.path().join("unlinked/link")).unwrap();
+        f.start().await;
+        // The end runs in a later process, which reads the launch
+        // fingerprints rather than this one's recent captures.
+        new_process();
+        let root = f.directory.path();
+        fs::write(root.join("edited/tracked-1"), "edited\n").unwrap();
+        fs::write(root.join("added/new"), "new\n").unwrap();
+        fs::remove_file(root.join("deleted/tracked-1")).unwrap();
+        fs::remove_file(root.join("unlinked/link")).unwrap();
+        f.finish().await;
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        let unchanged = UNCHANGED_ENDS.lock().unwrap().clone();
+        for repository in &inspection.repositories {
+            let repo = dunce::canonicalize(root.join(&repository.path)).unwrap();
+            let fast = unchanged.contains(&repo);
+            if repository.path == Path::new("same") {
+                assert!(fast, "the unchanged repository was captured in full");
+                assert_eq!(repository.end.as_deref(), Some(repository.start.as_str()));
+            } else {
+                assert!(
+                    !fast,
+                    "{:?} changed but took its launch tree",
+                    repository.path
+                );
+                assert_ne!(repository.end.as_deref(), Some(repository.start.as_str()));
+            }
+        }
+        let diff = f.diff(true).await;
+        let mut paths = diff.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                "added/new",
+                "deleted/tracked-1",
+                "edited/tracked-1",
+                "unlinked/link"
+            ]
+        );
+    }
+
+    /// AH-EXIT-HANG: a launch baseline whose producer dies wakes the session's
+    /// end at once (no lost wakeup), and the baseline is reported as
+    /// interrupted, never as still capturing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn session_git_end_is_woken_when_the_launch_baseline_producer_dies() {
+        let f = Fixture::new().await;
+        f.repo("repo");
+        let _held = HeldCaptures::new(&f, CaptureHold::Panic);
+        let started = std::time::Instant::now();
+        let launched = record_start_for_launch(
+            launch_store(&f),
+            f.directory.path(),
+            &f.session,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        if let Ok(Some(pending)) = launched {
+            let finished =
+                tokio::time::timeout(std::time::Duration::from_secs(20), pending.finish()).await;
+            let Ok(finished) = finished else {
+                panic!("the session's end was not woken when its baseline's producer died")
+            };
+            assert!(
+                finished.is_err(),
+                "a dead producer's baseline reported success"
+            );
+        } else {
+            assert!(
+                launched.is_err(),
+                "a dead producer's baseline was published"
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the dead producer was noticed after {:?}",
+            started.elapsed()
+        );
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert!(
+            matches!(inspection.status(), BaselineStatus::Interrupted(_)),
+            "{:?}",
+            inspection.status()
+        );
     }
 
     #[tokio::test]

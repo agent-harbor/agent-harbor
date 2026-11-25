@@ -68,8 +68,8 @@ run_logged() {
 }
 
 pacman_query_all() {
-  pacman -Q agent-harbor-fs agent-harbor-cli
-  pacman -Qi agent-harbor-fs agent-harbor-cli
+  pacman -Q agent-harbor-fs agent-harbor-ai-tools agent-harbor
+  pacman -Qi agent-harbor-fs agent-harbor-ai-tools agent-harbor
 }
 
 copy_package_state() {
@@ -85,7 +85,7 @@ copy_evidence_snapshot() {
   cp "$ACTIVATION_STORE/current.json" "$EVIDENCE_DIR/current-${label}.json" 2>/dev/null || true
   cp "$PID_FILE" "$EVIDENCE_DIR/daemon-${label}.pid.json" 2>/dev/null || true
   run_logged "pacman-query-${label}" pacman_query_all || true
-  run_logged "pacman-files-${label}" pacman -Ql agent-harbor-fs agent-harbor-cli || true
+  run_logged "pacman-files-${label}" pacman -Ql agent-harbor-fs agent-harbor-ai-tools agent-harbor || true
   if [ -d "$ACTIVATION_STORE/live-references" ]; then
     mkdir -p "$EVIDENCE_DIR/live-references-${label}"
     cp "$ACTIVATION_STORE"/live-references/*.json "$EVIDENCE_DIR/live-references-${label}/" 2>/dev/null || true
@@ -391,7 +391,8 @@ pacman_install_version() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     pacman -U --noconfirm \
     "$PACKAGES_DIR/$version"/agent-harbor-fs-*.pkg.tar.zst \
-    "$PACKAGES_DIR/$version"/agent-harbor-cli-*.pkg.tar.zst
+    "$PACKAGES_DIR/$version"/agent-harbor-ai-tools-*.pkg.tar.zst \
+    "$PACKAGES_DIR/$version"/agent-harbor-[0-9]*.pkg.tar.zst
 }
 
 pacman_upgrade_with_fault() {
@@ -404,7 +405,8 @@ pacman_upgrade_with_fault() {
       AH_DAEMON_UPGRADE_FAULT=before-adoption \
       pacman -U --noconfirm \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.pkg.tar.zst \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.pkg.tar.zst \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.pkg.tar.zst \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-[0-9]*.pkg.tar.zst \
       >"$EVIDENCE_DIR/pacman-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/pacman-upgrade-fault.stderr.log"
     ;;
@@ -415,7 +417,8 @@ pacman_upgrade_with_fault() {
       AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication \
       pacman -U --noconfirm \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.pkg.tar.zst \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.pkg.tar.zst \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.pkg.tar.zst \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-[0-9]*.pkg.tar.zst \
       >"$EVIDENCE_DIR/pacman-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/pacman-upgrade-fault.stderr.log"
     ;;
@@ -430,16 +433,16 @@ pacman_upgrade_with_fault() {
   pacman_query_all >"$EVIDENCE_DIR/pacman-query-after-fault-command.txt" 2>&1 || true
   assert_scriptlet_failure_evidence
 
-  local fs_version cli_version
+  local fs_version core_version
   fs_version=$(pacman_installed_upstream_version agent-harbor-fs || true)
-  cli_version=$(pacman_installed_upstream_version agent-harbor-cli || true)
+  core_version=$(pacman_installed_upstream_version agent-harbor || true)
   {
     printf 'pacman_status=%s\n' "$faulted_pacman_status"
     printf 'agent_harbor_fs_version=%s\n' "$fs_version"
-    printf 'agent_harbor_cli_version=%s\n' "$cli_version"
+    printf 'agent_harbor_version=%s\n' "$core_version"
   } >"$EVIDENCE_DIR/pacman-fault-transaction-result.txt"
 
-  if [ "$fs_version" = "$VERSION_N_PLUS_ONE" ] && [ "$cli_version" = "$VERSION_N_PLUS_ONE" ]; then
+  if [ "$fs_version" = "$VERSION_N_PLUS_ONE" ] && [ "$core_version" = "$VERSION_N_PLUS_ONE" ]; then
     pacman_recorded_n_plus_one_after_fault=true
     printf 'true\n' >"$EVIDENCE_DIR/pacman-recorded-n-plus-one-after-fault.txt"
   else
@@ -457,7 +460,8 @@ pacman_repair_after_fault() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     pacman -U --noconfirm \
     "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.pkg.tar.zst \
-    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.pkg.tar.zst
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.pkg.tar.zst \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-[0-9]*.pkg.tar.zst
   copy_package_state after-repair-command
 }
 
@@ -543,13 +547,13 @@ copy_evidence_snapshot before-install
 
 inspect_arch_package_listing "$PACKAGES_DIR/$VERSION_N"/agent-harbor-fs-*.pkg.tar.zst agent-harbor-fs-n
 inspect_arch_package_listing "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.pkg.tar.zst agent-harbor-fs-n-plus-one
-inspect_arch_package_hooks "$PACKAGES_DIR/$VERSION_N"/agent-harbor-cli-*.pkg.tar.zst agent-harbor-cli-n
-inspect_arch_package_hooks "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.pkg.tar.zst agent-harbor-cli-n-plus-one
+inspect_arch_package_hooks "$PACKAGES_DIR/$VERSION_N"/agent-harbor-[0-9]*.pkg.tar.zst agent-harbor-n
+inspect_arch_package_hooks "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-[0-9]*.pkg.tar.zst agent-harbor-n-plus-one
 
 pacman_install_version "$VERSION_N"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
 assert_pacman_installed_version agent-harbor-fs "$VERSION_N"
-assert_pacman_installed_version agent-harbor-cli "$VERSION_N"
+assert_pacman_installed_version agent-harbor "$VERSION_N"
 assert_file /usr/bin/ah
 assert_dir "$ACTIVATION_STORE/versions/$VERSION_N"
 assert_file "$ACTIVATION_STORE/versions/$VERSION_N/bin/ah"
@@ -596,7 +600,7 @@ assert_live_reference_for_runner "$VERSION_N" post-failure-pacman-rollback-sessi
 
 pacman_repair_after_fault
 assert_pacman_installed_version agent-harbor-fs "$VERSION_N_PLUS_ONE"
-assert_pacman_installed_version agent-harbor-cli "$VERSION_N_PLUS_ONE"
+assert_pacman_installed_version agent-harbor "$VERSION_N_PLUS_ONE"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
 daemon_pid_after=$(wait_for_daemon_version "$VERSION_N_PLUS_ONE" "$daemon_pid_after_fault")
 [ "$daemon_pid_after" != "$daemon_pid_after_fault" ] || fail "daemon PID did not advance after pacman repair"

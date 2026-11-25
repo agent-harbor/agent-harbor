@@ -64,6 +64,11 @@ pub struct CreateProposalResponse {
     pub approval_category: String,
     /// The proposal as recorded.
     pub proposal: Proposal,
+    /// The current revision of the capability policy the session's workspace
+    /// reads (`specs/Interactive-Login-Requests.md` APR-AREQ11): a gateway
+    /// notices a change at its next exchange with the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<u64>,
 }
 
 /// An approve or reject decision (`POST /api/v1/proposals/{id}/approve|reject`).
@@ -229,6 +234,10 @@ pub struct Proposal {
     /// The requesting session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// The current revision of the capability policy the session's workspace
+    /// reads, on an answer about one proposal (APR-AREQ11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<u64>,
     /// The artifact's workspace-relative path.
     pub artifact_path: String,
     /// A one-line description.

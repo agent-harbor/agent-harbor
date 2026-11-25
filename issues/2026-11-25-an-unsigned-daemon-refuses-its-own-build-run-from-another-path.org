@@ -1,0 +1,95 @@
+#+TITLE: An unsigned daemon refuses its own build run from another path
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-25
+  :observed_in: the operator's sign-in to a hosting console on the macOS host (AQ6), a developer build run from a Cargo target directory under =/private/tmp= (reached also as =/tmp=, a symlink)
+  :area: =crates/ah-ipc/src/codesign/same_build_cli.rs= (=attest_unsigned_peer=), =crates/ah-ipc/src/codesign.rs= (=macos::attest_with=)
+  :related: [[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] § "Daemon authentication as implemented (SDS5)"; [[file:../milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org][AQ6]]; [[file:2026-11-25-the-remote-view-drops-pasted-and-typed-text.org][the remote-view paste issue]] (the fallback view this one led to)
+  :END:
+
+* Observed
+
+  =ah browser real-sites sign-in --site <hosting console>=, run in a normal
+  terminal, failed to obtain the daemon-served view and fell back to the
+  loopback remote view (=127.0.0.1:<port>=):
+
+  #+begin_example
+  obtaining a UI credential from the daemon: the peer is not an Agent Harbor binary signed like the daemon: this unsigned build accepts only its own executable, not /private/tmp/.../console-target/debug/ah
+  #+end_example
+
+  The daemon (=ah daemon serve --daemon-child=) runs =<target>/debug/ah=
+  (=ps=, =lsof -d txt=). The command ran the same build: that target
+  directory holds two files of it, =debug/ah= and
+  =debug/deps/ah-<hash>=, byte-identical (=cmp=) with the same cdhash
+  (=codesign -dvvv=), but separate inodes with one link each; Cargo
+  creates them as hard links of one file, and copying the target directory
+  had split them. The exact path the command was started from was not
+  recorded (the message was quoted abbreviated), so which second path it
+  used is inferred, not observed.
+
+* Cause
+
+  An unsigned or ad-hoc-signed daemon (any developer build) has no team
+  identity, so =attest_unsigned_peer= admitted a peer only when its
+  executable *path* equalled the daemon's own:
+  =own_executable == peer_executable=, both taken from =SecCodeCopyPath=
+  and passed through =canonicalize= (=realpath(3)=). A path is not a build
+  identity: the same build at any second path (the =deps/= twin above, a
+  copied build, a build installed beside a scratch copy) was refused as
+  "not signed like the daemon", and the sign-in fell back to the loopback
+  view.
+
+  Measured while fixing it (the regression test below, with the old rule
+  restored): spellings of the *same file* are not the cause. A process
+  started through a symlink (=/tmp= for =/private/tmp= is one), a hard
+  link or the data volume's firmlink spelling (=/System/Volumes/Data/...=)
+  is reported by the kernel under the one path the daemon's own process
+  gets, and the old rule admitted all three. A byte-identical *second file*
+  of the build was refused, with the message above.
+
+* Fix
+
+  The rule now compares the *running code*, not the path: a peer runs the
+  daemon's own build when its code-directory hash (=kSecCodeInfoUnique=,
+  read after =SecCodeCheckValidity= accepted it) equals the daemon's own,
+  read the same way after =SecCodeCheckValidity= accepted the daemon's own
+  code. Paths are no longer compared for this rule (they still locate the
+  same-build CLI record and name the peer in a refusal).
+
+  Why the cdhash and not canonical path plus device and inode: file
+  identity would still refuse the reported case (two files of one build).
+  The cdhash is the identity the kernel enforces for running code (every
+  page is validated against it), it is already what the same-build CLI
+  rule trusts, and it needs no =stat= that could race a replaced file. It
+  is at least as strict as the path rule: a different build has a
+  different cdhash; a file rebuilt in place at the daemon's path, which the
+  path rule admitted, is refused; and a daemon whose own executable was
+  replaced on disk after it started fails its own validity check and
+  admits nothing (=Unknown=) instead of comparing against a file it does
+  not run. A byte-identical copy elsewhere is admitted: it is the same
+  code, which the daemon's own user could already start from the original.
+  The refusal keeps its words ("accepts only its own executable ...") and
+  adds both cdhashes.
+
+* Verification
+
+  - =crates/ah-server/tests/ui_credential_same_build_peer.rs=
+    (=on_macos_the_same_build_under_another_path_gets_a_ui_credential_and_another_binary_does_not=):
+    the test process serves a real control socket with the real
+    =serve_daemon_control_socket=; the client is the same test binary
+    started from its own path, a symlink, a hard link, the
+    =/System/Volumes/Data= firmlink spelling and a byte-identical copy,
+    asking for a connection-bound GUI token as the sign-in does; each gets
+    the credential. =/usr/bin/nc=
+    (validly signed, other code) is refused by =authorize_ui_credential_peer=.
+  - =crates/ah-ipc/src/codesign/same_build_cli.rs=
+    (=the_unsigned_daemon_decision_combines_both_rules=): the decision with
+    equal and unequal cdhashes, at equal and different paths, with and
+    without a record.
+  - Revert check: with the old path rule restored behind a temporary
+    environment switch, the regression test fails: the byte-identical copy
+    is refused ("this unsigned build accepts only its own executable ...,
+    not .../copied-build"), while the symlink, hard-link and firmlink
+    spellings still pass. See AQ6's 2026-11-25 status block.

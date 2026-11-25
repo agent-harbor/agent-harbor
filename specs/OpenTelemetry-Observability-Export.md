@@ -942,6 +942,43 @@ exists between them.
 - **Proxies**: install from `AH_TELEMETRY_OTEL` as above (component
   `llm-api-proxy`).
 - With no table, or `enabled = false`, no process starts an exporter.
+- **Vendor credentials stop at the exporters** (milestone M8). The variables
+  that can hold a vendor credential are the presets' defaults
+  (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `DD_API_KEY`,
+  `HONEYCOMB_API_KEY`, whatever the preset) and every variable the effective
+  table names (`public_key_env`, `secret_key_env`, `api_key_env` and the values
+  of `headers_env`): `ah_otel::vendor::credential_env_names`. The processes that
+  export inherit them as before: the daemon, `ah agent record`, the session's
+  `ah agent start` and the `llm-api-proxy` entry points. The agent exports
+  nothing, and each place `ah` starts it removes them, after the launching
+  process's exporter has read them:
+  - `ah agent start` takes them out of its own environment where it removes
+    its other internal variables (`agent::start::scrub_internal_env_vars`), and
+    hands them explicitly to the exporting processes it still starts, the
+    request-capture wrapper and the remote relay; its Linux sandbox arm, which
+    builds the agent's environment from an allowlist, removes them from that
+    environment last, so a command entry cannot add one back;
+  - `llm-api-proxy raw-tls-mitm-launch` and `remote-relay-launch` remove them
+    from the agent they start (`llm_api_proxy::otel::withhold_telemetry_credentials_from_the_agent`);
+  - the recorder removes them from the command it records, unless that command
+    is itself one of the exporting processes above (`ah` or `llm-api-proxy`),
+    which removes them from the agent in turn.
+
+  **A nested `ah` exports nothing directly.** An `ah` the agent starts inherits
+  the table, as before, but none of the credentials: under a preset that needs
+  one, its exporter does not start and its status names the missing variable
+  (`SettingsError::MissingEnv`), so nothing it does is exported under the
+  operator's keys. A preset that needs none (a local collector) is unaffected. The agent is code the
+  server does not trust, and an `ah` it starts is under its control: whatever
+  that `ah` could read, the agent could read too. The work a nested `ah`
+  launches through the daemon is a session of its own, which the daemon launches
+  with that session's table and exports as usual.
+
+  Rejected: a relay that hands the credentials to a nested `ah` out of band
+  (a socket or an inherited descriptor, as the launch's secrets reach a
+  server-launched `ah`). Any such channel is open to the agent, which starts the
+  nested `ah` and can impersonate it, so it would give the agent the keys again
+  with one more step.
 
 ### Configuration Validation (fail-closed)
 

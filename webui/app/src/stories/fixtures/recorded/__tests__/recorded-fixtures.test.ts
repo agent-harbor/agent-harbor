@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * WTA-AREQ13 (specs/WebUI-Testing-Architecture.md): the stand-ins of the GUI,
- * TUI and RAW LLM views replay real recordings. Every recorded fixture names
+ * TUI and LLM views replay real recordings. Every recorded fixture names
  * the scenario file that produced it, and the stories of the three views load
  * only such fixtures, through stand-ins that serve the recording unchanged.
  */
@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { RECORDED_FIXTURES } from '..';
-import { recordedTaskDetailsFixture } from '../../../pages/recorded-task-details';
+import { recordedTaskDetailsFixture } from '../../../../stand-ins/recorded-task-details';
 
 const FIXTURES_DIR = resolve(__dirname, '..');
 const REPO_ROOT = resolve(__dirname, '../../../../../../..');

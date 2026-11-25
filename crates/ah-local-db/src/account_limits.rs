@@ -23,6 +23,13 @@
 //!   refreshes and refresh records each device pushed
 //!   ([`AccountLimitStore::record_batch_with`], [`AccountLimitStore::roster_union`],
 //!   [`AccountLimitStore::device_statuses`]).
+//! * `account_limit_latest_bindings` (migration
+//!   `20261124000100_account_limit_latest_bindings`, milestone EWS10): on a
+//!   hub, the latest binding decision per account that a remote proxy pushed
+//!   in its batch's `bindings`, one row per account, the newest `at_ms`
+//!   winning ([`AccountLimitStore::record_batch_with`],
+//!   [`AccountLimitStore::upsert_latest_binding`],
+//!   [`AccountLimitStore::latest_bindings`]).
 //! * **Device-side skew** (milestone AL16): on a device that synchronizes,
 //!   its own observations (`local_seq` `None`) are corrected by the skew its
 //!   server last acknowledged before they are merged, and
@@ -321,6 +328,35 @@ pub struct DeviceStatusRow {
     pub received_at_ms: i64,
 }
 
+/// An account's latest binding decision as a hub stores it
+/// (`account_limit_latest_bindings`, milestone EWS10;
+/// `specs/Account-Limits-Dashboard.md` § "Push: every collection point to the
+/// hub", "Bindings (EWS10 …)"): the reason, whether the weekly reset ordering
+/// decided it, and when, as the reporting proxy recorded them. One row per
+/// account; no account name beyond the id, no history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestBindingRow {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The proxy's decision reason (`policy`, `load_fallback`, …), at most
+    /// [`LATEST_BINDING_REASON_MAX_LEN`] bytes.
+    pub reason: String,
+    /// Whether the weekly reset ordering decided the binding (MAS-AREQ7).
+    pub reset_ordering_decided: bool,
+    /// When the proxy bound the session, on its clock (Unix milliseconds).
+    /// The newest wins ([`AccountLimitStore::upsert_latest_binding`]).
+    pub at_ms: i64,
+    /// The reporting proxy (`proxy:<token id>`), from its credential.
+    pub device_id: String,
+    /// When this database stored the row. Ignored on a write: the write's
+    /// `now_ms` is stored.
+    pub received_at_ms: i64,
+}
+
+/// The longest `reason` [`LatestBindingRow`] stores (the column's CHECK).
+/// Reasons come from a fixed vocabulary; a longer one is not a reason.
+pub const LATEST_BINDING_REASON_MAX_LEN: usize = 64;
+
 /// The optional members of an ingested batch (milestone AL39), stored with
 /// its observations in one transaction by [`AccountLimitStore::record_batch_with`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -332,6 +368,11 @@ pub struct BatchMembers<'a> {
     /// The sending device's status, replacing its previous one whole. Its
     /// `received_at_ms` is ignored: the batch's `now_ms` is stored.
     pub device_status: Option<&'a DeviceStatusRow>,
+    /// A proxy's latest binding per account (milestone EWS10), each
+    /// replacing the account's stored row only when its `at_ms` is newer
+    /// ([`AccountLimitStore::upsert_latest_binding`]). Each row's
+    /// `device_id` is stored as given; its `received_at_ms` is ignored.
+    pub bindings: &'a [LatestBindingRow],
     /// The device the roster and status belong to.
     pub device_id: &'a str,
 }
@@ -348,6 +389,50 @@ fn is_json_list(text: &str) -> bool {
         serde_json::from_str::<serde_json::Value>(text),
         Ok(serde_json::Value::Array(_))
     )
+}
+
+/// Write `binding` as its account's latest in `org_id` inside the caller's
+/// transaction, unless the stored row's `at_ms` is equal or newer (see
+/// [`AccountLimitStore::upsert_latest_binding`]). Returns whether the row
+/// was inserted or replaced.
+async fn upsert_latest_binding_on(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    binding: &LatestBindingRow,
+    now_ms: i64,
+) -> Result<bool> {
+    if binding.reason.is_empty() || binding.reason.len() > LATEST_BINDING_REASON_MAX_LEN {
+        return Err(crate::Error::generic(format!(
+            "a binding reason must be 1 to {LATEST_BINDING_REASON_MAX_LEN} bytes"
+        )));
+    }
+    let sql = portable_conn(
+        conn,
+        "INSERT INTO account_limit_latest_bindings \
+           (org_id, account_id, reason, reset_ordering_decided, at_ms, device_id, \
+            received_at_ms, updated_at_ms) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (org_id, account_id) DO UPDATE SET \
+           reason = excluded.reason, \
+           reset_ordering_decided = excluded.reset_ordering_decided, \
+           at_ms = excluded.at_ms, \
+           device_id = excluded.device_id, \
+           received_at_ms = excluded.received_at_ms, \
+           updated_at_ms = excluded.updated_at_ms \
+         WHERE excluded.at_ms > account_limit_latest_bindings.at_ms",
+    );
+    let result = sqlx::query(&sql)
+        .bind(org_id)
+        .bind(binding.account_id.as_str())
+        .bind(binding.reason.as_str())
+        .bind(i64::from(binding.reset_ordering_decided))
+        .bind(binding.at_ms)
+        .bind(binding.device_id.as_str())
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&mut *conn)
+        .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// A device's synchronization progress against one server
@@ -882,8 +967,10 @@ impl<'a> AccountLimitStore<'a> {
     /// members (milestone AL39) in the same transaction: each credential
     /// facts row as its device's latest unless the stored facts win the
     /// facts' merge key (a replay is a no-op), the device's roster and its
-    /// status, each replacing the device's previous one whole. Nothing of the
-    /// batch is stored unless all of it is.
+    /// status, each replacing the device's previous one whole, and each
+    /// binding (milestone EWS10) by the newest-`at_ms` rule of
+    /// [`AccountLimitStore::upsert_latest_binding`]. Nothing of the batch is
+    /// stored unless all of it is.
     pub async fn record_batch_with(
         &self,
         org_id: &str,
@@ -930,7 +1017,7 @@ impl<'a> AccountLimitStore<'a> {
                 Err(error) if attempt < WRITE_ATTEMPTS && is_retryable(&error) => {
                     tracing::debug!(attempt, %error, "account limit batch lost a race; retrying");
                 }
-                Ok((outcomes, facts_stored)) => {
+                Ok((outcomes, facts_stored, bindings_stored)) => {
                     for ((observation, _), outcome) in observations.iter().zip(&outcomes) {
                         if *outcome != RecordOutcome::AlreadyRecorded {
                             self.announce(org_id, &observation.values.account_id);
@@ -939,6 +1026,11 @@ impl<'a> AccountLimitStore<'a> {
                     for (facts, stored) in members.facts.iter().zip(&facts_stored) {
                         if *stored {
                             self.announce(org_id, &facts.account_id);
+                        }
+                    }
+                    for (binding, stored) in members.bindings.iter().zip(&bindings_stored) {
+                        if *stored {
+                            self.announce(org_id, &binding.account_id);
                         }
                     }
                     // A roster or a status may change what is listed for any
@@ -971,7 +1063,7 @@ impl<'a> AccountLimitStore<'a> {
         members: &BatchMembers<'_>,
         roster_json: Option<&str>,
         now_ms: i64,
-    ) -> Result<(Vec<RecordOutcome>, Vec<bool>)> {
+    ) -> Result<(Vec<RecordOutcome>, Vec<bool>, Vec<bool>)> {
         let mut tx = self.pool.begin().await?;
         if let Some(device) = device {
             // Write first (the SQLite writer lock), as every write here does.
@@ -995,6 +1087,11 @@ impl<'a> AccountLimitStore<'a> {
             )
             .await?;
             facts_stored.push(stored);
+        }
+        let mut bindings_stored = Vec::with_capacity(members.bindings.len());
+        for binding in members.bindings {
+            bindings_stored
+                .push(upsert_latest_binding_on(tx.as_mut(), org_id, binding, now_ms).await?);
         }
         if let Some(accounts_json) = roster_json {
             let sql = portable_conn(
@@ -1042,7 +1139,93 @@ impl<'a> AccountLimitStore<'a> {
                 .await?;
         }
         tx.commit().await?;
-        Ok((outcomes, facts_stored))
+        Ok((outcomes, facts_stored, bindings_stored))
+    }
+
+    /// Store `binding` as the latest binding of its account in `org_id`
+    /// (`account_limit_latest_bindings`, milestone EWS10), received at
+    /// `now_ms`, in its own transaction. Returns whether the row changed.
+    ///
+    /// **The newest `at_ms` wins.** The row is inserted when the account has
+    /// none, and replaced whole only when `binding.at_ms` is strictly greater
+    /// than the stored `at_ms`. A record with an older or **equal** `at_ms`
+    /// changes nothing: a replay of the stored record (the proxy resends what
+    /// the hub did not acknowledge) is a no-op, and of two different records
+    /// carrying one `at_ms` the first stored stays, so a retried batch never
+    /// flips the row back and forth. The comparison is in the statement's
+    /// `ON CONFLICT … DO UPDATE … WHERE`, so it is atomic against a
+    /// concurrent write on both backends.
+    pub async fn upsert_latest_binding(
+        &self,
+        org_id: &str,
+        binding: &LatestBindingRow,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let result = async {
+                let mut tx = self.pool.begin().await?;
+                let changed =
+                    upsert_latest_binding_on(tx.as_mut(), org_id, binding, now_ms).await?;
+                tx.commit().await?;
+                Ok::<_, crate::Error>(changed)
+            }
+            .await;
+            match result {
+                Err(error) if attempt < WRITE_ATTEMPTS && is_retryable(&error) => {
+                    tracing::debug!(attempt, %error, "account binding write lost a race; retrying");
+                }
+                Ok(changed) => {
+                    if changed {
+                        self.announce(org_id, &binding.account_id);
+                    }
+                    return Ok(changed);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// The latest binding rows of `org_id` (milestone EWS10), of one account
+    /// or of all, ordered by account. A database migrated before EWS10 has no
+    /// binding table, and so no rows (a reader that never migrates, such as
+    /// the CLI's offline reading, may open one).
+    pub async fn latest_bindings(
+        &self,
+        org_id: &str,
+        account_id: Option<&str>,
+    ) -> Result<Vec<LatestBindingRow>> {
+        let mut sql = "SELECT account_id, reason, reset_ordering_decided, at_ms, device_id, \
+                       received_at_ms \
+                       FROM account_limit_latest_bindings WHERE org_id = ?"
+            .to_string();
+        if account_id.is_some() {
+            sql.push_str(" AND account_id = ?");
+        }
+        sql.push_str(" ORDER BY account_id");
+        let sql = portable(self.pool, &sql).await?;
+        let mut query = sqlx::query(&sql).bind(org_id);
+        if let Some(account_id) = account_id {
+            query = query.bind(account_id);
+        }
+        let rows = match query.fetch_all(self.pool).await {
+            Ok(rows) => rows,
+            Err(error) if is_missing_table(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        rows.iter()
+            .map(|row| {
+                Ok(LatestBindingRow {
+                    account_id: row.try_get("account_id")?,
+                    reason: row.try_get("reason")?,
+                    reset_ordering_decided: row.try_get::<i64, _>("reset_ordering_decided")? != 0,
+                    at_ms: row.try_get("at_ms")?,
+                    device_id: row.try_get("device_id")?,
+                    received_at_ms: row.try_get("received_at_ms")?,
+                })
+            })
+            .collect()
     }
 
     /// The latest roster of `device_id` in `org_id`

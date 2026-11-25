@@ -18,13 +18,8 @@
  * **M14 Implementation**: Enhanced command syntax highlighting.
  *
  * **Design Guidelines**:
- * - Commands: text-cyan-400 (brand cyan)
- * - Flags: text-yellow-400
- * - Strings: text-green-400
- * - Paths: text-blue-400
- * - Operators: text-purple-400
- * - Variables: text-orange-400
- * - Redirections: text-pink-400
+ * - Colours: the `--cmd-*` tokens of app.css (`text-cmd-flag`, …), AA in
+ *   both themes; command names take their status colour in CommandLine.
  */
 
 import type { JSX } from 'solid-js';
@@ -63,14 +58,15 @@ export interface Token {
 
 /** Token type to color class mapping */
 const TOKEN_COLORS: Record<TokenType, string> = {
-  command: 'text-cyan-400 font-semibold',
+  // The `--cmd-*` tokens (app.css): AA (>= 4.5:1) in both themes.
+  command: 'text-cmd-running font-semibold',
   argument: 'text-primary',
-  flag: 'text-yellow-400',
-  string: 'text-green-400',
-  path: 'text-blue-400',
-  operator: 'text-purple-400 font-medium',
-  variable: 'text-orange-400',
-  redirection: 'text-pink-400',
+  flag: 'text-cmd-flag',
+  string: 'text-cmd-string',
+  path: 'text-cmd-path',
+  operator: 'text-cmd-op font-medium',
+  variable: 'text-cmd-var',
+  redirection: 'text-cmd-redir',
   subshell: 'text-secondary',
   whitespace: '',
   comment: 'text-muted italic',

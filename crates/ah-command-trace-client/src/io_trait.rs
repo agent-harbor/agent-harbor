@@ -27,6 +27,50 @@ pub trait SocketIO {
     fn set_read_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()>;
 
     fn set_write_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()>;
+
+    /// Ask the kernel for `bytes` of send buffer on `fd`.
+    ///
+    /// A `CommandStart` carries the traced process's whole environment, which
+    /// in a Nix development shell is about 190 KB. macOS gives a unix stream
+    /// socket an 8 KiB send buffer (`net.local.stream.sendspace`), and on a
+    /// unix socket it is the *sender's* buffer that bounds a write, not the
+    /// reader's: with the default, one `CommandStart` becomes dozens of
+    /// partial writes, each waiting for the recorder to drain the one before.
+    /// Measured on macOS 15.5 against a reader that delays 1.5 s, a 187 KB
+    /// write waits for all of it with the default buffer and returns in
+    /// 0.0 ms with 1 MiB. Every traced process start pays that wait.
+    ///
+    /// A send buffer is a high-water mark, not an allocation: the kernel
+    /// commits only what is actually queued. Platforms with no equivalent
+    /// (Windows named pipes) implement this as a no-op.
+    fn set_send_buffer(&self, fd: SocketHandle, bytes: usize) -> io::Result<()>;
+}
+
+/// `SO_SNDBUF` on `fd`.
+///
+/// Shared by every unix [`SocketIO`]: the shim's hook-safe implementation
+/// needs the same option, and `setsockopt` is not one of the interposed
+/// calls, so one function serves both.
+#[cfg(unix)]
+pub fn request_send_buffer(fd: SocketHandle, bytes: usize) -> io::Result<()> {
+    let size = libc::c_int::try_from(bytes)
+        .map_err(|_| Error::new(ErrorKind::InvalidInput, "send buffer size out of range"))?;
+    // SAFETY: setsockopt reads `size` as the c_int SO_SNDBUF expects, on a
+    // socket the caller owns.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &size as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result < 0 {
+        Err(Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 /// Standard I/O implementation using platform-native syscalls.
@@ -129,6 +173,10 @@ impl SocketIO for StandardIO {
         } else {
             Ok(())
         }
+    }
+
+    fn set_send_buffer(&self, fd: SocketHandle, bytes: usize) -> io::Result<()> {
+        request_send_buffer(fd, bytes)
     }
 }
 
@@ -235,6 +283,12 @@ impl SocketIO for StandardIO {
         _fd: SocketHandle,
         _timeout: std::time::Duration,
     ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// A named pipe has no caller-settable send buffer: `WriteFile` to one is
+    /// already a single call, so there is nothing here to size.
+    fn set_send_buffer(&self, _fd: SocketHandle, _bytes: usize) -> io::Result<()> {
         Ok(())
     }
 }

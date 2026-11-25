@@ -95,10 +95,16 @@ fn resolve_plugin_webhook_secrets(plugin: &str) -> Vec<(String, Vec<u8>)> {
     }
 
     let up = plugin.to_uppercase().replace('-', "_");
-    if let Ok(secret) = std::env::var(format!("AH_PLUGIN_WEBHOOK_SECRET_{up}")) {
+    // Through `server_secrets::var`: a daemon took these out of its environment
+    // at start-up.
+    if let Ok(secret) =
+        ah_proc_contain::server_secrets::var(format!("AH_PLUGIN_WEBHOOK_SECRET_{up}"))
+    {
         secrets.insert(DEFAULT_TENANT.to_string(), secret.into_bytes());
     }
-    if let Ok(json) = std::env::var(format!("AH_PLUGIN_WEBHOOK_SECRETS_{up}")) {
+    if let Ok(json) =
+        ah_proc_contain::server_secrets::var(format!("AH_PLUGIN_WEBHOOK_SECRETS_{up}"))
+    {
         if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&json)
         {
             for (tenant, v) in map {

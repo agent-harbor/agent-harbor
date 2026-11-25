@@ -32,19 +32,20 @@ describe('responsive app chrome', () => {
         `navbar=${navbarPath}`,
         `executor=${executorPath}`,
         `footer=${footerPath}`,
-        `navbar_wraps=${navbar.includes('flex flex-wrap items-center gap-2')}`,
+        `navbar_is_page_top_bar=${navbar.includes('<PageTopBar')}`,
         `nav_uses_hamburger=${navbar.includes('<HamburgerMenu')}`,
-        `executor_label_hides=${executor.includes('hidden text-gray-300 sm:inline')}`,
+        `executor_label_hides=${executor.includes('class="hidden sm:inline"')}`,
         `footer_one_row=${footer.includes('flex h-8 min-w-0 flex-none flex-nowrap items-center')}`,
         `footer_mobile_shortcuts_hidden=${footer.includes("props.pageBar ? 'lg:flex' : 'md:flex'")}`,
       ].join('\n'),
     );
 
-    expect(navbar, `log: ${logPath}`).toContain('flex flex-wrap items-center gap-2');
-    expect(navbar, `log: ${logPath}`).toContain('ml-auto flex min-w-0 flex-wrap');
+    // The shell's one top bar (WUI-SH-3): one row whose crumbs truncate
+    // (min-w-0) while its controls keep their size, so it never scrolls.
+    expect(navbar, `log: ${logPath}`).toContain('<PageTopBar');
     // Destinations live in the hamburger menu, so the bar has no labels to hide (TDP-AREQ8).
     expect(navbar, `log: ${logPath}`).toContain('<HamburgerMenu');
-    expect(executor, `log: ${logPath}`).toContain('hidden text-gray-300 sm:inline');
+    expect(executor, `log: ${logPath}`).toContain('class="hidden sm:inline"');
     // One row (the operator, 2026-11-19): it never wraps; the contextual
     // hints hide on phones, and beside a page's bar below lg.
     expect(footer, `log: ${logPath}`).toContain(

@@ -105,16 +105,16 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
             const measured = handoff.payload.extras?.handoff;
             return (
               <div
-                class="mb-2 rounded-lg border border-amber-500/40 bg-amber-950/20 px-4 py-3"
+                class="mb-2 rounded-lg border border-status-waiting/40 bg-status-waiting-bg px-4 py-3"
                 data-testid="browser-handoff-item"
                 data-notification-id={handoff.id}
               >
                 <div class="mb-2 flex flex-wrap items-center gap-2">
                   <span
-                    class="h-2 w-2 flex-shrink-0 animate-pulse rounded-full bg-amber-400"
+                    class="h-2 w-2 flex-shrink-0 animate-pulse rounded-full bg-status-waiting"
                     aria-hidden="true"
                   />
-                  <span class="text-xs font-bold tracking-wider text-amber-300 uppercase">
+                  <span class="text-xs font-bold tracking-wider text-status-waiting-text uppercase">
                     BROWSER HANDOFF
                   </span>
                   <span
@@ -155,7 +155,7 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
                     type="button"
                     disabled={submitting()}
                     onClick={() => void answer(handoff.id, 'done')}
-                    class="cursor-pointer rounded-lg border border-green-500/40 bg-green-500/20 px-3 py-1.5 text-sm font-medium text-green-300 hover:bg-green-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                    class="cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-3 py-1.5 text-sm font-medium text-status-success-text hover:bg-status-success/30 disabled:cursor-not-allowed disabled:opacity-50"
                     data-testid="browser-handoff-done"
                   >
                     Done
@@ -173,7 +173,7 @@ export function BrowserHandoffCard(props: BrowserHandoffCardProps): JSX.Element 
                 <Show when={error()}>
                   {message => (
                     <p
-                      class="mt-2 text-xs text-red-300"
+                      class="mt-2 text-xs text-status-error-text"
                       role="alert"
                       data-testid="browser-handoff-error"
                     >

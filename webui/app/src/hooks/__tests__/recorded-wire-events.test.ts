@@ -15,7 +15,7 @@ import {
   buildCardsWithLinkSpans,
   convertSessionEventToCard,
   createTimelineFromEvents,
-} from '../useActivityTimeline';
+} from '@agent-harbor/webui-shared/hooks/useActivityTimeline';
 import { RECORDED_FIXTURES } from '../../stories/fixtures/recorded';
 
 /**

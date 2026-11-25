@@ -1,7 +1,9 @@
 ---
 status: Approved
-last_updated: 2026-11-09
+last_updated: 2026-11-24
 ---
+
+<!-- cspell:ignore shuold -- verbatim operator quotes keep their typos -->
 
 # Fleet Popup
 
@@ -9,6 +11,26 @@ last_updated: 2026-11-09
 > [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup) and
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
+>
+> ☐ **Amended (proposed 2026-11-24; operator answers of 2026-11-25 recorded in [Operator-Capacity.md](Operator-Capacity.md); dialog under redesign).** This popup
+> becomes one presentation of the [fleet summary](Fleet-Summary.md), which
+> now owns the content (vital signs, balance, fleet rows, remedies, the
+> per-factor drill-downs) and its data feed; the WebUI's fleet pulse strip
+> and dialog are the other. The operator, 2026-11-24: "BTW, what I'm
+> describing here shuold be specified once in the spec and it should govern
+> both the tray icon popup and this popup." The approved text below is kept;
+> the amended passages are marked _Amended 2026-11-24_.
+>
+> ☐ **Amended 2026-11-25 (the operator chose the layout).** The popup
+> presents [Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation):
+> the WebUI dialog's settled layout at the popup's size. The layout below
+> is the amended one; the balance bars, the balance square and the fleet
+> rows of the earlier text are superseded (marked where they appear).
+>
+> **For implementers:** what is settled and what is still moving, and what
+> this popup should do today in each case, is
+> [Fleet-Summary.md → Design status for implementers](Fleet-Summary.md#design-status-for-implementers),
+> kept current with every operator decision.
 
 ## Summary
 
@@ -21,6 +43,11 @@ waste, and what to do about it. It shows the [balance](Balance-Model.md), the
 fleet's vital statistics, and at most two [remedies](Remedies.md). It is a
 glance surface, not a dashboard. Every row links to the page of the app that
 owns the detail.
+
+_Amended 2026-11-24:_ what the popup shows is defined by
+[Fleet-Summary.md → Content](Fleet-Summary.md#content); this document keeps
+the popup's window, layout, platform behaviour and footprint. Where the two
+differ, Fleet-Summary.md's content and this document's presentation hold.
 
 ## Opening and closing
 
@@ -55,33 +82,44 @@ owns the detail.
   ([Slint-Tier1-Launcher-PRD.md → Visual Requirements](../Slint-Tier1-Launcher-PRD.md#visual-requirements)):
   neutral surfaces, one accent, amber for warnings and red for errors, macOS
   translucency, system light and dark themes, no nested cards.
-- No dollar figure appears anywhere in the popup
-  ([WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)). Offers that
-  cost money show their price on the offer page they open
+- Money follows
+  [WUI-AREQ1](../WebUI-PRD.md#wui-areq1) (amended 2026-11-25): what the
+  subscriptions saved against API rates, the subscription spend where there is
+  room, and API-rate equivalents labelled as such, in the Token burn details
+  ([Fleet-Summary.md → The tree of details](Fleet-Summary.md#the-tree-of-details)).
+  Offers that cost money show their price on the offer page they open
   ([Remedies.md → Prices](Remedies.md#prices)).
 
 ## Layout
 
 From top to bottom:
 
+_Amended 2026-11-25_ ([Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation)):
+
 ```text
 ┌────────────────────────────────────────────┐
-│ 12 active on 5 machines · 3.4k tok/s · 88% │  header
+│ 12 active · 3 waiting · answer 4m          │  header
+│ 3.4k tok/s · 88% on 5 machines             │
 ├────────────────────────────────────────────┤
-│ Limited by backlog: 6 of 14 sessions       │  balance
-│ Inference ████████████████████████░░░ 22   │
-│ Compute   ██████████████░░░░░░░░░░░░░ 14   │
-│ Backlog   ██████│                       6  │
-│           ↑ throughput 6                   │
-│ macOS: limited by compute (2 of 5)       › │
-│ ⚠ 31 session-hours of quota reset in 21 h │
+│ Sessions  12 working · 3 waiting   ↩ 4m  › │  indicators: the last
+│ ▁▂▃▅▅▆▅▅▆▆▇▆▆▅▆▇▇▆  -–-–-–-–-–-–-–-–-–-  │  hour, 24 px each;
+│ Token burn  ▼ 3.4k tok/s · 88% of 3.9k   › │  a click opens the
+│ ∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿ ──────── target ── │  app's dialog with
+│ Fleet CPU  62% avg · 91% high          6 › │  it in focus
+│ ‾‾⁀⁀‾‾⁀⁀‾‾ ──────── ideal ── ____‿‿____  │
 ├────────────────────────────────────────────┤
-│ Machines  ● 3 room  ● 1 full  ○ 1 offline  │  fleet
-│ Accounts  7 in rotation · 1 exhausted 4h › │
-│ Work      6 running · 0 ready · 6 on you › │
+│ The current bottleneck is ready work:      │  bottleneck
+│ 6 sessions can run; 14 could without it.   │
+│ Keep the fleet busy by reviewing the 2   › │  what would help
+│   plans waiting on you                     │  (two)
+│ Keep the fleet busy by starting a spe…   › │
 ├────────────────────────────────────────────┤
-│ Review 2 plans waiting on you            › │  remedies
-│ Start a spec-review hunt in agent-harbor › │
+│ You        █████│█████████            16 › │  capacity now: bars
+│ Accounts   █████│██████████████       22 › │  on one scale, the
+│ Machines   █████│███████              14 › │  rule is what runs
+│ Ready work █████│                      6 › │
+├────────────────────────────────────────────┤
+│ ⚠ 32 session-hours of team-pool-b quota … │  going to waste
 ├────────────────────────────────────────────┤
 │ Open Agent Harbor · Account limits · Health│  footer
 └────────────────────────────────────────────┘
@@ -91,10 +129,38 @@ From top to bottom:
 
 The same numbers as the tooltip, with the same scope rules and the same
 `degraded` suffix
-([Agent-Harbor-GUI.md → Fleet scope](../Agent-Harbor-GUI.md#fleet-scope)). The
-popup and the icon never disagree.
+([Agent-Harbor-GUI.md → Fleet scope](../Agent-Harbor-GUI.md#fleet-scope)), and
+the sessions waiting for input with the operator response latency
+([Fleet-Summary.md → Vital signs](Fleet-Summary.md#vital-signs)): "12 active
+· 3 waiting · answer 4m", then "3.4k tok/s · 88% on 5 machines" ("longest
+wait 12m" until the server records answers). The popup and the icon never
+disagree. Under it, a 24 px sparkline of the last hour's burn rate with the
+target as a thin solid line at two thirds of its height, from the frames the
+Background Process receives while the popup is open.
+
+_Amended 2026-11-24 (proposed, presenting
+[Fleet-Summary.md](Fleet-Summary.md), the operator's requests of that day):_
+the waiting count, the operator response latency and the burn sparkline.
 
 ### Balance
+
+_Amended 2026-11-25:_ the balance is the bottleneck sentence, the two
+remedies phrased as outcomes and the four capacity rows of the amended
+layout ([Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation));
+the headline, bars and square below are superseded and kept as the approved
+record.
+_Amended 2026-11-25_ ([FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
+the section reads in three states, `normal`, `remedies-left` (the bottleneck
+sentence, then "What's left before the practical limit" without
+`backlog.unblock`, the first highlighted) and `near-practical-limit` (the
+reassurance and "Nothing to do: this is a healthy load."), and, while
+inference is capped, ends the sentence "Inference is at the workspace's
+limit." ([Fleet-Summary.md → Balance](Fleet-Summary.md#balance)).
+_Amended 2026-11-25_ (the operator): the capacities are named You,
+**Inference**, Machines and Ready work ("Accounts" is no longer a capacity
+name), and a `release.*` remedy is never one of the two remedies: it has
+its own "Going to waste" line under them, in every state
+([Fleet-Summary.md → Remedies](Fleet-Summary.md#remedies)).
 
 - **Headline.** It names the state of the pool `any` from the
   [balance model](Balance-Model.md#binding-resource-and-state): "Limited by
@@ -107,6 +173,21 @@ popup and the icon never disagree.
   is drawn light. Bars of equal length are chosen over a triangle or radar
   chart because lengths on a common axis can be compared at a glance, and the
   slack reads directly as the part past the rule.
+  _Amended 2026-11-24 (proposed; operator answers of 2026-11-25 recorded in Operator-Capacity.md;
+  [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)):_
+  the bars are replaced by the **balance square** of the four capacities
+  (inference, compute, backlog and operator) at 96 px, with four factor rows
+  beside it: name, sustainable sessions, "limiting" on the binding ones.
+  Its geometry, and why it keeps the bars' common-scale property, are
+  [Fleet-Summary.md → The balance square](Fleet-Summary.md#the-balance-square).
+  While the operator is away and binds, the headline says so ("Limited by
+  you, away until 09:00").
+- _Amended 2026-11-24:_ **Factors drill down.** Each bar (now each factor
+  row and each corner of the square) is a control
+  (Tab, Enter): it opens the app on the fleet dialog's drill-down for that
+  factor (`agent-harbor://fleet/<factor>`,
+  [Fleet-Summary.md → Drill-downs](Fleet-Summary.md#drill-downs)), whose
+  plots need more room than this window. The popup closes after it opens.
 - **Other pools.** One line per other pool in deficit, worst first, up to two,
   each linking to the WebUI capacity panel filtered to that pool.
 - **Perishable surplus.** The largest
@@ -116,11 +197,24 @@ popup and the icon never disagree.
 
 ### Fleet
 
+_Amended 2026-11-25:_ superseded as a section: machines are in the Fleet CPU
+indicator's executor status, accounts in the Inference capacity row, work in
+the Sessions indicator and the Ready work row.
+
 Three rows, each linking to its page:
 
-- **Machines.** Executor counts by host-room verdict
-  ([Fleet-Capacity.md → Signal 1](../Fleet-Capacity.md#signal-1-host-room)),
-  offline ones hollow. With up to six executors the row lists them by name.
+- **Machines.** "N/M executors" (available of all, the executor summary),
+  "▲n" overloaded machines, and the
+  [fleet CPU profile](Fleet-Summary.md#fleet-cpu-profile) at 120 × 16 px:
+  a line, as in the WebUI strip (one algorithm): the executors along x with
+  the most loaded at the left descending to the right (the operator,
+  2026-11-24: "the most loaded ones to the left"), each one's demand over
+  the ideal, the ideal a thin reference line, excess above it shaded warning
+  to error, offline machines a dotted baseline at the right end in
+  proportion to their number. Without CPU samples the
+  profile shows the ideal and the offline share alone. (_Amended
+  2026-11-24_; it replaces the counts by host-room verdict, which the fleet
+  dialog's Machines row keeps.)
 - **Accounts.** Accounts in rotation, exhausted ones with their soonest reset,
   and the count needing a login. Links to `agent-harbor://account-limits`.
 - **Work.** Running sessions, ready work, and work waiting on the operator.
@@ -141,6 +235,11 @@ Open Agent Harbor, Account limits, and Health
 ([Agent-Harbor-GUI.md → Health Page](../Agent-Harbor-GUI.md#health-page-proposed)).
 
 ## Data feed
+
+_Amended 2026-11-24:_ the reads, their sources and the backend gaps are
+listed once in [Fleet-Summary.md → Data sources and gaps](Fleet-Summary.md#data-sources-and-gaps);
+the rules below (local daemon only, subscribe while open, never wake the
+daemon) still govern the popup.
 
 - The daemon serves the balance on its local loopback API, as it does for the
   tray: `GET /api/v1/fleet/balance` and its `balance` SSE event. It aggregates
@@ -174,13 +273,20 @@ Process's resident memory stays within its budget when the popup is not used
 ## Accessibility
 
 - Every bar exposes its value as text in the accessibility tree ("Inference:
-  22 sessions; Compute: 14; Backlog: 6, limiting").
+  22 sessions; Compute: 14; Backlog: 6, limiting"). _Amended 2026-11-24:_ the
+  four factor rows do, operator included, and the square carries the name
+  [Fleet-Summary.md → Accessibility](Fleet-Summary.md#accessibility) gives
+  it.
 - Tab moves through the rows and actions in visual order. Enter activates.
   Esc closes.
 - State is never conveyed by colour alone. The binding bar is also named in
   the headline, and perishable surplus carries a warning glyph.
 
 ## Other surfaces
+
+_Amended 2026-11-24:_ the WebUI's fleet pulse strip (the left sidebar's top
+row) and its fleet dialog present the same summary
+([Fleet-Summary.md → WebUI presentation](Fleet-Summary.md#webui-presentation)).
 
 The WebUI capacity panel
 ([Fleet-Capacity.md → Surfaces](../Fleet-Capacity.md#surfaces)) shows the same
@@ -204,3 +310,6 @@ never disagree.
   daemon stopped, no process start is observed.
 - **Accessibility.** The accessibility tree carries the bar values and the
   headline for every fixture state.
+- _Amended 2026-11-24:_ **Balance square.** Fixture snapshots with the
+  operator binding (present and away), balanced, and three binding factors
+  render the square's documented corners in both themes.

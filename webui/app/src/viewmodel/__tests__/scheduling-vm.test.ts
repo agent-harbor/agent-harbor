@@ -14,13 +14,17 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-import { SchedulingVM, type SchedulingTimer, type ValidateScheduleFn } from '../scheduling-vm';
+import {
+  SchedulingVM,
+  type SchedulingTimer,
+  type ValidateScheduleFn,
+} from '@agent-harbor/webui-shared/viewmodel/scheduling-vm';
 import {
   ScheduledTasksClient,
   ScheduledTasksClientError,
   type ValidateScheduleRequest,
   type ValidateScheduleResponse,
-} from '../../services/scheduled-tasks-client';
+} from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 
 // =============================================================================
 // Fake timer harness (deterministic, no vi.useFakeTimers global mutation)

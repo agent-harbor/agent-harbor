@@ -1,0 +1,47 @@
+#+TITLE: A registered push was neither landed nor bounced within an hour, while the landing queue's heartbeat stayed fresh
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: landing queue on nixos-ci-bare-004 (pid 3734842, unit agent-harbor-land-queue.service), observed from nixos-ci-bare-001
+  :area: scripts/land_queue.py (queue service), landing-queue pilot (policy §8)
+  :END:
+
+* Observed
+
+  - =minimax-impl= (registered as =nixos-ci-bare-001:minimax-impl@subs-mgr=) was
+    pushed at 2026-11-25T00:44:15Z, fast-forward from =993437e81e= (its last
+    landing, as =ad39f17a01=) to =510099bf77=, after merging =origin/agents=
+    (R1, R2 kept). The push's pre-push gate reported the branch as registered
+    and left the lint to the queue.
+  - At 2026-11-25T01:45:49Z (61 min later) =python3 scripts/land_queue.py
+    status --branch minimax-impl= still showed only the earlier landing: no
+    landing and no bounce of =510099bf77=.
+  - The queue's own health at that time: =heartbeat 7 min ago= (not STALE),
+    =depth 6 ready candidate(s) measured at 2026-11-24T22:53:57Z= (a depth
+    measurement almost three hours old), =last landing: ux-home@8dfe03b5c72e as
+    1dd6d08dd644 at 2026-11-25T00:27:11Z= (no landing of any branch for 78 min).
+  - The journal on the gate host could not be read from 001 (no SSH access);
+    the service was not restarted or signalled.
+
+* Follow-up (2026-11-25T02:16Z)
+
+  The queue resumed: it landed =hub-perf-obs@d43eb3a80429= as =2c4262e09b09= at
+  01:46:22Z and re-measured its depth at 01:46:37Z (14 ready candidates). The
+  78-minute gap without a landing and the three-hour-old depth figure point at a
+  long gate in progress rather than a stopped queue; the status did not say so
+  while it ran, which is what made the push look lost. =510099bf77= was still
+  neither landed nor bounced at 02:16Z, behind that backlog.
+
+* Expected
+
+  A registered push lands or bounces within about 45 min (the pilot's target
+  median), or the status shows that it is waiting (deferred by the branch
+  interval, or queued behind a gate in progress).
+
+* Next steps
+
+  - Someone with access to nixos-ci-bare-004 reads =journalctl --user -u
+    agent-harbor-land-queue.service= around 00:27–01:45Z to see whether a gate
+    was running, and why the depth measurement did not refresh.

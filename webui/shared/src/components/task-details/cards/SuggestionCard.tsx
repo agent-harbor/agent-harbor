@@ -129,7 +129,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
       >
         {/* Pending-count header (the approver-surface pending-proposal count). */}
         <div class="mb-2 flex items-center gap-2" data-testid="suggestion-pending-header">
-          <span class="text-xs font-bold tracking-wider text-cyan-300 uppercase">Suggestions</span>
+          <span class="text-xs font-bold tracking-wider text-brand uppercase">Suggestions</span>
           <SuggestionPendingBadge count={suggestions().length} />
         </div>
 
@@ -159,16 +159,19 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
 
             return (
               <div
-                class="mb-3 rounded-lg border border-cyan-500/40 bg-cyan-950/20 px-4 py-3"
+                class="mb-3 rounded-lg border border-brand-primary/40 bg-brand-primary/5 px-4 py-3"
                 data-testid="suggestion-item"
                 data-suggestion-id={suggestion.id}
                 data-status={suggestion.status}
               >
                 {/* Header — SUGGESTION label + suggester attribution. */}
                 <div class="mb-2 flex items-center gap-2">
-                  <span class="h-2 w-2 flex-shrink-0 rounded-full bg-cyan-400" aria-hidden="true" />
                   <span
-                    class="text-xs font-bold tracking-wider text-cyan-300 uppercase"
+                    class="h-2 w-2 flex-shrink-0 rounded-full bg-brand-primary"
+                    aria-hidden="true"
+                  />
+                  <span
+                    class="text-xs font-bold tracking-wider text-brand uppercase"
                     data-testid="suggestion-label"
                   >
                     SUGGESTION
@@ -197,7 +200,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                     value={editText()}
                     onInput={e => setEditText(suggestion.id, e.currentTarget.value)}
                     rows={3}
-                    class="mb-3 w-full resize-none rounded border border-cyan-500/40 bg-transparent p-2 text-sm text-primary outline-none placeholder-muted focus:border-cyan-400"
+                    class="mb-3 w-full resize-none rounded border border-brand-primary/40 bg-transparent p-2 text-sm text-primary outline-none placeholder-muted focus:border-brand-primary"
                     data-testid="suggestion-edit-input"
                     aria-label="Edit suggestion before approving"
                   />
@@ -205,7 +208,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
 
                 {/* Inline decision error (kept for retry). */}
                 <Show when={error()}>
-                  <p class="mb-2 text-xs text-red-400" data-testid="suggestion-error">
+                  <p class="mb-2 text-xs text-status-error" data-testid="suggestion-error">
                     {error()}
                   </p>
                 </Show>
@@ -226,7 +229,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       onInput={e => setDismissReason(e.currentTarget.value)}
                       rows={2}
                       placeholder="Why is this being dismissed?"
-                      class="w-full resize-none rounded border border-red-500/40 bg-transparent p-2 text-sm text-primary outline-none placeholder-muted focus:border-red-400"
+                      class="w-full resize-none rounded border border-status-error/40 bg-transparent p-2 text-sm text-primary outline-none placeholder-muted focus:border-status-error"
                       data-testid="suggestion-dismiss-reason"
                       aria-label="Dismiss reason (optional)"
                     />
@@ -241,7 +244,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       type="button"
                       disabled={!canDecide()}
                       onClick={() => void confirmDismiss(suggestion.id)}
-                      class="cursor-pointer rounded-lg border border-red-500/40 bg-red-500/20 px-3 py-1.5 text-sm font-medium text-red-300 transition-colors hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                      class="cursor-pointer rounded-lg border border-status-error/40 bg-status-error/20 px-3 py-1.5 text-sm font-medium text-status-error-text transition-colors hover:bg-status-error/30 disabled:cursor-not-allowed disabled:opacity-50"
                       data-testid="suggestion-dismiss-confirm"
                     >
                       {submitting() ? 'Dismissing…' : 'Confirm dismiss'}
@@ -263,7 +266,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       type="button"
                       disabled={!canDecide()}
                       onClick={() => void approve(suggestion.id)}
-                      class="cursor-pointer rounded-lg border border-green-500/40 bg-green-500/20 px-3 py-1.5 text-sm font-medium text-green-300 transition-colors hover:bg-green-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                      class="cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-3 py-1.5 text-sm font-medium text-status-success-text transition-colors hover:bg-status-success/30 disabled:cursor-not-allowed disabled:opacity-50"
                       data-testid="suggestion-approve-edit"
                     >
                       {submitting() ? 'Approving…' : 'Approve edit'}
@@ -284,7 +287,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       type="button"
                       disabled={!canDecide()}
                       onClick={() => void approve(suggestion.id)}
-                      class="cursor-pointer rounded-lg border border-green-500/40 bg-green-500/20 px-3 py-1.5 text-sm font-medium text-green-300 transition-colors hover:bg-green-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                      class="cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-3 py-1.5 text-sm font-medium text-status-success-text transition-colors hover:bg-status-success/30 disabled:cursor-not-allowed disabled:opacity-50"
                       data-testid="suggestion-approve"
                     >
                       {submitting() ? 'Approving…' : 'Approve'}
@@ -302,7 +305,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       type="button"
                       disabled={!canDecide()}
                       onClick={() => beginDismiss(suggestion.id)}
-                      class="cursor-pointer rounded-lg border border-red-500/40 bg-red-500/20 px-3 py-1.5 text-sm font-medium text-red-300 transition-colors hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                      class="cursor-pointer rounded-lg border border-status-error/40 bg-status-error/20 px-3 py-1.5 text-sm font-medium text-status-error-text transition-colors hover:bg-status-error/30 disabled:cursor-not-allowed disabled:opacity-50"
                       data-testid="suggestion-dismiss"
                     >
                       Dismiss
@@ -331,7 +334,7 @@ export function SuggestionPendingBadge(props: { count: number }): JSX.Element {
   return (
     <Show when={props.count > 0}>
       <span
-        class="inline-flex min-w-[1.25rem] items-center justify-center rounded-full border border-cyan-500/40 bg-cyan-500/20 px-1.5 py-0.5 text-[11px] font-bold text-cyan-300"
+        class="inline-flex min-w-[1.25rem] items-center justify-center rounded-full border border-brand-primary/40 bg-brand-primary/20 px-1.5 py-0.5 text-[11px] font-bold text-brand"
         data-testid="suggestion-pending-badge"
         aria-label={`${props.count} pending suggestion${props.count === 1 ? '' : 's'}`}
       >

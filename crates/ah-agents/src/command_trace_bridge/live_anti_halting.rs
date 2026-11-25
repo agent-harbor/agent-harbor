@@ -147,7 +147,7 @@
 //! * **The in-band takeover ([`LiveCommands::deliver_in_band`]).** A conclusion
 //!   resolved to `InBand` is handed to the installed [`CommandTakeover`]
 //!   transport, which detaches the hung command from the agent (its tool call
-//!   returns exit 130 with the `[AH-ANTI-HALT]` block) and hands back the
+//!   returns exit 119 with the `[AH-ANTI-HALT]` block) and hands back the
 //!   surviving tree; the monitor adopts it into its
 //!   [`ah_background_proc::BackgroundProcessManager`] and publishes nothing for
 //!   the conclusion. When no transport is installed, or it cannot complete the
@@ -262,7 +262,7 @@ const PENDING_LAUNCH_TTL: Duration = Duration::from_secs(120);
 ///
 /// A conclusion resolved to [`StallDelivery::InBand`] means the hung foreground
 /// command must be **detached from the agent** — its tool call completed with
-/// the synthetic exit code 130 and the `[AH-ANTI-HALT]` block as its output —
+/// the synthetic exit code 119 and the `[AH-ANTI-HALT]` block as its output —
 /// while the process tree keeps running on a recorder-owned terminal
 /// (`specs/Agent-Anti-Halting.md` § "Interactive Process Background
 /// Management"). The detachment is performed by whoever owns the agent's I/O
@@ -275,7 +275,7 @@ const PENDING_LAUNCH_TTL: Duration = Duration::from_secs(120);
 /// phase 2b): the command-trace shim runs every command the agent starts
 /// under a relay, whose keeper runs the command in a session of its own on
 /// descriptors it relays to the agent's, so that at a takeover it can hand
-/// them to the recorder while the relay returns the block with exit 130
+/// them to the recorder while the relay returns the block with exit 119
 /// (`specs/Agent-Anti-Halting.md` § "Interactive Process Background
 /// Management" → "Implementation", with what each surveyed harness waits for).
 /// The recorder installs it with [`LiveAntiHaltingSetup::with_takeover`];
@@ -2029,7 +2029,7 @@ impl LiveCommands {
     ///
     /// The hung foreground command is taken over through the installed
     /// [`CommandTakeover`] transport: its tool call completes with the
-    /// synthetic exit code 130 and the `[AH-ANTI-HALT]` block as its output,
+    /// synthetic exit code 119 and the `[AH-ANTI-HALT]` block as its output,
     /// and the surviving process tree is adopted into the
     /// [`BackgroundProcessManager`] (snapshot / send-keys / kill, and
     /// terminated at session end). The class-1 producer then publishes nothing
@@ -2055,7 +2055,7 @@ impl LiveCommands {
                 pid = conclusion.subject.pid,
                 diagnosis_id = %conclusion.diagnosis_id,
                 "took the hung foreground command over (auto_background); the agent's tool call \
-                 returned exit 130 with the [AH-ANTI-HALT] block, and Agent Harbor now owns its \
+                 returned exit 119 with the [AH-ANTI-HALT] block, and Agent Harbor now owns its \
                  tree"
             );
             return;
@@ -2410,7 +2410,7 @@ impl LiveCommands {
         self.test_commands.clear();
         // Session end: Agent Harbor owns every taken-over (`auto_background`)
         // process tree, because the agent harness was told the command exited
-        // 130, so terminate and reap them all before the session reaches a
+        // 119, so terminate and reap them all before the session reaches a
         // terminal state (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
         // Guarantees" item 2). A session with no takeover leaves nothing to do.
         let survivors = self.background.terminate_all();
@@ -6523,7 +6523,7 @@ mod tests {
 
     /// Deliverable 2: with a takeover transport, an `auto_background`
     /// conclusion is delivered in-band — the transport is handed the command's
-    /// `[AH-ANTI-HALT]` block (synthetic exit code 130), the tree is adopted
+    /// `[AH-ANTI-HALT]` block (synthetic exit code 119), the tree is adopted
     /// into the background manager under the command's description and **not**
     /// published on the queue — and session end terminates the taken-over tree.
     #[cfg(unix)]
@@ -6571,7 +6571,9 @@ mod tests {
         );
         assert!(block.contains("CLASSIFICATION: interactive"), "{block}");
         assert!(
-            block.contains("Exit code: 130 (synthetic - process backgrounded)"),
+            block.contains(
+                "Exit code: 119 (detached - still running, not a failure; do not re-run)"
+            ),
             "{block}"
         );
         assert_eq!(live.background.taken_over_count(), 1, "the tree is adopted");
@@ -6965,7 +6967,7 @@ mod tests {
     /// end at this layer: a real command blocked on its input, spawned under a
     /// real relay the way a harness spawns one (its own session, pipes), is
     /// detached from the process waiting on it — which exits **normally** with
-    /// 130 and the `[AH-ANTI-HALT]` block as its output — while the command
+    /// 119 and the `[AH-ANTI-HALT]` block as its output — while the command
     /// keeps running, owned by the manager: the snapshot shows what it printed,
     /// `send_keys` reaches its standard input and it reacts, and session end
     /// terminates it.
@@ -7020,7 +7022,7 @@ mod tests {
         );
         conclude(&mut live);
 
-        // The process the agent waits on returned, normally, with 130.
+        // The process the agent waits on returned, normally, with 119.
         let status = released_within(&mut child, Duration::from_secs(30), &log).await;
         drop(agent_input);
         log.line(format!("the agent's child ended: {status:?}"));
@@ -7036,11 +7038,15 @@ mod tests {
         let _ = agent_output.read_to_string(&mut returned);
         log.line(format!("the agent's tool output: {returned:?}"));
         assert!(
-            returned.starts_with("Proceed? [y/N] \n[AH-ANTI-HALT] Process moved to background"),
+            returned.starts_with(
+                "Proceed? [y/N] \n[AH-ANTI-HALT] Command detached - still running, not a failure"
+            ),
             "the command's own output, then the block on a line of its own: {log}"
         );
         assert!(
-            returned.contains("Exit code: 130 (synthetic - process backgrounded)"),
+            returned.contains(
+                "Exit code: 119 (detached - still running, not a failure; do not re-run)"
+            ),
             "{log}"
         );
         assert!(
@@ -7201,7 +7207,7 @@ mod tests {
             "the agent saw the prompt before the takeover: {log}"
         );
         assert!(
-            shown.contains("[AH-ANTI-HALT] Process moved to background"),
+            shown.contains("[AH-ANTI-HALT] Command detached - still running, not a failure"),
             "the block reaches the agent on its terminal too: {log}"
         );
 
@@ -7259,7 +7265,7 @@ mod tests {
     ///   call is still waiting on its command, which is still relayed;
     /// * `auto_background` — the command is **detached from the agent**: the
     ///   process the agent waits on exits normally with the synthetic exit
-    ///   code 130 and the `[AH-ANTI-HALT]` block as its output, the command
+    ///   code 119 and the `[AH-ANTI-HALT]` block as its output, the command
     ///   itself keeps running under the manager, and nothing reaches the
     ///   queue.
     #[cfg(unix)]
@@ -7399,8 +7405,10 @@ mod tests {
         let _ = detached_output.read_to_string(&mut returned);
         log.line(format!("auto_background: the tool output was {returned:?}"));
         assert!(
-            returned.contains("[AH-ANTI-HALT] Process moved to background")
-                && returned.contains("Exit code: 130 (synthetic - process backgrounded)"),
+            returned.contains("[AH-ANTI-HALT] Command detached - still running, not a failure")
+                && returned.contains(
+                    "Exit code: 119 (detached - still running, not a failure; do not re-run)"
+                ),
             "`auto_background`: with the block as its output: {log}"
         );
         assert_eq!(

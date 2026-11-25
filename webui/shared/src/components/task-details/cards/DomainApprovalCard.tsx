@@ -117,14 +117,14 @@ export function DomainApprovalCard(props: DomainApprovalCardProps): JSX.Element 
 
             return (
               <div
-                class="mb-3 rounded-lg border border-amber-500/40 bg-amber-950/20 px-4 py-3"
+                class="mb-3 rounded-lg border border-question-border bg-question-bg px-4 py-3"
                 data-testid="domain-approval-item"
                 data-request-id={approval.id}
               >
                 {/* Header */}
                 <div class="mb-2 flex items-center gap-2">
                   <svg
-                    class="h-4 w-4 flex-shrink-0 text-amber-400"
+                    class="h-4 w-4 flex-shrink-0 text-status-waiting-text"
                     fill="none"
                     stroke="currentColor"
                     viewBox="0 0 24 24"
@@ -137,7 +137,7 @@ export function DomainApprovalCard(props: DomainApprovalCardProps): JSX.Element 
                       d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
                     />
                   </svg>
-                  <span class="text-sm font-medium text-amber-300">Network access request</span>
+                  <span class="text-sm font-medium text-question-fg">Network access request</span>
                 </div>
 
                 {/* Spec framing */}
@@ -150,7 +150,7 @@ export function DomainApprovalCard(props: DomainApprovalCardProps): JSX.Element 
 
                 {/* Error */}
                 <Show when={error()}>
-                  <p class="mb-2 text-xs text-red-400" data-testid="domain-approval-error">
+                  <p class="mb-2 text-xs text-status-error" data-testid="domain-approval-error">
                     {error()}
                   </p>
                 </Show>
@@ -163,9 +163,9 @@ export function DomainApprovalCard(props: DomainApprovalCardProps): JSX.Element 
                         type="button"
                         disabled={!canSubmit(action)}
                         onClick={() => void run(approval.id, action)}
-                        class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-200 focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none ${
+                        class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-base focus-visible:ring-2 focus-visible:ring-status-success focus-visible:outline-none ${
                           canSubmit(action)
-                            ? 'cursor-pointer border-emerald-500/40 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                            ? 'cursor-pointer border-status-success/40 bg-status-success/20 text-status-success-text hover:bg-status-success/30'
                             : 'cursor-not-allowed border-bdr bg-surface-hover text-muted'
                         }`}
                         data-testid={`domain-approval-${action}`}
@@ -178,10 +178,10 @@ export function DomainApprovalCard(props: DomainApprovalCardProps): JSX.Element 
                     type="button"
                     disabled={submitting()}
                     onClick={() => void run(approval.id, 'deny')}
-                    class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-200 focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:outline-none ${
+                    class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-base focus-visible:ring-2 focus-visible:ring-status-error focus-visible:outline-none ${
                       submitting()
                         ? 'cursor-not-allowed border-bdr bg-surface-hover text-muted'
-                        : 'cursor-pointer border-red-500/40 bg-red-500/20 text-red-300 hover:bg-red-500/30'
+                        : 'cursor-pointer border-status-error/40 bg-status-error/20 text-status-error-text hover:bg-status-error/30'
                     }`}
                     data-testid="domain-approval-deny"
                   >

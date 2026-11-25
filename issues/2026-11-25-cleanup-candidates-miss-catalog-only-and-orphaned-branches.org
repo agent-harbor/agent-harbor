@@ -1,0 +1,53 @@
+#+TITLE: Cleanup candidates miss catalog-only branches and do not say a branch is an orphan
+
+* Issue
+  :PROPERTIES:
+  :status: open; the amendment (BO1) was approved by Zahary Karadjov, 2026-11-25, and is in =specs/Task-Resource-Management.md= § 6; the candidate computation is not implemented yet
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =wa3b-impl= @ =5d2f583dd9c= (code reading)
+  :area: =crates/ah-fs-snapshots/src/cleanup.rs= (=compute_cleanup_candidates=); =specs/Task-Resource-Management.md= § 6
+  :owner: =milestones/Task-Resource-Management.milestones.org= (M5, M10)
+  :severity: medium (no data loss; orphaned branches accumulate without a signal)
+  :END:
+
+* Context
+
+  WA3b D1 makes branches a tree of genesis with independent lifetimes: deleting
+  a branch leaves its children, which keep their recorded parent. The operator
+  decided (HC1, Zahary Karadjov, 2026-11-25) that such an orphan is "just an
+  obligation to eventually close it like its parent branch was", closed through
+  the supervision model's level-triggered notifications by a user or a manager,
+  and that WA3b adds no reclamation mechanism.
+
+  The obligation is Task-Resource-Management's: every branch is a durable
+  cleanup obligation (§ 1), and § 6 surfaces abandoned branches as
+  level-triggered =ResourceCleanupSuggested= candidates.
+  =specs/Agent-Session-Supervision.md= § "Relationship to resource and session
+  lifetime" defers the branch obligation to that spec.
+
+* Observed
+
+  1. =compute_cleanup_candidates= derives candidates only from ledger intents.
+     A branch recorded only in the branch catalog (=branch_workspaces=: git
+     worktrees, Btrfs subvolumes, in-place working copies) is never a
+     candidate, so an orphaned child of those kinds raises no signal at all.
+     ZFS is skipped on the generic surface by design (the reconciler and
+     =ah gc zfs-snapshots= own its clone/origin closure).
+  2. A =CleanupCandidate= names provider, kind, owning branch, age, size and
+     reason, but not the branch's creating session or its genesis parent, so
+     a manager cannot tell an orphan of a finished session from a branch
+     someone is still using.
+
+* Expected
+
+  § 6 says "Abandoned branches are surfaced to the user with an offer to
+  clean up" (Goals) for every branch. The proposed amendment (BO1) makes every
+  live branch, ledger or catalog-only, a candidate on the same threshold, and
+  has the candidate name its creating session and parent, marked =(deleted)=
+  when gone. It adds no reclaim path.
+
+* Not done in WA3b
+
+  WA3b records the creating session and parent and shows orphans in
+  =ah branch list=; it does not change the candidate computation, which
+  belongs to this plan and waits for BO1.

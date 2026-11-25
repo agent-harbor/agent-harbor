@@ -113,13 +113,16 @@ export function ShortcutButton(props: {
   class?: string;
   testId?: string;
   ref?: (element: HTMLButtonElement) => void;
+  /** Its panel is open: the button shows pressed. */
+  on?: boolean;
 }): JSX.Element {
   const enabled = () => props.shortcut.enabled?.() ?? true;
   return (
     <button
       type="button"
       ref={element => props.ref?.(element)}
-      class={`group ${props.display ?? 'inline-flex'} h-5 flex-none items-center gap-1 whitespace-nowrap rounded-md px-1 font-mono text-xs leading-none ${barIconToneClass()} ${props.class ?? ''}`}
+      class={`group ${props.display ?? 'inline-flex'} h-5 flex-none items-center gap-1 whitespace-nowrap rounded-md px-1 text-xs leading-none ${barIconToneClass(props.on)} ${props.class ?? ''}`}
+      aria-expanded={props.on}
       disabled={!enabled()}
       aria-label={`${props.shortcut.label} (${props.shortcut.keys})`}
       aria-keyshortcuts={props.shortcut.ariaKeys}
@@ -132,10 +135,13 @@ export function ShortcutButton(props: {
       }}
       onClick={() => props.shortcut.run()}
     >
-      <span class="font-bold text-secondary group-hover:text-heading group-disabled:text-muted">
-        {props.shortcut.keys}
+      {/* One look on both sides of the bar: the key a key cap (the shared
+          `.kbd`, as the search box's), never brighter than its label (the
+          operator, 2026-11-21); both dim when the hint has nothing to do. */}
+      <kbd class="kbd group-disabled:text-muted">{props.shortcut.keys}</kbd>
+      <span class="font-manrope text-secondary group-enabled:group-hover:text-heading group-aria-expanded:text-heading group-disabled:text-muted">
+        {props.shortcut.label}
       </span>
-      <span class="text-muted group-hover:text-heading">{props.shortcut.label}</span>
     </button>
   );
 }
