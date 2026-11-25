@@ -364,6 +364,33 @@ async function openTaskPage(page: Page, state: FeedbackState) {
 }
 
 /**
+ * Open the pending request's row in the question strip. A request is one
+ * collapsed row above the composer; a click on it grows its form in place
+ * (WebUI-Task-Details-Page.md TDP-AREQ22, feedback.md FB-27/28).
+ */
+async function openQuestion(page: Page, state: FeedbackState) {
+  const row = page.locator(`[data-testid="feedback-request-${state.feedbackId}"]:visible`);
+  await expect(row).toBeVisible();
+  if ((await row.getAttribute('aria-expanded')) !== 'true') await row.click();
+  await expect(row).toHaveAttribute('aria-expanded', 'true');
+  const body = page.locator(`[data-testid="feedback-request-body-${state.feedbackId}"]:visible`);
+  await expect(body).toHaveAttribute('data-expanded', '');
+  // The form grows from the row (a grid-rows transition): wait until its box
+  // stops changing, so a click is not aimed at a form still moving (input to
+  // the sandboxed, out-of-process form iframe is routed by the last drawn
+  // frame; see submitThroughForm).
+  let last = '';
+  await expect
+    .poll(async () => {
+      const box = JSON.stringify(await body.boundingBox());
+      const settled = box === last;
+      last = box;
+      return settled;
+    })
+    .toBe(true);
+}
+
+/**
  * Resolve once the page has rendered two more frames, so the compositor's
  * hit-test data reflects any scroll that just happened (see
  * `submitThroughForm` for why that matters for out-of-process iframes).
@@ -494,7 +521,7 @@ test.describe('Complete REST M17 custom form feedback', () => {
       await installRoutes(page, state);
       await openTaskPage(page, state);
       await expect(page.getByTestId('task-details')).toBeVisible();
-      await expect(page.getByRole('heading', { name: 'Pending Feedback' })).toBeVisible();
+      await openQuestion(page, state);
 
       const iframe = page.frameLocator(`iframe[title="Feedback form ${state.feedbackId}"]`);
       await expect(iframe.locator('#init')).toHaveText(`${state.feedbackId}:m17`, {
@@ -643,7 +670,7 @@ test.describe('Complete REST M17 custom form feedback', () => {
     try {
       await installRoutes(page, state);
       await openTaskPage(page, state);
-      await expect(page.getByRole('heading', { name: 'Pending Feedback' })).toBeVisible();
+      await openQuestion(page, state);
 
       const annotatable = page.locator(
         '[data-testid="feedback-annotatable"][data-attachment-id="checkout"]',
@@ -849,7 +876,7 @@ test.describe('Complete REST M17 custom form feedback', () => {
     try {
       await installRoutes(page, state);
       await openTaskPage(page, state);
-      await expect(page.getByRole('heading', { name: 'Pending Feedback' })).toBeVisible();
+      await openQuestion(page, state);
 
       const annotatable = page.locator(
         '[data-testid="feedback-annotatable"][data-attachment-id="checkout-page"]',
@@ -1045,7 +1072,7 @@ test.describe('Complete REST M17 custom form feedback', () => {
     try {
       await installRoutes(page, state);
       await openTaskPage(page, state);
-      await expect(page.getByRole('heading', { name: 'Pending Feedback' })).toBeVisible();
+      await openQuestion(page, state);
 
       for (const id of ['mockup-marked', 'mockup-unmarked']) {
         const note = page.locator(`[data-testid="mockup-disclaimer"][data-attachment-id="${id}"]`);
