@@ -90,6 +90,15 @@ export function modelUsage(meanRate: number, rateNow: number, seconds: number): 
   });
 }
 
+/**
+ * The subscriptions' cost over `seconds`: four plans at $200 a month,
+ * prorated to the window (price × days / 30.44), as the recorded cost
+ * inputs would give it (Fleet-Economics.md).
+ */
+export function subscriptionCost(seconds: number): number {
+  return Math.round(4 * 200 * (seconds / 86_400 / 30.44) * 100) / 100;
+}
+
 const PROJECTS = ['agent-harbor', 'web-portal', 'infra-config'];
 const AGENTS = ['claude', 'codex'];
 

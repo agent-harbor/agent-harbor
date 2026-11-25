@@ -60,7 +60,7 @@ import {
   type Feed,
   type FleetGap,
   type GitActivity,
-  type ModelUsage,
+  type TokensByModel,
   type OperatorAttention,
   type OperatorHistory,
   type PoliciesCodified,
@@ -82,6 +82,7 @@ import {
 
 import {
   practicalLimit,
+  remediesLeft,
   sumAttention,
   sumResponses,
   type PracticalLimit,
@@ -222,9 +223,12 @@ export interface FleetPulseVM {
   /** Policies codified since midnight and over the span (G9). */
   policies: Accessor<{ today: Feed<PoliciesCodified>; span: Feed<PoliciesCodified> }>;
   /**
-   * Whether the fleet runs near the practical limit: the operator binds,
-   * most blocked sessions are resolved without them, and they already put in
-   * a full load (Remedies.md § Near the practical limit).
+   * How far the fleet is from its end state (Remedies.md § Near the
+   * practical limit): `near-practical-limit` when the operator binds, most
+   * blocked sessions are resolved without them, they already put in a full
+   * load and no reasonable remedy is left; `remedies-left` when only the
+   * last fails, with the remedies left; else `normal`. The snapshot's
+   * `operator.near_limit` wins when served.
    */
   practicalLimit: Accessor<PracticalLimit>;
   /** Local midnight today (the "today" of the operator's numbers). */
@@ -248,7 +252,7 @@ export interface FleetPulseVM {
   /** Opens a whole path (a deep link: `agent-harbor://fleet/<path>`). */
   openPath(path: readonly string[]): void;
   /** Tokens per model over the activity span (G10). */
-  tokensByModel: Accessor<Feed<ModelUsage[]>>;
+  tokensByModel: Accessor<Feed<TokensByModel>>;
   /** Sessions per project and agent now (G11). */
   sessionsBreakdown: Accessor<Feed<SessionsBreakdown>>;
   /** The answer-time distribution over the activity span (G12). */
@@ -316,7 +320,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
       ? (p[1].slice('factor:'.length) as Factor)
       : 'overview';
   });
-  const [tokensByModel, setTokensByModel] = createSignal<Feed<ModelUsage[]>>(LOADING);
+  const [tokensByModel, setTokensByModel] = createSignal<Feed<TokensByModel>>(LOADING);
   const [breakdown, setBreakdown] = createSignal<Feed<SessionsBreakdown>>(LOADING);
   const [histogram, setHistogram] = createSignal<Feed<ResponseHistogram>>(LOADING);
   const [git, setGit] = createSignal<Feed<GitActivity>>(LOADING);
@@ -326,8 +330,12 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const [accountHistory, setAccountHistory] = createSignal<Feed<AccountUsageSeries[]>>(LOADING);
   const [operatorHistory, setOperatorHistory] = createSignal<Feed<OperatorHistory>>(LOADING);
   const INDICATORS: readonly string[] = ['sessions', 'burn', 'cpu'];
+  // The indicator the dialog opened on (its tile was clicked): highlighted,
+  // its details closed so the verdict stays above the fold; an open
+  // indicator node counts too.
+  const [focusSignal, setFocusSignal] = createSignal<Indicator | null>(null);
   const focus = createMemo<Indicator | null>(() =>
-    INDICATORS.includes(path()[0] ?? '') ? (path()[0] as Indicator) : null,
+    INDICATORS.includes(path()[0] ?? '') ? (path()[0] as Indicator) : focusSignal(),
   );
   const [indicatorRange, setIndicatorRangeSignal] = createSignal<IndicatorRange>('1h');
   const [dayActivity, setDayActivity] = createSignal<Feed<ActivitySample[]>>(LOADING);
@@ -503,9 +511,13 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     const b = balance();
     return b.state === 'ready' ? poolAny(b.value) : undefined;
   });
+  const inferenceCapped = () => {
+    const b = balance();
+    return b.state === 'ready' && b.value.inference?.acquisition === 'capped';
+  };
   const headline = createMemo(() => {
     const p = pool();
-    return p ? bottleneckSentence(p) : null;
+    return p ? bottleneckSentence(p, { inferenceCapped: inferenceCapped() }) : null;
   });
   const balanceWord = createMemo(() => {
     const p = pool();
@@ -649,13 +661,23 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     const responses =
       r.state === 'ready' ? sumResponses(r.value, to - span, to) : { answers: 0, forYou: 0 };
     const active = a.state === 'ready' ? sumAttention(a.value, to - span, to).activeSeconds : 0;
-    return practicalLimit({
+    const offered = remedies();
+    const computed = practicalLimit({
       operatorBinds: !!p && binds(p.state, 'operator'),
       answers: responses.answers,
       forYou: responses.forYou,
       activeSeconds: active,
       spanMs: span,
+      remedies: offered.state === 'ready' ? offered.value : null,
     });
+    // The server's state wins once the snapshot carries it (Remedies.md §
+    // Near the practical limit); the remedies left are still the offered ones.
+    const b = balance();
+    const served = b.state === 'ready' ? b.value.operator?.near_limit : undefined;
+    if (!served || served === computed.state) return computed;
+    const left =
+      served === 'remedies-left' && offered.state === 'ready' ? remediesLeft(offered.value) : [];
+    return { ...computed, state: served, left };
   });
 
   const indicatorSpan = createMemo(() => {
@@ -792,7 +814,8 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     open(next: DialogView = 'overview', at: Indicator | null = null) {
       batch(() => {
         setClock(now());
-        setPath(at ? [at] : next === 'overview' ? [] : ['capacity', `factor:${next}`]);
+        setFocusSignal(at);
+        setPath(next === 'overview' ? [] : ['capacity', `factor:${next}`]);
         setOpen(true);
       });
       readDay();
@@ -842,7 +865,16 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     rangeSpan,
     runRemedy(remedy) {
       setOpen(false);
-      services.navigate(remedy.href);
+      // An inline remedy is accepted first; the server answers where to go
+      // (the away-hours remedy: its Manager conversation).
+      if (!remedy.runs_inline) {
+        services.navigate(remedy.href);
+        return;
+      }
+      void services
+        .acceptRemedy(remedy)
+        .catch(e => ({ state: 'error' as const, message: String(e) }))
+        .then(r => services.navigate(r.state === 'ready' ? r.value.href : remedy.href));
     },
     navigate(path) {
       setOpen(false);

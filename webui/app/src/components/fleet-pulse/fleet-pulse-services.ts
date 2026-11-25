@@ -27,7 +27,7 @@ import type {
   Feed,
   RemedySummary,
   GitActivity,
-  ModelUsage,
+  TokensByModel,
   OperatorAttention,
   OperatorHistory,
   ResponseHistogram,
@@ -77,13 +77,19 @@ export interface FleetPulseServices {
   /** Policies codified from operator interviews over `from`..`to` (`GET /api/v1/operator/policies/codified`, gap G9). */
   policiesCodified(from: number, to: number): Promise<Feed<PoliciesCodified>>;
   /** Tokens and their API-rate equivalent per model over `from`..`to` (`GET /api/v1/metrics/tokens/by-model`, gap G10). */
-  tokensByModel(from: number, to: number): Promise<Feed<ModelUsage[]>>;
+  tokensByModel(from: number, to: number): Promise<Feed<TokensByModel>>;
   /** Working and waiting sessions now, per project and agent (`GET /api/v1/sessions/breakdown`, gap G11). */
   sessionsBreakdown(): Promise<Feed<SessionsBreakdown>>;
   /** The answer-time distribution over `range` (`GET /api/v1/inbox/response-times/histogram`, gap G12). */
   responseHistogram(range: SummaryRange): Promise<Feed<ResponseHistogram>>;
   /** Commits and changed lines per repository and language over `from`..`to` (`GET /api/v1/operator/git-activity`, gap G13). */
   gitActivity(from: number, to: number): Promise<Feed<GitActivity>>;
+  /**
+   * Accepts a remedy that runs inline (`POST /api/v1/fleet/remedies/{id}/accept`):
+   * the server carries it out and answers with where to go next, e.g. the
+   * Manager conversation `operator.away_work` opens (`/c/<id>`, Away-Hours.md).
+   */
+  acceptRemedy(remedy: RemedySummary): Promise<Feed<{ href: string }>>;
   /** The Accounts row (`GET /api/v1/account-limits`). */
   accounts(): Promise<Feed<AccountsSummary>>;
   /** Each account's binding window over the range (`GET /api/v1/account-limits/{id}/history`). */

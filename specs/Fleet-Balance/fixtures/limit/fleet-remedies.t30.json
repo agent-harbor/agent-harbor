@@ -1,15 +1,6 @@
 {
   "items": [
     {
-      "id": "rem_away",
-      "kind": "away-activities",
-      "action": "away.ask_manager",
-      "pool": "any",
-      "summary": "Ask the manager to use the hours you're away: 1729 session-hours of capacity went unused while you were away this week (22:00–07:00 UTC)",
-      "runs_inline": false,
-      "href": "/"
-    },
-    {
       "id": "rem_unblock",
       "kind": "backlog",
       "action": "backlog.unblock",
@@ -17,15 +8,6 @@
       "summary": "Get 15 sessions moving again by answering them",
       "runs_inline": true,
       "href": "/"
-    },
-    {
-      "id": "rem_delegate",
-      "kind": "operator",
-      "action": "operator.delegate",
-      "pool": "any",
-      "summary": "Make Agent Harbor more autonomous by letting the manager answer routine permission prompts",
-      "runs_inline": false,
-      "href": "/settings"
     }
   ]
 }

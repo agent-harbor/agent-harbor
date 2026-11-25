@@ -820,25 +820,17 @@ function IndicatorPanel(props: {
   note?: string | null;
   children: JSX.Element;
 }): JSX.Element {
-  let el: HTMLElement | undefined;
-  const focused = () => props.vm.focus() === props.id;
-  onMount(() => {
-    if (focused()) scrollIntoView(el, { block: 'nearest' });
-  });
   return (
     <section
-      ref={el}
-      class={`-mx-2.5 space-y-1 rounded-lg px-2.5 py-2 ${focused() ? 'bg-surface-inset ring-1 ring-brand-primary' : ''}`}
-      data-testid={`fleet-indicator-${props.id}`}
-      data-focused={focused() ? '' : undefined}
+      class="space-y-1"
+      data-testid={`fleet-indicator-${props.id}-detail`}
       aria-label={props.title}
     >
       <div class="flex items-baseline gap-3">
-        <h4 class="text-[13px] font-semibold text-heading">{props.title}</h4>
-        <span class="ml-auto text-xs tabular-nums text-primary">{props.figure}</span>
-        <NodeToggle vm={props.vm} level={0} id={props.id} label={`${props.title} details`}>
-          Details
-        </NodeToggle>
+        <span class="text-xs tabular-nums text-primary">{props.figure}</span>
+        <span class="ml-auto">
+          <IndicatorRangeSwitch vm={props.vm} />
+        </span>
       </div>
       {props.children}
       <Show when={props.note}>
@@ -846,6 +838,200 @@ function IndicatorPanel(props: {
           {props.note}
         </p>
       </Show>
+    </section>
+  );
+}
+
+/**
+ * One indicator on the root, compact (the operator, 2026-11-25: "I was
+ * imaging the 3 of them sitting side by side"): its name, its number and one
+ * line of words over a 32 px chart of the last hour. The tile is a node of
+ * the tree: Details opens its area below the row, with the large plot.
+ */
+function IndicatorTile(props: {
+  vm: FleetPulseVM;
+  id: Indicator;
+  title: string;
+  value: JSX.Element;
+  detail: JSX.Element;
+  chart: JSX.Element;
+  footer?: JSX.Element;
+}): JSX.Element {
+  const open = () => props.vm.path()[0] === props.id;
+  // Highlighted when its tile opened the dialog, or when its details are open.
+  const lit = () => open() || props.vm.focus() === props.id;
+  return (
+    <section
+      class={`flex min-w-0 flex-col gap-1 rounded-lg px-2.5 py-2 @max-[380px]/indicators:py-1.5 @max-[380px]/indicators:grid @max-[380px]/indicators:grid-cols-2 @max-[380px]/indicators:items-center ${
+        lit() ? 'bg-surface-inset ring-1 ring-brand-primary' : 'bg-surface-inset/60'
+      }`}
+      data-testid={`fleet-indicator-${props.id}`}
+      data-focused={lit() ? '' : undefined}
+      aria-label={props.title}
+    >
+      <div class="min-w-0">
+        <div class="flex items-center gap-1">
+          <h4 class="truncate text-[11px] font-semibold uppercase tracking-wide text-secondary">
+            {props.title}
+          </h4>
+          <span class="ml-auto">
+            <NodeToggle vm={props.vm} level={0} id={props.id} label={`${props.title} details`}>
+              Details
+            </NodeToggle>
+          </span>
+        </div>
+        <div class="text-lg font-semibold leading-tight tabular-nums text-heading">
+          {props.value}
+        </div>
+        <div class="truncate text-[11px] text-secondary">{props.detail}</div>
+      </div>
+      <div class="min-w-0">
+        <div class="relative h-8">{props.chart}</div>
+        <div
+          class="mt-0.5 flex justify-between text-[9px] tabular-nums text-muted @max-[380px]/indicators:hidden"
+          aria-hidden="true"
+        >
+          <span>−1h</span>
+          <span>now</span>
+        </div>
+        {props.footer}
+      </div>
+    </section>
+  );
+}
+
+/** The three indicators side by side, a third of the dialog each; stacked as rows below 380 px. */
+function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
+  const vm = props.vm;
+  const counts = () => vm.executorCounts();
+  const mean = () => vm.cpuNow()?.mean ?? null;
+  return (
+    <section class="@container/indicators" data-testid="fleet-indicators">
+      <div class="grid grid-cols-3 gap-2 @max-[380px]/indicators:grid-cols-1">
+        <IndicatorTile
+          vm={vm}
+          id="sessions"
+          title="Sessions"
+          value={
+            <>
+              {vm.latest()?.activeAgents ?? '–'}
+              <span class="text-xs font-normal text-secondary"> working</span>
+            </>
+          }
+          detail={
+            <>
+              <span class="text-status-waiting-text">{vm.waitingOnYou() ?? '–'} waiting</span>
+              <Show when={vm.responseStat()}>
+                {st => (
+                  <>
+                    {' · '}
+                    {st().kind === 'median' ? 'answer' : 'oldest'} {st().text}
+                  </>
+                )}
+              </Show>
+            </>
+          }
+          chart={
+            <Sparkline
+              class="absolute inset-0 h-full w-full text-brand-primary"
+              points={vm.sessionsSeries()}
+              extra={[{ points: vm.waitingSeries(), class: 'text-status-waiting', dashed: true }]}
+              span={vm.span()}
+              step
+              fit
+              label="Working sessions and those waiting on you, the last hour"
+              testId="fleet-tile-chart-sessions"
+            />
+          }
+        />
+        <IndicatorTile
+          vm={vm}
+          id="burn"
+          title="Token burn"
+          value={
+            <>
+              {vm.burn()?.rateText ?? '–'}
+              <span class="text-xs font-normal text-secondary"> tok/s</span>
+            </>
+          }
+          detail={
+            <Show when={vm.burn()} fallback="–">
+              {b => (
+                <>
+                  <Show when={burnGlyph(b().position)}>
+                    <span class={STATUS_TEXT_CLASS[b().tone]} aria-hidden="true">
+                      {burnGlyph(b().position)}{' '}
+                    </span>
+                  </Show>
+                  {b().percent !== null ? `${b().percent}% of target` : b().detail}
+                </>
+              )}
+            </Show>
+          }
+          chart={
+            <Sparkline
+              class="absolute inset-0 h-full w-full text-brand-primary"
+              points={vm.burnSeries()}
+              span={vm.span()}
+              reference={vm.burn()?.target ?? null}
+              smooth
+              label="Tokens per second against the target, the last hour"
+              testId="fleet-tile-chart-burn"
+            />
+          }
+        />
+        <IndicatorTile
+          vm={vm}
+          id="cpu"
+          title="Fleet CPU"
+          value={
+            <>
+              {mean() === null ? '–' : fmtLoad(mean()!)}
+              <span class="text-xs font-normal text-secondary"> average</span>
+            </>
+          }
+          detail={
+            <Show when={counts()} fallback="executors not reported">
+              {n => (
+                <span
+                  class={
+                    n().online === n().total ? 'text-status-success-text' : 'text-status-error-text'
+                  }
+                >
+                  {n().online === n().total
+                    ? `${n().total} executors online`
+                    : `${n().total - n().online} of ${n().total} offline`}
+                </span>
+              )}
+            </Show>
+          }
+          chart={
+            <Show
+              when={vm.cpuView() === 'machines' && cpuRows(vm)}
+              fallback={
+                <CpuLoadChart
+                  class="absolute inset-0 h-full w-full text-brand-primary"
+                  stats={vm.cpuStats()}
+                  span={vm.span()}
+                  maxGapMs={vm.cpuMaxGapMs}
+                  label={`Fleet CPU load, the last hour: ${vm.cpuWords()}`}
+                  testId="fleet-tile-chart-cpu"
+                />
+              }
+            >
+              {rows => (
+                <CpuBars
+                  executors={rows()}
+                  height={32}
+                  label={`Each machine's CPU now: ${cpuDetail(vm)}`}
+                  testId="fleet-tile-cpu-machines"
+                />
+              )}
+            </Show>
+          }
+          footer={<CpuViewPager vm={vm} />}
+        />
+      </div>
     </section>
   );
 }
@@ -1128,7 +1314,6 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
           </tbody>
         </table>
       </Show>
-      <CpuViewPager vm={vm} />
     </IndicatorPanel>
   );
 }
@@ -1136,13 +1321,20 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
 /** The verdict and what would help: "The current bottleneck is …", then the remedies as outcomes. */
 function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
-  const near = () => vm.practicalLimit().state === 'near-practical-limit';
-  // Near the practical limit no remedy asks the operator to answer faster:
-  // `backlog.unblock` is dropped and the rest are optional (Remedies.md).
+  // Three states (Remedies.md § Near the practical limit): at `normal` the
+  // offered remedies; at `remedies-left` those still between the fleet and
+  // the limit, the away-hours one first and no `backlog.unblock` (the
+  // operator already gives a full load); at `near-practical-limit` none.
+  const state = () => vm.practicalLimit().state;
+  const near = () => state() === 'near-practical-limit';
   const items = () => {
     const r = vm.remedies();
-    if (r.state !== 'ready') return [];
-    return (near() ? r.value.filter(x => x.action !== 'backlog.unblock') : r.value).slice(0, 3);
+    if (r.state !== 'ready' || near()) return [];
+    if (state() !== 'remedies-left') return r.value.slice(0, 3);
+    // A `release.*` remedy (waste) still follows those left.
+    const left = vm.practicalLimit().left;
+    const release = r.value.filter(x => x.kind === 'release');
+    return [...left, ...release].slice(0, 3);
   };
   const reassurance = () => {
     const l = vm.practicalLimit();
@@ -1191,15 +1383,17 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
       <div data-testid="fleet-remedies">
         <Switch>
           <Match when={vm.remedies().state === 'ready' && items().length === 0}>
-            <p class="text-xs text-secondary">
+            <p class="text-xs text-secondary" data-testid="fleet-remedies-none">
               {near()
                 ? 'Nothing to do: this is a healthy load.'
                 : 'Nothing to improve: no remedy is offered.'}
             </p>
           </Match>
           <Match when={vm.remedies().state === 'ready'}>
-            <Show when={near()}>
-              <p class="mb-1 text-[11px] text-secondary">If you have time</p>
+            <Show when={state() === 'remedies-left'}>
+              <p class="mb-1 text-[11px] text-secondary" data-testid="fleet-remedies-left">
+                What's left before the practical limit
+              </p>
             </Show>
             <ul class="space-y-1">
               <For each={items()}>
@@ -1208,7 +1402,7 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
                     <button
                       type="button"
                       class={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active disabled:cursor-default ${
-                        i() === 0 && (!near() || r.kind === 'away-activities')
+                        i() === 0
                           ? 'bg-brand-primary/15 font-medium text-heading hover:bg-brand-primary/25'
                           : 'text-primary hover:bg-surface-hover'
                       }`}
@@ -1932,8 +2126,7 @@ function nodeLabel(id: string): string {
     answers: 'Your answers',
     'without-you': 'Resolved without you',
     active: 'Active time',
-    commits: 'Commits',
-    lines: 'Lines changed',
+    commits: 'Commits and lines',
     capacity: 'Capacity and waste',
     changes: 'What changed',
   };
@@ -2125,7 +2318,11 @@ function BurnDetail(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
   const rows = () => {
     const f = vm.tokensByModel();
-    return f.state === 'ready' ? f.value : null;
+    return f.state === 'ready' ? f.value.models : null;
+  };
+  const cost = () => {
+    const f = vm.tokensByModel();
+    return f.state === 'ready' ? f.value.subscription_cost_usd : null;
   };
   const total = (m: ModelUsage) =>
     m.input_tokens + m.output_tokens + m.cache_read_tokens + m.cache_write_tokens;
@@ -2142,11 +2339,30 @@ function BurnDetail(props: { vm: FleetPulseVM }): JSX.Element {
     >
       {list => (
         <>
-          <p class="text-xs text-secondary" data-testid="fleet-burn-equivalent">
-            Over {SPAN_WORDS[vm.activitySpan()]}, your subscriptions served tokens worth{' '}
-            <span class="font-semibold text-heading">{usd(subscriptionUsd())}</span> at API rates
-            (an equivalent, not what you paid).
-          </p>
+          {/* The operator, 2026-11-25: "many users do care just exactly how much
+              their subscription is saving them". */}
+          <Show
+            when={cost() !== null}
+            fallback={
+              <p class="text-xs text-secondary" data-testid="fleet-burn-equivalent">
+                Over {SPAN_WORDS[vm.activitySpan()]}, your subscriptions served tokens worth{' '}
+                <span class="font-semibold text-heading">{usd(subscriptionUsd())}</span> at API
+                rates. What they cost is not recorded, so the saving is unknown.
+              </p>
+            }
+          >
+            <p class="text-sm text-primary" data-testid="fleet-burn-savings">
+              Your subscriptions saved{' '}
+              <span class="font-semibold text-status-success-text">
+                {usd(Math.max(0, subscriptionUsd() - cost()!))}
+              </span>{' '}
+              vs API rates over {SPAN_WORDS[vm.activitySpan()]}.
+            </p>
+            <p class="text-[11px] text-secondary" data-testid="fleet-burn-equivalent">
+              Their tokens were worth {usd(subscriptionUsd())} at API rates; the subscriptions cost{' '}
+              {usd(cost()!)} over the same days (their prices, prorated).
+            </p>
+          </Show>
           <table class="w-full text-xs" data-testid="fleet-burn-models">
             <thead>
               <tr class="text-left text-[10px] text-secondary">
@@ -2531,7 +2747,7 @@ function LinesDetail(props: { vm: FleetPulseVM }): JSX.Element {
 }
 
 const INDICATOR_NODES: readonly string[] = ['sessions', 'burn', 'cpu'];
-const SUMMARY_NODES: readonly string[] = ['answers', 'without-you', 'active', 'commits', 'lines'];
+const SUMMARY_NODES: readonly string[] = ['answers', 'without-you', 'active', 'commits'];
 
 /**
  * The root's operator numbers: your answers, resolved without you, the
@@ -2560,47 +2776,44 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
       : null;
     return [
       {
-        id: 'answers',
-        label: 'Your answers',
-        value: r ? String(r.answers) : null,
-        feed: vm.spanResponses(),
-      },
-      {
         id: 'without-you',
         label: 'Resolved without you',
         value: withoutYou(r),
+        sub: null,
         feed: vm.spanResponses(),
       },
-      { id: 'median', label: 'Median answer, 24 h', value: t.median(), feed: vm.responseTimes() },
+      {
+        id: 'answers',
+        label: 'Your answers',
+        value: r ? String(r.answers) : null,
+        sub: t.median() ? `median ${t.median()}` : null,
+        feed: vm.spanResponses(),
+      },
       {
         id: 'active',
         label: 'Active time',
         value: a ? hoursMinutes(a.activeSeconds) : null,
+        sub: null,
         feed: vm.spanAttention(),
       },
       {
         id: 'commits',
         label: 'Commits',
         value: g ? String(g.repositories.reduce((n, x) => n + x.commits, 0)) : null,
-        feed: vm.gitActivity(),
-      },
-      {
-        id: 'lines',
-        label: 'Lines changed',
-        value: lines ? `+${fmtCount(lines.added)} / −${fmtCount(lines.removed)}` : null,
+        sub: lines ? `+${fmtCount(lines.added)} / −${fmtCount(lines.removed)} lines` : null,
         feed: vm.gitActivity(),
       },
     ];
   });
   const open = () => (SUMMARY_NODES.includes(vm.path()[0] ?? '') ? vm.path()[0]! : null);
   return (
-    <section data-testid="fleet-operator-summary">
+    <section class="@container/you" data-testid="fleet-operator-summary">
       <div class="mb-1 flex items-baseline justify-between">
         <h3 class={LABEL}>You</h3>
         <span class="text-[10px] text-muted">{SPAN_WORDS[vm.activitySpan()]}</span>
       </div>
       <div
-        class="grid grid-cols-3 gap-1.5"
+        class="grid grid-cols-4 gap-1.5 @max-[420px]/you:grid-cols-2"
         role="list"
         aria-label={`Your numbers, ${SPAN_WORDS[vm.activitySpan()]}`}
       >
@@ -2610,6 +2823,9 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
               <>
                 <div class="truncate text-[10px] text-secondary">{c.label}</div>
                 <div class="text-sm font-semibold tabular-nums text-heading">{c.value ?? '–'}</div>
+                <Show when={c.value !== null && c.sub}>
+                  <div class="truncate text-[10px] tabular-nums text-muted">{c.sub}</div>
+                </Show>
                 <Show when={c.value === null}>
                   <div class="truncate text-[10px] text-muted">
                     {c.feed.state === 'loading' ? 'reading…' : 'not reported yet'}
@@ -2627,10 +2843,7 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
                     : undefined
                 }
               >
-                <Show
-                  when={c.id !== 'median'}
-                  fallback={<div class="rounded-md bg-surface-inset px-2 py-1.5">{body}</div>}
-                >
+                <Show when={true}>
                   <button
                     type="button"
                     class={`w-full rounded-md px-2 py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
@@ -2658,8 +2871,9 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
               <Switch>
                 <Match when={id() === 'commits'}>
                   <CommitsDetail vm={vm} />
-                </Match>
-                <Match when={id() === 'lines'}>
+                  <div class="text-[11px] text-secondary">
+                    Lines changed per language, every repository
+                  </div>
                   <LinesDetail vm={vm} />
                 </Match>
                 <Match when={true}>
@@ -2724,33 +2938,29 @@ function Overview(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <>
       <TreeTrail vm={vm} />
-      <section class="space-y-1" data-testid="fleet-indicators">
-        <div class="flex items-center justify-between">
-          <h3 class={LABEL}>Indicators</h3>
-          <IndicatorRangeSwitch vm={vm} />
-        </div>
-        <SessionsPanel vm={vm} />
-        <BurnPanel vm={vm} />
-        <CpuPanel vm={vm} />
-      </section>
-      <Bottleneck vm={vm} />
-      <Show when={indicatorOpen()} fallback={<Summary vm={vm} />}>
+      <IndicatorRow vm={vm} />
+      <Show when={indicatorOpen()}>
         {id => (
           <NodeArea vm={vm} level={0} id={id()} title={`${nodeLabel(id())} in detail`}>
             <Switch>
               <Match when={id() === 'sessions'}>
+                <SessionsPanel vm={vm} />
                 <SessionsDetail vm={vm} />
               </Match>
               <Match when={id() === 'burn'}>
+                <BurnPanel vm={vm} />
                 <BurnDetail vm={vm} />
               </Match>
               <Match when={id() === 'cpu'}>
+                <CpuPanel vm={vm} />
                 <CpuDetail vm={vm} />
               </Match>
             </Switch>
           </NodeArea>
         )}
       </Show>
+      <Summary vm={vm} />
+      <Bottleneck vm={vm} />
       <div class="space-y-2" data-testid="fleet-explore">
         <RootNode
           vm={vm}
@@ -2793,10 +3003,10 @@ export function FleetDialog(props: { vm: FleetPulseVM }): JSX.Element {
       onClose={() => vm.close()}
       size="md"
       testId="fleet-dialog"
-      bodyClass="px-5 py-4 space-y-5"
+      bodyClass="px-5 py-4"
       panelAttrs={{ 'data-view': vm.view(), 'data-path': vm.path().join('/') }}
     >
-      <div class="space-y-5" onKeyDown={onKey}>
+      <div class="space-y-4" onKeyDown={onKey}>
         <Overview vm={vm} />
       </div>
     </Modal>

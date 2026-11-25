@@ -165,6 +165,18 @@ export interface ModelUsage {
   api_rate_equivalent_usd: number | null;
 }
 
+/** G10's whole body: the models, and what the subscriptions cost over the window. */
+export interface TokensByModel {
+  models: ModelUsage[];
+  /**
+   * The subscriptions' cost over the window (USD): each subscription's price
+   * per billing period, prorated to the window's days (`price × days /
+   * period days`), from the recorded cost inputs (Fleet-Economics.md, cost
+   * lineage `realUsd`); `null` when no price is recorded.
+   */
+  subscription_cost_usd: number | null;
+}
+
 /** G11, `GET /api/v1/sessions/breakdown?group_by=project,agent`: sessions now, per project and agent. */
 export interface SessionsBreakdown {
   groups: Array<{ project: string; agent: string; working: number; waiting: number }>;
@@ -204,8 +216,28 @@ export function fmtDuration(seconds: number): string {
 export type Factor = 'inference' | 'compute' | 'backlog' | 'operator';
 export const FACTORS: readonly Factor[] = ['operator', 'inference', 'compute', 'backlog'];
 
+/**
+ * How far the fleet is from its end state (Remedies.md § Near the practical
+ * limit, amended 2026-11-25 by FBAL-AREQ16): `normal`, `remedies-left` (the
+ * operator binds at a full load and high autonomy, but reasonable remedies
+ * remain) or `near-practical-limit` (nothing reasonable is left).
+ */
+export type NearLimitState = 'normal' | 'remedies-left' | 'near-practical-limit';
+
+/** Why the workspace buys no more inference (Inference-Remedies.md § Acquisition open or capped). */
+export type AcquisitionCapReason = 'policy' | 'authority' | 'supply' | 'rule';
+
+/** The snapshot's `inference` block: whether more inference can be bought. */
+export interface InferenceAcquisition {
+  acquisition: 'open' | 'capped';
+  /** Set while capped. */
+  reason: AcquisitionCapReason | null;
+}
+
 /** The operator block of the snapshot (Balance-Model.md § Snapshot additions). */
 export interface OperatorBlock {
+  /** The state of the near-practical-limit check; absent from a server that does not compute it yet. */
+  near_limit?: NearLimitState;
   verdict: string;
   basis: string;
   attention_per_session_minutes: number | null;
@@ -277,6 +309,8 @@ export interface BalanceSnapshot {
   perishable: PerishableEntry[];
   /** The operator capacity's block (absent from a server before 2026-11-24). */
   operator?: OperatorBlock;
+  /** Whether more inference can be bought (absent from a server before 2026-11-25: read as open). */
+  inference?: InferenceAcquisition;
   fleet: {
     machines: {
       room: number;
@@ -302,7 +336,7 @@ export interface BalanceSnapshot {
  */
 export interface RemedySummary {
   id: string;
-  kind: Factor | 'release' | 'away-activities';
+  kind: Factor | 'release';
   action: string;
   pool: string;
   /** One line, e.g. "Review 2 plans waiting on you" (the server renders it). */
@@ -448,12 +482,17 @@ export const BOTTLENECK_PHRASE: Record<Factor, string> = {
  * it." Balanced: "There is no bottleneck: …". Nothing can run, unknown: said
  * so.
  */
-export function bottleneckSentence(pool: BalancePool): string {
-  const names = (state: string) =>
-    state
-      .split('+')
-      .map(f => BOTTLENECK_PHRASE[f as Factor] ?? f)
-      .join(' and ');
+export function bottleneckSentence(
+  pool: BalancePool,
+  options: { inferenceCapped?: boolean } = {},
+): string {
+  // While the workspace caps acquisition, inference is named as its choice
+  // (Inference-Remedies.md § Acquisition open or capped).
+  const phrase = (f: string) =>
+    f === 'inference' && options.inferenceCapped
+      ? "inference, at the workspace's limit"
+      : (BOTTLENECK_PHRASE[f as Factor] ?? f);
+  const names = (state: string) => state.split('+').map(phrase).join(' and ');
   if (pool.state === 'unknown') {
     const headline = balanceHeadline(pool);
     const reason = headline.replace(/^Balance unknown:?\s*/, '');
