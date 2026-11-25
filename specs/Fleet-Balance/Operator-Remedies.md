@@ -86,6 +86,10 @@ the operator already puts in a full load), these remedies are optional ("If
 you have time") and `backlog.unblock` is not offered: the presentations
 reassure instead of asking for more of the operator.
 
+☐ TODO(ux-away-policy): the away-hours remedy, for accounts and machines
+that idle while the operator is away, is defined on that branch
+([Remedies.md → Away hours](Remedies.md#away-hours)).
+
 Under an operator deficit, [`backlog.unblock`](Backlog-Remedies.md#1-unblock)
 (which asks for the operator's attention) is ranked after these: the
 operator's attention is the scarce resource, so the first remedies spend

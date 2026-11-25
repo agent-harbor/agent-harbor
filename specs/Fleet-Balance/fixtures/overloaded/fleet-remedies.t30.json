@@ -17,6 +17,15 @@
       "summary": "Get more throughput by enrolling the idle workstation ws-02",
       "runs_inline": false,
       "href": "/portal/executors"
+    },
+    {
+      "id": "rem_away",
+      "kind": "away-activities",
+      "action": "away.ask_manager",
+      "pool": "any",
+      "summary": "Ask the manager to use the hours you're away: 784 session-hours of capacity went unused while you were away this week (22:00–07:00 UTC)",
+      "runs_inline": false,
+      "href": "/"
     }
   ]
 }

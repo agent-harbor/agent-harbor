@@ -18,7 +18,48 @@ import type {
   PoliciesCodified,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
+import {
+  AWAY_MIN_SESSION_HOURS_PER_WEEK,
+  awayHours,
+  awayWaste,
+  typicalAwayWindow,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/away-activities';
+
 import type { FleetSim, SimScenario } from './fleet-sim';
+import { simHistory } from './fleet-sim-balance';
+
+/** Open filed issues in the simulated workspace (the workspace index's count). */
+const OPEN_ISSUES: Record<SimScenario, number> = {
+  calm: 9,
+  busy: 23,
+  overloaded: 31,
+  away: 17,
+  limit: 26,
+};
+
+/**
+ * The away-hours evidence from the simulated week: the session-hours the
+ * accounts and machines left unused while the operator was away, and their
+ * typical away window (TODO(ux-away-policy): the remedy's definition).
+ */
+export function awayInputs(
+  sim: FleetSim,
+  scenario: SimScenario,
+): {
+  sessionHours: number;
+  window: { from: number; to: number } | null;
+  openIssues: number;
+} | null {
+  const att = { step_seconds: 3600, steps: attentionSteps(sim, scenario, 168) };
+  const history = simHistory(scenario, '7d', sim.now(), sim.balanceSamples());
+  const waste = awayWaste(history.samples, awayHours(att), history.step_seconds);
+  if (waste.sessionHours < AWAY_MIN_SESSION_HOURS_PER_WEEK) return null;
+  return {
+    sessionHours: waste.sessionHours,
+    window: typicalAwayWindow(att),
+    openIssues: OPEN_ISSUES[scenario],
+  };
+}
 
 const HOUR = 3_600_000;
 
@@ -31,7 +72,7 @@ const FOR_YOU_PER_ANSWER: Record<SimScenario, number> = {
   calm: 0.3,
   busy: 0.5,
   overloaded: 0.4,
-  away: 0,
+  away: 0.5,
   limit: 6,
 };
 /** The operator's active seconds per answer: long reviews at the limit. */
@@ -45,16 +86,17 @@ const ACTIVE_PER_ANSWER: Record<SimScenario, number> = {
 /** Answers given without the operator in an hour: the manager answers while they are away too. */
 function forYou(scenario: SimScenario, operatorAnswers: number, hourStart: number): number {
   const hour = new Date(hourStart).getUTCHours();
-  if (scenario === 'away' || hour < 7 || hour >= 22) return scenario === 'calm' ? 0 : 2;
+  if (hour < 7 || hour >= 22) return scenario === 'calm' ? 0 : 2;
   return Math.round(operatorAnswers * FOR_YOU_PER_ANSWER[scenario]);
 }
 
 /** Answers in an hour before the simulation ran: the scenario's pace, nobody answering at night or while away. */
 function pastAnswers(scenario: SimScenario, hourStart: number): { count: number; median: number } {
   const hour = new Date(hourStart).getUTCHours();
-  if (scenario === 'away' || hour < 7 || hour >= 22) return { count: 0, median: 0 };
-  const base = { calm: 4, busy: 9, overloaded: 11, away: 0, limit: 4 }[scenario];
-  const median = { calm: 180, busy: 300, overloaded: 240, away: 0, limit: 600 }[scenario];
+  // The away fleet's operator kept normal days before this one; they are away now.
+  if (hour < 7 || hour >= 22) return { count: 0, median: 0 };
+  const base = { calm: 4, busy: 9, overloaded: 11, away: 6, limit: 4 }[scenario];
+  const median = { calm: 180, busy: 300, overloaded: 240, away: 300, limit: 600 }[scenario];
   return { count: base + (hour % 3), median: median * (1 + 0.1 * (hour % 4)) };
 }
 

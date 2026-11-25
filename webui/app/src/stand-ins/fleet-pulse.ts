@@ -42,6 +42,8 @@ import type { SeriesPoint } from '@agent-harbor/webui-shared/lib/charts/series-g
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 import { cpuStat, type CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 
+import { gitActivity, modelUsage, responseHistogram, sessionsBreakdown } from './fleet-detail-data';
+
 import type {
   ActivitySink,
   FleetPulseServices,
@@ -913,6 +915,36 @@ export function createStandInFleetPulseServices(
         });
       }
       return ready({ step_seconds: 3600, steps });
+    },
+    tokensByModel: (from, to) => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('by-model');
+      const f = frameAt(shape, now());
+      return ready(modelUsage(f.tokensPerSec * 0.8, f.tokensPerSec, (to - from) / 1000));
+    },
+    sessionsBreakdown: () => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('sessions-breakdown');
+      return ready(
+        sessionsBreakdown(frameAt(shape, now()).activeAgents, waitingAt(scenario, now())),
+      );
+    },
+    responseHistogram: range => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('response-histogram');
+      const seconds = RANGE_MS[range] / 1000;
+      return ready(
+        responseHistogram(
+          Math.round((seconds / 86_400) * 37),
+          scenario === 'below' ? 1_140 : 250,
+          seconds,
+        ),
+      );
+    },
+    gitActivity: (from, to) => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('git-activity');
+      return ready(gitActivity(scenario === 'below' ? 9 : 14, (to - from) / 86_400_000));
     },
     policiesCodified: (from, to) =>
       scenario === 'loading'

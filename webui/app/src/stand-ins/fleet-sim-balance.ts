@@ -37,6 +37,8 @@ import {
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
+import { fmtWindow } from '@agent-harbor/webui-shared/lib/fleet-summary/away-activities';
+
 import type { SimScenario, SimState } from './fleet-sim';
 
 const SESSIONS_PER_ACCOUNT = 6;
@@ -306,9 +308,32 @@ export function simHistory(
 }
 
 /** The remedies offered for what binds now, the perishable surplus first. */
-export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
+export function simRemedies(
+  b: BalanceSnapshot,
+  s: SimState,
+  away?: {
+    sessionHours: number;
+    window: { from: number; to: number } | null;
+    openIssues: number;
+  } | null,
+): RemedySummary[] {
   const pool = b.pools[0]!;
   const out: RemedySummary[] = [];
+  // The away-hours remedy: evidence of capacity unused while the operator
+  // was away, and asking the manager to use those hours. TODO(ux-away-policy):
+  // its definition, action and names come from that branch's spec.
+  const awayRemedy: RemedySummary | null = away
+    ? {
+        id: 'rem_away',
+        kind: 'away-activities',
+        action: 'away.ask_manager',
+        pool: 'any',
+        summary: `Ask the manager to use the hours you're away: ${Math.round(away.sessionHours)} session-hours of capacity went unused while you were away this week${away.window ? ` (${fmtWindow(away.window)} UTC)` : ''}`,
+        runs_inline: false,
+        href: '/',
+      }
+    : null;
+  if (awayRemedy && pool.state.includes('operator')) out.push(awayRemedy);
   // The summary is "<outcome> by <doing what>" (Remedies.md § The summary line).
   const r = (
     id: string,
@@ -422,5 +447,6 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
         '/portal/executors',
       ),
     );
+  if (awayRemedy && !pool.state.includes('operator')) out.push(awayRemedy);
   return out.slice(0, 3);
 }

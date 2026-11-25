@@ -145,6 +145,17 @@ The server computes the state with the snapshot (the operator block's
 it does, the presentations compute it from G7 and G8
 (`practicalLimit` in `webui/shared/src/lib/fleet-summary/operator-numbers.ts`).
 
+## Away hours
+
+☐ TODO(ux-away-policy): the remedy for capacity left unused while the
+operator is away (the operator, 2026-11-25: "set up activities while you
+are away") is being defined on the branch `ux-away-policy`: its evidence,
+its action (asking the fleet manager, with a manager guide) and when it
+stops. The presentations already show it as a remedy row whose action is
+"Ask the manager to use the hours you're away", from the evidence
+`webui/shared/src/lib/fleet-summary/away-activities.ts` computes
+([Fleet-Summary.md → The tree of details](Fleet-Summary.md#the-tree-of-details)).
+
 ## Lifecycle
 
 ```mermaid

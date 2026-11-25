@@ -181,8 +181,7 @@ describe('the dialog', () => {
     // The operator's summary on the first screen; the rest behind the groups, closed.
     expect(within(dialog).getByTestId('fleet-operator-summary')).toBeTruthy();
     expect(within(dialog).queryByTestId('fleet-factor-backlog')).toBeNull();
-    fireEvent.click(within(dialog).getByTestId('fleet-explore-capacity-toggle'));
-    fireEvent.click(within(dialog).getByTestId('fleet-explore-changes-toggle'));
+    fireEvent.click(within(dialog).getByTestId('fleet-node-capacity'));
     expect(within(dialog).getByTestId('fleet-factor-backlog').hasAttribute('data-binding')).toBe(
       true,
     );
@@ -190,6 +189,7 @@ describe('the dialog', () => {
     expect(within(dialog).getByTestId('fleet-perishable').textContent).toContain(
       'session-hours of team-pool-b quota reset unused in 21 h',
     );
+    fireEvent.click(within(dialog).getByTestId('fleet-node-changes'));
     await within(dialog).findByTestId('fleet-changes');
     expect(within(dialog).getByTestId('fleet-dialog-header').textContent).toMatch(
       /active on 5 machines/,
@@ -229,12 +229,43 @@ describe('the dialog', () => {
       ),
     );
     expect(screen.queryByTestId('fleet-operator-activity')).toBeNull();
-    fireEvent.click(screen.getByTestId('fleet-explore-activity-toggle'));
+    fireEvent.click(screen.getByTestId('fleet-node-answers'));
     await screen.findByTestId('fleet-activity-active');
     expect(screen.getByTestId('fleet-activity-span-7d').getAttribute('aria-checked')).toBe('true');
     expect(screen.getByTestId('fleet-number-policies').dataset['state']).toBe('ready');
     fireEvent.click(screen.getByTestId('fleet-activity-span-24h'));
     expect(screen.getByTestId('fleet-activity-span-24h').getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('opens a tile in place of your numbers, and its nodes below their rows', async () => {
+    const { strip } = mount('onTarget');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    fireEvent.click(strip().querySelector<HTMLElement>('[data-cell="burn"]')!);
+    // The burn's details take the place of your numbers.
+    const area = await screen.findByTestId('fleet-area-burn');
+    expect(screen.queryByTestId('fleet-operator-summary')).toBeNull();
+    await within(area).findByTestId('fleet-burn-models');
+    expect(within(area).getAllByRole('row').length).toBeGreaterThan(2);
+    expect(within(area).getByTestId('fleet-burn-equivalent').textContent).toMatch(/at API rates/);
+    expect(screen.getByTestId('fleet-trail').textContent).toContain('Token burn');
+    // Closing it brings your numbers back; a number opens below its row, a repository below that.
+    fireEvent.click(screen.getByTestId('fleet-area-close-burn'));
+    fireEvent.click(await screen.findByTestId('fleet-node-commits'));
+    const repo = await screen.findByTestId('fleet-node-repo:agent-harbor');
+    fireEvent.click(repo);
+    await screen.findByTestId('fleet-repo-agent-harbor-languages');
+    expect(screen.getByTestId('fleet-dialog').dataset['path']).toBe('commits/repo:agent-harbor');
+    // Opening a sibling closes the other: one open node per level.
+    fireEvent.click(screen.getByTestId('fleet-node-lines'));
+    expect(screen.queryByTestId('fleet-area-commits')).toBeNull();
+    await screen.findByTestId('fleet-lines-languages');
+    // Escape closes the deepest node, not the dialog; Collapse all closes the rest.
+    fireEvent.keyDown(screen.getByTestId('fleet-lines-languages'), { key: 'Escape' });
+    expect(screen.queryByTestId('fleet-area-lines')).toBeNull();
+    expect(screen.getByTestId('fleet-dialog')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('fleet-node-capacity'));
+    fireEvent.click(screen.getByTestId('fleet-collapse-all'));
+    expect(screen.getByTestId('fleet-dialog').dataset['path']).toBe('');
   });
 
   it('switches the indicators to the day', async () => {
@@ -253,7 +284,7 @@ describe('the dialog', () => {
     const { strip } = mount('above');
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
     fireEvent.click(strip());
-    fireEvent.click(await screen.findByTestId('fleet-explore-capacity-toggle'));
+    fireEvent.click(await screen.findByTestId('fleet-node-capacity'));
     fireEvent.click(await screen.findByTestId('fleet-factor-compute'));
     await screen.findByTestId('fleet-chart-compute-supply');
     expect(screen.getByTestId('fleet-cpu-multiples').querySelectorAll('li')).toHaveLength(5);
@@ -262,7 +293,7 @@ describe('the dialog', () => {
     );
     fireEvent.click(screen.getByTestId('fleet-range-7d'));
     expect(screen.getByTestId('fleet-range-7d').getAttribute('aria-checked')).toBe('true');
-    fireEvent.click(screen.getByTestId('fleet-back'));
+    fireEvent.click(screen.getByTestId('fleet-area-close-factor:compute'));
     expect(screen.getByTestId('fleet-balance')).toBeTruthy();
   });
 
@@ -275,7 +306,7 @@ describe('the dialog', () => {
       /^The current bottleneck is not measured yet\. .*GET \/api\/v1\/fleet\/balance/,
     );
     // The capacities show what each reports today.
-    fireEvent.click(within(dialog).getByTestId('fleet-explore-capacity-toggle'));
+    fireEvent.click(within(dialog).getByTestId('fleet-node-capacity'));
     expect(within(dialog).getByTestId('fleet-factor-compute').textContent).toContain(
       '4 of 5 machines up',
     );
@@ -284,8 +315,8 @@ describe('the dialog', () => {
     await screen.findByTestId('fleet-account-multiples');
     const gaps = screen.getAllByTestId('fleet-unavailable').map(e => e.dataset['gap']);
     expect(gaps).toContain('balance-history');
-    fireEvent.click(screen.getByTestId('fleet-back'));
-    fireEvent.click(screen.getByTestId('fleet-explore-capacity-toggle'));
+    fireEvent.click(screen.getByTestId('fleet-area-close-factor:inference'));
+
     fireEvent.click(screen.getByTestId('fleet-factor-compute'));
     await waitFor(() =>
       expect(screen.getAllByTestId('fleet-unavailable').map(e => e.dataset['gap'])).toContain(
@@ -306,10 +337,10 @@ describe('the dialog', () => {
     expect(cpu.hasAttribute('data-focused')).toBe(true);
     expect(screen.getByTestId('fleet-indicator-sessions').hasAttribute('data-focused')).toBe(false);
     // A capacity row still opens its drill-down.
-    fireEvent.click(screen.getByTestId('fleet-explore-capacity-toggle'));
+    fireEvent.click(screen.getByTestId('fleet-node-capacity'));
     fireEvent.click(screen.getByTestId('fleet-factor-compute'));
     await screen.findByTestId('fleet-chart-compute-supply');
-    fireEvent.click(screen.getByTestId('fleet-back'));
+    fireEvent.click(screen.getByTestId('fleet-area-close-factor:compute'));
     expect(screen.getByTestId('fleet-balance')).toBeTruthy();
   });
 
@@ -342,7 +373,7 @@ describe('the bottleneck', () => {
         'The current bottleneck is your answers: 4 sessions can run; 12 could without it.',
       ),
     );
-    fireEvent.click(screen.getByTestId('fleet-explore-capacity-toggle'));
+    fireEvent.click(screen.getByTestId('fleet-node-capacity'));
     expect(screen.getByTestId('fleet-factor-operator').hasAttribute('data-binding')).toBe(true);
     expect(screen.getAllByTestId('fleet-remedy')[1]!.textContent).toMatch(
       /^Make Agent Harbor more autonomous by /,

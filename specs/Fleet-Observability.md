@@ -768,6 +768,19 @@ import. "Agent Harbor: fleet balance", a `pool` variable (default `any`):
 The two attention panels are empty on a hub unless the operator shares their
 signals; the dashboard says so in their descriptions.
 
+**Proposed for the fleet dialog's details** (2026-11-25, to reconcile with the
+metrics collection the operator has another session implementing;
+[Fleet-Summary.md → Data sources and gaps](Fleet-Balance/Fleet-Summary.md#data-sources-and-gaps),
+G10 to G13):
+
+| Metric                            | Type    | Unit     | Labels                                                                                                          | Meaning                                                                   |
+| --------------------------------- | ------- | -------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `ah_llm_tokens_total`             | counter | tokens   | `model`, `provider`, `billing` (`subscription`, `api`), `kind` (`input`, `output`, `cache_read`, `cache_write`) | Tokens the fleet's sessions used, per model                               |
+| `ah_llm_api_equivalent_usd_total` | counter | USD      | `model`, `billing`                                                                                              | What those tokens would cost at the provider's API prices (an equivalent) |
+| `ah_sessions`                     | gauge   | sessions | `project`, `agent`, `state` (`working`, `waiting`)                                                              | Sessions now, per project and agent                                       |
+| `ah_git_commits_total`            | counter | commits  | `repository`                                                                                                    | Commits made in the fleet's repositories                                  |
+| `ah_git_lines_changed_total`      | counter | lines    | `repository`, `language`, `change` (`added`, `edited`, `removed`)                                               | Lines changed by those commits                                            |
+
 ## 6. Tests
 
 Each event, answer and metric ships with a test that drives the real process
