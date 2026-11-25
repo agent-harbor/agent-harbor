@@ -16,8 +16,10 @@
  * follows it. Code colours, the modal backdrop and the feedback kit read the
  * theme's tokens, not `.light`.
  *
- * The user's choice is a `ThemeSetting`: a theme id, or `system`, which
- * follows `prefers-color-scheme` between `dark` and `light`.
+ * The user's choice is a `ThemeSetting`: a theme id, or `system` (the
+ * default), which follows `prefers-color-scheme` between Graphite
+ * (`SYSTEM_DARK_THEME`) and Figma Clean (`SYSTEM_LIGHT_THEME`), Themes.md
+ * THM-5a.
  */
 
 export type ThemeBase = 'dark' | 'light';
@@ -52,6 +54,15 @@ export type ThemeId = (typeof THEMES)[number]['id'];
 
 /** The user's choice: a theme, or `system` (dark or light as the OS prefers). */
 export type ThemeSetting = ThemeId | 'system';
+
+/**
+ * What `system` (and so the default, before a choice) shows when the OS
+ * prefers dark: Graphite (operator, 2026-11-25; Themes.md THM-5a).
+ */
+export const SYSTEM_DARK_THEME: ThemeId = 'graphite';
+
+/** What `system` shows when the OS prefers light: Figma Clean. */
+export const SYSTEM_LIGHT_THEME: ThemeId = 'light';
 
 export const DEFAULT_THEME_SETTING: ThemeSetting = 'system';
 
@@ -88,10 +99,13 @@ function prefersLight(): boolean {
   }
 }
 
-/** The theme a setting shows: `system` is `light` when the OS prefers light, else `dark`. */
+/**
+ * The theme a setting shows: `system` is {@link SYSTEM_LIGHT_THEME} when the OS
+ * prefers light, else {@link SYSTEM_DARK_THEME}.
+ */
 export function resolveTheme(setting: ThemeSetting, osPrefersLight = prefersLight()): ThemeId {
   if (setting !== 'system') return setting;
-  return osPrefersLight ? 'light' : 'dark';
+  return osPrefersLight ? SYSTEM_LIGHT_THEME : SYSTEM_DARK_THEME;
 }
 
 /** Marks the root element with the theme: `data-theme`, and `light` for a light-based one. */

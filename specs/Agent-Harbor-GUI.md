@@ -668,7 +668,8 @@ appeared on the WebUI's page colour (`--surface-page`, `#05070d`) while the
 WebUI fetched its first data. The measured phases are recorded in the plan.
 
 **Design.** The main window is created with `backgroundColor` set to the
-WebUI's page colour and immediately loads the loading page
+WebUI's page colour (in its default theme on a dark OS, Graphite: `#181818`,
+[Themes.md THM-5a](Design-System/Themes.md#thm-5-choosing-a-theme)) and immediately loads the loading page
 (`electron-app/src/main/loading-page.ts`): a `data:` URL, so nothing is
 packaged for it, with no script and a CSP that allows none. It draws the
 mark (the 13-dot geometry the tray icon uses, in the logo gradient), the app

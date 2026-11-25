@@ -895,13 +895,18 @@ responded, which request they responded to, and the command that retrieves it:
 }
 ```
 
-The three kinds, each with a detector and a retrieval command (M7):
+The three kinds, each with a detector and a retrieval command (M7), and a
+fourth proposed on 2026-11-25 (`operator.edited`, not built: the operator's
+edits through the WebUI of a file the agent owns, whose summary names only the
+targets and enumerated values Agent Harbor checked, never the operator's
+words):
 
-| Kind                     | Published when                                                                                                                                    | `follow_up`                                 |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                       | `ah feedback show <id> --task <task>`       |
-| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                           | `ah session delivery <session> <operation>` |
-| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it | `ah agent command reply <notification>`     |
+| Kind                     | Published when                                                                                                                                                                              | `follow_up`                                 |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                 | `ah feedback show <id> --task <task>`       |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                     | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                           | `ah agent command reply <notification>`     |
+| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7) | `ah agent edits show <id>`                  |
 
 The two delivery kinds are published from the one projection step every finalization path
 of the durable inbox converges on, at finalization rather than acceptance — so the pointer

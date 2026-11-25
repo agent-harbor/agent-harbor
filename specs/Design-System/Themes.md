@@ -1,4 +1,4 @@
-<!-- cspell:words crete popupar swithing differen Shiki lightbox -->
+<!-- cspell:words configuraton imlementation crete popupar swithing differen Shiki lightbox -->
 
 # Themes
 
@@ -153,26 +153,43 @@ dark theme is tinted (navy, purple, blue-grey, teal).
 
 ## THM-5 Choosing a theme
 
-- The choice is the personal UI setting `ui.theme` (key `ah.ui.theme` in
-  the browser's store, next to `ui.activity.verbosity` and
-  `ui.timeline.scrub`; `?theme=<id>` overrides it for one page): a theme id,
-  or `system`, the default, "System (dark/light)", which follows
-  `prefers-color-scheme` between Neon Cyan and Figma Clean and follows a
-  change of it live. The old key `agent-harbor-theme` (dark or light) is read
-  when `ui.theme` is unset.
+- **THM-5a The default is Graphite on a dark OS.** `system`, and so the
+  theme of a user who has not chosen (a fresh device, an account with no
+  theme, a first run before the theme step), shows **Graphite** when the OS
+  prefers dark and **Figma Clean** when it prefers light. Neon Cyan stays a
+  theme to choose (`dark`), no longer the default. The operator,
+  2026-11-25: "System" in dark mode (and the default before a user picks,
+  or when they skip the onboarding theme step) is Graphite, not Neon Cyan.
+  The mapping is `SYSTEM_DARK_THEME` / `SYSTEM_LIGHT_THEME` in
+  `webui/shared/src/lib/themes.ts`; `resolveTheme` and the head script
+  (`themeBootScript`) both read it. The Desktop App's loading page, drawn
+  before the WebUI, uses Graphite's page colour (`#181818`).
+
+- The choice is the personal UI setting `ui.theme`: a theme id, or
+  `system`, the default, "System (dark/light)", which follows
+  `prefers-color-scheme` between Graphite and Figma Clean (THM-5a) and
+  follows a change of it live. It is an **account preference** (THM-8): the account
+  holds it, every surface of the account shows it, and each device keeps a
+  copy (key `ah.ui.theme` in the browser's store, next to
+  `ui.activity.verbosity` and `ui.timeline.scrub`) so that it paints before
+  the account answers and holds when there is no account. `?theme=<id>`
+  overrides it for one page. The old key `agent-harbor-theme` (dark or
+  light) is read when `ui.theme` is unset.
 - It is picked in the top bar's hamburger menu ([top-bar.md TOP-64](WebUI/top-bar.md):
-  a submenu with a live preview of each theme) and on the Settings page's
+  a submenu with a live preview of each theme), on the Settings page's
   General tab ([settings.md SET-51](WebUI/settings.md): the same list as a
-  grid of preview cards). Both are one component, `ThemeList`
+  grid of preview cards) and in first-run onboarding (THM-9: the same grid).
+  All are one component, `ThemeList`
   (`webui/app/src/components/common/ThemeList.tsx`, a `menu` and a `page`
   layout) reading and writing the one state (`useTheme`), so a choice in one
-  is checked in the other at once; there is no second chooser and no select.
-  Both show the choice in effect: the saved one, unless the theme on screen is not the one
+  is checked in the others at once; there is no second chooser and no select.
+  They show the choice in effect: the saved one, unless the theme on screen is not the one
   it gives (the root was themed from outside the setting, e.g. Storybook's
   toolbar), then the theme on screen.
-- The document's head applies the saved choice before the first paint (an
+- The document's head applies the device's copy before the first paint (an
   inline script, `themeBootScript`), so a page never flashes the default
-  theme first.
+  theme first. When the account's value differs (it was changed on another
+  surface), the page changes to it once the account answers (THM-8b).
 - Storybook: the toolbar's Theme item lists every theme and applies it to
   every story (the `theme` global, its values the ids; `dark` and `light`
   as before). The capture script takes the ids in `--themes`
@@ -273,3 +290,175 @@ The key tokens of every theme (the full set: the theme's block in app.css).
 | `--modal-backdrop`       | black 60 %    | `rgb(15 23 42 / 0.3)` | black 60 %    | black 60 %    | black 60 %    | black 60 %    | `rgb(0 43 54 / 0.28)` | `rgb(31 35 40 / 0.3)` | black 60 % | black 60 % | black 60 % |
 | `--terminal-bg`          | `#0b1222`     | `#151a24`             | `#1e1f29`     | `#272c36`     | `#1e2127`     | `#002430`     | `#002b36`             | `#161b22`             | `#181818`  | `#1e1f22`  | `#1c2128`  |
 | `--terminal-fg`          | `#e6e9f2`     | `#e6e9f2`             | `#f8f8f2`     | `#e5e9f0`     | `#d7dae0`     | `#e6e0cd`     | `#eee8d5`             | `#e6edf3`             | `#cccccc`  | `#dfe1e5`  | `#adbac7`  |
+
+## THM-8 The theme is an account preference
+
+> The operator, 2026-11-25: "I think we should ask the user to pick the
+> theme during the onboarding experience (see the spec and the
+> imlementation in Electron). The agent-harbor.com web-site can have a
+> subset of the onboarding experience that includes the theme pick. A
+> theme choice is one surface is remembered for the account and
+> automatically chosen in the other surfaces."
+
+The surfaces are the WebUI in a browser (a local hub, a self-hosted hub,
+the hosted app at agent-harbor.com), the Desktop App (its main window is the
+WebUI of the configured hub, [Agent-Harbor-GUI.md DAPP-AREQ3](../Agent-Harbor-GUI.md))
+and the Desktop App's onboarding wizard
+([User-Onboarding.md](../User-Onboarding.md) § GUI Onboarding).
+
+- **THM-8a Storage.** The account's value is the `theme` field of the
+  user's preferences, `GET`/`PUT /api/v1/user/preferences`
+  ([REST-Service/API.md](../REST-Service/API.md#user-preferences), already
+  built: per user on a multi-user hub, merge semantics on `PUT`). Its
+  value is a `ui.theme` value: `system` or a theme id of THM-1. A client
+  writes only `{ "theme": "<value>" }`, never the other fields. On a
+  hosted or self-hosted multi-user hub that document is the account's. On a
+  local single-user hub it is the machine's file
+  (`~/.config/agent-harbor/preferences.json`) until the hub mirrors it to
+  the signed-in account (☐ planned, [API.md § User Preferences](../REST-Service/API.md#user-preferences),
+  "Account mirror of `theme`"); until then the value is shared by every
+  surface of that machine (browser WebUI, Desktop App, wizard) and by the
+  account's surfaces on the hub that holds the account.
+- **THM-8b Precedence.** What a page shows, first match wins:
+  1. `?theme=<id>` in the URL: for that page only, never saved, and the
+     page does not sync while it is there (stories, captures, a shared
+     link).
+  2. A change this device made that the account has not received yet (the
+     pending mark, THM-8d): the device's copy, which is sent first.
+  3. The account's value, when the hub answers with a value this client
+     knows. It wins over the device's copy, so signing in (which loads the
+     app) or opening another surface shows the theme chosen elsewhere.
+  4. The device's copy (`ah.ui.theme`): the account's last known value or
+     a choice made with no account.
+  5. `system`.
+     A value the client does not know (a theme added by a newer release) is
+     treated as unset for display, and is never overwritten except by the
+     user's own new choice.
+- **THM-8c When it syncs.** The app reads the account's value when it
+  starts (every full load, so after a sign-in too) and again when the page
+  becomes visible after at least 60 s since the last read (a choice made on
+  another device shows when the user comes back). There is no polling and
+  no push. The read is capped at 5 s; a read that has not answered by then
+  counts as failed for that sync.
+- **THM-8d Writes.** Every choice, in any `ThemeList` (menu, Settings,
+  onboarding), applies at once, saves the device's copy, marks it pending
+  (`ah.ui.theme.pending`) and writes the account's value. The answer
+  decides the mark: a success clears it; "no account preferences here" (HTTP
+  401, 403, 404, 405 or 501: not signed in, or a hub without the endpoint)
+  clears it too and the page stops calling the endpoint until it is loaded
+  again (local only); a failure without an answer (offline, a timeout,
+  5xx) keeps it, and the next sync (THM-8c) sends the device's copy before
+  reading. Writes are sent in order; the last choice is the one that stays.
+- **THM-8e Seeding.** When the account has no value and the device holds a
+  choice of its own (a saved `ah.ui.theme`, e.g. picked before this
+  preference existed), the sync writes it to the account once. A device
+  that never chose anything writes nothing: `system` is the default on
+  both sides.
+- **THM-8f No errors.** The theme is cosmetic. No failure of the read or
+  the write is shown (no toast, no banner, no console error); the page
+  keeps the device's copy. Where the endpoint does not exist yet (an older
+  hub, the mock server), the theme behaves exactly as before this
+  preference: local only.
+- **THM-8g `system` is a value.** `system` is stored in the account like
+  any id. Each device resolves it by its own `prefers-color-scheme`, so
+  "follow each device's dark/light setting" is the way to have different
+  themes on a dark laptop and a light desktop.
+- **THM-8h No per-device override.** There is one value per account. A
+  device does not keep a choice of its own apart from the account's (the
+  operator asked for a choice to be "automatically chosen in the other
+  surfaces"; a per-device override would make that false without the user
+  noticing which device holds what). `system` (THM-8g) covers the common
+  reason for one, and `?theme=` covers a single page.
+- **THM-8i Signing out.** The device keeps its copy; nothing is cleared.
+  The next account to sign in on the device wins (THM-8b, 3).
+- **THM-8j The TUI.** The TUI has its own palette
+  ([TUI-Color-Theme.md](../TUI-Color-Theme.md): the Catppuccin Mocha
+  default, `high-contrast`, and a TOML override file named by
+  `tui-theme`), not the WebUI's themes, and it draws on the terminal's own
+  background. It neither reads nor writes the account's `theme`, and
+  `ah onboard` (the TUI wizard) has no theme step. If the TUI gains named
+  palettes, a mapping from the WebUI ids (or at least their dark/light
+  base) is specified then.
+- **THM-8k Implementation.** The rules above are not the theme's own: they
+  are `webui/app/src/lib/account-preference-sync.ts`, generic over a `ui.*`
+  setting (`createAccountPreferenceSync<T>`: a service that reads and writes
+  the setting's account field, the device's copy and pending mark, a parser
+  that knows the setting's values). `theme-account-sync.ts` is the theme's
+  instance (field `theme`, values `system` and THM-1's ids); the live
+  service calls the REST client, the stand-in
+  (`webui/app/src/stand-ins/theme-preference.ts`) keeps the value in
+  memory and can answer "unavailable" or fail. `ThemeProvider` starts the
+  theme's sync when the app gives it a service (`app.tsx`); without one
+  (Storybook, tests) the theme is local only, as before.
+- **THM-8l Every `ui.*` account preference syncs the same way.** The
+  operator, 2026-11-25: "The use of animations should be controlled by a
+  configuraton value everywhere", which the design campaign makes the
+  personal setting `ui.motion` (System/On/Off). `ui.motion` is an account
+  preference by the same rules, THM-8a to THM-8i word for word with
+  "motion" for "theme": its account field is `motion` (`system`, `on`,
+  `off`; ☐ planned on the server, [API.md § User Preferences](../REST-Service/API.md#user-preferences)),
+  its device copy `ah.ui.motion`, its pending mark `ah.ui.motion.pending`,
+  `?motion=` (if the setting defines one) pins a page, and `system` follows
+  each device's `prefers-reduced-motion`. The list of such settings and
+  their fields is one table, `ACCOUNT_UI_PREFERENCE_FIELDS` (`ui.theme` →
+  `theme`, `ui.motion` → `motion`); the setting's provider starts its sync
+  with `createLiveAccountPreferenceService(client, 'ui.motion')` as
+  `ThemeProvider` does for the theme. Until a hub keeps `motion`, it reads
+  as unset and the write is dropped by the server, so the setting is local
+  only there (THM-8f), with no error. Another `ui.*` setting becomes an
+  account preference by a row in that table, a field on the server and the
+  same wiring; the per-device settings (`ui.sidebar.*`,
+  `ui.activity.verbosity`, `ui.timeline.scrub`) stay on the device.
+
+## THM-9 The theme step of first-run onboarding
+
+The user picks the theme while onboarding, on every surface that has a
+first-run flow:
+
+- the Desktop App's wizard: the **Theme** step, after Connect Account and
+  before Run Modes ([User-Onboarding.md § Step 3: Theme](../User-Onboarding.md#step-3-theme));
+- the hosted app at agent-harbor.com: the subset of onboarding it has
+  (sign-up, the organization wizard, then the theme step at `/welcome`,
+  [Website-Design-Brief.md](Website-Design-Brief.md) § Onboarding subset);
+- the local WebUI's first run: ☐ planned, `ah webui` opening `/welcome`
+  after its first-run wizard ([User-Onboarding.md § Automatic Desktop App & WebUI Trigger](../User-Onboarding.md#automatic-desktop-app--webui-trigger)).
+
+The step is one component, `OnboardingThemeStep`
+(`webui/app/src/components/onboarding/OnboardingThemeStep.tsx`), on every
+surface:
+
+- **THM-9a Content.** A heading "Choose a theme" (`--text-heading`, 20 px
+  / 600), one line of description, then `ThemeList` in its `page` layout
+  (the grid of preview cards of [settings.md SET-51](WebUI/settings.md),
+  named "Theme", test ids `onboarding-theme-<value>`), then one muted
+  line saying where it can be changed later. The description says where
+  the choice goes: "We'll use it everywhere you sign in to Agent Harbor."
+  when the account holds it, "Saved on this computer." when there is no
+  account (not signed in, or a hub without the endpoint). There is no
+  second chooser, no select and no preview of its own: the page itself
+  takes the theme at once, as in Settings, so the step is its own
+  preview.
+- **THM-9b Default selection.** The theme in effect (THM-8b): the
+  account's value, or `system` on a fresh device, which shows Graphite on a
+  dark OS (THM-5a). A user who leaves the step without choosing (closes the
+  wizard, leaves `/welcome`) keeps `system`, so Graphite on a dark OS.
+- **THM-9c Actions.** The host draws them: "Continue" (primary) and, in
+  the wizard, "Back" (secondary). "Continue" writes the selection to the
+  account even when it is the untouched default, so the step is not asked
+  again on any surface (THM-9d). There is no "Skip": `system` is a choice
+  like any other and costs one click.
+- **THM-9d When it is asked.** Only when the account has no theme yet. If
+  the account already has one (chosen on another surface), the step is
+  skipped and that theme is in effect: the wizard leaves the step out of
+  its plan ("Step X of Y" does not count it), and `/welcome` goes straight
+  to its `next`. When the hub cannot say (no endpoint, no account), the
+  step is asked.
+- **THM-9e Layout.** The grid fills the column (190 px cards, 12 px gaps;
+  three per row in a column of 594 px or more, two from 392 px, one below); in a narrow
+  window (below 640 px) the buttons are full width and stack, the
+  primary first. The whole step scrolls inside its host; the actions stay
+  at the end of the content, not pinned.
+- **THM-9f Stories.** `Onboarding/OnboardingThemeStep`: `Default`
+  (account-linked), `LocalOnly`, `Narrow` (360 px), each under every theme
+  of the toolbar (dark and light captured), and the `/welcome` page in
+  `Pages/Welcome`.
