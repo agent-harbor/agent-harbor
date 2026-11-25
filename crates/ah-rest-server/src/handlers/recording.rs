@@ -103,13 +103,34 @@ async fn require_recording_session(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<()> {
-    let exists = match state.config.deployment_mode {
-        DeploymentMode::SingleUser => state
+    // An active session's topic answers without a store lookup, which clones
+    // the session's cached history and reads the database (HHP-M5, audit row
+    // I1). A deleted session's topic is removed with it. In MultiTenant mode
+    // the tenant check below reads the row, so only SingleUser takes this.
+    if state.config.deployment_mode == DeploymentMode::SingleUser
+        && state
             .session_store
-            .get_session(session_id)
-            .await
-            .map_err(|e| ServerError::Internal(format!("failed to look up session: {e}")))?
-            .is_some(),
+            .active_sessions()
+            .is_some_and(|topics| topics.get(session_id).is_some())
+    {
+        return Ok(());
+    }
+    let exists = match state.config.deployment_mode {
+        // One indexed read on the read pool, instead of get_session's clone of
+        // the cached session (its event history included) and its refresh
+        // from the database, per append (HHP-M5, I1: the xps-nixos append
+        // pair still read ~500 bytes per byte appended). Only a session the
+        // table does not show yet (one created in this process and not yet
+        // persisted) takes the store's lookup.
+        DeploymentMode::SingleUser => {
+            session_row_exists(state, session_id).await?
+                || state
+                    .session_store
+                    .get_session(session_id)
+                    .await
+                    .map_err(|e| ServerError::Internal(format!("failed to look up session: {e}")))?
+                    .is_some()
+        }
         DeploymentMode::MultiTenant => state
             .session_store
             .get_session_for_tenant(session_id, tenant_ctx.org_id().as_ref(), false)
@@ -123,16 +144,57 @@ async fn require_recording_session(
     Ok(())
 }
 
-/// Look up the session's recordings_index row (or create a fresh one
-/// at the canonical `events.ahr` path) and return the canonical state.
-async fn ensure_recordings_index_row(
+/// Whether the `sessions` table has a row for `session_id`, in any
+/// organization (SingleUser), read on the read pool.
+async fn session_row_exists(state: &AppState, session_id: &str) -> ServerResult<bool> {
+    let pool = state.db.read_pool();
+    let sql = ah_local_db::dialect::portable(pool, "SELECT id FROM sessions WHERE id = ? LIMIT 1")
+        .await
+        .map_err(|e| ServerError::Internal(format!("failed to look up session: {e}")))?;
+    let found: Option<String> = sqlx::query_scalar(&sql)
+        .bind(session_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| ServerError::Internal(format!("failed to look up session: {e}")))?;
+    Ok(found.is_some())
+}
+
+/// The session's `events.ahr` path and its `recordings_index` row, `None`
+/// when it has none yet. Writes nothing.
+///
+/// The row is read on the read pool: its connections are never held by a
+/// writer (the high-water-mark group commit, summary folds, the session
+/// index), so the read does not queue behind them (HHP-M5: this step averaged
+/// 28 ms on the writer pool). The marks it shows were committed before their
+/// appends were acknowledged, and WAL readers see every committed
+/// transaction.
+async fn recordings_index_row(
     state: &AppState,
     session_id: &str,
-) -> ServerResult<(PathBuf, ah_local_db::RecordingsIndexRecord)> {
+) -> ServerResult<(PathBuf, Option<ah_local_db::RecordingsIndexRecord>)> {
     let recordings_dir = state.config.recordings_dir.as_ref().ok_or_else(|| {
         ServerError::NotImplemented("recordings_dir not configured on this server".into())
     })?;
     let events_path = events_ahr_path(recordings_dir, session_id);
+    let row = RecordingsIndexStore::new(state.db.read_pool())
+        .get(session_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("recordings_index get: {e}")))?;
+    Ok((events_path, row))
+}
+
+/// [`recordings_index_row`], creating a missing row on the writer pool: for
+/// the paths that need the row to exist before they write (the generation
+/// path, finalize). A live append does not: its high-water-mark commit
+/// creates the row ([`commit_acknowledged_seq`]).
+async fn ensure_recordings_index_row(
+    state: &AppState,
+    session_id: &str,
+) -> ServerResult<(PathBuf, ah_local_db::RecordingsIndexRecord)> {
+    let (events_path, row) = recordings_index_row(state, session_id).await?;
+    if let Some(row) = row {
+        return Ok((events_path, row));
+    }
     let store = RecordingsIndexStore::new(state.db.pool());
     let row = store
         .ensure_row(session_id, &events_path.to_string_lossy())
@@ -157,29 +219,41 @@ pub async fn append_recording(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<RecordingAppendResponse>, Response> {
-    authorize_recording_upload(
-        &state.db,
-        &tenant_ctx,
-        upload_auth.as_ref().map(|Extension(auth)| auth),
-        &session_id,
+    // Each step is timed into `crate::append_timing` (HHP-M5): where an
+    // append's latency goes.
+    use crate::append_timing::{AppendStep, timed};
+    timed(
+        AppendStep::Auth,
+        authorize_recording_upload(
+            &state.db,
+            &tenant_ctx,
+            upload_auth.as_ref().map(|Extension(auth)| auth),
+            &session_id,
+        ),
     )
     .await
     .map_err(IntoResponse::into_response)?;
     // A deleted session's recording is not taken again: `410`, which its
     // origin daemon reads as "stop", rather than the `404` it answers by
     // registering the session again.
-    crate::session_deletion::refuse_deleted(&state, &session_id).await?;
-    require_recording_session(&state, &tenant_ctx, &session_id)
-        .await
-        .map_err(|e| refused_by_status(&session_id, e.into_response()))?;
+    timed(AppendStep::SessionLookup, async {
+        crate::session_deletion::refuse_deleted(&state, &session_id).await?;
+        require_recording_session(&state, &tenant_ctx, &session_id)
+            .await
+            .map_err(|e| refused_by_status(&session_id, e.into_response()))
+    })
+    .await?;
     // A direct session's recording is uploaded by its origin only (M20,
     // `PUT /api/v1/sessions/{id}/direct`). Its refusal is logged under its own
     // name (`direct_session_upload_refused`).
-    crate::handlers::direct_sessions::require_direct_upload_origin(
-        &state,
-        &tenant_ctx,
-        &session_id,
-        &headers,
+    timed(
+        AppendStep::OriginCheck,
+        crate::handlers::direct_sessions::require_direct_upload_origin(
+            &state,
+            &tenant_ctx,
+            &session_id,
+            &headers,
+        ),
     )
     .await?;
 
@@ -196,32 +270,49 @@ pub async fn append_recording(
     // (bad framing, header mismatches) to take precedence over
     // index-row state — and we don't want to materialize a
     // recordings_index row on garbage input.
-    let request = parse_append_request(&headers, &body)
-        .map_err(|e| append_refused(&session_id, "framing", e.into_response()))?;
-    let batch = validate_length_prefixed_frames(
-        &request.frames,
-        request.expected_frame_count,
-        request.expected_last_event_seq,
-    )
-    .map_err(|e| {
-        append_refused(
-            &session_id,
-            "framing",
-            ServerError::BadRequest(format!("invalid frame buffer: {e}")).into_response(),
-        )
-    })?;
-
-    match session_recording_generation(&state, &tenant_ctx, &session_id)
-        .await
-        .map_err(IntoResponse::into_response)?
-    {
-        None => append_live(&state, &tenant_ctx, registry, &session_id, &request, batch)
+    // A large batch is parsed on the blocking pool, so it does not hold an
+    // async worker for the time its records take to decode (HHP-M5, I4).
+    let parse_probe = crate::append_timing::Probe::start();
+    let (request, batch) = if body.len() > PARSE_ON_BLOCKING_POOL_BYTES {
+        let (headers, session_id) = (headers.clone(), session_id.clone());
+        tokio::task::spawn_blocking(move || parse_and_validate(&headers, body, &session_id))
             .await
-            .map_err(|response| refused_by_status(&session_id, response)),
+            .map_err(|e| {
+                ServerError::Internal(format!("parsing the append did not finish: {e}"))
+                    .into_response()
+            })?
+            .map_err(|refusal| *refusal)?
+    } else {
+        parse_and_validate(&headers, body, &session_id).map_err(|refusal| *refusal)?
+    };
+    parse_probe.finish(AppendStep::Parse);
+
+    match timed(
+        AppendStep::Generation,
+        session_recording_generation(&state, &tenant_ctx, &session_id),
+    )
+    .await
+    .map_err(IntoResponse::into_response)?
+    {
+        // Both paths are boxed: their state machines (the writes, the
+        // high-water-mark commit, the index and ledger steps) live on the
+        // heap rather than in this handler's future, which a current-thread
+        // runtime polls on its thread's stack (a debug build overflowed the
+        // test thread's 2 MiB in tenant_isolation).
+        None => Box::pin(append_live(
+            &state,
+            &tenant_ctx,
+            registry,
+            &session_id,
+            &request,
+            batch,
+        ))
+        .await
+        .map_err(|response| refused_by_status(&session_id, response)),
         Some(_) => {
             let presented = required_recording_generation(&headers)
                 .map_err(|e| append_refused(&session_id, "framing", e.into_response()))?;
-            append_under_generation(
+            Box::pin(append_under_generation(
                 &state,
                 &tenant_ctx,
                 registry,
@@ -229,7 +320,7 @@ pub async fn append_recording(
                 presented,
                 &request,
                 batch,
-            )
+            ))
             .await
             .map_err(|response| refused_by_status(&session_id, response))
         }
@@ -248,13 +339,24 @@ async fn append_live(
     request: &AppendRequest,
     batch: ValidatedFrameBatch,
 ) -> Result<Json<RecordingAppendResponse>, Response> {
-    // Resolve the recordings_index row (creating it on the very first
-    // valid append for a session).  The HWM lives in this row.
-    let (_events_path, row) = ensure_recordings_index_row(state, session_id)
-        .await
-        .map_err(IntoResponse::into_response)?;
-    let hwm = refuse_finalized(&row).map_err(|r| append_refused(session_id, "finalized", r))?;
-    let (persisted, _) = persist_frames(
+    // The recordings_index row holds the HWM. A session's first append finds
+    // none: its mark is 0, and its high-water-mark commit creates the row, in
+    // the group's transaction (HHP-M5), so no append pays a write of its own
+    // for it. A missing row is never finalized.
+    use crate::append_timing::{AppendStep, timed};
+    let (events_path, row) = timed(
+        AppendStep::IndexRow,
+        recordings_index_row(state, session_id),
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
+    let hwm = match &row {
+        Some(row) => {
+            refuse_finalized(row).map_err(|r| append_refused(session_id, "finalized", r))?
+        }
+        None => 0,
+    };
+    let (mut persisted, _) = persist_frames(
         state,
         session_id,
         hwm,
@@ -264,18 +366,30 @@ async fn append_live(
         Publish::Inline,
     )
     .await?;
-    let response = commit_acknowledged_seq(state, session_id, hwm, &persisted).await?;
-    if !persisted.indexed.is_empty() {
-        session_index::index_appended_frames(
+    let response = timed(
+        AppendStep::HwmCommit,
+        commit_acknowledged_seq(state, session_id, &events_path, hwm, &persisted),
+    )
+    .await?;
+    // Queued for the session index and returned from at once: the entry is
+    // updated by the session's debounced flusher (HHP-M5, I8).
+    let indexed = std::mem::take(&mut persisted.indexed);
+    crate::append_timing::record(AppendStep::SessionIndex, {
+        let queued = std::time::Instant::now();
+        session_index::queue_appended_frames(
             state,
             tenant_ctx.org_id().as_str(),
             session_id,
-            &persisted.indexed,
+            indexed,
             response.acknowledged_seq,
-        )
-        .await;
-    }
-    record_badge_attribution(state, tenant_ctx, session_id, &persisted.attribution).await?;
+        );
+        queued.elapsed()
+    });
+    timed(
+        AppendStep::BadgeLedger,
+        record_badge_attribution(state, tenant_ctx, session_id, &persisted.attribution),
+    )
+    .await?;
     Ok(response)
 }
 
@@ -291,7 +405,7 @@ async fn append_under_generation(
     request: &AppendRequest,
     batch: ValidatedFrameBatch,
 ) -> Result<Json<RecordingAppendResponse>, Response> {
-    ensure_recordings_index_row(state, session_id)
+    let (events_path, _) = ensure_recordings_index_row(state, session_id)
         .await
         .map_err(IntoResponse::into_response)?;
     let guard = registry.lock_session(session_id).await.map_err(|e| {
@@ -328,7 +442,7 @@ async fn append_under_generation(
         Publish::Deferred,
     )
     .await?;
-    let response = commit_acknowledged_seq(state, session_id, hwm, &persisted).await;
+    let response = commit_acknowledged_seq(state, session_id, &events_path, hwm, &persisted).await;
     drop(sink);
     // Published after the lock is released: a subscriber's projection may
     // write other sessions' recordings (a sub-agent's parent), and no events
@@ -579,19 +693,30 @@ async fn persist_frames(
         };
         let frame_seq =
             inferred_first_seq.map(|first_seq| first_seq + index as u64).or(fallback_seq);
+        let retransmitted = frame_seq.is_some_and(|seq| seq <= hwm);
+        // Each agent event's JSON is decoded once, for the badge ledger and
+        // for publishing both (HHP-M5, audit row I4); a retransmitted frame
+        // only when the ledger may need it.
+        let decoded = match &record {
+            Record::AgentEvent(event)
+                if !retransmitted || event.event_kind_tag == EVENT_TAG_SESSION_INFO =>
+            {
+                serde_json::from_slice::<SessionEvent>(&event.payload).ok()
+            }
+            _ => None,
+        };
         // Read before the high-water-mark filter: a retransmission of a batch
         // whose ledger write failed redoes that write.
-        if let Record::AgentEvent(ref event) = record {
-            persisted.attribution.extend(badge_attribution_payload(
-                event.event_kind_tag,
-                &event.payload,
-            ));
-        }
-        if let Some(seq) = frame_seq {
-            if seq <= hwm {
-                trace_skip(session_id, seq, hwm);
-                continue;
+        if let (Record::AgentEvent(event), Some(decoded)) = (&record, &decoded) {
+            if event.event_kind_tag == EVENT_TAG_SESSION_INFO && is_badge_attribution(decoded) {
+                persisted.attribution.push(decoded.clone());
             }
+        }
+        if retransmitted {
+            if let Some(seq) = frame_seq {
+                trace_skip(session_id, seq, hwm);
+            }
+            continue;
         }
         let indexed = match (&record, collect_for_index) {
             (Record::AgentEvent(event), true) => Some(session_index::IndexedFrame {
@@ -603,13 +728,15 @@ async fn persist_frames(
         };
         planned.push(PlannedFrame {
             seq: frame_seq,
-            event: session_event_from_record(&record),
+            event: decoded,
             indexed,
         });
         records.push(record);
     }
 
+    use crate::append_timing::{AppendStep, timed};
     let owned_session_id = session_id.to_string();
+    let write_probe = crate::append_timing::Probe::start();
     let (sink, written, failure) = tokio::task::spawn_blocking(move || {
         let (written, failure) = sink.write_all(&owned_session_id, records);
         (sink, written, failure)
@@ -618,6 +745,7 @@ async fn persist_frames(
     .map_err(|e| {
         ServerError::Internal(format!("persisting AHR frames did not finish: {e}")).into_response()
     })?;
+    write_probe.finish(AppendStep::Write);
 
     for frame in planned.into_iter().take(written) {
         if let Some(seq) = frame.seq {
@@ -628,7 +756,13 @@ async fn persist_frames(
         }
         if let Some(event) = frame.event {
             match publish {
-                Publish::Inline => publish_events(state, session_id, vec![event]).await,
+                Publish::Inline => {
+                    timed(
+                        AppendStep::Publish,
+                        publish_events(state, session_id, vec![event]),
+                    )
+                    .await
+                }
                 Publish::Deferred => persisted.deferred.push(event),
             }
         }
@@ -672,13 +806,20 @@ async fn publish_events(state: &AppState, session_id: &str, events: Vec<SessionE
 async fn commit_acknowledged_seq(
     state: &AppState,
     session_id: &str,
+    events_path: &FsPath,
     hwm: u64,
     persisted: &PersistedFrames,
 ) -> Result<Json<RecordingAppendResponse>, Response> {
     if persisted.max_written_seq > hwm {
-        let store = RecordingsIndexStore::new(state.db.pool());
-        store
-            .bump_acknowledged_seq(session_id, persisted.max_written_seq as i64)
+        // Durable before the answer, in one commit with the other appends
+        // that arrived meanwhile (HHP-M5 group commit, `synchronous=FULL`).
+        state
+            .db
+            .bump_acknowledged_seq_grouped(
+                session_id,
+                &events_path.to_string_lossy(),
+                persisted.max_written_seq as i64,
+            )
             .await
             .map_err(|e| {
                 ServerError::Internal(format!("recordings_index bump_acknowledged_seq: {e}"))
@@ -792,13 +933,6 @@ fn trace_skip(session_id: &str, frame_seq: u64, hwm: u64) {
     );
 }
 
-fn session_event_from_record(record: &Record) -> Option<SessionEvent> {
-    let Record::AgentEvent(agent_event) = record else {
-        return None;
-    };
-    serde_json::from_slice::<SessionEvent>(&agent_event.payload).ok()
-}
-
 fn inferred_first_frame_seq(
     expected_last_event_seq: Option<u64>,
     frame_count: usize,
@@ -875,9 +1009,21 @@ pub async fn finalize_recording(
                 ServerError::Internal(format!("locking the recording failed: {e}")).into_response()
             })?;
             require_current_generation(&state, &tenant_ctx, &session_id, presented).await?;
+            // Closing the writer flushes and syncs the recording: on the
+            // blocking pool, not the async worker (HHP-M5, audit row I11).
+            // The guard is shared so the lock is released only once both the
+            // close and this route are done with it.
+            let guard = Arc::new(guard);
             let (response, finalized_now) =
-                finalize_checked(&state, &tenant_ctx, &session_id, &body, async {
-                    guard.finalize()
+                finalize_checked(&state, &tenant_ctx, &session_id, &body, {
+                    let guard = Arc::clone(&guard);
+                    async move {
+                        if let Err(error) =
+                            tokio::task::spawn_blocking(move || guard.finalize()).await
+                        {
+                            warn!(error = %error, "recording finalize: closing the writer did not finish");
+                        }
+                    }
                 })
                 .await?;
             drop(guard);
@@ -1012,8 +1158,39 @@ async fn finalize_checked(
     Ok((Json(RecordingFinalizeResponse { finalized_at: now }), true))
 }
 
+/// Append bodies larger than this are parsed on the blocking pool.
+const PARSE_ON_BLOCKING_POOL_BYTES: usize = 1024 * 1024;
+
+/// [`parse_append_request`] and [`validate_length_prefixed_frames`], with
+/// their refusals answered as the route answers them (boxed: a `Response` is
+/// large, and the result crosses the blocking pool). Blocking for a large
+/// body: the handler runs it on the blocking pool above
+/// [`PARSE_ON_BLOCKING_POOL_BYTES`].
+fn parse_and_validate(
+    headers: &HeaderMap,
+    body: Bytes,
+    session_id: &str,
+) -> Result<(AppendRequest, ValidatedFrameBatch), Box<Response>> {
+    let request = parse_append_request(headers, body)
+        .map_err(|e| Box::new(append_refused(session_id, "framing", e.into_response())))?;
+    let batch = validate_length_prefixed_frames(
+        &request.frames,
+        request.expected_frame_count,
+        request.expected_last_event_seq,
+    )
+    .map_err(|e| {
+        Box::new(append_refused(
+            session_id,
+            "framing",
+            ServerError::BadRequest(format!("invalid frame buffer: {e}")).into_response(),
+        ))
+    })?;
+    Ok((request, batch))
+}
+
 struct AppendRequest {
-    frames: Vec<u8>,
+    /// The frames, sharing the request body's buffer (no copy).
+    frames: Bytes,
     expected_last_event_seq: Option<u64>,
     expected_frame_count: Option<usize>,
 }
@@ -1034,20 +1211,20 @@ struct LegacyRecordingAppendRequest {
     last_event_seq: Option<u64>,
 }
 
-fn parse_append_request(headers: &HeaderMap, body: &[u8]) -> ServerResult<AppendRequest> {
+fn parse_append_request(headers: &HeaderMap, body: Bytes) -> ServerResult<AppendRequest> {
     let expected_last_event_seq = parse_optional_u64_header(headers, HEADER_LAST_EVENT_SEQ)?;
     let expected_frame_count = parse_optional_usize_header(headers, HEADER_FRAME_COUNT)?;
 
     if content_type_matches(headers, AHR_FRAMES_CONTENT_TYPE) {
         return Ok(AppendRequest {
-            frames: body.to_vec(),
+            frames: body,
             expected_last_event_seq,
             expected_frame_count,
         });
     }
 
     if content_type_matches(headers, JSON_CONTENT_TYPE) {
-        let legacy: LegacyRecordingAppendRequest = serde_json::from_slice(body)
+        let legacy: LegacyRecordingAppendRequest = serde_json::from_slice(&body)
             .map_err(|e| ServerError::BadRequest(format!("invalid legacy JSON body: {e}")))?;
         let body_last_event_seq = legacy.last_event_seq;
         if let (Some(header_seq), Some(json_seq)) = (expected_last_event_seq, body_last_event_seq) {
@@ -1059,7 +1236,7 @@ fn parse_append_request(headers: &HeaderMap, body: &[u8]) -> ServerResult<Append
         }
         let frames = parse_legacy_frames(legacy.frames)?;
         return Ok(AppendRequest {
-            frames,
+            frames: Bytes::from(frames),
             expected_last_event_seq: expected_last_event_seq.or(body_last_event_seq),
             expected_frame_count,
         });

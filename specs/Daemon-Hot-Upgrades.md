@@ -2065,6 +2065,13 @@ The hot-upgrade guarantee on Windows starts after runners are launched from the
 activation store. Packages that launch `ah agent record` directly from
 installer-owned `resources\cli\ah.exe` are not hot-upgrade capable because
 the MSI may attempt to replace or remove that file.
+Until then, the MSI refuses an install, upgrade or repair, killing nothing,
+while any process runs from its installation directory, and the app's updater
+defers while sessions are live
+([Packaging.md § Windows Updates](Packaging.md#windows-updates)). That updater
+stops an idle daemon by listing its sessions and then stopping it; the window
+between the two is accepted until the daemon offers an atomic "stop if idle"
+(`issues/2026-11-25-the-per-user-daemon-has-no-atomic-stop-if-idle-so-a-session-started-between-the-check-and-the-stop-is-cut-off.org`).
 
 Named pipe reconnect is the default Windows transport strategy. TCP REST socket
 sharing through `WSADuplicateSocket` is optional and must be capability-gated;

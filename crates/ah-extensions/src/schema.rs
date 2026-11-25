@@ -3010,6 +3010,10 @@ pub struct Extra {
     content_address: String,
     raw_manifest: String,
     active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+    /// Each UI plugin's intent-form requests, by its `path`, captured from its
+    /// `ah-plugin.json` (`crate::intent_requests`).
+    ui_plugin_intents:
+        std::collections::BTreeMap<String, Vec<crate::capability::CapabilityRequest>>,
 }
 
 impl Extra {
@@ -3018,13 +3022,25 @@ impl Extra {
         raw_manifest: String,
         content_address: String,
         active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+        ui_plugin_intents: std::collections::BTreeMap<
+            String,
+            Vec<crate::capability::CapabilityRequest>,
+        >,
     ) -> Self {
         Self {
             manifest,
             raw_manifest,
             content_address,
             active_proxy_inspection,
+            ui_plugin_intents,
         }
+    }
+
+    /// The intent-form requests the UI plugin at `path` declares in its
+    /// `ah-plugin.json` (`specs/Intents.md` § Capabilities); empty for a
+    /// manifest-only parse.
+    pub fn ui_plugin_intent_requests(&self, path: &str) -> &[crate::capability::CapabilityRequest] {
+        self.ui_plugin_intents.get(path).map(Vec::as_slice).unwrap_or_default()
     }
 
     /// Parse an Extra from a manifest TOML string (no payload). The content
@@ -3042,6 +3058,7 @@ impl Extra {
             content_address,
             raw_manifest: toml_str.to_string(),
             active_proxy_inspection: Vec::new(),
+            ui_plugin_intents: std::collections::BTreeMap::new(),
         })
     }
 

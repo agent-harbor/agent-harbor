@@ -59,9 +59,13 @@ import {
   type Factor,
   type Feed,
   type FleetGap,
+  type GitActivity,
+  type TokensByModel,
   type OperatorAttention,
   type OperatorHistory,
   type PoliciesCodified,
+  type ResponseHistogram,
+  type SessionsBreakdown,
   type RemedySummary,
   type ResponseTimes,
   type SummaryRange,
@@ -78,6 +82,7 @@ import {
 
 import {
   practicalLimit,
+  remediesLeft,
   sumAttention,
   sumResponses,
   type PracticalLimit,
@@ -218,16 +223,42 @@ export interface FleetPulseVM {
   /** Policies codified since midnight and over the span (G9). */
   policies: Accessor<{ today: Feed<PoliciesCodified>; span: Feed<PoliciesCodified> }>;
   /**
-   * Whether the fleet runs near the practical limit: the operator binds,
-   * most blocked sessions are resolved without them, and they already put in
-   * a full load (Remedies.md § Near the practical limit).
+   * How far the fleet is from its end state (Remedies.md § Near the
+   * practical limit): `near-practical-limit` when the operator binds, most
+   * blocked sessions are resolved without them, they already put in a full
+   * load and no reasonable remedy is left; `remedies-left` when only the
+   * last fails, with the remedies left; else `normal`. The snapshot's
+   * `operator.near_limit` wins when served.
    */
   practicalLimit: Accessor<PracticalLimit>;
   /** Local midnight today (the "today" of the operator's numbers). */
   todayStart: Accessor<number>;
   close(): void;
+  /** The open factor drill-down (the `capacity` node's child), else `overview`. */
   view: Accessor<DialogView>;
+  /** Opens a factor's drill-down under Capacity (`overview` collapses everything). */
   select(view: DialogView): void;
+  /**
+   * The open path of the dialog's tree of details (Fleet-Summary.md § The
+   * dialog → The tree of details): one open node per level, e.g.
+   * `['commits', 'repo:agent-harbor']`.
+   */
+  path: Accessor<string[]>;
+  /** Opens node `id` at `level` (closing what was open below), or closes it if it is open. */
+  toggleNode(level: number, id: string): void;
+  /** Closes the node open at `level` and everything below it. */
+  closeNode(level: number): void;
+  collapseAll(): void;
+  /** Opens a whole path (a deep link: `agent-harbor://fleet/<path>`). */
+  openPath(path: readonly string[]): void;
+  /** Tokens per model over the activity span (G10). */
+  tokensByModel: Accessor<Feed<TokensByModel>>;
+  /** Sessions per project and agent now (G11). */
+  sessionsBreakdown: Accessor<Feed<SessionsBreakdown>>;
+  /** The answer-time distribution over the activity span (G12). */
+  responseHistogram: Accessor<Feed<ResponseHistogram>>;
+  /** Git activity over the activity span (G13). */
+  gitActivity: Accessor<Feed<GitActivity>>;
   range: Accessor<SummaryRange>;
   setRange(range: SummaryRange): void;
   history: Accessor<Feed<BalanceHistory>>;
@@ -251,6 +282,20 @@ const FACTOR_WORD: Record<string, string> = {
   backlog: 'Backlog',
 };
 
+/**
+ * The tree path of a deep link, `agent-harbor://fleet/<path>` (the tray's
+ * links into the dialog): `burn`, `commits/repo:agent-harbor`,
+ * `capacity/factor:compute`; each segment URL-encoded.
+ */
+export function parseFleetPath(link: string): string[] {
+  const m = /^(?:agent-harbor:\/\/)?fleet\/?(.*)$/.exec(link.trim());
+  if (!m || !m[1]) return [];
+  return m[1]
+    .split('/')
+    .filter(Boolean)
+    .map(segment => decodeURIComponent(segment));
+}
+
 export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const now = services.now ?? (() => Date.now());
   const buffer = new ActivityBuffer();
@@ -268,13 +313,30 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const [executorCount, setExecutorCount] =
     createSignal<Feed<{ available: number; total: number }>>(LOADING);
   const [isOpen, setOpen] = createSignal(false);
-  const [view, setView] = createSignal<DialogView>('overview');
+  const [path, setPath] = createSignal<string[]>([]);
+  const view = createMemo<DialogView>(() => {
+    const p = path();
+    return p[0] === 'capacity' && p[1]?.startsWith('factor:')
+      ? (p[1].slice('factor:'.length) as Factor)
+      : 'overview';
+  });
+  const [tokensByModel, setTokensByModel] = createSignal<Feed<TokensByModel>>(LOADING);
+  const [breakdown, setBreakdown] = createSignal<Feed<SessionsBreakdown>>(LOADING);
+  const [histogram, setHistogram] = createSignal<Feed<ResponseHistogram>>(LOADING);
+  const [git, setGit] = createSignal<Feed<GitActivity>>(LOADING);
   const [range, setRangeSignal] = createSignal<SummaryRange>('24h');
   const [history, setHistory] = createSignal<Feed<BalanceHistory>>(LOADING);
   const [executorHistory, setExecutorHistory] = createSignal<Feed<ExecutorCpuSeries[]>>(LOADING);
   const [accountHistory, setAccountHistory] = createSignal<Feed<AccountUsageSeries[]>>(LOADING);
   const [operatorHistory, setOperatorHistory] = createSignal<Feed<OperatorHistory>>(LOADING);
-  const [focus, setFocus] = createSignal<Indicator | null>(null);
+  const INDICATORS: readonly string[] = ['sessions', 'burn', 'cpu'];
+  // The indicator the dialog opened on (its tile was clicked): highlighted,
+  // its details closed so the verdict stays above the fold; an open
+  // indicator node counts too.
+  const [focusSignal, setFocusSignal] = createSignal<Indicator | null>(null);
+  const focus = createMemo<Indicator | null>(() =>
+    INDICATORS.includes(path()[0] ?? '') ? (path()[0] as Indicator) : focusSignal(),
+  );
   const [indicatorRange, setIndicatorRangeSignal] = createSignal<IndicatorRange>('1h');
   const [dayActivity, setDayActivity] = createSignal<Feed<ActivitySample[]>>(LOADING);
   const [dayCpu, setDayCpu] = createSignal<Feed<CpuStat[]>>(LOADING);
@@ -300,6 +362,10 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     void services.operatorAttention(from, to).catch(fail).then(setSpanAttention);
     void services.operatorHistory(activitySpan()).catch(fail).then(setSpanResponses);
     void services.policiesCodified(from, to).catch(fail).then(setPoliciesSpan);
+    void services.tokensByModel(from, to).catch(fail).then(setTokensByModel);
+    void services.sessionsBreakdown().catch(fail).then(setBreakdown);
+    void services.responseHistogram(activitySpan()).catch(fail).then(setHistogram);
+    void services.gitActivity(from, to).catch(fail).then(setGit);
   };
   const todayStart = () => {
     const d = new Date(clock());
@@ -445,9 +511,13 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     const b = balance();
     return b.state === 'ready' ? poolAny(b.value) : undefined;
   });
+  const inferenceCapped = () => {
+    const b = balance();
+    return b.state === 'ready' && b.value.inference?.acquisition === 'capped';
+  };
   const headline = createMemo(() => {
     const p = pool();
-    return p ? bottleneckSentence(p) : null;
+    return p ? bottleneckSentence(p, { inferenceCapped: inferenceCapped() }) : null;
   });
   const balanceWord = createMemo(() => {
     const p = pool();
@@ -591,13 +661,23 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     const responses =
       r.state === 'ready' ? sumResponses(r.value, to - span, to) : { answers: 0, forYou: 0 };
     const active = a.state === 'ready' ? sumAttention(a.value, to - span, to).activeSeconds : 0;
-    return practicalLimit({
+    const offered = remedies();
+    const computed = practicalLimit({
       operatorBinds: !!p && binds(p.state, 'operator'),
       answers: responses.answers,
       forYou: responses.forYou,
       activeSeconds: active,
       spanMs: span,
+      remedies: offered.state === 'ready' ? offered.value : null,
     });
+    // The server's state wins once the snapshot carries it (Remedies.md §
+    // Near the practical limit); the remedies left are still the offered ones.
+    const b = balance();
+    const served = b.state === 'ready' ? b.value.operator?.near_limit : undefined;
+    if (!served || served === computed.state) return computed;
+    const left =
+      served === 'remedies-left' && offered.state === 'ready' ? remediesLeft(offered.value) : [];
+    return { ...computed, state: served, left };
   });
 
   const indicatorSpan = createMemo(() => {
@@ -734,8 +814,8 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     open(next: DialogView = 'overview', at: Indicator | null = null) {
       batch(() => {
         setClock(now());
-        setView(next);
-        setFocus(at);
+        setFocusSignal(at);
+        setPath(next === 'overview' ? [] : ['capacity', `factor:${next}`]);
         setOpen(true);
       });
       readDay();
@@ -750,8 +830,26 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
       setOpen(false);
     },
     view,
+    path,
+    toggleNode(level, id) {
+      const p = path();
+      setPath(p[level] === id ? p.slice(0, level) : [...p.slice(0, level), id]);
+    },
+    closeNode(level) {
+      setPath(path().slice(0, level));
+    },
+    collapseAll() {
+      setPath([]);
+    },
+    openPath(next) {
+      setPath([...next]);
+    },
+    tokensByModel,
+    sessionsBreakdown: breakdown,
+    responseHistogram: histogram,
+    gitActivity: git,
     select(next) {
-      setView(next);
+      setPath(next === 'overview' ? [] : ['capacity', `factor:${next}`]);
     },
     range,
     setRange(next) {
@@ -767,7 +865,16 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     rangeSpan,
     runRemedy(remedy) {
       setOpen(false);
-      services.navigate(remedy.href);
+      // An inline remedy is accepted first; the server answers where to go
+      // (the away-hours remedy: its Manager conversation).
+      if (!remedy.runs_inline) {
+        services.navigate(remedy.href);
+        return;
+      }
+      void services
+        .acceptRemedy(remedy)
+        .catch(e => ({ state: 'error' as const, message: String(e) }))
+        .then(r => services.navigate(r.state === 'ready' ? r.value.href : remedy.href));
     },
     navigate(path) {
       setOpen(false);

@@ -243,11 +243,17 @@ required versus optional, grants recorded with their approver.
   }
   ```
 
-  The Extension's install adapter derives one `CapabilityRequest` per entry
-  (`name` `intent.<form>`, the canonical `scope`, `required`, `reason`) for
-  the `(ui_plugin, <part-id>)` part, where `ah-extensions` already validates
-  each `ui_plugin`'s `ah-plugin.json`. An unknown form, or a scope the form
-  does not define, fails the install closed.
+  The Extension's install adapter derives the `CapabilityRequest`s of each
+  entry (`name` `intent.<form>`, the canonical `scope`, `required`, `reason`)
+  for the `(ui_plugin, <part-id>)` part, where `ah-extensions` already
+  validates each `ui_plugin`'s `ah-plugin.json`. A multi-valued scope becomes
+  one request per value: `targets` and `commands` are each a `named` scope
+  of one target or command id, and `sessions` is the `intent-sessions` scope
+  (`viewed` or `any`, `any` covering `viewed`), so a widened request is a new
+  or wider atom of the registry's lattice. `required` defaults to `false` and
+  `reason` to empty. An unknown form, a scope the form does not define, an
+  unknown key, a wrong type, or `sessions: "any"` without
+  `capabilities.sessions` containing `"read"` fails the install closed.
 
 - **Approving.** Install confirmation lists the intent forms with the plugin's
   other requests. The user approves, narrows or denies the optional ones; a

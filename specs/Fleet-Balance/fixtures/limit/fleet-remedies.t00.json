@@ -8,24 +8,6 @@
       "summary": "Get 15 sessions moving again by answering them",
       "runs_inline": true,
       "href": "/"
-    },
-    {
-      "id": "rem_delegate",
-      "kind": "operator",
-      "action": "operator.delegate",
-      "pool": "any",
-      "summary": "Make Agent Harbor more autonomous by letting the manager answer routine permission prompts",
-      "runs_inline": false,
-      "href": "/settings"
-    },
-    {
-      "id": "rem_interview",
-      "kind": "operator",
-      "action": "operator.interview",
-      "pool": "any",
-      "summary": "Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week",
-      "runs_inline": false,
-      "href": "/"
     }
   ]
 }
