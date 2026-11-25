@@ -2033,7 +2033,12 @@ Constraints this places on SDS3 and later work:
     `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
     `cell_size_check = ON` and `mmap_size = 0`, and disables `ATTACH`
     (`SQLITE_LIMIT_ATTACHED = 0`). It reads every setting back and runs
-    `PRAGMA quick_check` before it returns the connection. The crate is
+    `PRAGMA quick_check` before it returns the connection. On an engine
+    before SQLite 3.45, whose built-in JSON functions `trusted_schema = OFF`
+    wrongly refuses (they carry the bit that internally means unsafe), it
+    first defines an innocuous `json_extract` that forwards each call to the
+    built-in on a schema-less in-memory connection. Without it, ZCode's store,
+    which indexes `json_extract`, does not open (2026-11-25). The crate is
     separate from `ah-local-db`, so the cookie readers do not pull in SQLx,
     the vault or the key store. These opens use it:
     - browser cookie stores: `cookie_check`, the `ah-browser-detect` Linux
