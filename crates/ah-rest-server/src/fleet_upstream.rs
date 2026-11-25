@@ -31,7 +31,7 @@ use std::sync::{Arc, RwLock};
 use ah_domain_types::SessionPriority;
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, ExecutorInventory, ExecutorSummaryResponse, FleetServer,
-    InboxResponse, ProblemDetails, Session, SessionStatus,
+    InboxClaimOutcome, InboxResponse, ProblemDetails, Session, SessionEvent, SessionStatus,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -230,6 +230,48 @@ pub trait FleetUpstream: Send + Sync {
         priority: SessionPriority,
     ) -> Result<Session, FleetUpstreamError> {
         let _ = (session_id, priority);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// `server`'s history of `session_id` (its
+    /// `GET /api/v1/sessions/{id}/events/history`, the latest page), oldest
+    /// first: what a Manager on this server is shown of another server's
+    /// session (`specs/Manager-Agent.md` § The evaluation scheduler,
+    /// "Sessions on other servers", "What the owner supplies").
+    async fn session_history(
+        &self,
+        server: &str,
+        session_id: &str,
+    ) -> Result<Vec<SessionEvent>, FleetUpstreamError> {
+        let _ = session_id;
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Claim `server`'s inbox item `item_id` for `claimant` (its
+    /// `POST /api/v1/inbox/items/{itemId}/claim`): a scheduler claims another
+    /// server's item on that server ("The claim is taken on the owning
+    /// server"). Another Manager's live claim is an answer
+    /// ([`InboxClaimOutcome::Held`]), not an error.
+    async fn claim_item(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<InboxClaimOutcome, FleetUpstreamError> {
+        let _ = (item_id, claimant);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Release `claimant`'s claim on `server`'s inbox item `item_id` (its
+    /// `DELETE /api/v1/inbox/items/{itemId}/claim`); another claimant's claim
+    /// is left alone there.
+    async fn release_item_claim(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<(), FleetUpstreamError> {
+        let _ = (item_id, claimant);
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 

@@ -74,7 +74,7 @@ use ah_manager_agent::decision::{
     Evaluation, EvaluationReason, ManagerLlm, ManagerLlmError, OutstandingRequest, PromptAssembler,
     QuestionGate, consent_boundary_from_categories, deadline_step, evaluation_at, fire_margin,
 };
-use ah_rest_api_contract::SessionEvent;
+use ah_rest_api_contract::{InboxClaimOutcome, SessionEvent};
 
 use crate::inbox::WaitingItem;
 use crate::session_delivery::deliver_manager_decision;
@@ -95,10 +95,73 @@ pub const DEFAULT_ACTING_BIAS: f64 = 0.5;
 /// history.
 pub const DEFAULT_ACTING_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
-/// The claimant the scheduler claims items as (`specs/Manager-Agent.md`
-/// § The evaluation scheduler, "No double decisions") while its Manager is
-/// not a session with an id of its own.
-pub const EVALUATION_SCHEDULER_CLAIMANT: &str = "evaluation-scheduler";
+/// The first segment of every scheduler's claimant on the wire
+/// ([`SchedulerClaimant::wire`]).
+pub const EVALUATION_SCHEDULER_CLAIMANT_PREFIX: &str = "evaluation-scheduler";
+
+/// Whom a server's scheduler claims items as (`specs/Manager-Agent.md`
+/// § The evaluation scheduler, "No double decisions" and "Sessions on other
+/// servers", "The claimant names its server"). A key, not one name shared by
+/// every server: two servers' schedulers that claimed under one name would
+/// both "hold" the same claim, on the owner of the item as well as on their
+/// own server.
+///
+/// The key names the scheduler's server. It is a structure so that a tenant
+/// can be added to it later, as a further segment of its wire form
+/// `evaluation-scheduler:<server>`.
+///
+/// The server segment is this server process's instance id, a fresh UUID
+/// each time a server's scheduler is set up ([`Self::for_this_server`]),
+/// not the machine's device id: a hub and a daemon on one host, under one
+/// OS user, share a device id (`ah_device_id` is the host's machine id and
+/// the user), and would then share a claimant. Claims are in memory and
+/// last minutes, and a restart ends every evaluation in flight, so a
+/// restarted scheduler that claims under a new id holds nothing its previous
+/// run held; that run's claims on other servers lapse there on their own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SchedulerClaimant {
+    server: String,
+}
+
+impl SchedulerClaimant {
+    /// The key of the scheduler of server instance `server`.
+    pub fn for_server(server: impl Into<String>) -> Self {
+        Self {
+            server: server.into(),
+        }
+    }
+
+    /// The key of a scheduler set up now: a server instance id no other
+    /// server has.
+    pub fn for_this_server() -> Self {
+        Self::for_server(uuid::Uuid::new_v4().simple().to_string())
+    }
+
+    /// The server instance the key names.
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// The claimant string the claim routes and [`InboxClaims`] carry:
+    /// `evaluation-scheduler:<server>`.
+    ///
+    /// [`InboxClaims`]: crate::inbox_claims::InboxClaims
+    pub fn wire(&self) -> String {
+        format!("{EVALUATION_SCHEDULER_CLAIMANT_PREFIX}:{}", self.server)
+    }
+
+    /// The key a claimant string names, when it is a scheduler's.
+    pub fn parse(wire: &str) -> Option<Self> {
+        let server = wire.strip_prefix(EVALUATION_SCHEDULER_CLAIMANT_PREFIX)?.strip_prefix(':')?;
+        (!server.is_empty()).then(|| Self::for_server(server))
+    }
+}
+
+impl std::fmt::Display for SchedulerClaimant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.wire())
+    }
+}
 
 /// How many of the agent's latest messages an evaluation shows the Manager.
 const RECENT_MESSAGES: usize = 5;
@@ -108,6 +171,13 @@ const MESSAGE_CHARS: usize = 2_000;
 
 /// How soon a failed read of the inbox is retried.
 const INBOX_READ_RETRY: Duration = Duration::from_secs(5);
+
+/// How often the inbox is read again while the server has a fleet: a
+/// connected server's items change without telling this server.
+const FLEET_INBOX_POLL: Duration = Duration::from_secs(15);
+
+/// The shortest wait before a remote claim is renewed again.
+const MIN_RENEWAL_WAIT_MS: u64 = 1_000;
 
 /// How soon an evaluation that did not reach a decision is retried.
 pub const EVALUATION_RETRY: Duration = Duration::from_secs(60);
@@ -133,10 +203,9 @@ pub struct ManagerEvaluationSetup {
     pub curve: AutonomyCurve,
     /// The items the operator has open.
     pub holds: EvaluationHolds,
-    /// Whom the scheduler claims an item as before it evaluates it: the
-    /// deciding Manager's session id, [`EVALUATION_SCHEDULER_CLAIMANT`] by
-    /// default.
-    pub claimant: String,
+    /// Whom the scheduler claims an item as before it evaluates it, on its
+    /// own server and on the server that owns the item.
+    pub claimant: SchedulerClaimant,
 }
 
 impl ManagerEvaluationSetup {
@@ -148,7 +217,7 @@ impl ManagerEvaluationSetup {
             acting_lifetime: DEFAULT_ACTING_LIFETIME,
             curve: AutonomyCurve::default_curve(),
             holds: EvaluationHolds::default(),
-            claimant: EVALUATION_SCHEDULER_CLAIMANT.to_string(),
+            claimant: SchedulerClaimant::for_this_server(),
         }
     }
 }
@@ -687,6 +756,13 @@ pub enum EvaluationOutcome {
     /// under it. The point is not used up: the item is retried
     /// ([`EVALUATION_RETRY`] later, or when it is released). Why, for the log.
     NotEvaluated(String),
+    /// The Manager decided an item of another server and its decision may
+    /// be carried out, but this build cannot send a decision to the item's
+    /// server: `POST /api/v1/sessions/{id}/manager-decision` is FM25 S3.
+    /// Nothing was delivered, here or there. The point is used up, as for a
+    /// deferral, so the Manager is not asked again a minute later. The
+    /// owning server's name.
+    RemoteDeliveryUnavailable(String),
 }
 
 /// Decides an item and carries the decision out (module docs).
@@ -698,17 +774,32 @@ pub(crate) struct ManagerItemEvaluator {
     /// delivery, since the operator may open an item while the Manager
     /// decides it.
     holds: EvaluationHolds,
-    /// Whom it claims items as.
+    /// Whom it claims items as ([`SchedulerClaimant::wire`]).
     claimant: String,
 }
 
 /// When an evaluation runs: the server's time it fired at, how far into the
-/// item's elapsed schedule, and when the claim it took expires.
+/// item's elapsed schedule, when the evaluation's wait for the Manager ends
+/// (the claim it took expires), and, for another server's item, when the
+/// claim taken there lapses on that server unless renewed.
 #[derive(Debug, Clone, Copy)]
 struct Evaluating {
     now_ms: u64,
     elapsed: Duration,
     claim_expires_at_ms: u64,
+    remote_lease_ms: Option<u64>,
+}
+
+/// What an evaluation reads of the session it decides about: from this
+/// server's store, or from the item's owning server.
+struct Subject {
+    session: ah_rest_api_contract::Session,
+    events: Vec<SessionEvent>,
+    manager: Option<ah_rest_api_contract::ManagerRequest>,
+}
+
+fn claim_ms(claim: &ah_rest_api_contract::InboxClaim) -> u64 {
+    unix_ms(claim.expires_at)
 }
 
 /// What an evaluation made, and how long the Manager's decision took when it
@@ -733,8 +824,137 @@ impl ManagerItemEvaluator {
             ),
             curve: setup.curve,
             holds: setup.holds.clone(),
-            claimant: setup.claimant.clone(),
+            claimant: setup.claimant.wire(),
         }
+    }
+
+    /// The fleet connection an item of `server` is read and claimed over.
+    fn upstream(
+        &self,
+        server: &str,
+    ) -> anyhow::Result<Arc<dyn crate::fleet_upstream::FleetUpstream>> {
+        self.state.config.fleet_upstream.get().ok_or_else(|| {
+            anyhow::anyhow!("this server has no fleet connection to reach '{server}' over")
+        })
+    }
+
+    /// Claim `item` on its owning server `server`, within
+    /// [`crate::inbox::FLEET_INBOX_TIMEOUT`].
+    async fn claim_on(
+        &self,
+        server: &str,
+        item: &WaitingItem,
+    ) -> anyhow::Result<InboxClaimOutcome> {
+        let upstream = self.upstream(server)?;
+        match tokio::time::timeout(
+            crate::inbox::FLEET_INBOX_TIMEOUT,
+            upstream.claim_item(server, &item.id, &self.claimant),
+        )
+        .await
+        {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(error)) => Err(anyhow::anyhow!(
+                crate::error::ServerError::from(error).to_string()
+            )),
+            Err(_) => Err(anyhow::anyhow!(
+                "'{server}' did not answer the claim in time"
+            )),
+        }
+    }
+
+    /// Release this scheduler's own claim on `item_id` on `server`; another
+    /// claimant's claim there is left alone (the owner ends the item's other
+    /// claims). Best effort: a claim that is not released lapses there.
+    async fn release_on(&self, server: &str, item_id: &str) {
+        let Ok(upstream) = self.upstream(server) else {
+            return;
+        };
+        let released = tokio::time::timeout(
+            crate::inbox::FLEET_INBOX_TIMEOUT,
+            upstream.release_item_claim(server, item_id, &self.claimant),
+        )
+        .await;
+        if !matches!(released, Ok(Ok(()))) {
+            tracing::warn!(item = %item_id, %server, "evaluation scheduler: could not release its claim on the owning server; it lapses there");
+        }
+    }
+
+    /// Keep the claim on `item` that `server` holds for this scheduler,
+    /// taken at `taken_ms` and lapsing at `expires_ms` unless renewed: renew
+    /// it halfway between each taking and its lapse, for as long as the
+    /// evaluation runs, on this server's clock. Returns only when the claim
+    /// is lost (another claimant holds the item there, or it could not be
+    /// renewed before it lapsed), with why.
+    async fn keep_claim_on(
+        &self,
+        server: &str,
+        item: &WaitingItem,
+        mut taken_ms: u64,
+        mut expires_ms: u64,
+    ) -> String {
+        let clock = self.state.cache_warmth.clock();
+        loop {
+            let wait = (expires_ms.saturating_sub(taken_ms) / 2).max(MIN_RENEWAL_WAIT_MS);
+            clock.sleep_until(at_ms(taken_ms.saturating_add(wait))).await;
+            let asked_at = unix_ms(clock.now());
+            match self.claim_on(server, item).await {
+                Ok(InboxClaimOutcome::Claimed(claim)) => {
+                    taken_ms = asked_at;
+                    expires_ms = claim_ms(&claim);
+                }
+                Ok(InboxClaimOutcome::Held(held)) => {
+                    return format!("the claim on {server} was taken by {}", held.claimant);
+                }
+                Err(error) => {
+                    // Asked again halfway to the lapse, a second later at
+                    // the soonest.
+                    taken_ms = asked_at;
+                    if unix_ms(clock.now()) >= expires_ms {
+                        return format!(
+                            "the claim on {server} could not be renewed before it lapsed: {error}"
+                        );
+                    }
+                    tracing::warn!(item = %item.id, %server, %error, "evaluation scheduler: could not renew its claim on the owning server; retrying");
+                }
+            }
+        }
+    }
+
+    /// The session `item` is about, with its history and `manager` block:
+    /// from this server's store for its own item, from the owning server for
+    /// another server's (`specs/Manager-Agent.md` § The evaluation
+    /// scheduler, "What the owner supplies"). `None` when the session is
+    /// gone.
+    async fn subject(&self, item: &WaitingItem) -> anyhow::Result<Option<Subject>> {
+        let Some(server) = item.server.as_deref() else {
+            return Ok(
+                self.state.session_store.get_session(&item.session_id).await?.map(|stored| {
+                    Subject {
+                        session: stored.session,
+                        events: stored.events,
+                        manager: stored.manager_request,
+                    }
+                }),
+            );
+        };
+        let upstream = self.upstream(server)?;
+        let read = |error: crate::fleet_upstream::FleetUpstreamError| {
+            anyhow::anyhow!(crate::error::ServerError::from(error).to_string())
+        };
+        let (session, events) = tokio::join!(
+            upstream.session(server, &item.session_id),
+            upstream.session_history(server, &item.session_id),
+        );
+        let mut session = session.map_err(read)?;
+        // The Manager's turn runs, and spends, here: it is admitted against
+        // this server's caps, in its default organization, not against the
+        // owner's organization, which this server's database does not hold.
+        session.org_id = None;
+        Ok(Some(Subject {
+            session,
+            events: events.map_err(read)?,
+            manager: item.manager.clone(),
+        }))
     }
 
     /// Evaluate `item` at `now_ms`, `elapsed` into its elapsed schedule,
@@ -752,29 +972,54 @@ impl ManagerItemEvaluator {
         // any evaluation that did not decide (`specs/Manager-Agent.md` § The
         // evaluation scheduler). The claim is released when the evaluation
         // ends, delivered, deferred or not.
+        // Another server's item is claimed on that server, where a claim
+        // stops its own scheduler and every other one; a claim held here
+        // would stop no one ("Sessions on other servers").
         let claims = &self.state.config.inbox_claims;
-        let claim = match claims.claim(&item.id, &self.claimant, now_ms) {
-            Ok(claim) => claim,
-            Err(held) => {
-                return Evaluated {
-                    outcome: EvaluationOutcome::NotEvaluated(format!(
-                        "claimed by {}",
-                        held.claimant
-                    )),
-                    decision_time,
-                };
-            }
+        let not_evaluated = |why: String| Evaluated {
+            outcome: EvaluationOutcome::NotEvaluated(why),
+            decision_time: None,
         };
-        let evaluating = Evaluating {
-            now_ms,
-            elapsed,
-            claim_expires_at_ms: claim.expires_at_ms,
+        let evaluating = match item.server.as_deref() {
+            None => match claims.claim(&item.id, &self.claimant, now_ms) {
+                Ok(claim) => Evaluating {
+                    now_ms,
+                    elapsed,
+                    claim_expires_at_ms: claim.expires_at_ms,
+                    remote_lease_ms: None,
+                },
+                Err(held) => return not_evaluated(format!("claimed by {}", held.claimant)),
+            },
+            Some(server) => match self.claim_on(server, item).await {
+                // The owner's claim is a lease, renewed while the Manager
+                // decides; the wait for the Manager is this server's own
+                // claim lifetime, as for its own items.
+                Ok(InboxClaimOutcome::Claimed(claim)) => Evaluating {
+                    now_ms,
+                    elapsed,
+                    claim_expires_at_ms: now_ms.saturating_add(millis(claims.lifetime())),
+                    remote_lease_ms: Some(claim_ms(&claim)),
+                },
+                Ok(InboxClaimOutcome::Held(held)) => {
+                    return not_evaluated(format!("claimed by {} on {server}", held.claimant));
+                }
+                Err(error) => {
+                    return not_evaluated(format!(
+                        "the claim could not be taken on {server}: {error}"
+                    ));
+                }
+            },
         };
         let outcome = match self.try_evaluate(item, planned, evaluating, &mut decision_time).await {
             Ok(outcome) => outcome,
             Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
         };
-        claims.release(&item.id, &self.claimant);
+        match item.server.as_deref() {
+            None => {
+                claims.release(&item.id, &self.claimant);
+            }
+            Some(server) => self.release_on(server, &item.id).await,
+        }
         Evaluated {
             outcome,
             decision_time,
@@ -792,19 +1037,31 @@ impl ManagerItemEvaluator {
             now_ms,
             elapsed,
             claim_expires_at_ms,
+            remote_lease_ms,
         } = evaluating;
-        let Some(stored) = self.state.session_store.get_session(&item.session_id).await? else {
-            return Ok(EvaluationOutcome::NotEvaluated(
-                "the session is gone".into(),
-            ));
+        let subject = match self.subject(item).await {
+            Ok(Some(subject)) => subject,
+            Ok(None) => {
+                return Ok(EvaluationOutcome::NotEvaluated(
+                    "the session is gone".into(),
+                ));
+            }
+            Err(error) if item.server.is_some() => {
+                return Ok(EvaluationOutcome::NotEvaluated(format!(
+                    "the owning server could not be read: {error}"
+                )));
+            }
+            Err(error) => return Err(error),
         };
-        let categories = stored
-            .manager_request
+        // For another server's item the consent is the session's `manager`
+        // block as its owner serves it on the item.
+        let categories = subject
+            .manager
             .as_ref()
             .map(ah_rest_api_contract::ManagerRequest::effective_auto_answer)
             .unwrap_or_default();
         let consent = consent_boundary_from_categories(&categories);
-        let recent = recent_messages(&stored.events);
+        let recent = recent_messages(&subject.events);
         // A session held on its question is waiting on a blocking RPC: any
         // message delivered to it is taken as the reply.
         let held = matches!(
@@ -852,10 +1109,8 @@ impl ManagerItemEvaluator {
         // turn defers the item: nothing is asked or delivered, and a top-up
         // lets a later evaluation run. An admitted turn's context carries the
         // campaign's soft spend warning (item 2).
-        let admitter = crate::spend_dispatch::ManagerTurnAdmitter::new(
-            self.state.clone(),
-            stored.session.clone(),
-        );
+        let admitter =
+            crate::spend_dispatch::ManagerTurnAdmitter::new(self.state.clone(), subject.session);
         match ah_manager_agent::spend::DispatchAdmitter::admit(&admitter, "manager.evaluate").await
         {
             Ok(warning) => context.spend_warning = warning,
@@ -905,6 +1160,15 @@ impl ManagerItemEvaluator {
             i64::try_from(claim_expires_at_ms).unwrap_or(i64::MAX),
         )
         .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+        // A claim on the owning server is kept while the Manager decides.
+        let kept = async {
+            match (item.server.as_deref(), remote_lease_ms) {
+                (Some(server), Some(lease)) => {
+                    self.keep_claim_on(server, item, now_ms, lease).await
+                }
+                _ => std::future::pending().await,
+            }
+        };
         let decided = tokio::select! {
             biased;
             decided = self.framework.decide(&decision_point, &context, &consent) => decided,
@@ -913,6 +1177,7 @@ impl ManagerItemEvaluator {
                     "the Manager did not reply within the claim lifetime".into(),
                 ));
             }
+            lost = kept => return Ok(EvaluationOutcome::NotEvaluated(lost)),
         };
         *decision_time = Some(deciding.elapsed());
         // A Manager that asked the operator instead of deciding defers: its
@@ -960,13 +1225,23 @@ impl ManagerItemEvaluator {
         // `manager.claim-lifetime`, measured on the server's clock) and
         // another Manager taken the item: then it is theirs
         // to decide, and delivering too would decide the wait twice.
-        if self
-            .state
-            .config
-            .inbox_claims
-            .holder(&item.id, decided_at)
-            .is_none_or(|claim| claim.claimant != self.claimant)
-        {
+        // On the owning server the claim is asked for again: renewed if it
+        // is still this scheduler's, refused if another took it.
+        let claim_held = match item.server.as_deref() {
+            None => self
+                .state
+                .config
+                .inbox_claims
+                .holder(&item.id, decided_at)
+                .is_some_and(|claim| claim.claimant == self.claimant),
+            Some(server) => {
+                matches!(
+                    self.claim_on(server, item).await,
+                    Ok(InboxClaimOutcome::Claimed(_))
+                )
+            }
+        };
+        if !claim_held {
             return Ok(EvaluationOutcome::NotEvaluated(
                 "the claim lapsed while the Manager decided".into(),
             ));
@@ -976,6 +1251,15 @@ impl ManagerItemEvaluator {
         if !self.still_waiting(item).await {
             return Ok(EvaluationOutcome::NotEvaluated(
                 "the session no longer waits on this item".into(),
+            ));
+        }
+        // Delivering to another server's session is FM25 S3 (`POST
+        // /api/v1/sessions/{id}/manager-decision` on the owner). Until then
+        // nothing is delivered, and never here: this server does not hold the
+        // session.
+        if let Some(server) = item.server.as_deref() {
+            return Ok(EvaluationOutcome::RemoteDeliveryUnavailable(
+                server.to_string(),
             ));
         }
         deliver_manager_decision(
@@ -1015,6 +1299,9 @@ impl ManagerItemEvaluator {
     /// the session's status, as the inbox's own listing reads it
     /// ([`crate::inbox::status_ends_wait`]).
     async fn still_waiting(&self, item: &WaitingItem) -> bool {
+        if let Some(server) = item.server.as_deref() {
+            return self.still_waiting_on(server, item).await;
+        }
         let state = &self.state;
         let waiting = state
             .inbox
@@ -1047,6 +1334,31 @@ impl ManagerItemEvaluator {
                 tracing::warn!(session_id = %item.session_id, %error, "evaluation scheduler: could not re-read the session before delivery");
                 false
             }
+        }
+    }
+}
+
+impl ManagerItemEvaluator {
+    /// [`Self::still_waiting`] for another server's item, read from its
+    /// owner's inbox: it lists the same item id, of the same kind, parked on
+    /// the same request. An owner that cannot be read is not delivered to.
+    async fn still_waiting_on(&self, server: &str, item: &WaitingItem) -> bool {
+        let Ok(upstream) = self.upstream(server) else {
+            return false;
+        };
+        match tokio::time::timeout(crate::inbox::FLEET_INBOX_TIMEOUT, upstream.inbox(server)).await
+        {
+            Ok(Ok(inbox)) => inbox.items.iter().any(|listed| {
+                listed.id == item.id
+                    && crate::inbox::inbox_kind(listed.kind) == item.kind
+                    && listed.request_id == item.request_id
+                    && !crate::inbox::status_ends_wait(item.kind, &listed.session.status)
+            }),
+            Ok(Err(error)) => {
+                tracing::warn!(item = %item.id, %server, error = %crate::error::ServerError::from(error), "evaluation scheduler: could not re-read the owner's inbox before delivery");
+                false
+            }
+            Err(_) => false,
         }
     }
 }
@@ -1342,34 +1654,75 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         // iteration, woken by the answer, cancels the item. When the inbox
         // cannot be read nothing fires: the timers hold a snapshot that may
         // list items already answered, and the read is retried.
-        let read = match crate::inbox::default_inbox_items(&state).await {
-            Ok((items, read_at)) => {
+        // The merged inbox: this server's items and every connected
+        // server's ("Sessions on other servers").
+        let mut degraded = Vec::new();
+        let read = match crate::inbox::scheduler_inbox_items(&state).await {
+            Ok(inbox) => {
+                tracing::debug!(
+                    items = inbox.items.len(),
+                    remote = inbox.items.iter().filter(|item| item.server.is_some()).count(),
+                    degraded = ?inbox.degraded,
+                    "evaluation scheduler: read the inbox"
+                );
                 // An item that left the inbox ends its claim: the operator's
                 // answer ends the item and the claim with it. Only the items
                 // this read covers are judged; claims on items outside its
-                // scope are left to lapse.
-                let left: Vec<String> = tracked
-                    .keys()
-                    .chain(resumed.keys())
-                    .filter(|id| !items.iter().any(|item| &item.id == *id))
-                    .cloned()
+                // scope are left to lapse. An item of a server that could not
+                // be read has not left: it keeps its claim and its record.
+                let mut left: Vec<(String, Option<String>)> = tracked
+                    .iter()
+                    .filter(|(id, entry)| inbox.has_left(id, entry.item.server.as_deref()))
+                    .map(|(id, entry)| (id.clone(), entry.item.server.clone()))
                     .collect();
-                for left in &left {
-                    state.config.inbox_claims.end(left);
+                // A record kept before a restart does not say whose item it
+                // was. While a server is degraded, the record of an item no
+                // read lists is kept unless its session is this server's own.
+                let mut kept = std::collections::HashSet::new();
+                for id in resumed.keys().filter(|id| !tracked.contains_key(*id)) {
+                    if !inbox.has_left(id, None) {
+                        continue;
+                    }
+                    let own = match id.rsplit_once('@') {
+                        Some((session, _)) => {
+                            matches!(state.session_store.get_session(session).await, Ok(Some(_)))
+                        }
+                        None => true,
+                    };
+                    if inbox.degraded.is_empty() || own {
+                        left.push((id.clone(), None));
+                    } else {
+                        kept.insert(id.clone());
+                    }
+                }
+                for (left, server) in &left {
+                    match server {
+                        None => state.config.inbox_claims.end(left),
+                        // On another server only this scheduler's own claim is
+                        // released; the owner ends the item's other claims.
+                        Some(server) => {
+                            let evaluator = evaluator.clone();
+                            let (server, left) = (server.clone(), left.clone());
+                            tokio::spawn(async move { evaluator.release_on(&server, &left).await });
+                        }
+                    }
                     // Its wait ended: its record goes with it.
                     delete_record(&state, left).await;
                 }
-                state.config.inbox_claims.prune_lapsed(unix_ms(read_at));
+                state.config.inbox_claims.prune_lapsed(unix_ms(inbox.read_at));
+                let read_at = inbox.read_at;
+                degraded = inbox.degraded;
                 sync(
                     &mut tracked,
                     &mut resumed,
-                    items,
+                    inbox.items,
+                    &degraded,
                     &state,
                     &schedule,
                     &selector,
                 )
                 .await;
-                resumed.clear();
+                resumed.retain(|id, _| kept.contains(id));
                 Some(unix_ms(read_at))
             }
             Err(error) => {
@@ -1406,8 +1759,13 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         if read.is_some() {
             setup.holds.prune_viewing(now_ms);
         }
+        // Nothing is evaluated for a server that could not be read: what it
+        // holds is unknown until it is read again.
+        let reachable = |entry: &Tracked| {
+            entry.item.server.as_ref().is_none_or(|server| !degraded.contains(server))
+        };
         for (id, entry) in tracked.iter_mut().filter(|_| read.is_some()) {
-            if !entry.timer.due(now_ms) || evaluating.contains(id) {
+            if !entry.timer.due(now_ms) || evaluating.contains(id) || !reachable(entry) {
                 continue;
             }
             let Some(planned) = entry.timer.planned() else {
@@ -1467,6 +1825,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             .filter(|_| read.is_some())
             .filter(|(id, _)| !evaluating.contains(*id))
             .map(|(_, entry)| entry)
+            .filter(|entry| reachable(entry))
             .filter(|entry| !entry.timer.is_held() && !entry.timer.in_flight)
             .filter_map(|entry| entry.timer.planned())
             .map(|planned| planned.evaluation.at_ms)
@@ -1498,6 +1857,15 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 }
                 tokio::time::sleep(INBOX_READ_RETRY).await;
             } => {}
+            // A connected server's items change without waking this server.
+            () = async {
+                match state.config.fleet_upstream.get() {
+                    Some(upstream) if !upstream.servers().is_empty() => {
+                        tokio::time::sleep(FLEET_INBOX_POLL).await;
+                    }
+                    _ => std::future::pending::<()>().await,
+                }
+            } => {}
             _ = estimates.recv() => {}
             () = &mut changed => {}
             () = &mut holds_changed => {}
@@ -1522,6 +1890,18 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                         entry.replan(&schedule);
                         store_record(&state, &entry.item, entry.timer.record()).await;
                     }
+                    EvaluationOutcome::RemoteDeliveryUnavailable(server) => {
+                        tracing::warn!(
+                            item = %done.item_id,
+                            %server,
+                            "evaluation scheduler: decided an item of another server, but \
+                             delivery to another server is not built yet (FM25 S3); nothing \
+                             was delivered"
+                        );
+                        entry.timer.finished(done.fired_at, done.planned, false);
+                        entry.replan(&schedule);
+                        store_record(&state, &entry.item, entry.timer.record()).await;
+                    }
                     EvaluationOutcome::NotEvaluated(why) => {
                         tracing::warn!(item = %done.item_id, %why, "evaluation scheduler: not evaluated; retrying");
                         let retry_at = unix_ms(clock.now()).saturating_add(millis(EVALUATION_RETRY));
@@ -1541,13 +1921,18 @@ async fn sync(
     tracked: &mut HashMap<String, Tracked>,
     resumed: &mut HashMap<String, TimerRecord>,
     items: Vec<WaitingItem>,
+    degraded: &[String],
     state: &AppState,
     schedule: &Schedule,
     selector: &SelectorConfig,
 ) {
     let waiting: std::collections::HashSet<String> =
         items.iter().map(|item| item.id.clone()).collect();
-    tracked.retain(|id, _| waiting.contains(id));
+    // An item of a server that could not be read keeps its timer.
+    tracked.retain(|id, entry| {
+        waiting.contains(id)
+            || entry.item.server.as_ref().is_some_and(|server| degraded.contains(server))
+    });
     for item in items {
         // The Manager cannot log in for the operator. A wait refines in
         // place, so an item already tracked as an ended turn that turned out
@@ -1568,7 +1953,7 @@ async fn sync(
         match tracked.get_mut(&item.id) {
             Some(entry) => entry.observe(item, schedule, selector),
             None => {
-                let mode = timing_mode(state, &item.session_id).await;
+                let mode = timing_mode(state, &item).await;
                 let record = resumed.remove(&item.id);
                 tracked.insert(
                     item.id.clone(),
@@ -1654,8 +2039,18 @@ fn basis_of(item: &WaitingItem, selector: &SelectorConfig) -> Option<DeadlineBas
     item.warmth.as_ref().and_then(|warmth| DeadlineBasis::of(warmth, selector))
 }
 
-/// The session's `--auto-answer-timing`; `elapsed` when it stored none.
-async fn timing_mode(state: &AppState, session_id: &str) -> AutoAnswerTiming {
+/// The session's `--auto-answer-timing`; `elapsed` when it stored none. For
+/// another server's item it is the item's `manager` block, as the owner
+/// serves it.
+async fn timing_mode(state: &AppState, item: &WaitingItem) -> AutoAnswerTiming {
+    if item.server.is_some() {
+        return item
+            .manager
+            .as_ref()
+            .and_then(|manager| manager.auto_answer_timing)
+            .unwrap_or_default();
+    }
+    let session_id = item.session_id.as_str();
     match state.session_store.get_session(session_id).await {
         Ok(Some(stored)) => stored
             .manager_request
@@ -1671,6 +2066,11 @@ async fn timing_mode(state: &AppState, session_id: &str) -> AutoAnswerTiming {
 
 fn unix_ms(at: chrono::DateTime<chrono::Utc>) -> u64 {
     u64::try_from(at.timestamp_millis()).unwrap_or_default()
+}
+
+fn at_ms(ms: u64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::try_from(ms).unwrap_or(i64::MAX))
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
 }
 
 #[cfg(test)]

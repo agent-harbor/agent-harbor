@@ -673,3 +673,63 @@ async fn a_server_without_recordings_advances_the_row_in_the_append() {
         .expect("resume");
     assert!(!row(&state).await.expect("row").needs_input);
 }
+
+/// The item id of a wait is the session and the start of the wait on the
+/// session's own clock, never the time its events reached a server
+/// (`specs/Inbox-Prioritization.md` § A fleet's inbox through the local
+/// daemon, "A server's own sessions are not repeated from the hub"). A hub
+/// that a direct session's recording is uploaded to, well after the agent
+/// parked, lists the wait under the id its origin lists it under, so the
+/// origin's merged inbox and its scheduler recognise the hub's copy as their
+/// own item.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_sessions_item_id_on_the_hub_is_its_origins() {
+    let mut log = TestLog::new("item-id-origin-clock");
+    let hub_dir = tempfile::tempdir().expect("temp dir");
+    let origin_dir = tempfile::tempdir().expect("temp dir");
+    let hub = server(hub_dir.path()).await;
+    let origin = server(origin_dir.path()).await;
+
+    // The origin's own store holds the park; the hub receives it by upload,
+    // now, long after the park's own time (T0 is in 2027).
+    origin
+        .session_store
+        .add_session_event(SESSION, question(1))
+        .await
+        .expect("origin event");
+    upload(&hub, frame(1, &question(1))).await;
+    settled_row(&hub).await.expect("hub row");
+    settled_row(&origin).await.expect("origin row");
+
+    let item_of = |state: AppState| async move {
+        let inbox = ah_rest_server::inbox::inbox_for(
+            &state,
+            &ah_rest_api_contract::FilterQuery::default(),
+            TenantContext::default().org_id().as_str(),
+            None,
+            true,
+        )
+        .await
+        .expect("inbox");
+        inbox.items.into_iter().map(|item| item.id).collect::<Vec<_>>()
+    };
+    let on_hub = item_of(hub.clone()).await;
+    let on_origin = item_of(origin.clone()).await;
+    log.record(format!("hub items={on_hub:?} origin items={on_origin:?}"));
+    let expected = format!("{SESSION}@{}", at(1));
+    assert_eq!(
+        on_origin,
+        std::slice::from_ref(&expected),
+        "log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        on_hub,
+        on_origin,
+        "the hub's id is the origin's; log: {}",
+        log.path.display()
+    );
+}

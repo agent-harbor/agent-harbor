@@ -1392,6 +1392,15 @@ export interface InboxItem {
    * identifies the item.
    */
   server?: string;
+  /**
+   * The request the agent parked under, when it named one: the feedback
+   * request an answer to the item resolves (not an LLM request id).
+   */
+  requestId?: string;
+  /** The session's `manager` block (`autoAnswer`, `autoAnswerTiming`), when it has one. */
+  manager?: { autoAnswer: string[]; questionAutomation?: string; autoAnswerTiming?: string };
+  /** The `ah.manager.role` label of a Manager's own session. */
+  managerRole?: string;
 }
 
 /** `GET /api/v1/inbox`. */

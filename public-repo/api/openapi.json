@@ -15210,6 +15210,24 @@
           "kind": {
             "$ref": "#/components/schemas/InboxItemKind"
           },
+          "manager": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ManagerRequest",
+                "description": "The session's `manager` block (`--auto-answer`,\n`--auto-answer-timing`), when it has one."
+              }
+            ]
+          },
+          "managerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `ah.manager.role` label of a Manager's own session."
+          },
           "position": {
             "type": "integer",
             "format": "int32",
@@ -15226,6 +15244,13 @@
               "null"
             ],
             "description": "The question's text, for a blocked question."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request the agent parked under, when it named one: the feedback\nrequest an answer to the item resolves (not an LLM request id). A\nManager's scheduler on another server reads it, and so this and the\ntwo fields below (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\")."
           },
           "server": {
             "type": [

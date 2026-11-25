@@ -126,6 +126,54 @@ impl UpstreamBroker {
             .map_err(|error| upstream_error(server, error))
     }
 
+    /// `server`'s history of `session_id` (its
+    /// `GET /api/v1/sessions/{id}/events/history`), oldest first, over the
+    /// pooled connection: what a Manager on this daemon is shown of a fleet
+    /// session (`specs/Manager-Agent.md` § The evaluation scheduler,
+    /// "Sessions on other servers").
+    pub async fn fleet_session_history(
+        &self,
+        server: &str,
+        session_id: &str,
+    ) -> Result<Vec<ah_rest_api_contract::SessionEvent>, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .get_session_history_events(session_id, None)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// Claim `item_id` on `server` for `claimant` (its
+    /// `POST /api/v1/inbox/items/{itemId}/claim`): the claim is taken on the
+    /// server that owns the item.
+    pub async fn fleet_claim_item(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<ah_rest_api_contract::InboxClaimOutcome, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .claim_inbox_item(item_id, claimant)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// Release `claimant`'s claim on `item_id` on `server` (its
+    /// `DELETE /api/v1/inbox/items/{itemId}/claim`).
+    pub async fn fleet_release_item_claim(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<(), FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .release_inbox_item_claim(item_id, claimant)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
     /// Follow `server`'s PTY stream of `session_id` through an elevation of
     /// the session: its PTY frames, until the elevation ends (the session's
     /// streams ended, or the server does not know it). The elevation lease

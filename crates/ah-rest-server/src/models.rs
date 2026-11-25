@@ -1429,6 +1429,30 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
             persisted_agent_config_states: HashMap::new(),
         })
     }
+    /// The `manager` blocks stored with `session_ids`
+    /// ([`InternalSession::manager_request`]) in `org_id`, by session id; a
+    /// session with none is absent. The inbox serves them on its items
+    /// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
+    /// daemon"), so it reads them for every waiting session in one call.
+    ///
+    /// This default reads each session. Persistent stores override it with a
+    /// batched read.
+    async fn manager_requests(
+        &self,
+        session_ids: &[String],
+        org_id: &str,
+    ) -> anyhow::Result<HashMap<String, ah_rest_api_contract::ManagerRequest>> {
+        let _ = org_id;
+        let mut found = HashMap::new();
+        for session_id in session_ids {
+            if let Some(manager) =
+                self.get_session(session_id).await?.and_then(|stored| stored.manager_request)
+            {
+                found.insert(session_id.clone(), manager);
+            }
+        }
+        Ok(found)
+    }
     /// Identify candidate session IDs already represented by the store.
     ///
     /// This default is intended for in-memory and test stores. Persistent
@@ -5940,6 +5964,45 @@ impl SessionStore for DatabaseSessionStore {
             total,
             persisted_agent_config_states,
         })
+    }
+
+    async fn manager_requests(
+        &self,
+        session_ids: &[String],
+        org_id: &str,
+    ) -> anyhow::Result<HashMap<String, ah_rest_api_contract::ManagerRequest>> {
+        let mut found = HashMap::new();
+        if session_ids.is_empty() {
+            return Ok(found);
+        }
+        // The cached session first, as `get_session` reads it; the rows of
+        // the rest in one read.
+        let mut uncached = Vec::new();
+        {
+            let cache = self.sessions.read().await;
+            for session_id in session_ids {
+                match cache.get(session_id) {
+                    Some(cached) => {
+                        if let Some(manager) = cached.manager_request.clone() {
+                            found.insert(session_id.clone(), manager);
+                        }
+                    }
+                    None => uncached.push(session_id.clone()),
+                }
+            }
+        }
+        if uncached.is_empty() {
+            return Ok(found);
+        }
+        let tenant = Self::tenant_context(org_id)?;
+        for record in self.db_session_store(&tenant).list_by_ids(&uncached).await? {
+            if let Some(manager) =
+                parse_persisted_runtime_config(record.runtime_config.as_deref()).manager_request
+            {
+                found.insert(record.id.clone(), manager);
+            }
+        }
+        Ok(found)
     }
 
     async fn existing_session_ids_for_team(

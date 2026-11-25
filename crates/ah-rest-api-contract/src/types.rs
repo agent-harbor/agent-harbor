@@ -3798,6 +3798,20 @@ pub struct InboxItem {
     /// the daemon's own items. The pair (`server`, `id`) identifies an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// The request the agent parked under, when it named one: the feedback
+    /// request an answer to the item resolves (not an LLM request id). A
+    /// Manager's scheduler on another server reads it, and so this and the
+    /// two fields below (`specs/Inbox-Prioritization.md` § "A fleet's inbox
+    /// through the local daemon").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// The session's `manager` block (`--auto-answer`,
+    /// `--auto-answer-timing`), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<ManagerRequest>,
+    /// The `ah.manager.role` label of a Manager's own session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_role: Option<String>,
 }
 
 /// `GET /api/v1/inbox`: every item waiting for the operator, in order.
@@ -3876,6 +3890,16 @@ pub struct InboxClaim {
     /// When the claim lapses on its own (10 minutes after it was taken or
     /// last renewed).
     pub expires_at: DateTime<Utc>,
+}
+
+/// What `POST /api/v1/inbox/items/{itemId}/claim` answered: the claim taken
+/// or renewed (`200`), or the live claim another Manager holds (`409`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InboxClaimOutcome {
+    /// The caller holds the claim now.
+    Claimed(InboxClaim),
+    /// Another claimant holds the item; the caller holds nothing.
+    Held(InboxClaim),
 }
 
 /// A connected server missing from a merged inbox, and why.

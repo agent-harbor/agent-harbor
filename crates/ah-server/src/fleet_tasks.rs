@@ -258,6 +258,32 @@ impl FleetUpstream for UpstreamBroker {
         self.fleet_update_session_priority(server, session_id, priority).await
     }
 
+    async fn session_history(
+        &self,
+        server: &str,
+        session_id: &str,
+    ) -> Result<Vec<ah_rest_api_contract::SessionEvent>, FleetUpstreamError> {
+        self.fleet_session_history(server, session_id).await
+    }
+
+    async fn claim_item(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<ah_rest_api_contract::InboxClaimOutcome, FleetUpstreamError> {
+        self.fleet_claim_item(server, item_id, claimant).await
+    }
+
+    async fn release_item_claim(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<(), FleetUpstreamError> {
+        self.fleet_release_item_claim(server, item_id, claimant).await
+    }
+
     fn session_pty(
         &self,
         server: &str,

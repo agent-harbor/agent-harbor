@@ -1941,7 +1941,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Deliverables
     - [X] S1 Spec changes above, approval pending; fm-mgr told.
-    - [ ] S2 The scheduler reads the merged fleet inbox: items carry their
+    - [X] S2 The scheduler reads the merged fleet inbox: items carry their
       owning server, request id and manager block; the server's own sessions
       win over the hub's copy; a degraded server's items keep their claims;
       history, consent, timing and =still_waiting= of a remote item come from
@@ -1971,7 +1971,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - test_name: e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub
       file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
       description: S2. A scheduler on server A, whose fleet upstream is server B, evaluates B's waiting item from A's merged inbox, takes the claim on B under A's claimant, and reads B's history and manager block.
-      status: pending
+      status: passing
       allowed_mocks: ScriptedManagerLlm for the Manager's LLM; in-process RestHarness servers
       negative_control: an item B holds claimed by another claimant is passed over; A's own session is not evaluated twice.
     - test_name: e2e_a_daemons_manager_answers_a_native_question_of_a_fleet_session
@@ -2007,3 +2007,53 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - crates/ah-rest-server/src/fleet_upstream.rs, crates/ah-server/src/fleet_tasks.rs - the fleet upstream and its connection-pool implementation
     - crates/ah-rest-server/src/daemon_channel.rs, crates/ah-server/src/direct_upstream.rs - the hub-to-origin relay
     - crates/ah-rest-server/src/session_delivery.rs - delivering a decision
+
+*** Implementation Details
+    - S2 (2026-11-24, mgr-substrate): the scheduler reads
+      =inbox::scheduler_inbox_items= (this server's default inbox plus each
+      connected server's =FleetUpstream::inbox=, 5 s each). Items carry
+      =server= and the session's =manager= block (=WaitingItem=); the wire
+      =InboxItem= gained =requestId=, =manager= and =managerRole=, filled by
+      =wire_item= (the blocks read in one batched
+      =SessionStore::manager_requests= per organization, so the 5k-session
+      inbox read stays in its budget). A fleet item whose session this server
+      holds (=existing_session_ids_for_team=) is dropped, in the merged HTTP
+      inbox too; an id already listed is kept once (local first, servers by
+      name).
+      A degraded server's items keep their timer, claim and record, and are
+      not fired until it is read again; after a restart, a record of a
+      non-local session is kept while any server is degraded. The daemon
+      re-reads its fleet every 15 s.
+    - For a remote item the claim is taken on the owner
+      (=FleetUpstream::claim_item=, =release_item_claim=; the rest client's
+      =claim_inbox_item= treats =409= as =InboxClaimOutcome::Held=). It is a
+      lease: renewed halfway to each lapse while the Manager decides, and
+      asked for again just before delivery; the wait for the Manager is this
+      server's own =manager.claim-lifetime=. History is the owner's
+      =events/history= (=session_history=), consent and timing are
+      =item.manager=, =still_waiting= reads the owner's inbox (id, kind,
+      =requestId=). The Manager turn is admitted against this server's caps.
+      Only this scheduler's own claim is released on the owner.
+    - Claimant: =SchedulerClaimant= (a struct naming the server; a tenant
+      can be added as a further segment), wire =evaluation-scheduler:<id>=.
+      The id is a fresh UUID per server process, not the host device id,
+      which a hub and a daemon on one host under one user share. The spec
+      text says "device id"; it needs amending to "server instance id".
+    - Delivery to a remote owner is S3: a decided remote item ends as
+      =EvaluationOutcome::RemoteDeliveryUnavailable= (nothing delivered,
+      the point used up as for a deferral, so the Manager is not re-asked
+      every minute), never delivered locally.
+    - Item identity: a direct session's item id on the hub is the origin's
+      (=wait_state_ingest.rs::a_direct_sessions_item_id_on_the_hub_is_its_origins=);
+      the fold takes the event's own timestamp, so nothing needed fixing.
+    - Tests: =fleet_manager_substrate_rest.rs= (the claim on the hub, the
+      item the hub holds claimed and the daemon's own session, the lease
+      renewal, a claim taken over (only its own released), a degraded
+      hub), =inbox_fleet_merge_rest.rs::e2e_daemon_inbox_serves_its_own_direct_session_once=,
+      and the =inbox_tests.rs= / =evaluation_scheduler_tests.rs= unit tests.
+      The red run was compile-level; the review turned each of these
+      falsifying mutations red: claiming locally, dropping the local-wins
+      filter (and the id dedupe), the HTTP merge's filter, releasing another
+      claimant's claim (route and scheduler), consent or history from the
+      local row, no renewal, evaluating a degraded server's item, delivering
+      a remote decision locally.
