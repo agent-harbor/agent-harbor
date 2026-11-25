@@ -34,6 +34,20 @@
   the bundle selects another SQLite binding (=MAVIS_SQLITE3_MODULE_PATH= only
   relocates better-sqlite3).
 
+* Under the recorder (2026-11-25, MiniMax Code campaign M12)
+
+  The native-TUI question tests run =mcode= under =ah agent record=. In three
+  runs (=e2e_native_tui_question_human_path_minimax_code=,
+  =e2e_native_tui_question_real_agent_minimax_code=, and a repeat of the
+  latter with =AH_DEBUG_AHR=) =mcode= reached =● Ready= with the scenario
+  prompt in its composer and aborted with this assertion every time, before
+  its first model request. Outside the recorder, the same build typing the
+  same prompt and Enter rendered its =ask_user= card in two of three runs (the
+  third aborted at startup). The recorder already removes an inherited
+  =LD_PRELOAD= (=ah_recorder::pty=, =ambient_command_trace_env_keys=); what
+  else raises the abort rate under it is not established. The two real-agent
+  tests stay off the landing branch until it is.
+
 * Expected
 
   Every run exits with the status of the turn; teardown never aborts.

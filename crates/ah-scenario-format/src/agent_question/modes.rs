@@ -225,6 +225,34 @@ pub const MODES: &[AgentModeDescriptor] = &[
             transports: &[QuestionTransport::Native, QuestionTransport::Acp],
         },
     },
+    // ---- MiniMax Code: default mode with `ask_user`; Plan Mode entered with
+    // `/plan on` (measured, 0.7.6; see `resolve_plan_mode`).
+    AgentModeDescriptor {
+        agent: QuestionAgent::MinimaxCode,
+        versions: VersionScope::Any,
+        mode_id: DEFAULT_MODE,
+        native_name: "default",
+        entry: None,
+        facets: ModeFacets {
+            question_available: true,
+            tools: &["ask_user", "update_goal", "get_goal"],
+            approval: ApprovalBehavior::PromptsForApproval,
+            transports: &[QuestionTransport::Native],
+        },
+    },
+    AgentModeDescriptor {
+        agent: QuestionAgent::MinimaxCode,
+        versions: VersionScope::Any,
+        mode_id: PLAN_MODE,
+        native_name: "Plan Mode",
+        entry: Some(ModeEntryMechanism::SlashCommand("/plan on")),
+        facets: ModeFacets {
+            question_available: true,
+            tools: &["ask_user"],
+            approval: ApprovalBehavior::PlanningReadOnly,
+            transports: &[QuestionTransport::Native],
+        },
+    },
     // ---- Goose: single default mode; elicitation surface (no named tool).
     AgentModeDescriptor {
         agent: QuestionAgent::Goose,
