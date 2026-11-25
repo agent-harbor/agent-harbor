@@ -84,7 +84,8 @@ mod tests {
         dir.join(format!("{name}-{}.log", std::process::id()))
     }
 
-    /// A ZCode store, WAL mode, holding one session in ZCode 0.18.0's shape:
+    /// A ZCode store, WAL mode, holding one session in ZCode 0.18.0's shape
+    /// (and ZCode's `json_extract` index on `dwf_event`):
     /// the user prompt, a model-only reminder, a step that called `Read`
     /// (completed) and a step that replied. The rows are the measured ones
     /// (`docs/research/ZCode-Session-File-Format.md`), trimmed to the
@@ -116,6 +117,16 @@ mod tests {
                 id text primary key, message_id text not null, session_id text not null,
                 time_created integer not null, time_updated integer not null,
                 data text not null, sequence integer);
+            -- ZCode's workflow-event index uses json_extract, which the
+            -- hardened open's engine (SQLCipher 4.5.3, SQLite 3.39.4) refused
+            -- under trusted_schema = OFF until ah-foreign-sqlite's json_compat.
+            CREATE TABLE dwf_event (
+                id integer primary key, run_id text not null,
+                payload_json text not null, sequence integer not null);
+            CREATE INDEX dwf_event_artifact_idx
+                on dwf_event(run_id, json_extract(payload_json, '$.artifactId'), sequence);
+            INSERT INTO dwf_event (run_id, payload_json, sequence)
+                VALUES ('run', '{"artifactId":"a1"}', 0);
             "#,
         )
         .expect("create the schema");

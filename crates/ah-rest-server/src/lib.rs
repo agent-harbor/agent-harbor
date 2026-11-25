@@ -70,6 +70,7 @@ pub mod daemon_channel;
 /// SDS5: daemon authentication for data endpoints and session capability tokens.
 pub mod data_access;
 pub mod data_auth;
+pub mod deferred_capability;
 pub mod dependencies;
 pub mod devcontainer_image_launcher;
 pub mod direct_sessions;
@@ -123,6 +124,7 @@ pub mod manager_acp_recorder;
 pub mod manager_channel_handler;
 pub mod manager_conversation_reply;
 pub mod manager_conversations;
+pub mod manager_event_forks;
 pub mod manager_fresh_spawn;
 pub mod manager_proxy_fed;
 pub mod manager_session;

@@ -179,6 +179,49 @@ pub struct ManagerAgentConfig {
     /// Operator-message distillation policy.
     #[serde(default)]
     pub distillation: ManagerDistillationConfig,
+    /// The seeded launch (`ah manager tui --workspace`).
+    #[serde(default)]
+    pub seed: ManagerSeedConfig,
+}
+
+/// `[manager_agent.seed]`: what the seeded launch adds to the Manager context
+/// (`specs/Manager-Agent.md` § "The seed script"). Paths are relative to the
+/// workspace root; a leading `~/` is the launching user's home.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ManagerSeedConfig {
+    /// A file appended to the product's Manager role prompt in the system
+    /// prompt of the baseline and every fork of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_prompt_path: Option<String>,
+    /// The Manager's watches, armed in the operator's conversation fork.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<ManagerSeedWatch>,
+    /// The variables of the launching environment that the baseline and its
+    /// forks inherit, besides `PATH` and `SSH_AUTH_SOCK`, which they always
+    /// do. Nothing else is copied, so a credential in the launching shell
+    /// stays out of the Manager's sessions unless the workspace names it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inherit_env: Vec<String>,
+    /// Variables only the operator's conversation fork inherits, such as a
+    /// terminal multiplexer's (`TMUX`, `TMUX_PANE`): never the baseline or an
+    /// event's fork, which run unwatched.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operator_env: Vec<String>,
+}
+
+/// One watch: a command the operator's fork runs under its stream-watching
+/// tool (`ah agent monitor …`, or any command that prints one event a line).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ManagerSeedWatch {
+    /// A short name the Manager knows the watch by.
+    pub name: String,
+    /// The command.
+    pub command: String,
+    /// What it watches, shown with each event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl FleetManagerConfig {

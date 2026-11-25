@@ -1104,10 +1104,10 @@ dependencies = [
 name = "ah-areq-ledger"
 version = "0.6.17"
 dependencies = [
+ "ah-domain-types",
  "ah-process-output",
  "ah-rest-api-contract",
  "chrono",
- "fs2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1409,6 +1409,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-claude-cloud"
+version = "0.6.17"
+dependencies = [
+ "axum 0.7.9",
+ "chrono",
+ "dirs 5.0.1",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ah-cli"
 version = "0.6.17"
 dependencies = [
@@ -1439,6 +1456,7 @@ dependencies = [
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-browser-detect",
+ "ah-claude-cloud",
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
  "ah-cmdtrace-allowlist",
@@ -2881,6 +2899,22 @@ name = "ah-hosted-catalog"
 version = "0.6.17"
 dependencies = [
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-hub-loadgen"
+version = "0.6.17"
+dependencies = [
+ "ah-recorder",
+ "ah-rest-api-contract",
+ "anyhow",
+ "chrono",
+ "clap",
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

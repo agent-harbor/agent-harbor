@@ -1,0 +1,101 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The hub hot-path harness in CI (HHP-M1; specs/REST-Service/API.md
+# HPA-AREQ3): a scaled-down run of ah-hub-loadgen (scale 0.05, three repeats
+# of 60 s) against a local hub, failing when a path's p99 regresses by more
+# than 25 % against the baseline stored on the runner (bench/hub-hot-paths/
+# ci_gate.py). Run it by hand with update_baseline to re-baseline a host.
+#
+# Report-only until HPA-AREQ3 is approved: a regression shows as a REGRESSION
+# line, the step summary and the artifact, but never fails the build. Setting
+# the repository variable HUB_PERF_GATE to `enforce` makes it blocking.
+
+name: Hub hot paths
+
+on:
+  push:
+    branches: [agents]
+    paths:
+      - 'crates/ah-rest-server/**'
+      - 'crates/ah-local-db/**'
+      - 'crates/ah-hub-metrics/**'
+      - 'crates/ah-hub-loadgen/**'
+      - 'crates/ah-server/**'
+      - 'crates/ah-recorder/**'
+      - 'bench/hub-hot-paths/**'
+      - 'Cargo.lock'
+      - '.github/workflows/hub-hot-paths.yml'
+  workflow_dispatch:
+    inputs:
+      update_baseline:
+        description: 'Store this run as the runner host baseline'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  # One run per runner at a time: the timings must not share the host.
+  group: hub-hot-paths
+  cancel-in-progress: false
+
+jobs:
+  hub-hot-paths:
+    name: Hub hot-path regression gate
+    # `bare-metal` and `x86-64-v3`: timing-sensitive, and the same hosts every
+    # time, since each keeps its own baseline.
+    runs-on: [self-hosted, linux, x64, x86-64-v3, bare-metal]
+    timeout-minutes: 75
+
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+
+      - name: Test the gate
+        run: just test-hub-hot-paths-gate
+
+      - name: Build the hub and the load generator (release)
+        run: just hub-hot-paths-build
+
+      - name: Run the harness and gate against this host's baseline
+        # Report-only unless HUB_PERF_GATE=enforce: ci.sh then exits 0 on a
+        # regression, and this also keeps a harness failure from failing it.
+        continue-on-error: ${{ vars.HUB_PERF_GATE != 'enforce' }}
+        env:
+          AH_HUB_PERF_REPORTS_DIR: hub-hot-paths-reports
+          HUB_PERF_GATE: ${{ vars.HUB_PERF_GATE || 'report' }}
+        run: just hub-hot-paths-ci ${{ inputs.update_baseline && '--update-baseline' || '' }}
+
+      - name: Upload the reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hub-hot-paths-reports
+          path: hub-hot-paths-reports/
+          if-no-files-found: ignore
+          retention-days: 90

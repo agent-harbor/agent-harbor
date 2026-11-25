@@ -47,3 +47,21 @@
 * Related
 
   None.
+
+* Observed again (2026-11-23, macOS)
+
+  Still failing, identically, on a macOS host: once on a worktree of
+  =origin/agents= (ee6edcef36) with an unrelated hand-over change on top, and
+  on a clean =origin/agents= worktree before that. Run through the test-suite
+  wrapper (=just test-rust-package-focused ah-cli --test
+  daemon_deployed_version_activation
+  m2_milestone_and_package_docs_track_nix_activation_contract=), exit 100:
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/daemon_installed_version_activation.rs:2147:9:
+  Daemon-Hot-Upgrades.md Nix contract missing `The current nix-darwin module uses the same installed-version activation command`
+  #+end_example
+
+  The needle is still at =daemon_installed_version_activation.rs:1791=, and
+  =specs/Daemon-Hot-Upgrades.md= still has no such sentence. This issue is
+  the one that covers the failure; no second issue was filed for it.

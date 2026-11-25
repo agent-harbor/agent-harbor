@@ -5103,6 +5103,18 @@ test-nfpm-package-relations:
 test-nfpm-desktop-integration:
     @python3 "{{root-dir}}/tests/nfpm_desktop_integration_test.py"
 
+# scripts/stage-nfpm-electron-tree.sh, which makes the app's copies of the CLI
+# links to the nFPM payload's bin/ (BPP-M2p size follow-up). No packaging tools.
+test-stage-nfpm-electron-tree:
+    @python3 "{{root-dir}}/tests/stage_nfpm_electron_tree_test.py"
+
+# The nFPM agent-harbor app starts under its AppArmor profile in an Ubuntu
+# 24.04 Incus VM with kernel.apparmor_restrict_unprivileged_userns=1, and does
+# not without it (BPP-M2p). Needs Incus with KVM and the three .deb files of a
+# build that carries the real Electron app in `dir`; creates and deletes its VM.
+test-nfpm-apparmor-userns-incus dir:
+    @AH_NFPM_APPARMOR_INCUS_TEST=1 AH_NFPM_APPARMOR_INCUS_PACKAGES="{{dir}}" python3 "{{root-dir}}/tests/nfpm_apparmor_userns_incus_test.py"
+
 # Install agent-harbor without recommended packages in debian:12 and
 # fedora:41 and check that ah works without the desktop stack and names what
 # browser automation is missing: sway, then a deleted Electron library
@@ -5141,7 +5153,10 @@ test-check-nfpm-packages:
     @python3 "{{root-dir}}/tests/check_nfpm_packages_test.py"
 
 # The packages scripts/verify-electron-linux.sh mounts into its containers are
-# readable by a container user that is not the file owner (dry run 45320467851).
+# readable by a container user that is not the file owner, and the guests of
+# it and verify-{deb,rpm,arch,alpine}-install.sh refuse a package they cannot
+# read instead of passing an unexpanded glob on (dry runs 45320467851 and
+# 45414257822).
 test-verify-electron-linux-staging:
     @python3 -I "{{root-dir}}/tests/verify_electron_linux_staging_test.py"
 
@@ -9730,6 +9745,19 @@ bench-ah-ci *args:
 ci-benchmark-build:
     cargo build --release -p ah-cli
     cargo build --release -p llm-api-proxy
+
+# The hub hot-path harness in CI (HHP-M1, HPA-AREQ3): release binaries, the
+# gate's tests, and the gated scaled-down run (bench/hub-hot-paths/ci.sh).
+hub-hot-paths-build:
+    # Two builds: `--bin ah` would filter ah-hub-loadgen's binary out too.
+    cargo build --release -p ah-cli --bin ah
+    cargo build --release -p ah-hub-loadgen
+
+test-hub-hot-paths-gate:
+    cd "{{root-dir}}" && python3 -I bench/hub-hot-paths/test_ci_gate.py
+
+hub-hot-paths-ci *args:
+    "{{root-dir}}/bench/hub-hot-paths/ci.sh" {{args}}
 
 # Preserve the release-mode throughput contract while entering through the shared
 # test resource guard used by every canonical test target.

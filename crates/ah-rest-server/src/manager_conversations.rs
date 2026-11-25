@@ -268,7 +268,15 @@ impl ConversationStore {
                 feedback_requests: 0,
             },
             summary: stored.summary.clone(),
-            current_session_id: None,
+            // The session that answered the latest Manager turn: the one the
+            // conversation's next message goes to while it is in a live
+            // back-and-forth (FM-AREQ27).
+            current_session_id: stored
+                .turns
+                .iter()
+                .rev()
+                .find(|t| t.author == TurnAuthor::Manager)
+                .and_then(|t| t.fork_session_id.clone()),
         }
     }
 

@@ -572,6 +572,43 @@ pub const LINUX_SYSTEM_USER_UNIT_DIRS: &[&str] = &[
     "/usr/lib/systemd/user",
 ];
 
+/// The name of Agent Harbor's signed macOS app bundle.
+pub const MACOS_APP_BUNDLE_NAME: &str = "Agent Harbor.app";
+
+/// The daemon binary inside an app bundle, relative to the bundle: the
+/// program the LaunchAgent registration names when the app is installed.
+pub const MACOS_APP_BUNDLE_DAEMON: &str = "Contents/Resources/cli/ah";
+
+/// The directories an installed app bundle is looked for in on a real host
+/// (the system's and the user's `Applications`, the latter under the home).
+pub const MACOS_APP_BUNDLE_SYSTEM_DIR: &str = "/Applications";
+
+/// Whether `path` is an app bundle's daemon binary
+/// (`<anything>.app/Contents/Resources/cli/ah`).
+///
+/// On macOS the desktop grants follow the code identity of the signed app
+/// bundle, so the operator's decision of 2026-11-21 ("never displace the
+/// bundle", `specs/Computer-Use/Computer-Use.md` beside decision D6) keeps a
+/// registration and a daemon on this binary whenever the app is installed.
+pub fn is_app_bundle_daemon_binary(path: &Path) -> bool {
+    let names: Vec<&std::ffi::OsStr> = path.iter().collect();
+    let n = names.len();
+    n >= 5
+        && names[n - 1] == "ah"
+        && names[n - 2] == "cli"
+        && names[n - 3] == "Resources"
+        && names[n - 4] == "Contents"
+        && Path::new(names[n - 5]).extension().is_some_and(|ext| ext == "app")
+}
+
+/// The daemon binary of an Agent Harbor app bundle installed in one of
+/// `dirs` ([`MACOS_APP_BUNDLE_NAME`] there, the first found), when one is.
+pub fn installed_macos_app_bundle_daemon_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(MACOS_APP_BUNDLE_NAME).join(MACOS_APP_BUNDLE_DAEMON))
+        .find(|daemon| fs::metadata(daemon).is_ok_and(|meta| meta.is_file()))
+}
+
 /// Host path roots for the file-backed backends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutostartPaths {
@@ -582,6 +619,10 @@ pub struct AutostartPaths {
     /// a real host; empty or a temp directory in tests). A unit found only
     /// here is never written or removed by the engine: it is the installer's.
     pub linux_system_unit_dirs: Vec<PathBuf>,
+    /// The directories an installed app bundle ([`MACOS_APP_BUNDLE_NAME`]) is
+    /// looked for in: [`MACOS_APP_BUNDLE_SYSTEM_DIR`] and `~/Applications` on
+    /// a real host; empty or a temp directory in tests.
+    pub macos_app_bundle_dirs: Vec<PathBuf>,
 }
 
 impl AutostartPaths {
@@ -619,10 +660,21 @@ impl AutostartPaths {
         } else {
             LINUX_SYSTEM_USER_UNIT_DIRS.iter().map(PathBuf::from).collect()
         };
+        // The same isolation for an installed app bundle: the developer's own
+        // `/Applications` must not decide a test's registration.
+        let macos_app_bundle_dirs = if test_home {
+            Vec::new()
+        } else {
+            vec![
+                PathBuf::from(MACOS_APP_BUNDLE_SYSTEM_DIR),
+                home_dir.join("Applications"),
+            ]
+        };
         Ok(Self {
             home_dir,
             xdg_config_home,
             linux_system_unit_dirs,
+            macos_app_bundle_dirs,
         })
     }
 
@@ -635,6 +687,7 @@ impl AutostartPaths {
             home_dir,
             xdg_config_home,
             linux_system_unit_dirs: Vec::new(),
+            macos_app_bundle_dirs: Vec::new(),
         }
     }
 
@@ -642,6 +695,19 @@ impl AutostartPaths {
     pub fn with_linux_system_unit_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.linux_system_unit_dirs = dirs;
         self
+    }
+
+    /// Paths that look for an installed app bundle in `dirs`.
+    #[must_use]
+    pub fn with_macos_app_bundle_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.macos_app_bundle_dirs = dirs;
+        self
+    }
+
+    /// The daemon binary of an installed app bundle, when one is installed in
+    /// one of [`Self::macos_app_bundle_dirs`] (the first found).
+    pub fn installed_macos_app_bundle_daemon(&self) -> Option<PathBuf> {
+        installed_macos_app_bundle_daemon_in(&self.macos_app_bundle_dirs)
     }
 
     pub fn linux_user_unit_dir(&self) -> PathBuf {
@@ -2076,6 +2142,8 @@ impl<'r> AutostartEngine<'r> {
     /// registration rather than a duplicate.
     pub fn enable(&self, spec: &AutostartSpec) -> Result<AutostartOutcome, AutostartError> {
         self.guard_real_host("register")?;
+        let (kept, bundle_note) = self.keep_app_bundle(spec);
+        let spec = &kept;
         self.guard_mutation(spec)?;
         let before = self.status(spec);
         let action = match self.platform {
@@ -2085,6 +2153,7 @@ impl<'r> AutostartEngine<'r> {
             AutostartPlatform::Unsupported => unreachable!("guarded above"),
         };
         let mut status = self.status(spec);
+        status.notes.extend(bundle_note);
         if self.platform == AutostartPlatform::Windows && !spec.environment.is_empty() {
             status.notes.push(format!(
                 "{WINDOWS_RUN_KEY_PATH} holds a command line and no environment, so the \
@@ -2129,6 +2198,46 @@ impl<'r> AutostartEngine<'r> {
             }),
             None => Ok(()),
         }
+    }
+
+    /// The registration to write on macOS under the operator's decision of
+    /// 2026-11-21, "never displace the bundle"
+    /// (`specs/Computer-Use/Computer-Use.md` beside decision D6): when the
+    /// Agent Harbor app bundle is installed (the registration already names
+    /// an app bundle's daemon binary that exists, or one is installed in
+    /// [`AutostartPaths::macos_app_bundle_dirs`]), a registration is never
+    /// written or rewritten to name another program (a Nix-store or
+    /// activation-store build): `spec` is kept with the bundle's daemon binary
+    /// as its program, and the note says so. With no bundle installed there is
+    /// nothing to displace, and `spec` is returned as it is. Elsewhere than
+    /// macOS `spec` is returned as it is.
+    pub fn keep_app_bundle(&self, spec: &AutostartSpec) -> (AutostartSpec, Option<String>) {
+        if self.platform != AutostartPlatform::Macos || is_app_bundle_daemon_binary(&spec.program) {
+            return (spec.clone(), None);
+        }
+        let registered = fs::read_to_string(self.paths.macos_plist_path(&self.app))
+            .ok()
+            .and_then(|plist| parse_macos_plist_argv(&plist))
+            .and_then(|argv| argv.into_iter().next())
+            .map(PathBuf::from)
+            .filter(|program| {
+                is_app_bundle_daemon_binary(program)
+                    && fs::metadata(program).is_ok_and(|meta| meta.is_file())
+            });
+        let Some(bundle) = registered.or_else(|| self.paths.installed_macos_app_bundle_daemon())
+        else {
+            return (spec.clone(), None);
+        };
+        let note = format!(
+            "the Agent Harbor app bundle is installed, so the LaunchAgent names its daemon binary \
+             {} and not {}: a registration never displaces the bundle, whose code identity the \
+             macOS desktop grants follow",
+            bundle.display(),
+            spec.program.display()
+        );
+        let mut kept = spec.clone();
+        kept.program = bundle;
+        (kept, Some(note))
     }
 
     /// The two refusals that must never become a fallback.
@@ -2311,6 +2420,172 @@ impl<'r> AutostartEngine<'r> {
             ));
         }
         Ok(action)
+    }
+
+    /// launchd's own answer to "which process is this app's job": the `pid`
+    /// that `launchctl print gui/<uid>/<label>` reports, or `None` when the
+    /// job is not loaded, not running, or the answer cannot be read.
+    ///
+    /// The answer comes from launchd, not from anything the job wrote, so a
+    /// process that merely claims to be the job is never taken for it
+    /// (DMI-AREQ1 decision D6, `specs/Computer-Use/Computer-Use.md`: the
+    /// daemon that serves desktop requests is the one launchd started).
+    /// Read-only. Meaningful on macOS only; elsewhere it is `None`.
+    pub fn macos_job_pid(&self) -> Option<u32> {
+        if self.platform != AutostartPlatform::Macos {
+            return None;
+        }
+        let output = self
+            .capture(&CommandSpec::new(
+                "launchctl",
+                [
+                    "print".to_owned(),
+                    format!("gui/{}/{}", self.uid, self.app.app_id),
+                ],
+            ))
+            .ok()?;
+        if !output.success() {
+            return None;
+        }
+        parse_launchctl_print_pid(&output.stdout)
+    }
+
+    /// Start this app's LaunchAgent now, through launchd (DMI-AREQ1 decision
+    /// D6: on macOS the CLI never starts the daemon as its own child).
+    ///
+    /// In order:
+    ///
+    /// 1. **Register if needed.** No registration: `spec` is written, as
+    ///    [`Self::enable`] writes it, without starting it from there. An Agent
+    ///    Harbor registration that is stale (another program path, another
+    ///    argv) is rewritten in place, but only when it names the same daemon
+    ///    profile as `spec` ([`daemon_profile_environment`]): starting a
+    ///    registration of another profile would start another daemon than the
+    ///    one the caller waits for, so that is refused with the path named. An
+    ///    installer's registration ([`STARTUP_SERVICE_MANAGER_ENV`]) is the
+    ///    installer's and is started as it is. With the app bundle installed,
+    ///    what is written names the bundle's daemon binary, whatever program
+    ///    `spec` names ([`Self::keep_app_bundle`]).
+    /// 2. **Load if needed.** A job launchd does not hold is loaded with
+    ///    `launchctl bootstrap gui/<uid> <plist>`; one whose plist was just
+    ///    rewritten is unloaded first (`bootout`), because launchd keeps the
+    ///    definition it loaded.
+    /// 3. **Start.** `launchctl kickstart gui/<uid>/<label>`, which starts a
+    ///    job that is not running and leaves a running one alone.
+    ///
+    /// Every command goes through the engine's runner and its elevation guard
+    /// and stays in the per-user `gui/<uid>` domain. A failure of the load or
+    /// the start is an error that names the command and launchd's answer;
+    /// nothing here starts the program any other way.
+    ///
+    /// launchctl(1): <https://ss64.com/mac/launchctl.html>;
+    /// launchd.plist(5): <https://www.manpagez.com/man/5/launchd.plist/>.
+    pub fn macos_start_now(&self, spec: &AutostartSpec) -> Result<(), AutostartError> {
+        if self.platform != AutostartPlatform::Macos {
+            return Err(AutostartError::Other(anyhow!(
+                "a launchd start is available on macOS only (this engine drives {})",
+                self.platform.as_str()
+            )));
+        }
+        // A test never loads or starts a job in the real host's launchd
+        // domain ([`RealHostGuard`]), as for every other mutation.
+        self.guard_real_host("start")?;
+        // Never displace the bundle: with the app installed, the registration
+        // written or rewritten here names its daemon binary.
+        let (kept, _) = self.keep_app_bundle(spec);
+        let spec = &kept;
+        let status = self.status(spec);
+        let mut rewritten = false;
+        match (&status.registration, &status.managed_by) {
+            (None, _) => {
+                self.enable(&spec.clone().with_start_now(false))?;
+            }
+            (Some(_), Some(_)) => {}
+            (Some(path), None) if status.stale => {
+                let registered = self.registration_environment().unwrap_or_default();
+                if daemon_profile_environment(&registered)
+                    != daemon_profile_environment(&spec.environment)
+                {
+                    return Err(AutostartError::Other(anyhow!(
+                        "the LaunchAgent {path} starts the Agent Harbor daemon of another profile \
+                         (its AH_HOME and socket settings differ from this command's), so starting \
+                         it would not start the daemon this command needs; run `ah server autostart \
+                         enable` or `disable` from the profile this command uses to register it for \
+                         that profile"
+                    )));
+                }
+                self.enable(&spec.clone().with_start_now(false))?;
+                rewritten = true;
+            }
+            (Some(_), None) => {}
+        }
+
+        self.macos_load_and_kickstart(rewritten)
+    }
+
+    /// [`Self::macos_start_now`] for a caller that does not know the
+    /// registration to write (a process outside the `ah` CLI, which owns the
+    /// recipe): the registration on disk is loaded and kickstarted as it is.
+    /// With none on disk this is an error that names the command that writes
+    /// one; nothing is started any other way.
+    pub fn macos_start_registered(&self) -> Result<(), AutostartError> {
+        if self.platform != AutostartPlatform::Macos {
+            return Err(AutostartError::Other(anyhow!(
+                "a launchd start is available on macOS only (this engine drives {})",
+                self.platform.as_str()
+            )));
+        }
+        let plist_path = self.paths.macos_plist_path(&self.app);
+        if !plist_path.exists() {
+            return Err(AutostartError::Other(anyhow!(
+                "the Agent Harbor LaunchAgent {} is not registered, and this process cannot \
+                 write it; run any `ah` command (or `ah server autostart disable`, which registers \
+                 it without turning run at startup on), then try again",
+                plist_path.display()
+            )));
+        }
+        self.macos_load_and_kickstart(false)
+    }
+
+    /// Load the registered job when launchd does not hold it (reloading one
+    /// whose plist was `rewritten`), then kickstart it.
+    fn macos_load_and_kickstart(&self, rewritten: bool) -> Result<(), AutostartError> {
+        let domain = format!("gui/{}", self.uid);
+        let target = format!("{domain}/{}", self.app.app_id);
+        let loaded = self
+            .capture(&CommandSpec::new(
+                "launchctl",
+                ["print".to_owned(), target.clone()],
+            ))
+            .map(|output| output.success())
+            .unwrap_or(false);
+        if loaded && rewritten {
+            // launchd runs the definition it loaded, not the file on disk.
+            let _ = self.exec(&CommandSpec::new(
+                "launchctl",
+                ["bootout".to_owned(), target.clone()],
+            ));
+        }
+        if !loaded || rewritten {
+            let plist_path = self.paths.macos_plist_path(&self.app);
+            self.exec(&CommandSpec::new(
+                "launchctl",
+                [
+                    "bootstrap".to_owned(),
+                    domain,
+                    plist_path.display().to_string(),
+                ],
+            ))
+            .context("launchd did not load the Agent Harbor LaunchAgent")
+            .map_err(AutostartError::Other)?;
+        }
+        self.exec(&CommandSpec::new(
+            "launchctl",
+            ["kickstart".to_owned(), target],
+        ))
+        .context("launchd did not start the Agent Harbor LaunchAgent")
+        .map_err(AutostartError::Other)?;
+        Ok(())
     }
 
     fn disable_macos(&self, before: &AutostartStatus) -> Result<AutostartAction, AutostartError> {
@@ -2526,6 +2801,35 @@ pub fn parse_launchctl_print_run(
         result: signal.map(|signal| format!("signal: {signal}")),
         last_exit_status,
         failed,
+    })
+}
+
+/// Whether the Agent Harbor daemon is started through launchd (DMI-AREQ1
+/// decision D6): on macOS, outside the test harness (`NEXTEST`,
+/// `AH_TEST_HARNESS`), so no test process reaches the user's launchd domain.
+/// The rule every daemon start consults (`ah_server::launchd_start`, and the
+/// refusal of [`crate::server_lifecycle`]'s direct spawn).
+pub fn launchd_route_applies(macos: bool, under_test_harness: bool) -> bool {
+    macos && !under_test_harness
+}
+
+/// [`launchd_route_applies`] for this process.
+pub fn launchd_route_applies_here() -> bool {
+    launchd_route_applies(
+        cfg!(target_os = "macos"),
+        ah_domain_types::test_harness::under_test_harness(),
+    )
+}
+
+/// The `pid = <n>` line of `launchctl print gui/<uid>/<label>`: the process
+/// launchd runs for the job, absent when the job is loaded but not running.
+/// Like [`parse_launchctl_print_run`] this reads one well-known line of a
+/// human-readable output and ignores the rest; a nested block is never read,
+/// because only the first `pid` line is taken and the job's own comes first.
+pub fn parse_launchctl_print_pid(stdout: &str) -> Option<u32> {
+    stdout.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once(" = ")?;
+        (key.trim() == "pid").then(|| value.trim().parse::<u32>().ok()).flatten()
     })
 }
 

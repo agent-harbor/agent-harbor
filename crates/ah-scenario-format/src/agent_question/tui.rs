@@ -73,6 +73,10 @@ pub struct RecognizedQuestion {
     /// an operation run, so only the `permissions` category answers it
     /// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
     pub gate: bool,
+    /// Whether the agent shows a review step after this answer, which one more
+    /// Enter submits: ZCode's `Review answers` panel follows the answer to the
+    /// last question of its `AskUserQuestion` picker. [`drive`] adds that Enter.
+    pub review_step: bool,
 }
 
 impl RecognizedQuestion {
@@ -259,10 +263,15 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
                 prompt,
                 kind: RecognizedKind::Confirmation,
                 gate: true,
+                review_step: false,
             })
         }
         QuestionAgent::Grok => recognize_grok(&lines),
+        QuestionAgent::MinimaxCode => recognize_minimax_code(&lines),
         QuestionAgent::AntiGravity => recognize_approval_prompt(agent, &lines),
+        // ZCode's AskUserQuestion renders a boxed `Question i/n: <header>`
+        // picker with `(*)`/`( )` radio or `[x]`/`[ ]` checkbox rows.
+        QuestionAgent::Zcode => recognize_zcode(&lines),
     }
 }
 
@@ -343,7 +352,11 @@ pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Ke
                     return keys;
                 }
             }
-            drive_choice(options, *multi_select, question)
+            let mut keys = drive_choice(options, *multi_select, question);
+            if recognized.review_step {
+                keys.push(Keystroke::Enter);
+            }
+            keys
         }
         // A confirmation asked as a choice list (allow/reject), or a free-form
         // asked via a choice screen — resolve against the recognized options.
@@ -594,6 +607,7 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
             multi_select: false,
         },
         gate: false,
+        review_step: false,
     })
 }
 
@@ -666,6 +680,7 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                     multi_select,
                 },
                 gate: false,
+                review_step: false,
             });
         }
 
@@ -729,6 +744,7 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                 multi_select,
             },
             gate: false,
+            review_step: false,
         });
     }
 
@@ -794,6 +810,7 @@ fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
             multi_select,
         },
         gate: false,
+        review_step: false,
     })
 }
 
@@ -838,6 +855,7 @@ fn recognize_qwen(lines: &[String]) -> Option<RecognizedQuestion> {
             multi_select,
         },
         gate: false,
+        review_step: false,
     })
 }
 
@@ -909,7 +927,216 @@ fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
             multi_select: false,
         },
         gate: false,
+        review_step: false,
     })
+}
+
+/// ZCode `AskUserQuestion` (0.18.0, `packages/tui/src/app-question-panel.tsx`):
+///
+/// ```text
+///  ┌─Question 1/1: Colour──────────────────────────┐
+///  │ Which colour should the invented widget be?    │
+///  │ > (*) Teal - An invented first option          │
+///  │   ( ) Amber - An invented second option        │
+///  │   ( ) Other - Type a custom answer             │
+///  │ Enter answers, s skips, o edits Other, Esc declines │
+///  └────────────────────────────────────────────────┘
+/// ```
+///
+/// The focus cursor is `>`; a single-select row is `(*)`/`( )`, a multi-select
+/// row `[x]`/`[ ]` (Space toggles, Enter reviews); each row is
+/// `<label> - <description>`, and ZCode adds the `Other` row itself. The panel
+/// shares terminal rows with the sidebar on a wide screen, so only the text
+/// inside the box borders is read. Answering the last question (`n/n`) opens a
+/// `Review answers` panel that one more Enter submits ([`RecognizedQuestion::review_step`]);
+/// that panel, and the `Other:` text editor, are not questions.
+fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
+    let (title_row, current, total) = lines.iter().enumerate().rev().find_map(|(row, line)| {
+        let title = line.split_once("Question ")?.1;
+        let (position, _header) = title.split_once(':')?;
+        let (current, total) = position.split_once('/')?;
+        Some((
+            row,
+            current.trim().parse::<usize>().ok()?,
+            total.trim().parse::<usize>().ok()?,
+        ))
+    })?;
+    if current == 0 || current > total {
+        return None;
+    }
+    let mut prompt = None;
+    let mut options = Vec::new();
+    let mut multi_select = None;
+    let mut footer = false;
+    for (row, line) in lines.iter().enumerate().skip(title_row + 1) {
+        if line.trim_start().starts_with('\u{2514}') {
+            break;
+        }
+        // The text between the box's vertical borders.
+        let Some(inner) = line.split('\u{2502}').nth(1) else {
+            continue;
+        };
+        let inner = inner.trim();
+        if inner.is_empty() {
+            continue;
+        }
+        if inner.ends_with("Esc declines") {
+            footer = true;
+            break;
+        }
+        let (focused, rest) = match inner.strip_prefix('>') {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, inner),
+        };
+        let marker =
+            ["(*)", "( )", "[x]", "[ ]"].into_iter().find(|marker| rest.starts_with(marker));
+        match marker {
+            Some(marker) => {
+                let multi = marker.starts_with('[');
+                if *multi_select.get_or_insert(multi) != multi {
+                    return None;
+                }
+                let text = rest[marker.len()..].trim();
+                let label = text.split_once(" - ").map_or(text, |(label, _)| label).trim();
+                if label.is_empty() {
+                    return None;
+                }
+                options.push(RecognizedOption {
+                    row,
+                    label: label.to_string(),
+                    focused,
+                    selected: matches!(marker, "(*)" | "[x]"),
+                });
+            }
+            None if options.is_empty() && prompt.is_none() => prompt = Some(inner.to_string()),
+            None => return None,
+        }
+    }
+    if !footer || options.len() < 2 || options.iter().filter(|o| o.focused).count() != 1 {
+        return None;
+    }
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Zcode,
+        prompt: prompt.unwrap_or_default(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: multi_select.unwrap_or(false),
+        },
+        gate: false,
+        review_step: current == total,
+    })
+}
+
+/// MiniMax Code's `ask_user` card (0.7.6, captured first-hand under a PTY at
+/// 80x24 and 120x40; golden screens `minimax_code_{single,multi}_choice`):
+///
+/// ```text
+/// ╭─ Ask ──────────────────────── 1 of 1 ─╮
+/// │ Database                              │   header
+/// │ Which database should the service use?│   question
+/// │                                       │
+/// │ › 1  PostgreSQL                       │   focused (single choice)
+/// │   2  SQLite                           │
+/// │   4  Other…                           │   free-text option
+/// ├───────────────────────────────────────┤
+/// │ ↑↓ move · 1-4 select · Enter send · … │   `Space toggle` when multi
+/// ╰───────────────────────────────────────╯
+/// ```
+///
+/// A multi-choice step renders `→ ○ 1  Login` (focus arrow, checkbox) and its
+/// free-text row as `o  Other…`. Only the card is read: the welcome card's
+/// `› …` tips and the echoed prompt above it are not options. The prompt is the
+/// last text line above the first option (the header precedes it).
+fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
+    let top = lines.iter().rposition(|l| l.trim_start().starts_with("╭─ Ask"))?;
+    let mut options = Vec::new();
+    let mut text_above = Vec::new();
+    let mut multi_select = false;
+    let mut saw_hint = false;
+    for (row, line) in lines.iter().enumerate().skip(top + 1) {
+        // The card is indented two columns, which the shared `strip_border`
+        // (a border in the first column) leaves on; drop the side borders here.
+        let trimmed = line.trim();
+        let content = trimmed
+            .strip_prefix('│')
+            .map(|inner| inner.strip_suffix('│').unwrap_or(inner))
+            .unwrap_or(trimmed)
+            .trim();
+        if content.starts_with('╰') {
+            break;
+        }
+        if content.starts_with('├') {
+            continue;
+        }
+        if content.starts_with("↑↓") {
+            saw_hint = true;
+            multi_select = content.contains("Space toggle");
+            continue;
+        }
+        if let Some((focused, checked, label)) = parse_minimax_code_option(content) {
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: checked,
+            });
+        } else if options.is_empty() && !content.is_empty() {
+            text_above.push(content.to_string());
+        }
+    }
+    if options.len() < 2 || !saw_hint {
+        return None;
+    }
+    if !multi_select {
+        // A radio list: the focused row is the selection.
+        for option in &mut options {
+            option.selected = option.focused;
+        }
+    }
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::MinimaxCode,
+        prompt: text_above.last().cloned().unwrap_or_default(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select,
+        },
+        gate: false,
+        // Enter on MiniMax Code's card submits it: there is no review panel.
+        review_step: false,
+    })
+}
+
+/// Parse one option row of MiniMax Code's `Ask` card into (focused, checked,
+/// label): `› 1  PostgreSQL`, `  2  SQLite`, `→ ○ 1  Login`, `● 2  Search`,
+/// `o  Other…`. The key is a number (or `o` for the multi-choice free-text
+/// row) followed by at least two spaces.
+fn parse_minimax_code_option(content: &str) -> Option<(bool, bool, String)> {
+    let mut rest = content;
+    let mut focused = false;
+    for cursor in ['›', '→'] {
+        if let Some(r) = rest.strip_prefix(cursor) {
+            focused = true;
+            rest = r.trim_start();
+        }
+    }
+    let mut checked = false;
+    if let Some(r) = rest.strip_prefix('○') {
+        rest = r.trim_start();
+    } else if let Some(r) = rest.strip_prefix('●').or_else(|| rest.strip_prefix('◉')) {
+        checked = true;
+        rest = r.trim_start();
+    }
+    let key_end = rest.find("  ")?;
+    let key = &rest[..key_end];
+    let is_key = (!key.is_empty() && key.chars().all(|c| c.is_ascii_digit())) || key == "o";
+    if !is_key {
+        return None;
+    }
+    let label = rest[key_end..].trim();
+    if label.is_empty() {
+        return None;
+    }
+    Some((focused, checked, label.to_string()))
 }
 
 /// Parse a grok picker option row `<key> (<radio>) <label>`, e.g.
@@ -966,6 +1193,7 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
                 prompt,
                 kind: RecognizedKind::Confirmation,
                 gate: true,
+                review_step: false,
             });
         }
     }
@@ -984,6 +1212,7 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
                 prompt,
                 kind: RecognizedKind::Confirmation,
                 gate: true,
+                review_step: false,
             });
         }
     }
@@ -1000,6 +1229,7 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
             prompt: trimmed.to_string(),
             kind: RecognizedKind::Confirmation,
             gate: true,
+            review_step: false,
         })
     } else if trimmed.ends_with(':') {
         Some(RecognizedQuestion {
@@ -1007,6 +1237,7 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
             prompt: trimmed.to_string(),
             kind: RecognizedKind::FreeForm,
             gate: true,
+            review_step: false,
         })
     } else {
         None
@@ -1289,6 +1520,7 @@ fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
             multi_select: false,
         },
         gate: true,
+        review_step: false,
     })
 }
 
@@ -1390,6 +1622,7 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
             multi_select: false,
         },
         gate: true,
+        review_step: false,
     })
 }
 
@@ -1836,6 +2069,7 @@ fn recognize_claude_permission_prompt(lines: &[String], cols: usize) -> Option<R
             multi_select: false,
         },
         gate: true,
+        review_step: false,
     })
 }
 

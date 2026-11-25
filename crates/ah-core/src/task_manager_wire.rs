@@ -1766,6 +1766,26 @@ fn set_owner_only_socket_dir_permissions(base_dir: &std::path::Path) -> std::io:
 pub const TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV: &str =
     "AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE";
 
+/// Set to `1` beside [`TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV`] when
+/// `ah agent start`, choosing the route, could observe the state of that
+/// daemon: its instance or spawn lock file existed, or a live process held its
+/// PID file.
+///
+/// The wrapper reads its own view of that state while it waits for the socket,
+/// and a view with no lock file visible is ambiguous: a sandbox may hide the
+/// daemon's state directory from the wrapper, or no daemon was ever started
+/// there. When the launch saw the state, the wrapper's view is the hidden one,
+/// so it keeps waiting as for a daemon being started. Otherwise nothing has
+/// ever run or started a daemon there, and the wrapper treats the view as no
+/// daemon running or being started: it fails promptly, naming the daemon,
+/// rather than wait out its whole budget (`specs/ACP.md` § "Which daemon a
+/// recorded launch reports to").
+///
+/// Listed in [`crate::agent_paths::ACP_AGENT_FORBIDDEN_ENV_KEYS`], like the
+/// PID file.
+pub const TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV: &str =
+    "AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED";
+
 /// The PID file of the daemon a recorded ACP launch reports to, handed to the
 /// Harbor ACP wrapper (`ah tui acp-client`) on the daemon-client event route.
 /// See [`AcpClientDaemon`].

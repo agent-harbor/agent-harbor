@@ -124,7 +124,10 @@ fn observed_assistant_text(ctx: &TestContext) -> String {
 fn test_agent_capabilities_minimax_code() {
     let agent = AgentType::MinimaxCode;
     let caps = agent.capabilities();
-    assert!(!caps.requires_auth, "the custom provider needs no MiniMax account");
+    assert!(
+        !caps.requires_auth,
+        "the custom provider needs no MiniMax account"
+    );
     assert_eq!(
         caps.preferred_api_style,
         acp_client_runs_scenario::config_gen::ApiStyle::Anthropic
@@ -133,7 +136,10 @@ fn test_agent_capabilities_minimax_code() {
     assert_eq!(agent.acp_args(), vec!["acp"]);
     assert_eq!(agent.proxy_agent_type(), "minimax-code");
     assert!(agent.supports_acp());
-    assert!(!agent.supports_native_tui(), "the native TUI path is M9/M12");
+    assert!(
+        !agent.supports_native_tui(),
+        "the native TUI path is M9/M12"
+    );
     assert_eq!(
         AgentType::from(ah_domain_types::AgentSoftware::MinimaxCode),
         agent
