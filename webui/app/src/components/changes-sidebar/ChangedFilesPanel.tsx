@@ -35,7 +35,7 @@ import {
   type ModifiedFile,
 } from '@agent-harbor/webui-shared/components/task-details/file-types';
 import { SelectionComment, diffLineOf, type SelectedRange } from './SelectionComment';
-import { scrollBehavior } from '@agent-harbor/webui-shared/lib/motion';
+import { scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
 
 export interface DiffRange {
   path: string;
@@ -109,7 +109,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
   });
 
   function scrollTo(path: string): void {
-    refs[path]?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
+    scrollIntoView(refs[path], { block: 'start' });
   }
 
   const describe = (range: Range): DiffRange | null => {

@@ -16,7 +16,7 @@ import {
 import type { DraftTask, Session } from '../lib/api';
 import { getLiveStore, type LiveStore } from '~/state/live-store';
 import type { FocusState } from '@agent-harbor/webui-shared/state/types/index';
-import { scrollBehavior } from '@agent-harbor/webui-shared/lib/motion';
+import { scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
 
 const DEFAULT_FOCUS_STATE: FocusState = {
   focusedElement: 'none',
@@ -200,8 +200,7 @@ export const FocusProvider: Component<{ children: JSX.Element }> = props => {
           cardElement = sessionCards[sessionIndex] || null;
         }
 
-        cardElement?.scrollIntoView({
-          behavior: scrollBehavior(),
+        scrollIntoView(cardElement, {
           block: 'nearest',
           inline: 'nearest',
         });
