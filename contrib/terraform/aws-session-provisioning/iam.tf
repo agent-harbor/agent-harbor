@@ -49,7 +49,7 @@ resource "aws_iam_policy" "deny_create" {
   tags        = local.module_tags
 }
 
-# --- Credential source vault-static-key: the AssumeRole-only user ----------
+# --- Credential source vault-static-key: the key's IAM user ---------------
 
 resource "aws_iam_policy" "user_boundary" {
   count       = local.create_user ? 1 : 0

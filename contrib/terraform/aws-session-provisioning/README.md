@@ -12,19 +12,19 @@ some other way, and `ah cloud aws doctor` checks the account either way.
 
 ## What it creates
 
-| Part                                          | Resources                                                                                                                                        | Contract             |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------- |
-| Provisioner (the role `ah` assumes)           | `aws_iam_role.provisioner`, its inline policy `sessions`                                                                                         | AWC-AREQ3, AWC-AREQ4 |
-| Permission boundary                           | `aws_iam_policy.boundary` (or `boundary.arn`)                                                                                                    | AWC-AREQ3, L5        |
-| AssumeRole-only IAM user (`vault-static-key`) | `aws_iam_user.provisioner`, its policy and boundary. **No access key**                                                                           | AWC-AREQ2, AWC-AREQ9 |
-| Roles Anywhere (`roles-anywhere`)             | `aws_rolesanywhere_trust_anchor`, `aws_rolesanywhere_profile`                                                                                    | AWC-AREQ2            |
-| Guest instance profile (optional)             | `aws_iam_role.guest`, its boundary, `aws_iam_instance_profile.guest`                                                                             | AWC-AREQ3            |
-| Reaper                                        | `aws_lambda_function.reaper` (code: `reaper/ah_reaper`), `aws_iam_role.reaper`, `aws_cloudwatch_event_rule.reaper` (schedule), log group, alarms | AWC-AREQ5 L3         |
-| Budget guard                                  | `aws_budgets_budget.sessions` (alert), `aws_budgets_budget_action.deny_create`, `aws_iam_policy.deny_create`, `aws_iam_role.budget_action`       | AWC-AREQ5 L4         |
-| Alarms                                        | `aws_sns_topic.alarms` (and email subscriptions), reaper failures, deletions, not running, vCPU usage                                            | AWC-AREQ5 L3, L5     |
-| Network                                       | nothing (`default-vpc`, `given`), or a VPC with public subnets (`managed`)                                                                       | `network.mode`       |
+| Part                                    | Resources                                                                                                                                        | Contract             |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------- |
+| Provisioner (the role `ah` assumes)     | `aws_iam_role.provisioner`, its inline policy `sessions`                                                                                         | AWC-AREQ3, AWC-AREQ4 |
+| Permission boundary                     | `aws_iam_policy.boundary` (or `boundary.arn`)                                                                                                    | AWC-AREQ3, L5        |
+| The key's IAM user (`vault-static-key`) | `aws_iam_user.provisioner`, its policy and boundary. **No access key**                                                                           | AWC-AREQ2, AWC-AREQ9 |
+| Roles Anywhere (`roles-anywhere`)       | `aws_rolesanywhere_trust_anchor`, `aws_rolesanywhere_profile`                                                                                    | AWC-AREQ2            |
+| Guest instance profile (optional)       | `aws_iam_role.guest`, its boundary, `aws_iam_instance_profile.guest`                                                                             | AWC-AREQ3            |
+| Reaper                                  | `aws_lambda_function.reaper` (code: `reaper/ah_reaper`), `aws_iam_role.reaper`, `aws_cloudwatch_event_rule.reaper` (schedule), log group, alarms | AWC-AREQ5 L3         |
+| Budget guard                            | `aws_budgets_budget.sessions` (alert), `aws_budgets_budget_action.deny_create`, `aws_iam_policy.deny_create`, `aws_iam_role.budget_action`       | AWC-AREQ5 L4         |
+| Alarms                                  | `aws_sns_topic.alarms` (and email subscriptions), reaper failures, deletions, not running, vCPU and instance counts                              | AWC-AREQ5 L3, L5     |
+| Network                                 | nothing (`default-vpc`, `given`), or a VPC with public subnets (`managed`)                                                                       | `network.mode`       |
 
-The default configuration creates 26 resources. `tests/test_module_plans.py`
+The default configuration creates 27 resources. `tests/test_module_plans.py`
 checks the plan against this list.
 
 ## Applying it with Terraform
@@ -98,7 +98,9 @@ Finally, point `ah` at the outputs (`ah_config`) and run `ah cloud aws doctor`.
 | `doctor_max_age_days`                                                          | `doctor.max_age`                | 7                                           |
 
 There are also operational variables: `name_prefix`, `iam_path`,
-`resource_tags`, `guest`, `alarm_emails`, `budget.alert_percent` (80),
+`resource_tags`, `guest`, `alarm_emails`,
+`credential.allow_key_self_rotation` (`true`; set `false` for a team that
+rotates the key by hand), `budget.alert_percent` (80),
 `budget.action_percent` (100), `budget.scope`, `reaper.dry_run`,
 `reaper.log_retention_days` and `reaper.max_wait_seconds`. None of them is a
 secret, and no secret can be passed in (AWC-AREQ9).
@@ -112,25 +114,23 @@ the bound of AWC-AREQ5 beyond each deadline.
 
 ## How each requirement is met
 
-| Requirement                                             | Module part                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| AWC-AREQ1 (contract, not implementation)                | Every name and ARN is derived from `name_prefix`/`iam_path` and output. `ah` reads `ah_config` and depends on nothing else                                                                                                                                                                                                                                                                                                                                            |
-| AWC-AREQ2 (no login; secret only in the vault)          | The provisioner's trust policy, one statement per source in `credential.sources`. The user whose policy and boundary allow only `sts:AssumeRole` and `sts:TagSession` on the provisioner (plus its own access keys with `credential.allow_key_self_rotation`, off by default; pending manager decision). Roles Anywhere anchor and profile. Sessions of at most 3600 s. The key or certificate is minted by `scripts/mint-credential.sh` and never becomes a resource |
-| AWC-AREQ3 (roles by capability, boundary)               | `policies.tf`: the provisioner, reaper, budget-action and guest policies, and the provisioner's boundary, which also caps any policy attached later                                                                                                                                                                                                                                                                                                                   |
-| AWC-AREQ4 (tags at creation, enforced)                  | Every create requires `managed=true`, `run`, `session`, `owner` and a deadline of the fixed form in `aws:RequestTag`. `CreateTags` is allowed only with `ec2:CreateAction`. Changes need `aws:ResourceTag/<prefix>managed=true`. The contract's tags cannot be set, changed or removed after creation                                                                                                                                                                 |
-| AWC-AREQ5 L3 (reaper)                                   | `reaper.tf` and `reaper/ah_reaper`: a Lambda every `reaper.period` deletes expired managed instances, addresses, images, snapshots, volumes, interfaces, security groups and key pairs in every allowed region, in dependency order. It logs a JSON report naming the layer and publishes metrics that alarm                                                                                                                                                          |
-| AWC-AREQ5 L4 (budget guard)                             | `budget.tf`: monthly budget, alert at 80 %, and at 100 % an automatic action attaching `deny-create` (all creates and starts denied, teardown still allowed)                                                                                                                                                                                                                                                                                                          |
-| AWC-AREQ5 L5 (limits)                                   | The boundary's region, instance-type, volume-size and image-owner caps. The reaper caps every deadline at creation plus `limits.max_deadline`. The vCPU usage alarm. The deadline cap and the counts depart from L5's wording and are pending a manager decision (below)                                                                                                                                                                                              |
-| AWC-AREQ8 (reference module, minting outside Terraform) | This directory, and `scripts/mint-credential.sh`                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| AWC-AREQ9 (no secret in state)                          | No credential resource, variable or output. `tests/test_module_plans.py` scans the plan JSON                                                                                                                                                                                                                                                                                                                                                                          |
-| AWC-AREQ10 (local first)                                | `tests/run.sh`: everything above is checked against local stand-ins, with no network but loopback                                                                                                                                                                                                                                                                                                                                                                     |
+| Requirement                                             | Module part                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| AWC-AREQ1 (contract, not implementation)                | Every name and ARN is derived from `name_prefix`/`iam_path` and output. `ah` reads `ah_config` and depends on nothing else                                                                                                                                                                                                                                                                                                                                                                                                             |
+| AWC-AREQ2 (no login; secret only in the vault)          | The provisioner's trust policy, one statement per source in `credential.sources`. The user whose policy and boundary allow `sts:AssumeRole` on the provisioner and, with `credential.allow_key_self_rotation` (on by default), `iam:CreateAccessKey`, `iam:DeleteAccessKey`, `iam:ListAccessKeys` and `iam:UpdateAccessKey` on itself only, so that `ah` rotates the key. Roles Anywhere anchor and profile. Sessions of at most 3600 s. The key or certificate is minted by `scripts/mint-credential.sh` and never becomes a resource |
+| AWC-AREQ3 (roles by capability, boundary)               | `policies.tf`: the provisioner, reaper, budget-action and guest policies, and the provisioner's boundary, which also caps any policy attached later. The provisioner has nothing in IAM except, with a guest profile, `iam:PassRole` of the guest role to `ec2.amazonaws.com` (in its policy and its boundary)                                                                                                                                                                                                                         |
+| AWC-AREQ4 (tags at creation, enforced)                  | Every create requires `managed=true`, `run`, `session`, `owner` and a deadline of the fixed form in `aws:RequestTag`. `CreateTags` is allowed only with `ec2:CreateAction`. Changes need `aws:ResourceTag/<prefix>managed=true`. The contract's tags cannot be set, changed or removed after creation                                                                                                                                                                                                                                  |
+| AWC-AREQ5 L3 (reaper)                                   | `reaper.tf` and `reaper/ah_reaper`: a Lambda every `reaper.period` deletes expired managed instances, addresses, images, snapshots, volumes, interfaces, security groups and key pairs in every allowed region, in dependency order. It logs a JSON report naming the layer and publishes metrics that alarm                                                                                                                                                                                                                           |
+| AWC-AREQ5 L4 (budget guard)                             | `budget.tf`: monthly budget, alert at 80 %, and at 100 % an automatic action attaching `deny-create` (all creates and starts denied, teardown still allowed)                                                                                                                                                                                                                                                                                                                                                                           |
+| AWC-AREQ5 L5 (limits)                                   | The boundary's region, instance-type, volume-size and image-owner caps. The longest deadline: enforced by `ah` and by the reaper, which caps every deadline at creation plus `limits.max_deadline`. The counts: enforced by `ah` and the doctor, and watched by the vCPU and instance-count alarms (below)                                                                                                                                                                                                                             |
+| AWC-AREQ8 (reference module, minting outside Terraform) | This directory, and `scripts/mint-credential.sh`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| AWC-AREQ9 (no secret in state)                          | No credential resource, variable or output. `tests/test_module_plans.py` scans the plan JSON                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| AWC-AREQ10 (local first)                                | `tests/run.sh`: everything above is checked against local stand-ins, with no network but loopback                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 ## What IAM cannot express, and where it is enforced instead
 
-These two, and the key's own permissions, the vault push interface and
-`iam:PassRole` of the guest role, are listed under "Pending manager
-decision" in the contract (link below): they are what the module does
-today, not settled parts of the contract.
+The contract's L5 (as amended, confirmed by the manager 2026-11-25) places
+these two limits where they can be enforced:
 
 - **The longest deadline.** IAM compares a condition key only with literal
   values, so no policy can deny "a deadline later than now plus
@@ -143,14 +143,17 @@ today, not settled parts of the contract.
   not move.
   `ah` refuses a longer deadline before it calls AWS (AWP2).
 - **The number of instances and vCPUs.** Service quotas cannot be set below
-  AWS's defaults. The module alarms when running on-demand vCPUs exceed
-  `limits.vcpus`, and the instance-type allowlist bounds each instance.
-  Nothing in the account watches `limits.instances`. `ah` enforces the
-  counts, and the doctor reports the account's quotas.
+  AWS's defaults. `ah` enforces `limits.instances` and `limits.vcpus`, and
+  the doctor reports the account's quotas. In the account, two alarms watch
+  the home region: one when running on-demand vCPUs (EC2's `AWS/Usage`
+  metric) exceed `limits.vcpus`, one when running instances (a CloudWatch
+  Metrics Insights count of `StatusCheckFailed`, which EC2 reports for every
+  running instance each minute) exceed `limits.instances`. Both alarms count
+  the home region only, and the instance count includes instances `ah` does
+  not manage. The instance-type allowlist bounds each instance's vCPUs.
 
 The [contract's "Reference module decisions"](../../../specs/Cloud-VM-AWS-Account-Contract.md#reference-module-decisions)
-section records these and the module's other choices, and which of them
-await the manager.
+section records these and the module's other choices.
 
 ## Adapting it, or writing your own
 

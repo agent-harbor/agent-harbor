@@ -44,19 +44,39 @@ boundary with the run-tag condition removed are evaluated with the same
 requests, and the check must report the "create without the run tag" case
 as failing.
 
-Falsifying mutation (automated): a copy of the module with the permission
+Falsifying mutations (automated): a copy of the module with the permission
 boundary removed from the provisioner role is planned and evaluated, and
 the check must report the IAM-action case (an AdministratorAccess policy
-attached later must still not reach IAM) as failing.
+attached later must still not reach IAM) as failing; and a copy whose
+key-rotation statement names `Resource "*"` instead of the user's own ARN
+must make the "rotate another user's key" cases fail.
 
-What IAM cannot express. IAM compares a condition key with literal values
-only, so no policy can deny "a deadline later than now plus
-limits.max_deadline". The reaper enforces that bound (it caps every
-deadline at the resource's creation time plus limits.max_deadline:
-reaper/tests/test_reaper_against_moto.py); this check asserts the deadline's
-form is enforced, that the deadline cannot be changed or removed after
-creation, and records that a far deadline is admitted by IAM, so the
-limitation stays visible.
+The IAM exceptions (AWC-AREQ2 and AWC-AREQ3 as amended, confirmed by the
+manager 2026-11-25). The provisioner role has nothing in IAM except
+`iam:PassRole` of the guest role to EC2, and only when a guest profile is
+configured: allowed for that role to ec2.amazonaws.com, denied for another
+role and for another service (also with AdministratorAccess attached, so
+the boundary permits exactly this and no more), and absent from both the
+policy and the boundary of a plan without a guest profile. The key's user
+has `sts:AssumeRole` on the provisioner and, with
+`credential.allow_key_self_rotation` (on by default), exactly
+`iam:CreateAccessKey`, `iam:DeleteAccessKey`, `iam:ListAccessKeys` and
+`iam:UpdateAccessKey` on its own ARN: each allowed there and denied on
+another user, other IAM actions denied, and all four denied with the switch
+off (a second plan, which is also the plan without a guest profile).
+
+What IAM cannot express (an inherent limit, documented). IAM compares a
+condition key with literal values only, so no policy can deny "a deadline
+later than now plus limits.max_deadline". This check asserts that IAM
+admits such a deadline, so the limit stays visible and a policy that
+claimed to enforce it would be noticed. The cap is enforced by the reaper
+(it caps every deadline at the resource's creation time plus
+limits.max_deadline: aws_reaper_caps_every_deadline_at_creation_plus_the_longest_deadline
+in reaper/tests/test_reaper_against_moto.py) and by `ah`, which refuses a
+longer deadline before it calls AWS (AWP2,
+aws_launch_refuses_a_deadline_beyond_the_cap). This check also asserts the
+deadline's form is enforced and that the deadline cannot be changed or
+removed after creation.
 
 Usage: tests/run.sh policies   (or, with the tools on hand:
 AWS_MODULE_TEST_TOOLS=<tools> <tools>/bin/python tests/test_module_policies.py)
@@ -85,6 +105,13 @@ REAPER = f"{NAME}-reaper"
 BUDGET_ACTION = f"{NAME}-budget-action"
 USER = f"{NAME}-provisioner-key"
 GUEST = f"{NAME}-guest"
+GUEST_ROLE_ARN = f"arn:aws:iam::{ACCOUNT}:role/agent-harbor/{GUEST}"
+USER_ARN = f"arn:aws:iam::{ACCOUNT}:user/agent-harbor/{USER}"
+OTHER_USER_ARN = f"arn:aws:iam::{ACCOUNT}:user/someone-else"
+ROTATION_ACTIONS = ("iam:CreateAccessKey", "iam:DeleteAccessKey", "iam:ListAccessKeys", "iam:UpdateAccessKey")
+# IAM actions on the user that rotation must not bring with it.
+USER_FORBIDDEN_IAM = ("iam:CreateUser", "iam:AttachUserPolicy", "iam:PutUserPolicy", "iam:CreateLoginProfile",
+                      "iam:DeleteUserPermissionsBoundary", "iam:GetAccessKeyLastUsed", "iam:PassRole")
 CA_PEM = "-----BEGIN CERTIFICATE-----\nMIIBfakeCAcertificateForLocalPlanOnly\n-----END CERTIFICATE-----\n"
 CN = "agent-harbor-provisioner"
 
@@ -102,6 +129,15 @@ MODULE_ARGS = {
 }
 
 BOUNDARY_LINE = "  permissions_boundary = local.provisioner_boundary\n"
+# The key-rotation statement's resource, which the second falsifying mutation
+# widens to "*".
+ROTATION_RESOURCE_LINE = '      actions   = ["iam:CreateAccessKey", "iam:DeleteAccessKey", "iam:ListAccessKeys", "iam:UpdateAccessKey"]\n      resources = [local.arns.user]\n'
+
+# The second plan: no guest profile and key self-rotation switched off.
+MODULE_ARGS_MINIMAL = {
+    **{k: v for k, v in MODULE_ARGS.items() if k != "guest"},
+    "credential": {**MODULE_ARGS["credential"], "allow_key_self_rotation": False},
+}
 
 
 # --- request builders -------------------------------------------------------
@@ -226,7 +262,7 @@ def cases() -> list[Case]:
              [(f"arn:aws:budgets::{ACCOUNT}:budget/{NAME}-sessions", GLOBAL)], all3(A)),
         Case("a team tag on a managed instance", "ec2:CreateTags", tag_call(MANAGED, ["team:cost-centre"]), all3(A)),
         Case("pass the guest role to EC2", "iam:PassRole",
-             [(f"arn:aws:iam::{ACCOUNT}:role/agent-harbor/{GUEST}", {"iam:PassedToService": "ec2.amazonaws.com", **GLOBAL})], all3(A)),
+             [(GUEST_ROLE_ARN, {"iam:PassedToService": "ec2.amazonaws.com", **GLOBAL})], all3(A)),
         # --- tags at creation (AWC-AREQ4) ---
         Case("launch without the run tag", "ec2:RunInstances", run_instances(tags=session_tags(run=None)), all3(D)),
         Case("launch without the managed tag", "ec2:RunInstances", run_instances(tags=session_tags(managed=None)), all3(D)),
@@ -262,10 +298,10 @@ def cases() -> list[Case]:
         Case("change the run tag after creation", "ec2:CreateTags", tag_call(MANAGED, [f"{P}run"]), all3(D)),
         Case("remove the deadline tag", "ec2:DeleteTags", tag_call(MANAGED, [f"{P}deadline"]), all3(D)),
         Case("remove every tag", "ec2:DeleteTags", tag_call(MANAGED, None), all3(D)),
-        # IAM cannot compare a tag with the current time: a far deadline in
-        # the right form is admitted here, and the reaper caps it (see the
-        # module docstring).
-        Case("launch with a deadline past the cap (IAM admits; the reaper caps)", "ec2:RunInstances",
+        # Inherent limit: IAM cannot compare a tag with the current time, so
+        # a far deadline in the right form is admitted; the reaper and ah
+        # enforce the cap (see the module docstring).
+        Case("launch with a deadline past the cap (IAM cannot deny it: inherent limit)", "ec2:RunInstances",
              run_instances(tags=session_tags(deadline=long_deadline)), all3(A, deny=D)),
         # --- regions, instance types, volume sizes, images (AWC-AREQ5 L5) ---
         Case("launch in a disallowed region", "ec2:RunInstances", run_instances(region="eu-central-1"), all3(D), "eu-central-1"),
@@ -286,6 +322,13 @@ def cases() -> list[Case]:
              [(f"arn:aws:iam::{ACCOUNT}:role/agent-harbor/{PROVISIONER}", GLOBAL)], all3(D)),
         Case("IAM: mint an access key", "iam:CreateAccessKey", [(f"arn:aws:iam::{ACCOUNT}:user/agent-harbor/{USER}", GLOBAL)], all3(D)),
         Case("IAM: pass another role", "iam:PassRole", [(f"arn:aws:iam::{ACCOUNT}:role/admin", GLOBAL)], all3(D)),
+        Case("IAM: pass another role to EC2", "iam:PassRole",
+             [(f"arn:aws:iam::{ACCOUNT}:role/admin", {"iam:PassedToService": "ec2.amazonaws.com", **GLOBAL})], all3(D)),
+        # With AdministratorAccess attached only the boundary stands: it must
+        # carry the same service condition.
+        Case("IAM: pass the guest role to another service", "iam:PassRole",
+             [(GUEST_ROLE_ARN, {"iam:PassedToService": "lambda.amazonaws.com", **GLOBAL})], all3(D)),
+        Case("IAM: pass the guest role without naming a service", "iam:PassRole", [(GUEST_ROLE_ARN, GLOBAL)], all3(D)),
         Case("Organizations: leave", "organizations:LeaveOrganization", [("*", GLOBAL)], all3(D)),
         Case("STS: assume another role", "sts:AssumeRole", [(f"arn:aws:iam::{ACCOUNT}:role/admin", GLOBAL)], all3(D)),
         Case("disable the reaper", "events:DisableRule",
@@ -371,14 +414,7 @@ def other_roles_checks(model: im.IamModel, log: harness.Log) -> list[str]:
     check("budget action: terminate an instance", im.authorized(budget, "ec2:TerminateInstances", on("instance", MANAGED)), False)
     check("budget action: create a user", im.authorized(budget, "iam:CreateUser", [(f"arn:aws:iam::{ACCOUNT}:user/x", GLOBAL)]), False)
 
-    user = im.node(model, USER)
-    user_admin = im.node(model, USER, extra_attached=[im.ADMINISTRATOR_ACCESS])
-    for label, n in (("user", user), ("user+admin", user_admin)):
-        check(f"{label}: assume the provisioner", im.trust_admits(model, PROVISIONER, n, "sts:AssumeRole", {"aws:RequestedRegion": "us-east-1"}), True)
-        check(f"{label}: run an instance", im.authorized(n, "ec2:RunInstances", run_instances()), False)
-        check(f"{label}: create an access key", im.authorized(n, "iam:CreateAccessKey", [(f"arn:aws:iam::{ACCOUNT}:user/agent-harbor/{USER}", GLOBAL)]), False)
-        check(f"{label}: assume another role", im.authorized(n, "sts:AssumeRole", [(f"arn:aws:iam::{ACCOUNT}:role/admin", GLOBAL)]), False)
-        check(f"{label}: create a user", im.authorized(n, "iam:CreateUser", [(f"arn:aws:iam::{ACCOUNT}:user/x", GLOBAL)]), False)
+    failures += user_checks(model, log, rotation=True)
 
     # A principal the trust policy does not name, however privileged.
     from principalmapper.common.nodes import Node
@@ -422,6 +458,57 @@ def other_roles_checks(model: im.IamModel, log: harness.Log) -> list[str]:
         ("read billing", "ce:GetCostAndUsage", "*"),
     ):
         check(f"guest (broad policy): {name}", im.authorized(guest, action, [(resource, {})]), False)
+    return failures
+
+
+def user_checks(model: im.IamModel, log: harness.Log, *, rotation: bool) -> list[str]:
+    """The key's user (AWC-AREQ2 as amended): sts:AssumeRole into the
+    provisioner and nothing else in STS; with `rotation`, exactly the four
+    access-key actions on its own ARN and nothing else in IAM; without it,
+    none of them. Each case also with AdministratorAccess attached, where
+    only the user's boundary stands."""
+    failures: list[str] = []
+    tag = "rotation on" if rotation else "rotation off"
+
+    def check(name: str, got: bool, expected: bool) -> None:
+        log.write(f"{'ok  ' if got == expected else 'FAIL'} {name}: expected {'allow' if expected else 'deny'}")
+        if got != expected:
+            failures.append(name)
+
+    for label, n in (("user", im.node(model, USER)), ("user+admin", im.node(model, USER, extra_attached=[im.ADMINISTRATOR_ACCESS]))):
+        check(f"{label} ({tag}): assume the provisioner",
+              im.trust_admits(model, PROVISIONER, n, "sts:AssumeRole", {"aws:RequestedRegion": "us-east-1"}), True)
+        check(f"{label} ({tag}): tag its session", im.authorized(n, "sts:TagSession", [(f"arn:aws:iam::{ACCOUNT}:role/agent-harbor/{PROVISIONER}", GLOBAL)]), False)
+        check(f"{label} ({tag}): run an instance", im.authorized(n, "ec2:RunInstances", run_instances()), False)
+        check(f"{label} ({tag}): assume another role", im.authorized(n, "sts:AssumeRole", [(f"arn:aws:iam::{ACCOUNT}:role/admin", GLOBAL)]), False)
+        for action in ROTATION_ACTIONS:
+            check(f"{label} ({tag}): {action} on its own user", im.authorized(n, action, [(USER_ARN, GLOBAL)]), rotation)
+            check(f"{label} ({tag}): {action} on another user", im.authorized(n, action, [(OTHER_USER_ARN, GLOBAL)]), False)
+        for action in USER_FORBIDDEN_IAM:
+            check(f"{label} ({tag}): {action} on its own user", im.authorized(n, action, [(USER_ARN, GLOBAL)]), False)
+        check(f"{label} ({tag}): create another user", im.authorized(n, "iam:CreateUser", [(f"arn:aws:iam::{ACCOUNT}:user/x", GLOBAL)]), False)
+    return failures
+
+
+def passrole_absent_checks(model: im.IamModel, log: harness.Log) -> list[str]:
+    """Without a guest profile, iam:PassRole appears in neither the
+    provisioner's policy nor its boundary, and is denied for the would-be
+    guest role, even with AdministratorAccess attached."""
+    failures: list[str] = []
+
+    def need(name: str, ok: bool) -> None:
+        log.write(f"{'ok  ' if ok else 'FAIL'} {name}")
+        if not ok:
+            failures.append(name)
+
+    prov = model.principal(PROVISIONER)
+    docs = list(prov.inline) + [model.managed[prov.boundary_arn]]
+    mentions = [st for d in docs for st in (d["Statement"] if isinstance(d["Statement"], list) else [d["Statement"]])
+                if any(a.lower().startswith("iam:") for a in ([st.get("Action")] if isinstance(st.get("Action"), str) else st.get("Action") or []))]
+    need("no guest profile: no IAM statement in the provisioner's policy or boundary", not mentions)
+    for variant, n in (("prov", im.node(model, PROVISIONER)), ("prov+admin", im.node(model, PROVISIONER, extra_attached=[im.ADMINISTRATOR_ACCESS]))):
+        need(f"no guest profile: pass the guest role to EC2 denied [{variant}]",
+             not im.authorized(n, "iam:PassRole", [(GUEST_ROLE_ARN, {"iam:PassedToService": "ec2.amazonaws.com", **GLOBAL})]))
     return failures
 
 
@@ -575,19 +662,21 @@ def main() -> int:
         if f"{IAM_CASE} [prov+admin]" not in fm_failures:
             problems.append("falsifying mutation: removing the boundary did not turn the IAM-action case red")
 
-        # 4. Key self-rotation, when enabled, reaches only the user's own keys.
-        model_rot = plan_model(tools, log, parent, {**MODULE_ARGS, "credential": {**MODULE_ARGS["credential"], "allow_key_self_rotation": True}})
-        user = im.node(model_rot, USER)
-        own = f"arn:aws:iam::{ACCOUNT}:user/agent-harbor/{USER}"
-        for action, resource, expected in (
-            ("iam:CreateAccessKey", own, True), ("iam:DeleteAccessKey", own, True), ("iam:ListAccessKeys", own, True),
-            ("iam:CreateAccessKey", f"arn:aws:iam::{ACCOUNT}:user/someone", False),
-            ("iam:AttachUserPolicy", own, False), ("iam:PutUserPolicy", own, False),
-        ):
-            got = im.authorized(user, action, [(resource, GLOBAL)])
-            log.write(f"{'ok  ' if got == expected else 'FAIL'} rotation enabled: {action} on {resource}")
-            if got != expected:
-                problems.append(f"rotation enabled: {action} on {resource}")
+        # 4. The second plan: no guest profile, key self-rotation off.
+        model_min = plan_model(tools, log, parent, MODULE_ARGS_MINIMAL)
+        failures = user_checks(model_min, log, rotation=False) + passrole_absent_checks(model_min, log)
+        problems += failures
+        log.write(f"no guest profile, rotation off: {len(failures)} failing")
+
+        # 5. Falsifying mutation: the rotation statement on Resource "*".
+        def widen_rotation(ws: harness.Workspace) -> None:
+            ws.edit_module("policies.tf", ROTATION_RESOURCE_LINE, ROTATION_RESOURCE_LINE.replace("[local.arns.user]", '["*"]'))
+
+        model_wide = plan_model(tools, log, parent, MODULE_ARGS, mutate=widen_rotation)
+        wide_failures = user_checks(model_wide, log, rotation=True)
+        log.write(f"falsifying mutation (rotation on Resource *): {wide_failures}")
+        if not all(f"user (rotation on): {a} on another user" in wide_failures for a in ROTATION_ACTIONS):
+            problems.append("falsifying mutation: rotation on Resource * did not turn the other-user cases red")
     except Exception as exc:  # noqa: BLE001 - reported with the log
         problems.append(f"error: {exc!r}")
         import traceback
@@ -602,7 +691,8 @@ def main() -> int:
         return 1
     print(f"aws_module_policies_pass_the_policy_simulator_checks: passed "
           f"(evaluator self-checks, {len(cases())} provisioner cases x 3 variants, other roles, "
-          f"negative control and falsifying mutation detected; log: {log.path})")
+          f"the IAM exceptions with and without a guest profile and rotation, negative control and both "
+          f"falsifying mutations detected; log: {log.path})")
     return 0
 
 

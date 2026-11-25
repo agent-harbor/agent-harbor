@@ -16,8 +16,11 @@ and checks the payload `ah` received.
 Mocks (allowed_mocks): `aws` and `ah` are stand-ins. The recipe must never
 run against a real account in a test (it creates a real credential, and no
 account exists before AWC-AREQ10's checks pass), and `ah credentials push
---kind aws-provisioner` is AWP1's (not built yet); the stand-in for `ah`
-accepts the interface this script documents. `aws` emulates the IAM and ACM
+--kind aws-provisioner --account <label> --from-stdin` is AWP1's (the
+interface is confirmed by the manager 2026-11-25; the command is not built
+yet); the stand-in for `ah` accepts exactly that interface, and the test
+asserts that each mint calls it exactly so, once, with the secret only on
+stdin. `aws` emulates the IAM and ACM
 PCA calls the script makes (it really signs the CSR, with a throwaway CA, so
 the script's own certificate-matches-key check runs on a real certificate).
 `openssl` is real; a pass-through wrapper only records its arguments and
@@ -185,6 +188,12 @@ def mutate(src: Path, dest_dir: Path, old: str, new: str) -> Path:
     return dest
 
 
+def push_argv(label: str) -> list[str]:
+    """The vault push command confirmed by the manager 2026-11-25 (AWP1
+    implements it); the secret is never an argument."""
+    return ["ah", "credentials", "push", "--kind", "aws-provisioner", "--account", label, "--from-stdin"]
+
+
 STATIC_ARGS = ("static-key", "--user", USER, "--label", "aws-dev", "--role-arn", ROLE)
 PUSH_LINE = '''  printf '%s' "$payload" | "$AH" credentials push --kind aws-provisioner --account "$label" --from-stdin'''
 
@@ -227,8 +236,8 @@ def main() -> int:
         leaks = r.leaks(secret)
         expect(not leaks, f"static key: the secret is nowhere else (found: {leaks})")
         argvs = [c for c in r.calls()]
-        expect(["ah", "credentials", "push", "--kind", "aws-provisioner", "--account", "aws-dev", "--from-stdin"] in argvs,
-               "static key: ah credentials push was called with the documented arguments")
+        expect([c for c in argvs if c[0] == "ah"] == [push_argv("aws-dev")],
+               "static key: ah is called once, exactly as ah credentials push --kind aws-provisioner --account <label> --from-stdin")
         expect(not any(c[:3] == ["aws", "iam", "delete-access-key"] for c in argvs), "static key: nothing deleted on success")
 
     # --- negative control: the vault refuses -> the key is deleted again ---
@@ -264,6 +273,8 @@ def main() -> int:
         if p.returncode != 0 or len(inputs) != 1:
             problems.append(f"roles anywhere ({label}): no vault push")
             continue
+        expect([c for c in r.calls() if c[0] == "ah"] == [push_argv("aws-dev-ra")],
+               f"roles anywhere ({label}): ah is called once, exactly as the confirmed push command")
         payload = json.loads(inputs[0])
         key = payload.get("private_key_pem", "")
         expect("PRIVATE KEY" in key and "BEGIN CERTIFICATE" in payload.get("certificate_pem", ""),

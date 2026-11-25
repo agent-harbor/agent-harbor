@@ -16,7 +16,9 @@
 # provisioner_role_arn, roles_anywhere).
 #
 # static-key creates the IAM user's access key (`aws iam create-access-key`)
-# and refuses when the user already has one: rotation is `ah`'s job.
+# and refuses when the user already has one: rotation is `ah`'s job, through
+# the user's own self-rotation permission (credential.allow_key_self_rotation,
+# on by default).
 # roles-anywhere generates a P-256 key and a CSR with openssl, has the CSR
 # signed by the ACM private CA (or by --sign-command, which reads the CSR on
 # stdin and prints the certificate PEM), and keeps the key.
@@ -66,8 +68,10 @@ json_string() {
   printf '"%s"' "$s"
 }
 
-# The one call that hands the secret to the vault (AWP1's aws-provisioner
-# credential kind). The payload is on stdin; nothing secret is an argument.
+# The one call that hands the secret to the vault: exactly
+# `ah credentials push --kind aws-provisioner --account <label> --from-stdin`,
+# the interface AWP1 implements (confirmed by the manager 2026-11-25). The
+# payload is on stdin; nothing secret is an argument or touches a file.
 vault_push() {
   local label="$1" payload="$2"
   printf '%s' "$payload" | "$AH" credentials push --kind aws-provisioner --account "$label" --from-stdin

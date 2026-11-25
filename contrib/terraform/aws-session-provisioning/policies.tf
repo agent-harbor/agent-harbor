@@ -283,6 +283,9 @@ data "aws_iam_policy_document" "provisioner" {
     }
   }
 
+  # Launching an instance with the guest instance profile needs iam:PassRole
+  # of its role: the provisioner's only IAM action, absent without a guest
+  # profile (AWC-AREQ3, confirmed by the manager 2026-11-25).
   dynamic "statement" {
     for_each = var.guest.enabled ? [1] : []
     content {
@@ -309,12 +312,22 @@ data "aws_iam_policy_document" "boundary" {
     resources = ["*"]
   }
 
+  # The one IAM action the provisioner has, and only with a guest profile:
+  # passing the guest role, to EC2 only, exactly as the identity policy
+  # grants it (AWC-AREQ3). The condition is repeated here so that a policy
+  # attached later cannot widen the pass to another service.
+  # https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_passrole.html
   dynamic "statement" {
     for_each = var.guest.enabled ? [1] : []
     content {
       sid       = "CapPassGuestRole"
       actions   = ["iam:PassRole"]
       resources = [local.arns.guest_role]
+      condition {
+        test     = "StringEquals"
+        variable = "iam:PassedToService"
+        values   = ["ec2.amazonaws.com"]
+      }
     }
   }
 
@@ -582,13 +595,22 @@ data "aws_iam_policy_document" "reaper" {
 }
 
 # ---------------------------------------------------------------------------
-# The AssumeRole-only IAM user (credential source vault-static-key)
+# The key's IAM user (credential source vault-static-key)
 # ---------------------------------------------------------------------------
+#
+# This document is both the user's inline policy and its permission boundary
+# (AWC-AREQ2). The user assumes the provisioner and nothing else; `ah`
+# narrows each session with a session policy, not with session tags, so the
+# user has no sts:TagSession. With credential.allow_key_self_rotation (on by
+# default) it may also manage the access keys of its own user, so that `ah`
+# can rotate the key with the key; nothing else in IAM, and on no other user
+# (confirmed by the manager 2026-11-25).
+# https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_examples_aws_my-sec-creds-self-manage-no-mfa.html
 
 data "aws_iam_policy_document" "user" {
   statement {
     sid       = "AssumeTheProvisioner"
-    actions   = ["sts:AssumeRole", "sts:TagSession"]
+    actions   = ["sts:AssumeRole"]
     resources = [local.arns.provisioner_role]
   }
 
@@ -596,7 +618,7 @@ data "aws_iam_policy_document" "user" {
     for_each = var.credential.allow_key_self_rotation ? [1] : []
     content {
       sid       = "RotateOwnKey"
-      actions   = ["iam:CreateAccessKey", "iam:DeleteAccessKey", "iam:ListAccessKeys", "iam:UpdateAccessKey", "iam:GetAccessKeyLastUsed"]
+      actions   = ["iam:CreateAccessKey", "iam:DeleteAccessKey", "iam:ListAccessKeys", "iam:UpdateAccessKey"]
       resources = [local.arns.user]
     }
   }
@@ -611,7 +633,7 @@ data "aws_iam_policy_document" "provisioner_trust" {
     for_each = local.create_user ? [1] : []
     content {
       sid     = "VaultStaticKey"
-      actions = ["sts:AssumeRole", "sts:TagSession"]
+      actions = ["sts:AssumeRole"]
       principals {
         type        = "AWS"
         identifiers = [local.arns.user]

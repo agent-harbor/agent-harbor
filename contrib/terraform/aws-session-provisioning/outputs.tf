@@ -21,7 +21,7 @@ output "deny_create_policy_arn" {
 }
 
 output "provisioner_user_name" {
-  description = "The AssumeRole-only IAM user whose access key scripts/mint-credential.sh mints into the vault (null unless credential.sources has vault-static-key)."
+  description = "The IAM user (AssumeRole, and rotation of its own key) whose access key scripts/mint-credential.sh mints into the vault (null unless credential.sources has vault-static-key)."
   value       = local.create_user ? aws_iam_user.provisioner[0].name : null
 }
 

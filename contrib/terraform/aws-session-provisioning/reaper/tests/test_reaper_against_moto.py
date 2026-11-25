@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-"""AWP4 aws_reaper_deletes_exactly_the_expired_managed_resources.
+"""AWP4 aws_reaper_deletes_exactly_the_expired_managed_resources and
+aws_reaper_caps_every_deadline_at_creation_plus_the_longest_deadline.
 
 The reaper's code (ah_reaper, the package the module deploys as the Lambda)
 runs against a local EC2 API holding one resource of every kind (instance,
@@ -52,6 +53,39 @@ and makes no mutating call.
 Falsifying mutation (automated): a copy of ah_reaper whose decision ignores
 the grace period is run through the same scenario in a child process, and
 the scenario must report the within-grace resources as deleted.
+
+The deadline cap (aws_reaper_caps_every_deadline_at_creation_plus_the_longest_deadline).
+IAM cannot deny a deadline later than now plus limits.max_deadline (an
+inherent limit, asserted in tests/test_module_policies.py), so the reaper
+enforces it: a resource expires at the earlier of its deadline tag and its
+creation time plus limits.max_deadline (specs/Cloud-VM-AWS-Account-Contract.md,
+"Reference module decisions", confirmed by the manager 2026-11-25). The
+over-cap class carries a deadline tag 30 days ahead. Its instance is stopped
+and started before the reaper runs, and its LaunchTime is moved two hours
+past its first launch, as EC2 does on a start
+(https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Instance.html:
+LaunchTime is when the instance was last launched): Moto 5.1 leaves
+LaunchTime unchanged on a start, so the test sets it in Moto's in-process
+backend, the one place it writes to the emulator other than through the
+EC2 API. The creation time of each over-cap resource is read from the
+emulator independently of the reaper (an instance's first launch is its
+primary interface's AttachTime, which a start does not move).
+  Vacuity guard: the over-cap resources of every kind are present, their
+    deadline tag lies beyond creation plus the cap, and the instance's
+    LaunchTime reads two hours after its first launch.
+  Negative control: a reaper run one second before the earliest of their
+    creation times plus limits.max_deadline plus the grace keeps every one
+    of them (and so does every earlier time: creation + cap - e among them).
+  Then the handler, at exactly the latest of their creation times plus
+    limits.max_deadline plus the grace, deletes every over-cap resource of a
+    kind that reports a creation time, the instance included, and keeps the
+    kinds that report none (they wait for their own tag).
+  Falsifying mutations: a copy of ah_reaper that ignores the cap (uses the
+    tag alone), and one that takes an instance's creation time from
+    LaunchTime alone, each run through the same scenario in a child process,
+    must report over-cap resources (the instance, for the second) surviving.
+    The grace mutation above must also trip the cap's negative control,
+    which shows that control can fail.
 
 Also covered: the Lambda handler (lambda_handler) with its environment, its
 JSON report and its CloudWatch metrics, against the same emulator, and its
@@ -148,6 +182,47 @@ def populate(clients: dict, now: dt.datetime) -> dict[str, dict[str, str]]:
         ec2.associate_address(AllocationId=r["address"], InstanceId=r["instance"])
         ids[cls] = r
     return ids
+
+
+MOTO_ACCOUNT = "123456789012"  # Moto's default account
+RESTART_AFTER = dt.timedelta(hours=2)
+WITH_CREATION_TIME = ("instance", "volume", "snapshot", "image", "key-pair")
+
+
+def _utc(value) -> dt.datetime:
+    if isinstance(value, str):
+        value = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+
+
+def over_cap_creation_times(ec2, ids: dict[str, str]) -> dict[str, dt.datetime]:
+    """The creation time of each over-cap resource of a kind EC2 reports one
+    for, read straight from the emulator (not through ah_reaper): an
+    instance's first launch is its primary interface's AttachTime."""
+    inst = ec2.describe_instances(InstanceIds=[ids["instance"]])["Reservations"][0]["Instances"][0]
+    primary = [n for n in inst["NetworkInterfaces"] if n["Attachment"]["DeviceIndex"] == 0][0]
+    return {
+        "instance": _utc(primary["Attachment"]["AttachTime"]),
+        "volume": _utc(ec2.describe_volumes(VolumeIds=[ids["volume"]])["Volumes"][0]["CreateTime"]),
+        "snapshot": _utc(ec2.describe_snapshots(SnapshotIds=[ids["snapshot"]])["Snapshots"][0]["StartTime"]),
+        "image": _utc(ec2.describe_images(ImageIds=[ids["image"]])["Images"][0]["CreationDate"]),
+        "key-pair": _utc(ec2.describe_key_pairs(KeyPairIds=[ids["key-pair"]])["KeyPairs"][0]["CreateTime"]),
+    }
+
+
+def cap_vacuity_failures(ec2, ids: dict[str, str], created: dict[str, dt.datetime]) -> list[str]:
+    failures = []
+    if set(created) != set(WITH_CREATION_TIME):
+        failures.append(f"cap vacuity guard: creation times for {sorted(created)}")
+    inst = ec2.describe_instances(InstanceIds=[ids["instance"]])["Reservations"][0]["Instances"][0]
+    if _utc(inst["LaunchTime"]) - created["instance"] < RESTART_AFTER:
+        failures.append(f"cap vacuity guard: the restarted instance's LaunchTime {inst['LaunchTime']} is not after its first launch {created['instance']}")
+    if inst["State"]["Name"] != "running":
+        failures.append(f"cap vacuity guard: the restarted instance is {inst['State']['Name']}")
+    tag = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}.get(f"{P}deadline", "")
+    if not tag or _utc(tag) <= max(created.values()) + MAX_DEADLINE + GRACE:
+        failures.append(f"cap vacuity guard: the over-cap deadline tag {tag!r} is not beyond the cap")
+    return failures
 
 
 def present(clients: dict, cls: str) -> dict[str, list[str]]:
@@ -247,6 +322,22 @@ def scenario(reaper_root: Path) -> list[str]:
         if failures:
             return failures
 
+        # The over-cap instance is stopped and started, and EC2 moves its
+        # LaunchTime to the start (Moto does not, see the module docstring).
+        home = clients[HOME]
+        over_cap_instance = ids["over-cap"]["instance"]
+        home.stop_instances(InstanceIds=[over_cap_instance])
+        home.start_instances(InstanceIds=[over_cap_instance])
+        from moto.backends import get_backend
+
+        backend_instance = get_backend("ec2")[MOTO_ACCOUNT][HOME].get_instance(over_cap_instance)
+        backend_instance.launch_time = backend_instance.launch_time + RESTART_AFTER
+        created = over_cap_creation_times(home, ids["over-cap"])
+        cap_failures = cap_vacuity_failures(home, ids["over-cap"], created)
+        if cap_failures:
+            return cap_failures
+        earliest, latest = min(created.values()), max(created.values())
+
         policy = dec.Policy(regions=REAPED_REGIONS, tag_prefix=P, grace=GRACE, max_deadline=MAX_DEADLINE)
         rec = Recorder()
 
@@ -285,11 +376,23 @@ def scenario(reaper_root: Path) -> list[str]:
         if report2.outcomes or rec.mutating():
             failures.append(f"negative control: the second run acted: {[o.as_dict() for o in report2.outcomes]} {rec.mutating()}")
 
-        # The deadline cap, through the Lambda handler: at creation +
-        # max_deadline + grace, the over-cap resources of every kind with a
-        # creation time go, the others (deadline in 30 days) stay; the
-        # unexpired and within-grace classes are past their deadline by then.
-        later = now + MAX_DEADLINE + GRACE + dt.timedelta(minutes=2)
+        # The cap's negative control: just before the earliest over-cap
+        # resource reaches creation + max_deadline + grace, every over-cap
+        # resource stays. (This run may delete the within-grace and
+        # unexpired classes, whose deadlines have passed by then; they are
+        # asserted gone below.)
+        just_before = earliest + MAX_DEADLINE + GRACE - dt.timedelta(seconds=1)
+        reaper.reap(policy, recorded, just_before, max_wait_seconds=0, sleep=lambda s: None)
+        got = present(clients, "over-cap")
+        failures += [f"cap negative control: over-cap {k} deleted before creation + max_deadline + grace" for k in KINDS
+                     if got[k] != [ids["over-cap"][k]]]
+
+        # The deadline cap, through the Lambda handler: at exactly the latest
+        # creation + max_deadline + grace, the over-cap resources of every
+        # kind with a creation time go, the others (deadline in 30 days)
+        # stay; the unexpired and within-grace classes are past their
+        # deadline by then.
+        later = latest + MAX_DEADLINE + GRACE
         env = {
             "AH_REAPER_REGIONS": ",".join(sorted(REAPED_REGIONS)),
             "AH_REAPER_TAG_PREFIX": P,
@@ -303,14 +406,14 @@ def scenario(reaper_root: Path) -> list[str]:
             dry = handler.lambda_handler({}, None, env={**env, "AH_REAPER_DRY_RUN": "true"}, now=later)
             if not dry["dry_run"] or not dry["deleted"]:
                 failures.append("dry run reported nothing")
-            if present(clients, "unexpired")["instance"] != [ids["unexpired"]["instance"]]:
+            if present(clients, "over-cap")["instance"] != [ids["over-cap"]["instance"]]:
                 failures.append("dry run deleted something")
             result = handler.lambda_handler({}, None, env=env, now=later)
         finally:
             del os.environ["AWS_ENDPOINT_URL"]
         if result["layer"] != "L3-reaper":
             failures.append(f"report layer {result['layer']}")
-        with_creation_time = {"instance", "volume", "snapshot", "image", "key-pair"}
+        with_creation_time = set(WITH_CREATION_TIME)
         for cls in ("within-grace", "unexpired"):
             got = present(clients, cls)
             failures += [f"{cls} {k} not reaped after its deadline" for k in KINDS if got[k]]
@@ -332,15 +435,30 @@ def scenario(reaper_root: Path) -> list[str]:
     return failures
 
 
-def mutated_copy(dest: Path) -> Path:
-    """A copy of ah_reaper whose decision ignores the grace period."""
+# The falsifying mutations: (name, file in ah_reaper, anchor, replacement,
+# a predicate on the scenario's failures that must hold). Ignoring the grace
+# moves every deletion earlier, so it must also trip the cap's negative
+# control: that shows the control is not vacuous.
+MUTATIONS = (
+    ("ignore the grace period", "decisions.py", "if now >= deadline + policy.grace:", "if now >= deadline:",
+     lambda ms: any(m.startswith("within-grace") and "was deleted" in m for m in ms)
+     and any(m.startswith("cap negative control: over-cap") for m in ms)),
+    ("ignore the deadline cap", "decisions.py", "    return min(tagged, cap)\n", "    return tagged\n",
+     lambda ms: any(m.startswith("over-cap") and "survived" in m for m in ms)),
+    ("creation time from the latest LaunchTime", "ec2.py", "    return min(known) if known else None\n",
+     '    return _aware(inst.get("LaunchTime"))\n',
+     lambda ms: "over-cap instance survived creation + max_deadline + grace" in ms),
+)
+
+
+def mutated_copy(dest: Path, filename: str, anchor: str, replacement: str) -> Path:
+    """A copy of ah_reaper with one mutation applied."""
     shutil.copytree(REAPER_ROOT / "ah_reaper", dest / "ah_reaper", ignore=shutil.ignore_patterns("__pycache__"))
-    path = dest / "ah_reaper" / "decisions.py"
+    path = dest / "ah_reaper" / filename
     text = path.read_text()
-    anchor = "if now >= deadline + policy.grace:"
     if text.count(anchor) != 1:
-        raise AssertionError("mutation anchor not found once in decisions.py")
-    path.write_text(text.replace(anchor, "if now >= deadline:"))
+        raise AssertionError(f"mutation anchor not found once in {filename}: {anchor!r}")
+    path.write_text(text.replace(anchor, replacement))
     return dest
 
 
@@ -366,11 +484,13 @@ def main() -> int:
     problems = []
     real = child(REAPER_ROOT)
     problems += real
-    mutation = child(mutated_copy(work / "mutated"))
+    mutations = {}
+    for i, (name, filename, anchor, replacement, detected) in enumerate(MUTATIONS):
+        mutations[name] = child(mutated_copy(work / f"mutated-{i}", filename, anchor, replacement))
+        if not detected(mutations[name]):
+            problems.append(f"falsifying mutation ({name}) was not detected ({mutations[name][:5]})")
     with log.open("w") as f:
-        f.write(json.dumps({"real": real, "mutation": mutation}, indent=2))
-    if not any(m.startswith("within-grace") and "was deleted" in m for m in mutation):
-        problems.append(f"falsifying mutation: ignoring the grace period was not detected ({mutation[:5]})")
+        f.write(json.dumps({"real": real, "mutations": mutations}, indent=2))
     if problems:
         print("aws_reaper_deletes_exactly_the_expired_managed_resources: FAILED")
         for p in problems[:40]:
@@ -378,7 +498,9 @@ def main() -> int:
         print(f"  log: {log} ({log.stat().st_size} bytes)")
         return 1
     print(f"aws_reaper_deletes_exactly_the_expired_managed_resources: passed (vacuity guard, ordered deletes, "
-          f"negative control, cap via the handler, falsifying mutation detected; log: {log})")
+          f"negative control, grace mutation detected); aws_reaper_caps_every_deadline_at_creation_plus_the_longest_deadline: "
+          f"passed (vacuity guard, kept just before the cap, deleted at it via the handler, cap and LaunchTime mutations "
+          f"detected; log: {log})")
     return 0
 
 

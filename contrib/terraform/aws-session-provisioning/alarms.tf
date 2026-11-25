@@ -108,10 +108,15 @@ resource "aws_cloudwatch_metric_alarm" "reaper_not_running" {
   tags                = local.module_tags
 }
 
-# L5: running on-demand standard vCPUs in the home region above limits.vcpus.
-# EC2 offers no way to lower a quota below its default, so the limit is
-# watched here and enforced by ah; the instance-type allowlist in the
-# boundary bounds the vCPUs of each instance.
+# L5, the counts (AWC-AREQ5 L5 as amended, confirmed by the manager
+# 2026-11-25): AWS does not lower a service quota below its default, so
+# limits.vcpus and limits.instances are enforced by ah (and reported by the
+# doctor) and watched here by two alarms, in the home region. The
+# instance-type allowlist in the boundary bounds the vCPUs of each instance.
+#
+# Running on-demand standard vCPUs above limits.vcpus: EC2's usage metric
+# (AWS/Usage ResourceCount, Resource=vCPU, the only resource EC2 publishes).
+# https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/viewing_metrics_with_cloudwatch.html#service-quota-metrics
 resource "aws_cloudwatch_metric_alarm" "vcpus" {
   alarm_name          = "${var.name_prefix}-vcpus-over-limit"
   alarm_description   = "Running on-demand standard vCPUs exceed limits.vcpus."
@@ -126,4 +131,40 @@ resource "aws_cloudwatch_metric_alarm" "vcpus" {
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alarms.arn]
   tags                = local.module_tags
+}
+
+# Running instances above limits.instances. EC2 publishes no usage metric
+# that counts instances (see the vCPU alarm above), so the count comes from
+# a CloudWatch Metrics Insights query over StatusCheckFailed: EC2 reports it
+# for every running instance once a minute at no charge, so the number of
+# observations per InstanceId-only series in a one-minute period is the
+# number of running instances (a fresh instance is counted once its first
+# status check has run, within a few minutes).
+#   https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/viewing_metrics_with_cloudwatch.html#status-check-metrics
+#   https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/cloudwatch-metrics-insights-querylanguage.html (COUNT, SCHEMA)
+#   https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/cloudwatch-metrics-insights-alarm-create.html
+# What it counts: every instance in the home region that is running and has
+# finished initialising, managed by ah or not (on a shared account the alarm
+# can only fire earlier). Stopped and terminated instances report no status
+# checks and are not counted, matching limits.instances, which bounds running
+# instances. Instances in the other allowed regions are not counted, like the
+# vCPU alarm above: both are per-region alarms on the home region, and ah
+# enforces the limits across regions.
+resource "aws_cloudwatch_metric_alarm" "instances" {
+  alarm_name          = "${var.name_prefix}-instances-over-limit"
+  alarm_description   = "Running instances exceed limits.instances."
+  evaluation_periods  = 1
+  threshold           = var.limits.instances
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
+  tags                = local.module_tags
+
+  metric_query {
+    id          = "running_instances"
+    expression  = "SELECT COUNT(StatusCheckFailed) FROM SCHEMA(\"AWS/EC2\", InstanceId)"
+    period      = 60
+    label       = "Running instances"
+    return_data = true
+  }
 }

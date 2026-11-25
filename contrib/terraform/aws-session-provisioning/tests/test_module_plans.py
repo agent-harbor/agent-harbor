@@ -27,6 +27,12 @@ The secret scan (`scan_plan`) walks the whole plan JSON and reports:
   * a value that looks like an AWS access key id (AKIA/ASIA), a PEM private
     key, or one of the markers planted by the vacuity guard.
 
+The limit alarms (AWC-AREQ5 L5 as amended): every plan has the vCPU alarm
+on EC2's usage metric and the instance-count alarm on its Metrics Insights
+query, with thresholds equal to `limits.vcpus` and `limits.instances` (the
+defaults, 8 and 4, and the `limits-custom` configuration's 6 and 3, so a
+threshold that ignored the variable would be caught).
+
 Each planned policy is also checked against IAM's size limits (6144
 characters for a managed policy, 10240 for a role's inline policies, 2048
 for a user's and for a trust policy, whitespace excluded:
@@ -86,6 +92,8 @@ CONFIGS: dict[str, dict] = {
         "provider_arn": f"arn:aws:iam::{ACCOUNT}:oidc-provider/token.actions.githubusercontent.com",
         "audiences": ["sts.amazonaws.com"], "subjects": ["repo:example/agent-harbor:ref:refs/heads/main"]}}},
     "source-ambient": {**BASE, "credential": {"sources": ["ambient"], "trusted_principal_arns": [f"arn:aws:iam::{ACCOUNT}:role/ci-runner"]}},
+    # Non-default counts, so the alarm thresholds are seen to follow them.
+    "limits-custom": {**BASE, "limits": {"instances": 3, "vcpus": 6}},
     # Everything at once, at the sizes that stress the policy limits.
     "everything-large": {
         "budget": {"cap": 500, "alert_emails": ["ops@example.com"], "scope": "managed"},
@@ -114,7 +122,7 @@ DEFAULT_RESOURCES = {
     "aws_cloudwatch_event_target.reaper", "aws_cloudwatch_log_group.reaper", "aws_cloudwatch_metric_alarm.reaper_errors",
     'aws_cloudwatch_metric_alarm.reaper_metric["deleted"]', 'aws_cloudwatch_metric_alarm.reaper_metric["failed"]',
     'aws_cloudwatch_metric_alarm.reaper_metric["unreapable"]', "aws_cloudwatch_metric_alarm.reaper_not_running",
-    "aws_cloudwatch_metric_alarm.vcpus", "aws_iam_policy.boundary[0]", "aws_iam_policy.deny_create",
+    "aws_cloudwatch_metric_alarm.vcpus", "aws_cloudwatch_metric_alarm.instances", "aws_iam_policy.boundary[0]", "aws_iam_policy.deny_create",
     "aws_iam_policy.user_boundary[0]", "aws_iam_role.budget_action", "aws_iam_role.provisioner", "aws_iam_role.reaper",
     "aws_iam_role_policy.budget_action", "aws_iam_role_policy.provisioner", "aws_iam_role_policy.reaper",
     "aws_iam_user.provisioner[0]", "aws_iam_user_policy.provisioner[0]", "aws_lambda_function.reaper",
@@ -225,6 +233,38 @@ def policy_sizes(plan: dict) -> list[str]:
     return findings
 
 
+DEFAULT_LIMITS = {"instances": 4, "vcpus": 8}
+INSTANCE_QUERY = 'SELECT COUNT(StatusCheckFailed) FROM SCHEMA("AWS/EC2", InstanceId)'
+
+
+def limit_alarm_findings(plan: dict, limits: dict) -> list[str]:
+    """The vCPU and instance-count alarms exist, watch the metrics named in
+    alarms.tf, and fire above `limits.vcpus` and `limits.instances`."""
+    alarms = {rc["address"].removeprefix("module.ah."): rc["change"].get("after") or {}
+              for rc in plan.get("resource_changes", []) if rc["type"] == "aws_cloudwatch_metric_alarm"}
+    findings = []
+    vcpus = alarms.get("aws_cloudwatch_metric_alarm.vcpus")
+    if vcpus is None:
+        findings.append("no vCPU alarm")
+    else:
+        if vcpus.get("threshold") != limits["vcpus"] or vcpus.get("comparison_operator") != "GreaterThanThreshold":
+            findings.append(f"vCPU alarm: threshold {vcpus.get('threshold')} {vcpus.get('comparison_operator')}, expected > {limits['vcpus']}")
+        if (vcpus.get("namespace"), vcpus.get("metric_name")) != ("AWS/Usage", "ResourceCount") or \
+                (vcpus.get("dimensions") or {}).get("Resource") != "vCPU":
+            findings.append(f"vCPU alarm watches {vcpus.get('namespace')} {vcpus.get('metric_name')} {vcpus.get('dimensions')}")
+    inst = alarms.get("aws_cloudwatch_metric_alarm.instances")
+    if inst is None:
+        findings.append("no instance-count alarm")
+    else:
+        if inst.get("threshold") != limits["instances"] or inst.get("comparison_operator") != "GreaterThanThreshold":
+            findings.append(f"instance alarm: threshold {inst.get('threshold')} {inst.get('comparison_operator')}, expected > {limits['instances']}")
+        queries = inst.get("metric_query") or []
+        if len(queries) != 1 or queries[0].get("expression") != INSTANCE_QUERY or queries[0].get("period") != 60 \
+                or not queries[0].get("return_data"):
+            findings.append(f"instance alarm query: {queries}")
+    return findings
+
+
 def run_config(tools, log, parent, endpoint, args, mutate=None) -> tuple[int, dict | None, str, harness.Workspace]:
     ws = harness.Workspace(tools, log, parent)
     if mutate:
@@ -260,7 +300,8 @@ def main() -> int:
                     ws.cleanup()
                     continue
                 planned += 1
-                for f in scan_plan(plan) + policy_sizes(plan):
+                limits = {**DEFAULT_LIMITS, **(args.get("limits") or {})}
+                for f in scan_plan(plan) + policy_sizes(plan) + limit_alarm_findings(plan, limits):
                     problems.append(f"{name}: {f}")
                 created = {rc["address"].removeprefix("module.ah.") for rc in plan["resource_changes"] if "create" in rc["change"]["actions"]}
                 if name == "default" and created != DEFAULT_RESOURCES:

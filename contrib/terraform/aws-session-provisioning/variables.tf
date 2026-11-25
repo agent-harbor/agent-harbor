@@ -88,7 +88,7 @@ variable "instance_types" {
 }
 
 variable "limits" {
-  description = "Contract parameters `limits.instances`, `limits.vcpus`, `limits.max_deadline` (minutes) and `limits.volume_gib`."
+  description = "Contract parameters `limits.instances`, `limits.vcpus`, `limits.max_deadline` (minutes) and `limits.volume_gib`. The counts are enforced by ah and the doctor and watched here by alarms (AWS will not lower its quotas below the defaults); the longest deadline is enforced by ah and the reaper's cap."
   type = object({
     instances            = optional(number, 4)
     vcpus                = optional(number, 8)
@@ -142,17 +142,19 @@ variable "credential" {
   description = <<-EOT
     Contract parameters `credential.source` and `credential.session_seconds` (AWC-AREQ2).
       sources: any of vault-static-key, roles-anywhere, profile, web-identity, ambient.
-        vault-static-key creates the AssumeRole-only IAM user (no access key: mint it with scripts/mint-credential.sh).
+        vault-static-key creates the key's IAM user (AssumeRole, and self-rotation) (no access key: mint it with scripts/mint-credential.sh).
         roles-anywhere creates a trust anchor (roles_anywhere.ca_certificate_pem or .acm_pca_arn) and a profile.
         profile and ambient trust trusted_principal_arns (an SSO role, an instance or task role).
         web-identity trusts web_identity.provider_arn for the given audiences and subjects.
-      allow_key_self_rotation: lets the IAM user rotate its own access key (create, list, delete; nothing else in IAM).
+      allow_key_self_rotation: lets the IAM user rotate its own access key, so that ah rotates it on a schedule
+        (iam:CreateAccessKey, DeleteAccessKey, ListAccessKeys and UpdateAccessKey on the user itself; nothing else
+        in IAM). On by default; turn it off for a team that rotates the key by hand as an administrator.
   EOT
   type = object({
     sources                 = optional(list(string), ["vault-static-key"])
     session_seconds         = optional(number, 3600)
     trusted_principal_arns  = optional(list(string), [])
-    allow_key_self_rotation = optional(bool, false)
+    allow_key_self_rotation = optional(bool, true)
     roles_anywhere = optional(object({
       ca_certificate_pem  = optional(string)
       acm_pca_arn         = optional(string)
@@ -271,7 +273,7 @@ variable "guest" {
 }
 
 variable "alarm_emails" {
-  description = "Addresses subscribed to the alarm topic (reaper failures, reaper deletions, vCPU usage, budget alerts)."
+  description = "Addresses subscribed to the alarm topic (reaper failures, reaper deletions, vCPU and instance counts over the limits, budget alerts)."
   type        = list(string)
   default     = []
 }
