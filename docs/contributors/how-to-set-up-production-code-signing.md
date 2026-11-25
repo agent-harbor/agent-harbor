@@ -488,7 +488,7 @@ xcrun stapler validate /Volumes/AgentHarbor/AgentHarbor.app
 ## Overview
 
 Windows uses **Microsoft Authenticode** to sign executables (.exe), DLLs,
-and installers (.msi, NSIS .exe). Unsigned installers trigger **Windows
+and installers (.msi). Unsigned installers trigger **Windows
 SmartScreen** warnings that most users will not bypass.
 
 We use **Azure Artifact Signing** (formerly Azure Trusted Signing) —
@@ -501,7 +501,7 @@ certificates to be trusted.
  GitHub Actions Windows runner
 ┌───────────────────────────────────────────────────────────────────────────┐
 │ Build Rust CLI  →  Build Electron  →  Sign with azure/artifact-signing   │
-│                    (NSIS + MSI)       -action (Azure Artifact Signing)    │
+│                    (the MSI)          -action (Azure Artifact Signing)    │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -679,7 +679,7 @@ build-windows:
         timestamp-rfc3161: http://timestamp.acs.microsoft.com
         timestamp-digest: SHA256
 
-    - name: Build Electron app (NSIS + MSI)
+    - name: Build Electron app (MSI)
       shell: pwsh
       run: |
         dev-exec bash -euo pipefail -c 'just electron-build-webui'
@@ -743,7 +743,7 @@ AZURE_CERT_PROFILE_NAME='agent-harbor-release'
 Then run:
 
 ```bash
-just sign-windows-local --nsis-only
+just sign-windows-local --msi-only
 ```
 
 The signing script detects `AZURE_CODE_SIGNING_ENDPOINT` and uses

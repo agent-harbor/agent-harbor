@@ -114,8 +114,6 @@ import repro_dsl_stdlib/packages/piper_voice_lessac_medium_config
 import repro_dsl_stdlib/packages/taplo
 import repro_dsl_stdlib/packages/cargo_sort
 import repro_dsl_stdlib/packages/wix
-import repro_dsl_stdlib/packages/electron_builder_nsis
-import repro_dsl_stdlib/packages/electron_builder_nsis_resources
 import repro_dsl_stdlib/packages/electron_builder_win_code_sign
 import repro_dsl_stdlib/packages/tmux
 import repro_dsl_stdlib/packages/msys2_libevent
@@ -309,14 +307,14 @@ package agentHarbor:
     "taplo >=0.10"
     "cargo-sort >=2"
 
-    ## The archives electron-builder's NSIS target and Windows signing would
+    ## The archives electron-builder's MSI target and Windows signing would
     ## otherwise download at build time, pinned to the byte-identical
     ## artifacts. electron-builder does not look at PATH for them:
-    ## electron-builder 26 takes them from ELECTRON_BUILDER_NSIS_DIR,
-    ## ELECTRON_BUILDER_NSIS_RESOURCES_DIR and SIGNTOOL_PATH, which
-    ## `scripts/electron-builder-windows-toolsets.sh` sets from these
-    ## packages' realized prefixes (`REPRO_PREFIX_*`) for the
-    ## `build-electron-windows-*` recipes.
+    ## electron-builder 26 takes signtool from SIGNTOOL_PATH, which
+    ## `scripts/electron-builder-windows-toolsets.sh` sets from the realized
+    ## prefix (`REPRO_PREFIX_*`) for the `build-electron-windows-*` recipes.
+    ## The MSI is the only Windows installer (MSI1 (b), 2026-11-25), so the
+    ## NSIS toolset (`electron-builder-nsis`, `-nsis-resources`) is gone.
     ##
     ## `wix` has no such variable in electron-builder 26.18.1: its MSI target
     ## downloads `wix-4.0.0.5512.2.7z` into ELECTRON_BUILDER_CACHE (below) and
@@ -324,13 +322,7 @@ package agentHarbor:
     ## Windows verification of specs/Packaging.md § "The AppImage runtime and
     ## the electron-builder toolset" (Other platforms), which settles each
     ## package's variable.
-    ##
-    ## `electron-builder-nsis` is NOT the `nsis` package: that one pins
-    ## upstream's 3.12 from SourceForge, while electron-builder wants its
-    ## own repackaged 3.0.4.1 with its plugin set.
     "wix"
-    "electron-builder-nsis"
-    "electron-builder-nsis-resources"
     "electron-builder-win-code-sign"
 
     ## tmux, and the two MSYS2 runtime packages it links. Windows has no

@@ -48,6 +48,8 @@ unnecessary since native Windows builds work and CI can use Windows runners.
 
 - [x] Native Rust compilation on Windows ARM64/x64 via MSVC + Clang
 - [x] Electron packaging targets: `build-electron-windows-x64`, `build-electron-windows-nsis`, `build-electron-windows-msi`
+      (2026-11-25: the NSIS installer and its `-nsis` recipes were dropped; the MSI
+      is the only Windows installer, MSI1 (b), Zahary Karadjov)
 - [x] CLI and AgentHarborFS WinFSP host binaries build natively
 
 ## W3. Windows packaging (CLI, AgentHarborFS, Electron)
