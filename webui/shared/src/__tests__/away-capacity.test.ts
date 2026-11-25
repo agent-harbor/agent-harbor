@@ -16,7 +16,6 @@ import {
   typicalAwayWindow,
 } from '../lib/fleet-summary/away-capacity';
 import type { BalanceSample, OperatorAttention } from '../lib/fleet-summary/model';
-import { fmtCount } from '../lib/fleet-summary/operator-numbers';
 
 const HOUR = 3_600_000;
 const WEEK = 7 * 86_400_000;
@@ -70,14 +69,17 @@ describe('away-capacity-unused', () => {
   });
 
   it('counts compute against every session and inference against working ones', () => {
-    // 02:00, away: C 12, I 20, 5 sessions of which 2 wait: U_C = 7, U_I = 17, U = 7.
+    // 02:00, away: C 12, I 20, 5 sessions of which 2 wait: U_C = 7, U_I = 17,
+    // U = 7 (the fleet ran 20 at once at noon, so nothing is capped).
     const away = awayCapacityUnused(
-      [sample(DAY0 + 2 * HOUR, 12, 20, 5, 2), sample(DAY0 + 12 * HOUR, 12, 20, 10, 0)],
+      [sample(DAY0 + 2 * HOUR, 12, 20, 5, 2), sample(DAY0 + 12 * HOUR, 12, 20, 20, 0)],
       awayHours(week),
       3600,
       105,
     );
     expect(away.away_hours).toBe(1);
+    expect(away.peak_sessions).toBe(20);
+    expect(away.away_nights).toBe(1);
     expect(away.unused).toEqual({ compute: 7, inference: 17, combined: 7 });
     expect(away.capacity).toEqual({ compute: 12, inference: 20, combined: 12 });
     expect(away.share.compute).toBeCloseTo(7 / 12);
@@ -87,9 +89,10 @@ describe('away-capacity-unused', () => {
   });
 
   it('tells the shortfall the away work would leave in the present hours, and the cap', () => {
-    // One present hour (10 working) and one away hour (17 quota unused), over 2 h.
+    // One present hour (10 working, 10 waiting: 20 at once, the peak) and one
+    // away hour (17 quota unused), over 2 h.
     const samples = [
-      sample(DAY0 + 12 * HOUR, 12, 20, 10, 0),
+      sample(DAY0 + 12 * HOUR, 12, 20, 20, 10),
       sample(DAY0 + 2 * HOUR, 12, 20, 5, 2),
     ];
     const capped = { acquisition: 'capped', reason: 'policy' } as const;
@@ -107,14 +110,34 @@ describe('away-capacity-unused', () => {
     expect(short.inference_shortfall).toBe(7);
   });
 
-  it('holds with presence known and compute or inference mostly unused, and words the remedy', () => {
-    const nights = Array.from({ length: 63 }, (_, i) => sample(DAY0 + i * HOUR, 12, 20, 2, 1));
-    const away = new Set(nights.map(s => s.t));
-    const e = awayCapacityUnused(nights, away, 3600, 105);
-    expect(awayEvidenceHolds(e, WEEK)).toBe(true);
-    expect(awaySummary(e, WEEK)).toBe(
-      `Use the hours you're away by asking the manager to plan for them: ${fmtCount(e.unused.combined)} session-hours unused last week`,
+  it('counts no more than the fleet ever ran at once', () => {
+    // The fleet's peak is 6: C 12 and I 20 count as 6 each, so U_C = 1, U_I = 3.
+    const e = awayCapacityUnused(
+      [sample(DAY0 + 2 * HOUR, 12, 20, 5, 2), sample(DAY0 + 12 * HOUR, 12, 20, 6, 0)],
+      awayHours(week),
+      3600,
+      105,
     );
+    expect(e.capacity).toEqual({ compute: 6, inference: 6, combined: 6 });
+    expect(e.unused).toEqual({ compute: 1, inference: 3, combined: 1 });
+  });
+
+  it('holds with presence known and compute or inference mostly unused, and words the remedy per night', () => {
+    const away = awayHours(week);
+    // Seven nights of 9 away hours, 2 sessions running; at noon the fleet ran 20.
+    const samples = [
+      ...[...away].map(t => sample(t, 12, 20, 2, 1)),
+      sample(DAY0 + 12 * HOUR, 12, 20, 20, 0),
+    ];
+    const e = awayCapacityUnused(samples, away, 3600, 105);
+    expect(e.away_nights).toBe(8);
+    expect(awayEvidenceHolds(e, WEEK)).toBe(true);
+    // U = min(12 − 2, 20 − 1) = 10 an hour, 630 over 63 hours, over 8 away windows.
+    expect(e.unused.combined).toBe(630);
+    expect(awaySummary(e, WEEK)).toBe(
+      "Use the hours you're away by asking the manager to plan for them (about 80 session-hours a night)",
+    );
+    const nights = samples.filter(x => away.has(x.t));
     // Presence unknown: too few present hours.
     expect(awayEvidenceHolds({ ...e, present_hours: 4 }, WEEK)).toBe(false);
     // A policy that uses the nights: the shares fall and it no longer holds.

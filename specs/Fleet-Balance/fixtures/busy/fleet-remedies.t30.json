@@ -1,11 +1,20 @@
 {
   "items": [
     {
+      "id": "rem_delegate",
+      "kind": "operator",
+      "action": "operator.delegate",
+      "pool": "any",
+      "summary": "Make Agent Harbor more autonomous by letting the manager answer routine permission prompts",
+      "runs_inline": false,
+      "href": "/settings"
+    },
+    {
       "id": "rem_away",
       "kind": "operator",
       "action": "operator.away_work",
       "pool": "any",
-      "summary": "Use the hours you're away by asking the manager to plan for them: 1285 session-hours unused last week",
+      "summary": "Use the hours you're away by asking the manager to plan for them (about 180 session-hours a night)",
       "runs_inline": true,
       "href": "/"
     },
@@ -17,15 +26,6 @@
       "summary": "Get 10 sessions moving again by answering them",
       "runs_inline": true,
       "href": "/"
-    },
-    {
-      "id": "rem_delegate",
-      "kind": "operator",
-      "action": "operator.delegate",
-      "pool": "any",
-      "summary": "Make Agent Harbor more autonomous by letting the manager answer routine permission prompts",
-      "runs_inline": false,
-      "href": "/settings"
     }
   ]
 }

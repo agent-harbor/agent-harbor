@@ -17,6 +17,13 @@
  * `I` is exact. While capped, the hub's `I_away` reserves the quota the
  * operator's own hours will need; `I` stands in for it here.
  *
+ * **Capped at the observed peak** (the operator, 2026-11-25: "Cap + per
+ * night"): `C` and `I_away` count at most the most sessions the fleet
+ * actually ran at once over the span (`peak_sessions`, the highest `R` of
+ * any sample), so a supply the fleet has never used is not reported as
+ * unused. The remedy's line gives the figure **per night** (an away
+ * window): "about 60 session-hours a night".
+ *
  * Pure.
  */
 
@@ -46,6 +53,10 @@ type Triple = { compute: number; inference: number; combined: number };
 export interface AwayEvidence {
   away_hours: number;
   present_hours: number;
+  /** The most sessions the fleet ran at once over the span: the cap on `C` and `I_away`. */
+  peak_sessions: number;
+  /** The away windows (runs of away hours) in the span: the nights the line divides by. */
+  away_nights: number;
   capacity: Triple;
   unused: Triple;
   share: Triple;
@@ -87,6 +98,17 @@ export function awayCapacityUnused(
   let spanH = 0;
   // The work of the present hours, in session-hours of quota burned.
   let presentWork = 0;
+  // The fleet's observed peak concurrency caps what counts as capacity.
+  const peak = samples.reduce((m, s) => Math.max(m, s.running), 0);
+  // Each run of away hours is a night (an away window).
+  const nights = new Set<number>();
+  let lastAway: number | null = null;
+  for (const s of samples) {
+    const k = Math.floor(s.t / hour) * hour;
+    if (!away.has(k)) continue;
+    if (lastAway === null || k - lastAway > hour) nights.add(k);
+    lastAway = k;
+  }
   for (const s of samples) {
     spanH += h;
     if (!away.has(Math.floor(s.t / hour) * hour)) {
@@ -96,11 +118,13 @@ export function awayCapacityUnused(
     awayH += h;
     const r = s.running;
     const w = Math.max(0, s.running - s.waiting_on_operator);
-    const uc = Math.max(0, s.compute - r);
-    const ui = Math.max(0, s.inference - w);
-    capacity.compute += s.compute * h;
-    capacity.inference += s.inference * h;
-    capacity.combined += Math.min(s.compute, s.inference) * h;
+    const c = Math.min(s.compute, peak);
+    const i = Math.min(s.inference, peak);
+    const uc = Math.max(0, c - r);
+    const ui = Math.max(0, i - w);
+    capacity.compute += c * h;
+    capacity.inference += i * h;
+    capacity.combined += Math.min(c, i) * h;
     unused.compute += uc * h;
     unused.inference += ui * h;
     unused.combined += Math.min(uc, ui) * h;
@@ -114,6 +138,8 @@ export function awayCapacityUnused(
       quota === null ? null : Math.max(0, presentWork + unused.inference - quota),
     away_hours: awayH,
     present_hours: presentHours,
+    peak_sessions: peak,
+    away_nights: nights.size,
     capacity,
     unused,
     share: {
@@ -134,18 +160,28 @@ export function awayEvidenceHolds(e: AwayEvidence, spanMs: number): boolean {
   );
 }
 
+/** A per-night figure, "about"-rounded: whole under 10, else to the nearest 5. */
+export function aboutSessionHours(n: number): string {
+  const r = n < 10 ? Math.max(1, Math.round(n)) : Math.round(n / 5) * 5;
+  return `about ${fmtCount(r)}`;
+}
+
 /**
- * The remedy's summary line (Away-Hours.md § The remedy): the combined
- * unused session-hours, or the compute alone when the combined figure is
- * under the minimum, as a compact count ("1.3k session-hours").
+ * The remedy's summary line (Away-Hours.md § The remedy): "<outcome> by
+ * <action>" with the unused session-hours in parentheses, like the other
+ * remedies' "(about 6 more sessions)", so it keeps one line: the combined
+ * figure, or the compute alone when the combined figure is under the
+ * minimum, per night ("(about 60 session-hours a night)"): the span's figure
+ * over its away windows (the operator, 2026-11-25: "Cap + per night").
  */
 export function awaySummary(e: AwayEvidence, spanMs: number): string {
   const min = AWAY_MIN_UNUSED_PER_WEEK * (spanMs / (7 * 86_400_000));
+  const nights = Math.max(1, e.away_nights);
   const what =
     e.unused.combined >= min
-      ? `${fmtCount(e.unused.combined)} session-hours unused`
-      : `${fmtCount(e.unused.compute)} session-hours of compute unused`;
-  return `Use the hours you're away by asking the manager to plan for them: ${what} last week`;
+      ? `${aboutSessionHours(e.unused.combined / nights)} session-hours a night`
+      : `${aboutSessionHours(e.unused.compute / nights)} session-hours of compute a night`;
+  return `Use the hours you're away by asking the manager to plan for them (${what})`;
 }
 
 /**

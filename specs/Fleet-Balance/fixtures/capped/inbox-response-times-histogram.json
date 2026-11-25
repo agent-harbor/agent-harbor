@@ -3,35 +3,35 @@
   "buckets": [
     {
       "le": 15,
-      "count": 35
+      "count": 31
     },
     {
       "le": 30,
-      "count": 123
+      "count": 109
     },
     {
       "le": 60,
-      "count": 283
+      "count": 249
     },
     {
       "le": 120,
-      "count": 368
+      "count": 324
     },
     {
       "le": 300,
-      "count": 325
+      "count": 286
     },
     {
       "le": 600,
-      "count": 77
+      "count": 68
     },
     {
       "le": 900,
-      "count": 12
+      "count": 11
     },
     {
       "le": 1800,
-      "count": 5
+      "count": 4
     },
     {
       "le": 3600,

@@ -11,7 +11,12 @@ import { createRoot } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createFleetPulseVM } from '../../components/fleet-pulse/fleet-pulse-vm';
-import { createFleetSim, createSimFleetPulseServices, type SimScenario } from '../fleet-sim';
+import {
+  createFleetSim,
+  createSimFleetPulseServices,
+  simFleetShape,
+  type SimScenario,
+} from '../fleet-sim';
 import { simBalance, simRemedies } from '../fleet-sim-balance';
 
 afterEach(() => vi.useRealTimers());
@@ -184,9 +189,14 @@ describe('the away-hours remedy', () => {
       for (const needs of ['backlog.unblock', 'operator.interview'])
         if (actions.includes(needs)) expect(actions.indexOf(needs), scenario).toBeGreaterThan(at);
       const away = r.value[at]!;
+      // Per night, capped by the fleet's observed peak (the operator, 2026-11-25).
       expect(away.summary).toMatch(
-        /^Use the hours you're away by asking the manager to plan for them: [\d.]+k? session-hours (of compute )?unused last week$/,
+        /^Use the hours you're away by asking the manager to plan for them \(about [\d.]+k? session-hours (of compute )?a night\)$/,
       );
+      const perNight = Number(/about ([\d.]+)/.exec(away.summary)![1]);
+      const shape = simFleetShape(scenario);
+      // A night (at most 24 h) never holds more than the cap's sessions all night.
+      expect(perNight, scenario).toBeLessThanOrEqual(shape.cap * 24);
       expect(away.runs_inline).toBe(true);
       // Accepting it opens a Manager conversation.
       const accepted = await services.acceptRemedy(away);

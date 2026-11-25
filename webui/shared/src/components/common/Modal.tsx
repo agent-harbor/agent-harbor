@@ -39,6 +39,18 @@ export type ModalSize = keyof typeof WIDTH;
 
 /** The open modals, the top-most last: only it answers Escape. */
 const openModals: symbol[] = [];
+/** Each open modal's panel, for `isTopModal`. */
+const panels = new Map<symbol, () => HTMLElement | undefined>();
+
+/**
+ * Whether `panel` is the top-most open modal's: a dialog with its own key
+ * model (`closeOnEscape={false}`) answers a key only then, wherever the
+ * focus is (the body included), so a modal stacked above it keeps its keys.
+ */
+export function isTopModal(panel: Element | null | undefined): boolean {
+  const top = openModals[openModals.length - 1];
+  return !!panel && top !== undefined && panels.get(top)?.() === panel;
+}
 
 export interface ModalProps {
   /** The title (the dialog's accessible name unless `ariaLabel` is given). */
@@ -107,6 +119,7 @@ export function Modal(props: ModalProps): JSX.Element {
 
   onMount(() => {
     openModals.push(me);
+    panels.set(me, () => panel);
     document.addEventListener('keydown', onKey);
     queueMicrotask(() => {
       if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true });
@@ -115,6 +128,7 @@ export function Modal(props: ModalProps): JSX.Element {
   onCleanup(() => {
     const index = openModals.indexOf(me);
     if (index >= 0) openModals.splice(index, 1);
+    panels.delete(me);
     if (typeof document === 'undefined') return;
     document.removeEventListener('keydown', onKey);
     if (
