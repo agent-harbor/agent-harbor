@@ -195,8 +195,8 @@ An estimate of the words the operator read, by method:
   [gaze record](../Eye-Tracking.md#the-gaze-record) whose object is text,
   `min(words(object), dwell_ms / 1000 × reading_cap / 60) × quality`, summed.
   It uses the record's `quality`, so a webcam's estimate counts less than a
-  dedicated tracker's. This is a second consumer of gaze records, proposed as
-  an amendment to [Eye-Tracking.md](../Eye-Tracking.md#reading-estimate-statusproposed):
+  dedicated tracker's. This is a second consumer of gaze records, an amendment
+  (approved by the operator, 2026-11-25) to [Eye-Tracking.md](../Eye-Tracking.md#reading-estimate-statusapproved):
   the records are reduced to word counts inside the front-end, and no
   reference, label or timing leaves it.
 

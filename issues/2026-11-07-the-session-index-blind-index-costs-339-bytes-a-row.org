@@ -113,3 +113,25 @@
   blind index") does not hold for the coding-session index, and the choice
   among the options above, or an FTS5 coding-session index (a spec change
   reversing SDS3 decision 5), is the operator's.
+
+* Decision (2026-11-25, Zahary Karadjov, relayed by fsa-mgr)
+
+  One kind of index for coding sessions and chat history, reversing SDS3
+  decision 5: on SQLite, FTS5 with porter-stemmed =unicode61= words and a
+  =trigram= table (or whatever SQLite supports most efficiently for those
+  two query types), contentless or external-content so no text is stored
+  twice; on PostgreSQL, whatever it supports most efficiently (a stored
+  =tsvector= with GIN for words and =pg_trgm= GIN for substrings, for
+  example); the two stores share query semantics, not a layout. Index
+  features become a per-store setting (=words=, =identifier-parts=,
+  =vocabulary-trigrams=, =full-trigrams=) and search reports what its store
+  can serve; identifier parts (camelCase, PascalCase, snake_case,
+  kebab-case, dotted and path segments) are split in our own code into an
+  extra token stream for both backends. FSA13's local import is run again to
+  measure, on each backend, four options: (a) words only, (b) words plus full
+  trigrams, (c) words plus vocabulary trigrams, (d) words plus identifier
+  parts: size per session, fleet estimate, search latency, and which
+  queries each cannot answer. The default is chosen on those numbers.
+  Recorded in Encrypted-Chat-History-Database.md "The coding-session index
+  moves onto FTS5". This issue closes when the token rows are retired and
+  the re-run's fleet estimate fits the hub.

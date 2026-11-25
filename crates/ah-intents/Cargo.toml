@@ -1,0 +1,18 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-intents"
+description = "The intents resolver: agent-harbor:// intents decided by origin (specs/Intents.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ah-config-types = { workspace = true }
+ah-link-surface = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

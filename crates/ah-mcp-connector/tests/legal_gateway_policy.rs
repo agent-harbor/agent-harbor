@@ -195,7 +195,7 @@ async fn the_packaged_legal_policy_passes_reads_and_refuses_deletion_drafts_and_
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    let expected: Vec<&str> = policy.read_only_tools.iter().map(String::as_str).collect();
+    let expected: Vec<&str> = policy.read_only_tool_names().collect();
     assert_eq!(listed, expected);
 
     // The read reached PandaDoc and came back normalised.

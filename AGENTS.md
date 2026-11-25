@@ -167,12 +167,22 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
 `policies/agents-landing-queue.md`.
 
 - **Registered branch (the landing queue).** Your launcher or manager ran
-  `python3 scripts/land_queue.py register --branch <b> --session <handle> [--manager <handle>]`.
-  It refuses a handle the fleet hub does not know, since no notice could
-  reach it: `ah session show --server <hub> <handle>` answers 404 for one.
-  A manager handle gets a copy of any notice the session certainly missed.
+  `python3 scripts/land_queue.py register --branch <b> --session <handle> --hub macbook-2012 [--manager <handle>]`.
+  Notices go to the handle's first word, verbatim, through the hub, which
+  resolves a session's full Name as `ah session show --server <hub> <handle>`
+  prints it (`<host>:<window>` for a fleet session) or its session id, never
+  a bare `<window>@<manager>`. Registering checks each handle that way and
+  refuses one the hub does not know, except a tmux window on the registering
+  host with no hub session behind it, which only the queue's `--remote-notify`
+  route reaches (it warns). With no hub named it refuses; `--unverified`
+  skips the check. A manager handle gets a copy of any notice the session
+  certainly missed.
   You `git push origin <b>`, which runs only the changed-file checks, never the
-  whole-workspace lint. Each push of a registered branch asks the queue to land
+  whole-workspace lint. The push reads the registration from the record store
+  above the checkout, or above its main checkout for a `git worktree add`
+  elsewhere; with neither, it stops before the lint and asks you to name one
+  (`AH_LANDING_STORE=<path>`, or `AH_LANDING_STORE=none` for an unregistered
+  branch, which is then linted whole). Each push of a registered branch asks the queue to land
   that tip, so push work in progress to an unregistered `<b>-wip` instead (it
   is gated like any unregistered push). The queue merges it into `agents` with
   other branches (up to 4), gates the merged tree once with the full pre-push

@@ -5,7 +5,7 @@
   :last_updated: 2026-11-25
   :current_milestone: CLD-M1
   :manager: @cloud-mgr
-  :next_steps: CLD-M2: built and tested, landing as agent-harbor PR 708; then the five live checks on the operator-cleared canary account (approval answer, HTTP create, archive, multi-repo attach, watch), after which CLD-M2 can be marked completed.
+  :next_steps: CLD-M2: built, tested and merged (agent-harbor PR 708, 717a7ff3b5); partially_completed until the five live checks run on an operator-cleared canary account (approval answer, HTTP create, archive/delete, multi-repo attach, watch), after which it can be marked completed.
   :executive_summary: Agent Harbor runs, watches and lands batches of Claude Code cloud sessions on any account without the operator: a session registry with fixed states, a preflight per account, vault-held full logins, a launcher with a depletion policy, and landing from a fleet host.
   :END:
 
@@ -52,7 +52,7 @@
 
 ** CLD-M2: Cloud API client, registry, `list` / `status` / `log` / `send`
    :PROPERTIES:
-   :status: in_progress
+   :status: partially_completed
    :depends_on:
    :complexity: large
    :END:
@@ -96,6 +96,7 @@
       status: passing
 
 *** Notes
+    - 2026-11-25, status: =partially_completed=. Deliverables 1 to 3 are merged into =agents= (PR 708, merge commit =717a7ff3b5=); deliverable 4, the live checks below, is still pending and waits for an operator-cleared account.
     - 2026-11-24, status: the three build deliverables are done and every CLD-M2 test above passes; CLD-M2 stays =in_progress= only for the live-verify deliverable.
     - 2026-11-24, landing: agent-harbor PR 708 (=cld-registry= into =agents=, merge commit, merged by =cloud-mgr=).
       - The post-merge proofs are posted on the PR: ah-local-db (cloud_sessions, migration_policy, test_postgres), ah-claude-cloud, the ah-cli cloud tests and the ah-rest-server =cloud_sessions_api= and OpenAPI tests.
@@ -104,10 +105,15 @@
       - 2026-11-25: a re-merge of =agents= =7ebb63efa6= could not be committed: the pre-commit hook =cargo-lock-is-locked= failed on =platform/Cargo.lock=, because =agents= had added the crate =ah-proc-contain= and the pinned platform lock (=2052c5d9=) lacked it. This was pre-existing on clean =agents=. It cleared when =agents= moved the platform pin to =bcba2df6= (=08cb0d85ca=); the merge of =agents= =6924a37ffa= then passed every hook. The platform lock was never edited here.
     - Live checks still to run (deliverable 4), each on a canary session of an account the operator has cleared, never on the read-only capture login:
       - Answer a =can_use_tool= =control_request= with a =control_response= (shape in the spec's request-shapes table) and see the session leave =waiting-approval=. Answering is CLD-M4's command; here it only verifies the endpoint.
+        - Client today: =EventFacts::from_events= finds the newest =can_use_tool= request that no later =control_response= or =control_cancel_request= with its =request_id= answers, and the state is then =waiting-approval=; =pending_action= (=tool_name=, =request_id=) is read from the session. The only POST the client makes is one =user= event (=send=). It has no =control_response= call yet.
       - Create a session over HTTP (=POST /v1/code/sessions=), not through =claude --cloud=.
+        - Client today: no create call. It lists sessions (with cursor and id dedupe) and reads one; sessions are created by =claude --cloud= (CLD-M3's launcher).
       - Archive (=POST …/archive=) and, if an endpoint exists, delete; confirm =ah cloud send= then exits 7.
+        - Client today: no archive or delete call. A session whose =status= is =archived= maps to the state =archived=; =send= refuses it with exit 7 (=session_archived=) before any request; =list= hides archived sessions unless =--all=; =log --follow= stops at an archived session. All of this is tested on fixtures only.
       - Attach two repositories to one session.
+        - Client today: no attach call. =config= (with =config.sources=, repository and revision) is kept raw; =current_branches= is read as an object, a list or a string, and the registry unions branches. =is_repository_attach_approval= (rule 3) is provisional, a text match on the approval's tool name and request text, until a live attach approval is captured.
       - =GET /v1/code/sessions/watch= (SSE, =Last-Event-ID=).
+        - Client today: no SSE. =log --follow= polls the events endpoint and resumes from the last cursor (=events_walk=), ending at an archived or failed session.
       - Also confirm two points the fixtures could not: how the events stream answers its real last page (the client ends a walk on an empty page, or one with nothing new), and the =.claude.json= location the account label is read from.
       - Record each result in the "verified surface" table of Claude-Code-Web.md.
     - 2026-11-24, workspace finding for the fleet owner (no data loss, nothing repaired or deleted in any cache):

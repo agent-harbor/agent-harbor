@@ -272,6 +272,15 @@ pub struct SchemaRoot {
     #[schemars(with = "ah_config_types::badges::BadgesConfig")]
     pub badges: Option<ah_config_types::badges::BadgesConfig>,
 
+    /// `[intents]`: how `agent-harbor://` intents from links are decided
+    /// (`specs/Intents.md` § Open a session popup). Its one key,
+    /// `intents.from-links.session-popup`, is security-critical on the ladder
+    /// `open` < `ask`; see `ah_config_types::intents`. The section's own
+    /// schema, so a misspelled key is reported by name.
+    #[serde(default)]
+    #[schemars(with = "ah_config_types::intents::IntentsConfig")]
+    pub intents: Option<ah_config_types::intents::IntentsConfig>,
+
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.
     /// See `specs/Plugin-Framework.md`.

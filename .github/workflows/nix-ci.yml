@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Nix CI Workflow
-# Consolidates Nix builds, dev shells, install script deployment, and distro tests.
+# Consolidates Nix builds, dev shells and install script deployment. The
+# distribution test is install-script-distro-test.yml.
 # All jobs use native GitHub Actions dependencies (no busy loops/polling).
 
 name: Nix CI
@@ -23,11 +24,6 @@ on:
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
-    inputs:
-      distros:
-        description: 'Distros to test (comma-separated, or "all")'
-        required: true
-        default: 'all'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.head_ref || github.ref_name }}
@@ -424,69 +420,13 @@ jobs:
           number: ${{ github.event.pull_request.number }}
           message: ${{ steps.pr-comment.outputs.body }}
 
-  # ============================================================================
-  # Job 4: Generate the distro test matrix
-  # ============================================================================
-  # Runner-mode switch, inline form (metacraft-dev-guidelines
-  # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):
-  # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
-  # any other value resolves to the self-hosted labels (fail-safe). No
-  # preflight job, so a saturated fleet does not queue a job twice.
-  generate-test-matrix:
-    if: github.event_name != 'push'
-    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
-    timeout-minutes: 10
-    outputs:
-      matrix: ${{ steps.generate.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Generate test matrix
-        id: generate
-        env:
-          DISTROS: ${{ github.event.inputs.distros || 'all' }}
-        run: |
-          MATRIX=$(./tests/install-script-distro-test/distro-test.sh matrix "$DISTROS")
-          # Output for debugging
-          echo "Generated matrix:"
-          echo "$MATRIX" | jq .
-          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+  # The install script's distribution test (tests/install-script-distro-test)
+  # moved to install-script-distro-test.yml, which runs nightly and on release
+  # dry runs instead of on every pull request: operator decision H2 (a),
+  # Zahary Karadjov, 2026-11-25 (tests/install_script_distro_schedule_contract.py).
 
   # ============================================================================
-  # Job 5: The install script on each distribution (IS-M2)
-  # ============================================================================
-  # This branch's bundle, piped into each distribution container's own sh with
-  # --yes (it installs agent-harbor), against the production repositories; the
-  # expected outcome per distribution is listed in the harness.
-  test-distro:
-    if: github.event_name != 'push'
-    needs:
-      - generate-test-matrix
-    # The harness drives a Docker daemon; the generic ephemeral pools'
-    # golden image carries one (probed 2026-10-23), so no `nixos` label.
-    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Test the install script on ${{ matrix.distro }}
-        env:
-          AH_TEST_LOG_DIR: ${{ runner.temp }}/install-script-distro-logs
-        run: ./tests/install-script-distro-test/distro-test.sh run "${{ matrix.distro }}"
-
-      - name: Upload test logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-logs-${{ matrix.safe_name }}
-          path: ${{ runner.temp }}/install-script-distro-logs/*.log
-          retention-days: 7
-
-  # ============================================================================
-  # Job 6: Summary
+  # Job 4: Summary
   # ============================================================================
   summary:
     if: github.event_name != 'push' && always()
@@ -494,7 +434,6 @@ jobs:
       - build-devshell
       - build-package
       - build-install-script
-      - test-distro
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
     steps:
@@ -513,5 +452,5 @@ jobs:
           ./scripts/nix-pkg-build.sh comment \
             --format summary \
             --deployment-url "${{ needs.build-install-script.outputs.deployment-url }}" \
-            --job-status "Build Devshells=${{ needs.build-devshell.result }},Build Packages=${{ needs.build-package.result }},Build Install Script=${{ needs.build-install-script.result }},Distro Tests=${{ needs.test-distro.result }}" \
+            --job-status "Build Devshells=${{ needs.build-devshell.result }},Build Packages=${{ needs.build-package.result }},Build Install Script=${{ needs.build-install-script.result }}" \
             >> "$GITHUB_STEP_SUMMARY"

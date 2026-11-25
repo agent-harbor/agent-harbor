@@ -111,9 +111,9 @@ inject_as = { env = "LEDGER_API_KEY" }
 [connector_policy]
 department = "finance"
 allowed_egress_hosts = ["api.ledger.test"]
-read_only_tools = ["ledger.balance.get"]
+read_only_tools = [{ tool = "ledger.balance.get", capability = "ledger.read" }]
 write_gated_tools = [
-  { tool = "ledger.refunds.create", approval_category = "spend.approve", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" },
+  { tool = "ledger.refunds.create", capability = "payments.refund", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" },
 ]
 "#;
 
