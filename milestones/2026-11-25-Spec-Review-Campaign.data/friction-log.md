@@ -135,3 +135,20 @@ Entry format:
 - Category: tool-defect (hook policy)
 - Project-agnostic? yes: a queue meant to serialise builds should not hold pushes that touch only documentation
 - Follow-up: retry scheduled; no bypass
+
+## 2026-11-26 A push from a worktree inside an uninitialised workspace cannot pass the pre-push check
+
+- Where: `repro check --mode=pre-push` (reprobuild 0.2.35) from agent-harbor's pre-push hook, in a worktree under `~/ah/dev` on m4, whose `workspace-projects.md` says "No projects have been initialized"
+- What happened: after the landing queue released and a fresh worktree needed `git submodule update --init platform` before `cargo metadata` worked (so the clippy gate could see that the push touches no compiled file), `repro check` refused: "requires either `.repro/workspace-state.toml` or a <project> argument; neither was present at /Users/zahary/ah/dev". The remedy it prints, `repro workspace enable <project>`, changes the shared workspace's recorded membership and checks out repos, which is not a campaign's call. I did not run it and did not use `--no-verify`
+- Expected: Recording-Issues says a finding is recorded when it is on the owning repository's mainline and to push it at once
+- Category: environment, guide-gap (the push route for a docs-only change from an uninitialised workspace is undocumented)
+- Project-agnostic? partly: "a hook that needs workspace state should say which workspace to push from" is general; the workspace specifics stay here
+- Follow-up: the two issues are landed by a session in an initialised workspace on arch (`~/ah/spec-review-fixes`, cut with `repro branch --unstable`)
+
+## 2026-11-26 A fresh worktree's first push needs the platform submodule or the gate lints the whole workspace
+
+- Where: agent-harbor `clippy-push-gate` ("`cargo metadata` failed, so what the push reaches is unknown -> whole workspace")
+- What happened: the gate fell back to a whole-workspace clippy, which then tripped the 42 GiB cargo disk guard on m4, for a push of two `.org` files. After `git submodule update --init platform` (25 MB) it correctly reported "changes no file a workspace member compiles -> nothing to lint"
+- Category: tool-defect (the fallback is the most expensive answer to an unanswerable question)
+- Project-agnostic? yes: a gate that cannot classify a push should say what to initialise before it starts a build
+- Follow-up: none yet

@@ -17,6 +17,7 @@ resume protocol in the sibling `.data/README.md`.
    `@manager spec-review` (`fleet-campaign status`). Judge liveness by process,
    never by file mtimes. Answer a waiting session only if the plan or specs
    settle it; otherwise note it for the operator.
+   2b. Fix session on arch: window `fix-ah-bundle@spec-review` (`ssh arch tmux list-windows -t ai` or `fleet-campaign status`), workspace `~/ah/spec-review-fixes`. Check it with `fleet-campaign` (liveness by process); expected final lines `ISSUE <file> FIXED` for the two `ah bundle` issues. Confirm the issue records reach `origin/agents`.
 3. Host health: `df -h /nix` against the 42 GiB floor, and any `nix develop` or
    `ah` process the manager started, by PID.
 4. Online reviews (from M4 on): a review with no saved raw answer, or an answer
