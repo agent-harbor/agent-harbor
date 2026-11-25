@@ -1496,6 +1496,7 @@ dependencies = [
  "ah-history-adapters",
  "ah-hub-metrics",
  "ah-identity-provider",
+ "ah-intents",
  "ah-ipc",
  "ah-key-custody",
  "ah-lib-loader",

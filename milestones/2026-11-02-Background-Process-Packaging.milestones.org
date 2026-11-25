@@ -2440,6 +2440,106 @@
       description: In a release dry run on agents, the x64 job builds only x64 (one MSI, one NSIS installer, no win-arm64-unpacked), finishes inside its limit with its step durations logged, uploads only the installers, and its app reports the run's version; the arm64 job, once REL-M3's arm64 build lands, packages only aarch64 files. The run ID is recorded here and in the 0.7.0 release file (REL-M6).
       status: pending (not run)
 
+** BPP-M2u: Windows: one MSI installer, signed inside the build, updated from channel 3
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: BPP-M2w
+   :complexity: large
+   :requires: os.windows
+   :next_steps: Row (c) is implemented on agents (in-build signing, the metadata check, the inner-binary verification); it is ticked when a Windows release dry run that signs passes "Verify the installers and the binaries inside them are signed". Rows (a) and (b) are the MSI-only change (dropping NSIS). Row (d), the updater design with the evaluation of off-the-shelf MSI updaters, goes to the operator for approval before any updater code; rows (e) to (g) follow it.
+   :END:
+
+   Operator decisions of 2026-11-25 (Zahary Karadjov) on
+   =bpp-msi-only-question.md=, recorded in =bpp-answers-2026-11-25.md=:
+   - *Part 3:* auto-update from static hosting on channel 3
+     (=downloads.agent-harbor.com=), working end to end: the release
+     publishes the metadata, its hash matches the signed bytes, and a
+     test-first Windows end-to-end test proves it.
+   - *MSI1 (b), Part 6:* MSI only, with an updater of our own design or an
+     off-the-shelf one that installs MSI packages (to be evaluated in the
+     design, Part 6 addendum). NSIS is dropped; the MSI stays dual-purpose,
+     and its per-machine =Path= component is fixed (MSI3 is moot). The
+     NSIS/MSI audit of the question file (§1) is kept for migration.
+   - *MSI2 (a):* the app checks for updates and notifies; it installs only
+     at the user's request, with UAC for a per-machine install.
+     =DISABLE_AUTOUPDATER=1= in the user or machine environment turns the
+     updater off (the IT switch). Recorded here; the updater is row (f).
+   - *MSI4 (a):* every Windows binary is signed inside electron-builder
+     (=build-resources/customSign.cjs= as =win.signtoolOptions.sign=,
+     =publisherName= set), and a check fails the job when the update
+     metadata does not hash the signed bytes. Row (c).
+   - *MSI5 (a):* this milestone is a prerequisite of the first *signed*
+     Windows publication on channel 3. The 0.7.0 release
+     ([[file:2026-11-23-Version-0.7.0-Release.milestones.org][Version 0.7.0 Release]],
+     REL-M3) depends on it only if the signing certificate exists when 0.7.0
+     is cut. Nothing Windows is published on channel 3 unsigned, so without
+     the certificate this milestone gates nothing in 0.7.0.
+
+*** Deliverables
+    Tests first: each Verification entry is written and fails on today's
+    tree before its row is implemented.
+    - [ ] (a) Spec text for the MSI-only installer in specs/Packaging.md
+      (§ "Windows Packaging", the install script, Installation Methods), for
+      approval. Owned by the MSI-only change.
+    - [ ] (b) One installer: =win.target= is =msi= only; =installer.nsh=, the
+      NSIS recipes, toolset and tests are removed; the MSI's per-machine
+      =Path= component is fixed. Owned by the MSI-only change.
+    - [ ] (c) Signing inside electron-builder: =customSign.cjs= wired in
+      =electron-builder.yml= with =signingHashAlgorithms: [sha256]=,
+      =publisherName= and =signExts= (=.dll=, =.node=); the post-build
+      signing step removed from both Windows release jobs;
+      =scripts/check-windows-update-metadata.py= after every Windows build;
+      =verify-windows-installer-signatures.ps1 -Contents= checks every PE
+      file the installers install
+      ([[file:../issues/2026-11-25-the-windows-release-signs-its-installers-after-electron-builder-packs-them-so-every-binary-inside-is-unsigned.org][issue 2026-11-25, unsigned inner binaries]]).
+      Implemented and tested on Linux; ticked when a signing Windows dry run
+      passes the checks.
+    - [ ] (d) The updater design, as a spec for approval before any code
+      (Part 6): the source (channel 3's =windows/latest/SHA256SUMS= or a
+      per-arch metadata file, no downgrade); verification of the SHA-256 and
+      the Authenticode signature exactly as =install.ps1= step 6 checks
+      them; never force-closing (Restart Manager closes applications in a
+      silent install, so it refuses or defers while sessions are live and
+      handles the GUI and the Background Process itself); per-machine
+      installs per MSI2 (a) and =DISABLE_AUTOUPDATER=; where the updater
+      lives and how it stays out of the payload it replaces; security
+      (download location, ACLs, the time between verifying and installing,
+      the elevation boundary); the evaluation of off-the-shelf MSI updaters
+      (WinSparkle, NetSparkle, winget, App Installer, Omaha, commercial
+      ones) and a recommendation.
+    - [ ] (e) Channel 3 publication of what the updater reads, in an order
+      in which a client never sees metadata naming a file not yet uploaded,
+      with a forward-only rule for every moving file (=republish_tag= of an
+      older tag never moves it back), and a staging prefix for dry runs.
+      Pending (d).
+    - [ ] (f) The updater in the app, as approved in (d). Pending (d).
+    - [ ] (g) The channel probe's Windows row checks the updater's metadata
+      (switched on with the first signed release). Pending (d).
+
+*** Verification
+    - test_name: windows_signing_contract_test
+      file: tests/windows_signing_contract_test.py
+      description: electron-builder.yml wires customSign.cjs with SHA-256 only, the publisher and .dll/.node signing; no recipe overrides it; no release.yml step signs after the build; both Windows jobs give the build step the signing secrets and the gate's `required`, check the update metadata after the build and verify the installers' contents whenever they signed; the MSI stays a target; no latest.yml or blockmap is collected (row (c)).
+      status: passing
+    - test_name: custom_sign_hook_test
+      file: tests/custom_sign_hook_test.cjs
+      description: The hook's decisions for every argument and environment electron-builder 26.18.1 can hand it: Azure, the development certificate, no credentials (skip, or fail when required), a non-SHA-256 or nested call refused, the path one argument and no secret on any command line, a signer failure fails the build; the real default export runs the real script, which refuses off Windows (row (c)).
+      status: passing
+    - test_name: check_windows_update_metadata_test
+      file: tests/check_windows_update_metadata_test.py
+      description: SHA256SUMS, latest.yml and .blockmap fixtures with matching and mismatching hashes and sizes; an installer changed after hashing fails; a directory with no metadata passes; a blockmap built by electron-builder's own buildBlockMap is accepted where app-builder-lib is installed (row (c)).
+      status: passing
+    - test_name: VerifyInstallerSignatures.Tests.ps1 (Test-AhTreeSignatures, Test-AhPortableExecutable)
+      file: tests/install-script-windows/VerifyInstallerSignatures.Tests.ps1
+      description: PE detection by header, and the tree check reporting each unsigned or untimestamped inner binary by path, a missing required binary and a tree with no PE file (row (c)). Expanding a real installer needs Windows and is covered by the dry run below.
+      status: passing
+    - test_name: release.yml (dry_run, signing) :: build-windows-x64 signs inside electron-builder
+      description: In a release dry run with the signing secrets, "Check the update metadata covers the installers' bytes" and "Verify the installers and the binaries inside them are signed" pass: the MSI's administrative install holds only Valid, timestamped PE files, resources\cli\ah.exe and ah-background.exe among them. The run ID is recorded here and in the issue (row (c)).
+      status: pending (needs the signing certificate)
+    - test_name: windows_auto_update_e2e
+      description: Test-first, on a Windows runner, adapted to the MSI as Part 3 requires: install N, update to N+1 from a local static server, a corrupt download and an untrusted signature refused, a downgrade ignored, an update deferred while a session is live, DISABLE_AUTOUPDATER sends no request (rows (d) to (f)).
+      status: pending (not written; waits for (d))
+
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:
    :status: partially_completed

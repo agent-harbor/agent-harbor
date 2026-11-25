@@ -71,6 +71,7 @@ pub mod data_access_cmd;
 pub mod design_cmd;
 pub mod detach;
 pub(crate) mod display_session;
+pub mod drive_join_confirm;
 pub mod editor;
 pub mod editor_mux;
 pub mod email_threads_cmd;

@@ -1,0 +1,43 @@
+#+TITLE: The memory guard's probe test assumes every test process holds more than a megabyte
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ 965fadd078 (=agents=), on nixos-ci-bare-002
+  :area: crates/ah-memory-guard/src/tests.rs (=the_probe_measures_this_process=)
+  :END:
+
+* Observed
+
+  =the_probe_measures_this_process= fails on nixos-ci-bare-002:
+
+  #+begin_example
+  a test process holds more than a megabyte: 471040
+  #+end_example
+
+  It fails the same way with and without the AH-MEM-CAP daemon-cap change
+  (reverted for the run), so it is not that change. On nixos-ci-bare-004 the
+  same test passed the same day (2026-11-25, 21/21 in the memory-guard set).
+
+* Expected
+
+  =specs/Process-Memory-Bounds.md= § The memory guard: the footprint is the
+  process's own anonymous, shared and swapped memory (=RssAnon= + =RssShmem=
+  + =VmSwap=). The test should check that the probe reads this process's
+  =/proc/self/status=, which any positive value read back from the same file
+  shows; it asserts instead that the value exceeds 1 MiB. A nextest process
+  running one filtered test can hold less: a footprint of 460 KiB here.
+
+* Cause (suspected)
+
+  The 1 MiB floor is a guess about the size of a test process, not part of
+  the probe's contract. Hosts differ in what a small process holds (glibc
+  arena setup, thread count, the test runner's environment).
+
+* Fix direction
+
+  Make the probe observable instead of its size guessed: allocate and touch a
+  known amount (say 8 MiB) inside the test and assert the footprint grows by
+  about that much, which is what the guard depends on. Not done in passing:
+  it is a change to an existing test.
