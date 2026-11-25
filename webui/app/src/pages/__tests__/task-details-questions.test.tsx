@@ -23,7 +23,7 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import { StorybookProviders } from '../../stories/MockProviders';
 import { FakeInboxProvider } from '../../stand-ins/inbox';
-import { manyFeedbackRequests } from '../../stories/fixtures/feedback';
+import { manyFeedbackRequests, richFeedbackRequests } from '../../stories/fixtures/feedback';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
@@ -366,5 +366,51 @@ describe('a question row opens in place (FB-26; the operator, 2026-11-25)', () =
     expect(at('150ms, 0s')).toBe(150);
     expect(expandTransitionMs(undefined)).toBe(0);
     element.remove();
+  });
+});
+
+describe('no fork point inside an open question (TDP-AREQ7; the operator, 2026-11-25)', () => {
+  // The operator: the "fork here" UI appeared on the line between a
+  // question's choices and its submit button. The strip lies over the feed;
+  // the feed is its own stacking context, so the feed's fork points never
+  // come up through the open form, and the strip has none of its own.
+  async function expectNoForkPointInStrip(formTestId: string) {
+    const form = await screen.findByTestId(formTestId);
+    const strip = screen.getByTestId('feedback-requests');
+    expect(strip.contains(form)).toBe(true);
+    await waitFor(() =>
+      expect(
+        document.querySelectorAll('[data-testid="branch-insertion-point"]').length,
+      ).toBeGreaterThan(0),
+    );
+    expect(strip.querySelector('[data-testid="branch-insertion-point"]')).toBeNull();
+    // The stacking contract: the strip's slot is positioned at z-20 over a
+    // feed that is an isolated stacking context (jsdom has no hit testing;
+    // the Storybook check hovers the line between choices and submit).
+    const slot = screen.getByTestId('feedback-requests-slot');
+    expect(slot.classList).toContain('relative');
+    expect(slot.classList).toContain('z-20');
+    const feed = screen.getByTestId('activity-timeline');
+    expect(feed.classList).toContain('isolate');
+    expect(feed.contains(strip)).toBe(false);
+  }
+
+  it('a plain question: its field and its Send are one unit', async () => {
+    renderPage(twelve(), 'fb-many-7');
+    await expectNoForkPointInStrip('feedback-request-form-fb-many-7');
+  });
+
+  it("the agent's custom form: a sandboxed frame inside the one open row", async () => {
+    const base = defaultTaskDetailsFixture();
+    const fixture = {
+      ...base,
+      feedback: [...(base.feedback ?? []), ...richFeedbackRequests(base.session.id)],
+    };
+    renderPage(fixture as ReturnType<typeof twelve>, 'fb-rotation-policy');
+    await expectNoForkPointInStrip('feedback-request-form-fb-rotation-policy');
+    const frame = screen.getByTestId('feedback-form-frame');
+    expect(frame.tagName).toBe('IFRAME');
+    // Scripts only: an opaque origin, no access to the page's DOM or styles.
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
   });
 });

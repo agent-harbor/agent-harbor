@@ -484,9 +484,12 @@ some sort"
   **Order:** outstanding feedback items (questions, approvals; TDP-AREQ22,
   FEED-53) stay first at the top of the column; the sticky message sits
   directly under them, both fully visible, never overlapping. An open
-  question grows in place ([feedback.md](feedback.md) FB-26, FB-27): the
-  strip grows down over the feed and this sticky message, and takes its
-  collapsed height again when the question closes. The sticky message reflows
+  question grows in place ([feedback.md](feedback.md) FB-26, FB-27), in
+  120 ms at Normal motion speed (`--motion-duration-fast`, scaled by
+  `ui.motionSpeed`, at once with motion off; the operator, 2026-11-25: "The
+  default speed for expanding questions/feedback-requests should be
+  higher"): the strip grows down over the feed and this sticky message, and
+  takes its collapsed height again when the question closes. The sticky message reflows
   nothing below it (an overlay over the scroll area with the scroll
   padding accounting for it), cross-fades ≤ 120 ms (instant under reduced
   motion), and works in both themes and for other operators' colours.
@@ -1024,7 +1027,18 @@ make it pretty".
   the × (or the composer's ×, or Esc in the composer) cancels the fork, and
   the feed returns to normal: the point offers Fork here again and nothing
   is dimmed.
-  _Check:_ `ActivityFeed.test.tsx` (marker, move, dismiss),
+  **Placement.** Fork points (and so the marker) stand only between
+  top-level rows (`beforeRow`), never inside one: an agent question's card
+  (prompt, choices, answer field, Send) is one row. The feed's root is its
+  own stacking context (`isolate`), so a point (z-20) never paints or takes
+  the pointer over the question strip growing over the feed. The operator,
+  2026-11-25: "There is an issue within the dialogs. The "fork here" UI
+  appears when the mouse is on the line that separates the content/choices
+  from the submit button": a feed point under the open question had won the
+  strip's z-20 by document order.
+  _Check:_ `ActivityFeed.test.tsx` (marker, move, dismiss; the question is
+  one row, the feed isolated), `task-details-questions.test.tsx` (no fork
+  point in an open question, the custom form included),
   `BranchInsertionPoint.test.tsx`, `task-details-fork.test.tsx`; stories
   `pages-taskdetails--card-fork-mode` (pending) and
   `pages-taskdetails--card-fork-dismissed`.
