@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (2026-11-20)
+  :status: resolved (2026-11-24)
   :recorded: 2026-11-20
   :observed_in: branch inbox-wait-state-m1 at 165534f6fa (Inbox-Prioritization M16), before it landed on agents
   :area: crates/ah-rest-server/src/inbox.rs, crates/ah-rest-server/src/wait_state.rs, crates/ah-rest-server/src/recording_summaries.rs, crates/ah-rest-server/src/handlers/sessions.rs
@@ -65,3 +65,28 @@
        file.
   - The probe sources are saved outside the repository with the M16 work
     notes. Add them to the suite with the fixes, as regression tests.
+
+* Resolution
+
+  Fixed on branch inbox-wait-state-m1 (2026-11-24); the four probes are in
+  the suite as regression tests, each of which failed on 165534f6fa:
+
+  1. The fold tracks what opened the wait, and the row keeps it in a new
+     =wait_source= column (migration =20261124000200=, fold version 2, so
+     the backfill rebuilds older rows). The list and the detail both copy
+     it from the row; the agreement test compares it and has a login
+     fixture. Test: =test_list_and_detail_agree_on_a_login_waits_source=.
+  2. A record is a delivery's only when the journal's reserved fields are
+     top-level keys of its payload. Test:
+     =test_text_naming_the_delivery_field_is_no_delivery=.
+  3. The inbox reads drifted rows re-projected in memory with the session's
+     current status, and their writes go to the background, 256 to a
+     transaction. Test:
+     =test_restart_with_status_drift_answers_in_100ms_for_5k_sessions=.
+  4. The maintainer rebuilds a delivered session's row from the merged
+     history once its fold is written, leaving it to the backfill only if
+     that fails. Test:
+     =test_a_delivered_answer_leaves_the_inbox_without_the_backfill=.
+
+  Spec: =specs/Session-Activity-States.md= § "The wait state is kept per
+  session", amendment 12.
