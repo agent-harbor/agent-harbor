@@ -1264,6 +1264,7 @@ async fn ensure_unified_daemon(
         // capped this at 10s and failed to reach a healthy-but-slow daemon under
         // load.
         overall_timeout: ah_server::client::daemon_discovery_timeout(),
+        launchd_registration: None,
     };
 
     if matches!(mode, DaemonizeMode::Never) {
@@ -1276,7 +1277,7 @@ async fn ensure_unified_daemon(
         }
     }
 
-    let stream = ah_server::ensure_daemon_running(opts.clone())
+    let stream = crate::daemon::launchd_start::ensure_daemon_running(opts.clone())
         .await
         .context("ensuring unified daemon is running")?;
     drop(stream);

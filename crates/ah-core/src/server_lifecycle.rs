@@ -626,6 +626,19 @@ fn is_port_available(port: u16) -> bool {
 ///
 /// `Ok(())` if the server was launched successfully, or an error if it failed.
 async fn launch_server(port: u16) -> Result<()> {
+    // DMI-AREQ1 decision D6: on macOS the daemon is started by launchd only,
+    // never as a child of this process. This port-based start cannot ask for
+    // a daemon on a given port through the registered LaunchAgent, so it is
+    // refused; the `ah` CLI starts the per-user daemon through launchd instead
+    // (`ah_cli::daemon::launchd_start`) and uses its REST endpoint.
+    if crate::resident::launchd_route_applies_here() {
+        return Err(Error::generic(format!(
+            "on macOS the Agent Harbor daemon is started by launchd only, so no server is \
+             started on port {port} from here; run any `ah` command that starts the daemon \
+             (for example `ah task` without `--execution server`, or `ah webui`) and use its \
+             REST endpoint"
+        )));
+    }
     // Find the path to the `ah` executable
     let ah_path = find_ah_executable()?;
 

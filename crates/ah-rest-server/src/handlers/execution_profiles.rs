@@ -472,7 +472,7 @@ pub async fn get_session_execution_contract(
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<ah_rest_api_contract::ExecutionContractRecord>> {
     // The same visibility rule as reading the session itself.
-    crate::handlers::sessions::require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    crate::handlers::sessions::require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let org_id = tenant_ctx.org_id().as_ref().to_string();
     let task_id = {
         let record = ah_local_db::SessionStore::for_database(state.db.as_ref(), &tenant_ctx)

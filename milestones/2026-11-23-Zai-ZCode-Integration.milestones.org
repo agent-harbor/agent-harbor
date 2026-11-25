@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), M8 (6130e8ee13); M9 (c4a1aa4b89, queued) and M10 with this change. Next: M12 (native TUI harness and question-automation matrix); M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
+  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), M8 (6130e8ee13); M9 (c4a1aa4b89) and M10 (35222f5063) queued; M12's question model (5bf3153ff3) queued; M13 with this change. Next: the e2e harness's ZCode agent type and M12's native-TUI matrix rows, then M14; M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
   :last_updated: 2026-11-25
   :current_milestone: M12
   :manager: @subs-mgr
@@ -327,38 +327,39 @@
 
 ** M12: Native TUI Harness and Question-Automation Matrix
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M8 M9 M10
    :END:
 
 *** Deliverables
-    - [ ] =QuestionAgent::Zcode=, capability descriptor per captured fixtures, recognizer verdict, golden screen, mode-entry table (spec obligations 1–8)
+    - [X] =QuestionAgent::Zcode=, capability descriptor per captured fixtures, recognizer verdict, golden screen, mode-entry table (spec obligations 1–8): =AskUserQuestion= with Claude Code's schema from =agent-requests/zcode/0.18.0= (native only, not plan-mode-only); =recognize_zcode= (=StructuredChoice=) over real 80x24 captures (single, multi, and the =Review answers= negative), whose last-question answer adds the review Enter (=review_step=); modes =build= (default) and =plan= (=--mode plan=); =ah session= features map ZCode
     - [ ] =matrix_native_tui.rs= and =native_tui_harness.rs= rows
+    - Deviations: the matrix rows need ZCode as an agent type of the end-to-end harness (=tests/e2e-tests/acp-client-runs-scenario=, where ZCode still falls back to OpenCode), which no milestone has yet; they land with it, next.
 
 *** Verification
     - test_name: test_capability_registry_matches_captured_fixtures_full_supported_set
       description: QuestionAgent::Zcode maps to AgentSoftware::Zcode and its descriptor agrees with agent-requests/zcode fixtures
-      status: pending
+      status: passing
       file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
     - test_name: test_native_tui_recognizer_per_supported_agent
       description: zcode has an explicit recognizer verdict backed by a golden screen
-      status: pending
-      file: crates/ah-scenario-format/src/agent_question/tui.rs
+      status: passing
+      file: crates/ah-scenario-format/tests/agent_question_tui.rs
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M6
    :END:
 
 *** Deliverables
-    - [ ] zcode in launcher/recording and sandbox-modes matrices (agent-matrix/sandbox-modes/zcode_sandbox_modes.rs)
+    - [X] zcode in launcher/recording and sandbox-modes matrices (agent-matrix/sandbox-modes/zcode_sandbox_modes.rs): =cell_zcode_default_sandbox=, =cell_zcode_no_sandbox= and =cell_zcode_allow_network= run =ah zcode --non-interactive= against a fake =zcode= (=AH_ZCODE_BINARY=), each checking a headless =--prompt= turn in =yolo= mode whose data root (=ZCODE_DATA_BASE_DIR=) is the launch home; the launcher/recording row is M6's =launcher_zcode_basic_scenario= and =test_all_agent_launchers_exist=
 
 *** Verification
     - test_name: zcode_sandbox_modes
       description: zcode runs under each sandbox mode with recording
-      status: pending
-      file: tests/e2e-tests/agent-matrix/sandbox-modes/
+      status: passing
+      file: tests/agent-matrix/sandbox-modes/tests/zcode_sandbox_modes.rs
 
 ** M14: Resume, Anti-Halting, and Fault-Injection Matrix
    :PROPERTIES:

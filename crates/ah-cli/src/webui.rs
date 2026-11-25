@@ -212,9 +212,10 @@ async fn ensure_daemon_url(
         // sockets and can take tens of seconds while still making progress;
         // giving up early would fail to reach a healthy daemon in the field.
         overall_timeout: ah_server::client::daemon_discovery_timeout(),
+        launchd_registration: None,
     };
 
-    let stream = ah_server::ensure_daemon_running(opts)
+    let stream = crate::daemon::launchd_start::ensure_daemon_running(opts)
         .await
         .context("ensuring unified daemon is running")?;
 
