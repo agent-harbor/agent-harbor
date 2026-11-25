@@ -1467,6 +1467,17 @@ impl TaskCreateArgs {
     /// reached when the caller asked for the server route without naming a
     /// server.
     async fn local_rest_base_url(&self) -> Result<String> {
+        // On macOS the daemon is started by launchd only (DMI-AREQ1 decision
+        // D6): use the per-user daemon, started through launchd, and its REST
+        // endpoint. Elsewhere the port-based start is unchanged.
+        if ah_core::resident::launchd_route_applies_here() {
+            crate::rest_cli::ensure_local_daemon_started()
+                .await
+                .context("Failed to start the local daemon for --execution server")?;
+            return crate::rest_cli::local_daemon_rest_base_url_from_pid_file(
+                &crate::daemon::resolve_active_pid_file_path(),
+            );
+        }
         let server_port = ah_core::server_lifecycle::ensure_server_running(None)
             .await
             .context("Failed to start local REST server for --execution server")?;

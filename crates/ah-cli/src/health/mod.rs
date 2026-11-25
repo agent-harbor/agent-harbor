@@ -204,7 +204,7 @@ pub enum HealthCommand {
     /// elsewhere.
     FixScreenRecording(grant_fix::FixGrantArgs),
     /// Restart the Agent Harbor daemon from this build, replacing a daemon of
-    /// another build or one that is not eligible for the desktop grants
+    /// another build (on macOS through launchd)
     /// (`specs/CLI/repo.md` § ah health fix-daemon, decision D4).
     FixDaemon(daemon_fix::FixDaemonArgs),
 }

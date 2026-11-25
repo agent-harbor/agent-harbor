@@ -443,24 +443,43 @@ upgrade
         self.assertEqual(preremove(self.work / "absent", "0.6.17-r1"), [], "no init script, no OpenRC call")
 
     def test_every_config_expander_expands_openrc_dir(self) -> None:
-        # The sed expanders. The package-upgrade harnesses lost theirs in
-        # 6ff98d45899: they expand through tests/native-linux-package-upgrade/
-        # nfpm-package-set.py, which takes its variables from
-        # tests/lib/nfpm_packages.py's stage(), checked below.
-        expanders = [ROOT / "scripts/build-lightweight-packages.sh",
-                     *sorted((ROOT / "tests/native-linux-package-upgrade").glob("*.sh"))]
-        checked = 0
-        for script in expanders:
+        # The configs are expanded in two ways. The release build's
+        # scripts/build-lightweight-packages.sh runs a sed list, which must name
+        # ${OPENRC_DIR} beside ${SYSTEMD_DIR}. The package-upgrade harnesses
+        # expand through tests/native-linux-package-upgrade/nfpm-package-set.py
+        # since BPP-M2p replaced their 24 sed copies with it (6ff98d45899): it
+        # takes its variables from tests/lib/nfpm_packages.py's stage() and its
+        # expand() refuses a name it was not given, so it is run here and its
+        # output read back.
+        sed_expanders = [ROOT / "scripts/build-lightweight-packages.sh",
+                         *sorted((ROOT / "tests/native-linux-package-upgrade").glob("*.sh"))]
+        sed_checked = []
+        for script in sed_expanders:
             text = script.read_text()
             if "s|\\${SYSTEMD_DIR}|" in text:
-                checked += 1
+                sed_checked.append(script.relative_to(ROOT).as_posix())
                 with self.subTest(script=str(script.relative_to(ROOT))):
                     self.assertTrue("s|\\${OPENRC_DIR}|" in text, "expands ${SYSTEMD_DIR} but not ${OPENRC_DIR}")
-        self.assertGreaterEqual(checked, 1, "vacuity guard: the expanders were found")
-        self.assertIn("OPENRC_DIR", self.variables, "tests/nfpm_oq_conflict_test.py stages OPENRC_DIR")
-        package_set = (ROOT / "tests/native-linux-package-upgrade/nfpm-package-set.py").read_text()
-        self.assertIn("from nfpm_packages import", package_set,
-                      "the harnesses' expander no longer takes tests/lib/nfpm_packages.py's variables")
+        self.assertIn("scripts/build-lightweight-packages.sh", sed_checked,
+                      "vacuity guard: the release build's sed expander was found")
+
+        harness_dir = ROOT / "tests/native-linux-package-upgrade"
+        python_expanders = sorted(script for script in harness_dir.glob("*.py")
+                                  if re.search(r"^from nfpm_packages import .*\bexpand\b", script.read_text(), re.M))
+        self.assertEqual([script.name for script in python_expanders], ["nfpm-package-set.py"],
+                         "the harnesses' Python expanders (a new one must be exercised below)")
+        staging = self.work / "harness-staging"
+        for directory in ("bin", "lib"):
+            (staging / directory).mkdir(parents=True, exist_ok=True)
+        output = self.work / "harness-agent-harbor.yaml"
+        command = [sys.executable, str(python_expanders[0]), "expand", "agent-harbor",
+                   self.variables["VERSION"], "x86_64", str(staging), str(output)]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expanded = output.read_text()
+        self.assertNotIn("${", expanded, "nfpm-package-set.py left a placeholder unexpanded")
+        self.assertIn(f"src: {INIT_SCRIPT}", expanded, "the harness config installs the repository's init script")
+        self.assertIn("OPENRC_DIR", self.variables, "tests/lib/nfpm_packages.py stages OPENRC_DIR")
 
 
 @unittest.skipUnless(os.environ.get("AH_OPENRC_CONTAINER_TEST") == "1",

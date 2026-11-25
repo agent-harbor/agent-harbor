@@ -82,12 +82,29 @@ pub trait GrantService: Send + Sync {
     /// Which build the running daemon is. Read-only.
     async fn daemon_build(&self) -> DaemonBuild;
 
-    /// Start the daemon from this build, if none is running. Fix actions only.
+    /// Make the daemon the one the grants belong to: start it from this build
+    /// if none is running (on macOS through launchd), and on macOS hand a
+    /// daemon launchd did not start over to one it did (DMI-AREQ1 decision
+    /// D6). A no-op for a launchd-started daemon. Fix actions only.
     async fn start_daemon(&self) -> Result<(), String>;
 
     /// Stop the running daemon (SIGTERM, its graceful shutdown) and wait for it
     /// to exit. Fix actions only, and only after the operator agreed.
     async fn stop_daemon(&self) -> Result<(), String>;
+
+    /// Whether the running daemon is one launchd did not start, on a platform
+    /// where the daemon is started by launchd (DMI-AREQ1 decision D6). Asks
+    /// launchd; changes nothing. `false` where it does not apply.
+    async fn started_outside_launchd(&self) -> bool {
+        false
+    }
+
+    /// Hand the running daemon over to a successor launchd starts, through
+    /// the hot-upgrade hand-over, and wait until the successor serves. Fix
+    /// actions only.
+    async fn hand_over_to_launchd(&self) -> Result<(), String> {
+        Err("the daemon is not started by launchd on this platform".to_string())
+    }
 
     /// Ask the daemon to raise the OS prompt for `grant`.
     async fn request(&self, grant: Grant) -> Result<RequestOutcome, String>;
@@ -197,9 +214,11 @@ impl GrantService for DaemonGrants {
         ];
         opts.spawn_env = std::env::vars_os().collect();
         // A running daemon of another build is not replaced here: that is
-        // `ah health fix-daemon`, which asks first.
+        // `ah health fix-daemon`, which asks first. One launchd did not start
+        // is handed over, so the request reaches the process the OS
+        // attributes the grant to.
         opts.version_match = ah_server::client::PayloadVersionMatch::AllowAny;
-        ah_server::client::ensure_daemon_running(opts)
+        crate::daemon::launchd_start::ensure_daemon_running(opts)
             .await
             .map(|_stream| ())
             .map_err(|error| format!("{error:#}"))
@@ -237,14 +256,74 @@ impl GrantService for DaemonGrants {
         }
     }
 
+    async fn started_outside_launchd(&self) -> bool {
+        let Ok(Some(route)) = crate::daemon::launchd_start::launchd_route_for_this_process() else {
+            return false;
+        };
+        let Some(pid) = ah_server::pidfile::read_pid_file_opt(&self.pid_file)
+            .ok()
+            .flatten()
+            .map(|file| file.pid)
+        else {
+            return false;
+        };
+        route.job_pid() != Some(pid)
+    }
+
+    async fn hand_over_to_launchd(&self) -> Result<(), String> {
+        let route = crate::daemon::launchd_start::launchd_route_for_this_process()
+            .map_err(|error| format!("{error:#}"))?
+            .ok_or_else(|| "the daemon is not started by launchd in this process".to_string())?;
+        let pid = ah_server::pidfile::read_pid_file_opt(&self.pid_file)
+            .map_err(|error| format!("cannot read the daemon's PID file: {error:#}"))?
+            .map(|file| file.pid)
+            .ok_or_else(|| "no daemon PID file names a running daemon".to_string())?;
+        ah_server::launchd_start::hand_over(
+            &route,
+            &self.pid_file,
+            pid,
+            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        )
+        .await
+        .map(|_successor| ())
+        .map_err(|error| format!("{error:#}"))
+    }
+
     async fn request(&self, grant: Grant) -> Result<RequestOutcome, String> {
-        let mut stream = self.connected().await?;
-        let reply =
-            ah_server::rpc::client::desktop_request_grant_on_stream(&mut stream, 1, grant.as_str())
-                .await?;
-        if !reply.ok {
-            return Err(String::from_utf8_lossy(&reply.error).into_owned());
-        }
+        let mut retried = false;
+        let reply = loop {
+            let serving = ah_server::pidfile::read_pid_file_opt(&self.pid_file)
+                .ok()
+                .flatten()
+                .map(|file| file.pid);
+            let mut stream = self.connected().await?;
+            let reply = ah_server::rpc::client::desktop_request_grant_on_stream(
+                &mut stream,
+                1,
+                grant.as_str(),
+            )
+            .await?;
+            let error = String::from_utf8_lossy(&reply.error).into_owned();
+            // A daemon launchd did not start hands over before it raises the
+            // prompt (DMI-AREQ1 decision D6): wait for the successor and ask
+            // it, once.
+            let handing_over = !reply.ok
+                && error.starts_with(&format!("{}:", ah_core::desktop_input::CODE_HANDING_OVER));
+            match (handing_over, retried, serving) {
+                (true, false, Some(predecessor)) => {
+                    retried = true;
+                    ah_server::launchd_start::wait_for_successor(
+                        &self.pid_file,
+                        predecessor,
+                        ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|error| format!("{error:#}"))?;
+                }
+                _ if !reply.ok => return Err(error),
+                _ => break reply,
+            }
+        };
         let name = String::from_utf8_lossy(&reply.outcome).into_owned();
         RequestOutcome::parse(&name)
             .ok_or_else(|| format!("the daemon answered an unknown outcome `{name}`"))

@@ -2179,10 +2179,9 @@ fn native_tui_question_verdict(
         // earlier `NoNativeTuiSurface` verdict was unverified and wrong). It is a
         // StructuredChoice exercised by `e2e_native_tui_question_real_agent_grok`.
         AgentType::Grok => Some((StructuredChoice, QuestionAgent::Grok)),
-        // MiniMax Code joins the native-TUI question matrix with its
-        // campaign's M12 (`QuestionAgent::MinimaxCode`, `ask_user` rendered as
-        // a questionnaire card); until then it has no registry axis here.
-        AgentType::MinimaxCode => None,
+        // MiniMax Code renders `ask_user` as a structured `Ask` card
+        // (`recognize_minimax_code`, 0.7.6 golden screens).
+        AgentType::MinimaxCode => Some((StructuredChoice, QuestionAgent::MinimaxCode)),
         // Goose via a schema-form elicitation.
         AgentType::Goose => Some((NoNativeTuiSurface, QuestionAgent::Goose)),
         // Gemini CLI renders a genuine structured `ask_user` choice list (Ink).
@@ -2241,6 +2240,11 @@ fn native_tui_question_scenario(agent: AgentType) -> Option<PathBuf> {
         // proxy shapes the `agentQuestion` into grok's genuine `ask_user_question`
         // tool call (Supported in grok 0.2.82).
         AgentType::Grok => {
+            Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
+        }
+        // MiniMax Code: the proxy shapes the `agentQuestion` into its genuine
+        // `ask_user` questionnaire (`build_tool_call`).
+        AgentType::MinimaxCode => {
             Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
         }
         _ => None,

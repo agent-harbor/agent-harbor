@@ -79,12 +79,17 @@ pass with the connect-log check too (m3, 2026-11-18;
 `e2e_grok_question_round_trip` took its own tracked skip on the ACP client
 watchdog, as before). Not yet done: the refusal for processes outside both
 shims (the static grok, which stays gated on Linux, and images that drop the
-preload, such as SIP-protected macOS binaries), qwen on Linux (its connects
-meet the bar once its usage statistics are off, but inside the external
-sandbox its marker cell's routed command finds the remote command-exec
-socket refused, though the cell passes outside it), and the per-agent
-runs for the other agents and for claude on macOS; the issue records each
-reason. Each `remote_agent_matrix` cell that runs a real
+preload, such as SIP-protected macOS binaries), qwen on Linux (outside the
+external sandbox its cell failed twice on 2026-11-25 on refused connects to
+the second address of a DashScope host the launch-time resolution had not
+seen; the native shim now also redirects every address a routed host
+resolves to in the agent's own process (host rules,
+[LLM-Request-Capture.md](LLM-Request-Capture.md) § Transparent
+interpose/MITM path), and with it the cell, gate opened locally, passed
+three runs out of three outside the sandbox and one inside it, with both
+DashScope addresses redirected; its gate is not yet opened in the tree), and
+the per-agent runs for the other agents and for claude on macOS; the issue
+records each reason. Each `remote_agent_matrix` cell that runs a real
 third-party agent reaches the scripted model backend through the production
 transparent request capture: the capture wrapper's connect redirect and its
 TLS MITM with the per-session CA

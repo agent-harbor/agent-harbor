@@ -32,7 +32,7 @@ Versioning is handled via a message prefix: `(version, length, ssz_bytes)`. Curr
 
 - `fd.open { path, flags, access, share } -> { ok, handle } | { err: FORWARDING_UNAVAILABLE, reason: "no_reflink|size_threshold|policy" }`
   - On success: Unix returns handle via `SCM_RIGHTS` on the control socket; Windows duplicates via `DuplicateHandle`.
-  - On failure: the server declines FD-forwarding **for that one file** and the shim falls back to KBP (the mounted volume) for that file only — the bounded T8 case in [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md). It is a per-open decision inside interpose mode, not a transport-selection statement; see [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1. Where no AgentHarborFS volume is mounted (Linux interpose without the optional branch view, [AgentHarborFS-Persistence.md § The interpose transport](AgentHarborFS-Persistence.md#the-interpose-transport), item 2) there is no KBP fallback: a declined directory is listed through `dir.*` below, and any other declined open fails.
+  - On failure: the server declines FD-forwarding **for that one file** and the shim fails that open — the bounded T8 case in [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md). Interpose mounts no volume, so there is nothing to fall back to; a declined directory is listed through `dir.*` below. (Implementation status: until [WA3d](../../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org) the Windows interpose launcher still mounts a WinFsp volume and the shim opens a declined file through it; see [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 5.8.)
 - `path.op { op: "rename|unlink|chmod|..." , args... } -> { ok }`
 - `dir.open { path, through_handle } -> { handle }`, `dir.read { handle, with_identities, with_dot_entries } -> { entries }`, `dir.close { handle } -> {}` — a directory's entries as the core sees them in the caller's branch, served over the interpose control socket. The shim lists every mediated directory through them (POSIX `opendir`, `fdopendir`, `readdir` and `glob`; Windows directory queries), so a listing needs no mounted volume. A directory whose open the server declines (a directory of a store-backed session, which has no host copy) is still listed this way: without a branch view, the descriptor the process holds is an empty, read-only placeholder directory, and the shim's hooks resolve it by its logical path, so nothing unhooked reaches the baseline through it.
 
@@ -114,45 +114,107 @@ Adapters and clients MUST validate messages against these schemas. Messages are 
   - FSKit: control file permissions restrict access to the owning user; xattr operations go through the VFS permission model.
 - Validate string sizes and enforce reasonable limits on names and counts.
 
-#### Interpose daemon: connections from bound processes
+#### Bound control channels
 
+A **bound** channel is one whose requests come from a branch: an interpose
+connection from a process bound to a branch, or a request through a branch's
+own control endpoint (`/branches/<B>/.agentharborfs/control`). Its **branch**
+is the branch the process is bound to, or the branch whose endpoint was used.
+Its **scope** is that branch and every branch and snapshot created on a
+channel whose scope lay within it. The server records, for each branch and
+snapshot, the scope of the channel that created it (`created_within`; none
+for an unbound channel). A branch cannot change its own details, but it can
+create new branches.
+
+Scope follows who created an object, not only lineage: a branch the operator
+makes from one of the session's snapshots on an unbound channel is a child of
+the session's branch in the tree, but it is not in the session's scope.
 Under interpose every file operation of a session goes to the daemon's
-socket, so a session reaches the daemon's control requests as well. The
-daemon therefore confines a connection from a process bound to a branch (a
-**bound** connection) itself:
+socket, so a session reaches the daemon's control requests as well; that is
+why the daemon applies this section itself.
 
-- **Who the caller is.** On Linux and macOS the daemon takes the client's
-  pid from the kernel (`SO_PEERCRED`, `LOCAL_PEERPID`) and its parent from
-  the kernel as well (`/proc/<pid>/stat`, `proc_pidinfo`), never from the
-  handshake, and refuses a connection whose peer the kernel does not name.
-  A process inherits its parent's binding through that parent. A
-  remote-mode daemon (SSH stream-forward) keeps the handshake's values,
-  because its socket peer is the forwarder.
-- **Scope.** A bound connection's scope is its branch plus every branch and
-  snapshot created on a connection whose scope lay within it. Scope follows
-  who created an object: a branch the operator makes from one of the
-  session's snapshots on an unbound connection is not in it.
-- **Refused on a bound connection**, with `code = 1` (`EPERM`) and an error
-  that begins with the name:
+**How the server knows a channel is bound.** It decides when it accepts the
+connection, from facts the client cannot forge:
 
-  | Error name                | Refused requests                                                                                                                                                                                                                                                                                                   |
-  | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-  | `bound_connection_rebind` | `branch.bind` to a branch outside the scope, or of a process that is not the caller or its descendant (by the kernel's parent links); every `branch.unbind`                                                                                                                                                        |
-  | `outside_branch_scope`    | `snapshot.create`, `snapshot.export` or `snapshot.info` naming a branch or snapshot outside the scope, an id the daemon does not hold included (the same answer, so the error reveals nothing); `branch.create` from such a snapshot, or with an empty `from` (a blank branch reads the lower layer, the baseline) |
-  | `branch_policy_inherited` | `branch.create` naming a `path_policy` or `workspace_prefix`; the new branch takes the caller's branch's                                                                                                                                                                                                           |
+- **The endpoint.** A launcher that binds a process tree for an `enforced`
+  (hosted) session asks for a **scoped endpoint** over its own unbound
+  connection (`branch.endpoint { branch } -> { path }`). Every connection on
+  that endpoint is bound, and its scope never exceeds that branch's. The
+  endpoint lives as long as the branch. The session's sandbox hides the
+  daemon's unbound endpoint and every other scoped endpoint
+  ([Workspace-Repositories.md](../Workspace-Repositories.md), hosted
+  placement).
+- **The kernel-attested peer process.** On the unbound endpoint, a connection
+  is bound when its peer process, as the kernel reports it (`SO_PEERCRED`,
+  `LOCAL_PEERPID`, `GetNamedPipeClientProcessId`), is bound or has a bound
+  ancestor. The pid, ppid, uid and gid a handshake claims are used only for
+  permission identity, never to decide scope. This rule keeps unsandboxed
+  local sessions consistent. The scoped endpoint is what makes the boundary
+  hold for hosted sessions, including against a process that was reparented
+  before it connected.
+  - On Linux and macOS the daemon takes the client's pid from the kernel
+    (`SO_PEERCRED`, `LOCAL_PEERPID`) and its parent from the kernel as well
+    (`/proc/<pid>/stat`, `proc_pidinfo`), and refuses a connection whose peer
+    the kernel does not name. A process inherits its parent's binding through
+    that parent. A remote-mode daemon (SSH stream-forward) keeps the
+    handshake's values, because its socket peer is the forwarder.
 
-- `snapshot.list` and `branch.list` answer a bound connection with what is
-  in its scope only. Unbound connections (launchers on the host) are not
-  restricted by this subsection.
+**Allowed on a bound channel** (branch `B`, scope `S`):
 
-Status: implemented 2026-11-23 for the four daemon security defects of
-`issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org`
-(the operator, Zahary Karadjov, 2026-11-23: fix them first). The rest of the
-bound-channel rule (a scoped endpoint per hosted session, `own_branch_immutable`,
-`daemon_scope_refused`, `branch.delete`) is WA3b's A2, awaiting the operator's
-approval. On Windows the interpose daemon still takes the handshake pid for
-these decisions; the kernel-attested pid there (`GetNamedPipeClientProcessId`)
-is WA3d.
+| Operation                                         | Allowed when                                                                                                                                                                |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| File operations (`fd.open`, `path.op`, `stat`, …) | always; they are served in the process's own branch                                                                                                                         |
+| `snapshot.create { branch_id? }`                  | the branch is in `S`; with no `branch_id`, it snapshots the caller's own branch                                                                                             |
+| `snapshot.list`, `snapshot.info`                  | answer for snapshots in `S` only                                                                                                                                            |
+| `snapshot.delete`                                 | the snapshot is in `S` (still `EBUSY` while a live branch was made from it)                                                                                                 |
+| `branch.create { from }`                          | `from` is a snapshot in `S`; the new branch's parent is the snapshot's source branch; it takes its parent's path policy and workspace prefix                                |
+| `branch.list`                                     | answers for branches in `S` only, with `parent`                                                                                                                             |
+| `branch.bind { branch, pid? }`                    | `branch` is in `S` and is the caller's own branch or a descendant of it, and `pid` is the caller or a descendant of the caller (kernel-attested); a binding only moves down |
+| `branch.delete`, `close_session`                  | the branch is a strict descendant of `B`; only that branch is deleted                                                                                                       |
+| `branch.endpoint`                                 | the branch is in `S`                                                                                                                                                        |
+
+**Refused on a bound channel**, each with `code = 1` (`EPERM`) and an `error`
+that begins with the name:
+
+| Error name                | Refused requests                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `bound_connection_rebind` | `branch.bind` to a branch that is not the caller's own branch or below it, a `branch.bind` of a process that is not the caller or its descendant, and every `branch.unbind`                                                                                                                                                                            |
+| `own_branch_immutable`    | `branch.delete`, `close_session`, a policy or name change, or `branch.endpoint` revocation naming the caller's own branch                                                                                                                                                                                                                              |
+| `outside_branch_scope`    | any request naming a branch or snapshot not in `S`: an ancestor of `B` (the baseline among them), a sibling, an unrelated branch, or an id the server does not hold (an unknown id gets the same answer, so the error reveals nothing); `branch.create` with an empty `from` (a blank branch reads the lower layer, that is, the baseline or the host) |
+| `branch_policy_inherited` | `branch.create` that names a `path_policy` or `workspace_prefix`; a child takes its parent's                                                                                                                                                                                                                                                           |
+| `daemon_scope_refused`    | `interpose.set`, `policy.set`, `backstore.*`, `snapshot.export` and its release, and the `daemon_state.*` queries                                                                                                                                                                                                                                      |
+
+An unbound channel is not restricted by this section. The server applies these
+checks itself; a client-side check in `ah` is a convenience, not the boundary.
+
+Approved by Zahary Karadjov, 2026-11-25 (WA3b v5, D2).
+
+Implementation status (2026-11-25): on Linux and macOS the interpose daemon
+enforces this section: the kernel-attested caller (pid, parent, uid and gid;
+a process not yet bound takes its nearest bound ancestor's binding by the
+kernel's parent links, also when a process between them never connected),
+the scoped endpoint (`branch.endpoint`, served beside the daemon's socket
+and revoked when its branch is deleted), `bound_connection_rebind`,
+`outside_branch_scope`, `branch_policy_inherited`, `own_branch_immutable`
+(`branch.delete`, `close_session`), `daemon_scope_refused` (`interpose.set`,
+`snapshot.export` and its release, the `daemon_state.*` queries and
+`backstore.status`), `branch.delete` (a strict descendant only on a bound
+channel; a branch a live process is bound to is `EBUSY` without `force`) and
+the scoped lists (`d2c29f77c01` for the four defects of
+`issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org`,
+and the WA3b A2 slice). Linux is verified by
+`crates/agentharborfs-daemon/tests/bound_connections.rs`; macOS is built
+from the same code and not run. There is no `policy.set` request and no
+endpoint revocation request yet, so neither has a refusal to enforce.
+Not yet implemented, and part of
+[WA3b](../../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org):
+a launcher that hands a hosted session its scoped endpoint (no launcher
+starts a hosted interpose session yet: session subsets reach interpose
+through WA3b's composition deliverables, and their launch through WA3c), and
+the per-branch
+control endpoints of the kernel transports (WA3n). On Windows the interpose
+daemon still takes the handshake pid for these decisions and serves no
+scoped endpoint until WA3d.
 
 ### Versioning
 

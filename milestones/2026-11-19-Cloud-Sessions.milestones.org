@@ -2,9 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-11-19
+  :last_updated: 2026-11-25
   :current_milestone: CLD-M1
   :manager: @cloud-mgr
+  :next_steps: CLD-M2: built and tested, landing as agent-harbor PR 708; then the five live checks on the operator-cleared canary account (approval answer, HTTP create, archive, multi-repo attach, watch), after which CLD-M2 can be marked completed.
   :executive_summary: Agent Harbor runs, watches and lands batches of Claude Code cloud sessions on any account without the operator: a session registry with fixed states, a preflight per account, vault-held full logins, a launcher with a depletion policy, and landing from a fleet host.
   :END:
 
@@ -20,7 +21,7 @@
    | Milestone | Executor (host:window@manager) | Workspace | Depends on |
    |-----------+--------------------------------+-----------+------------|
    | CLD-M1 login | to launch: login-driver@cloud-mgr | ~/ah/cloud-login | none |
-   | CLD-M2 API client + registry | to launch: registry-driver@cloud-mgr | ~/ah/cloud-registry | none |
+   | CLD-M2 API client + registry | nixos-ci-bare-002:cld-registry@cloud-mgr | ~/ah/fixes/cld-registry | none |
    | CLD-M3 preflight + launcher + depletion | after M1 and M2 | | M1, M2 |
    | CLD-M4 events + waiting states | after M2 | | M2 |
    | CLD-M5 land + multi-repo | after M2 | | M2 |
@@ -44,30 +45,76 @@
 *** Verification
     - test_name: full_login_from_vault_runs_cloud_api
       description: a vault-held login materialised into a per-account config dir lists sessions with HTTP 200 and no operator step
-      status: planned
+      status: pending
     - test_name: expired_session_relogs_through_email_channel
       description: hermetic mock of the login mail; the live run is an operator-observed step
-      status: planned
+      status: pending
 
 ** CLD-M2: Cloud API client, registry, `list` / `status` / `log` / `send`
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] A Rust client crate for the verified endpoints (list, get, events with cursor, post events), recorded against hermetic fixtures captured from real, scrubbed responses.
-    - [ ] The state mapping function of CLD-AREQ2 and the registry store (hub store plus local fallback).
-    - [ ] =ah cloud list|status|log|send= with =--json=.
+    - [X] A Rust client crate for the verified endpoints (list, get, events with cursor, post events), recorded against hermetic fixtures captured from real, scrubbed responses.
+    - [X] The state mapping function of CLD-AREQ2 and the registry store (hub store plus local fallback).
+    - [X] =ah cloud list|status|log|send= with =--json=.
     - [ ] Live-verify, on a canary session of an account the operator has cleared: answering a =can_use_tool= =control_request=; creating a session over HTTP; archive or delete; multi-repo attach; =GET /sessions/watch=. Update the "verified surface" table with each result.
 
 *** Verification
     - test_name: state_mapping_table
       description: every observed worker_status and rate_limit_event combination maps to exactly one state; unknown maps to unknown
-      status: planned
+      status: passing
     - test_name: events_cursor_roundtrip
       description: pagination over a fixture returns every event once, in order
+      status: passing
+    - test_name: client_refuses_expired_token_without_refresh
+      description: an expired credentials file fails with login_expired before any request; a 401 maps to login_expired; the token never appears in errors or Debug output
+      status: passing
+    - test_name: send_posts_one_user_event
+      description: the POST body is the binary-verified user payload with a fresh uuid; sequence_num and duplicate are returned; an archived session is refused without a request
+      status: passing
+    - test_name: real_fixtures_pagination
+      description: over the scrubbed live captures of 2026-11-23, the list walk follows the real cursors through three pages (every session once, in order), a single read parses the response_shape answer, the events walk follows four ascending pages to the end yielding sequence 1 to 60 in order with each cursor the previous page's last sequence (a resumed walk returns only what follows), the descending page is strictly decreasing, and the real 400 maps to invalid_session_id
+      status: passing
+    - test_name: real_fixtures_state_mapping
+      description: every captured live session maps to finished when it has a pushed branch and to idle with state detail need_input otherwise (18 of 18 listed and 2 of 3 read finished, 1 idle)
+      status: passing
+    - test_name: real_events_control_requests_are_not_approvals
+      description: the live initialize, set_permission_mode and register_repo_root control requests never give waiting-approval, while an unanswered can_use_tool does
+      status: passing
+    - test_name: registry_merge_rules
+      description: launch facts are set once, observed facts follow (last_event_seq, observed_at_ms), branches are unioned; the hub and the local store apply the same rule
+      status: passing
+    - test_name: registry_falls_back_to_local_when_hub_unreachable
+      description: list --registry answers from the local table marked view local, and the unshared record is sent at the next contact
+      status: passing
+    - test_name: cloud_cli_json_outputs
+      description: the real ah binary against the fixture server (scrubbed live captures where they fit) prints the documented JSON for list, list --registry (local view, no hub), status, log (ascending pages, --since, NDJSON, --follow ending at an archived session) and send; send to an archived session exits 7 with nothing posted; a malformed id exits 2, a missing or expired login 3, an unknown session 4, an explicit --account that differs from the label already recorded 5 (a read without --account keeps the recorded label); every read is recorded locally and the token appears in no output or file
+      status: passing
+
+*** Notes
+    - 2026-11-24, status: the three build deliverables are done and every CLD-M2 test above passes; CLD-M2 stays =in_progress= only for the live-verify deliverable.
+    - 2026-11-24, landing: agent-harbor PR 708 (=cld-registry= into =agents=, merge commit, merged by =cloud-mgr=).
+      - The post-merge proofs are posted on the PR: ah-local-db (cloud_sessions, migration_policy, test_postgres), ah-claude-cloud, the ah-cli cloud tests and the ah-rest-server =cloud_sessions_api= and OpenAPI tests.
+      - The migration moved twice because =agents= took each version first: =20261123000100= → =20261124000100= → =20261125000100_cloud_sessions=. Check the directory again at every merge.
+      - The 84 =hosted_rls_boot= / =hosted_boot_pg= failures (redacted =PlatformMigration= in fixture setup) are pre-existing on =agents=: the name lists on clean =agents= =beae358ea= and on this branch are byte-identical. They are unowned; =cloud-mgr= files them for the hosted-suite owner.
+      - 2026-11-25: a re-merge of =agents= =7ebb63efa6= could not be committed: the pre-commit hook =cargo-lock-is-locked= failed on =platform/Cargo.lock=, because =agents= had added the crate =ah-proc-contain= and the pinned platform lock (=2052c5d9=) lacked it. This was pre-existing on clean =agents=. It cleared when =agents= moved the platform pin to =bcba2df6= (=08cb0d85ca=); the merge of =agents= =6924a37ffa= then passed every hook. The platform lock was never edited here.
+    - Live checks still to run (deliverable 4), each on a canary session of an account the operator has cleared, never on the read-only capture login:
+      - Answer a =can_use_tool= =control_request= with a =control_response= (shape in the spec's request-shapes table) and see the session leave =waiting-approval=. Answering is CLD-M4's command; here it only verifies the endpoint.
+      - Create a session over HTTP (=POST /v1/code/sessions=), not through =claude --cloud=.
+      - Archive (=POST …/archive=) and, if an endpoint exists, delete; confirm =ah cloud send= then exits 7.
+      - Attach two repositories to one session.
+      - =GET /v1/code/sessions/watch= (SSE, =Last-Event-ID=).
+      - Also confirm two points the fixtures could not: how the events stream answers its real last page (the client ends a walk on an empty page, or one with nothing new), and the =.claude.json= location the account label is read from.
+      - Record each result in the "verified surface" table of Claude-Code-Web.md.
+    - 2026-11-24, workspace finding for the fleet owner (no data loss, nothing repaired or deleted in any cache):
+      - The reprobuild clones caches =~/.cache/reprobuild/clones/github.com/agent-harbor/platform.git= and =…/agent-harbor.git= are blobless partial clones (=remote.origin.promisor true=, =partialclonefilter blob:none=, =extensions.partialclone origin=).
+      - On nixos-ci-bare-002, in workspace =~/ah/fixes/cld-registry=, the sibling =platform/= checkout has a promisor remote (=repro-pool=) and =git fsck --connectivity-only= finds no missing objects. The agent-harbor submodule git dir =agent-harbor/.git/modules/platform= alternates into that sibling's object store but has no promisor remote of its own, so its fsck reports =338 missing blob= (broken links from trees to never-fetched blobs), and =git submodule update= checked out the pinned platform commit with 5 tracked files silently missing (=.cspell.json= and four =specs/Third-Party-Web-Integration.*= files). The 5 blobs were written back from GitHub with =git hash-object -w=.
+      - On nixos-ci-bare-003, =git clone --reference …/agent-harbor.git= failed with =did not receive expected object= for the same reason; a =--filter=blob:none= clone works.
+      - Affected: any submodule or =--reference= clone that alternates into a partial-clone store without its own promisor remote (seen for =platform= and =agent-harbor=).
 
 ** CLD-M3: Preflight, launcher, depletion policy
    :PROPERTIES:
@@ -83,8 +130,10 @@
 *** Verification
     - test_name: preflight_catches_missing_github_connection
       description: a mock account without the GitHub connection fails the named check
+      status: pending
     - test_name: depletion_policy_table
       description: chosen account for fixed utilization and reset inputs
+      status: pending
 
 ** CLD-M4: Events and waiting states
    :PROPERTIES:
@@ -98,7 +147,11 @@
 
 *** Verification
     - test_name: waiting_approval_reaches_fleet_attention
+      description: a session entering waiting-approval is published to fleet-attention with its pending command (CLD-AREQ4, CLD-AREQ11)
+      status: pending
     - test_name: limit_followup_after_reset
+      description: a waiting-limit session gets the follow-up message only after its reset time has passed (CLD-AREQ11)
+      status: pending
 
 ** CLD-M5: Land and multi-repo
    :PROPERTIES:
@@ -111,4 +164,8 @@
 
 *** Verification
     - test_name: land_never_forces_or_skips_hooks
+      description: ah cloud land pushes without force and runs the repository's pre-push gates (CLD-AREQ9)
+      status: pending
     - test_name: land_applies_patch_bundle_on_fleet_host
+      description: a session's patch bundle is applied and landed from a fleet host checkout (CLD-AREQ8, CLD-AREQ9)
+      status: pending

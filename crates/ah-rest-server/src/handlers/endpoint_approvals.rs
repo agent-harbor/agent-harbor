@@ -24,7 +24,7 @@ use axum::{
 };
 
 use crate::error::{ServerError, ServerResult};
-use crate::handlers::sessions::require_tenant_session;
+use crate::handlers::sessions::require_tenant_session_row;
 use crate::state::AppState;
 
 /// `GET /api/v1/sessions/{id}/endpoint-approvals`: the session's pending
@@ -34,7 +34,7 @@ pub async fn list_endpoint_approvals(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<EndpointApprovalListResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let items = state
         .data_access
         .endpoint_approvals()
@@ -52,7 +52,7 @@ pub async fn resolve_endpoint_approval(
     Path((session_id, request_id)): Path<(String, u64)>,
     Json(body): Json<ResolveEndpointApprovalRequest>,
 ) -> ServerResult<Json<ResolveEndpointApprovalResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     match state
         .data_access
         .endpoint_approvals()
