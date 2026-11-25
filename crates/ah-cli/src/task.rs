@@ -5636,7 +5636,7 @@ kind = "fixture"
             (
                 "stripe-finance",
                 "categories = [\"saas-connector\"]\n[connector_policy]\ndepartment = \"finance\"\n\
-                 allowed_egress_hosts = [\"api.stripe.com\"]\nread_only_tools = [\"stripe.balance.get\"]\n",
+                 allowed_egress_hosts = [\"api.stripe.com\"]\nread_only_tools = [{ tool = \"stripe.balance.get\", capability = \"payments.read\" }]\n",
             ),
             (
                 "finance-suite",
