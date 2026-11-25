@@ -1049,19 +1049,20 @@
 
 ** VUC-R4: Model fallback for answers (Voice-Read-Back.md)
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: VUC-R3
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] A model for answers no pattern matches
+    - [x] A model for answers no pattern matches: =PoC/voice-mode/readback/fallback.py= (R3's parser first, the model only on no match; anything doubtful becomes ask), corpus pre-registered in 21f77d68bdc (=readback/corpus/r4-manifest.json=), bench =r4_bench.py=
 
 *** Verification
-    - test_name: vuc_r4_answer_model_fallback
-      description: On held-out answers: the share interpreted right, the share asked about, and the latency
+    - test_name: python3 PoC/voice-mode/readback/check_r4_results.py PoC/voice-mode/readback/results/2026-11-25-m4-r4-fallback.json
+      description: vuc_r4_answer_model_fallback. On held-out answers: the share interpreted right, the share asked about, and the latency
       threshold: on about 40 held-out answers R3's patterns do not match, written fresh and pre-registered (R5-style ones included): ≥ 80 % interpreted right (a correction, a confirmation or a cancel), ≤ 15 % asked about, 0 wrong commits (a non-OK taken as OK), latency p90 ≤ 1.5 s; gpu-server-001's llama.cpp, read-only; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: failing 2026-11-25 (checker exit 2, valid), on latency only. 40 held-out answers (8 confirmations, 8 cancels, 24 corrections) that R3's parser does not match: interpreted right 39 of 40 (97.5 %), asked about 1 (2.5 %; "Hmm, I meant the other branch"), wrong commits 0; latency median 0.93 s (p10 0.73, p90 1.96, max 4.38) against p90 ≤ 1.5 s. gpu-server-001's 1-minute load was 140 before and 121 after (CI builds share the host), the same 21 generated tokens took 0.28 s quiet and up to 2.4 s contended, llama.cpp reused no cached prompt (cache_n 0), and the model pretty-prints its JSON (about twice the tokens needed). Prompt revision 3 of 3 (corrections as edits); no re-run. BLOCKED: the operator decides between keeping the FAIL, one re-run under a pre-registered load condition on gpu-server-001, or a 4th prompt revision forcing compact output with a fresh pre-registration (vuc-second-wave-results-2026-11-25.md, R4-1)
+      allowed_mocks: none for the run; the unit tests fake the endpoint (tests/test_r4.py header)
 
 ** VUC-R5: The operator's own speech (by approval)
    :PROPERTIES:
