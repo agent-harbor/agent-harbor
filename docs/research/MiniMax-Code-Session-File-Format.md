@@ -194,7 +194,39 @@ So the history exists twice: `messages.jsonl` for the model, and
 (M10) must keep the two consistent. Whether `mcode` rebuilds either one from
 the other on resume is the M10 measurement.
 
-## Measurement gaps carried to M8/M10
+## Writing a session (measured, M10)
+
+Measured against 0.7.6 by trimming and re-registering real sessions, then
+resuming them with `mcode exec --session <id>` against a local responder:
+
+- **`messages.jsonl` is authoritative for the model.** After a trim to turn
+  1 of a two-turn session, the resumed turn sends the kept turn and the new
+  prompt only; `local_runtime_message_rows` still lists the trimmed turn,
+  but only for display.
+- **A new session id needs registration.** A session directory that exists
+  only on disk is refused with `Session not found`. Two rows make it
+  resumable:
+  - a `local_runtime_sessions` row, cloned from the source session, with the
+    new `session_id`, `record_json.sessionId` and `history_relative_dir`
+    (the dated directory relative to `v2/sessions/`);
+  - a `local_runtime_pi_history_file_migrations` row marking the history as
+    materialized. Without it `mcode` tries to rebuild the history from its
+    legacy sources and refuses the turn with "Canonical history
+    materialization is ambiguous".
+
+  With both, the forked session resumes at the trimmed point.
+  `ah_agents::minimax_code_session::fork_session` writes the directory, the
+  manifest, the history (fresh `message_id`s and `turn_id`s) and both rows,
+  in one transaction.
+- **Crashed runs leave leases.** Each aborted run
+  (`issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`)
+  leaves a `v2/runtime-owner-leases/<uuid>.owner` file behind. The startup
+  log then reports "startup execution is quarantined". In one home that had
+  seen many aborts, runs aborted in streaks of five or more, with or without
+  the stale leases present. The leases are not shown to cause the aborts.
+
+## Measurement gaps carried forward
+
 
 - Whether TUI and ACP sessions write `ledger.jsonl`, `display.jsonl`, `snapshot.json` and `reports/`.
 - Whether a trimmed `messages.jsonl` resumes without matching

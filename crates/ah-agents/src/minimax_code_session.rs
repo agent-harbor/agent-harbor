@@ -90,7 +90,12 @@ impl MinimaxCodeSessionWriter {
         })
     }
 
-    fn assistant_record(blocks: Vec<Value>, stop_reason: &str, turn_id: &str, model: &str) -> Value {
+    fn assistant_record(
+        blocks: Vec<Value>,
+        stop_reason: &str,
+        turn_id: &str,
+        model: &str,
+    ) -> Value {
         json!({
             "message_id": format!("msg-{}", hex_id()),
             "turn_id": turn_id,
@@ -105,7 +110,13 @@ impl MinimaxCodeSessionWriter {
         })
     }
 
-    fn tool_result_record(tool_id: &str, tool_name: &str, content: &str, is_error: bool, turn_id: &str) -> Value {
+    fn tool_result_record(
+        tool_id: &str,
+        tool_name: &str,
+        content: &str,
+        is_error: bool,
+        turn_id: &str,
+    ) -> Value {
         json!({
             "message_id": format!("msg-{}", hex_id()),
             "turn_id": turn_id,
@@ -131,7 +142,11 @@ impl MinimaxCodeSessionWriter {
     /// A user message opens a new turn; consecutive assistant text becomes
     /// one assistant message per event; a completed tool execution becomes
     /// a `toolCall` message and its `toolResult`.
-    fn timeline_records(timeline: &ObservedEventTimeline, up_to_event_index: usize, metadata: &SessionMetadata) -> Vec<Value> {
+    fn timeline_records(
+        timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+        metadata: &SessionMetadata,
+    ) -> Vec<Value> {
         let model = Self::model(metadata);
         let mut turn_id = format!("turn_ah_{}", &hex_id()[..12]);
         let mut records = Vec::new();
@@ -141,7 +156,10 @@ impl MinimaxCodeSessionWriter {
                     turn_id = format!("turn_ah_{}", &hex_id()[..12]);
                     records.push(Self::user_record(content, &turn_id));
                 }
-                ObservedEventKind::AgentMessage { content, is_thinking: false } => {
+                ObservedEventKind::AgentMessage {
+                    content,
+                    is_thinking: false,
+                } => {
                     records.push(Self::assistant_record(
                         vec![json!({ "type": "text", "text": content })],
                         "stop",
@@ -150,10 +168,17 @@ impl MinimaxCodeSessionWriter {
                     ));
                 }
                 // Thinking: `Self::HISTORY_LOSSES`.
-                ObservedEventKind::AgentMessage { is_thinking: true, .. } => {}
+                ObservedEventKind::AgentMessage {
+                    is_thinking: true, ..
+                } => {}
                 // A dangling call is dropped (`Self::DANGLING_TOOL_CALLS`).
                 ObservedEventKind::ToolExecution { result, .. } if result.is_no_result() => {}
-                ObservedEventKind::ToolExecution { tool_name, args, result, .. } => {
+                ObservedEventKind::ToolExecution {
+                    tool_name,
+                    args,
+                    result,
+                    ..
+                } => {
                     let tool_id = format!("toolu_ah_{}", hex_id());
                     records.push(Self::assistant_record(
                         vec![json!({
@@ -166,7 +191,13 @@ impl MinimaxCodeSessionWriter {
                         &turn_id,
                         &model,
                     ));
-                    records.push(Self::tool_result_record(&tool_id, tool_name, &result.content, result.is_error, &turn_id));
+                    records.push(Self::tool_result_record(
+                        &tool_id,
+                        tool_name,
+                        &result.content,
+                        result.is_error,
+                        &turn_id,
+                    ));
                 }
                 ObservedEventKind::FileModification { .. }
                 | ObservedEventKind::TerminalCommand { .. }
@@ -234,7 +265,10 @@ impl MinimaxCodeSessionWriter {
                 Some("user") => {
                     let has_text = match &message["content"] {
                         Value::String(s) => !s.trim().is_empty(),
-                        Value::Array(blocks) => blocks.iter().any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| !t.trim().is_empty())),
+                        Value::Array(blocks) => blocks.iter().any(|b| {
+                            b["type"] == "text"
+                                && b["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+                        }),
                         _ => false,
                     };
                     if has_text {
@@ -253,8 +287,12 @@ impl MinimaxCodeSessionWriter {
                     let mut cut = Vec::new();
                     for block in blocks {
                         let counts = match block["type"].as_str() {
-                            Some("text") => block["text"].as_str().is_some_and(|t| !t.trim().is_empty()),
-                            Some("thinking") => block["thinking"].as_str().is_some_and(|t| !t.trim().is_empty()),
+                            Some("text") => {
+                                block["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+                            }
+                            Some("thinking") => {
+                                block["thinking"].as_str().is_some_and(|t| !t.trim().is_empty())
+                            }
                             Some("toolCall") => true,
                             _ => false,
                         };
@@ -290,7 +328,10 @@ impl MinimaxCodeSessionWriter {
             .filter_map(|mut record| {
                 if record["message"]["role"] == "assistant" {
                     if let Some(blocks) = record["message"]["content"].as_array_mut() {
-                        blocks.retain(|b| b["type"] != "toolCall" || b["id"].as_str().is_some_and(|id| answered.contains(id)));
+                        blocks.retain(|b| {
+                            b["type"] != "toolCall"
+                                || b["id"].as_str().is_some_and(|id| answered.contains(id))
+                        });
                         if blocks.is_empty() {
                             return None;
                         }
@@ -304,8 +345,9 @@ impl MinimaxCodeSessionWriter {
     fn records_to_bytes(records: &[Value]) -> AhResult<Vec<u8>> {
         let mut bytes = Vec::new();
         for record in records {
-            let line = serde_json::to_string(record)
-                .map_err(|e| ah_core::Error::generic(format!("Failed to serialize a MiniMax Code record: {e}")))?;
+            let line = serde_json::to_string(record).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to serialize a MiniMax Code record: {e}"))
+            })?;
             bytes.extend_from_slice(line.as_bytes());
             bytes.push(b'\n');
         }
@@ -317,7 +359,11 @@ impl MinimaxCodeSessionWriter {
         std::env::var_os("MINIMAX_DATA_DIR")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| ah_core::user_home::resolve_os_account_home().unwrap_or_default().join(".minimax"))
+            .unwrap_or_else(|| {
+                ah_core::user_home::resolve_os_account_home()
+                    .unwrap_or_default()
+                    .join(".minimax")
+            })
     }
 }
 
@@ -339,7 +385,10 @@ impl AgentSessionWriter for MinimaxCodeSessionWriter {
             )));
         }
         let records = Self::timeline_records(timeline, up_to_event_index, session_metadata);
-        Ok(SessionFileContent::with_auto_checksum(Self::records_to_bytes(&records)?, JSONL_MIME_TYPE))
+        Ok(SessionFileContent::with_auto_checksum(
+            Self::records_to_bytes(&records)?,
+            JSONL_MIME_TYPE,
+        ))
     }
 
     fn trim_session_file(
@@ -349,17 +398,31 @@ impl AgentSessionWriter for MinimaxCodeSessionWriter {
         timeline: &ObservedEventTimeline,
     ) -> AhResult<SessionFileContent> {
         let content = std::fs::read(original_path).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to read session file '{}': {e}", original_path.display()))
+            ah_core::Error::generic(format!(
+                "Failed to read session file '{}': {e}",
+                original_path.display()
+            ))
         })?;
         let records = Self::parse_jsonl(&content).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to parse session file '{}': {e}", original_path.display()))
+            ah_core::Error::generic(format!(
+                "Failed to parse session file '{}': {e}",
+                original_path.display()
+            ))
         })?;
-        let keep = Self::conversation_events(timeline, std::cmp::min(up_to_event_index, timeline.len()));
+        let keep =
+            Self::conversation_events(timeline, std::cmp::min(up_to_event_index, timeline.len()));
         let trimmed = Self::trim_records(&records, keep);
-        Ok(SessionFileContent::with_auto_checksum(Self::records_to_bytes(&trimmed)?, JSONL_MIME_TYPE))
+        Ok(SessionFileContent::with_auto_checksum(
+            Self::records_to_bytes(&trimmed)?,
+            JSONL_MIME_TYPE,
+        ))
     }
 
-    fn inject_message(&self, session_content: &mut SessionFileContent, message: &str) -> AhResult<()> {
+    fn inject_message(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+    ) -> AhResult<()> {
         let turn_id = format!("turn_ah_{}", &hex_id()[..12]);
         let bytes = Self::records_to_bytes(&[Self::user_record(message, &turn_id)])?;
         session_content.bytes.extend_from_slice(&bytes);
@@ -375,7 +438,11 @@ impl AgentSessionWriter for MinimaxCodeSessionWriter {
     /// is stored by [`fork_session`], which picks the dated session
     /// directory and registers the session.
     fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
-        Self::data_dir().join("v2").join("sessions").join("forked").join("messages.jsonl")
+        Self::data_dir()
+            .join("v2")
+            .join("sessions")
+            .join("forked")
+            .join("messages.jsonl")
     }
 }
 
@@ -393,7 +460,10 @@ fn session_dir_relative(session_id: &str, created_ms: i64) -> anyhow::Result<Str
     let at = chrono::DateTime::from_timestamp_millis(created_ms)
         .ok_or_else(|| anyhow::anyhow!("invalid creation time {created_ms}"))?;
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(session_id);
-    Ok(format!("{}-session_{encoded}", at.format("%Y/%m/%d/%H-%M-%S-%3f")))
+    Ok(format!(
+        "{}-session_{encoded}",
+        at.format("%Y/%m/%d/%H-%M-%S-%3f")
+    ))
 }
 
 /// Store `messages` (a `messages.jsonl`, as the writer produces it) as a new
@@ -407,7 +477,11 @@ fn session_dir_relative(session_id: &str, created_ms: i64) -> anyhow::Result<Str
 /// [`ah_foreign_sqlite::open_foreign_sqlite_read_write`] (hardened, honours
 /// the WAL, waits out a lock) and both rows are written in one transaction
 /// after the files are in place.
-pub fn fork_session(data_dir: &Path, source_session_id: &str, messages: &[u8]) -> anyhow::Result<ForkedSession> {
+pub fn fork_session(
+    data_dir: &Path,
+    source_session_id: &str,
+    messages: &[u8],
+) -> anyhow::Result<ForkedSession> {
     let records = MinimaxCodeSessionWriter::parse_jsonl(messages)?;
     let session_id = format!("mvs_{}", hex_id());
     let created = now_ms();
@@ -421,12 +495,24 @@ pub fn fork_session(data_dir: &Path, source_session_id: &str, messages: &[u8]) -
         },
     )?;
     let columns: Vec<String> = {
-        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('local_runtime_sessions')")?;
-        stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<_, _>>()?
+        let mut stmt =
+            conn.prepare("SELECT name FROM pragma_table_info('local_runtime_sessions')")?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        names
     };
-    for required in ["session_id", "record_json", "history_relative_dir", "created_at_ms", "updated_at_ms"] {
+    for required in [
+        "session_id",
+        "record_json",
+        "history_relative_dir",
+        "created_at_ms",
+        "updated_at_ms",
+    ] {
         if !columns.iter().any(|c| c == required) {
-            anyhow::bail!("local_runtime_sessions has no {required} column (unsupported MiniMax Code version)");
+            anyhow::bail!(
+                "local_runtime_sessions has no {required} column (unsupported MiniMax Code version)"
+            );
         }
     }
     let column_list = columns.join(", ");
@@ -436,7 +522,9 @@ pub fn fork_session(data_dir: &Path, source_session_id: &str, messages: &[u8]) -
             [source_session_id],
             |row| (0..columns.len()).map(|i| row.get::<_, rusqlite::types::Value>(i)).collect(),
         )
-        .map_err(|e| anyhow::anyhow!("source session {source_session_id} is not registered: {e}"))?;
+        .map_err(|e| {
+            anyhow::anyhow!("source session {source_session_id} is not registered: {e}")
+        })?;
     let marker: (i64, String, i64, String) = conn
         .query_row(
             "SELECT migrated_at_ms, source, message_count, target_revision \
@@ -444,7 +532,9 @@ pub fn fork_session(data_dir: &Path, source_session_id: &str, messages: &[u8]) -
             [source_session_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .map_err(|e| anyhow::anyhow!("source session {source_session_id} has no history marker: {e}"))?;
+        .map_err(|e| {
+            anyhow::anyhow!("source session {source_session_id} has no history marker: {e}")
+        })?;
 
     // The files first: the rows make the session visible.
     let mut turn_ids = std::collections::HashMap::new();
@@ -457,7 +547,10 @@ pub fn fork_session(data_dir: &Path, source_session_id: &str, messages: &[u8]) -
             format!("msg-{}", hex_id())
         });
         let old = record["turn_id"].as_str().unwrap_or_default().to_string();
-        let new_turn = turn_ids.entry(old).or_insert_with(|| format!("turn_ah_{}", &hex_id()[..12])).clone();
+        let new_turn = turn_ids
+            .entry(old)
+            .or_insert_with(|| format!("turn_ah_{}", &hex_id()[..12]))
+            .clone();
         record["turn_id"] = Value::String(new_turn);
         lines.extend_from_slice(serde_json::to_string(&record)?.as_bytes());
         lines.push(b'\n');
@@ -481,13 +574,17 @@ pub fn fork_session(data_dir: &Path, source_session_id: &str, messages: &[u8]) -
             "messages": path("messages.jsonl"),
         }
     });
-    std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
 
-    let set = |values: &mut Vec<rusqlite::types::Value>, name: &str, value: rusqlite::types::Value| {
-        if let Some(i) = columns.iter().position(|c| c == name) {
-            values[i] = value;
-        }
-    };
+    let set =
+        |values: &mut Vec<rusqlite::types::Value>, name: &str, value: rusqlite::types::Value| {
+            if let Some(i) = columns.iter().position(|c| c == name) {
+                values[i] = value;
+            }
+        };
     let record_index = columns.iter().position(|c| c == "record_json").expect("checked above");
     let mut record_json: Value = match &source[record_index] {
         rusqlite::types::Value::Text(text) => serde_json::from_str(text)?,
@@ -497,11 +594,19 @@ pub fn fork_session(data_dir: &Path, source_session_id: &str, messages: &[u8]) -
     record_json["createdAtMs"] = json!(created);
     record_json["updatedAtMs"] = json!(created);
     set(&mut source, "session_id", session_id.clone().into());
-    set(&mut source, "record_json", serde_json::to_string(&record_json)?.into());
+    set(
+        &mut source,
+        "record_json",
+        serde_json::to_string(&record_json)?.into(),
+    );
     set(&mut source, "history_relative_dir", relative.clone().into());
     set(&mut source, "created_at_ms", created.into());
     set(&mut source, "updated_at_ms", created.into());
-    set(&mut source, "parent_session_id", rusqlite::types::Value::Null);
+    set(
+        &mut source,
+        "parent_session_id",
+        rusqlite::types::Value::Null,
+    );
 
     let tx = conn.transaction()?;
     let placeholders = (1..=columns.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
@@ -546,25 +651,40 @@ mod tests {
     fn test_minimax_code_session_writer_generates_resumable_records() {
         let writer = MinimaxCodeSessionWriter::new();
         let tl = timeline(vec![
-            ObservedEventKind::UserMessage { content: "hi".into() },
-            ObservedEventKind::AgentMessage { content: "thinking…".into(), is_thinking: true },
+            ObservedEventKind::UserMessage {
+                content: "hi".into(),
+            },
+            ObservedEventKind::AgentMessage {
+                content: "thinking…".into(),
+                is_thinking: true,
+            },
             ObservedEventKind::ToolExecution {
                 tool_name: "bash".into(),
                 args: json!({"command": "ls"}),
                 result: ToolResult::success("a\nb".to_string()),
                 duration_ms: 1,
             },
-            ObservedEventKind::AgentMessage { content: "done".into(), is_thinking: false },
+            ObservedEventKind::AgentMessage {
+                content: "done".into(),
+                is_thinking: false,
+            },
         ]);
         let content = writer.generate_session_file(&tl, tl.len(), &tl.session).unwrap();
-        assert_eq!(roles(&content.bytes), ["user", "assistant", "toolResult", "assistant"]);
+        assert_eq!(
+            roles(&content.bytes),
+            ["user", "assistant", "toolResult", "assistant"]
+        );
         let records = MinimaxCodeSessionWriter::parse_jsonl(&content.bytes).unwrap();
         let call = &records[1]["message"]["content"][0];
         assert_eq!(call["type"], "toolCall");
-        assert_eq!(records[2]["message"]["toolCallId"], call["id"], "the result names its call");
+        assert_eq!(
+            records[2]["message"]["toolCallId"], call["id"],
+            "the result names its call"
+        );
         assert_eq!(records[0]["turn_id"], records[3]["turn_id"], "one turn");
         // The session watcher reads the generated file back as the timeline.
-        let watcher = crate::session_watchers::MinimaxCodeSessionWatcher::new(PathBuf::from("m.jsonl"));
+        let watcher =
+            crate::session_watchers::MinimaxCodeSessionWatcher::new(PathBuf::from("m.jsonl"));
         let events: Vec<_> = content
             .as_str()
             .unwrap()
@@ -572,7 +692,11 @@ mod tests {
             .enumerate()
             .flat_map(|(i, l)| watcher.parse_entry(i as u64, l).unwrap())
             .collect();
-        assert_eq!(events.len(), 4, "user, tool use, tool result, text (thinking dropped)");
+        assert_eq!(
+            events.len(),
+            4,
+            "user, tool use, tool result, text (thinking dropped)"
+        );
 
         let mut injected = writer.generate_session_file(&tl, 1, &tl.session).unwrap();
         writer.inject_message(&mut injected, "next").unwrap();
@@ -588,7 +712,10 @@ mod tests {
         assert_eq!(all.len(), 4);
         let to_call = MinimaxCodeSessionWriter::trim_records(&records, 2);
         assert_eq!(
-            to_call.iter().map(|r| r["message"]["role"].as_str().unwrap()).collect::<Vec<_>>(),
+            to_call
+                .iter()
+                .map(|r| r["message"]["role"].as_str().unwrap())
+                .collect::<Vec<_>>(),
             ["user", "assistant", "toolResult"]
         );
         let to_prompt = MinimaxCodeSessionWriter::trim_records(&records, 1);
@@ -605,7 +732,9 @@ mod tests {
         let path = dir.path().join("messages.jsonl");
         std::fs::write(&path, FIXTURE).unwrap();
         let tl = timeline(vec![
-            ObservedEventKind::UserMessage { content: "run".into() },
+            ObservedEventKind::UserMessage {
+                content: "run".into(),
+            },
             ObservedEventKind::FileModification {
                 path: PathBuf::from("x"),
                 modification_type: ah_core::observed_events::FileModificationType::Created,
@@ -634,8 +763,11 @@ mod tests {
     ) -> std::process::Output {
         use crate::minimax_code::{MinimaxCodeLaunchMode, tests as adapter};
         for attempt in 1..=6 {
-            let config = adapter::base_config(home, work).prompt(prompt).api_server(url.to_string());
-            let mode = MinimaxCodeLaunchMode::Exec { session: session.map(str::to_string) };
+            let config =
+                adapter::base_config(home, work).prompt(prompt).api_server(url.to_string());
+            let mode = MinimaxCodeLaunchMode::Exec {
+                session: session.map(str::to_string),
+            };
             let mut cmd = agent.prepare_launch_mode(config, mode).await.expect("prepare");
             cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
             let output = tokio::time::timeout(std::time::Duration::from_secs(180), cmd.output())
@@ -667,16 +799,34 @@ mod tests {
     async fn test_minimax_code_forked_session_resumes_at_the_trimmed_point() {
         use crate::minimax_code::tests as adapter;
         let Some(binary) = adapter::mcode_binary() else {
-            ci_skip_tracker::skip_void!("`mcode` (MiniMax Code) is not on PATH and AH_MCODE_BINARY is unset");
+            ci_skip_tracker::skip_void!(
+                "`mcode` (MiniMax Code) is not on PATH and AH_MCODE_BINARY is unset"
+            );
         };
         let agent = crate::minimax_code::MinimaxCodeAgent::with_binary(binary.to_string_lossy());
         let responder = adapter::AnthropicResponder::start();
         let home = tempfile::TempDir::new().unwrap();
         let work = tempfile::TempDir::new().unwrap();
-        let first = real_turn(&agent, home.path(), work.path(), &responder.url, "first ALPHA", None).await;
+        let first = real_turn(
+            &agent,
+            home.path(),
+            work.path(),
+            &responder.url,
+            "first ALPHA",
+            None,
+        )
+        .await;
         assert!(first.status.success(), "first turn: {:?}", first.status);
         let source = session_of(&first);
-        let second = real_turn(&agent, home.path(), work.path(), &responder.url, "second BETA", Some(&source)).await;
+        let second = real_turn(
+            &agent,
+            home.path(),
+            work.path(),
+            &responder.url,
+            "second BETA",
+            Some(&source),
+        )
+        .await;
         assert!(second.status.success(), "second turn: {:?}", second.status);
 
         let data_dir = home.path().join(".minimax");
@@ -697,7 +847,15 @@ mod tests {
         assert_ne!(fork.session_id, source);
 
         let before = responder.requests.lock().unwrap().len();
-        let third = real_turn(&agent, home.path(), work.path(), &responder.url, "third GAMMA", Some(&fork.session_id)).await;
+        let third = real_turn(
+            &agent,
+            home.path(),
+            work.path(),
+            &responder.url,
+            "third GAMMA",
+            Some(&fork.session_id),
+        )
+        .await;
         assert!(
             third.status.success(),
             "the fork resumes: {:?} {}",
@@ -719,7 +877,8 @@ mod tests {
 
     #[test]
     fn minimax_code_session_dir_names_round_trip() {
-        let relative = session_dir_relative("mvs_e67cdbdb085f4ebf9ad4be27eb0cee13", 1795542344684).unwrap();
+        let relative =
+            session_dir_relative("mvs_e67cdbdb085f4ebf9ad4be27eb0cee13", 1795542344684).unwrap();
         assert_eq!(
             relative,
             "2026/11/24/17-45-44-684-session_bXZzX2U2N2NkYmRiMDg1ZjRlYmY5YWQ0YmUyN2ViMGNlZTEz"
