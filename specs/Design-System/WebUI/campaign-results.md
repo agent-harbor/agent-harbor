@@ -124,8 +124,31 @@ product").
   front of the GUI label.
 - **Neutral grey dark themes** (Themes.md THM-1..3, THM-7): Graphite (Dark
   Modern-inspired), Charcoal (New UI Dark-inspired), Dusk (Dark
-  Dimmed-inspired), each passing the theme-contrast test. Whether one replaces Neon
-  Cyan as the default dark theme is an open operator decision.
+  Dimmed-inspired), each passing the theme-contrast test. Graphite is the default on a dark
+  OS (the operator, 2026-11-25: "Graphite (Recommended)"; THM-5a).
+
+## Later operator directions (2026-11-25)
+
+Each landed with the specs describing the product as it is now (operator:
+"As usual, everything I request here should find its way both in specs and
+the implementation").
+
+- **The CPU tile as a time series** (Fleet-Summary.md § Fleet CPU over
+  time): the average, highest and lowest load across the online executors,
+  the average in a corner, a red offline count or a green N.
+- **The fleet dialog under redesign** (Fleet-Summary.md § What the summary
+  is for; Fleet-Popup.md): concepts A, B and C wait for the operator's pick.
+- **A group of one call opens directly** to the event (FST-B-39a).
+- **The pending fork** (FST-B-57, CARD-36, TDP-AREQ7): "Fork starts here"
+  with its ×, "Fork Instructions" in the composer, no amber edge.
+- **Question rows grow in place** (feedback.md FB-26–28).
+- **`ui.motion` and `ui.motionSpeed`** (Design-System.md § Motion, SET-51,
+  THM-8l): one setting turns animation off everywhere, a second scales it.
+- **The onboarding theme step** (THM-9; User-Onboarding.md Step 3).
+- **No company names** in theme labels (THM-2).
+- **Graphite is the dark default** (THM-5a).
+- **The home "Fixture data" banner is deleted** (home.md, LSB-28).
+- **A lone AREQ card flows into two text columns** (RSB-15).
 
 ## Spec accuracy
 
@@ -138,8 +161,8 @@ send-and-stay shortcut are specified by the composer work that builds them.
 
 ## Open items
 
-- Pending decisions: the prose measure of a single full-width AREQ card
-  (operator).
+- Decided 2026-11-25: a lone wide AREQ card flows into "Two text columns"
+  (RSB-15, built).
 - Needs data or a server change, not craft: the Manager conversation's
   question strip (FB-8) and the event-started conversation's event row;
   deliverable counts on `GET /api/v1/active-branches` (proposed fields in

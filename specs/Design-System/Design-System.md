@@ -6,7 +6,7 @@
 
 This document is the canonical design system reference for all Agent Harbor products. It defines structural patterns, semantic tokens, typography, spacing, and component conventions that are **theme-agnostic**. Concrete color values live in theme-specific files:
 
-- [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (Neon Cyan, the default in a dark OS)
+- [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (Neon Cyan; the default on a dark OS until 2026-11-25, now Graphite: [Themes.md THM-5a](Themes.md#thm-5-choosing-a-theme))
 - [Theme-Light-Figma.md](Theme-Light-Figma.md) — light theme (Figma Clean, the default in a light OS)
 - [Themes.md](Themes.md) — every WebUI theme: the nine added ones inspired by
   editor colour schemes (Nocturne/Dracula, Fjord/Nord, Onyx/One Dark, Solar
