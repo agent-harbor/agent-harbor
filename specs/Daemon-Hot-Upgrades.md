@@ -601,7 +601,7 @@ id, baseline); and `ended`, with the classified `end` of the execution. It
 holds no secret. It is what a supervisor that lost its memory reads to tell
 the execution, fence it, and collect its OOM evidence
 ([Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)).
-_Amendment (Agent Session Supervision M4 P2, 2026-11-24)._
+_Amendment (Agent Session Supervision M4 P2, 2026-11-24), approved by the operator on 2026-11-25._
 
 ### Runner Registration
 

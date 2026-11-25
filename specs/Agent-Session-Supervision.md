@@ -651,7 +651,7 @@ then name another process. Where no delegated
 unit exists (another platform, no systemd, a unit without `Delegate=yes`),
 the agent runs as before and the manifest says why. A runner that is lost
 leaves the baseline and the identity in its manifest, from which a
-supervisor collects the evidence. _Amendment (M4 P2, 2026-11-24)._
+supervisor collects the evidence. _Amendment (M4 P2, 2026-11-24), approved by the operator on 2026-11-25._
 
 From that record alone a supervisor that lost its memory tells the execution
 (§4 step 3, the containment part) and fences it (§4 step 6)
