@@ -348,6 +348,56 @@ export const StreamingFeed: Story = {
   },
 };
 
+/** Hovers a feed's branch insertion point near the end and clicks its Fork here. */
+const forkNearTheEnd = async (canvasElement: HTMLElement) => {
+  const canvas = within(canvasElement);
+  const points = await waitFor(() => {
+    const found = canvasElement.querySelectorAll<HTMLElement>(
+      '[data-testid="branch-insertion-point"]',
+    );
+    expect(found.length).toBeGreaterThan(2);
+    return [...found];
+  });
+  const point = points[points.length - 2]!;
+  await userEvent.hover(point);
+  await userEvent.click(await within(point).findByTestId('branch-insertion-button'));
+  await canvas.findByTestId('fork-marker');
+  return canvas;
+};
+
+/**
+ * A pending fork (TDP-AREQ7, the operator, 2026-11-25): after Fork here, the
+ * feed marks where the fork starts ("Fork starts here", with its × to cancel)
+ * and dims the rows past it; the composer's chip reads Fork Instructions
+ * (with its ×) and sending starts the fork. Esc in the composer cancels too.
+ */
+export const CardForkMode: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = await forkNearTheEnd(canvasElement);
+    await expect(canvas.getByTestId('fork-indicator')).toHaveTextContent('Fork Instructions');
+  },
+};
+
+/**
+ * The same fork, cancelled with the composer's ×: the marker goes, nothing is
+ * dimmed, and the composer is back to its normal label, placeholder and send.
+ */
+export const CardForkDismissed: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = await forkNearTheEnd(canvasElement);
+    await userEvent.click(
+      within(canvas.getByTestId('fork-indicator')).getByRole('button', {
+        name: 'Cancel the fork',
+      }),
+    );
+    await waitFor(() => expect(canvas.queryByTestId('fork-marker')).toBeNull());
+    await expect(canvasElement.querySelectorAll('[data-dimmed]')).toHaveLength(0);
+    await expect(canvas.queryByTestId('fork-indicator')).toBeNull();
+  },
+};
+
 /**
  * The Terminal view of a live session, watched only: the instructions card
  * collapses to its bottom row (the view switch, the Watch only switch, the

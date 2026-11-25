@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed expandes -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed expandes timelne -->
 
 # The activity feed (GUI) — specification
 
@@ -990,6 +990,41 @@ Styles` stories, the timeline's card view (`ActivityTimeline`,
   `ActivityRows`, `HeroCard`, the per-type cards the feed no longer
   draws, the timeline search overlay, `AgentActivity`) are deleted.
   `withProvenPipeBytes` (FST-B-53) is a stories-only stand-in.
+
+### 3.14 The pending fork (2026-11-25)
+
+The operator (2026-11-25): "When I click a fork here button, the position
+where the fork starts should continue to show an indicator "The fork will
+start from here". In the instructions composer, the current "Fork Point"
+label at the top of the composer should read Fork Instructions. Both
+indicators should have a button that can be used to dismiss the potential
+fork. Once the fork is dismissed, the timelne gets back to normal (events
+past the fork point are no longer dimmed) and the instruction composer
+returns to its normal state". On the wording: "The in-timeline label for the
+fork can also be something shorter like "Fork starting point" or "Fork starts
+here". Up to you and the agent who will be working on the visual design to
+make it pretty".
+
+- **FST-B-57 The pending fork's marker.** The page holds at most one pending
+  fork (TDP-AREQ7); the feed draws it from the host's `forkCardId` (the card
+  the fork follows) and owns no fork state of its own. Where the fork starts
+  (the branch insertion point after that card), the point's hover-only
+  "Fork here" gives way to a full-width divider row, `.af-fork-marker`:
+  the label **Fork starts here** (12 px, weight 500, primary text) with the
+  fork icon tinted in `--status-waiting-text` (the one tint, shared with the
+  composer's "Fork Instructions" chip), a 24 px × button named "Cancel the
+  fork" (secondary text, the feed's hover fill and focus outline), and the
+  feed's neutral divider rules (`--af-edge`) either side, as the other
+  dividers (FST-B-5) draw them. No coloured frame and no left-edge accent
+  bar (Design-System.md "Borders" rule 7). The rows after it are dimmed
+  (`.af[data-dimmed]`, 45 %). Choosing another point moves the marker;
+  the × (or the composer's ×, or Esc in the composer) cancels the fork, and
+  the feed returns to normal: the point offers Fork here again and nothing
+  is dimmed.
+  _Check:_ `ActivityFeed.test.tsx` (marker, move, dismiss),
+  `BranchInsertionPoint.test.tsx`, `task-details-fork.test.tsx`; stories
+  `pages-taskdetails--card-fork-mode` (pending) and
+  `pages-taskdetails--card-fork-dismissed`.
 
 ## 4. Anti-patterns (in addition to FEED §8)
 

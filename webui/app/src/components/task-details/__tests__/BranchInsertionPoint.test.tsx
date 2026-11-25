@@ -143,6 +143,26 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
     });
   });
 
+  describe('Pending fork marker (TDP-AREQ7)', () => {
+    it('shows "Fork starts here" instead of the hover indicator', () => {
+      render(() => <BranchInsertionPoint position={2} onBranch={() => {}} pending />);
+      const marker = screen.getByTestId('fork-marker');
+      expect(marker.textContent).toContain('Fork starts here');
+      expect(screen.queryByTestId('branch-insertion-point')).toBeNull();
+      // A divider, not an edge accent.
+      expect(marker.className).not.toMatch(/border-l/);
+    });
+
+    it('its × (named "Cancel the fork") cancels the fork', () => {
+      const onCancel = vi.fn();
+      render(() => (
+        <BranchInsertionPoint position={2} onBranch={() => {}} pending onCancel={onCancel} />
+      ));
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel the fork' }));
+      expect(onCancel).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('Keyboard Accessibility', () => {
     it('calls onBranch on Enter key', async () => {
       const onBranch = vi.fn();

@@ -1,6 +1,6 @@
 # WebUI Task Details Page: Operator Design Requirements
 
-<!-- cspell:words cardless lightbox visibile breadcrumps obscrures apprecaited -->
+<!-- cspell:words cardless lightbox visibile breadcrumps obscrures apprecaited timelne -->
 
 > **Status:** Operator decisions of 2026-11-05, ☐ not yet implemented.
 > Milestone ledger: [`2026-11-05-WebUI-Task-Details-Page.milestones.org`](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org).
@@ -508,6 +508,46 @@ height and the hit area below are kept.
     into a visible terminal before the latest state shows, that the swap
     happens (by offset on a live terminal, at the end of a recording), and
     the fallback without keyframes.
+
+- ✓ Amended (operator, 2026-11-25; built): **a pending fork is marked in the
+  feed and in the composer, and can be dismissed.** "When I click a fork here
+  button, the position where the fork starts should continue to show an
+  indicator "The fork will start from here". In the instructions composer,
+  the current "Fork Point" label at the top of the composer should read Fork
+  Instructions. Both indicators should have a button that can be used to
+  dismiss the potential fork. Once the fork is dismissed, the timelne gets
+  back to normal (events past the fork point are no longer dimmed) and the
+  instruction composer returns to its normal state"; then, on the wording:
+  "The in-timeline label for the fork can also be something shorter like
+  "Fork starting point" or "Fork starts here". Up to you and the agent who
+  will be working on the visual design to make it pretty"; and on the
+  composer: "I don't quite appreciate the design with the yellow borders for
+  the fork instructions".
+  - **One pending fork.** "Fork here" between two top-level feed rows (or on
+    the strip's fork point) makes a pending fork: the page holds one, and
+    choosing another point moves it.
+  - **The feed's marker.** Where the fork starts, the feed shows a
+    full-width divider reading **Fork starts here** (the shorter wording the
+    operator allowed) in place of that point's Fork here, with the rows
+    after it dimmed. It is drawn like the feed's other dividers
+    ([activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md)
+    § The pending fork). A fork point chosen on the strip has no feed row to
+    mark; the composer still shows it.
+  - **The composer's label.** The composer's header chip reads **Fork
+    Instructions**; the placeholder reads "Continue from selected timeline
+    moment..." and sending starts the fork from that point. The composer
+    keeps its normal edge
+    ([instruction-card.md](Design-System/WebUI/instruction-card.md)).
+  - **Dismissing.** The marker and the chip each have a × named "Cancel the
+    fork"; Esc in the composer's field does the same while a fork is pending
+    (a completion popup takes Esc first, and the cancelled Esc does not also
+    leave the page). Dismissing removes the marker, ends the dimming in the feed and
+    returns the composer to its normal label, placeholder and send target
+    (an instruction to the session). Sending the fork, or another session,
+    also ends it.
+  - _Observed by:_ the page test `task-details-fork.test.tsx` (pick, move,
+    dismiss from the marker, from the composer and with Esc, the send
+    target) and component tests of the feed's marker and the composer's chip.
 
 ### TDP-AREQ8: The brand label is a hamburger menu of every destination
 
