@@ -9,9 +9,12 @@
  * - a cost is shown in subscription-equivalent dollars: the session cost chips
  *   (`session-cost-chip` on a card or list row, `status-chip-cost` and
  *   `status-chip-rate` in the task page's status row);
- * - an API-rate equivalent appears only inside a detail popup (`role="dialog"`),
- *   where the popup labels it (its own tests assert the labels);
- * - a saving is labelled as one (`Saved vs API rates`, `Cost more than API rates`).
+ * - an API-rate equivalent appears only inside a detail popup (`role="dialog"`)
+ *   or detail area (`data-money="detail"`, such as the budget card's spend),
+ *   where the surface labels it (its own tests assert the labels);
+ * - a saving is labelled as one (`Saved vs API rates`, `Cost more than API rates`);
+ * - a budget amount the operator authorizes (`data-money="top-up"`: the budget
+ *   card's top-ups, in the ceiling's unit) is not a cost.
  *
  * Any other amount (a dollar or other currency figure, or a `/h` rate) is
  * unlabelled money, and a figure labelled as an API-rate equivalent outside a
@@ -55,7 +58,9 @@ export function moneyForms(root: Element): MoneyForms {
       chips.add(chip);
       continue;
     }
-    if (element.closest('[role="dialog"]')) continue;
+    if (element.closest('[role="dialog"], [data-money="detail"], [data-money="top-up"]')) {
+      continue;
+    }
     // The label sits beside the figure: the row the figure's element is in.
     const row = (element.parentElement ?? element).textContent ?? text;
     for (const match of text.match(amounts) ?? []) {
