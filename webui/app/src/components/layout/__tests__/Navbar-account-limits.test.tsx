@@ -9,28 +9,24 @@
  *
  * Unlike `Navbar.test.tsx`, which replaces the router, this file renders the
  * real Navbar inside the real `MemoryRouter`, so the click is routed as in
- * the app. Mock justification: `ExecutorSummary` is replaced by an empty
- * element because it polls the executors API, which this test does not
- * serve and which has nothing to do with the entry.
+ * the app. The bar's executor button reads the stand-in executor-summary
+ * service.
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 
 import { BreadcrumbProvider } from '../../../contexts/BreadcrumbContext';
 import { Navbar } from '../Navbar';
-
-vi.mock('../ExecutorSummary', () => ({
-  ExecutorSummary: () => <div data-testid="executor-summary" />,
-}));
+import { createStandInExecutorSummary } from '../../../stand-ins/executors';
 
 function renderAt(path: string) {
   const history = createMemoryHistory();
   history.set({ value: path });
   const Shell = (props: { marker: string }) => (
     <BreadcrumbProvider>
-      <Navbar />
+      <Navbar executors={createStandInExecutorSummary()} />
       <p data-testid="route-marker">{props.marker}</p>
     </BreadcrumbProvider>
   );

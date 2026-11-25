@@ -19,7 +19,22 @@
  * publishes session content beyond the organization.
  */
 
-import { createSignal, createMemo, For, Show, onMount, onCleanup, type JSX } from 'solid-js';
+import {
+  createEffect,
+  createSignal,
+  createMemo,
+  For,
+  Show,
+  onMount,
+  onCleanup,
+  type JSX,
+} from 'solid-js';
+import {
+  anchoredPopupPosition,
+  anchoredPopupStyle,
+  followAnchor,
+  type AnchoredPopupPosition,
+} from '../../lib/popup-position.js';
 import { barIconButtonClass } from './bar-icon-button.js';
 import type {
   ShareMode,
@@ -34,6 +49,9 @@ import type {
   CreateAgentHarborFsShareRequest,
   CreateAgentHarborFsShareResponse,
 } from '../../api.js';
+
+/** The share menu's width (w-80; clamped to the viewport by the popup helper). */
+const SHARE_MENU_WIDTH_PX = 320;
 
 // =============================================================================
 // Types
@@ -274,6 +292,36 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
   );
 
   let rootRef: HTMLDivElement | undefined;
+  let buttonRef: HTMLButtonElement | undefined;
+  let menuRef: HTMLDivElement | undefined;
+  // The menu is placed by the shared popup helper (POP-11, POP-54): under the
+  // trigger, start-aligned for the crumb trigger, end-aligned otherwise, its
+  // edges settled against the columns and cards under it.
+  const [menuAt, setMenuAt] = createSignal<AnchoredPopupPosition | null>(null);
+  createEffect(() => {
+    if (!menuOpen()) {
+      setMenuAt(null);
+      return;
+    }
+    const place = (height?: number) => {
+      if (!buttonRef) return;
+      setMenuAt(
+        anchoredPopupPosition(buttonRef, SHARE_MENU_WIDTH_PX, {
+          side: 'below',
+          align: props.small ? 'start' : 'end',
+          ...(height !== undefined ? { height } : {}),
+        }),
+      );
+    };
+    place();
+    onCleanup(
+      followAnchor(
+        () => buttonRef,
+        place,
+        () => menuRef,
+      ),
+    );
+  });
 
   onMount(() => {
     if (typeof document === 'undefined') return;
@@ -464,6 +512,9 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
       data-testid="share-control"
     >
       <button
+        ref={el => {
+          buttonRef = el;
+        }}
         type="button"
         onClick={toggleMenu}
         class={
@@ -471,7 +522,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
             ? `relative ${barIconButtonClass({ size: props.small ? 'sm' : 'md', on: hasActiveShare() || menuOpen() })}`
             : `flex flex-shrink-0 items-center gap-1.5 rounded border px-2 py-1 text-xs font-medium transition-colors ${
                 hasActiveShare()
-                  ? 'border-cyan-400/40 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/15'
+                  ? 'border-brand-primary/50 bg-brand-primary/10 text-brand-primary hover:bg-brand-primary/15'
                   : 'border-bdr bg-surface-hover text-secondary hover:text-heading hover:bg-surface-card'
               }`
         }
@@ -500,7 +551,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
         </Show>
         <Show when={hasActiveShare()}>
           <span
-            class={`${props.compact ? 'absolute -right-0.5 -top-0.5 h-3.5 min-w-3.5 text-[8px]' : 'ml-0.5 min-w-[1.1rem] text-[9px]'} inline-flex items-center justify-center rounded-full bg-cyan-400/30 px-1 font-semibold text-cyan-100`}
+            class={`${props.compact ? 'absolute -right-1 -top-1 h-4 min-w-4' : 'ml-0.5 h-4 min-w-4'} inline-flex items-center justify-center rounded-full bg-brand-primary px-1 text-[11px] font-semibold leading-none tabular-nums text-inverse`}
             data-testid="share-badge"
             aria-label={`${activeViewerCount()} active viewers`}
           >
@@ -511,9 +562,16 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
 
       <Show when={menuOpen()}>
         <div
-          // The breadcrumb's small trigger sits mid-bar: on a phone the menu spans
-          // the viewport under the bar instead of running off its right edge.
-          class={`absolute ${props.small ? 'left-0 max-sm:fixed max-sm:inset-x-2 max-sm:top-12 max-sm:w-auto' : 'right-0'} top-full z-50 mt-1 w-80 popup-surface p-3`}
+          ref={el => {
+            menuRef = el;
+          }}
+          // `fixed` at the helper's place (clamped 8 px inside the viewport, so
+          // on a phone it spans the viewport under the bar); until it is
+          // measured, under the trigger.
+          class={`z-50 overflow-y-auto popup-surface p-3 ${
+            menuAt() ? 'fixed' : `absolute top-full mt-1 w-80 ${props.small ? 'left-0' : 'right-0'}`
+          }`}
+          style={menuAt() ? anchoredPopupStyle(menuAt()!) : undefined}
           role="dialog"
           aria-label="Share session"
           data-testid="share-menu"
@@ -521,11 +579,9 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
           {/* What to share: the session vs. the code/branch — two distinct
               entries producing distinct links (Session-Sharing M10). */}
           <div class="mb-3">
-            <div class="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted">
-              What to share
-            </div>
+            <div class="popup-section-label mb-1 px-0 pt-0">What to share</div>
             <div
-              class="flex gap-1"
+              class="segmented flex w-full"
               role="group"
               aria-label="What to share"
               data-testid="share-target-group"
@@ -533,11 +589,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
               <button
                 type="button"
                 onClick={() => setShareTarget('session')}
-                class={`flex-1 rounded border px-2 py-1 text-xs transition-colors ${
-                  shareTarget() === 'session'
-                    ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100'
-                    : 'border-bdr bg-surface-hover text-secondary hover:text-heading'
-                }`}
+                class="segmented-item"
                 aria-pressed={shareTarget() === 'session' ? 'true' : 'false'}
                 data-testid="share-target-session"
               >
@@ -547,11 +599,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 type="button"
                 onClick={() => setShareTarget('branch')}
                 disabled={!hasBranchShare()}
-                class={`flex-1 rounded border px-2 py-1 text-xs transition-colors disabled:opacity-40 ${
-                  shareTarget() === 'branch'
-                    ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100'
-                    : 'border-bdr bg-surface-hover text-secondary hover:text-heading'
-                }`}
+                class="segmented-item"
                 aria-pressed={shareTarget() === 'branch' ? 'true' : 'false'}
                 title={
                   hasBranchShare()
@@ -563,7 +611,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 Share the code / branch
               </button>
             </div>
-            <p class="mt-1 text-[10px] text-muted" data-testid="share-target-help">
+            <p class="popup-item-meta mt-1" data-testid="share-target-help">
               <Show
                 when={shareTarget() === 'session'}
                 fallback="Shares the code / branch — the filesystem state — so another machine can materialize it. This is a separate link from the session share."
@@ -579,11 +627,9 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
               {/* Branch/snapshot scope */}
               <Show when={branchTargets().length > 1}>
                 <div class="mb-3">
-                  <label class="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-muted">
-                    What code state
-                  </label>
+                  <label class="popup-section-label mb-1 px-0 pt-0 block">What code state</label>
                   <select
-                    class="w-full rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                    class="w-full"
                     value={branchScope()}
                     onInput={e => setBranchScope(e.currentTarget.value as 'branch' | 'snapshot')}
                     data-testid="share-branch-scope-select"
@@ -601,11 +647,9 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
 
               {/* Branch TTL */}
               <div class="mb-3">
-                <label class="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-muted">
-                  Expiry
-                </label>
+                <label class="popup-section-label mb-1 px-0 pt-0 block">Expiry</label>
                 <select
-                  class="w-full rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                  class="w-full"
                   value={branchTtl()}
                   onInput={e => setBranchTtl(e.currentTarget.value as ShareTtl)}
                   data-testid="share-branch-ttl-select"
@@ -620,14 +664,14 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 type="button"
                 onClick={() => void doBranchMintAndCopy()}
                 disabled={branchBusy() || !hasBranchShare()}
-                class="w-full rounded bg-cyan-500/80 px-2 py-1.5 text-xs font-medium text-black transition-colors hover:bg-cyan-400 disabled:opacity-50"
+                class="btn btn-primary w-full"
                 data-testid="share-branch-copy-link"
               >
                 {branchCopied() ? 'Link copied' : 'Copy code / branch link'}
               </button>
 
               <Show when={branchError()}>
-                <p class="mt-2 text-[10px] text-red-400" data-testid="share-branch-error">
+                <p class="mt-2 text-xs text-status-error" data-testid="share-branch-error">
                   {branchError()}
                 </p>
               </Show>
@@ -637,11 +681,9 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
           <Show when={shareTarget() === 'session'}>
             {/* Share mode */}
             <div class="mb-3">
-              <div class="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted">
-                Share mode
-              </div>
+              <div class="popup-section-label mb-1 px-0 pt-0">Share mode</div>
               <div
-                class="flex gap-1"
+                class="segmented flex w-full"
                 role="group"
                 aria-label="Share mode"
                 data-testid="share-mode-group"
@@ -651,11 +693,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                     <button
                       type="button"
                       onClick={() => setMode(m)}
-                      class={`flex-1 rounded border px-2 py-1 text-xs transition-colors ${
-                        mode() === m
-                          ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100'
-                          : 'border-bdr bg-surface-hover text-secondary hover:text-heading'
-                      }`}
+                      class="segmented-item"
                       aria-pressed={mode() === m ? 'true' : 'false'}
                       data-testid={`share-mode-${m}`}
                     >
@@ -665,7 +703,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 </For>
               </div>
               <Show when={completed()}>
-                <p class="mt-1 text-[10px] text-muted" data-testid="share-run-ended-note">
+                <p class="popup-item-meta mt-1" data-testid="share-run-ended-note">
                   The run has ended — viewers replay the recording.
                 </p>
               </Show>
@@ -673,11 +711,9 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
 
             {/* Scope */}
             <div class="mb-3">
-              <label class="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-muted">
-                Who can open the link
-              </label>
+              <label class="popup-section-label mb-1 px-0 pt-0 block">Who can open the link</label>
               <select
-                class="w-full rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                class="w-full"
                 value={scope()}
                 onInput={e => {
                   setScope(e.currentTarget.value as ShareScope);
@@ -693,11 +729,9 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
 
             {/* TTL */}
             <div class="mb-3">
-              <label class="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-muted">
-                Expiry
-              </label>
+              <label class="popup-section-label mb-1 px-0 pt-0 block">Expiry</label>
               <select
-                class="w-full rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                class="w-full"
                 value={ttl()}
                 onInput={e => setTtl(e.currentTarget.value as ShareTtl)}
                 data-testid="share-ttl-select"
@@ -711,10 +745,10 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
             {/* First-time "Anyone with the link" confirmation */}
             <Show when={awaitingAnyoneConfirm()}>
               <div
-                class="mb-3 rounded border border-amber-400/40 bg-amber-500/10 p-2"
+                class="mb-3 rounded-md border border-status-warning/50 bg-status-warning/10 p-2"
                 data-testid="share-anyone-confirm"
               >
-                <p class="text-[11px] text-amber-100">
+                <p class="text-xs text-primary">
                   This publishes session content to <strong>anyone with the link</strong>, beyond
                   your organization. Secrets and credentials are redacted. Continue?
                 </p>
@@ -722,7 +756,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                   <button
                     type="button"
                     onClick={() => setAwaitingAnyoneConfirm(false)}
-                    class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
+                    class="btn btn-secondary btn-sm"
                     data-testid="share-anyone-cancel"
                   >
                     Cancel
@@ -730,7 +764,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                   <button
                     type="button"
                     onClick={confirmAnyone}
-                    class="rounded bg-amber-500/80 px-2 py-0.5 text-[11px] font-medium text-black hover:bg-amber-400"
+                    class="btn btn-danger btn-sm"
                     data-testid="share-anyone-continue"
                   >
                     Share anyway
@@ -744,14 +778,14 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
               type="button"
               onClick={onCopyClick}
               disabled={busy()}
-              class="w-full rounded bg-cyan-500/80 px-2 py-1.5 text-xs font-medium text-black transition-colors hover:bg-cyan-400 disabled:opacity-50"
+              class="btn btn-primary w-full"
               data-testid="share-copy-link"
             >
               {copied() ? 'Link copied' : 'Copy link'}
             </button>
 
             <Show when={error()}>
-              <p class="mt-2 text-[10px] text-red-400" data-testid="share-error">
+              <p class="mt-2 text-xs text-status-error" data-testid="share-error">
                 {error()}
               </p>
             </Show>
@@ -760,22 +794,30 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
             <button
               type="button"
               onClick={() => setManageOpen(v => !v)}
-              class="mt-3 flex w-full items-center justify-between rounded px-1 py-1 text-[11px] text-secondary hover:text-heading"
+              class="popup-item mt-3 justify-between px-1 text-xs text-secondary"
+              aria-expanded={manageOpen()}
               data-testid="share-manage-toggle"
             >
               <span>Manage participants &amp; links</span>
-              <span class="text-muted">{manageOpen() ? '▲' : '▼'}</span>
+              <svg
+                class={`h-3.5 w-3.5 flex-none text-muted transition-transform ${manageOpen() ? 'rotate-180' : ''}`}
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+              </svg>
             </button>
 
             <Show when={manageOpen()}>
               <div class="mt-1 border-t border-bdr-subtle pt-2" data-testid="share-manage-panel">
                 {/* Active links */}
-                <div class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted">
-                  Active links
-                </div>
+                <div class="popup-section-label mb-1 px-0 pt-0">Active links</div>
                 <Show
                   when={activeShares().length > 0}
-                  fallback={<p class="text-[11px] text-muted">No active links.</p>}
+                  fallback={<p class="popup-item-meta">No active links.</p>}
                 >
                   <ul class="space-y-1" data-testid="share-links-list">
                     <For each={activeShares()}>
@@ -785,16 +827,18 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                           data-testid={`share-link-${grant.id}`}
                         >
                           <div class="min-w-0">
-                            <div class="truncate text-[11px] text-secondary">
+                            <div class="truncate text-xs text-secondary">
                               {MODE_LABEL[grant.mode]} · {SCOPE_LABEL[grant.scope]}
                             </div>
-                            <div class="truncate text-[9px] text-muted">{formatExpiry(grant)}</div>
+                            <div class="popup-item-meta truncate text-[11px]">
+                              {formatExpiry(grant)}
+                            </div>
                           </div>
                           <button
                             type="button"
                             onClick={() => void onRevoke(grant.id)}
                             disabled={busy()}
-                            class="flex-shrink-0 rounded border border-red-400/40 px-1.5 py-0.5 text-[10px] text-red-300 hover:bg-red-500/10 disabled:opacity-50"
+                            class="btn btn-danger btn-sm flex-shrink-0"
                             data-testid={`share-revoke-${grant.id}`}
                           >
                             Revoke
@@ -806,12 +850,10 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 </Show>
 
                 {/* Participants */}
-                <div class="mb-2 mt-3 text-[10px] font-semibold uppercase tracking-wider text-muted">
-                  Participants
-                </div>
+                <div class="popup-section-label mb-1 mt-3 px-0 pt-0">Participants</div>
                 <Show
                   when={participants().length > 0}
-                  fallback={<p class="text-[11px] text-muted">No participants yet.</p>}
+                  fallback={<p class="popup-item-meta">No participants yet.</p>}
                 >
                   <ul class="space-y-1" data-testid="share-participants-list">
                     <For each={participants()}>
@@ -821,8 +863,8 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                           data-testid={`share-participant-${p.participant_id}`}
                         >
                           <div class="min-w-0">
-                            <div class="truncate text-[11px] text-secondary">{p.display_name}</div>
-                            <div class="truncate text-[9px] text-muted">
+                            <div class="truncate text-xs text-secondary">{p.display_name}</div>
+                            <div class="popup-item-meta truncate text-[11px]">
                               {p.kind} · {p.state}
                               {p.trust === 'untrusted' ? ' · view' : ''}
                             </div>
@@ -834,7 +876,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                                   type="button"
                                   onClick={() => void onDowngradeParticipant(p.participant_id)}
                                   disabled={busy()}
-                                  class="rounded border border-bdr px-1.5 py-0.5 text-[10px] text-secondary hover:text-heading disabled:opacity-50"
+                                  class="btn btn-secondary btn-sm"
                                   data-testid={`share-downgrade-${p.participant_id}`}
                                 >
                                   Downgrade
@@ -844,7 +886,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                                 type="button"
                                 onClick={() => void onRemoveParticipant(p.participant_id)}
                                 disabled={busy()}
-                                class="rounded border border-red-400/40 px-1.5 py-0.5 text-[10px] text-red-300 hover:bg-red-500/10 disabled:opacity-50"
+                                class="btn btn-danger btn-sm"
                                 data-testid={`share-remove-${p.participant_id}`}
                               >
                                 Remove
@@ -867,9 +909,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
               aria-label="Download"
               data-testid="share-downloads"
             >
-              <div class="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted">
-                Download
-              </div>
+              <div class="popup-section-label mb-1 px-0 pt-0">Download</div>
               <div class="flex flex-wrap items-center gap-1">{props.downloads}</div>
             </section>
           </Show>

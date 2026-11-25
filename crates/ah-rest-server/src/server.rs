@@ -211,6 +211,8 @@ pub struct BoundServer {
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
     product_request_pool: sqlx::AnyPool,
     product_worker_pool: sqlx::AnyPool,
+    /// Where to serve `GET /metrics` ([`ServerConfig::metrics_listen`]).
+    metrics_listen: Option<SocketAddr>,
 }
 
 /// A [`Server`] construction or bind step, on the heap.
@@ -331,6 +333,10 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // Open the session index store, and with it migrate the legacy chat
+        // history into `history.sqlite` (SDS3), in the background and once:
+        // no request waits for it, and none has to start it.
+        crate::session_index::start_background_open(&state);
         // RSF-M1 stage 4: a multi-tenant server refuses to start with
         // `[repository-fetcher] mirror-location = "reprobuild-clones"`, however
         // the configuration reached it (its TOML file refuses it on load).
@@ -1027,6 +1033,13 @@ impl Server {
         let middleware_stack = ServiceBuilder::new()
             .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
             .layer(PropagateRequestIdLayer::x_request_id())
+            // HHP-M1: per-route timing, in-flight and counts, the slow-request
+            // log, and the request's context for pool waits and blocked-worker
+            // reports (`crate::perf`). Inside the request-id layers, so a slow
+            // request's line carries its id.
+            .layer(axum::middleware::from_fn(
+                crate::perf::request_metrics_middleware,
+            ))
             // The request span records the method and the path only, never
             // the query: a query can carry a single-use secret (the WebUI's
             // login code, SDS5) and must not reach the log.
@@ -1745,15 +1758,9 @@ impl Server {
                 "/approval-requests/:id/surface/verify",
                 post(handlers::approval_surfaces::verify_surface_completion),
             )
-            // Session capabilities (APR-AREQ4): policy, grants, revocation.
-            .route(
-                "/capability-policy",
-                get(handlers::session_capabilities::get_capability_policy),
-            )
-            .route(
-                "/capability-policy/:scope",
-                put(handlers::session_capabilities::put_capability_policy),
-            )
+            // Session capabilities (APR-AREQ4) and the capability policy
+            // (APR-AREQ7 to APR-AREQ11), built in their own function.
+            .merge(capability_policy_routes())
             .route(
                 "/capability-grants",
                 post(handlers::session_capabilities::create_capability_grants)
@@ -1953,9 +1960,14 @@ impl Server {
             )
             .route("/areqs/:key/approve", post(handlers::areqs::approve_areq))
             .route("/areqs/:key/reject", post(handlers::areqs::reject_areq))
-            // WHOME-AREQ2: initiatives with per-campaign progress, from the
-            // workspace's milestones files.
-            .route("/initiatives", get(handlers::areqs::list_initiatives))
+            // Active branches with per-campaign progress, from the
+            // workspace's milestones files (API.md § Active branches);
+            // `/initiatives` is its deprecated alias until the WebUI moves.
+            .route(
+                "/active-branches",
+                get(handlers::areqs::list_active_branches),
+            )
+            .route("/initiatives", get(handlers::areqs::list_active_branches))
             // Manager conversations (specs/REST-Service/API.md § Manager
             // Conversations; Manager-Agent.md FM-AREQ45..48).
             .route(
@@ -1984,6 +1996,11 @@ impl Server {
             .route(
                 "/manager/conversations/:id/read",
                 post(handlers::manager_conversations::mark_read),
+            )
+            // FB-8: the conversation's questions (its forks' feedback requests).
+            .route(
+                "/manager/conversations/:id/feedback",
+                get(handlers::manager_conversations::list_conversation_feedback),
             )
             // Department SaaS Connectors M3: write-gated tool proposals — the
             // Connector Tool Gateway's hold endpoint, the proposal reads, and the
@@ -2212,6 +2229,12 @@ impl Server {
             .route(
                 "/sessions/:id/permissions/:req_id",
                 post(handlers::running_agent::post_respond_permission),
+            )
+            // AQA-AREQ1: a person's answer to a question the session is held
+            // on, a feedback request or a question its recorder parked.
+            .route(
+                "/sessions/:id/feedback/:request/respond",
+                post(handlers::session_question_answer::respond_to_session_question),
             )
             // Logs and events
             .route(
@@ -4048,6 +4071,11 @@ impl Server {
             self.pending_state.branch_maintenance_shutdown_tx.clone();
         let product_request_pool = self.pending_state.db.pool().clone();
         let product_worker_pool = self.pending_state.background_db.pool().clone();
+        // HHP-M1: the pools' occupancy, sampled at each scrape.
+        crate::perf::register_database_pools(
+            &self.pending_state.db,
+            &self.pending_state.background_db,
+        );
         Ok(BoundServer {
             listener,
             session_listener: None,
@@ -4062,6 +4090,7 @@ impl Server {
             hosted_cell: self.hosted_cell,
             product_request_pool,
             product_worker_pool,
+            metrics_listen: self.config.metrics_listen,
         })
     }
 
@@ -4864,6 +4893,48 @@ fn terminal_handoff_host_routes() -> Router<AppState> {
         )
 }
 
+/// The capability policy routes, relative to `/api/v1`
+/// (`specs/Interactive-Login-Requests.md` APR-AREQ7 to APR-AREQ11): the
+/// policy, its presets, preview and pending settlements, the registry, and a
+/// session's effective policy. Built here, not in `build_app`'s route chain,
+/// whose frame in an unoptimized build is already close to a test thread's
+/// stack (see [`ServerFuture`]): chained inline, they pushed three server
+/// tests that start a server from their body past a 2 MiB debug stack.
+#[inline(never)]
+fn capability_policy_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/capability-policy",
+            get(handlers::capability_policy::get_capability_policy),
+        )
+        .route(
+            "/capability-policy/presets",
+            get(handlers::capability_policy::list_policy_presets),
+        )
+        .route(
+            "/capability-policy/:scope/pending-settlements",
+            get(handlers::capability_policy::list_pending_settlements)
+                .post(handlers::capability_policy::settle_pending_requests),
+        )
+        .route(
+            "/capability-policy/:scope/preview",
+            post(handlers::capability_policy::preview_capability_policy),
+        )
+        .route(
+            "/capability-policy/:scope",
+            put(handlers::capability_policy::put_capability_policy)
+                .patch(handlers::capability_policy::patch_capability_policy),
+        )
+        .route(
+            "/capabilities",
+            get(handlers::capability_policy::list_capabilities),
+        )
+        .route(
+            "/sessions/:id/capability-policy",
+            get(handlers::capability_policy::get_session_capability_policy),
+        )
+}
+
 /// The budget-approval routes, relative to `/api/v1`
 /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
 /// Built here, not in `build_app`'s route chain, whose frame in an
@@ -5271,7 +5342,18 @@ impl BoundServer {
             println!("{}{}", PORT_ANNOUNCEMENT_PREFIX, addr.port());
         }
 
-        info!("Starting server on {}", addr);
+        // The announcement through tracing as well, with the log file's path,
+        // so the journal and the log say where the hub listens and logs
+        // (HHP-M1; `specs/CLI/server.md` § `ah server start`).
+        info!(
+            target: ah_hub_metrics::PERF_TARGET,
+            port = addr.port(),
+            %addr,
+            log_file = %ah_logging::get_current_log_file_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(stderr)".to_string()),
+            "Server listening"
+        );
 
         let BoundServer {
             listener,
@@ -5287,7 +5369,25 @@ impl BoundServer {
             hosted_cell,
             product_request_pool,
             product_worker_pool,
+            metrics_listen,
         } = self;
+
+        // HHP-M1: the runtime watchdog (once per process) and `GET /metrics`
+        // on its own listener while this server runs. A metrics listener that
+        // cannot bind is reported and the hub serves without it.
+        ah_hub_metrics::watchdog::start(&tokio::runtime::Handle::current());
+        let _metrics_listener_guard = match metrics_listen {
+            Some(metrics_addr) => match TcpListener::bind(metrics_addr).await {
+                Ok(metrics_listener) => Some(crate::channel_inbound::AbortOnDrop(
+                    crate::perf::spawn_metrics_listener(metrics_listener),
+                )),
+                Err(error) => {
+                    tracing::error!(%metrics_addr, %error, "cannot serve metrics: bind failed");
+                    None
+                }
+            },
+            None => None,
+        };
 
         // SDS5: the session listener serves the same application behind the
         // token-only gate. It lives exactly as long as the main listener: the

@@ -57,8 +57,9 @@ function body(lines: string[]): string[] {
     if (drawer) {
       if (/^:end:$/i.test(trimmed)) {
         if (drawer.length) {
-          out.push('| Property | Value |', '| --- | --- |');
-          for (const [k, v] of drawer) out.push(`| ${k} | ${inline(v).replace(/\|/g, '\\|')} |`);
+          // A property list, label then value, that wraps in a narrow
+          // sidebar (no table header to clip, WSI-31).
+          for (const [k, v] of drawer) out.push(`- **${k}:** ${inline(v)}`);
           out.push('');
         }
         drawer = null;
@@ -162,6 +163,14 @@ export function prepareProse(markdown: string): string {
   return out
     .join('\n')
     .replace(/(?<!!)\[([^\]]+)\]\((?!https?:|mailto:|#)[^)\s]+\)/g, (_m, text: string) => text);
+}
+
+/**
+ * One line of org text (an issue's `:area:` or title) as plain text: the
+ * `=verbatim=` / `~code~` markers and link brackets removed (WSI-16).
+ */
+export function orgInlineText(line: string): string {
+  return plainProse(inline(line));
 }
 
 /** A card's preview of Markdown prose: one paragraph of plain text, inline markup removed. */

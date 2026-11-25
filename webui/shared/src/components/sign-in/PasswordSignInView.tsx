@@ -19,6 +19,7 @@ import {
   KeepSignedInCheckbox,
   PasswordField,
   SetPasswordCommand,
+  SIGN_IN_LINK_CLASS,
   SignInButton,
   SignInMessage,
   type SignInNotice,
@@ -28,6 +29,9 @@ import { SignInShell } from './SignInShell.js';
 /** The plain-HTTP warning, word for word as the page has always said it. */
 export const INSECURE_ORIGIN_WARNING =
   'This page is not encrypted. The password would cross the network unprotected. Open the hub over HTTPS, or on this computer at localhost.';
+
+/** The message region's id: the refused field names it as its description. */
+const MESSAGE_ID = 'sign-in-message';
 
 /** The default context line under the heading. */
 export const SIGN_IN_CONTEXT = 'to the Agent Harbor hub';
@@ -91,16 +95,14 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
       <Show
         when={props.passwordOffered}
         fallback={
-          <SignInMessage tone="info" role="status" testId="sign-in-passkey-only">
-            This hub signs in with a passkey.{' '}
-            <a
-              href={props.passkeyHref ?? '/auth/passkey'}
-              class="font-medium text-brand underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
-            >
+          <>
+            <SignInMessage tone="info" role="status" testId="sign-in-passkey-only">
+              This hub signs in with a passkey.
+            </SignInMessage>
+            <a href={props.passkeyHref ?? '/auth/passkey'} class="btn btn-primary h-10 w-full">
               Sign in with a passkey
             </a>
-            .
-          </SignInMessage>
+          </>
         }
       >
         <form class="flex flex-col gap-4" onSubmit={onSubmit}>
@@ -109,6 +111,8 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
             label="Password"
             value={props.password}
             disabled={props.busy}
+            invalid={props.message?.field === true}
+            describedBy={MESSAGE_ID}
             onInput={value => props.onPasswordInput(value)}
             ref={element => {
               field = element;
@@ -131,7 +135,7 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
         <p class="text-center text-sm text-text-secondary">
           <a
             href={props.passkeyHref ?? '/auth/passkey'}
-            class="font-medium text-brand underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
+            class={SIGN_IN_LINK_CLASS}
             data-testid="sign-in-passkey-alternative"
           >
             Use a passkey instead
@@ -145,7 +149,7 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
       </Show>
       <Show when={props.message}>
         {message => (
-          <SignInMessage tone={message().tone} testId="sign-in-message">
+          <SignInMessage id={MESSAGE_ID} tone={message().tone} testId="sign-in-message">
             <InlineCodeText text={message().text} />
             <Show when={message().detail}>
               {detail => <p class="mt-0.5 text-text-secondary">{detail()}</p>}

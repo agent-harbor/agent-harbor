@@ -527,7 +527,13 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn agents_without_a_capability_are_not_continuation_targets() {
-        for agent in [AgentType::AntiGravity, AgentType::Cursor, AgentType::Muse] {
+        for agent in [
+            AgentType::AntiGravity,
+            AgentType::Cursor,
+            AgentType::Muse,
+            AgentType::Zcode,
+            AgentType::MinimaxCode,
+        ] {
             match continuation_target(&agent) {
                 Err(AhrImportRefusal::Unsupported { reason, .. }) => {
                     assert_eq!(reason, ahr_import_unsupported_reason(&agent));

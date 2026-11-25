@@ -15,7 +15,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { render, screen, cleanup, fireEvent, waitFor } from '@solidjs/testing-library';
 
-import { Tooltip } from '../Tooltip';
+import { Tooltip } from '@agent-harbor/webui-shared/components/common/Tooltip/Tooltip';
 
 describe('M14: Tooltip Component Tests', () => {
   afterEach(() => {

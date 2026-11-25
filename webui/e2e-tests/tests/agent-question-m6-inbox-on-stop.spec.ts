@@ -100,7 +100,7 @@ test.describe('AQA M6 — inbox-on-stop', () => {
           .join(''),
       }),
     );
-    await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`, {
+    await page.goto(`/dashboard?${new URLSearchParams(context.getQueryParams())}`, {
       waitUntil: 'domcontentloaded',
     });
     await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');

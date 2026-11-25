@@ -131,6 +131,31 @@ terraform init && terraform apply \
 
 OpenTofu works the same with `tofu` in place of `terraform`.
 
+## Choosing the database
+
+The hub runs on SQLite by default. Each launcher has one parameter that selects
+PostgreSQL instead. The launcher writes it into `/etc/ah/hub-launcher.env` as
+`AH_DATABASE_BACKEND=<value>`, and the appliance's first-boot unit reads it once
+and records the choice on the data volume. Allowed values are `sqlite` (the
+default) and `postgresql`; any other value is refused before an instance exists.
+
+| Launcher                                                                     | Parameter            | Where it is set                              |
+| ---------------------------------------------------------------------------- | -------------------- | -------------------------------------------- |
+| AWS, Google Cloud, Azure, Oracle, Hetzner and DigitalOcean Terraform modules | `database_backend`   | `-var database_backend=postgresql`           |
+| Oracle Cloud Resource Manager stack                                          | `database_backend`   | the Database group of the stack's form       |
+| AWS CloudFormation                                                           | `DatabaseBackend`    | the Database group of the stack's parameters |
+| Azure ARM template and Bicep                                                 | `databaseBackend`    | the deployment parameter                     |
+| Hetzner `launch-hcloud.sh`                                                   | `--database-backend` | `--database-backend postgresql`              |
+
+**Sizing: PostgreSQL needs an instance with at least 8 GiB of RAM (the default
+settings); on a smaller instance PostgreSQL and the hub fail to start.** The
+default machine types of the launchers are sized for SQLite, so choose a larger
+type (for example `m7i.large` on AWS) together with `postgresql`.
+
+The choice belongs to the data volume: a volume that already holds the other
+database is refused at boot rather than migrated, so decide before the first
+launch.
+
 ## Data safety
 
 The hub's state lives on the separate data volume, which the Terraform modules

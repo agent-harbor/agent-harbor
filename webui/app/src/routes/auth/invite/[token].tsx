@@ -2,35 +2,36 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Accept Invitation Page (thin route shell).
+ * Accept Invitation Page.
  *
  * Gates on the `auth` platform capability (UpgradeCTA in local mode). In
- * commercial mode it renders the real `InviteAcceptPage`, supplying the
- * invitation token from the route path (`/auth/invite/:token`) and the
- * cookie-session-aware apiClient. Accepting calls
- * `POST /api/v1/auth/invite/:token/accept`.
+ * commercial mode it takes the invitation token from the route path
+ * (`/auth/invite/:token`) and draws the shared `InviteAcceptView` in the
+ * sign-in family's `SignInShell`. Accepting calls
+ * `POST /api/v1/auth/invite/:token/accept` through the auth viewmodel with the
+ * cookie-session-aware apiClient; a user without an account is offered sign-up,
+ * which round-trips back to this page.
  */
 
 import { Title } from '@solidjs/meta';
 import { useNavigate, useParams } from '@solidjs/router';
-import { InviteAcceptPage } from '@agent-harbor/platform-contract/auth';
-import { apiClient } from '~/lib/api';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
 
-function AcceptInviteContent() {
-  const navigate = useNavigate();
-  const params = useParams();
-  const getParam = (key: string) => (key === 'token' ? params['token'] : undefined);
-  return <InviteAcceptPage api={apiClient} navigate={navigate} getParam={getParam} />;
-}
+import { InviteAcceptPageView } from '../../../pages/auth/InviteAcceptPageView';
+import { createInviteAcceptPageVM } from '../../../pages/auth/invite-accept-page-vm';
+import { useAuthPageServices } from '../../../pages/auth/services-context';
 
 export default function AcceptInviteRoute() {
+  const navigate = useNavigate();
+  const params = useParams();
+  const vm = createInviteAcceptPageVM(
+    useAuthPageServices(),
+    () => params['token'] ?? '',
+    (path, options) => navigate(path, options),
+  );
   return (
     <>
-      <Title>Accept Invitation - Agent Harbor</Title>
-      <PlatformOnly feature="auth" featureLabel="Authentication">
-        <AcceptInviteContent />
-      </PlatformOnly>
+      <Title>Accept invitation - Agent Harbor</Title>
+      <InviteAcceptPageView vm={vm} />
     </>
   );
 }

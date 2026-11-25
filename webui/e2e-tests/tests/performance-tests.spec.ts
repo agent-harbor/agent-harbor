@@ -302,7 +302,7 @@ test.describe('M15: Performance & Load Tests', () => {
     // event never fires in vinxi-dev SSR streaming; see waitForPageReady
     // docstring above). FCP itself comes from the Performance API which
     // does not depend on the 'load' event.
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
     await waitForPageReady(page);
     await waitForMetric(page, 'first-contentful-paint');
 
@@ -339,7 +339,7 @@ test.describe('M15: Performance & Load Tests', () => {
    */
   test('test_perf_largest_contentful_paint', async ({ page }) => {
     // Navigate to home page
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
 
     // Wait for page to be ready
     await waitForPageReady(page);
@@ -391,7 +391,7 @@ test.describe('M15: Performance & Load Tests', () => {
 
     // Navigate to home page
     const startTime = Date.now();
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
 
     // Measure TTI using the browser's Performance API (domInteractive)
     // This is more accurate than wall-clock time since it measures from
@@ -435,7 +435,7 @@ test.describe('M15: Performance & Load Tests', () => {
       'CLS capture uses Layout Instability entries that are not exposed by this Firefox fallback',
     );
     // Navigate to home page
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
 
     // Wait for page to be stable
     await waitForPageReady(page);
@@ -466,7 +466,7 @@ test.describe('M15: Performance & Load Tests', () => {
   test('test_perf_bundle_size_within_budget', async ({ page }) => {
     // Navigate to home page
     // Use 'load' instead of 'networkidle' because SSE connections keep the network busy
-    await page.goto('/', { waitUntil: 'load' });
+    await page.goto('/dashboard', { waitUntil: 'load' });
 
     // Wait for the page to be fully hydrated (header visible)
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 10000 });
@@ -508,7 +508,7 @@ test.describe('M15: Performance & Load Tests', () => {
    */
   test('test_perf_sse_latency_under_300ms', async ({ page }) => {
     // Navigate to home page
-    await page.goto('/');
+    await page.goto('/dashboard');
     await waitForPageReady(page);
 
     // Look for an active session (if available)
@@ -554,7 +554,7 @@ test.describe('M15: Performance & Load Tests', () => {
    */
   test('test_perf_virtual_scroll_200_sessions', async ({ page }) => {
     // Navigate to home page
-    await page.goto('/');
+    await page.goto('/dashboard');
     await waitForPageReady(page);
 
     // Count visible session cards
@@ -608,7 +608,7 @@ test.describe('M15: Performance & Load Tests', () => {
    */
   test('test_perf_memory_usage_sse_streaming', async ({ page }) => {
     // Navigate to home page
-    await page.goto('/');
+    await page.goto('/dashboard');
     await waitForPageReady(page);
 
     // Measure baseline memory
@@ -663,7 +663,7 @@ test.describe('M15: Performance & Load Tests', () => {
   test('test_perf_concurrent_sessions_handling', async ({ page }) => {
     // Navigate to home page
     const startTime = Date.now();
-    await page.goto('/');
+    await page.goto('/dashboard');
     await waitForPageReady(page);
 
     // Measure TTI with concurrent sessions
@@ -714,7 +714,7 @@ test.describe('M15: Performance & Load Tests', () => {
    */
   test('test_perf_theme_switching_performance', async ({ page }) => {
     // Navigate to home page
-    await page.goto('/');
+    await page.goto('/dashboard');
     await waitForPageReady(page);
 
     // Measure theme switch performance

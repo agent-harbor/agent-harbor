@@ -3,6 +3,7 @@
 * Issue
   :PROPERTIES:
   :status: open
+  :owner: handed over 2026-11-24 to agent-upgrades (Inbox-Prioritization, nixos-ci-bare-003:inbox7) by the Native-Session-Migration campaign
   :recorded: 2026-11-24
   :observed_in: agent-harbor =fd4eb1ff02f= (=agents=) with the partial short-read fix of 2026-11-23 applied; nixos-ci-bare-001 (NixOS, x86_64), =cargo nextest run -p launcher-commands-e2e --test launcher_session_priority=, 1 of 3 runs
   :area: =tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs= (=e2e_cli_local_task_priority_is_stored_and_changeable=, =local_task=); the priority resolver of =ah task create= (CLI flag > =AH_PRIORITY= > config)
@@ -34,3 +35,47 @@
   row written later (a registration by the recorder, say) can overwrite the
   stored level with the default. A rerun loop of the test alone on Linux
   should show the rate.
+
+* Investigation (inbox7, 2026-11-24)
+
+  A contributing defect, confirmed: a task window's environment loses to
+  the user's login profile when it is too large to pass inline.
+  - =GenericLocalTaskManager::build_pane_env_vars= curates the window's
+    environment (=PATH=, =HOME=, every =AH_*=, …). =ah-mux='s tmux backend
+    passes it inline (=new-window -e=) up to 1536 bytes, and otherwise in a
+    launcher script (=write_env_launcher_script=). The script exports it and
+    then runs the command as =exec $SHELL -lc <cmd>=.
+  - A login shell runs the profile, which can export the same variables.
+    A NixOS login shell on bare-001 (and on bare-003) exports =AH_BIN= as the
+    installed =ah= (=/nix/store/…-agent-harbor-cli-0.6.17/bin/ah=).
+  - A recorded launch re-execs its =--no-record= child from =AH_BIN=
+    (=build_no_record_command_at=). So in a large-environment task window
+    the child is the installed =ah=, not the build under test. The installed
+    0.6.17 predates the check that keeps a row it finds
+    (=settle_unrecorded_launch_priority=, =DaemonRow::Stored=).
+  - So which =ah= writes the session's row depends on the environment's
+    size, which depends on the paths the fixture runs under.
+
+  Fixed in =write_env_launcher_script=: the command re-applies the exports
+  after the profile, so both paths give the window the same environment.
+  Test: =env_launcher_script_keeps_its_environment_over_the_login_profile=
+  (=crates/ah-mux/src/tmux.rs=), which fails without the fix with the
+  profile's =AH_BIN=.
+
+  Not yet shown: that this is what stored =normal=. =AH_PRIORITY= still
+  reaches the window, and the installed =ah= honours it. A rerun loop of
+  the test on bare-003 with the fix is the next evidence.
+
+  Reruns on bare-003, 2026-11-24: with the fix, 12 of 12 runs of
+  =e2e_cli_local_task_priority_is_stored_and_changeable= passed; with it
+  reverted, the first 2 passed too, and the control was stopped. They show
+  nothing about this mechanism. On bare-003 a login shell with an empty
+  =HOME= sets no =AH_BIN=: it comes from the user's own dotfiles, and the
+  test's task window runs with the fixture's =HOME=. So the defect cannot
+  fire there. It can on a host whose system-wide profile (=/etc/profile=,
+  =/etc/set-environment=) exports =AH_BIN=, which the report says bare-001's
+  login shell does.
+
+  Next: on bare-001, check where its login shell's =AH_BIN= comes from
+  (=env -i HOME=$(mktemp -d) bash -lc 'echo $AH_BIN'=), and rerun the test
+  there with and without the fix.

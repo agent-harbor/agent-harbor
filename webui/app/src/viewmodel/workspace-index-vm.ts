@@ -101,22 +101,36 @@ export function statusLabel(status: WorkspaceIssueStatus | WorkspaceAreqStatus):
   return STATUS_LABELS[status];
 }
 
-/** The tone of a status pill, as a status token name. */
-export type StatusTone = 'active' | 'warning' | 'success' | 'neutral' | 'error';
+/**
+ * The tone of a status pill, as a `.chip` tone (app.css). Distinct where the
+ * decision differs (WSI-26): `open`, the normal state of a listed issue, is
+ * neutral, not an alarm; the three outstanding AREQ stages are three tones
+ * (`proposed` waits on the operator, `approved` on a plan, `planned` on its
+ * milestone).
+ */
+export type StatusTone =
+  | 'neutral'
+  | 'brand'
+  | 'active'
+  | 'queued'
+  | 'waiting'
+  | 'warning'
+  | 'success'
+  | 'skipped';
 
 const STATUS_TONES: Record<WorkspaceIssueStatus | WorkspaceAreqStatus, StatusTone> = {
   filed: 'neutral',
   provisional: 'warning',
-  open: 'error',
+  open: 'neutral',
   in_progress: 'active',
-  nonconforming: 'neutral',
-  proposed: 'warning',
-  approved: 'active',
-  planned: 'active',
+  nonconforming: 'warning',
+  proposed: 'waiting',
+  approved: 'brand',
+  planned: 'queued',
   implemented: 'success',
-  rejected: 'neutral',
-  superseded: 'neutral',
-  withdrawn: 'neutral',
+  rejected: 'skipped',
+  superseded: 'skipped',
+  withdrawn: 'skipped',
 };
 
 export function statusTone(status: WorkspaceIssueStatus | WorkspaceAreqStatus): StatusTone {

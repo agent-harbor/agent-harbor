@@ -13,6 +13,11 @@
  */
 
 import { createMemo, createResource, createSignal, type Accessor } from 'solid-js';
+import {
+  createShownSidebars,
+  createSidebarPreference,
+} from '@agent-harbor/webui-shared/lib/sidebar-preference';
+import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
 import type {
   WorkspaceAreq,
   WorkspaceAreqDetail,
@@ -26,7 +31,7 @@ import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/hi
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import { treeSearchCompletions } from '../../components/sidebar/tree-search';
-import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import {
   DEFAULT_AREQ_FILTER,
   DEFAULT_ISSUE_FILTER,
@@ -58,6 +63,10 @@ export interface WorkspaceIndexPageOptions {
 /** What a key press did: the View focuses the filter box for `focus-filter`. */
 export type KeyOutcome = 'handled' | 'focus-filter' | null;
 
+/** The server does not host the workspace's checkout (`409`): retrying cannot help. */
+const notHosted = (error: unknown) =>
+  typeof error === 'object' && error !== null && (error as { status?: unknown }).status === 409;
+
 const message = (error: unknown) =>
   error instanceof Error ? error.message : typeof error === 'string' ? error : 'unavailable';
 
@@ -65,8 +74,12 @@ export function createWorkspaceIndexPageVM(
   services: WorkspaceIndexServices,
   opts: WorkspaceIndexPageOptions,
 ) {
-  const [issueList] = createResource(opts.workspaceId, id => services.api.listIssues(id));
-  const [areqList] = createResource(opts.workspaceId, id => services.api.listAreqs(id));
+  const [issueList, { refetch: refetchIssues }] = createResource(opts.workspaceId, id =>
+    services.api.listIssues(id),
+  );
+  const [areqList, { refetch: refetchAreqs }] = createResource(opts.workspaceId, id =>
+    services.api.listAreqs(id),
+  );
   // A resource read in its error state throws; these read it as absent.
   const issuesLoaded = (): WorkspaceIssueList | undefined =>
     issueList.error ? undefined : issueList();
@@ -76,11 +89,19 @@ export function createWorkspaceIndexPageVM(
 
   // The task page's layout: the left sidebar is its task list, the right one
   // its files column, here the selected item's contents.
-  // A phone starts with both hidden: the cards alone; opening one shows the sidebar.
-  const narrow =
-    typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 767px)').matches;
-  const [treeVisible, setTreeVisible] = createSignal(opts.sidebars?.left ?? !narrow);
-  const [detailVisible, setDetailVisible] = createSignal(opts.sidebars?.right ?? !narrow);
+  // As the user keeps them on every page (TOP-66, `ui.sidebar.*`). A window
+  // too narrow for both sidebars beside the centre starts with both hidden
+  // (the cards alone), and the width hides them without changing the choice;
+  // widening shows them again (shell-layout.ts, WUI-SH-12).
+  const sidebars = createShownSidebars(
+    createSidebarPreference('left', opts.sidebars?.left),
+    createSidebarPreference('right', opts.sidebars?.right),
+    !opts.sidebars && sidebarsStartHidden(),
+  );
+  const treeVisible = sidebars.left.shown;
+  const setTreeVisible = sidebars.left.set;
+  const detailVisible = sidebars.right.shown;
+  const setDetailVisible = sidebars.right.set;
   const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(null);
   const layout = () =>
     new TaskDetailsLayoutVM({
@@ -208,6 +229,15 @@ export function createWorkspaceIndexPageVM(
     areqList: areqsLoaded,
     loading: () => list().loading,
     error: () => (list().error ? message(list().error) : null),
+    /** Why the listing is missing: the server does not host the checkout, or the request failed. */
+    unavailable: (): 'not-hosted' | 'failed' | null =>
+      list().error ? (notHosted(list().error) ? 'not-hosted' : 'failed') : null,
+    /** Asks for the current tab's listing again (after a failed request). */
+    retry: () => void (opts.tab() === 'issues' ? refetchIssues() : refetchAreqs()),
+    /** The workspace's name, as the switcher knows it (the page's id otherwise). */
+    workspaceName: () =>
+      services.workspaceSwitcher?.workspaces?.().find(w => w.id === opts.workspaceId())?.name ??
+      opts.workspaceId(),
 
     filter,
     setFilter,
@@ -235,6 +265,10 @@ export function createWorkspaceIndexPageVM(
     sidebar,
     toggleTree: () => setTreeVisible(v => !v),
     toggleDetail: () => setDetailVisible(v => !v),
+    /** The shell hid a sidebar for the width; the user's choice stays. */
+    hideSidebar: sidebars.onSidebarHide,
+    /** The window is wide enough again: what the width hid shows again. */
+    sidebarsFit: sidebars.onSidebarsFit,
     fullWidth,
     setFullWidth,
 

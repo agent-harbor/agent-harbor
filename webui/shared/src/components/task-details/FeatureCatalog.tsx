@@ -2,119 +2,294 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * FeatureCatalog — Scalable feature dependency visualization.
+ * FeatureCatalog — the Feature Catalog renderer (specs/Feature-Catalog-WebUI.md,
+ * specs/Specialized-Spec-Renderers.md § Feature catalog). One implementation for
+ * every place a catalog shows: the right sidebar's Specs tab (narrow, widened
+ * or maximized) and any page that embeds it.
  *
- * - Topologically sorted list with inline priority scrubbing
- * - Click-drag priority badges (like Figma numeric value scrub)
- * - Draggable divider between table and detail sidebar
- * - Deferred sorting: "Sort now" button re-applies topological order
+ * Three views over the same features — List (priority groups in dependency
+ * order), Graph (the dependency DAG, layered) and Milestones (the plan
+ * mapping, with its ordering problems) — and one detail panel: inline under
+ * the selected row when narrow, a column beside the view when wide. What the
+ * session changed is marked on every row and node and itemised in the
+ * detail; "Changes only" narrows to it. Priorities are staged (badge drag,
+ * arrow keys or the picker) and sent to the Manager as one turn.
  */
 
-import { createSignal, For, Show, type JSX } from 'solid-js';
 import {
-  buildDSM,
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  Match,
+  on,
+  onCleanup,
+  onMount,
+  Show,
+  Switch,
+  type JSX,
+} from 'solid-js';
+import { STATUS_DOT_CLASS, statusTone } from '../common/status-tone.js';
+import { CommentComposer } from '../common/CommentComposer.js';
+import {
+  catalogProblems,
+  changeSummaryText,
   computeFeatureCatalogStats,
-  COARSE_PRIORITIES,
-  FINE_PRIORITIES,
+  dependentsOf,
+  downstreamOf,
+  featureMatches,
+  layoutGraph,
+  milestoneGroups,
+  priorityBand,
+  priorityGroups,
+  priorityNumber,
+  priorityScale,
+  PRIORITY_BAND_LABEL,
+  stepPriority,
+  summarizeChanges,
+  upstreamOf,
+  withStagedPriorities,
+  type CatalogProblem,
+  type FeatureChange,
+  type FeatureComment,
   type FeatureEntry,
+  type FeatureField,
   type FeaturePriority,
-  type FeatureStatus,
-  type FeatureComplexity,
+  type FieldChange,
+  type PriorityPrecision,
 } from '../../viewmodel/feature-catalog-vm.js';
 
 // =============================================================================
 // Props
 // =============================================================================
 
+export type FeatureCatalogView = 'list' | 'graph' | 'milestones';
+
 export interface FeatureCatalogProps {
   features: FeatureEntry[];
-  onPriorityChange?: (featureId: string, priority: FeaturePriority) => void;
-  onFeatureClick?: (featureId: string) => void;
-  onClose?: () => void;
+  /** What the session changed, per feature id (`diffCatalog`); absent: nothing marked. */
+  changes?: ReadonlyMap<string, FeatureChange>;
+  /** The catalog's name in the header (the project). */
+  title?: string;
+  /** The sidebar filter box's text: narrows every view. */
+  filter?: string;
+  precision?: PriorityPrecision;
+  onPrecisionChange?: (precision: PriorityPrecision) => void;
+  /** Staged priorities (not yet sent). Absent with `onStage`: priorities are read-only. */
+  staged?: Readonly<Record<string, FeaturePriority>>;
+  onStage?: (featureId: string, priority: FeaturePriority) => void;
+  onDiscardStaged?: () => void;
+  /** The operator's staged comments (SSR-AREQ16); they go in the same turn as the priorities. */
+  comments?: readonly FeatureComment[];
+  /** Stages a comment; absent: no comment affordance. */
+  onAddComment?: (comment: Omit<FeatureComment, 'id'>) => void;
+  onRemoveComment?: (id: string) => void;
+  /** Sends the staged edits (to the Manager); the bar shows while it runs. */
+  onSendStaged?: () => Promise<void> | void;
+  /** Where sending lands ("in this conversation"). */
+  sendDestination?: string;
+  /** Renders an org section (technical description, related specs, notes). */
+  renderOrg?: (org: string) => JSX.Element;
+  /** Opens a feature's file in the source view. */
+  onOpenSource?: (featureId: string) => void;
+  initialView?: FeatureCatalogView;
+  initialSelected?: string;
+  initialChangesOnly?: boolean;
+  /** Forces the wide (two-column) layout; absent: measured (≥ 760 px). */
+  wide?: boolean;
 }
 
 // =============================================================================
-// Constants
+// Presentation constants
 // =============================================================================
 
-const STATUS_DOT: Record<FeatureStatus, string> = {
-  proposed: 'bg-gray-500',
-  approved: 'bg-blue-400',
-  in_progress: 'bg-cyan-400 animate-pulse',
-  completed: 'bg-green-400',
-  deferred: 'bg-gray-600 opacity-50',
+const WIDE_AT = 760;
+
+const STATUS_LABEL: Record<FeatureEntry['status'], string> = {
+  proposed: 'Proposed',
+  approved: 'Approved',
+  in_progress: 'In progress',
+  completed: 'Completed',
+  deferred: 'Deferred',
 };
 
-function priorityColor(p: FeaturePriority): string {
-  const n = parseInt(p.slice(1), 10);
-  if (n <= 2) return 'text-red-400 bg-red-500/20';
-  if (n <= 4) return 'text-orange-400 bg-orange-500/15';
-  if (n <= 6) return 'text-yellow-400 bg-yellow-500/10';
-  if (n <= 8) return 'text-gray-400 bg-gray-500/10';
-  return 'text-gray-500 bg-gray-700/10';
+function statusDot(status: FeatureEntry['status']): string {
+  if (status === 'approved') return STATUS_DOT_CLASS.queued;
+  if (status === 'deferred') return STATUS_DOT_CLASS.skipped;
+  return STATUS_DOT_CLASS[statusTone(status)];
 }
 
-const COMPLEXITY_LABEL: Record<FeatureComplexity, { text: string; cls: string }> = {
-  trivial: { text: 'T', cls: 'text-green-500' },
-  low: { text: 'L', cls: 'text-green-400' },
-  medium: { text: 'M', cls: 'text-yellow-400' },
-  high: { text: 'H', cls: 'text-orange-400' },
-  very_high: { text: 'XH', cls: 'text-red-400' },
+const COMPLEXITY_LABEL: Record<FeatureEntry['complexity'], string> = {
+  trivial: 'trivial',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  very_high: 'very high',
 };
 
-const ROW_HEIGHT = 26;
-const MIN_SIDEBAR_WIDTH = 200;
-const MAX_SIDEBAR_WIDTH = 500;
-const DEFAULT_SIDEBAR_WIDTH = 300;
+/** A priority's badge: the error tone for critical, warning for high, then quieter. */
+function priorityTone(p: FeaturePriority): string {
+  const n = priorityNumber(p);
+  if (n <= 2) return 'chip-error';
+  if (n <= 4) return 'chip-warning';
+  if (n <= 6) return 'chip-brand';
+  return 'chip-neutral';
+}
 
-// =============================================================================
-// Priority Scrub Hook
-// =============================================================================
+const FIELD_LABEL: Record<FeatureField, string> = {
+  name: 'Title',
+  status: 'Status',
+  priority: 'Priority',
+  complexity: 'Complexity',
+  origin: 'Origin',
+  milestone: 'Milestone',
+  estimatedEffort: 'Effort',
+  description: 'Description',
+  dependsOn: 'Depends on',
+  acceptanceCriteria: 'Acceptance criteria',
+  technical: 'Technical description',
+  notes: 'Notes',
+};
 
-function usePriorityScrub(
-  onPriorityChange: ((id: string, p: FeaturePriority) => void) | undefined,
-  fine: () => boolean,
-) {
-  const [scrubbing, setScrubbing] = createSignal<{
-    featureId: string;
-    startX: number;
-    startPriority: number;
-  } | null>(null);
-  const [scrubPreview, setScrubPreview] = createSignal<FeaturePriority | null>(null);
-
-  const scale = () => (fine() ? FINE_PRIORITIES : COARSE_PRIORITIES);
-
-  function onPointerDown(featureId: string, currentPriority: FeaturePriority, e: PointerEvent) {
-    e.preventDefault();
-    e.stopPropagation();
-    const startP = parseInt(currentPriority.slice(1), 10);
-    setScrubbing({ featureId, startX: e.clientY, startPriority: startP });
-    setScrubPreview(null);
-    (e.target as HTMLElement).setPointerCapture(e.pointerId);
-  }
-
-  function onPointerMove(e: PointerEvent) {
-    const s = scrubbing();
-    if (!s) return;
-    const dy = e.clientY - s.startX; // startX stores startY
-    const steps = Math.round(dy / 12); // 12px per step
-    const sc = scale();
-    const currentIdx = sc.findIndex(p => parseInt(p.slice(1), 10) === s.startPriority);
-    const newIdx = Math.max(0, Math.min(sc.length - 1, currentIdx + steps)); // down = lower priority
-    setScrubPreview(sc[newIdx]!);
-  }
-
-  function onPointerUp(_e: PointerEvent) {
-    const s = scrubbing();
-    const preview = scrubPreview();
-    if (s && preview) {
-      onPriorityChange?.(s.featureId, preview);
+function changeChip(change: FeatureChange | undefined): { text: string; cls: string } | undefined {
+  if (!change) return undefined;
+  switch (change.kind) {
+    case 'added':
+      return { text: 'new', cls: 'chip-success' };
+    case 'removed':
+      return { text: 'removed', cls: 'chip-error' };
+    case 'edited':
+      return { text: 'edited', cls: 'chip-brand' };
+    case 'modified': {
+      const p = change.fields.find(f => f.field === 'priority');
+      if (p && change.fields.length === 1)
+        return { text: `${p.before} → ${p.after}`, cls: 'chip-brand' };
+      return { text: 'changed', cls: 'chip-brand' };
     }
-    setScrubbing(null);
-    setScrubPreview(null);
   }
+}
 
-  return { scrubbing, scrubPreview, onPointerDown, onPointerMove, onPointerUp };
+// =============================================================================
+// Priority badge: drag to scrub, arrows to step, click for the picker
+// =============================================================================
+
+function PriorityBadge(props: {
+  feature: FeatureEntry;
+  /** The priority shown (staged or as written). */
+  value: FeaturePriority;
+  staged: boolean;
+  precision: PriorityPrecision;
+  editable: boolean;
+  onChange: (p: FeaturePriority) => void;
+}): JSX.Element {
+  const [preview, setPreview] = createSignal<FeaturePriority | null>(null);
+  const [open, setOpen] = createSignal(false);
+  let start: { y: number; moved: boolean } | undefined;
+  let root: HTMLSpanElement | undefined;
+
+  const shown = () => preview() ?? props.value;
+  const label = () =>
+    `Priority ${shown()} (${PRIORITY_BAND_LABEL[shown()]})${props.staged ? `, staged; written ${props.feature.priority}` : ''}`;
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (!props.editable || (e.button ?? 0) !== 0) return;
+    e.stopPropagation();
+    start = { y: e.clientY ?? 0, moved: false };
+    (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+  };
+  const onPointerMove = (e: PointerEvent) => {
+    if (!start) return;
+    const steps = Math.round(((e.clientY ?? start.y) - start.y) / 14);
+    if (steps !== 0) start.moved = true;
+    if (start.moved) setPreview(stepPriority(props.value, steps, props.precision));
+  };
+  const onPointerUp = (e: PointerEvent) => {
+    if (!start) return;
+    e.stopPropagation();
+    const p = preview();
+    const moved = start.moved;
+    start = undefined;
+    setPreview(null);
+    if (moved && p && p !== props.value) props.onChange(p);
+    else if (!moved) setOpen(v => !v);
+  };
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (!props.editable) return;
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = stepPriority(props.value, e.key === 'ArrowUp' ? -1 : 1, props.precision);
+      if (next !== props.value) props.onChange(next);
+    } else if (e.key === 'Escape' && open()) {
+      e.stopPropagation();
+      setOpen(false);
+    }
+  };
+  const closeOnOutside = (e: PointerEvent) => {
+    if (open() && root && !root.contains(e.target as Node)) setOpen(false);
+  };
+  onMount(() => document.addEventListener('pointerdown', closeOnOutside));
+  onCleanup(() => document.removeEventListener('pointerdown', closeOnOutside));
+
+  return (
+    <span class="relative inline-flex flex-none" ref={root}>
+      <button
+        type="button"
+        class={`chip ${priorityTone(shown())} w-10 justify-center tabular-nums ${
+          props.editable ? 'cursor-ns-resize touch-none' : 'cursor-default'
+        } ${props.staged || preview() ? 'ring-2 ring-brand-primary/70' : ''}`}
+        aria-label={label()}
+        title={props.editable ? `${label()}. Drag up or down, or use the arrow keys` : label()}
+        aria-haspopup={props.editable ? 'listbox' : undefined}
+        aria-expanded={props.editable ? open() : undefined}
+        data-testid={`feature-priority-${props.feature.id}`}
+        data-priority={shown()}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onClick={e => {
+          e.stopPropagation();
+          // Enter or Space (a click with no pointer) opens the picker too.
+          if (props.editable && e.detail === 0) setOpen(v => !v);
+        }}
+        onKeyDown={onKeyDown}
+      >
+        {shown()}
+      </button>
+      <Show when={open() && props.editable}>
+        <div
+          class="popup-surface absolute left-0 top-full z-30 mt-1 flex gap-0.5 p-1"
+          role="listbox"
+          aria-label={`Priority of ${props.feature.name}`}
+          data-testid={`feature-priority-picker-${props.feature.id}`}
+          onClick={e => e.stopPropagation()}
+        >
+          <For each={priorityScale(props.precision)}>
+            {p => (
+              <button
+                type="button"
+                role="option"
+                aria-selected={priorityBand(props.value, props.precision) === p}
+                class={`chip ${priorityTone(p)} w-9 justify-center ${
+                  priorityBand(props.value, props.precision) === p
+                    ? 'ring-2 ring-brand-primary/70'
+                    : ''
+                }`}
+                title={PRIORITY_BAND_LABEL[p]}
+                data-testid={`feature-priority-option-${p}`}
+                onClick={() => {
+                  setOpen(false);
+                  if (p !== props.value) props.onChange(p);
+                }}
+              >
+                {p}
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
+    </span>
+  );
 }
 
 // =============================================================================
@@ -122,384 +297,1349 @@ function usePriorityScrub(
 // =============================================================================
 
 export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
-  const [selectedId, setSelectedId] = createSignal<string | null>(null);
-  const [filter, setFilter] = createSignal('');
-  const [finePriority, setFinePriority] = createSignal(false);
-  const [sidebarWidth, setSidebarWidth] = createSignal(DEFAULT_SIDEBAR_WIDTH);
-  const [isDraggingDivider, setIsDraggingDivider] = createSignal(false);
-  // Sorted features: only re-sorts on explicit "Sort now" or initial load
-  const [sortedFeatures, setSortedFeatures] = createSignal<FeatureEntry[]>(
-    buildDSM(props.features).features,
+  const [view, setView] = createSignal<FeatureCatalogView>(props.initialView ?? 'list');
+  const [selectedId, setSelectedId] = createSignal<string | null>(props.initialSelected ?? null);
+  const [changesOnly, setChangesOnly] = createSignal(props.initialChangesOnly ?? false);
+  const [localPrecision, setLocalPrecision] = createSignal<PriorityPrecision>('coarse');
+  const [measuredWide, setMeasuredWide] = createSignal(false);
+  const [sending, setSending] = createSignal(false);
+  const [sendError, setSendError] = createSignal<string | undefined>();
+  let root: HTMLDivElement | undefined;
+
+  const precision = () => props.precision ?? localPrecision();
+  const setPrecision = (p: PriorityPrecision) => {
+    setLocalPrecision(p);
+    props.onPrecisionChange?.(p);
+  };
+  const wide = () => props.wide ?? measuredWide();
+  const editable = () => props.onStage !== undefined;
+  const staged = () => props.staged ?? {};
+  const changes = () => props.changes ?? new Map<string, FeatureChange>();
+
+  onMount(() => {
+    if (!root || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(entries => {
+      const w = entries[0]?.contentRect.width ?? 0;
+      setMeasuredWide(w >= WIDE_AT);
+    });
+    ro.observe(root);
+    onCleanup(() => ro.disconnect());
+  });
+
+  /** The features as shown: staged priorities applied. */
+  const live = createMemo(() => withStagedPriorities(props.features, staged()));
+  const byId = createMemo(() => new Map(live().map(f => [f.id, f])));
+  const removed = createMemo(() =>
+    [...changes().entries()]
+      .filter(([, c]) => c.kind === 'removed')
+      .map(([, c]) => (c.kind === 'removed' ? c.before : undefined))
+      .filter((f): f is FeatureEntry => f !== undefined),
   );
-  const [needsSort, setNeedsSort] = createSignal(false);
+  const visible = (f: FeatureEntry) =>
+    featureMatches(f, props.filter ?? '') && (!changesOnly() || changes().has(f.id));
 
-  const stats = () => computeFeatureCatalogStats(props.features);
-  const priorityScrub = usePriorityScrub((id, p) => {
-    props.onPriorityChange?.(id, p);
-    setNeedsSort(true);
-  }, finePriority);
-
-  // Reverse dependency map
-  const reverseDeps = () => {
-    const map = new Map<string, string[]>();
-    for (const f of props.features) {
-      for (const depId of f.dependsOn) {
-        const list = map.get(depId) ?? [];
-        list.push(f.id);
-        map.set(depId, list);
-      }
+  // The list's order is frozen between sorts (Feature-Catalog-WebUI.md § Sorting
+  // Behavior): a staged priority does not move its row until "Sort now".
+  const sortedGroups = () =>
+    priorityGroups(live(), precision()).map(g => ({
+      band: g.band,
+      ids: g.features.map(f => f.id),
+    }));
+  const [frozen, setFrozen] = createSignal(sortedGroups());
+  const [sortedStaged, setSortedStaged] = createSignal(JSON.stringify(staged()));
+  const sortNow = () => {
+    setFrozen(sortedGroups());
+    setSortedStaged(JSON.stringify(staged()));
+  };
+  // A new catalog (the poll read new files) or a new precision re-sorts.
+  createEffect(
+    on(
+      () => [props.features, precision()] as const,
+      () => sortNow(),
+      { defer: true },
+    ),
+  );
+  const needsSort = () => JSON.stringify(staged()) !== sortedStaged();
+  const listGroups = createMemo(() => {
+    const known = new Set(frozen().flatMap(g => g.ids));
+    const groups = frozen().map(g => ({
+      band: g.band,
+      features: g.ids.map(id => byId().get(id)).filter((f): f is FeatureEntry => !!f && visible(f)),
+    }));
+    for (const f of live()) {
+      if (known.has(f.id) || !visible(f)) continue;
+      const band = priorityBand(f.priority, precision());
+      const g = groups.find(x => x.band === band);
+      if (g) g.features.push(f);
+      else groups.push({ band, features: [f] });
     }
-    return map;
+    return groups.filter(g => g.features.length > 0);
+  });
+
+  const stats = createMemo(() => computeFeatureCatalogStats(live()));
+  const changeText = createMemo(() => changeSummaryText(summarizeChanges(changes())));
+  const problems = createMemo(() => catalogProblems(live()));
+  const inversions = createMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const p of problems()) {
+      if (p.kind === 'priority_inversion')
+        m.set(p.feature, [...(m.get(p.feature) ?? []), p.dependency]);
+    }
+    return m;
+  });
+  const blocking = createMemo(() => problems().filter(p => p.kind !== 'priority_inversion'));
+  // The one open comment composer: on a feature, a criterion, or a selection.
+  const [composing, setComposing] = createSignal<Omit<FeatureComment, 'id' | 'text'> | null>(null);
+  const [draft, setDraft] = createSignal('');
+  const commentsOf = (id: string) => (props.comments ?? []).filter(c => c.featureId === id);
+  const commentCount = () => (props.comments ?? []).length;
+  const openComposer = (target: Omit<FeatureComment, 'id' | 'text'>) => {
+    setDraft('');
+    setComposing(target);
   };
-
-  // Filtered features (from the stable sorted list, with live priority data)
-  const displayFeatures = () => {
-    // Merge live priority/status data into the sorted order
-    const liveMap = new Map(props.features.map(f => [f.id, f]));
-    const sorted = sortedFeatures()
-      .map(f => liveMap.get(f.id) ?? f)
-      .filter(f => {
-        const q = filter().toLowerCase();
-        if (!q) return true;
-        return f.name.toLowerCase().includes(q) || f.id.toLowerCase().includes(q);
-      });
-    return sorted;
+  const addComment = () => {
+    const target = composing();
+    if (!target || draft().trim() === '') return;
+    props.onAddComment?.({ ...target, text: draft().trim() });
+    setComposing(null);
+    setDraft('');
   };
+  const composer = (featureId: string) => (
+    <Show when={composing()?.featureId === featureId ? composing() : undefined}>
+      {target => (
+        <div
+          class="mt-1 rounded-lg border border-bdr-popup bg-surface-popup p-2.5 text-xs"
+          data-testid={`feature-comment-composer-${featureId}`}
+          onClick={e => e.stopPropagation()}
+        >
+          <CommentComposer
+            quote={target().quote}
+            whole={`the whole feature “${byId().get(featureId)?.name ?? featureId}”`}
+            destination="sent with your other changes"
+            value={draft()}
+            onInput={setDraft}
+            sending={false}
+            sent={false}
+            onCancel={() => setComposing(null)}
+            onSend={addComment}
+            sendLabel="Add"
+            testId={part => `feature-comment-${part}-${featureId}`}
+          />
+        </div>
+      )}
+    </Show>
+  );
+  const commenting = () => props.onAddComment !== undefined;
+  const stagedCount = () =>
+    Object.entries(staged()).filter(
+      ([id, p]) => props.features.find(f => f.id === id)?.priority !== p,
+    ).length;
 
-  function sortNow() {
-    setSortedFeatures(buildDSM(props.features).features);
-    setNeedsSort(false);
-  }
-
-  // Highlight state
-  const highlightDeps = () => {
-    const sel = selectedId();
-    if (!sel) return new Set<string>();
-    const f = props.features.find(x => x.id === sel);
-    return new Set(f?.dependsOn ?? []);
+  const selected = () => {
+    const id = selectedId();
+    if (!id) return undefined;
+    return byId().get(id) ?? removed().find(f => f.id === id);
   };
-  const highlightDependents = () => {
-    const sel = selectedId();
-    if (!sel) return new Set<string>();
-    return new Set(reverseDeps().get(sel) ?? []);
-  };
-  const selectedFeature = () => props.features.find(f => f.id === selectedId());
+  const select = (id: string) => setSelectedId(prev => (prev === id ? null : id));
+  const relation = createMemo(() => {
+    const id = selectedId();
+    if (!id) return { up: new Set<string>(), down: new Set<string>() };
+    return { up: upstreamOf(live(), id), down: downstreamOf(live(), id) };
+  });
 
-  // Divider drag handling
-  function onDividerPointerDown(e: PointerEvent) {
-    e.preventDefault();
-    setIsDraggingDivider(true);
-    (e.target as HTMLElement).setPointerCapture(e.pointerId);
-  }
-  function onDividerPointerMove(e: PointerEvent) {
-    if (!isDraggingDivider()) return;
-    const container = (e.target as HTMLElement).closest('[data-testid="feature-catalog"]');
-    if (!container) return;
-    const rect = container.getBoundingClientRect();
-    const newWidth = Math.max(
-      MIN_SIDEBAR_WIDTH,
-      Math.min(MAX_SIDEBAR_WIDTH, rect.right - e.clientX),
-    );
-    setSidebarWidth(newWidth);
-  }
-  function onDividerPointerUp() {
-    setIsDraggingDivider(false);
+  async function send() {
+    if (!props.onSendStaged) return;
+    setSending(true);
+    setSendError(undefined);
+    try {
+      await props.onSendStaged();
+    } catch (e) {
+      setSendError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSending(false);
+    }
   }
 
-  // Global pointer events for scrubbing
-  function onGlobalPointerMove(e: PointerEvent) {
-    priorityScrub.onPointerMove(e);
-    onDividerPointerMove(e);
-  }
-  function onGlobalPointerUp(e: PointerEvent) {
-    priorityScrub.onPointerUp(e);
-    onDividerPointerUp();
-  }
+  const row = (f: FeatureEntry, extra?: () => JSX.Element) => (
+    <FeatureRow
+      feature={f}
+      change={changes().get(f.id)}
+      staged={
+        staged()[f.id] !== undefined &&
+        staged()[f.id] !== props.features.find(x => x.id === f.id)?.priority
+      }
+      written={props.features.find(x => x.id === f.id)?.priority ?? f.priority}
+      selected={selectedId() === f.id}
+      related={relation().up.has(f.id) ? 'up' : relation().down.has(f.id) ? 'down' : undefined}
+      inversion={inversions().get(f.id)}
+      needs={f.dependsOn.length}
+      unblocks={dependentsOf(live(), f.id).length}
+      precision={precision()}
+      editable={editable()}
+      onStage={p => props.onStage?.(f.id, p)}
+      onSelect={() => select(f.id)}
+      comments={commentsOf(f.id).length}
+      {...(commenting()
+        ? { onComment: () => openComposer({ featureId: f.id, on: 'feature', quote: null }) }
+        : {})}
+      composer={selectedId() === f.id ? undefined : () => composer(f.id)}
+      detail={!wide() && selectedId() === f.id ? () => detailPanel() : undefined}
+      {...(extra ? { extra } : {})}
+    />
+  );
+
+  const detailPanel = () => (
+    <Show when={selected()}>
+      {f => (
+        <FeatureDetail
+          feature={f()}
+          all={live()}
+          change={changes().get(f().id)}
+          staged={
+            staged()[f().id] !== undefined &&
+            staged()[f().id] !== props.features.find(x => x.id === f().id)?.priority
+          }
+          written={props.features.find(x => x.id === f().id)?.priority ?? f().priority}
+          inversion={inversions().get(f().id)}
+          precision={precision()}
+          editable={editable() && changes().get(f().id)?.kind !== 'removed'}
+          onStage={p => props.onStage?.(f().id, p)}
+          onSelect={id => setSelectedId(id)}
+          onClose={() => setSelectedId(null)}
+          comments={commentsOf(f().id)}
+          composer={() => composer(f().id)}
+          composing={composing()?.featureId === f().id ? composing() : null}
+          {...(commenting()
+            ? {
+                onComment: (on: FeatureComment['on'], quote: string | null) =>
+                  openComposer({ featureId: f().id, on, quote }),
+              }
+            : {})}
+          {...(props.onRemoveComment ? { onRemoveComment: props.onRemoveComment } : {})}
+          {...(props.renderOrg ? { renderOrg: props.renderOrg } : {})}
+          {...(props.onOpenSource ? { onOpenSource: props.onOpenSource } : {})}
+        />
+      )}
+    </Show>
+  );
 
   return (
     <div
-      class="relative bg-surface-page border border-bdr rounded-lg overflow-hidden flex flex-col"
-      style={{ 'max-height': '85vh', 'min-height': '200px' }}
+      ref={root}
+      class="relative flex min-w-0 flex-col gap-2"
       data-testid="feature-catalog"
-      onPointerMove={onGlobalPointerMove}
-      onPointerUp={onGlobalPointerUp}
+      data-layout={wide() ? 'wide' : 'narrow'}
     >
-      {/* Header */}
-      <div class="flex items-center justify-between px-3 py-1.5 border-b border-white/[0.06] flex-shrink-0">
-        <div class="flex items-center gap-3">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-muted">
-            Feature Catalog
+      {/* Header: what the catalog is, and what the session did to it. */}
+      <header class="flex flex-col gap-1">
+        <div class="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <h3 class="min-w-0 truncate text-sm font-semibold text-heading">
+            {props.title ?? 'Feature catalog'}
+          </h3>
+          <span class="text-[11px] text-muted tabular-nums" data-testid="feature-catalog-stats">
+            {stats().total} features · {stats().byStatus.approved} approved ·{' '}
+            {stats().completionPercent}% done
+            <Show when={stats().developerCount > 0}>
+              {' '}
+              · {stats().developerCount} developer-stated
+            </Show>
           </span>
-          <span class="text-[10px] text-muted font-mono">
-            {stats().total} features · {stats().dependencyCount} deps · {stats().completionPercent}%
-          </span>
-          <Show when={stats().highPriorityCount > 0}>
-            <span class="text-[8px] px-1 rounded bg-red-500/20 text-red-400">
-              {stats().highPriorityCount} high-pri
-            </span>
-          </Show>
         </div>
+        <Show when={changeText()}>
+          <p class="text-xs text-secondary" data-testid="feature-catalog-changes">
+            <span class="font-medium text-heading">This session:</span> {changeText()}
+          </p>
+        </Show>
+      </header>
 
-        <div class="flex items-center gap-2">
-          {/* Sort now button */}
+      {/* Toolbar: view, precision, changes only, sort. Wraps rather than clips. */}
+      <div class="flex flex-wrap items-center gap-2" role="toolbar" aria-label="Catalog view">
+        <div class="segmented" role="tablist" aria-label="View">
+          <For each={['list', 'graph', 'milestones'] as const}>
+            {v => (
+              <button
+                type="button"
+                role="tab"
+                class="segmented-item"
+                aria-selected={view() === v}
+                data-testid={`feature-catalog-view-${v}`}
+                onClick={() => setView(v)}
+              >
+                {v === 'list' ? 'List' : v === 'graph' ? 'Graph' : 'Milestones'}
+              </button>
+            )}
+          </For>
+        </div>
+        <div class="segmented" role="radiogroup" aria-label="Priority levels">
           <button
-            onClick={() => sortNow()}
-            class={`text-[8px] px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
-              needsSort()
-                ? 'border-cyan-500/30 text-cyan-400 bg-cyan-500/10'
-                : 'border-white/[0.06] text-muted hover:text-primary'
-            }`}
-            title="Re-sort features by priority and dependencies"
+            type="button"
+            role="radio"
+            class="segmented-item"
+            aria-checked={precision() === 'coarse'}
+            title="Five levels: P1, P3, P5, P7, P10"
+            data-testid="feature-catalog-precision-coarse"
+            onClick={() => setPrecision('coarse')}
           >
-            {needsSort() ? '↕ Sort now' : '↕ Sort'}
+            5 levels
           </button>
-          {/* Priority precision toggle */}
           <button
-            onClick={() => setFinePriority(v => !v)}
-            class={`text-[8px] px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
-              finePriority()
-                ? 'border-cyan-500/30 text-cyan-400 bg-cyan-500/10'
-                : 'border-white/[0.06] text-muted hover:text-primary'
-            }`}
-            title={
-              finePriority() ? 'Priority: P1-P10 (fine)' : 'Priority: P1,P3,P5,P7,P10 (coarse)'
-            }
+            type="button"
+            role="radio"
+            class="segmented-item"
+            aria-checked={precision() === 'fine'}
+            title="Ten levels: P1 to P10"
+            data-testid="feature-catalog-precision-fine"
+            onClick={() => setPrecision('fine')}
           >
-            {finePriority() ? 'P1-P10' : 'P1-P5'}
+            10
           </button>
-          {/* Filter */}
-          <input
-            type="text"
-            placeholder="Filter..."
-            value={filter()}
-            onInput={e => setFilter(e.currentTarget.value)}
-            class="text-[10px] bg-transparent border border-white/[0.06] rounded px-2 py-0.5 text-primary placeholder-muted w-28 outline-none focus:border-cyan-500/30"
-          />
-          <Show when={props.onClose}>
+        </div>
+        <Show when={changes().size > 0}>
+          <button
+            type="button"
+            class={`btn btn-sm ${changesOnly() ? 'btn-secondary' : 'btn-ghost'}`}
+            aria-pressed={changesOnly()}
+            data-testid="feature-catalog-changes-only"
+            onClick={() => setChangesOnly(v => !v)}
+          >
+            {changesOnly() ? '✓ ' : ''}Changes only
+            <span class="text-muted tabular-nums">{changes().size}</span>
+          </button>
+        </Show>
+        <Show when={needsSort() && view() !== 'graph'}>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-testid="feature-catalog-sort-now"
+            title="Re-apply the priority and dependency order"
+            onClick={sortNow}
+          >
+            Sort now
+          </button>
+        </Show>
+      </div>
+
+      <Show when={blocking().length > 0}>
+        <ProblemsBanner problems={blocking()} byId={byId()} />
+      </Show>
+
+      <div
+        class={
+          wide()
+            ? 'grid min-h-0 grid-cols-[minmax(0,1fr)_minmax(300px,380px)] gap-3'
+            : 'flex flex-col'
+        }
+      >
+        <div class="min-w-0">
+          <Switch>
+            <Match when={view() === 'list'}>
+              <div class="flex flex-col gap-3" data-testid="feature-catalog-list">
+                <For each={listGroups()}>
+                  {g => (
+                    <section aria-label={`${g.band} ${PRIORITY_BAND_LABEL[g.band]}`}>
+                      <h4 class="mb-1 flex items-baseline gap-2 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+                        <span class="font-mono">
+                          {precision() === 'coarse' ? bandRange(g.band) : g.band}
+                        </span>
+                        <span>{PRIORITY_BAND_LABEL[g.band]}</span>
+                        <span class="font-normal text-muted">{g.features.length}</span>
+                      </h4>
+                      <ul class="flex flex-col gap-px">
+                        <For each={g.features}>{f => <li>{row(f)}</li>}</For>
+                      </ul>
+                    </section>
+                  )}
+                </For>
+                <Show when={removed().filter(visibleRemoved).length > 0}>
+                  <section aria-label="Removed by this session">
+                    <h4 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-status-error-text">
+                      Removed{' '}
+                      <span class="font-normal text-muted">
+                        {removed().filter(visibleRemoved).length}
+                      </span>
+                    </h4>
+                    <ul class="flex flex-col gap-px">
+                      <For each={removed().filter(visibleRemoved)}>{f => <li>{row(f)}</li>}</For>
+                    </ul>
+                  </section>
+                </Show>
+                <Show
+                  when={listGroups().length === 0 && removed().filter(visibleRemoved).length === 0}
+                >
+                  <EmptyNote features={props.features.length} />
+                </Show>
+              </div>
+            </Match>
+            <Match when={view() === 'graph'}>
+              <DependencyGraph
+                features={live()}
+                visible={visible}
+                changes={changes()}
+                selectedId={selectedId()}
+                relation={relation()}
+                onSelect={select}
+              />
+              <Show when={!wide()}>
+                <div class="mt-2">{detailPanel()}</div>
+              </Show>
+            </Match>
+            <Match when={view() === 'milestones'}>
+              <div class="flex flex-col gap-3" data-testid="feature-catalog-milestones">
+                <For
+                  each={milestoneGroups(live(), precision())
+                    .map(g => ({ ...g, features: g.features.filter(visible) }))
+                    .filter(g => g.features.length > 0)}
+                >
+                  {g => (
+                    <section
+                      aria-label={g.milestone ?? 'Not in a milestone'}
+                      data-testid={`feature-milestone-${g.milestone ?? 'none'}`}
+                    >
+                      <h4 class="mb-1 flex items-baseline gap-2 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+                        <span class="font-mono normal-case">
+                          {g.milestone ?? 'Not in a milestone'}
+                        </span>
+                        <span class="font-normal text-muted">{g.features.length}</span>
+                        <Show when={g.lateDependencies.size > 0}>
+                          <span class="chip chip-warning">
+                            {g.lateDependencies.size} out of order
+                          </span>
+                        </Show>
+                      </h4>
+                      <ul class="flex flex-col gap-px">
+                        <For each={g.features}>
+                          {f => (
+                            <li>
+                              {row(f, () => (
+                                <For each={g.lateDependencies.get(f.id) ?? []}>
+                                  {late => (
+                                    <p
+                                      class="text-[11px] text-status-warning-text"
+                                      data-testid={`feature-late-dep-${f.id}-${late.dependency}`}
+                                    >
+                                      ⚠ Needs{' '}
+                                      {byId().get(late.dependency)?.name ?? late.dependency}, which
+                                      is{' '}
+                                      {late.milestone ? `in ${late.milestone}` : 'in no milestone'}
+                                    </p>
+                                  )}
+                                </For>
+                              ))}
+                            </li>
+                          )}
+                        </For>
+                      </ul>
+                    </section>
+                  )}
+                </For>
+              </div>
+            </Match>
+          </Switch>
+        </div>
+        <Show when={wide()}>
+          <aside class="min-w-0" aria-label="Feature detail">
+            <div class="sticky top-0">
+              <Show
+                when={selected()}
+                fallback={
+                  <p class="rounded-lg border border-dashed border-bdr-interactive p-3 text-xs text-muted">
+                    Select a feature to read it: its description, acceptance criteria, dependencies
+                    and what this session changed.
+                  </p>
+                }
+              >
+                {detailPanel()}
+              </Show>
+            </div>
+          </aside>
+        </Show>
+      </div>
+
+      {/* The staged edits: one turn to the Manager, never a write behind the agent. */}
+      <Show when={stagedCount() + commentCount() > 0}>
+        <div
+          class="popup-surface sticky bottom-0 z-20 flex flex-wrap items-center gap-2 px-3 py-2"
+          data-testid="feature-catalog-staged"
+        >
+          <span class="min-w-0 flex-1 text-xs text-primary">
+            {[
+              stagedCount()
+                ? `${stagedCount()} priority change${stagedCount() === 1 ? '' : 's'}`
+                : '',
+              commentCount() ? `${commentCount()} comment${commentCount() === 1 ? '' : 's'}` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ')}{' '}
+            not sent
+            <Show when={props.sendDestination}>
+              <span class="text-muted"> · goes to the Manager {props.sendDestination}</span>
+            </Show>
+            <Show when={sendError()}>
+              <span class="block text-status-error-text">{sendError()}</span>
+            </Show>
+          </span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            data-testid="feature-catalog-discard"
+            onClick={() => props.onDiscardStaged?.()}
+          >
+            Discard
+          </button>
+          <Show when={props.onSendStaged}>
             <button
-              onClick={() => props.onClose?.()}
-              class="text-muted hover:text-primary text-xs cursor-pointer px-1 rounded hover:bg-surface-hover transition-colors"
+              type="button"
+              class="btn btn-primary btn-sm"
+              aria-busy={sending()}
+              disabled={sending()}
+              data-testid="feature-catalog-send"
+              onClick={() => void send()}
             >
-              ✕
+              Send to the Manager
             </button>
           </Show>
         </div>
+      </Show>
+    </div>
+  );
+
+  function visibleRemoved(f: FeatureEntry) {
+    return featureMatches(f, props.filter ?? '');
+  }
+}
+
+/** A coarse band's range ("P3–P4"). */
+function bandRange(band: FeaturePriority): string {
+  const ranges: Partial<Record<FeaturePriority, string>> = {
+    P1: 'P1–P2',
+    P3: 'P3–P4',
+    P5: 'P5–P6',
+    P7: 'P7–P9',
+    P10: 'P10',
+  };
+  return ranges[band] ?? band;
+}
+
+function EmptyNote(props: { features: number }): JSX.Element {
+  return (
+    <p class="py-6 text-center text-xs text-muted" data-testid="feature-catalog-empty">
+      {props.features === 0
+        ? 'No features yet: the discovery sweep has not written any.'
+        : 'No feature matches the filter.'}
+    </p>
+  );
+}
+
+function ProblemsBanner(props: {
+  problems: CatalogProblem[];
+  byId: Map<string, FeatureEntry>;
+}): JSX.Element {
+  const name = (id: string) => props.byId.get(id)?.name ?? id;
+  return (
+    <div
+      class="rounded-lg border border-status-warning/40 bg-status-warning-bg px-3 py-2 text-xs text-primary"
+      role="status"
+      data-testid="feature-catalog-problems"
+    >
+      <p class="mb-0.5 font-medium text-status-warning-text">
+        The catalog does not validate ({props.problems.length})
+      </p>
+      <ul class="list-disc pl-4">
+        <For each={props.problems}>
+          {p => (
+            <li>
+              {p.kind === 'missing_dependency'
+                ? `${name(p.feature)} depends on “${p.dependency}”, which is no feature file`
+                : p.kind === 'cycle'
+                  ? `Dependency cycle: ${p.features.map(name).join(' → ')} → ${name(p.features[0]!)}`
+                  : ''}
+            </li>
+          )}
+        </For>
+      </ul>
+    </div>
+  );
+}
+
+// =============================================================================
+// Row
+// =============================================================================
+
+function FeatureRow(props: {
+  feature: FeatureEntry;
+  change: FeatureChange | undefined;
+  staged: boolean;
+  written: FeaturePriority;
+  selected: boolean;
+  related: 'up' | 'down' | undefined;
+  inversion: string[] | undefined;
+  needs: number;
+  unblocks: number;
+  precision: PriorityPrecision;
+  editable: boolean;
+  onStage: (p: FeaturePriority) => void;
+  onSelect: () => void;
+  /** How many staged comments the feature has. */
+  comments: number;
+  /** Opens a comment on the whole feature; absent: no comment button. */
+  onComment?: () => void;
+  /** The open comment composer, when it is this row's. */
+  composer: (() => JSX.Element) | undefined;
+  detail: (() => JSX.Element) | undefined;
+  extra?: () => JSX.Element;
+}): JSX.Element {
+  const f = () => props.feature;
+  const chip = () => changeChip(props.change);
+  const removed = () => props.change?.kind === 'removed';
+  return (
+    <div
+      class={`group rounded-md ${
+        props.selected
+          ? 'bg-[color-mix(in_oklab,var(--brand-primary)_12%,transparent)]'
+          : props.related
+            ? 'bg-surface-hover/60'
+            : 'hover:bg-surface-hover/50'
+      }`}
+      data-testid={`feature-row-${f().id}`}
+      data-change={props.change?.kind ?? 'none'}
+    >
+      <div
+        role="button"
+        tabIndex={0}
+        aria-expanded={props.selected}
+        data-testid={`feature-row-open-${f().id}`}
+        class="flex min-w-0 cursor-pointer items-start gap-2 px-2 py-1.5"
+        onClick={() => props.onSelect()}
+        onKeyDown={e => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            props.onSelect();
+          }
+        }}
+      >
+        <PriorityBadge
+          feature={f()}
+          value={f().priority}
+          staged={props.staged}
+          precision={props.precision}
+          editable={props.editable && !removed()}
+          onChange={props.onStage}
+        />
+        <div class="min-w-0 flex-1">
+          <div class="flex min-w-0 items-center gap-1.5">
+            <span
+              class={`h-2 w-2 flex-none rounded-full ${statusDot(f().status)}`}
+              aria-hidden="true"
+            />
+            <span
+              class={`min-w-0 truncate text-[13px] ${removed() ? 'text-muted line-through' : 'text-primary'} ${
+                f().status === 'deferred' ? 'text-muted' : ''
+              }`}
+              title={f().name}
+            >
+              {f().name}
+            </span>
+            <Show when={f().origin === 'developer'}>
+              <span
+                class="flex-none text-[11px] text-brand"
+                title="Stated by the developer: an authoritative requirement"
+                aria-label="developer-stated"
+              >
+                ◆
+              </span>
+            </Show>
+            <span class="ml-auto flex flex-none items-center gap-1">
+              <Show when={chip()}>
+                {c => (
+                  <span class={`chip ${c().cls}`} data-testid={`feature-change-${f().id}`}>
+                    {c().text}
+                  </span>
+                )}
+              </Show>
+              <Show when={props.onComment}>
+                {comment => (
+                  <CommentButton
+                    count={props.comments}
+                    label={`Comment on ${f().name}`}
+                    testId={`feature-comment-${f().id}`}
+                    onClick={() => comment()()}
+                  />
+                )}
+              </Show>
+            </span>
+          </div>
+          <div class="flex min-w-0 flex-wrap gap-x-2 text-[11px] text-muted">
+            <span>{STATUS_LABEL[f().status]}</span>
+            <span>{COMPLEXITY_LABEL[f().complexity]}</span>
+            <Show when={f().milestone}>
+              <span class="font-mono">{f().milestone}</span>
+            </Show>
+            <Show when={props.needs > 0}>
+              <span title="Depends on">needs {props.needs}</span>
+            </Show>
+            <Show when={props.unblocks > 0}>
+              <span title="Depended on by">unblocks {props.unblocks}</span>
+            </Show>
+            <Show when={props.staged}>
+              <span class="text-brand">was {props.written}</span>
+            </Show>
+            <Show when={props.inversion}>
+              <span class="text-status-warning-text" title="Depends on a lower-priority feature">
+                ⚠ priority below a dependency
+              </span>
+            </Show>
+          </div>
+          <Show when={props.extra}>{extra => extra()()}</Show>
+        </div>
+      </div>
+      <Show when={props.composer}>{c => <div class="px-2 pb-2 empty:hidden">{c()()}</div>}</Show>
+      <Show when={props.detail}>{detail => <div class="px-2 pb-2">{detail()()}</div>}</Show>
+    </div>
+  );
+}
+
+/**
+ * The comment affordance of a row or a criterion: a speech-bubble icon button,
+ * quiet until the row is hovered or focused (always shown where nothing
+ * hovers, and while comments are staged), with the staged count.
+ */
+function CommentButton(props: {
+  count: number;
+  label: string;
+  testId: string;
+  onClick: () => void;
+}): JSX.Element {
+  return (
+    <button
+      type="button"
+      class={`inline-flex h-6 min-w-6 flex-none items-center justify-center gap-0.5 rounded px-1 text-[11px] text-secondary hover:bg-surface-hover hover:text-heading focus-visible:opacity-100 ${
+        props.count > 0
+          ? 'text-brand opacity-100'
+          : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'
+      }`}
+      aria-label={props.count > 0 ? `${props.label} (${props.count} not sent)` : props.label}
+      title={props.label}
+      data-testid={props.testId}
+      // Keep a text selection: a mouse-down on a button would clear it first.
+      onMouseDown={e => e.preventDefault()}
+      onClick={e => {
+        e.stopPropagation();
+        props.onClick();
+      }}
+    >
+      <svg
+        class="h-3.5 w-3.5"
+        fill="none"
+        stroke="currentColor"
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+      >
+        <path
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          stroke-width="2"
+          d="M8 10h8M8 14h5m-9 6 3.5-3H19a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h0z"
+        />
+      </svg>
+      <Show when={props.count > 0}>
+        <span class="tabular-nums">{props.count}</span>
+      </Show>
+    </button>
+  );
+}
+
+// =============================================================================
+// Detail
+// =============================================================================
+
+function FeatureDetail(props: {
+  feature: FeatureEntry;
+  all: FeatureEntry[];
+  change: FeatureChange | undefined;
+  staged: boolean;
+  written: FeaturePriority;
+  inversion: string[] | undefined;
+  precision: PriorityPrecision;
+  editable: boolean;
+  onStage: (p: FeaturePriority) => void;
+  onSelect: (id: string) => void;
+  onClose: () => void;
+  renderOrg?: (org: string) => JSX.Element;
+  onOpenSource?: (featureId: string) => void;
+  /** The feature's staged comments. */
+  comments: readonly FeatureComment[];
+  /** The open composer (the catalog's one), and what it is on. */
+  composer: () => JSX.Element;
+  composing: Omit<FeatureComment, 'id' | 'text'> | null;
+  /** Opens a comment: on the feature, a criterion, or the selection. */
+  onComment?: (on: FeatureComment['on'], quote: string | null) => void;
+  onRemoveComment?: (id: string) => void;
+}): JSX.Element {
+  const f = () => props.feature;
+  let article: HTMLElement | undefined;
+  /** The header's Comment: on the text selected in this feature, else the whole feature. */
+  const commentOnSelectionOrFeature = () => {
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+    const inside =
+      sel && !sel.isCollapsed && article && sel.anchorNode && article.contains(sel.anchorNode);
+    const quote = inside ? sel.toString().trim() : '';
+    props.onComment?.(quote ? 'selection' : 'feature', quote || null);
+  };
+  const criterionComposing = (text: string) =>
+    props.composing?.on === 'criterion' && props.composing.quote === text;
+  const byId = () => new Map(props.all.map(x => [x.id, x]));
+  const criterionIndex = (text: string) =>
+    (f().acceptanceCriteria ?? []).findIndex(c => c.text === text);
+  const dependents = () => dependentsOf(props.all, f().id);
+  const fieldChange = (field: FeatureField): FieldChange | undefined =>
+    props.change?.kind === 'modified'
+      ? props.change.fields.find(c => c.field === field)
+      : undefined;
+  const addedCriteria = () => new Set(fieldChange('acceptanceCriteria')?.added ?? []);
+  const section = (title: string, org: string | undefined, testId: string) => (
+    <Show when={org}>
+      {text => (
+        <section data-testid={testId}>
+          <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">{title}</h5>
+          {props.renderOrg ? (
+            props.renderOrg(text())
+          ) : (
+            <pre class="whitespace-pre-wrap font-sans text-xs text-secondary">{text()}</pre>
+          )}
+        </section>
+      )}
+    </Show>
+  );
+  const depLink = (id: string) => {
+    const dep = byId().get(id);
+    return (
+      <li class="flex min-w-0 items-center gap-1.5">
+        <span
+          class={`h-2 w-2 flex-none rounded-full ${dep ? statusDot(dep.status) : 'bg-status-error'}`}
+          aria-hidden="true"
+        />
+        <Show
+          when={dep}
+          fallback={
+            <span class="truncate text-xs text-status-error-text">{id} (no such feature)</span>
+          }
+        >
+          {d => (
+            <button
+              type="button"
+              class="min-w-0 truncate text-left text-xs text-brand hover:underline"
+              onClick={() => props.onSelect(id)}
+            >
+              {d().name}
+            </button>
+          )}
+        </Show>
+        <Show when={dep}>
+          {d => <span class="flex-none font-mono text-[11px] text-muted">{d().priority}</span>}
+        </Show>
+        <Show when={fieldChange('dependsOn')?.added?.includes(id)}>
+          <span class="chip chip-success">added</span>
+        </Show>
+      </li>
+    );
+  };
+  return (
+    <article
+      ref={article}
+      class="flex flex-col gap-3 rounded-lg border border-bdr-interactive bg-surface-elevated p-3"
+      data-testid="feature-detail"
+      data-feature={f().id}
+    >
+      <header class="flex items-start gap-2">
+        <div class="min-w-0 flex-1">
+          <h4
+            class={`text-sm font-semibold text-heading ${props.change?.kind === 'removed' ? 'line-through' : ''}`}
+          >
+            {f().name}
+          </h4>
+          <p class="truncate font-mono text-[11px] text-muted" title={f().path ?? f().id}>
+            {f().path ?? `${f().id}.org`}
+          </p>
+        </div>
+        <Show when={props.onComment}>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-testid="feature-detail-comment"
+            title="Comment to the Manager: on the selected text, or on the whole feature"
+            // Keep the selection: a mouse-down on a button would clear it first.
+            onMouseDown={e => e.preventDefault()}
+            onClick={commentOnSelectionOrFeature}
+          >
+            Comment
+          </button>
+        </Show>
+        <Show when={props.onOpenSource && props.change?.kind !== 'removed'}>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            data-testid="feature-open-source"
+            onClick={() => props.onOpenSource?.(f().id)}
+          >
+            Source
+          </button>
+        </Show>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          aria-label="Close the feature"
+          onClick={() => props.onClose()}
+        >
+          ✕
+        </button>
+      </header>
+
+      <Show when={props.composing && props.composing.on !== 'criterion'}>{props.composer()}</Show>
+      <Show when={props.comments.length > 0}>
+        <section data-testid="feature-staged-comments">
+          <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-brand">
+            Your comments · not sent
+          </h5>
+          <ul class="flex flex-col gap-1">
+            <For each={props.comments}>
+              {c => (
+                <li
+                  class="flex items-start gap-1.5 rounded-md bg-surface-inset px-2 py-1 text-xs"
+                  data-testid={`feature-staged-comment-${c.id}`}
+                >
+                  <span class="min-w-0 flex-1">
+                    <Show when={c.quote}>
+                      {q => (
+                        <span class="block truncate text-[11px] text-muted">
+                          {c.on === 'criterion' ? 'Criterion: ' : 'Regarding: '}“{q()}”
+                        </span>
+                      )}
+                    </Show>
+                    <span class="text-primary">{c.text}</span>
+                  </span>
+                  <Show when={props.onRemoveComment}>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm h-6 px-1"
+                      aria-label="Remove the comment"
+                      data-testid={`feature-remove-comment-${c.id}`}
+                      onClick={() => props.onRemoveComment?.(c.id)}
+                    >
+                      ✕
+                    </button>
+                  </Show>
+                </li>
+              )}
+            </For>
+          </ul>
+        </section>
+      </Show>
+
+      <div class="flex flex-wrap items-center gap-1.5">
+        <PriorityBadge
+          feature={f()}
+          value={f().priority}
+          staged={props.staged}
+          precision={props.precision}
+          editable={props.editable}
+          onChange={props.onStage}
+        />
+        <span
+          class={`chip ${f().status === 'completed' ? 'chip-success' : f().status === 'in_progress' ? 'chip-active' : f().status === 'approved' ? 'chip-queued' : 'chip-neutral'}`}
+        >
+          {STATUS_LABEL[f().status]}
+        </span>
+        <Show when={f().origin}>
+          <span
+            class={`chip ${f().origin === 'developer' ? 'chip-brand' : 'chip-neutral'}`}
+            title={
+              f().origin === 'developer'
+                ? 'Stated by the developer: authoritative, agents must not drop it'
+                : 'Discovered by the agents: revisable'
+            }
+          >
+            {f().origin === 'developer' ? 'Developer-stated' : 'Agent-proposed'}
+          </span>
+        </Show>
+        <span class="chip chip-neutral">{COMPLEXITY_LABEL[f().complexity]}</span>
+        <Show when={f().milestone}>
+          <span class="chip chip-neutral font-mono">{f().milestone}</span>
+        </Show>
+        <Show when={f().estimatedEffort}>
+          <span class="text-[11px] text-muted">{f().estimatedEffort}</span>
+        </Show>
+      </div>
+      <Show when={props.staged}>
+        <p class="text-[11px] text-brand">
+          Staged: {f().priority} (the file says {props.written}).
+        </p>
+      </Show>
+      <Show when={props.inversion}>
+        {deps => (
+          <p class="text-[11px] text-status-warning-text">
+            ⚠ Depends on lower-priority{' '}
+            {deps()
+              .map(d => byId().get(d)?.name ?? d)
+              .join(', ')}
+            : raise
+            {deps().length === 1 ? ' it' : ' them'} or lower this one.
+          </p>
+        )}
+      </Show>
+
+      <Show when={props.change && props.change.kind !== 'removed'}>
+        <ChangeList change={props.change!} />
+      </Show>
+
+      <Show when={f().description}>
+        <p class="text-[13px] leading-relaxed text-primary" data-testid="feature-description">
+          {f().description}
+        </p>
+      </Show>
+
+      <Show when={(f().acceptanceCriteria ?? []).length > 0}>
+        <section>
+          <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+            Acceptance criteria{' '}
+            <span class="font-normal">
+              {(f().acceptanceCriteria ?? []).filter(c => c.done).length}/
+              {(f().acceptanceCriteria ?? []).length}
+            </span>
+          </h5>
+          <ul class="flex flex-col gap-1" data-testid="feature-criteria">
+            <For each={f().acceptanceCriteria}>
+              {c => (
+                <li class="group text-xs">
+                  <div class="flex items-start gap-1.5">
+                    <span
+                      class={c.done ? 'text-status-success-text' : 'text-muted'}
+                      aria-label={c.done ? 'met' : 'open'}
+                    >
+                      {c.done ? '☑' : '☐'}
+                    </span>
+                    <span class="min-w-0 flex-1 text-secondary">{c.text}</span>
+                    <Show when={addedCriteria().has(c.text)}>
+                      <span class="chip chip-success">added</span>
+                    </Show>
+                    <Show when={props.onComment}>
+                      {comment => (
+                        <CommentButton
+                          count={
+                            props.comments.filter(x => x.on === 'criterion' && x.quote === c.text)
+                              .length
+                          }
+                          label="Comment on this criterion"
+                          testId={`feature-criterion-comment-${f().id}-${criterionIndex(c.text)}`}
+                          onClick={() => comment()('criterion', c.text)}
+                        />
+                      )}
+                    </Show>
+                  </div>
+                  <Show when={criterionComposing(c.text)}>{props.composer()}</Show>
+                </li>
+              )}
+            </For>
+          </ul>
+        </section>
+      </Show>
+
+      <div class="grid grid-cols-1 gap-3 @[480px]:grid-cols-2">
+        <section>
+          <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+            Depends on <span class="font-normal">{f().dependsOn.length}</span>
+          </h5>
+          <Show
+            when={f().dependsOn.length > 0}
+            fallback={<p class="text-xs text-muted">Nothing: a root.</p>}
+          >
+            <ul class="flex flex-col gap-0.5">
+              <For each={f().dependsOn}>{depLink}</For>
+            </ul>
+          </Show>
+        </section>
+        <section>
+          <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+            Needed by <span class="font-normal">{dependents().length}</span>
+          </h5>
+          <Show
+            when={dependents().length > 0}
+            fallback={<p class="text-xs text-muted">Nothing yet.</p>}
+          >
+            <ul class="flex flex-col gap-0.5">
+              <For each={dependents()}>{d => depLink(d.id)}</For>
+            </ul>
+          </Show>
+        </section>
       </div>
 
-      <div class="flex flex-1 overflow-hidden">
-        {/* Feature list */}
-        <div class="flex-1 overflow-y-auto min-w-0">
-          {/* Column headers */}
-          <div
-            class="flex items-center px-3 text-[8px] font-bold uppercase tracking-wider text-muted border-b border-white/[0.04] sticky top-0 bg-surface-page z-10"
-            style={{ height: `${ROW_HEIGHT}px` }}
+      {section('Technical description', f().technical, 'feature-technical')}
+      {section('Related specs', f().relatedSpecs, 'feature-related')}
+      {section('Notes', f().notes, 'feature-notes')}
+      <Show when={f().reportedBy}>
+        {by => <p class="text-[11px] text-muted">Reported by {by().join(', ')}</p>}
+      </Show>
+    </article>
+  );
+}
+
+function ChangeList(props: { change: FeatureChange }): JSX.Element {
+  return (
+    <section
+      class="rounded-md border border-brand-primary/30 bg-[color-mix(in_oklab,var(--brand-primary)_6%,transparent)] px-2.5 py-2"
+      data-testid="feature-change-list"
+    >
+      <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-brand">
+        Changed in this session
+      </h5>
+      <Switch>
+        <Match when={props.change.kind === 'added'}>
+          <p class="text-xs text-secondary">A new feature: the session wrote this file.</p>
+        </Match>
+        <Match when={props.change.kind === 'edited'}>
+          <p class="text-xs text-secondary">
+            The file was edited; open the Diff view for the lines (the record has no patch to
+            compare fields with).
+          </p>
+        </Match>
+        <Match when={props.change.kind === 'modified' && props.change}>
+          {c => (
+            <ul class="flex flex-col gap-1 text-xs">
+              <For each={(c() as Extract<FeatureChange, { kind: 'modified' }>).fields}>
+                {fc => (
+                  <li class="min-w-0" data-testid={`feature-field-change-${fc.field}`}>
+                    <span class="font-medium text-heading">{FIELD_LABEL[fc.field]}</span>{' '}
+                    <Show
+                      when={fc.added || fc.removed}
+                      fallback={
+                        <Show
+                          when={['description', 'technical', 'notes'].includes(fc.field)}
+                          fallback={
+                            <span class="text-secondary">
+                              <span class="line-through decoration-status-error/70">
+                                {fc.before ?? '—'}
+                              </span>
+                              {' → '}
+                              <span class="text-primary">{fc.after ?? '—'}</span>
+                            </span>
+                          }
+                        >
+                          <span class="text-secondary">reworded</span>
+                          <Show when={fc.field === 'description' && fc.before}>
+                            <span class="mt-0.5 block text-[11px] text-muted line-through">
+                              {fc.before}
+                            </span>
+                          </Show>
+                        </Show>
+                      }
+                    >
+                      <span class="text-secondary">
+                        <Show when={(fc.added ?? []).length > 0}>
+                          <span class="text-status-success-text">+{(fc.added ?? []).length} </span>
+                        </Show>
+                        <Show when={(fc.removed ?? []).length > 0}>
+                          <span class="text-status-error-text">−{(fc.removed ?? []).length} </span>
+                        </Show>
+                        <Show when={fc.field === 'dependsOn'}>
+                          (
+                          {[
+                            ...(fc.added ?? []).map(x => `+${x}`),
+                            ...(fc.removed ?? []).map(x => `−${x}`),
+                          ].join(', ')}
+                          )
+                        </Show>
+                      </span>
+                      <Show
+                        when={fc.field === 'acceptanceCriteria' && (fc.removed ?? []).length > 0}
+                      >
+                        <ul class="mt-0.5">
+                          <For each={fc.removed}>
+                            {r => <li class="text-[11px] text-muted line-through">{r}</li>}
+                          </For>
+                        </ul>
+                      </Show>
+                    </Show>
+                  </li>
+                )}
+              </For>
+            </ul>
+          )}
+        </Match>
+      </Switch>
+    </section>
+  );
+}
+
+// =============================================================================
+// Graph
+// =============================================================================
+
+const NODE_W = 152;
+const NODE_H = 44;
+const GAP_X = 12;
+const GAP_Y = 36;
+const PAD = 8;
+
+function DependencyGraph(props: {
+  features: FeatureEntry[];
+  visible: (f: FeatureEntry) => boolean;
+  changes: ReadonlyMap<string, FeatureChange>;
+  selectedId: string | null;
+  relation: { up: Set<string>; down: Set<string> };
+  onSelect: (id: string) => void;
+}): JSX.Element {
+  const graph = createMemo(() => layoutGraph(props.features));
+  const widest = () => Math.max(1, ...graph().layers.map(l => l.length));
+  const width = () => PAD * 2 + widest() * NODE_W + (widest() - 1) * GAP_X;
+  const height = () =>
+    PAD * 2 + graph().layers.length * NODE_H + Math.max(0, graph().layers.length - 1) * GAP_Y;
+  const pos = createMemo(() => {
+    const m = new Map<string, { x: number; y: number }>();
+    graph().layers.forEach((ids, li) => {
+      const rowW = ids.length * NODE_W + (ids.length - 1) * GAP_X;
+      const x0 = (width() - rowW) / 2;
+      ids.forEach((id, slot) =>
+        m.set(id, { x: x0 + slot * (NODE_W + GAP_X), y: PAD + li * (NODE_H + GAP_Y) }),
+      );
+    });
+    return m;
+  });
+  const byId = createMemo(() => new Map(props.features.map(f => [f.id, f])));
+  const lit = (id: string) =>
+    !props.selectedId ||
+    id === props.selectedId ||
+    props.relation.up.has(id) ||
+    props.relation.down.has(id);
+  const edgeState = (from: string, to: string): 'up' | 'down' | 'dim' | 'rest' => {
+    const s = props.selectedId;
+    if (!s) return 'rest';
+    if ((to === s || props.relation.up.has(to)) && (props.relation.up.has(from) || from === s))
+      return 'up';
+    if ((from === s || props.relation.down.has(from)) && props.relation.down.has(to)) return 'down';
+    return 'dim';
+  };
+  // A graph wider than the frame opens centred on its roots, not on its left edge.
+  let frame: HTMLDivElement | undefined;
+  onMount(() => {
+    if (frame && frame.scrollWidth > frame.clientWidth) {
+      frame.scrollLeft = (frame.scrollWidth - frame.clientWidth) / 2;
+    }
+  });
+  return (
+    <div
+      ref={frame}
+      class="overflow-auto rounded-lg border border-bdr-subtle bg-surface-inset"
+      data-testid="feature-catalog-graph"
+    >
+      <Show when={props.features.length > 0} fallback={<EmptyNote features={0} />}>
+        <div class="relative mx-auto" style={{ width: `${width()}px`, height: `${height()}px` }}>
+          <svg
+            class="pointer-events-none absolute inset-0"
+            width={width()}
+            height={height()}
+            aria-hidden="true"
           >
-            <span class="w-4" />
-            <span class="w-9">Pri</span>
-            <span class="flex-1">Feature</span>
-            <span class="w-6 text-center">C</span>
-            <span class="w-6 text-center">↑</span>
-            <span class="w-6 text-center">↓</span>
-          </div>
-
-          <For each={displayFeatures()}>
-            {feature => {
-              const isSelected = () => selectedId() === feature.id;
-              const isDep = () => highlightDeps().has(feature.id);
-              const isDependent = () => highlightDependents().has(feature.id);
-              const depCount = () => feature.dependsOn.length;
-              const revDepCount = () => (reverseDeps().get(feature.id) ?? []).length;
-              const cplx = () => COMPLEXITY_LABEL[feature.complexity];
-              const scrubPreview = () => {
-                const s = priorityScrub.scrubbing();
-                if (s && s.featureId === feature.id) return priorityScrub.scrubPreview();
-                return null;
-              };
-              const displayPriority = () => scrubPreview() ?? feature.priority;
-
+            <defs>
+              <marker
+                id="fc-arrow"
+                viewBox="0 0 8 8"
+                refX="7"
+                refY="4"
+                markerWidth="6"
+                markerHeight="6"
+                orient="auto-start-reverse"
+              >
+                <path d="M0,0 L8,4 L0,8 z" fill="currentColor" />
+              </marker>
+            </defs>
+            <For each={graph().edges}>
+              {e => {
+                const a = () => pos().get(e.from)!;
+                const b = () => pos().get(e.to)!;
+                const d = () => {
+                  const x1 = a().x + NODE_W / 2;
+                  const y1 = a().y + NODE_H;
+                  const x2 = b().x + NODE_W / 2;
+                  const y2 = b().y;
+                  const my = (y1 + y2) / 2;
+                  return `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2 - 2}`;
+                };
+                const state = () => edgeState(e.from, e.to);
+                return (
+                  <path
+                    d={d()}
+                    fill="none"
+                    marker-end="url(#fc-arrow)"
+                    stroke-width={state() === 'up' || state() === 'down' ? 2 : 1.25}
+                    class={
+                      state() === 'up'
+                        ? 'text-brand-primary'
+                        : state() === 'down'
+                          ? 'text-status-active'
+                          : state() === 'dim'
+                            ? 'text-bdr-subtle'
+                            : 'text-bdr-interactive'
+                    }
+                    stroke="currentColor"
+                    data-edge={`${e.from}->${e.to}`}
+                  />
+                );
+              }}
+            </For>
+          </svg>
+          <For each={graph().nodes}>
+            {n => {
+              const f = () => byId().get(n.id)!;
+              const p = () => pos().get(n.id)!;
+              const chip = () => changeChip(props.changes.get(n.id));
               return (
                 <button
-                  onClick={() => {
-                    setSelectedId(feature.id === selectedId() ? null : feature.id);
-                    props.onFeatureClick?.(feature.id);
+                  type="button"
+                  class={`absolute flex flex-col justify-center gap-0.5 rounded-md border px-2 text-left transition-opacity ${
+                    props.selectedId === n.id
+                      ? 'border-brand-primary bg-[color-mix(in_oklab,var(--brand-primary)_16%,var(--surface-elevated))]'
+                      : 'border-bdr-interactive bg-surface-elevated hover:border-brand-primary/60'
+                  } ${lit(n.id) && props.visible(f()) ? '' : 'opacity-35'}`}
+                  style={{
+                    left: `${p().x}px`,
+                    top: `${p().y}px`,
+                    width: `${NODE_W}px`,
+                    height: `${NODE_H}px`,
                   }}
-                  class={`
-                    flex items-center w-full text-left px-3 font-mono
-                    transition-colors cursor-pointer border-b border-white/[0.02]
-                    ${isSelected() ? 'bg-cyan-500/10 text-cyan-300' : ''}
-                    ${isDep() ? 'bg-blue-500/8 text-blue-300' : ''}
-                    ${isDependent() ? 'bg-green-500/8 text-green-300' : ''}
-                    ${!isSelected() && !isDep() && !isDependent() ? 'text-secondary hover:bg-surface-hover/30' : ''}
-                    ${feature.status === 'deferred' ? 'opacity-40' : ''}
-                  `}
-                  style={{ height: `${ROW_HEIGHT}px` }}
-                  title={feature.description}
+                  aria-pressed={props.selectedId === n.id}
+                  aria-label={`${f().name}, ${f().priority}, ${STATUS_LABEL[f().status]}`}
+                  data-testid={`feature-node-${n.id}`}
+                  data-layer={n.layer}
+                  onClick={() => props.onSelect(n.id)}
                 >
-                  {/* Status dot */}
-                  <span
-                    class={`w-1.5 h-1.5 rounded-full flex-shrink-0 mr-1.5 ${STATUS_DOT[feature.status]}`}
-                  />
-
-                  {/* Priority — click-and-drag to scrub */}
-                  <span
-                    class={`text-[8px] font-bold px-1 rounded w-7 text-center inline-block select-none ${priorityColor(displayPriority())} ${
-                      scrubPreview() ? 'ring-1 ring-cyan-400/50' : ''
-                    }`}
-                    style={{ cursor: 'grab' }}
-                    onPointerDown={e =>
-                      priorityScrub.onPointerDown(feature.id, feature.priority, e)
-                    }
-                    title={`Priority: ${displayPriority()} (drag up/down to change)`}
-                  >
-                    {displayPriority()}
+                  <span class="flex min-w-0 items-center gap-1">
+                    <span
+                      class={`h-1.5 w-1.5 flex-none rounded-full ${statusDot(f().status)}`}
+                      aria-hidden="true"
+                    />
+                    <span class="min-w-0 truncate text-xs text-primary" title={f().name}>
+                      {f().name}
+                    </span>
                   </span>
-
-                  {/* Name */}
-                  <span class="text-[10px] truncate flex-1 min-w-0 ml-1">{feature.name}</span>
-
-                  {/* Complexity */}
-                  <span class={`text-[8px] font-bold w-6 text-center flex-shrink-0 ${cplx().cls}`}>
-                    {cplx().text}
-                  </span>
-
-                  {/* Dep counts */}
-                  <span
-                    class={`text-[9px] w-6 text-center flex-shrink-0 ${depCount() > 0 ? 'text-blue-400' : 'text-gray-700'}`}
-                  >
-                    {depCount() > 0 ? depCount() : '·'}
-                  </span>
-                  <span
-                    class={`text-[9px] w-6 text-center flex-shrink-0 ${revDepCount() > 0 ? 'text-green-400' : 'text-gray-700'}`}
-                  >
-                    {revDepCount() > 0 ? revDepCount() : '·'}
+                  <span class="flex items-center gap-1">
+                    <span class={`chip ${priorityTone(f().priority)} h-4 px-1`}>
+                      {f().priority}
+                    </span>
+                    <Show when={chip()}>
+                      {c => <span class={`chip ${c().cls} h-4 px-1`}>{c().text}</span>}
+                    </Show>
                   </span>
                 </button>
               );
             }}
           </For>
         </div>
-
-        {/* Draggable divider + Detail sidebar */}
-        <Show when={selectedFeature()}>
-          {/* Divider handle */}
-          <div
-            class={`w-1 flex-shrink-0 cursor-col-resize hover:bg-cyan-500/20 transition-colors ${
-              isDraggingDivider() ? 'bg-cyan-500/30' : 'bg-white/[0.04]'
-            }`}
-            onPointerDown={onDividerPointerDown}
-            title="Drag to resize"
-          />
-
-          {/* Detail panel */}
-          <div
-            class="flex-shrink-0 p-3 overflow-y-auto bg-surface-overlay/20"
-            style={{ width: `${sidebarWidth()}px` }}
-          >
-            {(() => {
-              const f = selectedFeature()!;
-              return (
-                <div class="space-y-3">
-                  <div class="flex items-center gap-2">
-                    <span class={`w-2 h-2 rounded-full ${STATUS_DOT[f.status]}`} />
-                    <span class="text-xs font-medium text-primary">{f.name}</span>
-                  </div>
-
-                  <p class="text-[10px] text-secondary leading-relaxed">{f.description}</p>
-
-                  <div class="grid grid-cols-2 gap-1 text-[9px]">
-                    <span class="text-muted">Priority:</span>
-                    <span class={priorityColor(f.priority).split(' ')[0]}>{f.priority}</span>
-                    <span class="text-muted">Complexity:</span>
-                    <span class={COMPLEXITY_LABEL[f.complexity].cls}>
-                      {f.complexity.replace('_', ' ')}
-                    </span>
-                    <span class="text-muted">Status:</span>
-                    <span class="text-primary">{f.status.replace('_', ' ')}</span>
-                    <Show when={f.milestone}>
-                      <span class="text-muted">Milestone:</span>
-                      <span class="text-primary">{f.milestone}</span>
-                    </Show>
-                  </div>
-
-                  <Show when={f.dependsOn.length > 0}>
-                    <div class="text-[9px]">
-                      <span class="text-blue-400 font-bold">
-                        Depends on ({f.dependsOn.length}):
-                      </span>
-                      <div class="mt-1 space-y-0.5">
-                        <For each={f.dependsOn}>
-                          {depId => {
-                            const dep = props.features.find(x => x.id === depId);
-                            return (
-                              <button
-                                class="block text-blue-300 hover:text-blue-200 cursor-pointer text-left"
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  setSelectedId(depId);
-                                }}
-                              >
-                                ↑ {dep?.name ?? depId}
-                              </button>
-                            );
-                          }}
-                        </For>
-                      </div>
-                    </div>
-                  </Show>
-
-                  <Show when={(reverseDeps().get(f.id) ?? []).length > 0}>
-                    <div class="text-[9px]">
-                      <span class="text-green-400 font-bold">
-                        Depended on by ({(reverseDeps().get(f.id) ?? []).length}):
-                      </span>
-                      <div class="mt-1 space-y-0.5">
-                        <For each={reverseDeps().get(f.id) ?? []}>
-                          {revId => {
-                            const rev = props.features.find(x => x.id === revId);
-                            return (
-                              <button
-                                class="block text-green-300 hover:text-green-200 cursor-pointer text-left"
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  setSelectedId(revId);
-                                }}
-                              >
-                                ↓ {rev?.name ?? revId}
-                              </button>
-                            );
-                          }}
-                        </For>
-                      </div>
-                    </div>
-                  </Show>
-
-                  <Show when={f.acceptanceCriteria && f.acceptanceCriteria.length > 0}>
-                    <div class="text-[9px]">
-                      <span class="text-muted font-bold">Acceptance criteria:</span>
-                      <ul class="mt-1 space-y-0.5 text-secondary">
-                        <For each={f.acceptanceCriteria}>
-                          {criterion => (
-                            <li class="flex gap-1">
-                              <span class="text-muted flex-shrink-0">○</span>
-                              <span>{criterion}</span>
-                            </li>
-                          )}
-                        </For>
-                      </ul>
-                    </div>
-                  </Show>
-                </div>
-              );
-            })()}
-          </div>
-        </Show>
-      </div>
-
-      <Show when={props.features.length === 0}>
-        <div class="flex items-center justify-center py-8 text-sm text-muted">
-          No features discovered yet. Research phase in progress...
-        </div>
       </Show>
+      <p class="border-t border-bdr-subtle px-2 py-1 text-[11px] text-muted">
+        Arrows point from a dependency to what needs it. Select a feature to trace it:{' '}
+        <span class="text-brand">upstream</span>,{' '}
+        <span class="text-status-active-text">downstream</span>.
+      </p>
     </div>
   );
 }

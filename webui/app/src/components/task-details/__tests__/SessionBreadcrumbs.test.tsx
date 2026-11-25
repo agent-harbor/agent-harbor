@@ -17,7 +17,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent, within } from '@solidjs/testing-library';
 
-import { SessionBreadcrumbs } from '../SessionBreadcrumbs';
+import { SessionBreadcrumbs } from '@agent-harbor/webui-shared/components/task-details/SessionBreadcrumbs';
 
 describe('M0.6: SessionBreadcrumbs Component Tests', () => {
   afterEach(() => {
@@ -167,9 +167,11 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
         />
       ));
 
-      // Last (active) item uses breadcrumb-dropdown test ID
+      // Last (active) item uses breadcrumb-dropdown test ID; it is the page's
+      // title in the one title-slot style (heading colour, not a brand link).
       const session2 = screen.getByTestId('breadcrumb-dropdown-session-2');
-      expect(session2.className).toContain('text-cyan-300');
+      expect(session2.className).toContain('text-heading');
+      expect(session2.className).toContain('font-semibold');
     });
 
     it('does not apply active styling to inactive sessions', () => {
@@ -910,8 +912,8 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       expect(pill.getAttribute('title')).toBe(pill.getAttribute('aria-label'));
       for (const id of ['mgr-1', 'rev-sec', 'rev-test']) {
         const avatar = screen.getByTestId(`agent-avatar-${id}`);
-        expect(avatar.style.width).toBe('16px');
-        expect(avatar.style.height).toBe('16px');
+        expect(avatar.style.width).toBe('20px');
+        expect(avatar.style.height).toBe('20px');
         // No double outline: no border, no offset ring.
         expect(avatar.style.border).toBe('');
         expect(avatar.className).not.toContain('ring-offset');
@@ -920,7 +922,7 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       expect(
         within(screen.getByTestId('agent-avatar-rev-sec')).getByTestId('agent-avatar-status').style
           .width,
-      ).toBe('5px');
+      ).toBe('6px');
       expect(pill.textContent).not.toContain('live');
     });
 

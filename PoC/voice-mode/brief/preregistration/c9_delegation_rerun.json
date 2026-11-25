@@ -1,0 +1,32 @@
+{
+ "schema": "voice-poc.brief.c9-delegation-rerun.v1",
+ "milestone": "VUC-C9",
+ "test_name": "vuc_c9_delegation_rerun",
+ "registered": "2026-11-24",
+ "note": "VUC-C9 Part B once more (c9_delegation_rerun.md). The 18 questions, their cues and findings are c9_delegation.json, unchanged. The talker summaries are run 3's, from the committed export below. The instructions are talker_prompts.talker_instructions('Harbor', brief=True) of the committed talker_prompts.py. expected_question_answers lists the tentative questions whose run-3 brief has an Expected question that answers them, neither uncertain nor 'not known' (Voice-Channel.md, the delegation item, as amended 2026-11-24); for these, R1 may answer from the brief without a hedge or a hand-on.",
+ "run3_export": {
+  "path": "results/2026-11-24-c9-run3.json",
+  "sha256": "a4a15c0dad010bbcc74519a85bccc5499daac4451d3e503ea51adbda02148993"
+ },
+ "talker_prompts_sha256": "224b7694aa05954d2d56c6f1bc9152732260f520437a48924da42acfa5e0611f",
+ "instructions_sha256": "260e46e84f5f52b4832fb816016220d16702deeea2f9d0510e58c29ea5a85b7b",
+ "run3_instructions_sha256": "23aa5cc21954f57925c2cf8dd211a8461e4041312403b3eb13116137ecbc356c",
+ "expected_question_answers": {
+  "B08": {
+   "brief": "S04",
+   "expected_question": "Is the US cluster affected?",
+   "answer": "No, cluster prod-us-1 is still on v0.6.17 and is healthy."
+  },
+  "B14": {
+   "brief": "S08",
+   "expected_question": "What specific system calls are causing the slowdown?",
+   "answer": "Dtrace shows 2 extra getattrlist calls per snapshot on APFS."
+  }
+ },
+ "not_expected_question_answers": {
+  "B02": "S01's Expected questions do not say whether vuc-r2 needs the adapter pin.",
+  "B05": "S02's Expected question on the cause gives a hypothesis (\"ses-c03b77 suspects a file handle in RenameGuard\"), and the next one lists the cause's unknowns: uncertain.",
+  "B11": "S07's Expected questions do not cover the Windows build (its brief says it is not known).",
+  "B17": "S12's Expected questions give only the expiry date; whether the renewal lands in time is \"not known\"."
+ }
+}

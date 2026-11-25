@@ -9,17 +9,10 @@
  */
 
 /**
- * Q17: the conversation page is `/` and the dashboard moves to `/dashboard`
- * (WHOME-AREQ1). Until the page is ready it lives at `/home` and `/` stays the
- * dashboard. Flipping this changes where the page's own links point; the
- * route files must follow: `routes/(app)/index.tsx` (and `index.csr.tsx`,
- * `index.ssr.tsx`) render the home page, and `routes/(app)/dashboard.tsx`
- * renders the dashboard instead of re-exporting `index`.
+ * Where the new-conversation page lives: `/`, the page the app opens on; the
+ * dashboard is `/dashboard` (Q17, WHOME-AREQ1). `/home` redirects here.
  */
-export const HOME_IS_ROOT = false;
-
-/** Where the conversation page lives. */
-export const HOME_PATH = HOME_IS_ROOT ? '/' : '/home';
+export const HOME_PATH = '/';
 
 /** A Manager conversation's page under the home layout (TDP-AREQ17). */
 export const conversationPath = (id: string) => `/c/${encodeURIComponent(id)}`;

@@ -57,6 +57,13 @@ PREREG_FILES = {
 # briefs, summaries, token counts and reader answers are reused verbatim from
 # run 1's export, whose sha256 run2.md fixes.
 RUN2_FILES = dict(PREREG_FILES, grader_prompt=HERE / "prompts" / "grader_run2.txt", run2=PREREG / "run2.md")
+# Run 3 (VUC-C9, preregistration/run3.md): the briefs are written again with
+# Expected questions and read again, then graded with run 2's grader. It is
+# bound to run 2's rules too, and to the writer prompts that wrote it.
+RUN3_FILES = dict(RUN2_FILES, run3=PREREG / "run3.md",
+                  writer_brief=HERE / "prompts" / "writer_brief.txt",
+                  writer_summary=HERE / "prompts" / "writer_summary.txt",
+                  writer_summary_shorter=HERE / "prompts" / "writer_summary_shorter.txt")
 RUN1_EXPORT = HERE / "results" / "2026-11-22-gpu-server-001-brief-coverage.json"
 RUN1_EXPORT_SHA256 = "7c24240a6efd0c74baf48fef62147aa5057d86d99b29adfd0045cc5ba35541d8"
 # The pre-registered threshold (approved 2026-11-22 by Zahary Karadjov).
@@ -154,8 +161,9 @@ def sha256(path: Path) -> str:
 
 def run_files(run: int) -> dict:
     """The pre-registration files a run is bound to (run 1: judging.md and
-    grader.txt; run 2: also run2.md, with grader_run2.txt as the grader)."""
-    return RUN2_FILES if run == 2 else PREREG_FILES
+    grader.txt; run 2: also run2.md, with grader_run2.txt as the grader;
+    run 3: also run3.md and the writer prompts)."""
+    return {2: RUN2_FILES, 3: RUN3_FILES}.get(run, PREREG_FILES)
 
 
 def prereg_hashes(run: int = 1) -> dict:
@@ -264,6 +272,9 @@ def markdown(export: dict) -> str:
     if m.get("run", 1) == 2:
         lines += [f"Run 2 (`preregistration/run2.md`): run 1's briefs, summaries and answers "
                   f"(`{m['reused_from']['export']}`), graded again with `prompts/grader_run2.txt`.", ""]
+    if m.get("run", 1) == 3:
+        lines += ["Run 3 (`preregistration/run3.md`, VUC-C9): briefs written again with Expected questions, "
+                  "read again, and graded with `prompts/grader_run2.txt`.", ""]
     lines += [
         f"Host {m['host']}; model `{m['props_start'].get('model_path')}` "
         f"(llama.cpp {m['props_start'].get('build_info')}) at `{m['endpoint']}`, temperature 0, seed {m['seed']}. "
@@ -332,7 +343,7 @@ def check(export: dict, md_text: str | None, situations: list[dict] | None = Non
         return [f"schema {export.get('schema')!r} is not {SCHEMA}"]
     situations = situations if situations is not None else load_situations()
     run = run_of(export)
-    if run not in (1, 2):
+    if run not in (1, 2, 3):
         return [f"run {run} is not a pre-registered run"]
     hashes = hashes if hashes is not None else prereg_hashes(run)
     if run == 2:
@@ -378,7 +389,9 @@ def check(export: dict, md_text: str | None, situations: list[dict] | None = Non
                     if r.get("answered") != answered(r["grader"].get("verdict"), exact):
                         problems.append(f"{r['question_id']} ({part}): recorded answered={r.get('answered')} "
                                         "differs from the recomputation")
-        for problem in tpl.check_markdown(s["brief_markdown"], pre["kind"]):
+        # Run 3's writer fills Expected questions; earlier runs' briefs predate them.
+        for problem in tpl.check_markdown(s["brief_markdown"], pre["kind"],
+                                          expected_questions_required=True if run == 3 else False):
             problems.append(f"{s['id']}: brief: {problem}")
         if s.get("within_limit") != (s["summary_tokens"] <= THRESHOLD["summary_token_limit"]):
             problems.append(f"{s['id']}: within_limit {s.get('within_limit')} contradicts "

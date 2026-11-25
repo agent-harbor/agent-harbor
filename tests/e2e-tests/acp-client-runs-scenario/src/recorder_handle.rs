@@ -59,8 +59,6 @@
 
 use ah_core::task_manager_wire::TaskManagerMessage;
 use anyhow::{Context, Result, bail};
-#[cfg(unix)]
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -535,6 +533,33 @@ pub struct RecorderHandle {
     /// Process stdout reader for log capture. Draining stdout also prevents a
     /// headless recorder from blocking on a full pipe during teardown.
     stdout_task: Option<tokio::task::JoinHandle<()>>,
+
+    /// The steps [`Self::kill`] took itself because the recorder did not
+    /// retire its recorded tree through its own control path (see
+    /// [`TeardownFallback`]). Empty when the recorder did all of it.
+    teardown_fallbacks: Vec<TeardownFallback>,
+}
+
+/// A step [`RecorderHandle::kill`] takes on its own, outside the recorder's
+/// control path, so that a broken recorder cannot leak processes into the
+/// test runner. Each one means the product did not retire the recorded tree
+/// by itself: a test of the recorder's teardown asserts that none was taken
+/// ([`RecorderHandle::teardown_fallbacks`]), since the fallback would
+/// otherwise hide exactly the regression it tests for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeardownFallback {
+    /// The control socket was unusable and descendants remained, so the
+    /// harness sent them `SIGTERM` directly.
+    SignalledDescendantsAfterDeadSocket,
+    /// The forced stop could not be requested through the control socket, so
+    /// the harness sent the tracked tree `SIGKILL` directly.
+    KilledTreeAfterFailedForceRequest,
+    /// The recorder did not exit after the forced stop, so the harness
+    /// killed the recorder process itself.
+    KilledUnresponsiveRecorder,
+    /// Tracked descendants outlived the recorder's exit, so the harness sent
+    /// them `SIGKILL` directly.
+    KilledSurvivorsAfterRecorderExit,
 }
 
 // Manual Debug implementation because Child, ChildStdin, and JoinHandle don't implement Debug
@@ -749,6 +774,7 @@ impl RecorderHandle {
             stdin,
             stderr_task,
             stdout_task,
+            teardown_fallbacks: Vec::new(),
         })
     }
 
@@ -837,28 +863,13 @@ impl RecorderHandle {
     pub async fn inject_input(&mut self, input: &str) -> Result<()> {
         debug!("Injecting input via session socket: {:?}", input);
 
-        let mut socket = ah_ipc::connect(&self.session_socket).await.with_context(|| {
-            format!(
-                "Failed to connect to session socket; {}",
-                self.output_log_hint()
-            )
-        })?;
-
-        // Current protocol: length-prefixed SSZ TaskManagerMessage. The recorder
-        // reads these frames from the session socket (record.rs
+        // The recorder reads these frames from the session socket (record.rs
         // `setup_session_socket`) and forwards InjectInput bytes to the PTY.
-        let frame =
-            TaskManagerMessage::InjectInput(input.as_bytes().to_vec()).to_length_prefixed_bytes();
-        socket
-            .write_all(&frame)
-            .await
-            .with_context(|| format!("write InjectInput frame; {}", self.output_log_hint()))?;
-        socket
-            .flush()
-            .await
-            .with_context(|| format!("flush InjectInput frame; {}", self.output_log_hint()))?;
-
-        Ok(())
+        self.send_session_command(
+            TaskManagerMessage::InjectInput(input.as_bytes().to_vec()),
+            "InjectInput",
+        )
+        .await
     }
 
     /// Deliver a human answer (Agent-Question-Automation M14 human path) to the
@@ -875,60 +886,70 @@ impl RecorderHandle {
             "Delivering human question answer via session socket: {:?}",
             answer
         );
-        let mut socket = ah_ipc::connect(&self.session_socket).await.with_context(|| {
-            format!(
-                "Failed to connect to session socket; {}",
-                self.output_log_hint()
-            )
-        })?;
-        let frame = TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec())
-            .to_length_prefixed_bytes();
-        socket.write_all(&frame).await.with_context(|| {
-            format!(
-                "write DeliverQuestionAnswer frame; {}",
-                self.output_log_hint()
-            )
-        })?;
-        socket.flush().await.with_context(|| {
-            format!(
-                "flush DeliverQuestionAnswer frame; {}",
-                self.output_log_hint()
-            )
-        })?;
-        Ok(())
+        self.send_session_command(
+            TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec()),
+            "DeliverQuestionAnswer",
+        )
+        .await
     }
 
-    async fn signal_recorded_process_tree(&self, signal: u32) -> Result<()> {
+    /// Send one command frame over the recorder's session socket and keep the
+    /// connection until the recorder acknowledges it
+    /// ([`ah_core::session_control::send_acknowledged`]). A client that closed
+    /// right after its write could be refused on macOS, where the recorder
+    /// attests a peer by a pid the kernel stops reporting once the peer has
+    /// closed, and its frame was then dropped without a trace (`specs/Auto-Daemonization.md`, the session socket's steering rule;
+    /// `test_recorder_obeys_a_socket_stop_sent_while_it_cannot_accept` in
+    /// `tests/recorder_integration.rs`).
+    ///
+    /// A refused or unapplied frame is an error; an unconfirmed one (a recorder
+    /// binary that predates acknowledgements, or no answer in time) is logged
+    /// and accepted, as every frame was before acknowledgements.
+    pub async fn send_session_command(&self, frame: TaskManagerMessage, what: &str) -> Result<()> {
         let mut socket = ah_ipc::connect(&self.session_socket).await.with_context(|| {
             format!(
-                "connect to recorder session socket {} for signal {signal}; {}",
+                "connect to recorder session socket {} for {what}; {}",
                 self.session_socket.display(),
                 self.output_log_hint()
             )
         })?;
-        TaskManagerMessage::Signal(signal)
-            .write_to(&mut socket)
-            .await
-            .with_context(|| {
-                format!(
-                    "send signal {signal} to recorded process tree; {}",
-                    self.output_log_hint()
-                )
-            })?;
-        socket.flush().await.with_context(|| {
-            format!(
-                "flush recorded process tree signal; {}",
-                self.output_log_hint()
-            )
-        })?;
+        let outcome = ah_core::session_control::send_acknowledged(
+            &mut socket,
+            std::slice::from_ref(&frame),
+            ah_core::session_control::SESSION_CONTROL_ACK_TIMEOUT,
+        )
+        .await
+        .with_context(|| format!("send {what} frame; {}", self.output_log_hint()))?
+        .into_result()
+        .with_context(|| format!("{what} frame dropped; {}", self.output_log_hint()))?;
+        if let ah_core::session_control::SessionControlOutcome::Unconfirmed(reason) = outcome {
+            warn!(%reason, what, "recorder did not confirm a session-socket command");
+        }
         Ok(())
     }
 
+    async fn signal_recorded_process_tree(&self, signal: u32) -> Result<()> {
+        self.send_session_command(
+            TaskManagerMessage::Signal(signal),
+            &format!("Signal({signal})"),
+        )
+        .await
+    }
+
+    /// [`Self::signal_recorded_process_tree`] without an async runtime, for
+    /// `Drop`. Bounded like it: every read times out.
     #[cfg(unix)]
     fn signal_recorded_process_tree_sync(&self, signal: u32) -> std::io::Result<()> {
+        let timeout = ah_core::session_control::SESSION_CONTROL_ACK_TIMEOUT;
         let mut socket = std::os::unix::net::UnixStream::connect(&self.session_socket)?;
-        socket.write_all(&TaskManagerMessage::Signal(signal).to_length_prefixed_bytes())?;
-        socket.flush()
+        socket.set_read_timeout(Some(timeout))?;
+        socket.set_write_timeout(Some(timeout))?;
+        let outcome = ah_core::session_control::send_acknowledged_blocking(
+            &mut socket,
+            &[TaskManagerMessage::Signal(signal)],
+            timeout,
+        )?;
+        outcome.into_result().map(|_| ()).map_err(std::io::Error::other)
     }
 
     /// Send input directly via stdin (fallback if the session socket is unavailable).
@@ -965,12 +986,21 @@ impl RecorderHandle {
             .context("Failed to wait for recorder")
     }
 
+    /// The steps the last [`Self::kill`] had to take itself, outside the
+    /// recorder's control path ([`TeardownFallback`]).
+    pub fn teardown_fallbacks(&self) -> &[TeardownFallback] {
+        &self.teardown_fallbacks
+    }
+
     /// Kill the recorder process.
     ///
-    /// Sends SIGTERM to the recorded PTY process group, escalates to SIGKILL
-    /// after a bounded grace period, and reaps the recorder process.
+    /// Asks the recorder, through its control socket, to stop the recorded
+    /// process tree (`SIGTERM`), asks again for a forced stop after a bounded
+    /// grace period, and reaps the recorder process. Whatever it then has to
+    /// do itself is recorded in [`Self::teardown_fallbacks`].
     pub async fn kill(&mut self) -> Result<()> {
         let recorder_pid = self.pid();
+        self.teardown_fallbacks.clear();
         #[cfg(unix)]
         let mut tracked_processes = recorder_pid.map(snapshot_process_tree).unwrap_or_default();
         info!(pid = recorder_pid, "Stopping ah agent record process tree");
@@ -1020,6 +1050,8 @@ impl RecorderHandle {
                         .context("reap recorder after recorded process exited")?;
                     true
                 } else {
+                    self.teardown_fallbacks
+                        .push(TeardownFallback::SignalledDescendantsAfterDeadSocket);
                     signal_processes(&descendants, libc::SIGTERM);
                     false
                 }
@@ -1049,6 +1081,8 @@ impl RecorderHandle {
 
                         #[cfg(unix)]
                         if force_signal.is_err() {
+                            self.teardown_fallbacks
+                                .push(TeardownFallback::KilledTreeAfterFailedForceRequest);
                             signal_processes(&tracked_processes, libc::SIGKILL);
                         }
 
@@ -1064,6 +1098,8 @@ impl RecorderHandle {
                                 info!(pid = recorder_pid, %status, "ah agent record exited after escalation");
                             }
                             Err(_) => {
+                                self.teardown_fallbacks
+                                    .push(TeardownFallback::KilledUnresponsiveRecorder);
                                 self.process
                                     .start_kill()
                                     .context("force kill unresponsive recorder process")?;
@@ -1080,6 +1116,7 @@ impl RecorderHandle {
             let mut survivors =
                 wait_for_processes_to_exit(&tracked_processes, Duration::from_millis(100)).await;
             if !survivors.is_empty() {
+                self.teardown_fallbacks.push(TeardownFallback::KilledSurvivorsAfterRecorderExit);
                 signal_processes(&survivors, libc::SIGKILL);
                 survivors = wait_for_processes_to_exit(&survivors, Duration::from_secs(1)).await;
             }
@@ -1235,6 +1272,8 @@ impl RecorderBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::io::Write as _;
 
     /// The environment prefix and the argv must come out of ONE tokenization,
     /// and the split must stop at the executable — a later `key=value` ARGUMENT
@@ -1407,6 +1446,7 @@ mod tests {
             stdin: None,
             stderr_task: None,
             stdout_task: None,
+            teardown_fallbacks: Vec::new(),
         };
         recorder
             .kill()

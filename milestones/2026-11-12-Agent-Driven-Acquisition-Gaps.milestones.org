@@ -2,8 +2,8 @@
 
 * Document
 :PROPERTIES:
-:next_steps: AQ1-AQ5, AQ8 and AQ9 completed (AQ9 verified and landed by its review agent on 2026-11-16). Its AQ9 QUESTION (hosted person credential) is open for the manager. AQ6 then AQ7 run on m3 (live real-site suite with the operator's pilot site list, kept in m3's user configuration).
-:last_updated: 2026-11-17
+:next_steps: AQ1-AQ5, AQ8 and AQ9 completed (AQ9 verified and landed by its review agent on 2026-11-16). Its AQ9 QUESTION (hosted person credential) is open for the manager. AQ6 then AQ7 run on m3 (live real-site suite with the operator's pilot site list, kept in m3's user configuration). AQ11 (capability policy, APR-AREQ7-APR-AREQ11) completed on home-pc 2026-11-24.
+:last_updated: 2026-11-24
 :current_milestone: AQ6
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
 :manager: @ah-acq-gaps-mgr
@@ -25,7 +25,7 @@ with the milestones that implement them.
 | Host              | Queue, in order | Why there                                        |
 |-------------------+-----------------+--------------------------------------------------|
 | nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
-| home-pc           | AQ2, AQ4, AQ8, AQ9, AQ10 | Approval chain; Linux                            |
+| home-pc           | AQ2, AQ4, AQ8, AQ9, AQ10, AQ11 | Approval chain; Linux                            |
 | m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
 Before starting a milestone, pull this file and check its =:depends_on:=
@@ -2018,3 +2018,253 @@ grant, not of this milestone.
   =runs_this_package=, the activation keep rule and the hand-over successor
   read when =/proc= refuses; =ah daemon footprint= reports a refused fd count
   as an error instead of 0.
+
+** AQ11: The capability policy: effects from approve-all to unattended-all
+:PROPERTIES:
+:status: completed
+:depends_on: AQ2 AQ9 AQ10
+:complexity: large
+:END:
+
+Serves APR-AREQ7-APR-AREQ11 of specs/Interactive-Login-Requests.md and the
+amended APR-AREQ1 and APR-AREQ4, approved by the operator on 2026-11-24 (after
+the directive of 2026-11-23: every step a granular capability, configurable
+from everything requiring approval to everything fully unattended, for every
+SaaS connector). The operator's answers are requirements there: default preset
+=standard=; contexts =session= and =trigger=; cancel window 0 for =read= and
+=local=, 600 s otherwise; a loosening is not retroactive, plus the WebUI's
+"settle the N pending requests" action recorded as the admin's own approvals;
+the policy per workspace with the tenant's as fallback; a read-only CLI; the
+APR-AREQ6 confirmation only for =spend= and =binding=; workspace =defaults=
+kept and shown in the policy table; site-pack trust gates reserved for a
+person; an unattended =spend= capability only with per-step and period caps;
+no provider-scoped limits. Department SaaS Connectors builds the connector
+registry entries, the gateway's use of the effective policy and the connector
+triggers on top of this milestone; this one builds the generic layer, with the
+seven step capabilities of APR-AREQ4 as its first users. It also fixes three
+defects of the AQ2 policy routes found on 2026-11-24: the first three items of
+the deliverables.
+
+*** Deliverables
+- [X] Defect: the policy record is kept per tenant (=find_policy= and
+  =ensure_policy= in =crates/ah-rest-server/src/handlers/session_capabilities.rs=
+  list every =capability_policy= row of the tenant and match only the scope),
+  while connector proposals are held and routed in the session's workspace
+  (=session_workspace= in =handlers/proposals.rs=), and =caller_holds= checks
+  =org.change= against the tenant's org configuration (=workspace_root= =None=).
+  The workspace policy is keyed by the workspace; a workspace without one falls
+  back to the tenant's record, which existing records become; ceilings,
+  defaults, templates and settlement read the step's workspace; =org.change= is
+  checked against that workspace's org configuration (APR-AREQ11).
+- [X] Defect: =PUT /api/v1/capability-policy/{scope}= writes all four fields
+  from the body (=set_field= of =ceiling=, =defaults=, =profiles=, =templates=),
+  and =CapabilityPolicyBody= defaults an absent field to empty, so a client
+  that predates a field erases it. =PUT= keeps every field the body leaves out
+  (the server tells an absent field from an empty one); =PATCH= takes a JSON
+  merge patch; both accept =If-Match= with the policy revision and answer =409=
+  on a stale one (APR-AREQ11).
+- [X] Defect: =GET /api/v1/capability-policy= refuses every agent credential
+  (=require_person=), so no gateway can read the policy it must apply. A new
+  =GET /api/v1/sessions/{id}/capability-policy= serves the session's effective
+  policy to its own agent credential and to people (per step capability, and
+  per capability and tier of the session's connector tools), with no limits'
+  remaining budget, no other session's grants and no audit entries; the full
+  policy stays person-only; every server answer to the gateway carries the
+  current policy revision (APR-AREQ11).
+- [X] The registry: family, class, bundle, refines, default cancel window and
+  the limit fields that apply, per capability, with the classes of APR-AREQ7 for the seven step capabilities;
+  =GET /api/v1/capabilities= (with =?workspace== the effective effect per
+  context and its source).
+- [X] The policy: =preset=, =effects= (keys, effects, contexts, limits, cancel
+  windows) and =revision= on the workspace record, =cap= on the organization
+  record and from =[org.capability_policy.cap]= of the org configuration's
+  trusted layers; the keys of APR-AREQ7 including =tier:<tier>= (ranked with
+  the other shorthands, below the capability's own entry; the tier values are
+  Department SaaS Connectors'); a pure =resolve_effect(registry, policy, cap,
+  operation, context)=, where =operation= is the capability plus its optional
+  attributes (today only a connector tool's =tier=; none for a step
+  capability), implementing the precedence of APR-AREQ7, shared by the server
+  and the gateway's snapshot; =standard= as =tier:read_only = unattended= and
+  =tier:write_gated = approval=; limits refused (=400=) where no matched
+  capability can take them, and on read and local capabilities; a step in
+  another currency than its limits is outside them; a write after which a
+  =spend= capability resolves to =unattended= without a per-step and a period
+  cap is refused (=400=); the six presets and
+  =GET /api/v1/capability-policy/presets=; workspace and repository files may
+  only tighten.
+- [X] Composition and settlement (APR-AREQ9): refusal under =denied= (=403=
+  =capability-denied=); a step under =unattended= within its entry's limits is
+  settled by the policy with =decision.kind = policy= and the entry recorded,
+  its use counted on the entry, announced and held for its cancel window, and
+  re-resolved when the window ends; a session =deny= spec makes an unattended
+  capability =approval= for that session; payments still need the vault and
+  APR-AREQ6.
+- [X] Authority and audit (APR-AREQ10): =org.change= and the person UI
+  credential for every change; the APR-AREQ6 confirmation for a change that
+  makes a =spend= or =binding= capability =unattended=; =policy_changed= audit
+  entries with revisions, entries old and new and the effective changes;
+  tightening applies to held steps, loosening does not settle pending ones; the
+  WebUI action that settles the pending requests a loosening would settle, each
+  recorded as the admin's own approval.
+- [X] CLI =ah capabilities list= and =ah capabilities policy show= (read only;
+  no command changes a policy); settled-by in the request listings.
+- [X] WebUI Settings → Capability policy (preset picker, table with the
+  workspace defaults shown in it and
+  =Session= and =Trigger= columns and sources, entry editing, review of every
+  effective change before the save, the APR-AREQ6 confirmation, audit trail);
+  request cards show "Settled by policy" or "Settled by grant" with the cancel
+  countdown and Cancel.
+- [X] =openapi.json= updated for the new and changed routes, under the
+  =capability-policy.effects= server capability.
+
+*** Verification
+- test_name: workspace_policy_is_read_from_the_steps_workspace
+  description: Two workspaces of one tenant with different ceilings; a grant in workspace A is checked against A's ceiling and one in B against B's; a workspace with no policy uses the tenant's; a person holding org.change only in B's org configuration cannot change A's policy.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Reading the policy by tenant and scope alone, as find_policy does today, makes this test fail.
+- test_name: policy_put_keeps_fields_the_body_leaves_out
+  description: A PUT naming only the ceiling keeps the defaults, profiles, templates and effects already set; a PUT with an empty list clears that field; a PATCH removing one effects entry with null keeps the others; a write with a stale If-Match revision is 409 and changes nothing.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Restoring the unconditional set_field of every field in put_capability_policy makes this test fail.
+- test_name: session_reads_its_effective_policy_with_its_agent_credential
+  description: A session's agent credential reads its own effective policy (effect, source and revision per capability, no budgets, grants of other sessions or audit); it is refused another session's effective policy and the full GET /capability-policy.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Serving another session's effective policy, or the full policy, to an agent credential makes this test fail.
+- test_name: resolve_effect_follows_the_precedence
+  description: Table tests of resolve_effect: the exact entry beats shorthands; disagreeing shorthands resolve to the stricter; * beats the preset; the preset beats the final approval; a refinement is never looser than what it refines; the cap makes a looser workspace effect stricter; per-context values resolve separately.
+  file: crates/ah-rest-api-contract/src/capability_policy.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Taking the first matching shorthand instead of the strictest makes this test fail.
+- test_name: one_capability_in_two_tiers_gets_two_effects
+  description: A capability with one tool in tier read_only and one in tier write_gated resolves under standard to unattended for the first and approval for the second, in both resolve_effect and the session's effective policy; class:read = unattended added by the admin makes both unattended; an entry for the capability itself gives both the same effect; a refinement of it is never looser than the capability for the same tier; a cap entry tier:read_only = approval makes the first approval.
+  file: crates/ah-rest-api-contract/src/capability_policy.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Resolving by the capability alone, ignoring the operation's tier, makes this test fail.
+- test_name: policy_write_refuses_limits_that_cannot_apply
+  description: A policy entry with templates on pay, an amount limit on a capability without an amount, or any limit on a read capability is refused with 400 and nothing is written; an unattended accept_offer entry in EUR does not cover an offer in USD, which goes to a person.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Ignoring an inapplicable limit field instead of refusing the write makes this test fail.
+- test_name: unattended_spend_needs_per_step_and_period_caps
+  description: A policy write that makes pay unattended with no limits, with only a per-step cap, or with only a period cap is refused with 400 naming the capability and the key, and nothing is written; choosing unattended-all is refused until an entry gives the spend class both caps, and then accepted; the same holds for a shorthand (class:spend, bundle:spend.approve, *) that resolves to a spend capability; an unattended message_new entry with no limits is accepted.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Checking the caps only on an exact pay entry, not on a shorthand or preset that resolves a spend capability to unattended, makes this test fail.
+- test_name: settle_pending_after_loosening_records_admin_approvals
+  description: After a loosening, the WebUI action settles exactly the pending requests the new policy would settle, each recorded with decision.kind person and the admin as approver; one the admin's grants or envelope do not cover stays pending.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+- test_name: standard_preset_keeps_todays_behaviour
+  description: Under standard with no entries, every existing approval_requests and compute_orders test passes unchanged, and every step capability resolves to approval.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+- test_name: approve_all_and_unattended_all_span_the_range
+  description: Under approve-all a captcha step with no grant raises a request, and one a session grant covers is settled by the grant; under unattended-all a message step from an approved template is settled by the policy, announced, run after its window and recorded with decision.kind policy and the entry; denied refuses a step with 403 capability-denied and raises no request, even with a grant.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Letting a session grant raise a denied capability makes this test fail.
+- test_name: unattended_entry_covers_only_within_its_limits
+  description: An unattended accept_offer entry with a per-step and period cap settles offers within them, counts uses across two sessions of the workspace, routes the one over the period cap to a person (policy outcome limit_exceeded), and a cancelled use is given back.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Counting the period cap per session instead of per entry makes this test fail.
+- test_name: tightening_returns_a_settled_step_to_a_person
+  description: A step settled by the policy with a 10-minute window; the admin changes its capability to approval during the window; when the window ends the step is Pending and routed, and nothing ran; changed to denied, it is rejected with "denied by policy, revision N"; a loosening does not settle a request already pending.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Running a settled step at the end of its window without resolving the effect again makes this test fail.
+- test_name: only_a_person_loosens_and_spend_needs_the_os_confirmation
+  description: An agent credential cannot change a policy; a person without org.change cannot; a person with the UI credential can make message_new unattended, but making pay or sign unattended (by the capability, class:spend, bundle:spend.approve or *) needs the APR-AREQ6 confirmation and is refused where APR-AREQ6 is not met; a looser value in a workspace file is ignored with a warning; each accepted change appends a policy_changed entry with both revisions and the effective changes.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Checking the APR-AREQ6 confirmation only for an exact pay entry, not for a shorthand that resolves to it, makes this test fail.
+  note: making an outward capability (message_new) unattended needs only the UI credential (operator, 2026-11-24: only spend and binding need the confirmation).
+- test_name: Capability policy settings page
+  description: The WebUI page picks a preset, edits an entry, lists every capability whose effect would change before the save, asks for the APR-AREQ6 confirmation when a spend capability becomes unattended, and shows the audit trail; request cards show Settled by policy with the revision and key and a Cancel action in the window.
+  file: webui/app/src/routes/settings/__tests__/CapabilityPolicy.test.tsx
+  status: passing 2026-11-24
+- test_name: approved_counterparty_is_one_a_person_approved
+  description: A message to an address a person approved a message to, or that a grant's or a policy entry's counterparties name, is message_approved; one the policy or a grant settled on its own stays message_new, and so does one an entry naming another address does not list (manager, 2026-11-24, from EML-AREQ2).
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Counting a message any settlement approved, not only a person's, makes this test fail.
+- test_name: workspace_files_only_tighten_and_the_org_configuration_caps
+  description: A looser [capability_policy.effects] value in the session's workspace file is ignored with a warning in the effective policy, a stricter one applies (a captcha step is refused 403); [org.capability_policy.cap] of the org configuration holds a message for a person and is named as the source.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-24
+  falsifying_mutation: Not adding the workspace-file layer makes this test fail.
+
+*** Notes (2026-11-24, home-pc)
+- Where it lives: the pure layer (registry, keys, presets, =resolve_effect=,
+  write validation, merge patch) in
+  =crates/ah-rest-api-contract/src/capability_policy.rs=; the records, routes,
+  step judgement and settlement in
+  =crates/ah-rest-server/src/handlers/capability_policy.rs= and
+  =handlers/approvals.rs=; the CLI in =crates/ah-cli/src/capabilities_cmd.rs=
+  (=specs/CLI/capabilities.md=); the WebUI page in
+  =webui/app/src/components/settings/CapabilityPolicySettings.tsx= over
+  =webui/shared/src/viewmodel/capability-policy-vm.ts=; the REST summary in
+  =specs/REST-Service/API.md= § Capability policy.
+- "The workspace" is the catalog workspace (=ws_<ULID>=) a session runs for
+  (=sessions.workspace_uid=, else its task's), the one
+  =config::session_config_scope= resolves. =?workspace== must name a
+  workspace of the tenant's catalog (=404= otherwise). A workspace's first
+  write starts from the tenant default it was using, its fields and its
+  revision, so a field the client leaves out keeps the value the client saw
+  and an =If-Match= of the revision it read stays valid.
+- =org.change= for a workspace's policy is resolved by the new
+  =GranteeResolver::resolve_in_workspace=, which merges the workspace's DB
+  layer into the org configuration.
+- Two routes the requirement implies and does not list: =POST
+  /api/v1/capability-policy/{scope}/preview= (the WebUI's review step: the
+  server lists every effective change and whether saving needs the APR-AREQ6
+  confirmation; the page never resolves an effect itself) and =GET|POST
+  /api/v1/capability-policy/{scope}/pending-settlements= (the "settle the N
+  pending requests" action; =POST= approves only the requests the caller
+  selects, each through the ordinary decision route as the admin's own
+  approval, with its per-request confirmation). Both refuse an agent
+  credential; added to APR-AREQ11's Surfaces (manager, 2026-11-24).
+- A message step is =message_approved= when its counterparty is approved:
+  a person approved a message to it, or a grant's or a policy entry's
+  =counterparties= names it; =message_new= otherwise. A settlement by the
+  policy or a grant alone approves nothing (manager, 2026-11-24, from
+  EML-AREQ2; written into APR-AREQ7).
+- The limit fields of the step capabilities: =solve_captcha= sites;
+  =message_approved= counterparties and templates; =message_new= templates;
+  =accept_offer=, =accept_transfer_token= and =pay= amount, counterparties and
+  sites; =sign= counterparties and sites (no amount).
+- A step that needs several capabilities (a lease: =pay= and =sign=) is
+  settled by the policy only when every one is =unattended= within its entry;
+  otherwise the grant path and then a person decide it as before.
+- The org configuration's cap is =[org.capability_policy.cap]= of the
+  database org layer and the server's user and system files (no repository
+  file); an entry that cannot be read fails closed (=*= = =approval=). A
+  workspace's =[capability_policy.effects]= (=.agents/config.toml=,
+  =.agents/config.user.toml= of the directory the session runs in) acts as a
+  cap layer, so it can only tighten; a looser entry is ignored and listed in
+  the session's effective policy =warnings=.
+- A policy-settled payment is filled from the vault like a grant-covered one
+  (=approval_surfaces.rs=), and only where APR-AREQ6 is met.
+- The captcha solve path asks the policy before any grant: =denied= hands the
+  captcha to the person with the reason; =unattended= with no cancel window
+  within the entry's sites is settled by the policy and recorded on the entry.
+- Hosted confirmation of a spend/binding loosening uses the passkey purpose
+  =payment_capability=, the one a paying workspace default already asks for.
+- =openapi.json=: the published document holds the contract's schemas only;
+  the new types are added to it. The server capability
+  =capability-policy.effects= is named in the =capability-grants= tag;
+  =GET /api/v1/version= has no capability list yet (HCC-AREQ2 is not met), so
+  nothing announces it there.
+- =hosted_assertion_refuses_each_failed_relying_party_check=
+  (=approval_person_passkey.rs=) fails intermittently with "database is
+  locked" on the unchanged base =fc0ed2e9ed= too (3 of 6 runs). Fixed on
+  =acq-gaps/aq11-followups=: the assertion reads the passkey in its own
+  transaction and records the counter in one that writes first
+  (=check_and_record_assertion=, regression test
+  =an_assertion_waits_for_a_concurrent_sqlite_writer=); the binary then
+  passed 6 of 6 runs.
+  =test_ni_od6_a_deleted_session_is_not_searched_nor_indexed_again= has its
+  own issue (2026-11-21).

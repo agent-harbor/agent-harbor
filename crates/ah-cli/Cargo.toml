@@ -422,6 +422,7 @@ ah-activation-store = { workspace = true }
 # tool call's arguments (`ah_active_proxy::shield::contains_token`). Default
 # features only; `llm-api-proxy`, which ah-cli already links, links it too.
 ah-active-proxy = { workspace = true }
+ah-memory-guard = { workspace = true }
 
 # UI and TUI dependencies
 ah-agent-activity = { workspace = true }
@@ -515,6 +516,8 @@ ah-git-remote-identity = { workspace = true }
 ah-hang-diag = { workspace = true }
 # SDS9: `ah history sync` reports and the Apple Messages store reader.
 ah-history-adapters = { workspace = true }
+# The runtime builder (named threads, bounded blocking pool; HHP-M1).
+ah-hub-metrics = { workspace = true }
 ah-identity-provider = { workspace = true, features = ["spiffe", "vault"] }
 ah-ipc = { workspace = true }
 # SDS21: `ah health` reports the Tier-1 key-custody protection level and the

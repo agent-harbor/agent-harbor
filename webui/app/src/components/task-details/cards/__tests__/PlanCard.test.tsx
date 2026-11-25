@@ -17,7 +17,10 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
-import { PlanCard, type PlanEntry } from '../PlanCard';
+import {
+  PlanCard,
+  type PlanEntry,
+} from '@agent-harbor/webui-shared/components/task-details/cards/PlanCard';
 
 describe('M0.6: PlanCard Component Tests', () => {
   afterEach(() => {
@@ -213,7 +216,7 @@ describe('M0.6: PlanCard Component Tests', () => {
       render(() => <PlanCard entries={entries} timestamp="10:30:00" />);
 
       const entry = screen.getByTestId('plan-entry-0');
-      expect(entry.classList.contains('bg-yellow-950/30')).toBe(true);
+      expect(entry.classList.contains('bg-status-waiting/10')).toBe(true);
     });
 
     it('does not show priority indicator for completed high priority items', () => {
@@ -279,7 +282,7 @@ describe('M0.6: PlanCard Component Tests', () => {
       render(() => <PlanCard entries={entries} timestamp="10:30:00" />);
 
       const fill = screen.getByTestId('progress-bar-fill');
-      expect(fill.classList.contains('bg-green-500')).toBe(true);
+      expect(fill.classList.contains('bg-status-success')).toBe(true);
     });
 
     it('progress bar has cyan color when not 100%', () => {
@@ -291,7 +294,7 @@ describe('M0.6: PlanCard Component Tests', () => {
       render(() => <PlanCard entries={entries} timestamp="10:30:00" />);
 
       const fill = screen.getByTestId('progress-bar-fill');
-      expect(fill.classList.contains('bg-cyan-500')).toBe(true);
+      expect(fill.classList.contains('bg-brand-primary')).toBe(true);
     });
   });
 

@@ -1073,6 +1073,11 @@ pub struct DetachableWork {
     /// recorded on the session row the detached launcher registers. `None`
     /// for a command that takes none, or a launch that gave no name.
     pub name: Option<crate::run_sessions::RequestedName>,
+    /// The session's consent to the Manager (`specs/Manager-Agent.md`
+    /// FM-AREQ8), recorded on the session row the detached launcher
+    /// registers. `None` for a command that takes no `--auto-answer`, or a
+    /// launch that grants nothing.
+    pub manager: Option<ah_rest_api_contract::ManagerRequest>,
 }
 
 /// How a direct agent launch's **final message** appears in its detached log,
@@ -1224,6 +1229,9 @@ pub struct LaunchSession {
     /// The launch's `--name` and `--replace` (`specs/Session-Handles.md`),
     /// for the row's runtime configuration, from which its handle is claimed.
     pub name: Option<crate::run_sessions::RequestedName>,
+    /// The session's consent to the Manager, for the row's runtime
+    /// configuration (`manager_request`, read back as a task's is).
+    pub manager: Option<ah_rest_api_contract::ManagerRequest>,
 }
 
 impl DetachableWork {
@@ -1239,6 +1247,7 @@ impl DetachableWork {
             priority: self.priority.unwrap_or_default(),
             description: self.description.clone(),
             name: self.name.clone(),
+            manager: self.manager.clone(),
         }
     }
 }
@@ -1389,6 +1398,7 @@ async fn register_launch_session_with(
                 priority: launch.priority,
                 description: launch.description.as_deref(),
                 name: launch.name.as_ref(),
+                manager: launch.manager.as_ref(),
             })
             .await?;
     }
@@ -3837,6 +3847,7 @@ mod tests {
                 priority: ah_domain_types::SessionPriority::High,
                 description: None,
                 name: None,
+                manager: None,
             })
             .await;
         let database =
@@ -4572,6 +4583,7 @@ mod tests {
                 priority: None,
                 description: None,
                 name: None,
+                manager: None,
             };
             let mut slot_seen = false;
             // The body stands where a recorded launch's recorder runs: it

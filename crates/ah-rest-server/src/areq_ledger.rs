@@ -21,14 +21,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ah_areq_ledger::ops::{self, OpError};
-use ah_areq_ledger::record::AreqRecord;
+use ah_areq_ledger::ops::OpError;
 use ah_areq_ledger::{
     LedgerInput, LedgerPolicy, RolesSource, StageClock, WorkspaceReader, compute,
 };
 use ah_config_types::duration::parse_config_duration;
 use ah_rest_api_contract::areq_ledger::{
-    AreqLedgerError, AreqListResponse, InitiativeListResponse,
+    ActiveBranchListResponse, AreqLedgerError, AreqListResponse,
 };
 use chrono::Utc;
 use tokio::sync::RwLock;
@@ -36,7 +35,7 @@ use tokio::sync::RwLock;
 use crate::error::{ServerError, ServerResult};
 
 /// `AH_AREQ_LEDGER_WORKSPACE_ROOT`: the workspace whose repositories and
-/// `.ah/areqs` records the ledger reads.
+/// Manager Journal the ledger reads.
 pub const WORKSPACE_ROOT_ENV: &str = "AH_AREQ_LEDGER_WORKSPACE_ROOT";
 /// `areq-ledger.stuck-after` (`specs/Configuration.md` § `[areq-ledger]`).
 pub const STUCK_AFTER_ENV: &str = "AH_AREQ_LEDGER_STUCK_AFTER";
@@ -271,9 +270,13 @@ impl AreqLedgerService {
         self.refresh().await
     }
 
-    /// The initiatives and their campaigns (`WHOME-AREQ2`), from the
-    /// workspace as the last ledger computation read it.
-    pub async fn initiatives(&self) -> ServerResult<InitiativeListResponse> {
+    /// The active branches and their campaigns (`FM-AREQ43`;
+    /// `specs/REST-Service/API.md` § Active branches), from the workspace as
+    /// the last ledger computation read it.
+    pub async fn active_branches(
+        &self,
+        states: ah_areq_ledger::active_branches::BranchStates,
+    ) -> ServerResult<ActiveBranchListResponse> {
         self.current().await?;
         let (ledger, input) = match self.latest.read().await.as_ref() {
             Some(latest) => (latest.ledger.clone(), latest.input.clone()),
@@ -283,31 +286,31 @@ impl AreqLedgerService {
                 ));
             }
         };
-        Ok(ah_areq_ledger::initiatives::initiatives(
+        Ok(ah_areq_ledger::active_branches::active_branches(
             &input,
             &ledger,
             Utc::now(),
+            states,
         ))
     }
 
-    /// Run a record write on a blocking thread, then recompute so readers
-    /// see it at once. The write gets the freshly read workspace (approval
-    /// numbers from it).
-    pub async fn write<F>(&self, write: F) -> ServerResult<(AreqRecord, Arc<AreqListResponse>)>
+    /// Run a write on a blocking thread, then recompute so readers see it at
+    /// once. The write gets the freshly read workspace (numbers and the
+    /// card's newest write come from it).
+    pub async fn write<T, F>(&self, write: F) -> ServerResult<(T, Arc<AreqListResponse>)>
     where
-        F: FnOnce(&Path, &LedgerInput) -> Result<AreqRecord, OpError> + Send + 'static,
+        T: Send + 'static,
+        F: FnOnce(&Path, &LedgerInput) -> Result<T, OpError> + Send + 'static,
     {
         let root = self.workspace_root()?.to_path_buf();
         let _serialized = self.writes.lock().await;
         let (_, input) = self.refresh_with_input().await?;
-        let record = tokio::task::spawn_blocking(move || write(&root, &input))
+        let written = tokio::task::spawn_blocking(move || write(&root, &input))
             .await
-            .map_err(|error| {
-                ServerError::Internal(format!("the AREQ record write failed: {error}"))
-            })?
+            .map_err(|error| ServerError::Internal(format!("the AREQ write failed: {error}")))?
             .map_err(op_error)?;
         let ledger = self.refresh().await?;
-        Ok((record, ledger))
+        Ok((written, ledger))
     }
 
     /// Recompute every `refresh-interval`, for as long as the service lives.
@@ -339,7 +342,3 @@ pub fn op_error(error: OpError) -> ServerError {
         OpError::Io(message) => ServerError::Internal(message),
     }
 }
-
-/// Every operation of `ops` takes the workspace root first; re-exported for
-/// the handlers.
-pub use ops::record_key;

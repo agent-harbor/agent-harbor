@@ -10,6 +10,8 @@
  * Shows the feature name and a link to learn more about Agent Harbor Platform.
  */
 
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+
 export interface UpgradeCTAProps {
   featureLabel: string;
 }
@@ -17,7 +19,7 @@ export interface UpgradeCTAProps {
 export function UpgradeCTA(props: UpgradeCTAProps) {
   return (
     <div
-      class="rounded-xl border border-bdr bg-surface-overlay p-8 shadow-sm"
+      class={`rounded-lg border ${SESSION_CARD_SURFACE} p-8`}
       data-testid="platform-feature-unavailable"
     >
       <div class="flex flex-col items-center justify-center py-12 text-center">
@@ -45,10 +47,10 @@ export function UpgradeCTA(props: UpgradeCTAProps) {
           href="https://agent-harbor.com/platform"
           target="_blank"
           rel="noopener noreferrer"
-          class="mt-8 inline-flex items-center rounded-lg bg-brand-primary px-6 py-2.5 text-sm font-medium text-inverse hover:bg-brand-hover transition-colors"
+          class="btn btn-primary mt-8 h-10 px-6 text-sm"
         >
           Learn More
-          <svg class="ml-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
               stroke-linejoin="round"

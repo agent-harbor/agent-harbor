@@ -1,0 +1,41 @@
+#+TITLE: Gemini thinking tokens are left out of the usage breakdown, so Gemini thinking is never priced
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor agents at 19264fa002, while planning EWS12 (the remote proxy's usage metrics)
+  :area: crates/ah-llm-cost/src/usage.rs (UsageBreakdown::from_usage)
+  :spec: specs/Remote-LLM-Proxy-Usage-Metrics.md RUM-AREQ1 (the Gemini column of the token table); specs/LLM-Request-Capture.md § Pricing parity
+  :reported_by: selmetrics@selection-and-accounts
+  :END:
+
+* Observed
+
+  A Gemini =usageMetadata= reports the model's thinking as =thoughtsTokenCount=, apart from
+  =candidatesTokenCount=; Google bills both at the output rate
+  (<https://ai.google.dev/gemini-api/docs/pricing>: the output price is "including thinking tokens").
+  =normalize_usage= reads it into =TokenUsage::output_thoughts_tokens=, but
+  =UsageBreakdown::from_usage= takes =output= from =output_tokens= (=candidatesTokenCount=) alone, so every
+  consumer of the breakdown drops it:
+
+  - the price table's cost (=PriceTable::cost_with=), and so the session viewer's API-equivalent cost
+    (=session_cost::request_cost=) and the spend ledger, under-price every Gemini request that thinks;
+  - the cache hit rate and the cold-cache ledger see less output than was produced.
+
+  For a request reporting =candidatesTokenCount: 120, thoughtsTokenCount: 880=, the breakdown's output is 120
+  where 1,000 tokens were billed.
+
+* Expected
+
+  =output= is all of a request's output, reasoning included, for every dialect; that is what the field's own
+  comment says ("Output tokens, reasoning included") and what OpenAI's =completion_tokens= and =output_tokens=
+  already are. The usage-metrics spec's token table assumed it ("=candidatesTokenCount= plus thoughts, as
+  =UsageBreakdown= does").
+
+* Resolution
+
+  =UsageBreakdown::from_usage= adds =output_thoughts_tokens= to =output=; no other dialect fills that field
+  (OpenAI's reasoning is =output_reasoning_tokens=, already inside its output). Test:
+  =gemini_thoughts_are_output= in =crates/ah-llm-cost/src/usage.rs=. This also corrects the session viewer's
+  Gemini cost and the spend ledger's Gemini figures from the fix on; past records are not re-priced.

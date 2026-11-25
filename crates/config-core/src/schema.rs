@@ -37,6 +37,11 @@ pub struct SchemaRoot {
     /// and `specs/Configuration.md` §"Organization, People, and Grants as
     /// Configuration". Consumed by `ah-org-context` via `OrgContext::from_config`.
     pub org: Option<ah_config_types::org::OrgConfig>,
+    /// `[capability_policy]` of a workspace or repository file: entries that
+    /// may only make a capability's effect stricter
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ10).
+    #[serde(rename = "capability_policy")]
+    pub capability_policy: Option<ah_config_types::capability_policy::CapabilityPolicyFileConfig>,
 
     /// Hierarchical spend policy (`[spend]`, `[spend.departments.<dept>]`).
     /// See `specs/Spend-Circuit-Breakers.md` §"Declarative Budget Configuration".
@@ -256,6 +261,16 @@ pub struct SchemaRoot {
     #[serde(default, rename = "repository-fetcher")]
     #[schemars(with = "ah_config_types::repository_fetcher::RepositoryFetcherConfig")]
     pub repository_fetcher: Option<ah_config_types::repository_fetcher::RepositoryFetcherConfig>,
+
+    /// `[badges]`: the periodic git merge detector of the daemon
+    /// (`specs/Configuration.md` § "`[badges]` Section", badge M6). Both keys
+    /// are security-critical (`TrustedScopesOnly`), and the daemon reads the
+    /// section only from the system, managed and user files; see
+    /// `ah_config_types::badges`. The section's own schema (not
+    /// `anyOf [section, null]`), so a misspelled key is reported by name.
+    #[serde(default)]
+    #[schemars(with = "ah_config_types::badges::BadgesConfig")]
+    pub badges: Option<ah_config_types::badges::BadgesConfig>,
 
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.

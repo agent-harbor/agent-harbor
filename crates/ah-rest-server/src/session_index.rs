@@ -93,6 +93,10 @@ const CATCH_UP_COUNT_LIMIT: usize = 1_000_000;
 /// append.
 const OPEN_RETRY_AFTER: Duration = Duration::from_secs(60);
 
+/// After the store failed to open for a reason other than a missing key, the
+/// next caller tries again after this long.
+const OPEN_OTHER_RETRY_AFTER: Duration = Duration::from_secs(5);
+
 /// The longest title taken from a message.
 const TITLE_CHARS: usize = 120;
 
@@ -100,7 +104,14 @@ const TITLE_CHARS: usize = 120;
 /// tenants whose backlog is being indexed in the background, and the turn to
 /// rebuild an entry.
 pub struct SessionIndexService {
+    /// The opened store. Held only to read or fill the slot, never across
+    /// the open itself ([`start_background_open`]): the open can run the SDS3
+    /// migration for hours.
     store: tokio::sync::Mutex<Option<IndexStore>>,
+    /// Whether the one background open is running.
+    opening: std::sync::atomic::AtomicBool,
+    /// The last open that failed, kept for [`OPEN_RETRY_AFTER`].
+    open_failure: Mutex<Option<OpenFailure>>,
     open_failed_at: Mutex<Option<Instant>>,
     background: Mutex<HashSet<String>>,
     /// The one rebuild that may run at a time ([`Self::rebuild_turn`]).
@@ -116,6 +127,8 @@ impl Default for SessionIndexService {
     fn default() -> Self {
         Self {
             store: tokio::sync::Mutex::default(),
+            opening: std::sync::atomic::AtomicBool::new(false),
+            open_failure: Mutex::default(),
             open_failed_at: Mutex::default(),
             background: Mutex::default(),
             rebuilds: tokio::sync::Semaphore::new(MAX_CONCURRENT_REBUILDS),
@@ -216,6 +229,12 @@ pub enum SessionIndexError {
     /// No chat history master key (`503 history-unavailable`).
     #[error("{0}")]
     Unavailable(String),
+    /// The store is still opening, which on the first start after an upgrade
+    /// includes the SDS3 migration of the legacy history (`503`). Callers
+    /// defer their indexing: an entry that is missing or stale is indexed by
+    /// the next catch-up once the store is ready.
+    #[error("{0}")]
+    NotReady(String),
     #[error("{0}")]
     Store(#[from] ChatHistoryError),
     #[error("{0}")]
@@ -228,6 +247,7 @@ impl From<SessionIndexError> for crate::error::ServerError {
     fn from(error: SessionIndexError) -> Self {
         match error {
             SessionIndexError::Unavailable(reason) => Self::HistoryUnavailable(reason),
+            SessionIndexError::NotReady(reason) => Self::ServiceUnavailable(reason),
             other => Self::Internal(format!("session index: {other}")),
         }
     }
@@ -239,49 +259,212 @@ type IndexResult<T> = Result<T, SessionIndexError>;
 /// implement (`ah_local_db::history::SessionIndexStore`; SDS3 cutover).
 pub type IndexStore = Arc<dyn SessionIndexStore>;
 
-/// The index store of `state`, opened on first use.
+/// How long a caller waits for an open that is already running before it
+/// answers "not ready". It absorbs the open of a normal start (key
+/// derivation and schema), not a migration: no request waits for that.
+const OPEN_GRACE: Duration = Duration::from_millis(300);
+
+/// An open that failed, as kept for the callers that follow it.
+#[derive(Debug, Clone)]
+struct OpenFailure {
+    at: Instant,
+    /// No master key (`503 history-unavailable`), as against any other error.
+    unavailable: bool,
+    message: String,
+}
+
+/// The index store of `state`.
+///
+/// The store is opened once, by a background task ([`start_background_open`]),
+/// because opening `history.sqlite` can run the SDS3 migration of the legacy
+/// history, which takes hours on a large database. This never waits for that:
+/// it returns the opened store, or [`SessionIndexError::NotReady`] while the
+/// open runs. The slot's lock is never held across the open, so no finalize,
+/// search or catch-up queues behind it.
 ///
 /// # Errors
 ///
-/// [`SessionIndexError::Unavailable`] without a master key.
+/// [`SessionIndexError::Unavailable`] without a master key;
+/// [`SessionIndexError::NotReady`] while the store is opening.
 pub async fn index_store(state: &AppState) -> IndexResult<IndexStore> {
-    let mut slot = state.session_index.store.lock().await;
-    if let Some(store) = slot.as_ref() {
-        return Ok(Arc::clone(store));
+    if let Some(store) = opened_store(state).await {
+        return Ok(store);
     }
     // On PostgreSQL the entries live on the history content store's
     // `conversations` (FSA12, `ah_local_db::history::PgSessionIndex`), which
-    // seals nothing, so no master key is needed there. On a SQLite file they
-    // live in `history.sqlite` (SDS3 cutover step 3).
+    // seals nothing, so no master key is needed there and there is no
+    // migration to wait for. On a SQLite file they live in `history.sqlite`
+    // (SDS3 cutover step 3).
     if state.db.backend() == DatabaseBackend::Postgres {
         let store: IndexStore = Arc::new(ah_local_db::history::PgSessionIndex::new());
-        *slot = Some(Arc::clone(&store));
+        *state.session_index.store.lock().await = Some(Arc::clone(&store));
         return Ok(store);
     }
-    let opened = match EncryptedChatHistoryStore::open_for_session_index(
+    if let Some(failure) = recent_open_failure(state) {
+        return Err(failure.into_error());
+    }
+    start_background_open(state);
+    // A start's open is quick; give it a moment rather than answer "not
+    // ready" to the first request, but never wait for a migration.
+    let deadline = Instant::now() + OPEN_GRACE;
+    while Instant::now() < deadline {
+        if let Some(store) = opened_store(state).await {
+            return Ok(store);
+        }
+        if let Some(failure) = recent_open_failure(state) {
+            return Err(failure.into_error());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Err(SessionIndexError::NotReady(
+        "the session index is still opening (the history migration may be running); try again \
+         shortly"
+            .to_string(),
+    ))
+}
+
+/// [`index_store`], waiting up to `wait` for the store to be ready: for
+/// tests, and for a command that has nothing to do but wait for it.
+///
+/// # Errors
+///
+/// As [`index_store`], when the store is still not ready after `wait`.
+#[doc(hidden)]
+pub async fn index_store_when_ready(state: &AppState, wait: Duration) -> IndexResult<IndexStore> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match index_store(state).await {
+            Err(SessionIndexError::NotReady(_)) if Instant::now() < deadline => {}
+            other => return other,
+        }
+    }
+}
+
+impl OpenFailure {
+    /// A missing key is asked for again after [`OPEN_RETRY_AFTER`] (it asks
+    /// the key store); any other failure soon, since it may be transient.
+    fn retry_after(&self) -> Duration {
+        if self.unavailable {
+            OPEN_RETRY_AFTER
+        } else {
+            OPEN_OTHER_RETRY_AFTER
+        }
+    }
+
+    fn into_error(self) -> SessionIndexError {
+        if self.unavailable {
+            SessionIndexError::Unavailable(self.message)
+        } else {
+            SessionIndexError::Other(anyhow::anyhow!(self.message))
+        }
+    }
+}
+
+/// Whether the store is not open and a request must not open it itself: it is
+/// being opened right now (the first open after an upgrade, which can include
+/// the SDS3 migration), or its open failed moments ago and is backing off. A
+/// request that opened `history.sqlite` itself in the second case would re-run
+/// a failing multi-hour migration inside the request. Unlike [`index_store`]
+/// this starts nothing and asks nothing of the key store.
+pub(crate) async fn is_opening(state: &AppState) -> bool {
+    (state.session_index.opening.load(std::sync::atomic::Ordering::SeqCst)
+        || recent_open_failure(state).is_some())
+        && opened_store(state).await.is_none()
+}
+
+async fn opened_store(state: &AppState) -> Option<IndexStore> {
+    state.session_index.store.lock().await.as_ref().map(Arc::clone)
+}
+
+fn recent_open_failure(state: &AppState) -> Option<OpenFailure> {
+    state
+        .session_index
+        .open_failure
+        .lock()
+        .ok()
+        .and_then(|failure| failure.clone())
+        .filter(|failure| failure.at.elapsed() < failure.retry_after())
+}
+
+/// Open the index store in a background task, once. Idempotent: a second call
+/// while the open runs does nothing, and after a failure it tries again only
+/// when [`OPEN_RETRY_AFTER`] has passed (callers go through [`index_store`]).
+///
+/// The server calls this at startup, so the migration of the legacy history
+/// starts when the server does and no request has to be the one that pays
+/// for it.
+pub fn start_background_open(state: &AppState) {
+    // PostgreSQL has no history file to open or migrate; `index_store` makes
+    // its index on first use.
+    if state.db.backend() == DatabaseBackend::Postgres {
+        return;
+    }
+    if state.session_index.opening.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        // Clear the flag however the task ends, a panic included: otherwise
+        // every later caller would be told "not ready" for the life of the
+        // process.
+        let _opening = OpeningGuard(Arc::clone(&state.session_index));
+        let started = Instant::now();
+        match open_index_store(&state).await {
+            Ok(store) => {
+                *state.session_index.store.lock().await = Some(store);
+                if let Ok(mut failure) = state.session_index.open_failure.lock() {
+                    *failure = None;
+                }
+                info!(
+                    elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "session index: store ready"
+                );
+            }
+            Err(error) => {
+                let (unavailable, message) = match &error {
+                    ChatHistoryError::KeyUnavailable(reason) => (true, reason.clone()),
+                    other => (false, other.to_string()),
+                };
+                if unavailable {
+                    if let Ok(mut failed) = state.session_index.open_failed_at.lock() {
+                        *failed = Some(Instant::now());
+                    }
+                } else {
+                    warn!(error = %message, "session index: the store failed to open");
+                }
+                if let Ok(mut failure) = state.session_index.open_failure.lock() {
+                    *failure = Some(OpenFailure {
+                        at: Instant::now(),
+                        unavailable,
+                        message,
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// Clears [`SessionIndexService::opening`] when the open task ends.
+struct OpeningGuard(Arc<SessionIndexService>);
+
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        self.0.opening.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Open the store (and, on the first open after an upgrade, migrate the
+/// legacy history into `history.sqlite`).
+async fn open_index_store(state: &AppState) -> Result<IndexStore, ChatHistoryError> {
+    let store = EncryptedChatHistoryStore::open_for_session_index(
         state.db.pool().clone(),
         state.chat_history_keys.clone(),
     )
-    .await
-    {
-        Ok(store) => ah_local_db::history::open_history_backend(store)
-            .await
-            .map(ah_local_db::history::HistoryBackend::into_index),
-        Err(error) => Err(error),
-    };
-    match opened {
-        Ok(store) => {
-            *slot = Some(Arc::clone(&store));
-            Ok(store)
-        }
-        Err(ChatHistoryError::KeyUnavailable(reason)) => {
-            if let Ok(mut failed) = state.session_index.open_failed_at.lock() {
-                *failed = Some(Instant::now());
-            }
-            Err(SessionIndexError::Unavailable(reason))
-        }
-        Err(other) => Err(other.into()),
-    }
+    .await?;
+    // On a SQLite file the entries live in `history.sqlite` (SDS3 cutover
+    // step 3); on PostgreSQL in its `chat_sessions`, as before.
+    let backend = ah_local_db::history::open_history_backend(store).await?;
+    Ok(backend.into_index())
 }
 
 /// The store for eager indexing, or `None` when eager indexing is off or the
@@ -302,6 +485,12 @@ async fn eager_store(state: &AppState) -> Option<IndexStore> {
     }
     match index_store(state).await {
         Ok(store) => Some(store),
+        // Deferred, not lost: a session whose entry is missing or stale is
+        // indexed by the next catch-up once the store is ready.
+        Err(SessionIndexError::NotReady(_)) => {
+            debug!("session index: not ready; the upload is indexed by a later catch-up");
+            None
+        }
         Err(error) => {
             warn!(error = %error, "session index: not indexing uploads");
             None
@@ -1091,12 +1280,16 @@ fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) 
                     break;
                 }
                 for item in pending {
-                    let result = index_session_full(
-                        &state,
-                        &store,
-                        &org_id,
-                        &item.session_id,
-                        item.has_session_row,
+                    // HHP-M1: each session indexed is timed as `session_index`.
+                    let result = ah_hub_metrics::time_job(
+                        ah_hub_metrics::Job::SessionIndex,
+                        index_session_full(
+                            &state,
+                            &store,
+                            &org_id,
+                            &item.session_id,
+                            item.has_session_row,
+                        ),
                     )
                     .await;
                     match result {
@@ -1177,6 +1370,19 @@ pub(crate) async fn delete_entry(
 ) -> Result<(), ChatHistoryError> {
     match index_store(state).await {
         Ok(store) => store.delete_session_index(conn, org_id, session_id).await,
+        // The store is still opening (the migration runs): the entry is in
+        // `history.sqlite`, which this cannot reach yet. Remove what the
+        // legacy table holds, if it still exists, and go on: a reimport must
+        // not fail for as long as a migration runs, and the entry left behind
+        // is older than the new recording, so the next catch-up rebuilds it.
+        Err(SessionIndexError::NotReady(_)) => {
+            if let Err(error) =
+                EncryptedChatHistoryStore::delete_session_index(conn, org_id, session_id).await
+            {
+                debug!(error = %error, "session index: no legacy entry to remove while opening");
+            }
+            Ok(())
+        }
         Err(_) => EncryptedChatHistoryStore::delete_session_index(conn, org_id, session_id).await,
     }
 }
@@ -1286,6 +1492,40 @@ mod tests {
                 ))
             }
         });
+    }
+
+    /// After a failed background open the store is still not open, and a
+    /// chat-history request must not open `history.sqlite` itself: that would
+    /// re-run a failing SDS3 migration inside the request. The gate stays
+    /// closed while the failure is recent and opens again once it ages out.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn a_recent_failed_open_keeps_requests_from_opening_the_store() {
+        let config = crate::ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.chat_history_keys = Arc::new(FixedKey);
+        assert!(!is_opening(&state).await, "nothing is opening yet");
+        *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
+            at: Instant::now(),
+            unavailable: false,
+            message: "disk full".to_string(),
+        });
+        assert!(is_opening(&state).await, "a fresh failure closes the gate");
+        *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
+            at: Instant::now() - OPEN_OTHER_RETRY_AFTER - Duration::from_secs(1),
+            unavailable: false,
+            message: "disk full".to_string(),
+        });
+        assert!(
+            !is_opening(&state).await,
+            "an aged failure lets the next open retry"
+        );
     }
 
     #[test]
