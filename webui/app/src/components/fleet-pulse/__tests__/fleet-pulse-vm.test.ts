@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Feed, BalanceSnapshot } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
 import type { ActivitySink, FleetPulseServices } from '../fleet-pulse-services';
-import { createFleetPulseVM, type FleetPulseVM } from '../fleet-pulse-vm';
+import { createFleetPulseVM, parseFleetPath, type FleetPulseVM } from '../fleet-pulse-vm';
 import {
   STAND_IN_NOW,
   createStandInFleetPulseServices,
@@ -243,5 +243,19 @@ describe('the dialog', () => {
     if (r.state === 'ready') vm.runRemedy(r.value[0]!);
     expect(navigate).toHaveBeenCalledWith('/portal/account-limits');
     expect(vm.isOpen()).toBe(false);
+  });
+});
+
+describe('deep links into the tree', () => {
+  it('reads agent-harbor://fleet/<path>', () => {
+    expect(parseFleetPath('agent-harbor://fleet/commits/repo:agent-harbor')).toEqual([
+      'commits',
+      'repo:agent-harbor',
+    ]);
+    expect(parseFleetPath('agent-harbor://fleet/capacity/factor%3Acompute')).toEqual([
+      'capacity',
+      'factor:compute',
+    ]);
+    expect(parseFleetPath('agent-harbor://fleet')).toEqual([]);
   });
 });

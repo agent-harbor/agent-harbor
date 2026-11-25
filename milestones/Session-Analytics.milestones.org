@@ -196,6 +196,21 @@
       status: passing
       file: crates/ah-tui/tests/session_viewer_indicators_tests.rs
 
+*** Outstanding Tasks
+    - [ ] *Gap found 2026-11-25 (operator report).* This milestone landed the
+      indicator and never connected it to the metric: no production code called
+      =SessionViewerModel::set_halts_prevented= or
+      =AgentSessionViewModel::set_halts_prevented=, so the row read =0 halts
+      prevented= in every live session, every replay and the Agent Activity
+      view, while =PreventedHaltsDerivation= was registered by =GET
+      /api/v1/analytics= alone. The verification entries above hand the count to
+      the view model inside the test, which is why a green milestone hid it.
+      Recorded as [[file:../issues/2026-11-25-nothing-publishes-the-prevented-halts-count-so-the-tui-shows-zero-and-the-webui-counts-its-own.org][the prevented-halts count is never published]].
+      Fixed against =specs/Prevented-Halts-Metric.md= PHM-AREQ1 (operator,
+      2026-11-25): the count is computed once, by the derivation, in the daemon
+      or the session's host process, published live over the channel each
+      surface already consumes, and the views only display it.
+
 ** M4: WebUI Task Details Indicators & Changes Reclamation
    :PROPERTIES:
    :status: completed
@@ -235,6 +250,16 @@
       description: The Snapshot Browser deletes selected recorded changes, rejects pinned ones, and updates the storage bar and chip
       status: pending
       note: Spec written and registered (=webui/e2e-tests/tests/session-analytics-m4-snapshot-reclaim.spec.ts=, added to the =browser-tests= project). Same environment block as above (mock REST control server not running in this sandbox).
+
+*** Outstanding Tasks
+    - [ ] *Gap found 2026-11-25 (operator report), the WebUI half of M3's
+      entry.* The chip's =countPreventedHaltEvents= is a second implementation
+      of the counting rule, in TypeScript, applied to =initialActivityEvents=
+      only — so it can drift from =PreventedHaltsDerivation= and misses every
+      qualifying event that arrives after the page's first load. PHM-AREQ1
+      (operator, 2026-11-25) removes it rather than keeping two rules: the chip
+      displays the count the daemon publishes, live. Same issue file as M3's
+      entry.
 
 ** M5: Analytics Screen (TUI + WebUI)
    :PROPERTIES:

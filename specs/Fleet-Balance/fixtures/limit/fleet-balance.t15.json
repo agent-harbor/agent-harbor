@@ -54,6 +54,10 @@
       "resets_at": "2026-11-25T07:00:00.000Z"
     }
   ],
+  "inference": {
+    "acquisition": "open",
+    "reason": null
+  },
   "operator": {
     "verdict": "overwhelmed",
     "basis": "measured",
@@ -62,7 +66,8 @@
     "present_latency_p50_seconds": 659,
     "target_response_seconds": 900,
     "oldest_wait_seconds": 2266,
-    "capped": false
+    "capped": false,
+    "near_limit": "near-practical-limit"
   },
   "fleet": {
     "machines": {

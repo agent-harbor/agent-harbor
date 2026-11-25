@@ -19,19 +19,19 @@ import {
   type MilestoneReview,
   type NeedsYouItem,
   type ReviewRecord,
-} from '../components/changes-sidebar/changes-api';
+} from '../components/changes-sidebar/changes-api.js';
 import {
   CATALOG_DIR,
   MILESTONES_PATH,
   OVERVIEW_PATH,
   whiteboardChangedFiles,
   whiteboardHeads,
-} from './whiteboard-session';
+} from './whiteboard-session.js';
 import {
   createStandInUiActions,
   type StandInUiActions,
   type StandInUiActionsOptions,
-} from './ui-actions';
+} from './ui-actions.js';
 
 const DAY = 24 * 3600 * 1000;
 

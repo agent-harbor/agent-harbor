@@ -49,7 +49,15 @@ export type FleetGap =
   /** The operator's attention store on their own daemon (G8). */
   | 'attention'
   /** `GET /api/v1/operator/policies/codified`: policies codified from interviews (G9). */
-  | 'policies';
+  | 'policies'
+  /** `GET /api/v1/metrics/tokens/by-model`: tokens and API-rate equivalent per model (G10). */
+  | 'by-model'
+  /** `GET /api/v1/sessions/breakdown`: working and waiting sessions per project and agent (G11). */
+  | 'sessions-breakdown'
+  /** `GET /api/v1/inbox/response-times/histogram`: the answer-time distribution (G12). */
+  | 'response-histogram'
+  /** `GET /api/v1/operator/git-activity`: commits and changed lines per repository and language (G13). */
+  | 'git-activity';
 
 /** One read of the summary's data. */
 export type Feed<T> =
@@ -142,6 +150,54 @@ export interface PoliciesCodified {
   by_destination: { behavior_file: number; spec: number; knowledge_base: number };
 }
 
+/** G10, `GET /api/v1/metrics/tokens/by-model?from=&to=`: each model's tokens over the window and now. */
+export interface ModelUsage {
+  model: string;
+  provider: string;
+  /** How its tokens were paid for: a subscription's quota, or API billing. */
+  billing: 'subscription' | 'api';
+  tokens_per_sec_now: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  /** What the window's tokens would have cost at the provider's API prices (USD); `null` unknown. */
+  api_rate_equivalent_usd: number | null;
+}
+
+/** G10's whole body: the models, and what the subscriptions cost over the window. */
+export interface TokensByModel {
+  models: ModelUsage[];
+  /**
+   * The subscriptions' cost over the window (USD): each subscription's price
+   * per billing period, prorated to the window's days (`price × days /
+   * period days`), from the recorded cost inputs (Fleet-Economics.md, cost
+   * lineage `realUsd`); `null` when no price is recorded.
+   */
+  subscription_cost_usd: number | null;
+}
+
+/** G11, `GET /api/v1/sessions/breakdown?group_by=project,agent`: sessions now, per project and agent. */
+export interface SessionsBreakdown {
+  groups: Array<{ project: string; agent: string; working: number; waiting: number }>;
+}
+
+/** G12, `GET /api/v1/inbox/response-times/histogram?window=`: answer times in the metric's buckets. */
+export interface ResponseHistogram {
+  window_seconds: number;
+  /** Upper bounds in seconds (the `ah_operator_response_seconds` buckets) and the answers at most that long, not cumulative. */
+  buckets: Array<{ le: number | null; count: number }>;
+}
+
+/** G13, `GET /api/v1/operator/git-activity?from=&to=`: commits and changed lines per repository and language. */
+export interface GitActivity {
+  repositories: Array<{
+    repository: string;
+    commits: number;
+    by_language: Array<{ language: string; added: number; edited: number; removed: number }>;
+  }>;
+}
+
 /** Compact duration for the strip: 45s, 4m, 1h12, 3d. */
 export function fmtDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '–';
@@ -160,8 +216,28 @@ export function fmtDuration(seconds: number): string {
 export type Factor = 'inference' | 'compute' | 'backlog' | 'operator';
 export const FACTORS: readonly Factor[] = ['operator', 'inference', 'compute', 'backlog'];
 
+/**
+ * How far the fleet is from its end state (Remedies.md § Near the practical
+ * limit, amended 2026-11-25 by FBAL-AREQ16): `normal`, `remedies-left` (the
+ * operator binds at a full load and high autonomy, but reasonable remedies
+ * remain) or `near-practical-limit` (nothing reasonable is left).
+ */
+export type NearLimitState = 'normal' | 'remedies-left' | 'near-practical-limit';
+
+/** Why the workspace buys no more inference (Inference-Remedies.md § Acquisition open or capped). */
+export type AcquisitionCapReason = 'policy' | 'authority' | 'supply' | 'rule';
+
+/** The snapshot's `inference` block: whether more inference can be bought. */
+export interface InferenceAcquisition {
+  acquisition: 'open' | 'capped';
+  /** Set while capped. */
+  reason: AcquisitionCapReason | null;
+}
+
 /** The operator block of the snapshot (Balance-Model.md § Snapshot additions). */
 export interface OperatorBlock {
+  /** The state of the near-practical-limit check; absent from a server that does not compute it yet. */
+  near_limit?: NearLimitState;
   verdict: string;
   basis: string;
   attention_per_session_minutes: number | null;
@@ -233,6 +309,8 @@ export interface BalanceSnapshot {
   perishable: PerishableEntry[];
   /** The operator capacity's block (absent from a server before 2026-11-24). */
   operator?: OperatorBlock;
+  /** Whether more inference can be bought (absent from a server before 2026-11-25: read as open). */
+  inference?: InferenceAcquisition;
   fleet: {
     machines: {
       room: number;
@@ -404,12 +482,17 @@ export const BOTTLENECK_PHRASE: Record<Factor, string> = {
  * it." Balanced: "There is no bottleneck: …". Nothing can run, unknown: said
  * so.
  */
-export function bottleneckSentence(pool: BalancePool): string {
-  const names = (state: string) =>
-    state
-      .split('+')
-      .map(f => BOTTLENECK_PHRASE[f as Factor] ?? f)
-      .join(' and ');
+export function bottleneckSentence(
+  pool: BalancePool,
+  options: { inferenceCapped?: boolean } = {},
+): string {
+  // While the workspace caps acquisition, inference is named as its choice
+  // (Inference-Remedies.md § Acquisition open or capped).
+  const phrase = (f: string) =>
+    f === 'inference' && options.inferenceCapped
+      ? "inference, at the workspace's limit"
+      : (BOTTLENECK_PHRASE[f as Factor] ?? f);
+  const names = (state: string) => state.split('+').map(phrase).join(' and ');
   if (pool.state === 'unknown') {
     const headline = balanceHeadline(pool);
     const reason = headline.replace(/^Balance unknown:?\s*/, '');
@@ -493,6 +576,13 @@ export const GAP_NEEDS: Record<FleetGap, string> = {
     'Needs the attention store on your own daemon (active time by surface, input volume, reading estimate; G8).',
   'response-times':
     'The server does not record when requests are answered yet (GET /api/v1/inbox/response-times).',
+  'by-model':
+    'Needs the server to count tokens per model (GET /api/v1/metrics/tokens/by-model, G10).',
+  'sessions-breakdown':
+    'Needs the server to group sessions by project and agent (GET /api/v1/sessions/breakdown, G11).',
+  'response-histogram':
+    'Needs the server to keep the answer times as a distribution (GET /api/v1/inbox/response-times/histogram, G12).',
+  'git-activity': 'Needs the git activity collector (GET /api/v1/operator/git-activity, G13).',
   policies:
     'Needs the server to count the policies codified from operator interviews (GET /api/v1/operator/policies/codified, G9).',
 };

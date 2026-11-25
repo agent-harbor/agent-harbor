@@ -21,8 +21,12 @@
 //!    Windows installer (MSI1 (b), Zahary Karadjov, 2026-11-25): no NSIS
 //!    target, include script or recipe exists.
 //!
-//! 3. **customSign.cjs** exists for production Azure Artifact Signing,
-//!    and is NOT hard-wired into electron-builder.yml (W3 deliverable).
+//! 3. **customSign.cjs** is wired into electron-builder.yml as
+//!    `win.signtoolOptions.sign`, so every binary is signed inside the build,
+//!    before it is packed, and delegates to `scripts/sign-windows-local.sh`
+//!    (Azure Artifact Signing, or the development certificate); decision
+//!    MSI4 (a), Zahary Karadjov, 2026-11-25. The full contract is in
+//!    tests/windows_signing_contract_test.py.
 //!
 //! 4. **publish:** block in electron-builder.yml configures
 //!    auto-update (W3 deliverable).
@@ -280,32 +284,32 @@ fn provision_script_has_windows_package_voice_profile() {
 }
 
 #[test]
-fn electron_builder_yml_documents_production_sign_hook() {
+fn electron_builder_yml_wires_the_sign_hook() {
     let yml = workspace_root().join("electron-app").join("electron-builder.yml");
     let content = read(&yml);
+    let win = win_block(&content);
 
-    // The production Azure Artifact Signing hook MUST NOT be hard-wired into
-    // `win.signtoolOptions.sign`: doing so makes electron-builder use ONLY
-    // that hook and bypass the native WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD
-    // path, silently leaving local dev builds unsigned (the hook no-ops
-    // without Azure credentials). The hook is applied in CI via a CLI
-    // override instead. Verify the yml does NOT bake in the hook but DOES
-    // document the override so the contract stays discoverable.
-    assert!(
-        !content.contains("signtoolOptions:"),
-        "electron-builder.yml hard-wires win.signtoolOptions — this disables \
-         local WIN_CSC_LINK signing. The Azure hook must be applied via the \
-         CI-only `--config.win.signtoolOptions.sign=...` override instead."
-    );
-    assert!(
-        content.contains("build-resources/customSign.cjs"),
-        "electron-builder.yml does not document the production sign hook \
-         (`build-resources/customSign.cjs`) for the CI override (W3 deliverable)"
-    );
+    // Signing happens inside electron-builder (MSI4 (a)): the hook is wired
+    // in the yml, not added by a CI-only override, and the hook signs with
+    // the development certificate too, so local builds stay signed.
+    for needle in [
+        "signtoolOptions:\n",
+        "sign: ./build-resources/customSign.cjs\n",
+        "signingHashAlgorithms:\n      - sha256\n",
+        "publisherName: Schelling Point Labs Inc\n",
+        "signExts:\n    - .dll\n",
+    ] {
+        assert!(
+            win.contains(needle),
+            "electron-builder.yml win: block lacks `{}`: the signing hook must be wired in \
+             (specs/Packaging.md \"Code Signing\")",
+            needle.trim_end()
+        );
+    }
 }
 
 #[test]
-fn custom_sign_hook_exists_and_uses_azure_signing() {
+fn custom_sign_hook_exists_and_delegates_to_the_signer() {
     // The hook is `.cjs`, not `.js`: electron-app/package.json is
     // `type: module`, so a `.js` file would be parsed as ESM and the
     // CommonJS `require(...)` calls in the hook would fail to load.
@@ -315,25 +319,28 @@ fn custom_sign_hook_exists_and_uses_azure_signing() {
         .join("customSign.cjs");
     assert!(
         p.is_file(),
-        "production sign hook missing at electron-app/build-resources/customSign.cjs"
+        "sign hook missing at electron-app/build-resources/customSign.cjs"
     );
     let content = read(&p);
+    assert!(
+        content.contains("sign-windows-local.sh") && content.contains("--sign-file"),
+        "customSign.cjs must sign through scripts/sign-windows-local.sh --sign-file"
+    );
 
-    // Sanity-check the hook actually targets Azure Artifact Signing.
-    // (W3 deliverable: production signing via Azure Key Vault.)
-    assert!(
-        content.contains("AZURE_CODE_SIGNING_ENDPOINT"),
-        "customSign.cjs does not reference AZURE_CODE_SIGNING_ENDPOINT — \
-         it must wire Azure Artifact Signing for production builds"
-    );
-    assert!(
-        content.contains("signtool.exe"),
-        "customSign.cjs does not invoke signtool.exe"
-    );
-    assert!(
-        content.contains("Azure.CodeSigning.Dlib.dll"),
-        "customSign.cjs does not reference the Azure.CodeSigning.Dlib.dll"
-    );
+    // The signer itself targets Azure Artifact Signing in production.
+    let signer = read(&workspace_root().join("scripts").join("sign-windows-local.sh"));
+    for needle in [
+        "AZURE_CODE_SIGNING_ENDPOINT",
+        "signtool.exe",
+        "Azure.CodeSigning.Dlib.dll",
+        "WIN_CSC_LINK",
+    ] {
+        assert!(
+            signer.contains(needle),
+            "scripts/sign-windows-local.sh does not reference {}",
+            needle
+        );
+    }
 
     // A `.js` file in this `type: module` package would break the hook —
     // guard against a regression that reintroduces the wrong extension.

@@ -1,0 +1,257 @@
+{
+  "items": [
+    {
+      "id": "inbox-sim-0013",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0013",
+        "title": "Profile the slow dashboard query",
+        "host": "build-03",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 1,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:47:14Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0045",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0045",
+        "title": "Profile the slow dashboard query",
+        "host": "rent-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 2,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T11:00:33Z"
+    },
+    {
+      "id": "inbox-sim-0041",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0041",
+        "title": "Add retry to the uploader",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 3,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:13:53Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0043",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0043",
+        "title": "Port the parser to the new API",
+        "host": "mac-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 4,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:15:49Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0048",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0048",
+        "title": "Fix the flaky sync test",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 5,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T11:19:28Z"
+    },
+    {
+      "id": "inbox-sim-0035",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0035",
+        "title": "Port the parser to the new API",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 6,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:21:10Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0006",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0006",
+        "title": "Tidy the release notes",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 7,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T11:22:19Z"
+    },
+    {
+      "id": "inbox-sim-0034",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0034",
+        "title": "Review the cache eviction plan",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 8,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:22:30Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0038",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0038",
+        "title": "Tidy the release notes",
+        "host": "build-03",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 9,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:24:01Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0014",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0014",
+        "title": "Tidy the release notes",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 10,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:25:51Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0032",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0032",
+        "title": "Fix the flaky sync test",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 11,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:28:09Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0026",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0026",
+        "title": "Review the cache eviction plan",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 12,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:28:27Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0031",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0031",
+        "title": "Split the settings page",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 13,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:28:38Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0049",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0049",
+        "title": "Add retry to the uploader",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 14,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:28:49Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0028",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0028",
+        "title": "Write the migration for accounts",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 15,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:29:40Z",
+      "question": "Which of the two approaches should I take?"
+    }
+  ],
+  "generatedAt": "2026-11-24T11:30:00Z"
+}

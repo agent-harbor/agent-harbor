@@ -519,6 +519,7 @@ ah-history-adapters = { workspace = true }
 # The runtime builder (named threads, bounded blocking pool; HHP-M1).
 ah-hub-metrics = { workspace = true }
 ah-identity-provider = { workspace = true, features = ["spiffe", "vault"] }
+ah-intents = { workspace = true }
 ah-ipc = { workspace = true }
 # SDS21: `ah health` reports the Tier-1 key-custody protection level and the
 # budget it tightens to (`health::key_custody`).

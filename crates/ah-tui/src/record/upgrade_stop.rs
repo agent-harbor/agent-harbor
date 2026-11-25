@@ -709,6 +709,8 @@ pub(super) fn spawn_successor(
             log: &log,
             working_dir: &working_dir,
             env_file: &env_file,
+            environment: ah_server::spawn::UnitEnvironment::Inherited(&[]),
+            properties: &[],
         })?;
         // A main process that is gone already, or is not in the unit, is not a
         // runner this one can wait for: the unit is stopped, so no runner is

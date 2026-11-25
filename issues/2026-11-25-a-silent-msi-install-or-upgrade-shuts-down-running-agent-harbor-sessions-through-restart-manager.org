@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in-progress (the fix is approved and specified, not implemented: Packaging.md § "Windows Updates" and § "Package Script Rules", approved by Zahary Karadjov 2026-11-25 as UPD2 (b) and UPD3; implemented by BPP-M2u row (e))
   :recorded: 2026-11-25
   :observed_in: code reading on origin/agents 6d31d3b9cae (electron-app/electron-builder.yml =msi:=, electron-app/build-resources/msiWinFsp.cjs) and electron-builder 26.18.1's =templates/msi/template.xml= and =out/targets/MsiTarget.js= (the version =electron-app/package.json= pins); nothing was built or run on Windows
   :area: =electron-app/build-resources/msiWinFsp.cjs= (the =msiProjectCreated= hook), =electron-app/electron-builder.yml= (=msi:=), =install/install.ps1= step 7
@@ -90,6 +90,22 @@
 
   Not fixed here: the fix is that design's deliverable, and the spec text
   it amends needs the operator's approval first.
+
+* Decision (2026-11-25)
+
+  The operator approved the design (Zahary Karadjov, 2026-11-25,
+  =bpp-answers-2026-11-25.md= Part 8): UPD2 (b), =MSIRESTARTMANAGERCONTROL=Disable=
+  plus =AhRefuseWhileRunning= on install, upgrade and repair, *not* on
+  uninstall; UPD3, the spec text. It is now specified in
+  [[file:../specs/Packaging.md][Packaging.md]] § "Windows Updates" (the package refuses installs,
+  upgrades and repairs on every route; a final uninstall proceeds, kills
+  nothing and warns), and § "Package Script Rules" was amended so that
+  disabling Restart Manager is allowed for this purpose, with the refusal as
+  the protection. The stance and cleanup rows say the same. Implementation
+  and its tests are BPP-M2u row (e) and =windows_update_contracts= /
+  =windows_msi_update_e2e= in
+  [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][the BPP plan]].
+  This issue closes (is deleted) when row (e) lands.
 
 * Related
 
