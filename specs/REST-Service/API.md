@@ -303,8 +303,8 @@ run is made on reference-class hardware before a change to a hot path lands.
 
 A scaled-down run (factor 0.05) is part of CI, gated against the stored
 baseline of the CI host. A path regresses when its p99 rises more than 25 %
-over the baseline's, or when it leaves more requests incomplete than the
-baseline did. Incomplete requests are a property of today's hub (the
+over the baseline's, or when the requests it leaves incomplete per run rise by
+more than max(1, 10 %) over the baseline's (both counts jitter between runs). Incomplete requests are a property of today's hub (the
 pathology this work tracks), so a first baseline is stored with them. A run in
 which a path's error rate is over 1 % is never stored: that is a broken harness
 or setup. An improvement (fewer incomplete requests, a lower p99) never fails
@@ -8365,10 +8365,12 @@ SHA-256 of a token; its value appears once, in the issue response.
   again; its revoked tokens stay revoked.
 - `POST /api/v1/llm-proxy/service-tokens` (owner/operator) → `201`
   `IssuedLlmProxyToken`. Body `{ "name": "...", "expires_in_seconds"?: ...,
-"scopes"?: ["account-limits:write", "llm-usage:write"] }` (no expiry and no scope by default;
+"scopes"?: ["account-limits:write", "account-limits:read", "llm-usage:write"] }` (no expiry and no scope by default;
   an unknown scope is `400`). `account-limits:write` lets the proxy post its
   limit observations to `POST /api/v1/account-limits/observations:batch`
-  (Account Limits Dashboard AL15; used from AL17). `llm-usage:write` lets it post the
+  (Account Limits Dashboard AL15; used from AL17). `account-limits:read` lets it read
+  `GET /api/v1/account-limits/{account_id}/history` and no other route (the unspent-limits-loss
+  exporter, Loss Metrics LSM2b). `llm-usage:write` lets it post the
   usage records of the requests it serves to `POST /api/v1/llm-proxy/usage`
   (LRC-AREQ1), and poll for and answer the context-breakdown asks of the
   sessions it serves (LRC-AREQ4, below). Token listings carry the

@@ -2323,13 +2323,19 @@ falls back cannot redeliver what the endpoint handed out. A batch is marked
 delivered when the endpoint answers; a hook that dies before printing it loses it
 rather than delivering it twice.
 
-**Which route the hook takes.** It prefers a bound endpoint. It falls back to the
-database **only** when the endpoint is unreachable, meaning the connect failed and
+**Which route the hook takes.** It prefers a bound endpoint. It falls back
+**only** when the endpoint is unreachable, meaning the connect failed and
 nothing was drained. A refusal, a failed exchange, or no answer within 10
 seconds delivers nothing in that run and is logged, so a tool call is never
 stalled on a wedged endpoint and an endpoint fault is never masked by a second
-route. Every outcome still answers the agent with its output format and exit
-status 0.
+route. Outside an agent's sandbox the fallback is the database. Inside one
+(`AH_AGENT_SANDBOX=1`) the hook never opens the database, which may be
+encrypted under a key a sandbox never holds: its fallback is the daemon's
+session-queue route, `POST /api/v1/session-queue/native-hook` on the daemon's
+session listener with the session's capability token, and with no route it
+delivers nothing (Encrypted-Chat-History-Database.md § "Who loads the daemon
+key", item 9). Every outcome still answers the agent with its output format and
+exit status 0.
 
 **In both postures.** `ah agent start`'s own sandbox uses the dynamic posture,
 where the agent could write the database. The endpoint is used there too: one
@@ -2436,8 +2442,12 @@ write transaction) and withdrawal on the trusted side:
 - `ah sandbox --session-id` hosts one beside the hook's and the note's, and the
   nested `ah agent start` sets it on the agent the same way;
 - the monitor uses it only when it is the session's own and the endpoint is
-  scoped to exactly that session, and falls back to the database only when the
-  endpoint is unreachable.
+  scoped to exactly that session, and falls back only when the endpoint is
+  unreachable: to the database outside an agent's sandbox, and inside one to
+  the daemon's session-queue route (`POST /api/v1/session-queue/monitor`, the
+  same requests and answers, scoped by the session's capability token), never
+  to the database (Encrypted-Chat-History-Database.md § "Who loads the daemon
+  key", item 9).
 
 A session whose monitor would have neither that endpoint nor the database write
 gets **no note**: `ah agent start` withholds the spec, with a `warn`, when no

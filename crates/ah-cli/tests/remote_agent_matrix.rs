@@ -3004,12 +3004,16 @@ fn command_signature(bytes: &[u8]) -> String {
 }
 
 /// Whether Claude's recorded Bash result proves that the forwarded remote
-/// command-exec listener disappeared before the command could connect.
+/// command-exec listener was gone when the command connected.
 ///
-/// This exact transport failure has occurred under full-workspace process
-/// pressure after the real agent and scripted inference exchange both
-/// completed successfully. It is safe to retry the whole isolated cell once;
-/// all other missing-marker and agent failures remain strict failures.
+/// The listener lives in the session's SSH ControlMaster, and the failure was
+/// the master exiting after its `ControlPersist` while the session sat idle
+/// under load. The session hold (one connection, so one channel, open for the
+/// session's life) and `RemoteSession::open` raising `ControlPersist` to the
+/// daemon's idle timeout both keep the master up now
+/// (`specs/SSH-Remote-Sessions.md` §7 "Forward lifetime"), so the cell no
+/// longer retries this: it fails at once with this evidence instead of
+/// polling for a marker that cannot land.
 fn claude_remote_command_exec_refused(agent: AgentType, bytes: &[u8]) -> bool {
     if agent != AgentType::ClaudeCode {
         return false;
@@ -3314,31 +3318,22 @@ fn agent_specific_ca_variables_come_from_production_not_the_test() {
 }
 
 const EXTERNAL_AGENT_CELL_MAX_ATTEMPTS: usize = 2;
-// Claude and Goose have both independently exhibited two full-suite transients:
-// their ACP client can exhaust the test watchdog before a turn begins, and a
-// later fresh turn can lose the forwarded command-exec listener. A third
-// isolated attempt lets each exact failure consume one retry without relaxing
-// any marker evidence.
+// Goose has exhibited two full-suite transients: its ACP client can exhaust
+// the test watchdog before a turn begins, and a later fresh turn can lose the
+// forwarded command-exec listener. A third isolated attempt lets each exact
+// failure consume one retry without relaxing any marker evidence. Claude had
+// the same two; its refused listener no longer occurs (see
+// `claude_remote_command_exec_refused`), which leaves it the watchdog retry
+// and the default budget.
 const SATURATED_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS: usize = 3;
 
 fn external_agent_cell_max_attempts(agent: AgentType) -> usize {
-    if matches!(agent, AgentType::ClaudeCode | AgentType::Goose) {
+    if agent == AgentType::Goose {
         SATURATED_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
     } else {
         EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
     }
 }
-
-#[derive(Debug)]
-struct ClaudeRemoteCommandExecRefused;
-
-impl std::fmt::Display for ClaudeRemoteCommandExecRefused {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Claude's forwarded remote command-exec socket refused the command")
-    }
-}
-
-impl std::error::Error for ClaudeRemoteCommandExecRefused {}
 
 #[derive(Debug)]
 struct GooseRemoteCommandExecRefused;
@@ -3369,10 +3364,7 @@ impl std::fmt::Display for AcpClientWatchdogExpired {
 impl std::error::Error for AcpClientWatchdogExpired {}
 
 fn retryable_external_agent_evidence_error(agent: AgentType, error: &anyhow::Error) -> bool {
-    (agent == AgentType::ClaudeCode
-        && error.downcast_ref::<ClaudeRemoteCommandExecRefused>().is_some())
-        || (agent == AgentType::Goose
-            && error.downcast_ref::<GooseRemoteCommandExecRefused>().is_some())
+    (agent == AgentType::Goose && error.downcast_ref::<GooseRemoteCommandExecRefused>().is_some())
         || (matches!(agent, AgentType::ClaudeCode | AgentType::Goose)
             && error
                 .downcast_ref::<AcpClientWatchdogExpired>()
@@ -3392,16 +3384,6 @@ fn retryable_native_sigsegv(
 #[test]
 #[serial_test::parallel(env)]
 fn external_agent_retries_are_narrowly_scoped() {
-    let refused_socket = anyhow::Error::new(ClaudeRemoteCommandExecRefused);
-    assert!(retryable_external_agent_evidence_error(
-        AgentType::ClaudeCode,
-        &refused_socket
-    ));
-    assert!(!retryable_external_agent_evidence_error(
-        AgentType::Grok,
-        &refused_socket
-    ));
-
     let goose_refused_socket = anyhow::Error::new(GooseRemoteCommandExecRefused);
     assert!(retryable_external_agent_evidence_error(
         AgentType::Goose,
@@ -3410,6 +3392,11 @@ fn external_agent_retries_are_narrowly_scoped() {
     assert!(!retryable_external_agent_evidence_error(
         AgentType::ClaudeCode,
         &goose_refused_socket
+    ));
+    // Claude's refused listener is a plain failure, not a retryable one.
+    assert!(!retryable_external_agent_evidence_error(
+        AgentType::ClaudeCode,
+        &anyhow::anyhow!("Claude's forwarded remote command-exec socket refused the command")
     ));
 
     let goose_watchdog = anyhow::Error::new(AcpClientWatchdogExpired {
@@ -3494,7 +3481,7 @@ fn external_agent_retries_are_narrowly_scoped() {
     );
     assert_eq!(
         external_agent_cell_max_attempts(AgentType::ClaudeCode),
-        SATURATED_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
+        EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
     );
     assert_eq!(external_agent_cell_max_attempts(AgentType::Grok), 2);
 }
@@ -3999,15 +3986,19 @@ async fn run_real_agent_cell_inner(
         return Err(GooseRemoteCommandExecRefused.into());
     }
 
-    // Under full-workspace process pressure the forwarded listener has
-    // occasionally disappeared before Claude's Bash command connected. The
-    // recording proves this exact infrastructure failure, so avoid an
-    // impossible 90-second marker poll and let the outer Claude-only retry
-    // create a completely fresh proxy, SSH daemon, nonce, and workdir.
+    // The recording proves Claude's Bash command found the forwarded
+    // command-exec listener gone, so the marker cannot land: fail now with
+    // that evidence rather than after the 90-second marker poll. Not retried:
+    // the session's ControlMaster, which holds the listener, now outlives the
+    // session (see `claude_remote_command_exec_refused`), so a recurrence is
+    // a regression to investigate.
     if command_exec_refused {
         drop(proxy);
         close_remote_test_session(&mut session, &probe, &workdir).await?;
-        return Err(ClaudeRemoteCommandExecRefused.into());
+        anyhow::bail!(
+            "{agent:?}'s forwarded remote command-exec socket refused the command although \
+             the session was held (specs/SSH-Remote-Sessions.md §7 \"Forward lifetime\")"
+        );
     }
 
     if is_cursor_consent && !permission_request_observed {

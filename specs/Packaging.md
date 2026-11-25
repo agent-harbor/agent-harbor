@@ -373,6 +373,8 @@ he changed them. They settle what the four points above left open.
    `{status, component, message}`, as in `deploy-check.json`) to
    `~/.local/state/agent-harbor/check-macos-install.json`, and to stdout
    with `--json`, for the deploy to merge into `deploy-check.json`.
+   <!-- M4-A2 (the command name, its exit codes and its JSON report):
+   Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 6. **What "loud" means (A2).** A failed check exits non-zero and prints the
    failing component on one line that starts with
    `agent-harbor: DEPLOY CHECK FAILED:`. `home-switch` finishes the rest of
@@ -418,6 +420,9 @@ he changed them. They settle what the four points above left open.
    install them from `ah-agents`
    ([§ Nix-Built macOS App](#nix-built-macos-app)); the fleet installs the
    signed bundle, not that app.
+   <!-- K1-A3 (the fleet bundle includes the claude-code-acp runtime, signs
+   the bundled Claude Code with its own entitlements and runs the
+   claude-code-acp check): Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 10. **The fleet build is stored on high-mem-server's S3 store (A6, as
     changed).** Operator, 2026-11-23, verbatim: "I think we have an S3-like
     service on HMS. It can store the fleet builds." The CI-signed bundle and
@@ -489,6 +494,10 @@ he changed them. They settle what the four points above left open.
 
     Once a profile has expired, the workflow refuses to sign with it and the
     check fails under item 6.
+
+    <!-- M4-A2 (the metric's name,
+    agent_harbor_provisioning_profile_expiry_timestamp_seconds, and its
+    textfile): Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 
 13. **A deploy restarts the running app gracefully (operator decision
     2026-11-24, relayed by agent-upgrades, dotfiles#8 re-review).** The
@@ -697,7 +706,8 @@ It requires:
      `Contents/Resources/sandbox-tools`, which is of the same revision, and
      its interpreter from the store's bash to `/bin/bash`, so that the
      wrapper names no store path either. A wrapper of any other shape is
-     refused. The
+     refused. <!-- M4-A3 (the wrapper's interpreter `/bin/bash`):
+     Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). --> The
      non-system dylibs go into `lib/` through
      [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh),
      as for the app's `Contents/Resources/cli/`. No load command may name
@@ -967,6 +977,11 @@ in its detail. Where the table is silent the probe decides as follows:
   (PKG-AREQ10); once `Formula/agent-harbor.rb` answers 404 there is no line for it,
   and a formula that cannot be read for another reason is `UNREADABLE`. The install
   script is current when its default macOS DMG alias is current.
+
+<!-- M2P-A1 (BPP-M2p: the `RETIRED` status, its rank between `LAGS` and
+`MACOS` and that it is not current; the formula line only while the formula
+exists; a repository's version is `agent-harbor`'s): Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+
 - The website is read through its download links: the `latest` aliases on
   `downloads.agent-harbor.com` (each is checked as channel 3 checks its alias,
   against the versioned file) and any GitHub `releases/latest` link (followed to
@@ -1734,6 +1749,7 @@ daemon handoff claim.
 | ONNX Runtime dylib closure                                                                        | Electron macOS bundle, portable                                                      | `ah` semantic index and local voice/VAD runtime                         | Versioned runtime library payload. Existing processes keep the dylibs loaded from their started bundle or extracted root. New invocations use the currently activated payload; cleanup refuses roots still referenced by live processes.                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Shell completions, desktop entries, URL handlers                                                  | Native Linux, Homebrew, Electron installers                                          | Stateless shell/desktop integration                                     | Safe to replace during upgrade. These files do not carry session state and are not part of runner adoption.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | polkit action policy (`org.agentharbor.approval.policy`)                                          | Native Linux (nFPM `agent-harbor`)                                                   | polkitd, read at each authorization check                               | Stateless system policy data. Safe to replace during upgrade: polkitd reads the new file at the next authorization check, so a running daemon or runner is authorized under the installed policy from then on. It carries no session state, is not part of runner adoption or the daemon handoff, and final removal deletes it.                                                                                                                                                                                                                                                                                                                                    |
+| Electron app AppArmor profile (`/etc/apparmor.d/agent-harbor`)                                    | Native Linux (nFPM)                                                                  | Host security policy, outside the payload                               | Copied by postinstall from the versioned payload and replaced on each upgrade. Its attachment covers every `versions/*` and `pkg/*` app, so older runners stay covered. Removed only on final removal.                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Stable launchers and current pointers                                                             | All non-Nix side-by-side installs                                                    | Short wrapper process                                                   | Must be tiny, backward-compatible, and replaceable. They select the current version for new invocations only and never rewrite live payloads.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Portable tarball                                                                                  | Portable release artifacts                                                           | User-managed extracted path                                             | Hot upgrade requires user-managed side-by-side extraction/current pointer roots. Overwriting an extracted live directory voids the guarantee.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Electron Linux AppImage                                                                           | Electron Linux release artifact                                                      | The desktop app's processes, run from the image's mount                 | Not an installed-version activation channel (see [Canonical Locations](#canonical-locations)); no hot upgrade is claimed. A new version is a new file ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) A9).                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
@@ -1746,6 +1762,10 @@ daemon handoff claim.
 The integration tests for hot upgrades must keep this table executable: any
 new packaged component needs either an activation-store/pinning assertion or an
 explicit statement that it is outside the uninterrupted-upgrade guarantee.
+
+<!-- The Electron app AppArmor profile row (BPP-M2p S1): approved as proposed
+by Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md;
+bpp-m2p-s1-apparmor-stance-question.md). -->
 
 ---
 
@@ -1933,20 +1953,20 @@ stack is a soft dependency: it is installed by default where the format has
 recommendations (APT, DNF), and `--no-install-recommends` (or
 `install_weak_deps=False`) leaves it out on a host that runs no desktop sessions.
 
-| Dependency                                                                                            | Type                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| ----------------------------------------------------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `fuse3`                                                                                               | Hard (through `agent-harbor-fs`) | FUSE filesystem support                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `tmux`                                                                                                | Hard                             | Terminal multiplexer, required for `ah` session management                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| Electron runtime libraries                                                                            | Hard (not in the `.apk`)         | The libraries the bundled Electron executable links: GTK 3, ATK and AT-SPI, NSS and NSPR, CUPS, ALSA, D-Bus, DRM and GBM, Pango and Cairo, libX11, libxcb, libXcomposite, libXdamage, libXext, libXfixes, libXrandr, libxkbcommon, expat and udev. They are needed even with no display, because they are link-time dependencies. Declared under each format's names: Debian names with the `t64` alternative (`libgtk-3-0t64 \| libgtk-3-0`), RPM soname capabilities (`libgtk-3.so.0()(64bit)`), Arch names (`gtk3`, `nss`, `alsa-lib`, …). Electron itself is bundled and is not a dependency |
-| `appium`                                                                                              | Bundled                          | Desktop and mobile automation server for computer-use. Nix bundles the pinned npm payload; the native packages stage it as versioned package data                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `sway`                                                                                                | Soft (hard on Arch)              | Headless Wayland compositor. It hosts the browser automation host on a host without a display, and the desktop automation sessions. Without it, browser automation needs a desktop session, and desktop automation is unavailable                                                                                                                                                                                                                                                                                                                                                                |
-| `wtype`, `at-spi2-core`, `dbus` (`dbus-tools` on RPM)                                                 | Soft (hard on Arch)              | Input and accessibility bus for managed desktop sessions                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `grim`, `wf-recorder`, `ffmpeg` (`ffmpeg-free` on RPM), `tesseract-ocr` (`tesseract` on RPM and Arch) | Soft (hard on Arch)              | Screenshots, recording, capture and OCR for desktop sessions (`ah desktop record*`, desktop inspection)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `nodejs`                                                                                              | Soft (hard on Arch)              | claude-code-acp and MCP servers. The bundled Electron app does not use it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `chromium`                                                                                            | Soft (hard on Arch)              | A real system Chromium, which `--browser chromium` and interactive login surfaces drive. Otherwise the bundled Electron app is the browser. On Ubuntu 24.04 the name resolves to the snap transitional package, which pulls in `snapd`                                                                                                                                                                                                                                                                                                                                                           |
-| `xdg-utils`, `libsecret`, `libnotify`, `libappindicator`                                              | Soft                             | Desktop integration of the GUI (open-URL, keyring, notifications, tray)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `zellij`, `screen`                                                                                    | Soft                             | Alternative multiplexers, used when available                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| GUI test tools                                                                                        | Soft                             | Xvfb, mesa, wl-screenrec, for test recording                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Dependency                                                                                            | Type                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------------------------------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `fuse3`                                                                                               | Hard (through `agent-harbor-fs`) | FUSE filesystem support                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `tmux`                                                                                                | Hard                             | Terminal multiplexer, required for `ah` session management                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Electron runtime libraries                                                                            | Hard (not in the `.apk`)         | The libraries the bundled Electron executable links: GTK 3, ATK and AT-SPI, NSS and NSPR, CUPS, ALSA, D-Bus, DRM and GBM, Pango and Cairo, libX11, libxcb, libXcomposite, libXdamage, libXext, libXfixes, libXrandr, libxkbcommon, expat and udev. They are needed even with no display, because they are link-time dependencies. Declared under each format's names: Debian names with the `t64` alternative (`libgtk-3-0t64 \| libgtk-3-0`), RPM soname capabilities (`libgtk-3.so.0()(64bit)`), Arch names (`gtk3`, `nss`, `alsa-lib`, …). Electron itself is bundled and is not a dependency                                                       |
+| `appium`                                                                                              | Bundled                          | Desktop and mobile automation server for computer-use. Nix bundles the pinned npm payload; the native packages stage it as versioned package data                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `sway`                                                                                                | Soft (hard on Arch)              | Headless Wayland compositor. It hosts the browser automation host on a host without a display, and the desktop automation sessions. Without it, browser automation needs a desktop session, and desktop automation is unavailable                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `wtype`, `at-spi2-core`, `dbus` (`dbus-tools` on RPM)                                                 | Soft (hard on Arch)              | Input and accessibility bus for managed desktop sessions                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `grim`, `wf-recorder`, `ffmpeg` (`ffmpeg-free` on RPM), `tesseract-ocr` (`tesseract` on RPM and Arch) | Soft (hard on Arch)              | Screenshots, recording, capture and OCR for desktop sessions (`ah desktop record*`, desktop inspection)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `nodejs`                                                                                              | Soft (hard on Arch)              | claude-code-acp and MCP servers. The bundled Electron app does not use it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `chromium`                                                                                            | Soft (hard on Arch)              | A real system Chromium, which `--browser chromium` and interactive login surfaces drive. Otherwise the bundled Electron app is the browser. Not recommended on Ubuntu (operator decision H3 (a), Zahary Karadjov, 2026-11-25): Ubuntu 24.04's `chromium` is only the unversioned Provides of the snap transitional `chromium-browser`, which pulls in `snapd`. The one `.deb` therefore recommends `chromium (>= 1)`, which only Debian's real package satisfies ([Debian Policy § 7.5](https://www.debian.org/doc/debian-policy/ch-relationships.html#virtual-packages-provides)); on Ubuntu, `--browser chromium` needs a Chromium the user installs |
+| `xdg-utils`, `libsecret`, `libnotify`, `libappindicator`                                              | Soft                             | Desktop integration of the GUI (open-URL, keyring, notifications, tray)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `zellij`, `screen`                                                                                    | Soft                             | Alternative multiplexers, used when available                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| GUI test tools                                                                                        | Soft                             | Xvfb, mesa, wl-screenrec, for test recording                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 On Arch, nFPM writes no `optdepends`, so the rows marked "hard on Arch" are hard
 there, and the other soft dependencies are not declared. The `.apk` declares neither
@@ -2408,6 +2428,12 @@ without `ELECTRON_RUN_AS_NODE` it opens the app instead. Agent Harbor does not
 run those methods (it selects a credential headlessly), so this matters only
 to another ACP client pointed at the bundled launcher.
 
+<!-- K1-A1 (this "Bundled AI agents" text for claude-code-acp and the
+claude-code-acp-runtime/ entries of the layout tree above: the pinned
+claude-code-default instead of the SDK's own Claude Code, the launcher's
+variables, the ELECTRON_RUN_AS_NODE bootstrap and the terminal-auth limit):
+Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+
 **Open conflict, awaiting an operator decision (2026-11-24):** the DMG's app
 cannot run the launcher. electron-builder's `afterPack` flips the hardened
 Electron fuses on every platform (`electron-app/build-resources/fuses.config.cjs`),
@@ -2688,6 +2714,8 @@ order as [Signing Order](#signing-order):
 4. Submit and staple, as the release workflow does:
    `xcrun notarytool submit --wait` with the App Store Connect key, a check
    that the submission's status is `Accepted`, and `xcrun stapler staple`.
+   <!-- M4-A3 (notarytool with the Accepted check and stapler, as the
+   release does, instead of rcodesign notary-submit): Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 
 These are the steps the release workflow performs on the electron-builder
 output. Running them on the Nix output gives a notarized app that is
@@ -3021,7 +3049,12 @@ ah-fs-snapshots-daemon start
    reject it (PKG-AREQ7 item 3, PKG-AREQ8). <!-- Amended 2026-11-23 with the
    fix of issues/2026-11-23-the-privileged-daemons-macos-installer-needs-an-arch-suffixed-binary-no-bundle-ships-and-rewrites-the-signed-bundle.org:
    the installer replaced the bundle's daemon with a symlink to an
-   arch-suffixed file no bundle ships. -->
+   arch-suffixed file no bundle ships. M4-A1 (this § LaunchDaemon
+   Installation as amended by BPP-M4 (c), 4bfae60bc24: the copy without an
+   arch suffix with cli/lib, no write inside the signed bundle, bootout of a
+   loaded daemon before the bootstrap, a failed start fails the install,
+   older staged versions removed, the corrected security note):
+   Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 3. Atomically update the privileged `current` pointer.
 4. Copy plist from app bundle to system location. The plist `ProgramArguments`
    point at the privileged stable launcher or current pointer, not directly at
@@ -3393,7 +3426,8 @@ before it looks for bash, it stops with exit status 1 and prints
 `On Windows, run in PowerShell: irm https://install.agent-harbor.com/windows | iex`.
 
 <!-- IS-M11, the draft's Hosting item 6 (bpp-is-m11-powershell-installer-spec-draft.md
-§3), with Cygwin added. -->
+§3), with Cygwin added. Amendment AM2 (exit status 1 and the PowerShell line),
+approved by Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md). -->
 
 **Options:**
 
@@ -3872,7 +3906,9 @@ the same whatever the response's decoding.
      <!-- R3 (a), Approved by Zahary Karadjov, 2026-11-23
      (bpp-is-m11-review-question.md): exit 1, over the draft's warn and
      continue. Declining, and a failed or declined elevated install, still
-     warn and continue (below). -->
+     warn and continue (below). The message's wording (it names the URL, the
+     reason and https://winfsp.dev/) is amendment AM3, approved by
+     Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md). -->
    - It runs `msiexec /i <winfsp.msi> /qn /norestart /l*v <log>` through
      `Start-Process -Verb RunAs -Wait`, which is the one UAC prompt. If the
      prompt is declined or the install fails, the script warns and continues.
@@ -4045,8 +4081,11 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
   into `sh` as users run it, installs from unsigned test repositories built from the run's packages, in
   the production layout, on Ubuntu, Debian, Fedora, Rocky Linux, Arch and Alpine. `ah --version`,
   `oq --version` and `ah --help` then work.
-- `nix-ci.yml` `test-distro` (`tests/install-script-distro-test/`): a branch's bundle against the
+- `install-script-distro-test.yml` (`tests/install-script-distro-test/`): a branch's bundle against the
   production repositories, on each listed distribution, with the expected outcome per distribution.
+  It installs the full `agent-harbor` with its desktop dependencies, so it runs nightly (on `dev`)
+  and in every release dry run (release.yml calls it), and not on every pull request (operator
+  decision H2 (a), Zahary Karadjov, 2026-11-25).
 - Unit tests of the bundle, with fake package managers (`just test-install-script-posix-entry`,
   `-one-dispatcher`, `-distro-detection`, `-repo-lines`, `-prerequisites`, `-rerun`, `-dry-run`,
   `-verify`, `-nix-route`): the POSIX entry under dash, busybox `sh` and bash, the route and the exact
@@ -4389,7 +4428,9 @@ to the generated WiX project as a component of the product feature, with an
 
 <!-- WQ8, Approved by Zahary Karadjov, 2026-11-21: "the MSI doesn't put ah on
 PATH. Fix that in the MSI"; until it is on PATH, the install script's
-completion message prints the full path. -->
+completion message prints the full path. The text above, which writes WQ8
+down (the MSI adds resources\cli to the user Path; NSIS does not), is
+amendment AM4, approved by Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md). -->
 
 Auto-updates use electron-builder's GitHub provider (configured in the
 top-level `publish:` block). The same release asset stream serves macOS,
@@ -4524,6 +4565,9 @@ the set Anthropic signs it with (read from the darwin-arm64 Claude Code
 | `com.apple.security.cs.disable-library-validation`       | Loading native modules that our team did not sign         |
 | `com.apple.security.device.audio-input`                  | Claude Code's voice input; the hardened runtime denies it |
 | `com.apple.security.automation.apple-events`             | Claude Code's AppleScript automation                      |
+
+<!-- K1-A2 (the "Bundled Claude Code" entitlements file and table):
+Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 
 The `system-extension.install` entitlement is **restricted** — it requires explicit
 approval from Apple before it can be included in a Developer ID provisioning profile.
@@ -4690,6 +4734,49 @@ a package cannot ship without them, whichever recipe produced it.
 A Nix output that a release recipe copies stays rooted until the copy has finished
 (`scripts/lib/nix-gc-roots.sh`). Any Nix command on the host can start an automatic
 garbage collection, and an output with no root does not survive one.
+
+### Version and revision stamp
+
+<!-- BPP-M2w (c2), option (c). Text approved by Zahary Karadjov on 2026-11-25
+(bpp-answers-2026-11-25.md; bpp-m2w-c2-version-stamp-question.md). Amended
+with the implementation, 2026-11-25, and reported to the operator: in
+"Checked", a dry run's expected version is the version the job built at
+(`0.0.0-dev` only for the macOS app; the Linux and Windows apps build at
+`electron-app/package.json`'s version), where the approved text said
+`0.0.0-dev` for every dry run; and in "Revision", the electron-builder stamp
+is set by the `beforePack` hook rather than on each recipe's command line,
+because electron-builder's argument parser turns an all-digit revision into
+a number. -->
+
+Every Electron release target reports the release version and the source revision it
+was built from: the macOS app (electron-builder and Nix-built), Windows x64 and arm64,
+and Linux x64 and arm64. The Background Process status, its problem reports, the
+Health window and the About text all show the same value, `<version> (<revision>)`.
+
+- **Version.** The main process reads it with `app.getVersion()`, which is the
+  `version` of the packaged app's `package.json`. That is `electron-app/package.json`,
+  which the release bump sets and which must equal the Cargo workspace version. A
+  release dry run from a branch builds the macOS app at `0.0.0-dev`, and says so.
+  The macOS recipe passes that version to electron-builder as `extraMetadata`, so
+  it too edits no tracked file.
+- **Revision.** The 12-character commit the build was made from. It is written into
+  the packaged app's `package.json` as `agentHarbor.revision` when the app is packaged:
+  by electron-builder's `extraMetadata` in every electron-builder recipe, and by
+  `nix/macos-app.nix`, from the same revision it stamps into Info.plist as
+  `AgentHarborSourceRevision`. A development run that has no packaged value reports
+  `unknown`. The electron-builder stamp is set by the `beforePack` hook
+  (`electron-app/build-resources/source-revision.cjs`), which every recipe passes
+  through. It takes `AH_SOURCE_REVISION` when that is set, and otherwise git's `HEAD`,
+  and refuses to package when it gets no commit. The Nix-built app carries the stamp
+  only when it is built from a clean commit.
+- **No build edits a tracked file to stamp it.** Release-channel outputs refuse a dirty
+  tree, so a stamp written into the source tree could only come after the last of them.
+  The main-process bundle carries no version or revision, so it stays cacheable.
+- **Checked.** The release jobs read the stamp back from the packaged app
+  (`scripts/check-electron-app-stamp.py`): the version must equal the tag, or in a dry
+  run the version the job built at (`0.0.0-dev` for the macOS app,
+  `electron-app/package.json`'s for the others), and the revision must be the job's
+  commit. A mismatch or `unknown` fails the job.
 
 ### The AppImage runtime and the electron-builder toolset
 
@@ -4870,7 +4957,8 @@ the post-build check stay, so the runtime keeps a known source.
 | `scripts/build-dmg.sh`                                        | DMG creation with drag-to-Applications layout                                |
 | `scripts/notarize-local.sh`                                   | Local notarization pipeline (rcodesign)                                      |
 | `scripts/verify-macos-signing.sh`                             | Signing and notarization verification                                        |
-| `.github/workflows/nix-ci.yml`                                | Install-script previews (per branch) and the distribution test               |
+| `.github/workflows/nix-ci.yml`                                | Install-script previews (per branch)                                         |
+| `.github/workflows/install-script-distro-test.yml`            | The install script's distribution test, nightly and on dry runs              |
 | `scripts/nix-pkg-build.sh`                                    | Unified Nix build/eval/stats/metadata/comment helper used by CI              |
 | `scripts/bundle-install-script.sh`                            | Bundles `install/` behind a POSIX `sh` entry, with build provenance          |
 | `.github/workflows/release.yml`                               | CI release pipeline (all platforms)                                          |

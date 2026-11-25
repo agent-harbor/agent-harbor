@@ -1916,9 +1916,25 @@
 
    Release dependency: the release that lands BPP-M2p is the first without
    agent-harbor-cli and the formula. Deleting Formula/agent-harbor.rb from
-   agent-harbor/homebrew-tap and dropping the formula update from its
-   publish-release-assets.yml is a change in that repository that lands
-   before that tag. The aarch64 rows need IS-M5's arm64 nFPM build and an arm64
+   agent-harbor/homebrew-tap and dropping the formula steps from its
+   publish-release-assets.yml is a change in that repository. Operator
+   decision H1 (a), Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md;
+   bpp-m2p-decisions-question.md): it is made together with the 0.7.0
+   release, so the public channel changes when the release that supports it
+   ships, and not before; the tap is not changed until then. It is a release
+   step of REL-M7 in
+   [[file:2026-11-23-Version-0.7.0-Release.milestones.org][Version 0.7.0 Release]].
+   Until it is made, the probe reports the tap's formula as RETIRED.
+
+   Decisions of 2026-11-25 (Zahary Karadjov, all option (a) of
+   bpp-m2p-decisions-question.md):
+   - H2: the install script's distribution test runs nightly and on release
+     dry runs, not on every PR (install-script-distro-test.yml).
+   - H3: chromium is not in Ubuntu's Recommends; Debian keeps it (the
+     versioned Recommends chromium (>= 1), Spec Changes).
+   - H4: the Arch repository install check at release stays a full install
+     of agent-harbor with its desktop dependencies: Arch has no optional
+     dependencies, so that is what an Arch user gets, and the check tests it. The aarch64 rows need IS-M5's arm64 nFPM build and an arm64
    Electron tree; until then the arm64 repositories carry no agent-harbor, as
    today. BPP-M2p's dry run must pass before the tag.
 
@@ -2075,6 +2091,21 @@
       sections: Packaged Component Upgrade Stance (the `oq` and polkit action policy rows)
       summary: Two stance rows, as proposed in bpp-stance-rows-for-approval.md. `oq` (ST1 (A)) is pinned with the `ah` it ships beside: `ah` names that file in AH_OQ_BIN, so a daemon or runner on an older version keeps starting its own version's `oq` until it restarts, new invocations through the stable launcher use the activated version, and cleanup keeps it as long as that `ah` payload. The polkit action policy `org.agentharbor.approval.policy` (ST3 (A)) is stateless system policy data replaced live: polkitd reads the new file at the next authorization check. Its "Packaged in" cell names only the nFPM `agent-harbor` package, because this milestone retired `agent-harbor-cli`, which the proposal also named. `ah-cargo-target-prune` (ST2 (B)) gets no row: verify_hot_upgrade_component_stance_is_complete classes it out of scope as a development and CI host maintenance tool in no end-user package. Resolves issues/2026-11-17-oq-cargo-target-prune-and-the-approval-polkit-policy-have-no-hot-upgrade-stance-row.org (deleted).
       approval: ST1 (A) Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 2); ST2 (B) and ST3 (A) Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 5)
+    - spec: specs/Packaging.md
+      sections: Packaged Component Upgrade Stance (the Electron app AppArmor profile row)
+      summary: S1 (bpp-m2p-s1-apparmor-stance-question.md): the profile at /etc/apparmor.d/agent-harbor, packaged in the nFPM agent-harbor, is host security policy outside the payload, copied by postinstall from the versioned payload and replaced on each upgrade; its attachment covers every versions/* and pkg/* app, so older runners stay covered; it is removed only on final removal. With it, verify_hot_upgrade_component_stance_is_complete has a row for every component (the launcher and the icons were already mapped to the stable-launcher and desktop-entry rows).
+      commits: branch bpp-decisions-11-25
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md: S1 approved as proposed)
+    - spec: specs/Packaging.md, specs/CLI/repo.md
+      sections: Packaging.md § Channel probe (M2P-A1); repo.md § Check registry, the automation-host check (M2P-A2)
+      summary: Amendments made with BPP-M2p (0749064095a and the automation-host commit) and reported in the status files: M2P-A1, RETIRED is a probe status, ranked between LAGS and MACOS and not current; the formula line appears only while the formula exists (a 404 drops it, any other error is UNREADABLE); a repository's reported version is agent-harbor's. M2P-A2, the ah health check automation-host and its three issue ids (app-missing, library-missing, sway-missing).
+      commits: 0749064095a and the automation-host commit (amendments); branch bpp-decisions-11-25 (approval comments)
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md Part 2: M2P-A1 and M2P-A2, recorded in each amendment's spec comment)
+    - spec: specs/Packaging.md, docs/Installing-And-Upgrading.md
+      sections: Linux Packaging, System Dependencies (the chromium row); Install Script Specification, Testing (the distribution test); Key Source Files
+      summary: H3 (a): no chromium in Ubuntu's Recommends, Debian keeps it. One .deb serves Debian and Ubuntu, and a binary package cannot name a distribution, so the .deb recommends the versioned chromium (>= 1): Ubuntu 24.04's chromium is only the unversioned Provides of the snap transitional chromium-browser, and Debian Policy § 7.5 lets only a real package or a versioned Provides satisfy a versioned relation, so apt skips it on Ubuntu and installs Debian's real chromium; the RPM keeps chromium; the docs say --browser chromium needs a user-installed Chromium on Ubuntu. H2 (a): the distribution test moved from nix-ci.yml to install-script-distro-test.yml, nightly on dev and called by release.yml's dry run, not on every PR.
+      commits: branch bpp-decisions-11-25
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md: H2 (a) and H3 (a) of bpp-m2p-decisions-question.md; the mechanism of H3, the versioned Recommends, is this change's and is reported to him)
 
 *** Verification
     Each entry is written first, failing on origin/agents.
@@ -2229,13 +2260,26 @@
         has no formula.
       status: pending
 
+    - test_name: test_chromium_is_recommended_only_as_a_real_package_on_debian and ChromiumRecommendsAptTest (H3)
+      file: tests/nfpm_package_relations_test.py
+      description: The .deb's chromium Recommends is exactly "chromium (>= 1)" and the RPM keeps chromium. With AH_NFPM_CHROMIUM_APT_TEST=1, the three real packages are resolved by the real apt (apt-get install -s, after apt-get update, docker with network) against the real archives: ubuntu:24.04 installs agent-harbor and sway but none of chromium, chromium-browser and snapd; debian:12 installs chromium.
+      status: passing (2026-11-25, 12 tests, 1 skipped (the upgrade containers); failed first: the static case got ['chromium'], and Ubuntu's simulation installed chromium-browser and snapd)
+    - test_name: just test-install-script-distro-schedule-contract (H2)
+      file: tests/install_script_distro_schedule_contract.py
+      description: install-script-distro-test.yml exists with exactly schedule (nightly), workflow_dispatch (distros) and workflow_call (distros) triggers, and its scheduled runs check out dev; nix-ci.yml has no distro job; release.yml calls it from exactly one job, on dry runs only. Run by ci.yml's install-script job.
+      status: passing (2026-11-25; failed first on all three cases)
+    - test_name: verify_hot_upgrade_component_stance_is_complete (S1)
+      file: crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs
+      description: Every component the packages install has a stance row; the AppArmor profile was the last without one (its mapping already existed; the launcher and icons were already mapped).
+      status: passing (2026-11-25, cargo nextest -p ah-cli --test milestone_lint_hot_upgrade_packaging_docs: 6 of 6 with the row; the S1 question recorded the profile as the only component without one before it; not re-run on the tree without the row)
+
 ** BPP-M2w: Windows release job
    :PROPERTIES:
    :status: planned
    :depends_on:
    :complexity: medium
    :requires: os.windows
-   :next_steps: Write the five contract tests of Verification first, each failing on today's tree (the x64 architecture contract already passes and stays). Then (c) the ah-background.exe split and (d) the download retry, which need no decision; (b) and (e) next; the version stamp (c2) after its spec text is approved. Rows (f) and (g) close with IS-M11's deliverables. The acceptance is the Windows jobs of the 0.7.0 release dry run.
+   :next_steps: Write the remaining contract tests of Verification first, each failing on today's tree (the x64 architecture contract already passes and stays). Then (c) the ah-background.exe split and (d) the download retry, which need no decision; (e) next. (b) and (c2) are done (2026-11-25); their release dry run is the one below. Rows (f) and (g) close with IS-M11's deliverables. The acceptance is the Windows jobs of the 0.7.0 release dry run.
    :END:
 
    Owns the seven open Windows release defects that the release plan of
@@ -2295,26 +2339,37 @@
       build instead of being replaced by the x86_64 one. The PE machine check
       of every file in the arm64 MSI is IS-M11's arm64 deliverable and is not
       repeated here.
-    - [ ] (b) The Background Process and the app report the release version on
-      Windows and macOS
-      ([[file:../issues/2026-11-05-macos-and-windows-releases-report-app-version-0.0.0-dev.org][issue 2026-11-05, app version 0.0.0-dev]]).
-      The Windows recipes and =scripts/build-macos-electron-app.sh= stamp the
-      version and revision that =electron-app/src/main/build-info.ts= reports,
-      as the Linux recipes do, without leaving the tree dirty for the
-      release-channel builds that follow (the issue's "Why it was not fixed").
-      Where the value comes from (=yarn generate-build-info= after the last
-      release-channel build, or =app.getVersion()= with a Vite =define=) is
-      decided in the spec text of row (c2).
+    - [X] (b) The Background Process and the app report the release version on
+      Windows and macOS (issue 2026-11-05, "macOS and Windows releases report
+      app version 0.0.0-dev", resolved and deleted with this row). Implemented
+      as the approved option (c) of row (c2), test-first, on 2026-11-25
+      (branch bpp-decisions-11-25): =electron-app/src/main/app-version.ts=
+      reports =<app.getVersion()> (<agentHarbor.revision>)= to the Background
+      Process status, the Health window and the About panel;
+      =build-resources/source-revision.cjs=, called by beforePack, stamps the
+      revision through =extraMetadata= in every electron-builder recipe;
+      =scripts/assemble-macos-app.py --source-revision= stamps the Nix-built
+      app (=nix/macos-app.nix=, clean commits only);
+      =scripts/build-macos-electron-app.sh= passes its version as
+      =-c.extraMetadata.version= instead of rewriting electron-app/package.json;
+      =build-info.ts=, =generate-build-info.mjs= and the Linux recipes' calls
+      are gone (electron-app/package.json keeps the dead =generate-build-info=
+      script entry until the next =just repin-webui-deps=, because editing the
+      manifest changes the WebUI dependency fingerprint). Each Electron job of release.yml runs
+      =scripts/check-electron-app-stamp.py= after its build. Not yet run in a
+      release dry run.
     - [ ] (c) =ah-background.exe= is built in a =cargo build= of its own in
       =build-cli-windows-x64= and =build-cli-windows-arm64=, so Cargo's feature
       unification no longer compiles ONNX Runtime and whisper.cpp into it, as
       BPP-M1 did for =build-cli-darwin-*=
       ([[file:../issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org][issue 2026-11-02, feature unification]]).
       The recipe comment is corrected.
-    - [ ] (c2) Spec text for approval, in specs/Packaging.md § "Windows
-      Packaging": every release target reports its real version and revision
-      to the Background Process status, and where the stamped value comes
-      from (row (b)). Nothing in Packaging.md states it today.
+    - [X] (c2) Spec text for approval: specs/Packaging.md § "Version and
+      revision stamp" (a subsection of "Electron Build Outputs", since it covers
+      every release target, not only Windows). Option (c) and the text approved
+      by Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md;
+      bpp-m2w-c2-version-stamp-question.md), landed with two amendments (Spec
+      Changes).
     - [ ] (d) =scripts/provision-onnxruntime-windows.py= retries a transient
       transport failure (HTTP 5xx, a connection reset, a time-out) a few times
       with a backoff and logs each attempt to stderr; a 4xx or a SHA-256
@@ -2341,6 +2396,13 @@
       It needs the Windows signing certificate, which the operator is
       obtaining.
 
+*** Spec Changes
+    - spec: specs/Packaging.md
+      sections: Electron Build Outputs, new subsection "Version and revision stamp"
+      summary: Every Electron release target reports <version> (<revision>): the version is app.getVersion(), the packaged package.json's; the revision is agentHarbor.revision in the same file, written at packaging time by electron-builder's extraMetadata and by nix/macos-app.nix; no build edits a tracked file; the release jobs read the stamp back and fail on a mismatch or unknown. Two amendments made with the implementation and reported to the operator on 2026-11-25: (1) "Checked": a dry run's expected version is the version the job built at (0.0.0-dev only for the macOS app; the Linux and Windows apps build at electron-app/package.json's version), not 0.0.0-dev for every job; (2) "Revision": the electron-builder stamp is set by the beforePack hook (source-revision.cjs), from AH_SOURCE_REVISION or git HEAD, not on each recipe's command line, because electron-builder's argument parser turns an all-digit revision into a number; the Nix-built app is stamped only from a clean commit. Also specs/Agent-Harbor-GUI.md (appVersion's source) and specs/Repository-Layout.md (app-version.ts for build-info.ts).
+      commits: branch bpp-decisions-11-25
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md: option (c) and the text; the two amendments are reported for review)
+
 *** Verification
     - test_name: windows_recipes_build_only_their_own_arch
       file: tests/electron_build_outputs_test.py
@@ -2350,10 +2412,22 @@
       file: tests/electron_build_outputs_test.py
       description: Written first, failing today. For x64 and arm64, every cli/ destination of win.extraResources resolves only to that architecture's target directory, and a missing source of that architecture fails the build rather than being skipped (row (a)).
       status: pending (not written)
-    - test_name: windows_release_build_info_is_stamped
+    - test_name: release_targets_package_the_revision
       file: tests/electron_build_outputs_test.py
-      description: Written first, failing today. The Windows recipes and the macOS build script stamp build-info with the release version and revision, as the Linux recipes do, after the last release-channel build (row (b)).
-      status: pending (not written)
+      description: Every release target packages the revision; no recipe rewrites a tracked file (row (b), renamed from windows_release_build_info_is_stamped as row (c2) proposed). No release recipe or script runs generate-build-info or rewrites electron-app/package.json, build-info.ts and generate-build-info.mjs are gone, the macOS script passes its version as extraMetadata, nix/macos-app.nix passes --source-revision; the real beforePack hook, run on a copy of the build layout, stamps agentHarbor.revision (12 characters, keeping other extraMetadata) from AH_SOURCE_REVISION or git HEAD and refuses "unknown", a short or "-dirty" value and a failing git. Run by CI's lint job with --contract-only.
+      status: passing (2026-11-25; failed first on the old tree: "generate-build-info.mjs still exists", and the hook copy had no source-revision.cjs)
+    - test_name: python3 -m unittest scripts/test_assemble_macos_app.py (the three source_revision cases)
+      file: scripts/test_assemble_macos_app.py
+      description: --source-revision writes agentHarbor.revision into the bundle's Contents/Resources/app/package.json and leaves the read-only payload unchanged; without it the payload is copied as is; a value that is not a commit is refused before anything is written (row (b), the Nix-built app).
+      status: passing (2026-11-25, 31 tests, 1 skipped as before; the new cases errored first on the old script)
+    - test_name: app-version.test.ts
+      file: electron-app/src/main/__tests__/app-version.test.ts
+      description: The reader the main process uses: a packaged package.json with agentHarbor.revision gives "<version> (<revision>)"; no stamp, no file, malformed JSON, or a value that is not a 12-character commit (a number, "unknown", short, long, non-hex, null) gives "unknown". Real files in a temporary directory, no mocks.
+      status: passing (2026-11-25, 4 of 4; failed first: module ../app-version not found)
+    - test_name: electron_app_stamp_check_test.py
+      file: tests/electron_app_stamp_check_test.py
+      description: scripts/check-electron-app-stamp.py, the release jobs' read-back (spec "Checked"), against real asar archives written by @electron/asar in the linux-unpacked, win-arm64-unpacked and macOS .app layouts and the Nix-built .app's app/ directory: a matching stamp passes; another version, the dev placeholder on a tag, another revision, no revision and "unknown" fail; a dry run compares with --dry-run-version and refuses to run without it; and release.yml runs the check after the build in each of the five Electron jobs.
+      status: passing (2026-11-25, 6 of 6 with AH_REQUIRE_ASAR=1; failed first: the script and the workflow steps did not exist)
     - test_name: windows_cli_recipes_build_background_alone
       file: tests/windows_background_feature_set_contract.py
       description: Written first, failing today. Both build-cli-windows recipes build ah-background in a cargo invocation that names no other package and no ah-cli feature; cargo tree --target <triple> -p ah-background -i ort and -i whisper-rs find nothing (row (c)).
@@ -3173,6 +3247,11 @@
       summary: Narrows item 13 after agent-upgrades' third review of dotfiles#8: Electron starts the GUI's helpers from the bundle path it was launched from, so renaming the bundle under a running GUI can break its next window or renderer. The new bundle is verified into a staging directory outside /Applications on the same volume; while the GUI runs with live sessions (or its sessions cannot be listed, or it does not quit) it stays staged and nothing is swapped, ah-background and the standalone ah stay at the running version, and the deploy reports pending restart; an idle GUI is quit by an AppleEvent first, then the bundle is swapped by rename, then ah-background is restarted. Also states that the app and the standalone ah differ while an ah-background that ignores SIGTERM keeps the deploy failed.
       commits: 86930c6c5f2 (landed as 12fa53f72b9)
       approval: approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Packaging.md
+      sections: LaunchDaemon Installation (M4-A1); PKG-AREQ8 items 5 and 12 (M4-A2); PKG-AREQ9 item 5 and § Nix-Built macOS App, signing step 4 (M4-A3)
+      summary: Amendments made with BPP-M4 (a) and (c) and reported in the status files: M4-A1, the daemon is copied from the bundle's cli/ah-fs-snapshots-daemon (no arch suffix) with cli/lib into a root-owned privileged/versions/<v>, install never writes inside the signed bundle, a loaded daemon is booted out before the bootstrap, install fails if the daemon does not start, older staged versions are removed, and the security note names the staged copy (4bfae60bc24); M4-A2, item 5 names ah system check-macos-install, its exit codes (1 on a failure, 0 otherwise, 2 on a usage error) and its JSON report, and item 12 names the metric agent_harbor_provisioning_profile_expiry_timestamp_seconds and its textfile; M4-A3, the rewritten bin/ah wrapper runs under /bin/bash, and the Nix-built app is notarized with notarytool, an Accepted check and stapler, as the release is.
+      commits: 4bfae60bc24, e0ebdb63f72, c2dbf079b26, 7de9b31890e (amendments); branch bpp-decisions-11-25 (approval comments)
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md Part 2: M4-A1, M4-A2 and M4-A3, recorded in each amendment's spec comment)
 *** Verification
     - test_name: just test-macos-fleet-signing-contract
       file: tests/macos_fleet_signing_contract_test.py
@@ -3268,7 +3347,7 @@
       sections: macOS App Bundle Structure (the layout and "Bundled AI agents"); Entitlements ("Bundled Claude Code"); PKG-AREQ8 item 9
       summary: Records K1 (a) and how it is built. Amendments where the decision was silent: the bundle runs the pinned claude-code-default (the executable the Nix wrapper names), not the SDK's own per-platform Claude Code, which is left out; the launcher sets CLAUDE_CODE_EXECUTABLE, DISABLE_AUTOUPDATER and DISABLE_INSTALLATION_CHECKS as the Nix wrappers do; a bootstrap removes ELECTRON_RUN_AS_NODE before the adapter runs; the bundled Claude Code is signed with the five entitlements upstream signs it with; the adapter's terminal-auth _meta methods name the app's executable and would open the app (Agent Harbor does not run them).
       commits: (this change)
-      approval: K1 (a) approved 2026-11-23 by Zahary Karadjov; the amendments listed above are reported to him for review
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md Part 2: the amendments listed above, K1-A1 the bundled agents' text and layout, K1-A2 the "Bundled Claude Code" entitlements and K1-A3 PKG-AREQ8 item 9; K1 (a) itself approved 2026-11-23)
 
 *** Verification
     - test_name: just test-macos-claude-code-acp-contract
