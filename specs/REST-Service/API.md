@@ -300,7 +300,10 @@ target of HPA-AREQ2, the hub's CPU, bytes read and RSS, and the longest Tokio
 worker busy period, as JSON and as a table. A scaled-down run (factor 0.05) is
 part of CI and fails on a regression of more than 25 % against the stored
 baseline of the CI host; the full run is made on reference-class hardware
-before a change to a hot path lands.
+before a change to a hot path lands. Until this requirement is approved the
+CI gate runs report-only: it stores the baseline and publishes the table (step
+summary and artifact) and a `REGRESSION` line, but does not fail the build;
+the repository variable `HUB_PERF_GATE=enforce` makes it blocking.
 
 #### The enrollment channel (server ⇄ executor)
 

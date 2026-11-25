@@ -22,8 +22,14 @@ differ. With no baseline the run is stored as one and the gate passes;
 `--update` replaces it (a deliberate re-baselining, e.g. after an
 improvement lands or the host changes).
 
+`--mode report` (the default until HPA-AREQ3 is approved) records the
+verdict and prints a `REGRESSION:` line but exits 0; `--mode enforce` (CI:
+HUB_PERF_GATE=enforce) fails the build. `--summary FILE` appends the table
+as Markdown (e.g. to $GITHUB_STEP_SUMMARY).
+
 Usage:
-  ci_gate.py --baseline-dir DIR [--host NAME] [--update] REPORT.json...
+  ci_gate.py --baseline-dir DIR [--host NAME] [--update] [--mode report|enforce]
+             [--summary FILE] REPORT.json...
 """
 
 from __future__ import annotations
@@ -123,6 +129,15 @@ def table(verdicts: list[Verdict]) -> str:
     return "\n".join(lines)
 
 
+def markdown(verdicts: list[Verdict], heading: str) -> str:
+    lines = [f"### {heading}", "", "| path | baseline p99 | p99 | ratio | status |", "|---|---:|---:|---:|---|"]
+    for v in verdicts:
+        base = f"{v.baseline_ms:.2f} ms" if v.baseline_ms is not None else "-"
+        ratio = f"{v.ratio:.2f}" if v.ratio is not None else "-"
+        lines.append(f"| {v.name} | {base} | {v.current_ms:.2f} ms | {ratio} | {v.status} |")
+    return "\n".join(lines) + "\n"
+
+
 def baseline_document(current: dict[str, PathSummary], reports: list[dict], commit: str) -> dict:
     return {
         "commit": commit,
@@ -147,6 +162,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--floor-ms", type=float, default=DEFAULT_FLOOR_MS)
     parser.add_argument("--min-samples", type=int, default=DEFAULT_MIN_SAMPLES)
     parser.add_argument("--max-error-rate", type=float, default=DEFAULT_MAX_ERROR_RATE)
+    parser.add_argument(
+        "--mode",
+        choices=("report", "enforce"),
+        default="report",
+        help="report: never fail, print a REGRESSION line; enforce: exit 1 on a regression",
+    )
+    parser.add_argument("--summary", type=Path, help="append the table as Markdown to this file")
     args = parser.parse_args(argv)
 
     reports = [json.loads(path.read_text()) for path in args.reports]
@@ -166,26 +188,38 @@ def main(argv: list[str] | None = None) -> int:
         print(f"baseline: {baseline_path} (commit {baseline.get('commit', '?')}, {baseline.get('runs', '?')} runs)")
     print(table(verdicts))
 
+    status = gate(args, verdicts, baseline, baseline_path, current, reports)
+    if args.summary:
+        heading = f"Hub hot paths on {args.host} ({args.mode} mode): {status}"
+        with args.summary.open("a") as out:
+            out.write(markdown(verdicts, heading))
+    if status in ("ok", "stored"):
+        return 0
+    print(f"REGRESSION: {status}", file=sys.stderr)
+    if args.mode == "report":
+        print("report-only mode (HUB_PERF_GATE is not 'enforce'): not failing the build", file=sys.stderr)
+        return 0
+    return 1
+
+
+def gate(args, verdicts, baseline, baseline_path, current, reports) -> str:
+    """Stores the baseline when due; returns "ok", "stored" or why it failed."""
     if baseline is None or args.update:
         if failed(verdicts) and baseline is None:
-            print("not stored as the baseline: requests failed", file=sys.stderr)
-            return 1
+            return "requests failed, so the run was not stored as the baseline"
         args.baseline_dir.mkdir(parents=True, exist_ok=True)
         tmp = baseline_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(baseline_document(current, reports, args.commit), indent=2) + "\n")
         tmp.replace(baseline_path)
         print(f"stored as the baseline of {args.host}: {baseline_path}")
-        return 0
-
+        return "stored"
     if failed(verdicts):
-        print(
+        bad = ", ".join(f"{v.name} ({v.status})" for v in verdicts if v.status in ("REGRESSED", "ERRORS"))
+        return (
             f"hub hot paths regressed: p99 over {args.threshold:.2f}x the baseline "
-            f"(and {args.floor_ms} ms), or errors above {args.max_error_rate:.1%}",
-            file=sys.stderr,
+            f"(and {args.floor_ms} ms), or errors above {args.max_error_rate:.1%}: {bad}"
         )
-        return 1
-    return 0
-
+    return "ok"
 
 if __name__ == "__main__":
     sys.exit(main())

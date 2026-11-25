@@ -67,7 +67,18 @@ class MainTests(unittest.TestCase):
         path = directory / f"report-{len(list(directory.glob('report-*')))}.json"
         path.write_text(json.dumps(rep))
         return ci_gate.main(
-            ["--baseline-dir", str(directory / "baselines"), "--host", "ci-1", "--commit", "abc", *extra, str(path)]
+            [
+                "--baseline-dir",
+                str(directory / "baselines"),
+                "--host",
+                "ci-1",
+                "--commit",
+                "abc",
+                "--mode",
+                "enforce",
+                *extra,
+                str(path),
+            ]
         )
 
     def test_first_run_stores_the_baseline_then_gates_against_it(self) -> None:
@@ -96,6 +107,33 @@ class MainTests(unittest.TestCase):
             d = Path(tmp)
             self.assertEqual(self.run_gate(d, report(inbox=(1.0, 500, 100))), 1)
             self.assertFalse((d / "baselines" / "ci-1.json").exists())
+
+
+class ReportOnlyTests(unittest.TestCase):
+    def gate(self, directory: Path, rep: dict, *extra: str) -> int:
+        path = directory / f"report-{len(list(directory.glob('report-*')))}.json"
+        path.write_text(json.dumps(rep))
+        return ci_gate.main(["--baseline-dir", str(directory / "b"), "--host", "h", *extra, str(path)])
+
+    def test_report_mode_is_the_default_and_never_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.assertEqual(self.gate(d, report(inbox=(10.0, 500))), 0)
+            self.assertEqual(self.gate(d, report(inbox=(30.0, 500))), 0, "a regression is reported, not failed")
+            self.assertEqual(self.gate(d, report(inbox=(30.0, 500))), 0)
+            self.assertEqual(self.gate(d, report(inbox=(30.0, 500)), "--mode", "enforce"), 1)
+            stored = json.loads((d / "b" / "h.json").read_text())
+            self.assertEqual(stored["paths"]["inbox"]["p99_ms"], 10.0, "a regressed run is never stored")
+
+    def test_summary_carries_the_table_and_the_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            summary = d / "summary.md"
+            self.gate(d, report(inbox=(10.0, 500)))
+            self.gate(d, report(inbox=(30.0, 500)), "--summary", str(summary))
+            text = summary.read_text()
+            self.assertIn("report mode", text)
+            self.assertIn("| inbox | 10.00 ms | 30.00 ms | 3.00 | REGRESSED |", text)
 
 
 if __name__ == "__main__":

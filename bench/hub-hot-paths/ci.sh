@@ -14,6 +14,13 @@
 # AH_HUB_PERF_CI_DURATION seconds (default 60).
 # Baselines live in AH_HUB_PERF_BASELINE_DIR (default
 # ~/.cache/agent-harbor/hub-hot-paths-baselines), one file per host.
+#
+# HUB_PERF_GATE=enforce fails on a regression; anything else (the default,
+# until HPA-AREQ3 is approved) only reports it: a `REGRESSION:` line, the
+# table, exit 0.
+# The hub runs on CPUs AH_HUB_PERF_HUB_CPUS (default 0-3, a macbook-2012-class
+# hub) and the load generator on AH_HUB_PERF_LOADGEN_CPUS (default 8-15), when
+# the host has 16 CPUs or more; set either to "none" to leave it unpinned.
 
 set -euo pipefail
 
@@ -48,22 +55,42 @@ baselines="${AH_HUB_PERF_BASELINE_DIR:-$HOME/.cache/agent-harbor/hub-hot-paths-b
 work="$(mktemp -d "${TMPDIR:-/tmp}/hub-hot-paths-ci.XXXXXX")"
 trap 'rm -rf -- "${work:?}"' EXIT
 
+host="$(uname -n)"
+mode=report
+[[ ${HUB_PERF_GATE:-} == enforce ]] && mode=enforce
+
+pin=()
+if [[ $(nproc) -ge 16 ]]; then
+  hub_cpus="${AH_HUB_PERF_HUB_CPUS:-0-3}"
+  loadgen_cpus="${AH_HUB_PERF_LOADGEN_CPUS:-8-15}"
+  [[ $hub_cpus != none ]] && pin+=(--hub-cpus "$hub_cpus")
+  [[ $loadgen_cpus != none ]] && pin+=(--loadgen-cpus "$loadgen_cpus")
+fi
+
 # Scale 0.05 of the reference workload (the loadgen's default scale).
 common=(--scale 0.05 "${extra[@]}")
 
-echo "seeding (scale 0.05) in $work" >&2
-"$here/run.sh" --work "$work" --keep -- "${common[@]}" --seed-only
+echo "seeding (scale 0.05) in $work; gate mode: $mode; pinning: ${pin[*]:-none}" >&2
+"$here/run.sh" --work "$work" --keep "${pin[@]}" -- "${common[@]}" --seed-only
 
 for i in $(seq 1 "$repeats"); do
   echo "run $i/$repeats: ${duration}s measured" >&2
-  "$here/run.sh" --work "$work" --keep -- "${common[@]}" --skip-seed \
+  "$here/run.sh" --work "$work" --keep "${pin[@]}" -- "${common[@]}" --skip-seed \
     --warmup-secs 10 --duration-secs "$duration"
 done
 
-# Kept for the CI artifact when AH_HUB_PERF_REPORTS_DIR is set.
+summary=()
+[[ -n ${GITHUB_STEP_SUMMARY:-} ]] && summary=(--summary "$GITHUB_STEP_SUMMARY")
+
+status=0
+python3 -I "$here/ci_gate.py" --baseline-dir "$baselines" --host "$host" --mode "$mode" "${update[@]}" "${summary[@]}" \
+  "$work"/report-*.json | tee "$work/gate.txt" || status=$?
+
+# Kept for the CI artifact when AH_HUB_PERF_REPORTS_DIR is set: the reports,
+# the gate's table, the hub's log and the baseline gated against.
 if [[ -n ${AH_HUB_PERF_REPORTS_DIR:-} ]]; then
   mkdir -p "$AH_HUB_PERF_REPORTS_DIR"
-  cp "$work"/report-*.json "$work"/hub.stderr.log "$AH_HUB_PERF_REPORTS_DIR"/ 2>/dev/null || true
+  cp "$work"/report-*.json "$work/gate.txt" "$work"/hub.stderr.log "$AH_HUB_PERF_REPORTS_DIR"/ 2>/dev/null || true
+  cp "$baselines/$host.json" "$AH_HUB_PERF_REPORTS_DIR/baseline.json" 2>/dev/null || true
 fi
-
-python3 -I "$here/ci_gate.py" --baseline-dir "$baselines" "${update[@]}" "$work"/report-*.json
+exit "$status"
