@@ -15,14 +15,21 @@
 //! * [`client`]: the async [`client::CloudClient`] for list, get, events and
 //!   send, with the typed [`error::CloudError`];
 //! * [`state`]: [`state::derive_state`], the one function that maps a session
-//!   to a CLD-AREQ2 state, and the event helpers `status` needs.
+//!   to a CLD-AREQ2 state, and the event helpers `status` needs;
+//! * [`bundle`], [`repo_url`] and [`multi_repo`]: patch bundles, repository
+//!   URL identity and the several-repositories launch plan of CLD-AREQ8,
+//!   which `ah cloud land` (CLD-AREQ9) and the launcher use (section
+//!   "Design: `land`, patch bundles and several repositories (CLD-M5)").
 //!
 //! The client never refreshes a login: refreshing rotates the refresh token,
 //! which belongs to its holder (CLD-AREQ6, CLD-AREQ13).
 
 pub mod api;
+pub mod bundle;
 pub mod client;
 pub mod error;
+pub mod multi_repo;
+pub mod repo_url;
 pub mod state;
 pub mod token;
 
