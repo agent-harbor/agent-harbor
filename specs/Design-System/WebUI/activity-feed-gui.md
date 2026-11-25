@@ -1027,7 +1027,18 @@ make it pretty".
   the × (or the composer's ×, or Esc in the composer) cancels the fork, and
   the feed returns to normal: the point offers Fork here again and nothing
   is dimmed.
-  _Check:_ `ActivityFeed.test.tsx` (marker, move, dismiss),
+  **Placement.** Fork points (and so the marker) stand only between
+  top-level rows (`beforeRow`), never inside one: an agent question's card
+  (prompt, choices, answer field, Send) is one row. The feed's root is its
+  own stacking context (`isolate`), so a point (z-20) never paints or takes
+  the pointer over the question strip growing over the feed. The operator,
+  2026-11-25: "There is an issue within the dialogs. The "fork here" UI
+  appears when the mouse is on the line that separates the content/choices
+  from the submit button": a feed point under the open question had won the
+  strip's z-20 by document order.
+  _Check:_ `ActivityFeed.test.tsx` (marker, move, dismiss; the question is
+  one row, the feed isolated), `task-details-questions.test.tsx` (no fork
+  point in an open question, the custom form included),
   `BranchInsertionPoint.test.tsx`, `task-details-fork.test.tsx`; stories
   `pages-taskdetails--card-fork-mode` (pending) and
   `pages-taskdetails--card-fork-dismissed`.

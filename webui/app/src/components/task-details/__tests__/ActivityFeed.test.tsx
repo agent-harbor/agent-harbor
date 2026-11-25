@@ -1298,6 +1298,73 @@ describe('ActivityFeed WebUI wrapper', () => {
     ]);
   });
 
+  it('keeps an agent question and its answer controls one row: fork points only between rows, the feed isolated', async () => {
+    // The operator (2026-11-25): the "fork here" UI appeared on the line
+    // between a question's choices and its submit button. A question is one
+    // feed row; the branch points stand between top-level rows only.
+    const sessionId = 'session-question-row';
+    render(() => (
+      <ActivityFeed
+        sessionId={sessionId}
+        sessionStatus="running"
+        initialEvents={[
+          {
+            type: 'tool_execution',
+            sessionId,
+            tool_name: 'bash',
+            tool_args: { command: 'printf before' },
+            ts: '2026-07-13T20:00:01.000Z',
+          } as SessionEvent,
+          {
+            type: 'agent_question',
+            sessionId,
+            request: 'q-release',
+            kind: 'single_choice',
+            prompt: 'Tag v0.4.0 now, or wait?',
+            options: [
+              { id: 'tag', label: 'Tag now' },
+              { id: 'wait', label: 'Wait', recommended: true },
+            ],
+            ts: '2026-07-13T20:00:02.000Z',
+          } as unknown as SessionEvent,
+          {
+            type: 'tool_execution',
+            sessionId,
+            tool_name: 'bash',
+            tool_args: { command: 'printf after' },
+            ts: '2026-07-13T20:00:03.000Z',
+          } as SessionEvent,
+        ]}
+        subscribeToSessionEvents={() => vi.fn()}
+        verbosity={2}
+        onBranch={() => {}}
+        onAnswerQuestion={async () => {}}
+      />
+    ));
+
+    const card = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(
+        '.af-page-card[data-card-type="agent-question"]',
+      );
+      expect(element).not.toBeNull();
+      expect(element!.textContent).toContain('Tag v0.4.0 now, or wait?');
+      expect(element!.textContent).toContain('Tag now');
+      return element!;
+    });
+    const points = [...document.querySelectorAll('[data-testid="branch-insertion-point"]')];
+    expect(points.length).toBeGreaterThan(0);
+    // None inside the question: its prompt, choices and actions are one unit.
+    expect(card.querySelector('[data-testid="branch-insertion-point"]')).toBeNull();
+    // Each point is a sibling of the top-level rows, never inside a row.
+    for (const point of points) expect(point.closest('[data-card-id], .af-page-card')).toBeNull();
+    // The feed is its own stacking context: its fork points (z-20) cannot
+    // paint or take the pointer over what the page lays over the feed (the
+    // open question strip). jsdom has no hit testing; Storybook checks it.
+    expect(document.querySelector('[data-testid="activity-timeline"]')!.classList).toContain(
+      'isolate',
+    );
+  });
+
   it('draws the host-owned pending fork: the marker after its card, the rows past it dimmed, none once cleared', async () => {
     const [forkCardId, setForkCardId] = createSignal<string | null>(null);
     const onCancelFork = vi.fn(() => setForkCardId(null));

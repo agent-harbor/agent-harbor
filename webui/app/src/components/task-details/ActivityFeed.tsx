@@ -824,9 +824,14 @@ export function ActivityFeed(props: ActivityFeedProps) {
     return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
   };
 
+  // `isolate`: the feed is its own stacking context, so nothing inside it
+  // (the branch insertion points are z-20) paints or takes the pointer over
+  // what the page lays over the feed. Without it a fork point under the open
+  // question strip (z-20 too, earlier in the page) won by document order and
+  // showed "Fork here" inside the open question's form (TDP-AREQ7, FB-27).
   return (
     <div
-      class={`relative flex h-full min-w-0 flex-col overflow-hidden ${props.class ?? ''}`}
+      class={`relative isolate flex h-full min-w-0 flex-col overflow-hidden ${props.class ?? ''}`}
       data-testid="activity-timeline"
       data-session-id={props.sessionId ?? ''}
       data-loading={String(isLoading())}

@@ -344,7 +344,10 @@ Requirements per kind (all styles):
 - **FEED-39 Fork insertion point.** Between top-level rows, hovering (or
   focusing with the keyboard) reveals a "Fork here" line with the fork
   glyph (TDP-AREQ7 naming, 2026-11-18); it overlays the gap and moves no row
-  (no layout shift ≥ 1 px). Disabled (`--disabled`) it shows nothing or a
+  (no layout shift ≥ 1 px). Never inside a row: a question with its choices,
+  form and Send is one row. The feed is an isolated stacking context, so a
+  point never shows through an overlay above the feed (the open question
+  strip, FB-27). Disabled (`--disabled`) it shows nothing or a
   disabled cursor with a tooltip saying why.
 - **FEED-40 Fork state.** While a fork is pending, the rows after its point
   are dimmed to 45 % (`.af[data-dimmed]`; still ≥ 3:1 for their text), and

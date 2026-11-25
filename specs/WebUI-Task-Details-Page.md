@@ -526,6 +526,17 @@ height and the hit area below are kept.
   - **One pending fork.** "Fork here" between two top-level feed rows (or on
     the strip's fork point) makes a pending fork: the page holds one, and
     choosing another point moves it.
+  - **Where fork points are.** Only between top-level conversation events:
+    never inside a row, and never inside a question. A question (its prompt,
+    its choices or field, the agent's custom form and the Send) is one row
+    in the feed and one row in the question strip, with no fork point in
+    it. The feed is its own stacking context (`isolate` on
+    `activity-timeline`), so its fork points never come up through what the
+    page lays over the feed, such as an open question growing over it
+    ([feedback.md](Design-System/WebUI/feedback.md) FB-27). The operator,
+    2026-11-25: "There is an issue within the dialogs. The "fork here" UI
+    appears when the mouse is on the line that separates the
+    content/choices from the submit button".
   - **The feed's marker.** Where the fork starts, the feed shows a
     full-width divider reading **Fork starts here** (the shorter wording the
     operator allowed) in place of that point's Fork here, with the rows
