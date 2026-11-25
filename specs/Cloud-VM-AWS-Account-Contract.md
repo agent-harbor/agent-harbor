@@ -11,6 +11,8 @@ related:
   - Credential-Threat-Model.md
 ---
 
+<!-- cspell:words principalmapper -->
+
 # Cloud VM AWS Account Contract
 
 Serves: AWC-AREQ1 to AWC-AREQ10 below. Milestones:
@@ -70,12 +72,12 @@ strict service control policies).
 The contract names the roles by what they must be able to do and must not be able to do; the policy documents
 are a reference, adjustable within those limits. Role names and ARNs are parameters.
 
-| Role | Does | Must not |
-|---|---|---|
-| **Provisioner** (what `ah` assumes) | Run, describe, stop and terminate instances; create and delete security groups, key pairs, volumes, snapshots and images; manage tags; read pricing, quotas and the account's own budget | Anything in IAM or Organizations; any resource without the run tag at creation; changing or deleting a resource that lacks `ah:managed=true`; any region or instance type outside the allowlists; raising the deadline or removing the deadline tag |
-| **Guest instance profile** (optional) | Whatever the session image needs from AWS (none by default) | Anything that reaches the provisioner, the reaper or billing |
-| **Reaper** | Describe and delete `ah:managed` resources whose deadline has passed | Anything on resources without `ah:managed=true` |
-| **Budget action** | Attach the deny policy to the provisioner when the budget threshold is crossed | Anything else |
+| Role                                  | Does                                                                                                                                                                                     | Must not                                                                                                                                                                                                                                            |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Provisioner** (what `ah` assumes)   | Run, describe, stop and terminate instances; create and delete security groups, key pairs, volumes, snapshots and images; manage tags; read pricing, quotas and the account's own budget | Anything in IAM or Organizations; any resource without the run tag at creation; changing or deleting a resource that lacks `ah:managed=true`; any region or instance type outside the allowlists; raising the deadline or removing the deadline tag |
+| **Guest instance profile** (optional) | Whatever the session image needs from AWS (none by default)                                                                                                                              | Anything that reaches the provisioner, the reaper or billing                                                                                                                                                                                        |
+| **Reaper**                            | Describe and delete `ah:managed` resources whose deadline has passed                                                                                                                     | Anything on resources without `ah:managed=true`                                                                                                                                                                                                     |
+| **Budget action**                     | Attach the deny policy to the provisioner when the budget threshold is crossed                                                                                                           | Anything else                                                                                                                                                                                                                                       |
 
 A **permission boundary** (or an equivalent service control policy) caps the provisioner regardless of what
 policies are attached later. The doctor checks the effective permissions with the IAM policy simulator, not by
@@ -155,23 +157,131 @@ abandoned session, then one agent session), and costs are capped by the operator
 
 Each has a default; a team sets what it needs.
 
-| Parameter | Default | Meaning |
-|---|---|---|
-| `regions` | `[us-east-1]` | Allowed regions |
-| `network.mode` | `default-vpc` | `default-vpc`, `given` (subnet and security group ids), or `managed` (the module creates a VPC) |
-| `network.ingress` | operator's IP only | Who the per-run security group admits |
-| `instance_types` | `[t3.small, t3.medium]` | Allowlist |
-| `limits.instances`, `limits.vcpus` | 4, 8 | Concurrent maximum |
-| `limits.max_deadline` | 4 hours | Longest deadline a session may request |
-| `limits.volume_gib` | 100 | Largest volume |
-| `ami.owners` | the Agent Harbor image owner and Canonical | Where images may come from |
-| `tags.prefix`, `tags.extra` | `ah:`, none | Tag schema additions |
-| `credential.source` | `vault-static-key` | One of the five in AWC-AREQ2 |
-| `credential.session_seconds` | 3600 | Session length, at most 3600 |
-| `reaper.period`, `reaper.grace` | 10 min, 5 min | See the bound |
-| `budget.cap`, `budget.currency` | per team | Monthly cap |
-| `boundary.arn` or `scp` | module-created boundary | Permission cap |
-| `doctor.max_age` | 7 days | See AWC-AREQ6 |
+| Parameter                          | Default                                    | Meaning                                                                                         |
+| ---------------------------------- | ------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `regions`                          | `[us-east-1]`                              | Allowed regions                                                                                 |
+| `network.mode`                     | `default-vpc`                              | `default-vpc`, `given` (subnet and security group ids), or `managed` (the module creates a VPC) |
+| `network.ingress`                  | operator's IP only                         | Who the per-run security group admits                                                           |
+| `instance_types`                   | `[t3.small, t3.medium]`                    | Allowlist                                                                                       |
+| `limits.instances`, `limits.vcpus` | 4, 8                                       | Concurrent maximum                                                                              |
+| `limits.max_deadline`              | 4 hours                                    | Longest deadline a session may request                                                          |
+| `limits.volume_gib`                | 100                                        | Largest volume                                                                                  |
+| `ami.owners`                       | the Agent Harbor image owner and Canonical | Where images may come from                                                                      |
+| `tags.prefix`, `tags.extra`        | `ah:`, none                                | Tag schema additions                                                                            |
+| `credential.source`                | `vault-static-key`                         | One of the five in AWC-AREQ2                                                                    |
+| `credential.session_seconds`       | 3600                                       | Session length, at most 3600                                                                    |
+| `reaper.period`, `reaper.grace`    | 10 min, 5 min                              | See the bound                                                                                   |
+| `budget.cap`, `budget.currency`    | per team                                   | Monthly cap                                                                                     |
+| `boundary.arn` or `scp`            | module-created boundary                    | Permission cap                                                                                  |
+| `doctor.max_age`                   | 7 days                                     | See AWC-AREQ6                                                                                   |
+
+## Reference module decisions
+
+AWP4 recorded these details while it built the reference module
+([`contrib/terraform/aws-session-provisioning/`](../contrib/terraform/aws-session-provisioning/README.md)).
+They come in two groups. The settled details refine the requirements above
+and change none of them. The items pending a manager decision describe what
+the module does today where it departs from an authoritative requirement,
+goes beyond one, or assumes an interface no milestone has defined yet. An
+agent cannot settle those. Each one awaits the manager (`@nsp-mgr`), and
+until then the module's behaviour is provisional.
+
+### Settled details
+
+- **The deadline tag's form.** `ah:deadline` is UTC RFC 3339 to the second
+  with a `Z`, as in `2026-11-25T12:00:00Z`. The provisioner's policy and
+  boundary require that form (`StringLike` `????-??-??T??:??:??Z`). The reaper
+  also accepts any other valid RFC 3339 form. Reason: a policy can check a
+  fixed form, but not a parsed date.
+- **Changing the contract's tags.** After creation the provisioner can set,
+  change or remove none of the prefix's tags. A `DeleteTags` that names no
+  key is also denied, because it would remove every tag. Tags outside the
+  prefix stay free on managed resources. Reason: IAM cannot compare the old
+  and new deadline, so it cannot tell "raising the deadline" (AWC-AREQ3) from
+  any other change, and the stricter rule covers it.
+- **What the boundary enforces.** The boundary caps the provisioner at the
+  actions its policy grants. It denies other regions, other instance types,
+  larger volumes, images from owners outside `ami.owners`, creates without
+  `ah:managed=true`, `ah:run` or a well-formed `ah:deadline`, and changes to
+  unmanaged resources. The identity policy also requires `ah:session` and
+  `ah:owner`. Those two are not in the boundary because all five do not fit
+  IAM's 6144-character limit for a managed policy.
+- **Roles Anywhere trust.** The provisioner's trust policy admits Roles
+  Anywhere sessions from any trust anchor of the account in the home region
+  whose certificate subject CN is the configured one. It does not name the
+  module's anchor ARN, which exists only after apply: naming it would leave
+  the trust policy unknown in the plan and unchecked by the policy check.
+  Creating a trust anchor takes an administrator.
+- **Budget scope.** By default the budget covers the account's whole spend,
+  because a dedicated account's costs are session costs. A shared account can
+  scope it to spend tagged `ah:managed=true`, which needs that cost
+  allocation tag activated.
+- **The reaper's order and report.** The reaper deletes in this order:
+  instances, addresses (disassociated, then released), images, snapshots,
+  volumes, network interfaces, security groups, key pairs. It waits a bounded
+  time for terminations. A resource still in use after that is deferred to
+  the next run, and is not counted as a failure. Each run logs one JSON
+  report naming the layer (`L3-reaper`) and every resource. It publishes
+  counts of deleted, deferred, failed and unreapable resources. An alarm
+  fires on any failure, on any unreapable resource and on any deletion,
+  because a deletion means L1 and L2 both missed the resource. Another alarm
+  fires when the reaper has not run for three periods.
+- **Policy checks before an account exists.** The IAM policy simulator needs
+  an account. Until one exists, the module's rendered policies are checked
+  with principalmapper's local evaluator, which evaluates boundaries and
+  conditions. The evaluator is first checked against the documented AWS
+  behaviour of each construct the policies use. The doctor (AWP3) uses the
+  real simulator.
+
+### Pending manager decision
+
+- **The longest deadline (AWC-AREQ5 L5).** _Pending manager decision._ L5
+  says the permission boundary bounds the longest deadline a session may
+  request. IAM compares a condition key only with literals, so no policy can
+  deny a deadline later than now plus `limits.max_deadline`, and the module's
+  boundary does not. What the module does now: the reaper enforces the cap.
+  A resource expires at the earlier of its deadline tag and its creation time
+  plus `limits.max_deadline`. For an instance the creation time is its first
+  launch, which a stop and start does not move. A managed resource whose
+  deadline tag is missing or invalid expires at its creation time plus
+  `limits.max_deadline`. When its kind reports no creation time (addresses,
+  network interfaces, security groups), only its tag applies, and without a
+  valid tag it is reported as unreapable and alarms. `ah` is to refuse a
+  longer deadline before it calls AWS (AWP2). The AWP4 policy check asserts
+  that IAM admits a far deadline of the right form, so it does not meet
+  "a longer deadline than the cap" denied as its verification states.
+- **The provisioner key's own permissions (AWC-AREQ2).** _Pending manager
+  decision._ AWC-AREQ2 says the IAM user's only permission is
+  `sts:AssumeRole` into the provisioner role, and that `ah` rotates its key.
+  What the module does now: the user's policy and boundary grant
+  `sts:AssumeRole` and `sts:TagSession` (session tags) on the provisioner
+  role. An option, `credential.allow_key_self_rotation` (off by default),
+  also grants the user `iam:CreateAccessKey`, `iam:DeleteAccessKey`,
+  `iam:ListAccessKeys`, `iam:UpdateAccessKey` and `iam:GetAccessKeyLastUsed`
+  on itself only, so that `ah` can rotate the key with the key. With the
+  option off, nothing in the account lets `ah` rotate the key, so rotation
+  takes an administrator.
+- **The vault push interface (AWC-AREQ2, AWC-AREQ8).** _Pending manager
+  decision._ The minting recipe hands the credential to
+  `ah credentials push --kind aws-provisioner --account <label> --from-stdin`
+  as one JSON document on stdin. That command and its payload belong to AWP1
+  and do not exist yet. The recipe confines the call to one function
+  (`vault_push`), which changes when AWP1 defines the interface.
+- **Instance and vCPU counts (AWC-AREQ5 L5, AWC-AREQ8).** _Pending manager
+  decision._ L5 says service quotas bound the number of instances and vCPUs,
+  and AWC-AREQ8 lists quotas among the module's parts. Service quotas cannot
+  be set below AWS's defaults, so the module sets none. What the module does
+  now: an alarm fires when running on-demand standard vCPUs in the home
+  region exceed `limits.vcpus`. Nothing in the account watches or caps
+  `limits.instances`. The instance-type allowlist bounds each instance, `ah`
+  is to enforce the counts, and the doctor is to report the quotas.
+- **`iam:PassRole` of the guest role (AWC-AREQ3).** _Pending manager
+  decision._ AWC-AREQ3 says the provisioner may do nothing in IAM. Launching
+  an instance with an instance profile needs `iam:PassRole` of its role.
+  What the module does now: when the optional guest instance profile is
+  enabled (it is off by default), the provisioner's policy and boundary allow
+  `iam:PassRole` of that one role, to EC2 only. The provisioner has no other
+  IAM action.
 
 ## Non-goals
 
