@@ -145,50 +145,19 @@ send-and-stay shortcut are specified by the composer work that builds them.
   deliverable counts on `GET /api/v1/active-branches` (proposed fields in
   API.md, Rust follow-up); POP-29's Account, Fleet and Scheduling sections
   (deferred).
-- `platform/` (submodule) changes listed for its owners: page `<h1>` to `<h2>`
-  without mono in the hosted pages, `withPageLayout` rendering the app's
-  Portal/Admin layout.
-- `platform/` light-theme regression after the remap deletion: palette
-  classes in the hosted pages (status and plan badges about 1.3:1 in light).
-  Migration to the semantic tokens, line by line, in
-  `~/.cache/claude-tmp/design-campaign/platform-migration.md` (hue → role:
-  red → error, yellow/orange → warning, amber → waiting, green → success,
-  cyan/blue → active or brand, purple → queued; grays → text and surface
-  tokens; badges → `.chip .chip-<tone>`). Waiting on the operator's
-  permission to edit `platform/`. Files and line counts:
-  - `platform/src/admin/BreakageGroupDetailPage.tsx` (4 lines)
-  - `platform/src/admin/BreakageGroupsPage.tsx` (1 lines)
-  - `platform/src/admin/BreakageStatusBadge.tsx` (4 lines)
-  - `platform/src/admin/CustomerDetailPage.tsx` (8 lines)
-  - `platform/src/admin/CustomersPage.tsx` (3 lines)
-  - `platform/src/admin/FleetPage.tsx` (3 lines)
-  - `platform/src/admin/RevenuePage.tsx` (1 lines)
-  - `platform/src/auth/InviteAcceptPage.tsx` (2 lines)
-  - `platform/src/auth/LoginPage.tsx` (1 lines)
-  - `platform/src/auth/ResetPasswordPage.tsx` (3 lines)
-  - `platform/src/auth/SignupPage.tsx` (5 lines)
-  - `platform/src/auth/VerifyEmailPage.tsx` (2 lines)
-  - `platform/src/billing/BillingPage.tsx` (4 lines)
-  - `platform/src/billing/InvoiceTable.tsx` (3 lines)
-  - `platform/src/executors/ExecutorTable.tsx` (5 lines)
-  - `platform/src/executors/ExecutorsPage.tsx` (2 lines)
-  - `platform/src/executors/ProvisionExecutorModal.tsx` (1 lines)
-  - `platform/src/marketplace/MarketplacePage.tsx` (4 lines)
-  - `platform/src/onboarding/OnboardingWizard.tsx` (1 lines)
-  - `platform/src/settings/DangerZone.tsx` (7 lines)
-  - `platform/src/settings/OrgConfigEditorPage.tsx` (4 lines)
-  - `platform/src/settings/OrgSettingsPage.tsx` (4 lines)
-  - `platform/src/stories/onboarding/OnboardingWizard.stories.tsx` (1 lines)
-  - `platform/src/stories/portal/UsagePage.stories.tsx` (2 lines)
-  - `platform/src/subscription/PaymentMethodForm.tsx` (1 lines)
-  - `platform/src/subscription/PlanComparison.tsx` (2 lines)
-  - `platform/src/subscription/SubscriptionPage.tsx` (6 lines)
-  - `platform/src/team/ConfirmDialog.tsx` (2 lines)
-  - `platform/src/team/InviteModal.tsx` (1 lines)
-  - `platform/src/team/MembersTable.tsx` (4 lines)
-  - `platform/src/team/TeamManagementPage.tsx` (5 lines)
-  - `platform/src/team/TeamPage.tsx` (6 lines)
-  - `platform/src/usage/EnhancedUsagePage.tsx` (3 lines)
+- **Platform pages migrated** (the operator, 2026-11-25: "You can work on
+  platform pages, sure."; landed through platform `agents`, ff3ae0f, pinned
+  here): every palette class in the hosted, auth and onboarding pages
+  (33 files) uses the semantic tokens; status, role and plan badges are
+  `.chip .chip-<tone>`; destructive buttons and ConfirmDialog use `.btn`
+  and `.btn-danger`; banner text uses the `-text` tokens; the 15 hosted
+  page headings are `h2` without mono (PORT-2, PORT-5); the platform page
+  stories render in the app's portal and admin layouts (`withPortalLayout`,
+  `withAdminLayout`), auth and onboarding keep the bare page. Light: every
+  platform chip and status word ≥ 4.5:1 (≥ 5.8:1 in dark), measured over ten
+  stories. Still open: Storybook has no `platform-contract/admin` alias, so
+  the admin route stories show the open-source "available on Agent Harbor
+  Cloud" stub (unchanged by this work).
 - Verify later: the re-skipped e2e ModelsDropdown block in
   `tom-select-components.spec.ts` and the rewritten
   `model-selection-task-payload.spec.ts` (not yet run against mock_server).
