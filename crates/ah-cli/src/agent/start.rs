@@ -21702,6 +21702,12 @@ fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLau
     };
 
     config = config.env("AH_CMDTRACE_CONNECT_REDIRECTS", redirects);
+    // The host rules travel with the literal ones: they redirect the
+    // addresses the agent's own lookups return for a routed provider host
+    // (`crates/ah-command-trace-shim/src/net_redirect.rs`).
+    if let Ok(hosts) = std::env::var("AH_CMDTRACE_CONNECT_REDIRECT_HOSTS") {
+        config = config.env("AH_CMDTRACE_CONNECT_REDIRECT_HOSTS", hosts);
+    }
     // The shim propagates into every descendant on every platform, so the
     // live monitor sees what the agent's shells run and AHR event fusion can
     // attribute their syscalls. On macOS this once stopped at the agent

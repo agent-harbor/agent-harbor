@@ -8195,6 +8195,10 @@ fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
         "AH_CMDTRACE_CONNECT_REDIRECTS",
         "93.184.216.34:443=127.0.0.1:5555",
     );
+    let _hosts = EnvVarGuard::set(
+        "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS",
+        "example.com:443=127.0.0.1:5555",
+    );
     let _skip_count = EnvVarGuard::set(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV, "1");
     let _shim = EnvVarGuard::set_path(RAW_CONNECT_REDIRECT_SHIM_ENV, &shim);
     let _preload = EnvVarGuard::remove(native_preload_var());
@@ -8206,6 +8210,10 @@ fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
     assert_eq!(
         env_map.get("AH_CMDTRACE_CONNECT_REDIRECTS"),
         Some(&"93.184.216.34:443=127.0.0.1:5555".to_string())
+    );
+    assert_eq!(
+        env_map.get("AH_CMDTRACE_CONNECT_REDIRECT_HOSTS"),
+        Some(&"example.com:443=127.0.0.1:5555".to_string())
     );
     // Propagation is never scoped to the immediate child, on any platform:
     // the propagation hooks protect the images that cannot take the shim
