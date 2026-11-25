@@ -50,6 +50,13 @@ pub struct SchemaRoot {
     #[schemars(with = "ah_config_types::spend::SpendPolicyConfig")]
     pub spend: Option<ah_config_types::spend::SpendPolicyConfig>,
 
+    /// `ah cloud`, the Claude Code for web integration (`[cloud]`;
+    /// `specs/3rd-Party-Agents/Claude-Code-Web.md` § Registry). Its own schema,
+    /// as for `sandbox`, so a misspelled key inside it is reported by name.
+    #[serde(default)]
+    #[schemars(with = "ah_config_types::cloud::CloudConfig")]
+    pub cloud: Option<ah_config_types::cloud::CloudConfig>,
+
     /// Research/ask-expert configuration section.
     /// Configures defaults for the `ah agent ask-expert` command.
     pub research: Option<ah_config_types::research::ResearchConfig>,

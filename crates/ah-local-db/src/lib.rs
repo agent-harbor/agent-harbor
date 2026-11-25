@@ -18,6 +18,7 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod cloud_sessions;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
@@ -225,6 +226,18 @@ pub enum Error {
         /// The live session holding it.
         holder_session_id: String,
     },
+
+    /// CLD-AREQ1: two copies of a cloud session's record hold different
+    /// values of one launch fact. The merge names the session and the field,
+    /// and nothing was written (`cloud_sessions::CloudSessionStore`).
+    #[error("{0}")]
+    CloudSessionConflict(ah_domain_types::cloud_session::MergeConflict),
+
+    /// CLD-AREQ1: a cloud session record that may not be stored (an invalid
+    /// session id, a field that is not one short line, secret-looking text).
+    /// Nothing was written.
+    #[error("{0}")]
+    CloudSessionInvalid(ah_domain_types::cloud_session::InvalidRecord),
 }
 
 impl Error {
@@ -319,6 +332,8 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The cloud-session registry (Claude-Code-Web.md § Registry, CLD-AREQ1).
+pub use cloud_sessions::{CloudSessionStore, StoredCloudSession};
 pub use credential_pool_claims::{
     CredentialPoolClaimStore, NewPoolClaim, PoolClaim, PoolClaimRelease, PoolClaimState,
     ReserveOutcome,

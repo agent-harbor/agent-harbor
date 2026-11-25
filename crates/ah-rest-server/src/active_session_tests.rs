@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Tests of the active-session topic (HHP-M4's interface).
 
 use std::collections::HashMap;
@@ -146,12 +149,24 @@ fn subscribe_serves_the_ring_after_the_cursor_and_names_the_history_gap() {
 
     // Older than the ring: the gap (after 1, before 3), then the ring.
     let sub = t.subscribe(Some(1));
-    assert_eq!(sub.history, Some(HistoryGap { after: Some(1), before: Some(3) }));
+    assert_eq!(
+        sub.history,
+        Some(HistoryGap {
+            after: Some(1),
+            before: Some(3)
+        })
+    );
     assert_eq!(seqs(&sub.backlog), vec![3, 4, 5]);
 
     // From the beginning.
     let sub = t.subscribe(None);
-    assert_eq!(sub.history, Some(HistoryGap { after: None, before: Some(3) }));
+    assert_eq!(
+        sub.history,
+        Some(HistoryGap {
+            after: None,
+            before: Some(3)
+        })
+    );
 }
 
 #[test]
@@ -162,7 +177,13 @@ fn topic_entered_mid_session_names_its_earlier_events_as_history() {
         ActiveSessionConfig::default(),
     );
     let sub = t.subscribe(None);
-    assert_eq!(sub.history, Some(HistoryGap { after: None, before: Some(100) }));
+    assert_eq!(
+        sub.history,
+        Some(HistoryGap {
+            after: None,
+            before: Some(100)
+        })
+    );
     assert!(sub.backlog.is_empty());
     assert_eq!(sub.last_seq(), Some(99));
     assert_eq!(t.publish(event(100), 1).seq(), 100);
@@ -174,7 +195,10 @@ fn topic_entered_mid_session_names_its_earlier_events_as_history() {
 async fn unsequenced_topic_sends_subscribers_to_history_until_sequenced() {
     let map = ActiveSessions::default();
     let t = map.get_or_enter("s1", || {
-        (ActiveSessionMeta::new(session("s1", SessionStatus::Running)), SEQ_UNKNOWN)
+        (
+            ActiveSessionMeta::new(session("s1", SessionStatus::Running)),
+            SEQ_UNKNOWN,
+        )
     });
     assert!(!t.is_sequenced());
     assert_eq!(t.last_seq(), None);
@@ -182,7 +206,13 @@ async fn unsequenced_topic_sends_subscribers_to_history_until_sequenced() {
     // Before the first publish: everything after the cursor is history,
     // open-ended.
     let mut early = t.subscribe(Some(10));
-    assert_eq!(early.history, Some(HistoryGap { after: Some(10), before: None }));
+    assert_eq!(
+        early.history,
+        Some(HistoryGap {
+            after: Some(10),
+            before: None
+        })
+    );
     assert!(early.backlog.is_empty());
     assert!(!early.cursor_ahead);
 
@@ -204,7 +234,13 @@ async fn unsequenced_topic_sends_subscribers_to_history_until_sequenced() {
 
     // A later subscriber sees the usual gap before the ring.
     let late = t.subscribe(None);
-    assert_eq!(late.history, Some(HistoryGap { after: None, before: Some(41) }));
+    assert_eq!(
+        late.history,
+        Some(HistoryGap {
+            after: None,
+            before: Some(41)
+        })
+    );
     assert_eq!(seqs(&late.backlog), vec![41, 42]);
 }
 
@@ -325,10 +361,16 @@ fn ended_topics_are_evicted_after_they_linger() {
         ..Default::default()
     });
     let running = map.get_or_enter("run", || {
-        (ActiveSessionMeta::new(session("run", SessionStatus::Running)), 1)
+        (
+            ActiveSessionMeta::new(session("run", SessionStatus::Running)),
+            1,
+        )
     });
     let ending = map.get_or_enter("end", || {
-        (ActiveSessionMeta::new(session("end", SessionStatus::Running)), 1)
+        (
+            ActiveSessionMeta::new(session("end", SessionStatus::Running)),
+            1,
+        )
     });
     assert_eq!(map.len(), 2);
     ending.update_meta(|m| {
@@ -354,7 +396,10 @@ fn get_or_enter_initializes_a_topic_once() {
     let inits = AtomicUsize::new(0);
     let init = || {
         inits.fetch_add(1, Ordering::SeqCst);
-        (ActiveSessionMeta::new(session("s1", SessionStatus::Running)), 7)
+        (
+            ActiveSessionMeta::new(session("s1", SessionStatus::Running)),
+            7,
+        )
     };
     let a = map.get_or_enter("s1", init);
     let b = map.get_or_enter("s1", init);
@@ -386,4 +431,58 @@ fn durable_offset_only_advances_and_writer_slot_swaps() {
     assert_eq!(t.durable_offset(), 100);
     assert!(t.writer().is_none());
     assert!(t.set_writer(None).is_none());
+}
+
+#[test]
+fn publish_as_sequences_an_unsequenced_topic_and_ignores_a_retried_publish() {
+    let topic = ActiveSession::new(
+        ActiveSessionMeta::new(session("s1", SessionStatus::Running)),
+        SEQ_UNKNOWN,
+        ActiveSessionConfig::default(),
+    );
+    assert_eq!(topic.publish_as(5, event(5), 1).seq(), 5);
+    assert_eq!(topic.publish_as(6, event(6), 1).seq(), 6);
+    let renumbers = topic_renumbers_total();
+    // A retried delivery projection publishes the same event again.
+    let again = topic.publish_as(5, event(5), 1);
+    assert_eq!(again.seq(), 5);
+    assert_eq!(topic.last_seq(), Some(6));
+    assert_eq!(topic.meta().events_published, 2);
+    assert_eq!(topic_renumbers_total(), renumbers);
+    assert_eq!(seqs(&topic.subscribe(Some(4)).backlog), vec![5, 6]);
+}
+
+#[tokio::test]
+async fn publish_as_renumbers_a_topic_the_store_disagrees_with() {
+    let topic = topic(ActiveSessionConfig::default());
+    topic.publish(event(1), 1);
+    topic.publish(event(2), 1);
+    let mut follower = topic.subscribe(Some(2));
+    let renumbers = topic_renumbers_total();
+
+    // The store says this is its 10th event: the topic missed some.
+    assert_eq!(topic.publish_as(10, event(10), 1).seq(), 10);
+    assert_eq!(topic_renumbers_total(), renumbers + 1);
+    // The follower's cursor came from the old numbering: it is told it
+    // lagged, and then follows the new numbering.
+    assert!(matches!(
+        follower.recv().await,
+        Some(Delivery::Lagged { after: Some(2) })
+    ));
+    topic.publish_as(11, event(11), 1);
+    match follower.recv().await {
+        Some(Delivery::Event(e)) => assert_eq!(e.seq(), 11),
+        other => panic!("expected event 11, got {other:?}"),
+    }
+    // The ring holds only the new numbering; a subscriber from before it
+    // reads the rest from history.
+    let late = topic.subscribe(Some(2));
+    assert_eq!(seqs(&late.backlog), vec![10, 11]);
+    assert_eq!(
+        late.history,
+        Some(HistoryGap {
+            after: Some(2),
+            before: Some(10)
+        })
+    );
 }

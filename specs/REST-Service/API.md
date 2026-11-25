@@ -297,10 +297,24 @@ and replays the reference workload: `N` sessions appending AHR frames at
 production-shaped rates, `M` SSE followers, late joiners, and the WebUI's and
 the CLI's polls at their default intervals. It reports p50, p99 and p99.9 per
 target of HPA-AREQ2, the hub's CPU, bytes read and RSS, and the longest Tokio
-worker busy period, as JSON and as a table. A scaled-down run (factor 0.05) is
-part of CI and fails on a regression of more than 25 % against the stored
-baseline of the CI host; the full run is made on reference-class hardware
-before a change to a hot path lands.
+worker busy period, as JSON and as a table. A request is measured by its
+start; one still open when the run's drain ends counts as incomplete. The full
+run is made on reference-class hardware before a change to a hot path lands.
+
+A scaled-down run (factor 0.05) is part of CI, gated against the stored
+baseline of the CI host. A path regresses when its p99 rises more than 25 %
+over the baseline's, or when the requests it leaves incomplete per run rise by
+more than max(1, 10 %) over the baseline's (both counts jitter between runs). Incomplete requests are a property of today's hub (the
+pathology this work tracks), so a first baseline is stored with them. A run in
+which a path's error rate is over 1 % is never stored: that is a broken harness
+or setup. An improvement (fewer incomplete requests, a lower p99) never fails
+and is reported as one. The baseline follows an improvement only through a
+manual re-baselining (`workflow_dispatch` with `update_baseline`), never
+automatically, so a lucky run never becomes the reference. Until this
+requirement is approved the gate runs report-only: it stores the baseline and
+publishes the table (step summary and artifact) and a `REGRESSION` line, but
+does not fail the build. The repository variable `HUB_PERF_GATE=enforce` makes
+it blocking.
 
 #### The enrollment channel (server ⇄ executor)
 
