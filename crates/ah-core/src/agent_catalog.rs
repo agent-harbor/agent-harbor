@@ -363,6 +363,7 @@ impl RemoteAgentCatalog {
             "cursor-cli" => AgentSoftware::CursorCli,
             "goose" => AgentSoftware::Goose,
             "grok" => AgentSoftware::Grok,
+            "minimax-code" => AgentSoftware::MinimaxCode,
             "agy" | "antigravity" => AgentSoftware::AntiGravity,
             _ => return None,
         };
@@ -636,6 +637,40 @@ impl RemoteAgentCatalog {
                 },
                 default_model: ah_domain_types::model_defaults::identifiers::GROK_BUILD.to_string(),
                 acp_stdio_launch_command: None,
+            },
+            // MiniMax Code (`mcode`): native TUI, headless `mcode exec`, and ACP
+            // (`mcode acp`), which `ah agent models` probes for the live model
+            // list before falling back to these.
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::MinimaxCode,
+                    version: "latest".to_string(),
+                },
+                display_name: "MiniMax Code".to_string(),
+                description: "MiniMax's MiniMax Code CLI agent with headless, native TUI, and \
+                              ACP modes."
+                    .to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    supported_models: vec![
+                        ah_domain_types::model_defaults::identifiers::MINIMAX_M3.to_string(),
+                        ah_domain_types::model_defaults::identifiers::MINIMAX_M3_1_FLASH
+                            .to_string(),
+                    ],
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
+                    capabilities: vec![
+                        ah_domain_types::AgentCapability::CodeGeneration,
+                        ah_domain_types::AgentCapability::FileEditing,
+                        ah_domain_types::AgentCapability::TerminalAccess,
+                        ah_domain_types::AgentCapability::AutonomousExecution,
+                    ],
+                },
+                default_model: ah_domain_types::model_defaults::identifiers::MINIMAX_M3.to_string(),
+                acp_stdio_launch_command: Some(AcpLaunchCommand {
+                    binary: "mcode".into(),
+                    args: vec!["acp".to_string()],
+                }),
             },
             // Sourcegraph Amp Code
             ah_domain_types::AgentMetadata {
@@ -930,6 +965,10 @@ impl LocalAgentCatalog {
                 binary: "grok".into(),
                 args: vec!["agent".to_string(), "stdio".to_string()],
             }),
+            AgentSoftware::MinimaxCode => Some(AcpLaunchCommand {
+                binary: "mcode".into(),
+                args: vec!["acp".to_string()],
+            }),
             // agy has no ACP transport.
             AgentSoftware::AntiGravity => None,
             _ => None,
@@ -954,6 +993,7 @@ impl LocalAgentCatalog {
             AgentSoftware::Opencode,
             AgentSoftware::Goose,
             AgentSoftware::Grok,
+            AgentSoftware::MinimaxCode,
             AgentSoftware::Amp,
             AgentSoftware::AntiGravity,
         ]
@@ -1096,6 +1136,21 @@ impl LocalAgentCatalog {
                         AgentCapability::AutonomousExecution,
                     ],
                     None,
+                ),
+                AgentSoftware::MinimaxCode => (
+                    "MiniMax Code".to_string(),
+                    "MiniMax's MiniMax Code CLI agent".to_string(),
+                    false,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                        AgentCapability::TerminalAccess,
+                        AgentCapability::AutonomousExecution,
+                    ],
+                    Some(AcpLaunchCommand {
+                        binary: "mcode".into(),
+                        args: vec!["acp".to_string()],
+                    }),
                 ),
                 AgentSoftware::Amp => (
                     "Amp Code".to_string(),
@@ -1382,6 +1437,27 @@ impl AgentsEnumerator for MockAgentsEnumerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MiniMax Code campaign M15: the default catalog lists MiniMax Code with
+    /// the models 0.7.6 offers over ACP, `MiniMax-M3` the default, and `mcode
+    /// acp` as the launch `ah agent models` probes.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn default_catalog_lists_minimax_code() {
+        let catalog = RemoteAgentCatalog::default_catalog();
+        let mcode = catalog
+            .find_agent(&AgentSoftware::MinimaxCode, "latest")
+            .expect("MiniMax Code is in the default catalog");
+        assert_eq!(mcode.display_name, "MiniMax Code");
+        assert_eq!(mcode.default_model, "MiniMax-M3");
+        assert_eq!(
+            mcode.capabilities.supported_models,
+            vec!["MiniMax-M3".to_string(), "MiniMax-M3.1-Flash".to_string()]
+        );
+        let launch = mcode.acp_stdio_launch_command.as_ref().expect("ACP launch");
+        assert_eq!(launch.binary, std::path::PathBuf::from("mcode"));
+        assert_eq!(launch.args, vec!["acp".to_string()]);
+    }
 
     /// The bridge's generic default uses the policy label; explicitly named
     /// older model families keep their own labels.
