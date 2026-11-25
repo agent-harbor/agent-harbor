@@ -20,6 +20,14 @@ last_updated: 2026-11-24
 > describing here shuold be specified once in the spec and it should govern
 > both the tray icon popup and this popup." The approved text below is kept;
 > the amended passages are marked _Amended 2026-11-24_.
+>
+> ☐ **Under redesign (2026-11-25).** The operator released the earlier
+> visualization requirements of this popup and the WebUI dialog ("You can
+> drop the specific requirements I had for how to visualize it"). The
+> brief is
+> [Fleet-Summary.md → What the summary is for](Fleet-Summary.md#what-the-summary-is-for),
+> and the candidate concepts are in [Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog).
+> The layout below stays until the operator chooses one.
 
 ## Summary
 

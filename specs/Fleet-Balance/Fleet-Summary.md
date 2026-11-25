@@ -3,7 +3,7 @@ status: Draft
 last_updated: 2026-11-24
 ---
 
-<!-- cspell:words AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi Recalc -->
+<!-- cspell:words AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi Recalc fleetdialogconcepts -->
 
 # Fleet Summary
 
@@ -21,6 +21,10 @@ last_updated: 2026-11-24
 > rows and the operator's drill-down; the tray popup's 96 px square is ☐
 > planned. No server computes the balance or the operator supply yet (G2, G3,
 > G7, G8), so production shows their designed unavailable states.
+> ☐ **Under redesign (2026-11-25):** the dialog's and the tray popup's
+> visualization ([§ What the summary is for](#what-the-summary-is-for) is
+> the brief), and the strip's CPU tile, now a time series
+> ([§ The top row](#the-top-row)).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. The WebUI presentation
 > is implemented against the data the server serves today; every read below
 > marked **gap** shows its designed unavailable state until the server adds it.
@@ -105,6 +109,82 @@ And on the CPU indicator (verbatim):
 > contribute emptry pixel columns in the image proportionally to their number
 
 <!-- cspell:enable -->
+
+## What the summary is for
+
+<!-- cspell:disable -->
+
+The operator, 2026-11-25 (verbatim): "I'm still not particularly happy about
+the design of the popup itself. You can drop the specific requirements I had
+for how to visualize it and then try to rethink what it tries to achieve and
+the build a design that faciliates this by thinking from first principles."
+
+<!-- cspell:enable -->
+
+This section is design-independent: it states what the dialog and the tray
+popup are for, and every presentation is judged against it. How they show it
+is [under redesign](#the-dialog).
+
+**The questions the operator brings**, in the order they are asked at a
+glance. Each is grounded in the suite's goals
+([Fleet-Balance.md → Summary](Fleet-Balance.md#summary): throughput runs at
+the rate of the scarcest of four capacities, surplus in the others is wasted,
+some of it for good):
+
+1. **Is the fleet working?** Are sessions running and burning tokens at the
+   rate the operator wants, and are the machines up? (the
+   [vital signs](#vital-signs); FBAL-AREQ11's "are we below or above the
+   desired token burn rate").
+2. **Is anything waiting on me?** How many sessions wait for the operator's
+   input and for how long. The operator is one of the four capacities
+   ([FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)),
+   and the only one the operator can act on in seconds by answering.
+3. **What limits throughput right now?** Which of inference, compute,
+   backlog and operator binds, and how much the fleet would run if it did
+   not ([FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown)).
+4. **What is going to waste?** The slack in the other three, and above all
+   the perishable part: quota that resets unused, rented machines that idle
+   ([Balance-Model.md → Perishable surplus](Balance-Model.md#perishable-surplus)).
+5. **What should I do about it?** The one or two remedies that act on the
+   limit, ready to run ([Remedies.md](Remedies.md); FBAL-AREQ3 to AREQ5,
+   AREQ13).
+6. **Is it getting better or worse?** The last hour and the last day of the
+   same answers, so a limit that just appeared reads differently from one
+   that has held all day.
+
+Deeper questions (how one factor behaved over a week, which executor runs
+hot, which account is at its cap) belong to the drill-downs and the pages
+that own them; the summary answers the six and links there.
+
+**Who opens it and when.**
+
+- **From the WebUI strip**, at the desk, mid-work: the operator saw a tile
+  move (a sessions line climbing in the waiting colour, a burn below its
+  target, the CPU above its ideal) and clicked that tile. They arrive with a
+  suspicion about one factor and want it confirmed or dismissed, then the
+  remedy, then back to work: seconds, not minutes.
+- **From the tray**, outside the app: the icon looked wrong (stalled, idle,
+  below target) or it is a routine check between other work. No suspicion
+  yet: they want the verdict first, in a 360 px window, and the app opened
+  on the right page only if something needs them.
+- **Not** for monitoring over hours: Grafana holds that
+  ([FBAL-AREQ14](Fleet-Balance.md#fbal-areq14-the-capacity-metrics-are-ready-for-prometheus-and-grafana)).
+
+**Constraints.**
+
+- **A glance surface.** About 500 × 600 px in the WebUI dialog, 360 px wide
+  and at most 560 px tall in the tray. The six answers fit without
+  scrolling; anything longer is a drill-down.
+- **Live.** The numbers change while it is open (the activity stream every
+  2 s, the rest every 60 s); nothing jumps, flickers or animates for its own
+  sake ([§ Updates in real time](#updates-in-real-time)).
+- **Honest about what is missing.** Until the server serves G1 to G8, most
+  of questions 3 to 6 have no source. Each presentation has a designed state
+  for every gap that still answers what the available reads can (sessions,
+  burn, waiting, executors online, account windows) and names what is
+  missing, never a placeholder number.
+- **One definition.** The tray and the WebUI answer the same six questions
+  from the same reads ([FBAL-AREQ11](Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)).
 
 ## Design principles
 
@@ -203,7 +283,73 @@ receives while open: the series then starts when the presentation opened and
 says so ("since 10:02"), and a stretch with no frames is a gap in the line,
 never a bridged segment.
 
+### Fleet CPU over time
+
+The operator, 2026-11-25 (verbatim):
+
+<!-- cspell:disable -->
+
+> I have a new idea to try for the CPU usage indicator. Let's make it a
+> time-series like the other indicators. We'll draw 3 lines: average CPU
+> load across hosts, highest CPU load across the online executors and lowest
+> CPU load across the online executors. We can potentially draw the average
+> as a numeric value in one of the corners of the indicator if there is
+> enough room and it looks good (the other corner still carries the M/N
+> count or it can carry a red count for the offline executors; it can also
+> shorten N/N to just a green N for the happy case I guess).
+
+<!-- cspell:enable -->
+
+The glance's CPU is a **time series** of three loads per sample, over the
+online executors (`webui/shared/src/lib/fleet-summary/cpu-series.ts`):
+
+```text
+load      = an executor's CPU demand (util + pressure, § Fleet CPU profile)
+average   = mean load of the online executors (each machine weighs the same)
+highest   = max load;  lowest = min load
+counts    = online, all, overloaded (the profile's overload rule)
+```
+
+A load is a share of the machine's cores, so an executor whose tasks queue
+for a CPU reads above 100 %. **Sampling**: one sample per CPU read (every
+60 s while the page is visible), and before the page opened the server's
+history (G4's `…/cpu/history`, one sample a minute); a stretch over three
+minutes without a sample, or a sample with no executor online, is a gap in
+the lines, never a bridge.
+
+**Drawing** (`CpuLoadChart`): the strip's lines style. The average is the
+1.5 px line with a dot on its latest sample; the highest and the lowest are
+**thin light lines** (1 px, the brand colour at 45 %); the ideal
+(`fleet.pulse.cpu-target`, 75 %) is the thin solid reference line at two
+thirds of the height, and the scale's top is 1.5 ideals (112.5 %), higher
+loads capped there. Every line is drawn in the brand colour below the ideal
+and, above it, in a vertical gradient from the warning colour at the ideal
+to the error colour at the top, so an overloaded machine shows as the
+highest line turning red, the whole fleet overloaded as the average doing
+so.
+
+**Lines rather than a band.** Both were drawn at the strip's 10 px in every
+CPU scenario (the temporary `experiments-fleetdialogconcepts--cpu-tile-variants`
+story). Three lines are what the operator described and keep the strip's
+one style; a band between the highest and the lowest floods the slot when
+the spread is wide (500 machines from 5 % to 147 %: the band covers the
+whole height and the ideal line disappears under it), while the two thin
+lines leave the ideal and the average readable at any spread.
+
+**The executors' corner.** All online: their number in the success colour
+("6"). Some offline: a **red count of the offline ones** after a dashed
+circle (offline is dotted everywhere in the summary): "◌1", "◌46". Chosen
+over "M/N" because "454/500" beside the average overflows the tile at the
+288 and 266 px sidebars (67 px of text in 63 and 56 px), and because the
+red count says the one thing to act on and is absent when there is
+nothing. The words are in the tile's name and tooltip ("5 of 6 executors
+online, 1 offline").
+
 ### Fleet CPU profile
+
+_Since 2026-11-25 the profile is not in the strip (the CPU tile is the time
+series above); it stays the dialog's per-machine view of the compute
+drill-down while the dialog is under redesign._
 
 The operator's design went through three steps on 2026-11-24: one vertical
 bar per executor sorted by CPU use (above), then horizontal rows, and then,
@@ -328,6 +474,14 @@ presentation draws it:
   24 h, rented compute idle over an hour), in the warning colour with a ⚠ glyph.
 
 #### The balance square
+
+> **Under redesign (2026-11-25).** The operator released the earlier
+> visualization requirements of the dialog and the tray popup ("You can drop
+> the specific requirements I had for how to visualize it"), the balance
+> square and the factor rows included. Candidate concepts are in the
+> temporary `experiments-fleetdialogconcepts--*` stories; until the operator
+> chooses one, the implemented dialog described here stays as it is, and the
+> [purpose](#what-the-summary-is-for) is the brief every concept answers.
 
 _Proposed 2026-11-24, awaiting the operator; implemented in the WebUI dialog
 (152 px) the same day, the tray's 96 px one planned._ The operator asked:
@@ -530,21 +684,21 @@ The summary's reads, all on the local daemon or the WebUI's server, with the
 WebUI session cookie or the GUI token
 ([Fleet-Popup.md → Data feed](Fleet-Popup.md#data-feed)):
 
-| #   | Read                                                                                              | Carries                                                                                                                                                          | Status                                                                                                                                                                                                                                        |
-| --- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A1  | `GET /api/v1/metrics/tokens?scope=fleet` (SSE, a frame every 2 s)                                 | `activeAgents`, `tokensPerSec`, `targetTokensPerSec`, `idleSinceMs`, `scope`, `degraded`, `executors[]` (`deviceName`, `activeAgents`, `tokensPerSec`, `online`) | **Available** (`crates/ah-rest-server/src/tray_metrics.rs`). `rateHistory` is on local frames only; a fleet frame has none. `501` without tray metrics.                                                                                       |
-| A2  | `GET /api/v1/account-limits`                                                                      | Per account: `availability`, `windows[]` (`window_kind`, `used_percent`, `status`, `reset_at_ms`)                                                                | **Available** (AL5)                                                                                                                                                                                                                           |
-| A3  | `GET /api/v1/account-limits/{account_id}/history?window_kind=&since_ms=&limit=`                   | Readings of one window: `observed_at_ms`, `used_percent`, `status`, `reset_at_ms`; every reading 48 h, hourly to 30 d, daily to 180 d                            | **Available** (AL18)                                                                                                                                                                                                                          |
-| A5  | `GET /api/v1/executors/summary`                                                                   | `total`, `available`, `byOs`, `servers[]`                                                                                                                        | **Available.** One read shared with the navbar's "N/M executors" badge (`webui/app/src/services/executor-summary.ts`, 30 s)                                                                                                                   |
-| A4  | `GET /api/v1/inbox`                                                                               | Items waiting on the operator, each with `session.id`, `kind` and `enteredAt`                                                                                    | **Available** (the WebUI's InboxContext keeps it live)                                                                                                                                                                                        |
-| G1  | `GET /api/v1/metrics/tokens/history?from=&to=&step=&scope=`                                       | `samples[]`: `at`, `activeAgents`, `tokensPerSec`, `targetTokensPerSec`                                                                                          | **Gap.** The feed keeps 30 s in memory and stores nothing.                                                                                                                                                                                    |
-| G2  | `GET /api/v1/fleet/balance` and the `balance` SSE event                                           | The snapshot ([Balance-Model.md → Interfaces](Balance-Model.md#interfaces)), plus the factor verdicts the machines row reads                                     | **Gap** (FBAL-M1/M3). Needs the Fleet-Capacity signals, none of which is implemented.                                                                                                                                                         |
-| G3  | `GET /api/v1/fleet/balance/history?from=&to=&step=&pool=`                                         | Samples and waste events; the sample fields this document adds below                                                                                             | **Gap**                                                                                                                                                                                                                                       |
-| G4  | `GET /api/v1/fleet/executors/cpu`; history `GET /api/v1/fleet/balance/history?…&detail=executors` | Per executor: `cores`, `cpu_util`, `load1`, `psi_cpu_some`, `steal`, `online`; the history adds `busy_cores` and `sessions` per sample                           | **Gap.** The heartbeat carries `load` and `free_slots` only; the `ResourceUsage` CPU counters ([Executor-Enrollment.md §6.7](../Executor-Enrollment.md#67-scheduling-hook)) are specified and not sent. No CPU measure exists anywhere today. |
-| G5  | `GET /api/v1/fleet/remedies?status=offered`                                                       | Ranked offered remedies with `summary`, `runs_inline` and `href`                                                                                                 | **Gap** (Remedies.md). The three fields are added here.                                                                                                                                                                                       |
-| G6  | `GET /api/v1/inbox/response-times?window=24h`                                                     | `window_seconds`, `count`, `median_seconds`, `p90_seconds` of answered requests                                                                                  | **Gap.** The inbox serves the items waiting now; nothing records when or why an item left.                                                                                                                                                    |
-| G7  | `GET /api/v1/inbox/response-times/history?from=&to=&step=`                                        | Per step: `count`, `median_seconds`, `p90_seconds`, `present_median_seconds`, and `by_responder` (`operator`, `manager`, `auto_answer`)                          | **Gap** (proposed 2026-11-24, [Operator-Capacity.md](Operator-Capacity.md)). Needs G6's exit records and their responder.                                                                                                                     |
-| G8  | `GET /api/v1/operator/attention?from=&to=&step=` (local daemon only)                              | Per step and surface: `active_seconds`, `input_characters` by mode, `input_events` by action, `read_words_estimated` by method                                   | **Gap** (proposed 2026-11-24). The front-ends report nothing yet. Served to the operator's own GUI token or session only ([Operator-Capacity.md → Privacy](Operator-Capacity.md#privacy-and-consent)).                                        |
+| #   | Read                                                                                                                  | Carries                                                                                                                                                                                                       | Status                                                                                                                                                                                                                                        |
+| --- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A1  | `GET /api/v1/metrics/tokens?scope=fleet` (SSE, a frame every 2 s)                                                     | `activeAgents`, `tokensPerSec`, `targetTokensPerSec`, `idleSinceMs`, `scope`, `degraded`, `executors[]` (`deviceName`, `activeAgents`, `tokensPerSec`, `online`)                                              | **Available** (`crates/ah-rest-server/src/tray_metrics.rs`). `rateHistory` is on local frames only; a fleet frame has none. `501` without tray metrics.                                                                                       |
+| A2  | `GET /api/v1/account-limits`                                                                                          | Per account: `availability`, `windows[]` (`window_kind`, `used_percent`, `status`, `reset_at_ms`)                                                                                                             | **Available** (AL5)                                                                                                                                                                                                                           |
+| A3  | `GET /api/v1/account-limits/{account_id}/history?window_kind=&since_ms=&limit=`                                       | Readings of one window: `observed_at_ms`, `used_percent`, `status`, `reset_at_ms`; every reading 48 h, hourly to 30 d, daily to 180 d                                                                         | **Available** (AL18)                                                                                                                                                                                                                          |
+| A5  | `GET /api/v1/executors/summary`                                                                                       | `total`, `available`, `byOs`, `servers[]`                                                                                                                                                                     | **Available.** One read shared with the navbar's "N/M executors" badge (`webui/app/src/services/executor-summary.ts`, 30 s)                                                                                                                   |
+| A4  | `GET /api/v1/inbox`                                                                                                   | Items waiting on the operator, each with `session.id`, `kind` and `enteredAt`                                                                                                                                 | **Available** (the WebUI's InboxContext keeps it live)                                                                                                                                                                                        |
+| G1  | `GET /api/v1/metrics/tokens/history?from=&to=&step=&scope=`                                                           | `samples[]`: `at`, `activeAgents`, `tokensPerSec`, `targetTokensPerSec`                                                                                                                                       | **Gap.** The feed keeps 30 s in memory and stores nothing.                                                                                                                                                                                    |
+| G2  | `GET /api/v1/fleet/balance` and the `balance` SSE event                                                               | The snapshot ([Balance-Model.md → Interfaces](Balance-Model.md#interfaces)), plus the factor verdicts the machines row reads                                                                                  | **Gap** (FBAL-M1/M3). Needs the Fleet-Capacity signals, none of which is implemented.                                                                                                                                                         |
+| G3  | `GET /api/v1/fleet/balance/history?from=&to=&step=&pool=`                                                             | Samples and waste events; the sample fields this document adds below                                                                                                                                          | **Gap**                                                                                                                                                                                                                                       |
+| G4  | `GET /api/v1/fleet/executors/cpu` and `…/cpu/history`; history `GET /api/v1/fleet/balance/history?…&detail=executors` | Per executor: `cores`, `cpu_util`, `load1`, `psi_cpu_some`, `steal`, `online`; `…/cpu/history` the fleet's mean, min and max load per minute; the balance history adds `busy_cores` and `sessions` per sample | **Gap.** The heartbeat carries `load` and `free_slots` only; the `ResourceUsage` CPU counters ([Executor-Enrollment.md §6.7](../Executor-Enrollment.md#67-scheduling-hook)) are specified and not sent. No CPU measure exists anywhere today. |
+| G5  | `GET /api/v1/fleet/remedies?status=offered`                                                                           | Ranked offered remedies with `summary`, `runs_inline` and `href`                                                                                                                                              | **Gap** (Remedies.md). The three fields are added here.                                                                                                                                                                                       |
+| G6  | `GET /api/v1/inbox/response-times?window=24h`                                                                         | `window_seconds`, `count`, `median_seconds`, `p90_seconds` of answered requests                                                                                                                               | **Gap.** The inbox serves the items waiting now; nothing records when or why an item left.                                                                                                                                                    |
+| G7  | `GET /api/v1/inbox/response-times/history?from=&to=&step=`                                                            | Per step: `count`, `median_seconds`, `p90_seconds`, `present_median_seconds`, and `by_responder` (`operator`, `manager`, `auto_answer`)                                                                       | **Gap** (proposed 2026-11-24, [Operator-Capacity.md](Operator-Capacity.md)). Needs G6's exit records and their responder.                                                                                                                     |
+| G8  | `GET /api/v1/operator/attention?from=&to=&step=` (local daemon only)                                                  | Per step and surface: `active_seconds`, `input_characters` by mode, `input_events` by action, `read_words_estimated` by method                                                                                | **Gap** (proposed 2026-11-24). The front-ends report nothing yet. Served to the operator's own GUI token or session only ([Operator-Capacity.md → Privacy](Operator-Capacity.md#privacy-and-consent)).                                        |
 
 What the backend must add, by gap:
 
@@ -590,7 +744,14 @@ cpu_util × cores` and `sessions` at the balance sample interval with the
   balance history's retention and serves them under `detail=executors` as
   `"executors": [{"executor", "ownership", "cores", "samples": [{"at",
 "busy_cores" | null, "sessions"}]}]` (`null` while offline). Visibility
-  follows `ah executor list`.
+  follows `ah executor list`. _Added 2026-11-25:_ the fleet's CPU over time
+  for the strip's CPU tile, from the same per-executor values:
+  `GET /api/v1/fleet/executors/cpu/history?from=&to=&step=60s` →
+  `{"steps": [{"at", "online", "total", "mean" | null, "min" | null, "max"
+| null, "overloaded"}]}`, the loads being each step's
+  [CPU demand](#fleet-cpu-over-time) across the online executors (`null`
+  with none online), kept for 24 h. Until it is served the tile starts when
+  the page opened.
 
 - **G6 — response times.** The inbox records each item's exit with its time
   and its cause (`answered`, or `withdrawn` when the session stopped,
@@ -629,6 +790,14 @@ read. It reads the specified path in every build, so a server that adds a
 read is presented without a client change.
 
 ## Tray presentation
+
+> **Under redesign (2026-11-25).** The operator released the earlier
+> visualization requirements of the dialog and the tray popup ("You can drop
+> the specific requirements I had for how to visualize it"), the balance
+> square and the factor rows included. Candidate concepts are in the
+> temporary `experiments-fleetdialogconcepts--*` stories; until the operator
+> chooses one, the presentation described here stays as specified, and the
+> [purpose](#what-the-summary-is-for) is the brief every concept answers.
 
 The tray popup ([Fleet-Popup.md](Fleet-Popup.md)) presents this content in a
 360 px window and stays a glance surface (no time axes, no drill-down in the
@@ -701,8 +870,8 @@ The operator, 2026-11-24 (verbatim):
   has its way back to the overview). The tiles, left to
   right, each a value line over a 10 px graphic, the three graphics alike:
   **lines** (1.5 px, straight segments; the session counts as steps), a
-  thin solid reference line where there is one, and only the CPU profile's
-  line over a faint area, so its excess above the ideal can be shaded. The
+  thin solid reference line where there is one, and whatever rises above
+  the CPU's ideal drawn from the warning to the error colour. The
   operator chose this style over filled, stacked, faded and stepped
   alternatives (2026-11-24: "I think we can keep the lines indicators"):
   - **sessions**: the working sessions and, at the right, the operator
@@ -715,10 +884,12 @@ The operator, 2026-11-24 (verbatim):
     line and the **target as a thin solid line**, the scale reaching
     1.5 × the target so the target sits at two thirds of the height and a
     rate above or below it reads against a fixed mark;
-  - **cpu**: "N/M" executors (A5; the words also in its accessible name)
-    with the overload badge; below, the
-    [fleet CPU profile](#fleet-cpu-profile), a line like the other two plots,
-    the offline machines its dotted right end.
+  - **cpu** (_since 2026-11-25_): the average CPU load of the online
+    executors ("62%") at the left and the executors' status at the right (a
+    green count when all are online, else the red offline count after a
+    dashed circle); below, the last hour's
+    [average, highest and lowest load](#fleet-cpu-over-time) against the
+    ideal (before: the per-machine CPU profile, which moved to the dialog).
     The balance is not in the strip (the operator, 2026-11-24: "The 3rd
     indicator is not needed"); it stays in the dialog. "On you" is gone too:
     the inbox bell carries the waiting count.
@@ -733,10 +904,9 @@ The operator, 2026-11-24 (verbatim):
   - Each value has a compact form that fits a third at the narrowest row
     that shows it (a 250 px row, less + New and the three 4 px gaps, leaves
     each tile 58 px, 52 px of text inside its 3 px side padding):
-    durations as "4m", "19m", "1h12"; the rate as "3.3k" with "/s"; executor
-    counts as "454/500"; the overload badge as "▲". The longer forms appear
-    as the row widens: the overload count ("▲37") from 320 px; "tok/s" and
-    the mean utilization from 420 px; "executors" after "N/M" from 560 px.
+    durations as "4m", "19m", "1h12"; the rate as "3.3k" with "/s"; the
+    CPU load as "62%" or "118%"; the executors as "6" or "◌46". "tok/s" in
+    full appears from a row width of 420 px.
   - The graphics (sparklines, the CPU profile) fill their tile without
     adding to its width.
   - Where a state needs a shorter wording at a narrow width, it has one ("Fleet
@@ -767,9 +937,9 @@ The operator, 2026-11-24 (verbatim):
   _live_; _disconnected_ (the last frames stay drawn, the name says the feed
   is reconnecting); _activity unavailable_ (one tile across the strip: a dashed pulse glyph and "Fleet
   activity unavailable"; still opens the dialog, which shows what the server
-  does serve); _CPU unavailable_ ("N/M" over the ideal line and the dotted
-  offline end; "CPU –" when the summary is unavailable too); _all offline_
-  (no line, the box a dotted baseline, "0/M");
+  does serve); _CPU unavailable_ ("CPU –" and the ideal line alone, the
+  executors' corner still from the executor summary A5); _all offline_
+  ("CPU –", no line, the red count of every executor);
   _no answer times yet_ (the hourglass and the longest wait instead of the
   reply arrow and the median).
 - **+ New** keeps LSB-2's rest and LSB-3's selected states, 34 px tall, the
@@ -822,10 +992,10 @@ it animates:
   its range (the floor rises when the data leaves the bottom 30 %), so a
   live plot's scale changes rarely and never flickers between frames. It
   changes in one step, without easing.
-- **Re-sorting.** The CPU profile's order is recomputed only when the CPU
-  samples are re-read (every 60 s); ties keep the executors' name order, so
-  a machine changes place only when its load crosses another's, and then by
-  one slot. Points do not animate between orders.
+- **CPU samples.** The CPU tile gains one sample per CPU read (every 60 s);
+  its lines move one step at each read and nothing animates between reads.
+  The dialog's CPU profile re-sorts only at a read, and its points do not
+  animate between orders.
 - **Reduced motion.** Nothing animates in the strip in any case; under
   `prefers-reduced-motion` the loading skeleton's pulse stops too.
 - **Hidden pages.** While the page is hidden (`document.visibilityState`)
@@ -861,6 +1031,49 @@ it animates:
   `components-fleetpulse--sidebar-simulated`.
 
 ### The dialog
+
+> **Under redesign (2026-11-25).** The operator released the earlier
+> visualization requirements of the dialog and the tray popup ("You can drop
+> the specific requirements I had for how to visualize it"), the balance
+> square and the factor rows included. Candidate concepts are in the
+> temporary `experiments-fleetdialogconcepts--*` stories; until the operator
+> chooses one, the implemented dialog described here stays as it is, and the
+> [purpose](#what-the-summary-is-for) is the brief every concept answers.
+
+**The concepts** (`webui/app/src/components/fleet-pulse/FleetDialogConcepts.stories.tsx`,
+on the simulated fleet's live balance in four scenarios and on a server of
+today; ☐ awaiting the operator's choice):
+
+- **A · Verdict first.** One sentence answers what limits the fleet ("Limited
+  by your answers: 9 sessions can run; 14 could without this limit"), with
+  the waiting sessions and the top two remedies as its buttons; then the four
+  capacities in the operator's words (You, Accounts, Machines, Ready work) as
+  bars on one scale with the throughput rule and each one's day as a
+  sparkline; what goes to waste; the day as four lanes marking when each
+  capacity limited the fleet. It answers the six questions top to bottom,
+  in the order they are asked, and every row degrades to what is served
+  today (the waiting sessions, the usable accounts, the machines up).
+- **B · The pipe.** The fleet as the path work takes: ready work → you →
+  accounts → machines → running, each stage as tall as the sessions it can
+  sustain and the flow through all of them as wide as the narrowest; the
+  slack of the other stages hatched, the perishable part marked ⚠. The
+  constraint is a shape before it is a word; the remedies, the waste and a
+  one-line account of the day follow.
+- **C · The day.** The last 24 h first: what could run, what ran and what
+  waited on the operator, four lanes of which capacity limited it when, and
+  the limit's last changes ("10:35 limited by your answers"); then the four
+  capacities now, the remedies and the waste. It answers "better or worse"
+  and "since when" best.
+
+**Recommendation: A**, borrowing C's "what changed" line. It is the only
+one that answers the questions in the order they are asked, and the
+verdict and its button are what the strip's tile click and the tray glance
+come for. It reads in a 360 px tray as well as the 520 px dialog, because
+its rows only stack. It also says the most on today's server, where it
+still answers questions 1 and 2 and shows each capacity's served proxy. B
+is the most memorable but says almost nothing until the balance is served,
+and its labels crowd at tray width. C makes the operator read a chart before
+they get the verdict.
 
 The shared `Modal` frame (POP-19 to POP-24), `md` (672 px), titled **Fleet**,
 its subtitle the tray header line ("12 active on 5 machines · 3.4k tok/s · 88%
@@ -926,6 +1139,12 @@ library), in `webui/shared/src/components/charts/`:
   series (values first); the plot is focusable and the arrow keys, Home and
   End move the crosshair, Escape hides it. A visually hidden table carries up
   to 24 evenly picked samples.
+- **CpuLoadChart**: the [fleet CPU over time](#fleet-cpu-over-time) in the
+  strip's CPU tile: the average a 1.5 px line with a latest-sample dot, the
+  highest and lowest 1 px lines at 45 %, the ideal a thin `--text-secondary`
+  line, everything above the ideal in a `--status-warning` to
+  `--status-error` gradient (clipped at the ideal); an `img` named with the
+  three loads now.
 - **CpuProfile**: the [fleet CPU profile](#fleet-cpu-profile) as a line at
   any size (10 px tall in the strip, 16 px in a tile, 96 px in the compute
   drill-down), measured to whole pixels so its columns map to machines
@@ -988,6 +1207,9 @@ library), in `webui/shared/src/components/charts/`:
   one, two and three binding factors), the 2.5 T clip and its chevron, `T = 0`,
   an `unknown` factor, a `capped` operator supply; a balanced snapshot draws
   the dashed square within the tolerance.
+- **CPU over time** (unit): the three loads and the counts of a sample,
+  none online, merging the history with the reads (one sample per time,
+  the window pruned), gaps over three minutes.
 - **Waiting and operator response latency** (unit): distinct waiting sessions and the
   longest wait from inbox items; the median from G6, else the longest wait.
 - **Views** (component tests): the strip in each state, the tiles the row

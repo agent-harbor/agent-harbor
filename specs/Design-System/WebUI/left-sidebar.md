@@ -117,8 +117,9 @@ Top workflows:
   **sessions** (the working count and the operator response latency over
   the working and waiting lines; the waiting count is the inbox bell's, not
   repeated here), **tok/s** (the burn rate against a thin target line) and,
-  from a row width of 250 px, **cpu** ("N/M" over the fleet CPU profile,
-  a line like the other two plots). The tiles are 4 px apart, the same
+  from a row width of 250 px, **cpu** (since 2026-11-25: the average CPU
+  load and the executors' status, a green count or a red offline count,
+  over the last hour's average, highest and lowest load against the ideal). The tiles are 4 px apart, the same
   distance as the last tile's gap to + New (one token, `pulse`; the
   operator, 2026-11-24: "I still don't see the margin between them as big
   as I requested"). The shown tiles are **equal in width** (the operator,
