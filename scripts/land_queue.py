@@ -462,8 +462,11 @@ def _verify_handles(ah: Sequence[str], hub: str | None, handles: dict[str, str],
                     tmux: Sequence[str] = ("tmux",)) -> str | None:
     """Checks a registration's handles with the hub: a refusal to print, or None.
 
-    Warns on stderr and lets the registration through when the hub cannot
-    answer, so a registration never depends on the hub being up. A handle
+    Refuses when no hub is named: the check would silently not run
+    (2026-11-25: hook-installer registered with no ``--hub``, and every
+    notice 404'd). Warns on stderr and lets the registration through when
+    the hub cannot answer, so a registration never depends on the hub being
+    up. A handle
     the hub answers 404 for is refused, since its notices would go nowhere,
     except one that names a tmux window on this host (``host``): most fleet
     sessions run in tmux with no hub session behind them (2026-11-24), and
@@ -472,8 +475,9 @@ def _verify_handles(ah: Sequence[str], hub: str | None, handles: dict[str, str],
     """
 
     if not hub:
-        print("land-queue: handles not verified: no --hub (or $AH_LANDING_HUB) names the fleet hub", file=sys.stderr)
-        return None
+        return ("no --hub (or $AH_LANDING_HUB) names the fleet hub, so the handles cannot be checked. "
+                "Pass --hub <the hub's ah server-catalog name> (the fleet's is macbook-2012), "
+                "or --unverified to register without the check.")
     for what, handle in handles.items():
         if not handle:
             continue
@@ -2489,10 +2493,18 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--repo", default=REPO)
         p.add_argument("--branch", required=name != "status")
         if name == "register":
-            p.add_argument("--session", required=True, help="the session's handle, <host>:<window>@<manager>, which notices are addressed to (§5.1)")
+            p.add_argument("--session", required=True, help=(
+                "the handle notices are addressed to (§5.1): its first word is sent verbatim as "
+                "`ah session prompt --server <hub> <handle>`. The hub resolves a session's full Name as "
+                "`ah session show --server <hub> <handle>` prints it (for a fleet session <host>:<window>, "
+                "e.g. nixos-ci-bare-002:ux-ledger@agent-upgrades) or its session id; not a bare "
+                "<window>@<manager>. A tmux session with no hub session behind it keeps its <host>:<window> "
+                "handle, which only the queue's --remote-notify route reaches. Checked with the hub "
+                "unless --unverified"))
             p.add_argument("--manager", default="", help="the manager session's handle, sent a copy of any notice the session certainly did not get (§5.1)")
             p.add_argument("--hub", default=os.environ.get("AH_LANDING_HUB") or None,
-                           help="the `ah` server-catalog name of the fleet hub the handles are checked with")
+                           help="the `ah` server-catalog name of the fleet hub the handles are checked with "
+                                "(required unless --unverified; the fleet's is macbook-2012)")
             p.add_argument("--ah", default="ah", help="the ah executable (split on spaces)")
             p.add_argument("--unverified", action="store_true", help="register without checking the handles with the hub")
             p.add_argument("--host", default=socket.gethostname(),
