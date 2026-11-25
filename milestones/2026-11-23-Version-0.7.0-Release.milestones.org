@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Wait for the dependencies of REL-M1 to REL-M4. Three of them are not yet milestones in their plans: WA3b, the Windows interpose work (WA3d) and the hosted-session branching milestone (D6) of the Workspace and Execution Profiles plan; name each in :external_prereqs: once its plan adds it. The Windows arm64 build waits on reprobuild's RB1 decision. Follow docs/contributors/how-to-prepare-a-release-milestones-file.md for everything else.
-  :last_updated: 2026-11-23
+  :next_steps: Wait for the dependencies of REL-M1 to REL-M4. Three of them are not yet milestones in their plans: WA3b, the Windows interpose work (WA3d) and the hosted-session branching milestone (D6) of the Workspace and Execution Profiles plan; name each in :external_prereqs: once its plan adds it. The Windows arm64 build waits on reprobuild's native windows-aarch64 engine (Aarch64-Release-Legs WA-M9); RB1 was closed as superseded on 2026-11-25. Follow docs/contributors/how-to-prepare-a-release-milestones-file.md for everything else.
+  :last_updated: 2026-11-25
   :current_milestone: REL-M1
   :executive_summary: Plans the release that ships Windows ah: 0.7.0, a minor bump after v0.6.17, because Windows ah is a new feature. It waits for the Windows ah dependencies (WA3b and its Windows interpose and hosted-session branching work, Session Acquisition M10/M11, IS-M10, IS-M11), the open BPP-M2 milestones including the single package (BPP-M2p), the Windows release job (BPP-M2w) and the Windows arm64 build, and the fleet's signed macOS app (BPP-M4, PKG-AREQ8). Then the bump, a fully green dry run, and the tag. Deviations from the guide are listed per milestone. Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md).
   :status: active
@@ -133,15 +133,23 @@
    reprobuild. The arm64 job cross-compiles from an emulated x86_64
    =repro.exe= whose =rustc= has no =aarch64-pc-windows-msvc= standard
    library, and the jobs' repro pin (v0.2.10) cannot read the v3
-   =repro.lock=. The reprobuild owner's decision RB1 picks the route
-   (named =rust-std= archives merged into the dev env's =rustc=, or a native
-   windows-aarch64 =repro.exe= with aarch64 =rustc= options); the
-   reprobuild-pm issue =2026-11-14-a-windows-gnullvm-cross-target-cannot-be-declared-through-uses.md=
-   tracks it.
+   =repro.lock=. The route is a native windows-aarch64 =repro.exe=, which
+   selects the aarch64 =rustc= arms (reprobuild =01e7bcf6e=): reprobuild-pm
+   =milestones/2026-11-24-Aarch64-Release-Legs.milestones.org=, WA-M9.
+
+   *RB1 closed as superseded, 2026-11-25 (Zahary Karadjov).* RB1 (2026-11-23)
+   had chosen the other route, named =rust-std= archives merged into the
+   emulated x64 engine's =rustc=. The aarch64 campaign makes the Windows
+   arm64 leg native, and Distribution-And-Packaging.md §7.1 W1(c) and W8
+   reject the x64 engine under emulation, so that route has no consumer
+   here. Its reprobuild commit was not pushed and its spec text was reverted
+   (reprobuild-pm =a40badcb=). The generic cross-target need stays open,
+   with no owner, in reprobuild-pm
+   =issues/2026-11-23-cargo-package-has-no-windows-cross-target.md=.
 
 *** Deliverables
     - [ ] BPP-M2w is =completed= in [[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]]: the Windows x64 and arm64 release jobs build only their own architecture, upload only the installers, report the release version, keep the Background Process free of the voice and semantic-index code, retry their transient downloads, and finish within their time limit.
-    - [ ] The Windows arm64 build: [[file:../issues/2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org][the arm64 job has no aarch64 Rust standard library]] and [[file:../issues/2026-11-22-the-windows-release-jobs-pin-repro-0-2-10-which-cannot-read-the-v3-repro-lock-so-windows-arm64-builds-without-an-arm64-std.org][the Windows jobs pin repro 0.2.10]] are resolved: reprobuild ships the route RB1 chooses, the Windows jobs' repro pin moves to a release that carries it, =tests/windows_rust_target_std_contract.py= passes, and a dry run's "Build Windows installers (arm64)" job gets past =build-cli-windows-arm64=. Expected owner: reprobuild (RB1), then BPP-M2w for the pin move.
+    - [ ] The Windows arm64 build: [[file:../issues/2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org][the arm64 job has no aarch64 Rust standard library]] and [[file:../issues/2026-11-22-the-windows-release-jobs-pin-repro-0-2-10-which-cannot-read-the-v3-repro-lock-so-windows-arm64-builds-without-an-arm64-std.org][the Windows jobs pin repro 0.2.10]] are resolved: reprobuild publishes the native windows-aarch64 engine (WA-M9), the Windows jobs' repro pin moves to a release that carries it and the arm64 job installs that engine, =tests/windows_rust_target_std_contract.py= passes, and a dry run's "Build Windows installers (arm64)" job gets past =build-cli-windows-arm64=. Expected owner: reprobuild (Aarch64-Release-Legs WA-M9), then BPP-M2w for the pin move.
 
 *** Verification
     - test_name: release.yml (dry_run) :: build-windows-x64 and build-windows-arm64
