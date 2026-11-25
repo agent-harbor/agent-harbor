@@ -23,16 +23,23 @@ BeforeAll {
 Describe 'Test-AhInstallerSignatures' {
     It 'passes when every installer is Valid and timestamped, ignoring other files' {
         Mock Get-AhInstallerSignature { [pscustomobject]@{ Status = 'Valid'; TimeStamperCertificate = $script:Ts; SignerCertificate = $script:Ts } }
-        $d = New-Dir @('Agent Harbor 0.7.0.msi', 'Agent Harbor Setup 0.7.0.exe', 'elevate.exe')
+        $d = New-Dir @('Agent Harbor 0.7.0.msi', 'Agent Harbor 0.7.0 arm64.msi', 'elevate.exe')
         @(Test-AhInstallerSignatures -Directory $d).Count | Should -Be 0
         Should -Invoke Get-AhInstallerSignature -Times 2
     }
     It 'reports an unsigned installer' {
-        Mock Get-AhInstallerSignature { if ($Path -like '*.exe') { [pscustomobject]@{ Status = 'NotSigned'; TimeStamperCertificate = $null } } else { [pscustomobject]@{ Status = 'Valid'; TimeStamperCertificate = $script:Ts; SignerCertificate = $script:Ts } } }
-        $d = New-Dir @('Agent Harbor 0.7.0.msi', 'Agent Harbor Setup 0.7.0.exe')
+        Mock Get-AhInstallerSignature { if ($Path -like '*arm64.msi') { [pscustomobject]@{ Status = 'NotSigned'; TimeStamperCertificate = $null } } else { [pscustomobject]@{ Status = 'Valid'; TimeStamperCertificate = $script:Ts; SignerCertificate = $script:Ts } } }
+        $d = New-Dir @('Agent Harbor 0.7.0.msi', 'Agent Harbor 0.7.0 arm64.msi')
         $p = @(Test-AhInstallerSignatures -Directory $d)
         $p.Count | Should -Be 1
-        $p[0] | Should -Match 'Setup.*NotSigned'
+        $p[0] | Should -Match 'arm64.*NotSigned'
+    }
+    It 'checks only MSIs: an .exe is not a Windows installer of this release' {
+        Mock Get-AhInstallerSignature { [pscustomobject]@{ Status = 'Valid'; TimeStamperCertificate = $script:Ts; SignerCertificate = $script:Ts } }
+        $d = New-Dir @('Agent Harbor 0.7.0.msi', 'Agent Harbor Setup 0.7.0.exe')
+        @(Test-AhInstallerSignatures -Directory $d).Count | Should -Be 0
+        Should -Invoke Get-AhInstallerSignature -Times 1 -ParameterFilter { $Path -like '*.msi' }
+        Should -Invoke Get-AhInstallerSignature -Times 0 -ParameterFilter { $Path -like '*.exe' }
     }
     It 'reports a signature without a timestamp' {
         Mock Get-AhInstallerSignature { [pscustomobject]@{ Status = 'Valid'; TimeStamperCertificate = $null } }

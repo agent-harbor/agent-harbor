@@ -71,7 +71,7 @@ yarn build
 This creates installers in `release/` directory:
 
 - macOS: .dmg and .pkg
-- Windows: .exe (NSIS) and .msi
+- Windows: .msi (the only Windows installer)
 - Linux: .AppImage, .deb, .rpm
 
 ### Linting and Formatting

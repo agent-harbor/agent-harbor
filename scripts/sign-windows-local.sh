@@ -26,8 +26,8 @@
 #
 # Options:
 #   --skip-build    Skip building (use existing artifacts in electron-app/release)
-#   --nsis-only     Build only the NSIS installer (not MSI)
-#   --msi-only      Build only the MSI installer (not NSIS)
+#   --msi-only      Build the MSI (the default: the MSI is the only Windows
+#                   installer; kept so existing invocations keep working)
 #   --help          Show this help message
 #
 # Prerequisites:
@@ -65,8 +65,7 @@ Local Windows release pipeline: build → sign → verify
 
 Options:
   --skip-build    Skip building (use existing artifacts)
-  --nsis-only     Build only the NSIS installer
-  --msi-only      Build only the MSI installer
+  --msi-only      Build the MSI (the default; the only Windows installer)
   --help          Show this help message
 
 Signing modes (determined by environment variables):
@@ -74,11 +73,11 @@ Signing modes (determined by environment variables):
   Production:   AZURE_CODE_SIGNING_ENDPOINT + Azure credentials
 
 Examples:
-  # Full pipeline (NSIS + MSI), local signing
+  # Full pipeline (the MSI), local signing
   ./scripts/sign-windows-local.sh
 
-  # NSIS only, skip build (sign existing artifacts)
-  ./scripts/sign-windows-local.sh --nsis-only --skip-build
+  # Skip build (sign existing artifacts)
+  ./scripts/sign-windows-local.sh --skip-build
 
   # Production signing with Azure Artifact Signing
   AZURE_CODE_SIGNING_ENDPOINT=https://eus.codesigning.azure.net ./scripts/sign-windows-local.sh
@@ -91,7 +90,7 @@ EOF
 # -----------------------------------------------------------------------------
 
 SKIP_BUILD=false
-BUILD_TARGET="all" # default: both NSIS + MSI
+BUILD_TARGET="all" # default: the recipe's targets, the MSI
 
 # Auto-detect host architecture as default
 ARCH="x64"
@@ -112,10 +111,6 @@ while [[ $# -gt 0 ]]; do
     ;;
   --x64)
     ARCH="x64"
-    shift
-    ;;
-  --nsis-only)
-    BUILD_TARGET="nsis"
     shift
     ;;
   --msi-only)
@@ -244,13 +239,6 @@ step_build() {
 
   cd "$PROJECT_ROOT"
   case "$BUILD_TARGET" in
-  nsis)
-    if [[ "$ARCH" == "arm64" ]]; then
-      just build-electron-windows-nsis-arm64
-    else
-      just build-electron-windows-nsis
-    fi
-    ;;
   msi)
     if [[ "$ARCH" == "arm64" ]]; then
       just build-electron-windows-msi-arm64
