@@ -100,3 +100,42 @@ kind, extra wait 1.25 s median (p10 1.23, p90 1.27): **PASS**
 Two runs, identical decisions. The spec's 400 / 800 ms fails (2 false ends,
 8 missed). The conductor's VAD counts its 0.2 s speech-onset latency as
 silence, so a hold of 800 ms ends on pauses of about 650 ms.
+
+## The model fallback (VUC-R4)
+
+<!-- cspell:ignore Qdrant pgvector -->
+
+The fallback of
+[Voice-Read-Back.md § Answering a Read-Back](../../../specs/Voice-Read-Back.md#answering-a-read-back)
+for answers no pattern matches, milestone VUC-R4.
+
+- `fallback.py`: `answer(transcript, readback, config, client)` runs R3's
+  parser and, only on `NoMatch`, asks gpu-server-001's llama.cpp
+  (Qwen3.6-35B-A3B; temperature 0, seed 1234, thinking off, a JSON schema)
+  through `../brief/llm.py`. The model answers `confirm`, `cancel`,
+  `correction` (a few `{old, new}` edits, applied to the read-back text) or
+  `ask`. Every doubt is `ask`, never `confirm`: a failed call, a reply cut
+  short, a reply that is not the schema's, or edits that do not apply.
+- `r4_corpus.py`: 40 held-out answers that R3's patterns do not match (8
+  confirmations, 8 cancels, 24 corrections, R5-style ones such as "hmm, I
+  meant the other branch"), each keyed with the correct reading; a separate
+  set of development answers; and the pre-registered scoring and threshold.
+  [corpus/r4-manifest.json](corpus/r4-manifest.json) freezes them with the
+  prompt and its sha256, and was committed before any call on the held-out
+  answers.
+- `r4_bench.py`: `dev` sends development answers only (at most 5 calls per
+  prompt revision, 3 revisions; a ledger in `~/vuc-work.noindex/r4/`);
+  `run` is the measured run from m4, under the gpu-server-001 lock.
+- `check_r4_results.py`: re-decodes every stored model reply, re-scores it,
+  recomputes the summary, and verifies the corpus against the
+  pre-registration commit (exit 0: PASS; 2: valid, FAIL; 1: invalid).
+
+Threshold (approved 2026-11-25 by Zahary Karadjov): at least 80 %
+interpreted right, at most 15 % asked about, 0 wrong commits (a non-OK taken
+as OK), and latency p90 at most 1.5 s.
+
+```sh
+python3 r4_corpus.py --check
+python3 r4_bench.py run --prereg-commit <sha> --export results/<date>-m4-r4-fallback
+python3 check_r4_results.py results/<date>-m4-r4-fallback.json
+```
