@@ -187,7 +187,7 @@ Merge, verify and prioritise. Output is =data/master-table.md= plus
 
 ** M2: Bundles with =ah bundle=
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M1
    :END:
 
@@ -209,6 +209,11 @@ clusters. Defects found in =ah bundle= are fixed in agent-harbor.
     - test_name: bundle-refuses-empty-pattern
       description: =ah bundle= exits non-zero on a pattern matching no file
       status: pending
+
+*** Implementation Details
+    - 2026-11-25 probe with the installed =ah 0.6.17-dev=: =ah bundle= works when run from inside the repository (rb-store-and-local-caching packed 251744 bytes, 12 files, about 63K tokens). Two defects found and filed =open=: =issues/2026-11-25-ah-bundle-resolves-its-patterns-against-the-current-directory-and-ignores-repo.org= and =issues/2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org=. A third gap (no revision recorded per file) is in the friction log for M6.
+    - Bundles are repository-scoped: patterns are relative to one repository, so a cluster spanning several repositories needs one bundle per repository or a different packer path. The master table keeps files per checkout.
+    - Blocker for the fixes: the dev shell wants about 66 GiB free to build and the host has 61 GiB; the pre-commit disk floor for code commits is 42 GiB. A cold build of the CLI in this worktree would take most of the margin. Needs an operator decision on freeing space.
 
 ** M3: Experiment protocol and harness
    :PROPERTIES:
