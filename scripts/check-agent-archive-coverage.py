@@ -126,6 +126,13 @@ ALLOWLIST_SLUGS: dict[str, set[str]] = {
     # M6). ZCode has no rolling window in nix/agent-versions.nix until that
     # campaign's M21; M21 moves `zcode` into TOOLS and drops this entry.
     "zcode": {"0.18.0"},
+    # MiniMax Code 0.7.6: the tools of the real CLI's first /v1/messages
+    # request in an ACP session (`ask_user` included; a headless `exec` turn
+    # omits it), the capability evidence for QuestionAgent::MinimaxCode
+    # (milestones/2026-11-23-MiniMax-Code-Integration.milestones.org M12).
+    # MiniMax Code has no rolling window in nix/agent-versions.nix until that
+    # campaign's M21; M21 moves `minimax-code` into TOOLS and drops this entry.
+    "minimax-code": {"0.7.6"},
 }
 
 # Agents intentionally EXEMPT from the archive gate entirely, with rationale.

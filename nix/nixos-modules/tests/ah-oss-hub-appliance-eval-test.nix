@@ -310,6 +310,22 @@ let
       ++ check (p "/boot (the ESP) is not mounted umask=0077") (
         lib.elem "umask=0077" (config.fileSystems."/boot".options or [ ])
       )
+      # The kernel's /dev/console is the LAST `console=` parameter. Units that
+      # log to `journal+console` (the selection unit's refusal, spec Runtime
+      # Selection section 6: "on the journal and the serial console") reach a
+      # cloud's console log only when the serial device is that last one; found
+      # on the real image (milestone M6, REAL IMAGE BOOT, DECISION A).
+      ++
+        check
+          (p "/dev/console is not the serial port (the last console= parameter must be ttyS0 or ttyAMA0)")
+          (
+            let
+              consoles = lib.filter (lib.hasPrefix "console=") config.boot.kernelParams;
+            in
+            consoles != [ ]
+            && lib.hasPrefix "console=tty" (lib.last consoles)
+            && !(lib.hasPrefix "console=tty0" (lib.last consoles))
+          )
       ++ check (p "the payload consumer does not skip the enrollment daemon trigger") (
         (services.ah-bootstrap-from-carrier.environment.AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER or "") == "1"
       )

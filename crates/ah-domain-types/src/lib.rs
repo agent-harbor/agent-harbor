@@ -44,6 +44,7 @@ pub mod login_surface;
 pub mod manager_feed;
 pub mod manager_feed_launch;
 pub mod manager_journal;
+pub mod manager_seed;
 pub mod mcp;
 pub mod model_defaults;
 pub mod monitor_bootstrap;

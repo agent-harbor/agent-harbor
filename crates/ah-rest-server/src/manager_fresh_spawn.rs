@@ -105,6 +105,18 @@ fn refuse_inside_repository(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The working directory a launch's `managerFeed` launch configuration
+/// names, if it names one.
+fn launch_workdir(settings: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let settings: std::collections::HashMap<String, serde_json::Value> =
+        settings.clone().into_iter().collect();
+    ah_domain_types::manager_feed_launch::ManagerFeedLaunch::from_settings(&settings)
+        .ok()
+        .flatten()?
+        .workdir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+}
+
 /// The fresh-spawn mechanism for one Manager agent and model.
 pub struct FreshSpawnHost {
     state: AppState,
@@ -179,6 +191,12 @@ impl FreshSpawnHost {
             "agent": { "software": self.choice.agent },
             "model": self.choice.model.clone().unwrap_or_default(),
         });
+        // A baseline launched from the command line runs in its launch's own
+        // directory, which may be inside a git repository: its launch
+        // configuration keeps Claude Code's git status out of the prefix
+        // (`specs/Manager-Agent.md` § "The seed script", "Inside a git
+        // repository"). Every other launch runs in the fixed directory.
+        let workdir = launch_workdir(&settings).unwrap_or_else(|| self.workdir.clone());
         if !settings.is_empty() {
             agent["settings"] = serde_json::Value::Object(settings);
         }
@@ -189,7 +207,7 @@ impl FreshSpawnHost {
             "output": { "format": "text", "flavor": "native" },
             "agents": [agent],
             "labels": { MANAGER_ROLE_LABEL: role },
-            "workspace_path": self.workdir,
+            "workspace_path": workdir,
             "working_copy_mode": "in_place",
         });
         // A sub-agent session of `parent`: the task handler records the
@@ -867,5 +885,37 @@ mod tests {
             repository_containing(&root.path().join("manager")).unwrap(),
             None
         );
+    }
+
+    /// A launch whose managerFeed setting carries a launch configuration runs
+    /// in its directory; any other launch (none, or one naming no directory)
+    /// runs in the host's fixed one.
+    #[test]
+    fn a_launch_configuration_names_the_working_directory() {
+        let setting = |launch_config: serde_json::Value| {
+            let mut feed = serde_json::json!({
+                "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+                "launch": "fork",
+                "stateDir": "/state",
+            });
+            if !launch_config.is_null() {
+                feed["launchConfig"] = launch_config;
+            }
+            let mut settings = serde_json::Map::new();
+            settings.insert("managerFeed".to_string(), feed);
+            settings
+        };
+        assert_eq!(
+            launch_workdir(&setting(
+                serde_json::json!({ "workdir": "/home/op/dotfiles" })
+            )),
+            Some("/home/op/dotfiles".to_string())
+        );
+        assert_eq!(launch_workdir(&setting(serde_json::Value::Null)), None);
+        assert_eq!(
+            launch_workdir(&setting(serde_json::json!({ "env": {} }))),
+            None
+        );
+        assert_eq!(launch_workdir(&serde_json::Map::new()), None);
     }
 }

@@ -72,6 +72,7 @@ use std::collections::HashMap;
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::sessions::{
     SessionSseStream, build_session_event_sse, load_session_events, require_tenant_session,
+    require_tenant_session_row,
 };
 use crate::middleware::tenant::RequestPrincipal;
 use crate::models::InternalSession;
@@ -784,7 +785,7 @@ pub async fn stream_permalink(
 
     // Enforce tenant-session membership under the grant's tenant before we open
     // the stream (404 on an unknown / mismatched session).
-    require_tenant_session(&state, &grant_tenant, &session_id).await?;
+    require_tenant_session_row(&state, &grant_tenant, &session_id).await?;
 
     let after = params.get("after").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     // External scopes force redaction server-side; internal (org_members)

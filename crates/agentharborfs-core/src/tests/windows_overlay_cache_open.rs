@@ -177,7 +177,10 @@ fn a_large_host_cache_file_is_copied_whatever_the_copy_up_bound() {
     // Declare the condition rather than depend on the volume: the harness's
     // TMPDIR may be a ReFS Dev Drive, where a clone would bypass the bound.
     crate::reflink::clear_cache_for_tests();
-    crate::reflink::set_capability_for_tests(s.bs.path(), false);
+    crate::reflink::set_capability_for_tests(
+        &crate::storage::path_mirrored_upper(s.bs.path()),
+        false,
+    );
     assert!(!s.core.backstore_supports_native_reflink_for_tests());
     let target = s.open(&s.cache("host.txt"), O_RDWR).expect("open");
     assert_eq!(std::fs::read_to_string(&target.path).unwrap(), "HOST");
