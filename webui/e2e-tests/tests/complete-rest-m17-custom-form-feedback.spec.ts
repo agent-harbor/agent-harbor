@@ -471,7 +471,8 @@ test.describe('Complete REST M17 custom form feedback', () => {
       context: { release: 'm17', source: 'browser-e2e' },
       contentDir: 'custom-form',
       timeout: '30m',
-      expiresAt: '2026-05-14T12:30:00Z',
+      // In the future: the server refuses an answer to an expired request.
+      expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
     });
     const feedbackId = feedback.id;
     const contentBase = `/tasks/${taskId}/feedback/${feedbackId}/content`;
