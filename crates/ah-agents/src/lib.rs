@@ -311,6 +311,10 @@ pub mod muse;
 #[cfg(feature = "zcode")]
 pub mod zcode;
 
+// ZCode session writer
+#[cfg(feature = "zcode")]
+pub mod zcode_session;
+
 #[cfg(feature = "minimax-code")]
 pub mod minimax_code;
 
