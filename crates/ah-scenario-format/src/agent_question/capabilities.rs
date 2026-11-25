@@ -42,7 +42,8 @@ use crate::model::{AgentQuestionData, QuestionKind, QuestionSpec};
 /// The variants are exactly the non-cloud, native-launcher agents in the
 /// authoritative [`AgentSoftware`](../../../ah_domain_types/enum.AgentSoftware.html)
 /// enum whose `has_direct_launcher()` is true — Codex, Claude, Copilot, Gemini,
-/// OpenCode, Qwen, Cursor (`CursorCli`), Goose, Grok, Amp. Editor-extension /
+/// OpenCode, Qwen, Cursor (`CursorCli`), Goose, Grok, Amp, AntiGravity, ZCode.
+/// Editor-extension /
 /// unsupported agents (Cline, Continue, Aider) are deliberately NOT modeled: they
 /// have no `AgentSoftware` variant and no `ah <agent>` launcher. Every variant
 /// maps to an `AgentSoftware` variant via [`QuestionAgent::software_key`]
@@ -74,6 +75,9 @@ pub enum QuestionAgent {
     Amp,
     /// Google AntiGravity — no captured structured question tool.
     AntiGravity,
+    /// Z.ai ZCode — `AskUserQuestion` (Claude Code's schema), answered in its
+    /// TUI picker.
+    Zcode,
 }
 
 impl QuestionAgent {
@@ -90,6 +94,7 @@ impl QuestionAgent {
         QuestionAgent::Cursor,
         QuestionAgent::Amp,
         QuestionAgent::AntiGravity,
+        QuestionAgent::Zcode,
     ];
 
     /// The human-facing agent label used in diagnostics and reports.
@@ -106,6 +111,7 @@ impl QuestionAgent {
             QuestionAgent::Cursor => "Cursor CLI",
             QuestionAgent::Amp => "Amp",
             QuestionAgent::AntiGravity => "AntiGravity",
+            QuestionAgent::Zcode => "ZCode",
         }
     }
 
@@ -127,6 +133,7 @@ impl QuestionAgent {
             QuestionAgent::Cursor => "cursor",
             QuestionAgent::Amp => "amp",
             QuestionAgent::AntiGravity => "agy",
+            QuestionAgent::Zcode => "zcode",
         }
     }
 
@@ -153,6 +160,7 @@ impl QuestionAgent {
             "cursor" | "cursor-cli" | "cursor-agent" | "cursorcli" => QuestionAgent::Cursor,
             "amp" | "amp-code" | "ampcode" => QuestionAgent::Amp,
             "agy" | "antigravity" | "agy-cli" => QuestionAgent::AntiGravity,
+            "zcode" | "zcode-cli" => QuestionAgent::Zcode,
             _ => return None,
         })
     }
@@ -173,6 +181,7 @@ impl QuestionAgent {
             QuestionAgent::Cursor => Some("cursor"),
             QuestionAgent::Amp => Some("amp"),
             QuestionAgent::AntiGravity => Some("agy"),
+            QuestionAgent::Zcode => Some("zcode"),
         }
     }
 }
@@ -979,6 +988,35 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[],
         request_permission_gate: true,
     },
+    // --- ZCode: AskUserQuestion with Claude Code's schema, as captured from
+    // 0.18.0 (agent-requests/zcode/0.18.0/tools.json): 1-4 questions, 2-4
+    // options each with a required description, `multiSelect`, a header chip
+    // the description limits to 12 characters, and an automatic "Other" for a
+    // free-form answer. Not plan-mode-only: the tool is declared in every
+    // mode. ZCode has no ACP; the question is answered in its TUI picker
+    // (`Question i/n: <header>`, specs/3rd-Party-Agents/Zai-ZCode.md §
+    // Measured behaviour). A headless `--prompt` turn has no client to answer
+    // it, so Agent Harbor removes the tool there (`--disallowed-tools`).
+    AgentCapability {
+        agent: QuestionAgent::Zcode,
+        versions: VersionScope::Any,
+        question_tool: Some("AskUserQuestion"),
+        mechanism: Some(QuestionMechanism::QuestionTool {
+            tool_name: "AskUserQuestion",
+        }),
+        supported_kinds: &[
+            QuestionKind::SingleChoice,
+            QuestionKind::MultiChoice,
+            QuestionKind::FreeForm,
+        ],
+        plan_mode_only: false,
+        max_questions: 4,
+        option_descriptions: true,
+        header_char_limit: Some(12),
+        transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Native],
+        request_permission_gate: false,
+    },
 ];
 
 /// Look up the capability descriptor for an `(agent, version)`, resolving the
@@ -1468,6 +1506,11 @@ fn transport_unsupported_detail(
             "Codex's request_user_input exists in codex-core but is not surfaced over \
              the ACP transport (codex-acp <= 0.16.0 drops the RequestUserInput event; \
              upstream PR #206 closed-unmerged)"
+        }
+        (QuestionAgent::Zcode, QuestionTransport::Acp) => {
+            "ZCode has no ACP transport: the `acp` command was removed upstream \
+             (apps/zcode-cli/packages/cli/tests/cli.unit.test.ts); AskUserQuestion is \
+             answered in its native TUI picker"
         }
         _ => "the agent's genuine question tool is not surfaced over this transport",
     }

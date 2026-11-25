@@ -24,6 +24,19 @@ derived from a real, checkable source so detection is not faked:
 | `claude_multi_choice`  | Claude | as above, with the `multiSelect` hint line                                                                                                         |
 | `gemini_multi_choice`  | Gemini | `ask_user` `choice`/multi: `[x]`/`[ ]` checkbox list with a `❯` focus cursor (shared by the Gemini-fork Qwen recognizer)                           |
 
+## ZCode screens
+
+`zcode_*.screen` are **real captures** of ZCode 0.18.0 (tag `v4.0.0`): its TUI
+ran in an 80x24 tmux pane against a local Anthropic Messages responder. The
+responder scripted one `AskUserQuestion` call
+(`specs/3rd-Party-Agents/Zai-ZCode.md` § Measured behaviour), and the panes
+were taken with `tmux capture-pane`, trailing blanks trimmed (2026-11-25).
+
+- `zcode_single_choice` is the picker as it first renders.
+- `zcode_multi_choice` is the `multiSelect` picker after one Space.
+- `zcode_negative_review_answers` is the `Review answers` panel that follows
+  the last answer. One more Enter submits it, and it is not a question.
+
 The M13 realignment dropped the unsupported editor-extension agents
 (Cline/Aider), so their golden screens were removed. The Gemini golden also
 covers Qwen Code (a Gemini-CLI fork sharing the same Ink radio/checkbox
