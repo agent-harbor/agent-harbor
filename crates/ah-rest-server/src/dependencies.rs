@@ -4966,7 +4966,15 @@ impl DefaultServerDependencies {
             } else {
                 format!("sqlite:{}", config.database_path)
             };
-            Arc::new(Database::open(&db_url, &Default::default()).await?)
+            // HHP-M1: opening the database, its migrations included, is timed
+            // as the `migration` job (logged when over 1 s).
+            Arc::new(
+                ah_hub_metrics::time_job(
+                    ah_hub_metrics::Job::Migration,
+                    Database::open(&db_url, &Default::default()),
+                )
+                .await?,
+            )
         };
         if real_hosted {
             let names = config

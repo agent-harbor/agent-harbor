@@ -334,3 +334,40 @@ impl Outcome {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `job` label values are a contract with the dashboards: renaming
+    /// one breaks them, so the set is pinned here.
+    #[test]
+    fn job_labels_are_the_fixed_set() {
+        let all = [
+            Job::SummaryFold,
+            Job::SessionIndex,
+            Job::CacheWarmth,
+            Job::EvaluationScheduler,
+            Job::Gc,
+            Job::Migration,
+            Job::Checkpoint,
+            Job::ScheduledTasks,
+            Job::Reconciler,
+        ];
+        let labels: Vec<&str> = all.iter().map(|job| job.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "summary_fold",
+                "session_index",
+                "cache_warmth",
+                "evaluation_scheduler",
+                "gc",
+                "migration",
+                "checkpoint",
+                "scheduled_tasks",
+                "reconciler",
+            ]
+        );
+    }
+}
