@@ -583,6 +583,81 @@ def manifest_or_exit(wav_dir: Path, path: Path) -> dict:
     return load_manifest(path)
 
 
+class Gpu2Lock:
+    """The gpu-server-002 mutex of the VUC campaign: a directory on the
+    driver's host (`mkdir` takes it, `rmdir` releases it) with an owner file
+    naming the track. The bench sends STT or TTS work only while it holds
+    the lock: it takes it (retrying every `retry_secs`) before a run's
+    warm-up, checks it before every utterance (outside every measured
+    interval), releases it while the load guard pauses and at the end of
+    each run. `run_cmd(cmd) -> (returncode, stdout)` runs a shell command on
+    the lock's host (ssh; a local shell when the host is this one)."""
+
+    def __init__(self, host: str, path: str, track: str, retry_secs: float = 60, run_cmd=None, log=print):
+        self.host, self.path, self.track, self.retry_secs = host, path, track, retry_secs
+        self.run_cmd = run_cmd or self._ssh
+        self.log = log
+        self.events: list[dict] = []
+
+    def _ssh(self, cmd: str) -> tuple[int, str]:
+        import subprocess
+
+        argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.host, cmd]
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 255, str(e)
+        return r.returncode, r.stdout
+
+    def _owner_cmd(self) -> str:
+        return f"cat {self.path}.owner 2>/dev/null"
+
+    def held(self) -> bool:
+        """The lock directory exists and its owner file names this track."""
+        code, out = self.run_cmd(f"test -d {self.path} && {self._owner_cmd()}")
+        return code == 0 and out.split(" ", 1)[0] == self.track
+
+    def try_take(self) -> bool:
+        owner = f"{self.track} {time.strftime('%Y-%m-%dT%H:%M:%S%z')} {socket.gethostname()} r1_bench pid {os.getpid()}"
+        code, _ = self.run_cmd(f"mkdir {self.path} && printf '%s\\n' '{owner}' > {self.path}.owner")
+        return code == 0
+
+    def acquire(self) -> None:
+        """Take the lock, waiting while someone else holds it (or it is already ours)."""
+        if self.held():
+            return
+        waited = False
+        while not self.try_take():
+            if not waited:
+                _, out = self.run_cmd(self._owner_cmd())
+                self.log(f"    gpu2 lock: held by {out.strip() or '?'}; retrying every {self.retry_secs:.0f} s")
+                waited = True
+            time.sleep(self.retry_secs)
+        self.events.append({"took": round(time.time(), 3)})
+        self.log("    gpu2 lock: taken")
+
+    def release(self) -> None:
+        """Release the lock if this track holds it."""
+        if self.held():
+            self.run_cmd(f"rmdir {self.path}")
+            self.events.append({"released": round(time.time(), 3)})
+            self.log("    gpu2 lock: released")
+
+
+def guard_with_lock(lg, checks: list, pauses: list, lock: Gpu2Lock | None) -> dict:
+    """The load guard, releasing the gpu2 lock for as long as it pauses."""
+    snap = guard.host_load()
+    reasons = es.guard_reasons(snap, lg.first, es.GUARD_LIMITS)
+    if reasons:
+        print(f"    guard: {'; '.join(reasons)}", flush=True)
+        if lock is not None:
+            lock.release()
+    clear = lg.wait_clear(checks, pauses)
+    if lock is not None:
+        lock.acquire()
+    return clear
+
+
 def plan(args) -> list[tuple[str, int]]:
     """(rule, repeat) in the pre-registered order, or one rule for a development run."""
     if args.rule:
@@ -619,13 +694,14 @@ def run(args) -> int:
     sd = stamp_dir(args.stamp)
     sd.mkdir(parents=True, exist_ok=True)
     lg = es.LoadGuard(sd / "guard-first.json")
+    lock = None if args.no_lock else Gpu2Lock(args.lock_host, args.lock_dir, args.lock_track)
     for rule, k in plan(args):
         name = f"{args.stamp}-{rule}-r{k}"
         path = sd / f"{name}.json"
         if path.exists():
             continue
         checks, pauses = [], []
-        before = lg.wait_clear(checks, pauses)
+        before = guard_with_lock(lg, checks, pauses, lock)
         server_before = guard.server_load(SERVER_HOST)
         print(f"  {name}: load {before['loadavg'][0]}, {before.get('memory_pressure')}, "
               f"{before.get('memory_free_pct')} % free", flush=True)
@@ -646,14 +722,18 @@ def run(args) -> int:
             conn = aiohttp.TCPConnector(keepalive_timeout=KEEPALIVE_SECS)
             async with aiohttp.ClientSession(connector=conn) as tts_session:
                 try:
+                    if lock is not None:
+                        lock.acquire()  # no STT or TTS work without the gpu2 lock
                     await stt.warm()  # fails loudly if voice-stt is not serving
                     await speak(tts_session, "Ready.", time.perf_counter, args.tts_url)  # and voice-tts
                     pipe = Pipeline(stt, tts_session, term, sd / f"{name}-page.html", template, correctors, groups,
                                     wav_out, args.tts_url)
                     for e in items:
                         if time.time() - last >= args.guard_every:
-                            lg.wait_clear(checks, pauses)
+                            guard_with_lock(lg, checks, pauses, lock)
                             last = time.time()
+                        if lock is not None:
+                            lock.acquire()  # a lock lost meanwhile is waited for, never ignored
                         records.append(await run_item(e, args.wav_dir, RULES[rule], pipe))
                 finally:
                     await stt.close()
@@ -663,6 +743,9 @@ def run(args) -> int:
             asyncio.run(go())
         except Exception as e:  # noqa: BLE001 - recorded: a run that fails outright is kept as failed
             error = f"{type(e).__name__}: {e}"
+        finally:
+            if lock is not None:
+                lock.release()
         after = guard.host_load()
         r = {"name": name, "stamp": args.stamp, "rule": rule, "stop_ms": RULES[rule], "repeat": k,
              "limited": limited, "started": round(started, 3), "wall": round(time.time() - started, 2),
@@ -671,6 +754,7 @@ def run(args) -> int:
              "records": records, "feed_lag_max": max((x["feed_lag"] for x in records), default=None),
              "process_max": max((x["process_max"] for x in records), default=None),
              "file_sha256": file_hashes(), "versions": es.versions(),
+             "gpu2_lock": lock.events if lock is not None else "not used (--no-lock)",
              "stt_url": args.stt_url, "stt_model": args.stt_model, "tts_url": args.tts_url}
         if error:
             r["error"] = error
@@ -691,7 +775,8 @@ def export(args) -> int:
     t1_records = json.loads(T1_EXPORT.read_text())["records"] if T1_EXPORT.exists() else None
     meta = {"stamp": args.stamp, "host": (runs[0]["load_before"].get("host") if runs else "?").split(".")[0],
             "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "versions": runs[0].get("versions") if runs else None,
-            "prereg_commit": args.prereg_commit, "frame_secs": FRAME_SECS, "lead_secs": LEAD_SECS,
+            "prereg_commit": args.prereg_commit, "deviation_commits": args.deviation_commit or [],
+            "frame_secs": FRAME_SECS, "lead_secs": LEAD_SECS,
             "start_secs": START_SECS, "guard_limits": es.GUARD_LIMITS, "tts_model": TTS_MODEL, "tts_voice": TTS_VOICE,
             "t1_export": str(T1_EXPORT.relative_to(REPO)) if t1_records is not None else None}
     ex = build_export(runs, manifest, cm.sha256_of(Path(args.manifest)), meta, t1_records)
@@ -715,11 +800,17 @@ def main(argv=None) -> int:
     rp.add_argument("--limit", type=int, help="the first N utterances only (a development run)")
     rp.add_argument("--ids", help="these utterance ids only, comma separated (a development run)")
     rp.add_argument("--guard-every", type=float, default=120)
+    rp.add_argument("--lock-host", default="m4", help="the host holding the gpu2 lock directory")
+    rp.add_argument("--lock-dir", default="~/vuc-work.noindex/gpu2-lock")
+    rp.add_argument("--lock-track", default="r1")
+    rp.add_argument("--no-lock", action="store_true", help="development runs only: a few requests need no lock")
     rp.add_argument("--no-wavs", action="store_true", help="keep no WAVs of the spoken read-backs")
     ep = sub.add_parser("export")
     ep.add_argument("--stamp", required=True)
     ep.add_argument("--export", required=True)
     ep.add_argument("--prereg-commit", required=True)
+    ep.add_argument("--deviation-commit", action="append",
+                    help="a later commit some runs were measured with, changing r1_bench.py only (repeatable)")
     args = ap.parse_args(argv)
     return {"run": run, "export": export}[args.cmd](args)
 

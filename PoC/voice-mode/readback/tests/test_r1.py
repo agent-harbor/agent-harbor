@@ -439,3 +439,74 @@ def test_speak_streams_pcm(testlog):
     testlog(t)
     assert pcm == b"".join(chunks)
     assert t["tts_sent"] <= t["tts_first"] < t["tts_first_audible"] <= t["tts_done"]
+
+
+# --------------------------------------------------------------------------
+# the gpu2 lock gate and declared deviations (added 2026-11-26)
+# --------------------------------------------------------------------------
+
+def local_shell(cmd):
+    """Runs the lock's commands in a local shell: the lock is a plain
+    directory, so a temporary one exercises exactly what ssh runs on m4."""
+    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+def test_gpu2_lock_take_hold_release(tmp_path):
+    path = str(tmp_path / "gpu2-lock")
+    lock = bench.Gpu2Lock("local", path, "r1", retry_secs=0.05, run_cmd=local_shell, log=lambda *_: None)
+    assert not lock.held()
+    lock.acquire()
+    assert lock.held() and (tmp_path / "gpu2-lock.owner").read_text().startswith("r1 ")
+    lock.acquire()  # already ours: no second mkdir, no wait
+    lock.release()
+    assert not (tmp_path / "gpu2-lock").exists() and not lock.held()
+
+
+def test_gpu2_lock_waits_for_another_track_and_never_releases_it(tmp_path):
+    import threading
+    import time
+
+    path = tmp_path / "gpu2-lock"
+    path.mkdir()
+    (tmp_path / "gpu2-lock.owner").write_text("i1i2 someone\n")
+    lock = bench.Gpu2Lock("local", str(path), "r1", retry_secs=0.05, run_cmd=local_shell, log=lambda *_: None)
+    lock.release()  # not ours: left alone
+    assert path.exists()
+    t = threading.Timer(0.3, path.rmdir)
+    t.start()
+    t0 = time.monotonic()
+    lock.acquire()
+    t.join()
+    assert time.monotonic() - t0 >= 0.25 and lock.held()
+
+
+def test_checker_accepts_only_declared_bench_only_deviations(tmp_path, prereg_repo):
+    root, sha = prereg_repo
+    git = ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+           "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    bench_file = root / check.BENCH_REPO_PATH
+    bench_file.write_text(bench_file.read_text() + "\n# a harness change\n")
+    subprocess.run(git + ["commit", "-q", "-am", "harness"], check=True)
+    dev = subprocess.run(git[:3] + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    import hashlib
+
+    new_h = hashlib.sha256(bench_file.read_bytes()).hexdigest()
+    runs = synthetic_runs()
+    runs[1]["file_sha256"][check.BENCH_REPO_PATH] = new_h
+    ex, js = write(tmp_path, runs, sha, name="dev-undeclared")
+    assert check.check(js, root)[0] == check.INVALID
+    meta = {"stamp": "syn", "host": "m1-mini", "generated": "now", "prereg_commit": sha, "t1_export": None,
+            "deviation_commits": [dev]}
+    ex = bench.build_export(runs, MANIFEST, bench.PREREG["corpus"]["manifest_sha256"], meta)
+    bench.write_export(ex, tmp_path / "dev-declared")
+    assert check.check(tmp_path / "dev-declared.json", root)[:2] == (check.PASS, [])
+    other = root / "PoC/voice-mode/readback/r1_readback.py"
+    other.write_text(other.read_text() + "\n# a pipeline change\n")
+    subprocess.run(git + ["commit", "-q", "-am", "pipeline"], check=True)
+    bad = subprocess.run(git[:3] + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    meta["deviation_commits"] = [bad]
+    ex = bench.build_export(runs, MANIFEST, bench.PREREG["corpus"]["manifest_sha256"], meta)
+    bench.write_export(ex, tmp_path / "dev-bad")
+    code, problems, _ = check.check(tmp_path / "dev-bad.json", root)
+    assert code == check.INVALID and any("not only" in p for p in problems)

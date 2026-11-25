@@ -19,7 +19,11 @@ It checks that:
   export recorded and the one the pre-registration names, and the same file
   is in the pre-registration commit;
 - every run's recorded hashes of the pipeline files equal those files in
-  the pre-registration commit, so the measured code is the registered code;
+  the pre-registration commit, so the measured code is the registered code,
+  or in a deviation commit the export declares (meta.deviation_commits),
+  which may differ from the pre-registration commit in r1_bench.py alone
+  (the harness: 2026-11-26's gpu2-lock gate), never in the pipeline's other
+  files or the pre-registration;
 - each run's validity reasons recompute, and each rule has at least the
   registered number of counted runs, each covering the 120 utterances once;
 - for every counted record, T4 on the stored transcript, compose and both
@@ -51,6 +55,7 @@ import r1_readback as R  # noqa: E402
 
 guard = bench.guard
 PREREG_REPO_PATH = "PoC/voice-mode/readback/r1_prereg.json"
+BENCH_REPO_PATH = "PoC/voice-mode/readback/r1_bench.py"
 INVALID, PASS, FAIL = 1, 0, 2
 # The approved threshold (2026-11-25, Zahary Karadjov), written here as well
 # so that a pre-registration edited to loosen it fails.
@@ -99,16 +104,32 @@ def check_prereg(ex: dict, repo: Path) -> list[str]:
         out.append("the corpus manifest in the tree is not the registered one")
     if man.get("count") != reg["corpus"]["count"]:
         out.append(f"corpus count {man.get('count')}, registered {reg['corpus']['count']}")
-    files = {f: committed(commit, f, repo) for f in list(reg["pipeline"]["files"]) + [PREREG_REPO_PATH]}
-    want_h = {f: hashlib.sha256(b).hexdigest() for f, b in files.items() if b is not None}
-    for f, b in files.items():
-        if b is None:
+    names = list(reg["pipeline"]["files"]) + [PREREG_REPO_PATH]
+
+    def hashes(c: str) -> dict:
+        return {f: (hashlib.sha256(b).hexdigest() if (b := committed(c, f, repo)) is not None else None)
+                for f in names}
+
+    want_h = hashes(commit)
+    for f, h in want_h.items():
+        if h is None:
             out.append(f"{f} is not in commit {commit}")
+    # Declared deviations: later commits that changed only the bench harness
+    # (r1_bench.py), never the pre-registration or the pipeline's other files.
+    allowed = [want_h]
+    for dev in (ex.get("meta") or {}).get("deviation_commits") or []:
+        h = hashes(dev)
+        changed = sorted(f for f in names if h[f] != want_h[f])
+        if any(f != BENCH_REPO_PATH for f in changed) or None in h.values():
+            out.append(f"deviation commit {dev} changes {', '.join(changed) or 'nothing'}, not only {BENCH_REPO_PATH}")
+            continue
+        allowed.append(h)
     for run in ex.get("runs") or []:
         got = run.get("file_sha256") or {}
-        bad = sorted(f for f in want_h if got.get(f) != want_h[f])
-        if bad:
-            out.append(f"{run.get('name')}: measured with {', '.join(bad)} other than in {commit}")
+        if not any(all(got.get(f) == a[f] for f in names) for a in allowed):
+            bad = sorted(f for f in names if got.get(f) != want_h[f])
+            out.append(f"{run.get('name')}: measured with {', '.join(bad)} other than in {commit} or a declared "
+                       "deviation commit")
     return out
 
 
