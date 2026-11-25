@@ -833,6 +833,13 @@ pub struct ServerConfig {
     /// `None` by default: each launch picks its account as any other does.
     pub manager_account: Option<String>,
 
+    /// The executor an unpinned Manager session runs on (`manager.executor`,
+    /// `specs/Configuration.md` → `[manager]` Section; a name or id, as
+    /// `ah task create --executor` names one;
+    /// `specs/Manager-Agent.md` FM-AREQ51). `None` by default: the standard
+    /// executor selection picks one, as for a task without `--executor`.
+    pub manager_executor: Option<String>,
+
     /// The command of the ACP agent the Manager runs (`manager.acp-command`,
     /// `specs/Configuration.md` → `[manager]` Section), as `--acp-agent-cmd`
     /// names one. Read only in the ACP mode (`specs/Manager-Agent.md` §
@@ -1616,6 +1623,7 @@ impl Default for ServerConfig {
             ),
             manager_spawn: None,
             manager_account: None,
+            manager_executor: None,
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),
             manager_event_forks: Default::default(),

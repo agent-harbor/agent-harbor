@@ -712,7 +712,11 @@ pub async fn prompt_history(
             }
             // The operator's first messages of new Manager conversations.
             if repo_url.is_none() {
-                for (text, at) in state.config.manager_conversations.first_operator_messages() {
+                for (text, at) in state
+                    .config
+                    .manager_conversations
+                    .first_operator_messages(Some(team_ctx.tenant().org_id().as_str()))
+                {
                     items.push(PromptHistoryItem {
                         text,
                         at,

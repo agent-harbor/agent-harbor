@@ -76,8 +76,9 @@ RECIPE_SCRIPTS = {"build-macos-electron-app": ROOT / "scripts/build-macos-electr
 BUILDER_CONFIG = APP / "electron-builder.yml"
 # Every Windows packaging recipe, and the architecture each one builds the CLI
 # for (its `build-cli-windows-<arch>` dependency).
+# Windows ships the MSI only (MSI1 (b), Zahary Karadjov, 2026-11-25), so no
+# recipe builds an NSIS installer.
 WINDOWS_RECIPES = ("build-electron-windows-x64", "build-electron-windows-arm64",
-                   "build-electron-windows-nsis", "build-electron-windows-nsis-arm64",
                    "build-electron-windows-msi", "build-electron-windows-msi-arm64")
 # The electron-builder release whose target resolution `windows_targets`
 # models. A different pin must re-read the code cited there.
@@ -377,6 +378,7 @@ def windows_targets(args, config_targets, host_arch="x64"):
         for arch in archs or default:
             result.setdefault(arch, set()).add(name)
     if not result:
+        # electron-builder's own default when nothing names a target.
         result = {arch: {"nsis"} for arch in default}
     return result
 
@@ -391,8 +393,8 @@ def recipe_cli_arch(justfile, recipe):
 def windows_recipes_build_only_their_own_arch():
     """Each Windows recipe builds installers only for the arch of its CLI.
 
-    `build-electron-windows-<arch>` builds both installers, NSIS and MSI;
-    the `-nsis`/`-msi` recipes build that one.
+    Every recipe builds the MSI and nothing else: Windows ships one
+    installer (MSI1 (b), Zahary Karadjov, 2026-11-25).
     """
     pin = json.loads((APP / "package.json").read_text())["devDependencies"]["electron-builder"]
     assert pin == MODELLED_ELECTRON_BUILDER, (
@@ -403,8 +405,7 @@ def windows_recipes_build_only_their_own_arch():
     for recipe in WINDOWS_RECIPES:
         arch = recipe_cli_arch(justfile, recipe)
         resolved = windows_targets(recipe_builder_args(justfile, recipe), config)
-        kind = next((k for k in ("nsis", "msi") if f"-{k}" in recipe), None)
-        expected = {arch: {kind} if kind else {"nsis", "msi"}}
+        expected = {arch: {"msi"}}
         assert resolved == expected, (
             f"{recipe} builds {resolved}, expected {expected}: an `arch` list in win.target "
             "overrides the recipe's arch flag"
@@ -531,7 +532,7 @@ for (let i = args.indexOf("--win") + 1; i < args.length && !args[i].startsWith("
 for (const a of ["x64", "armv7l", "arm64", "ia32", "universal"]) if (args.includes("--" + a)) cli[a] = true;
 const raw = normalizeOptions(cli).targets.get(Platform.WINDOWS);
 const result = computeArchToTargetNamesMap(raw, { platformSpecificBuildOptions: win,
-  defaultTarget: ["nsis"] }, Platform.WINDOWS);
+  defaultTarget: ["nsis"] /* electron-builder's own default */ }, Platform.WINDOWS);
 const out = {};
 for (const [arch, names] of result) out[Arch[arch]] = [...new Set(names)].sort();
 console.log(JSON.stringify(out));

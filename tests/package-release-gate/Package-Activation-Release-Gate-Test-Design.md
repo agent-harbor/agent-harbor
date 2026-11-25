@@ -41,8 +41,9 @@ Release mode requires evidence for every canonical package family/channel:
 - Homebrew (`homebrew` / `homebrew`)
 - macOS app bundle, DMG, or cask (`macos-app-bundle-dmg-cask` /
   `macos-dmg-cask`)
-- Windows NSIS (`windows-nsis` / `windows-nsis`)
-- Windows MSI (`windows-msi` / `windows-msi`)
+- Windows MSI (`windows-msi` / `windows-msi`), the only Windows installer
+  (MSI1 (b), Zahary Karadjov, 2026-11-25). The `windows-nsis` family was
+  required until then.
 
 The Linux portable family was `linux-portable-tarball-appimage` /
 `portable-appimage` (producer `linux-portable-appimage-gate`) until
