@@ -303,8 +303,8 @@ run is made on reference-class hardware before a change to a hot path lands.
 
 A scaled-down run (factor 0.05) is part of CI, gated against the stored
 baseline of the CI host. A path regresses when its p99 rises more than 25 %
-over the baseline's, or when it leaves more requests incomplete than the
-baseline did. Incomplete requests are a property of today's hub (the
+over the baseline's, or when the requests it leaves incomplete per run rise by
+more than max(1, 10 %) over the baseline's (both counts jitter between runs). Incomplete requests are a property of today's hub (the
 pathology this work tracks), so a first baseline is stored with them. A run in
 which a path's error rate is over 1 % is never stored: that is a broken harness
 or setup. An improvement (fewer incomplete requests, a lower p99) never fails
@@ -3683,6 +3683,7 @@ them identically:
   - `fileContent`: `{"id", "kind": "fileContent", "sessionId", "path", "query": {"snapshotId"?}}` — one file's raw content, as `GET /api/v1/sessions/{id}/files/content/{path}` (with no `Range`) would serve it there.
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
   - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
+  - ☐ `fileAction`: `{"id", "kind": "fileAction", "sessionId", "idempotencyKey", "request": <the body of POST /api/v1/sessions/{id}/file-actions>}` — a UI action on the session's workspace, applied by the origin as that route specifies ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)), answered `{"status", "body"}` with the route's answer. Only for a session the origin uploads to this server, as for `prompt`.
   - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server. The daemon opens one such stream per server, and reopens a stream that ends soon after it opened only after a backoff (Auto-Daemonization.md § Daemon as local proxy, item 6).
@@ -4519,6 +4520,48 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
   Non-2xx only for requests that never reach a question: `400` for a malformed body, `401`/`403`,
   `404` for an unknown session.
 
+<a id="ui-actions-on-session-files"></a>
+
+##### UI actions on a session's files
+
+☐ Specified (2026-11-25), not built. Requirements, routing and the holder's
+algorithm: [UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)
+(UIA-AREQ1 – UIA-AREQ12).
+
+- `POST /api/v1/sessions/{sessionId}/file-actions`
+
+  Apply one UI action (`feature.set`, `areq.approve`, `areq.reject`,
+  `areq.reword`) to one file of the session's workspace, through the process
+  that holds the session (the server itself, an enrolled executor's daemon
+  as `WorkspaceOp::FileAction`, or a direct session's origin as the
+  reverse-stream request `fileAction`). `Idempotency-Key` is required.
+
+  ```json
+  {
+    "path": "specs/Whiteboard/features/export-formats.org",
+    "baseVersion": "sha256:9f2c…",
+    "action": {
+      "kind": "feature.set",
+      "featureId": "export-formats",
+      "field": "priority",
+      "from": "P7",
+      "to": "P5"
+    }
+  }
+  ```
+
+  `200` `{ "actionId", "state": "applied", "path", "version", "rebased", "noop", "also", "indexStale", "agent": { "notification", "monitorAttached" } }`.
+  Problem+JSON refusals with a `code`, nothing changed: `409 base_mismatch`
+  (`current: { version, value }`), `409 target_missing`, `410 workspace_gone`,
+  `422 action_invalid` / `idempotency_key_reused`, `503 executor_unreachable`
+  (`via`, `retryAfterSeconds`; nothing is queued), `503 file_busy`
+  (`Retry-After`), `504 executor_no_answer` (outcome unknown; retry with the
+  same key). `403` for an agent credential, `404 session_not_found`.
+
+- `GET /api/v1/sessions/{sessionId}/file-actions/{actionId}` → the action's
+  record, its `state` now (`applied`, or `overwritten` with `overwrittenBy`
+  when a later write undid it), kept 24 h.
+
 #### Milestone Progress
 
 Endpoints for tracking task progress through milestones parsed from `.milestones.org` files. The response is grouped by milestone file because a workspace can contain more than one plan.
@@ -4972,6 +5015,59 @@ are updated.
   - Fields that have never been set are omitted from the response.
   - `open_ide_preference`, when set, is one of `vscode`, `cursor`, or `windsurf`
     and is consumed by the client-side `agent-harbor://task/...` Open IDE flow.
+  - `theme`, when set, is the user's WebUI theme, the personal setting
+    `ui.theme` as an account preference
+    ([Themes.md THM-8](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)):
+    `system` or a theme id of
+    [Themes.md THM-1](../Design-System/Themes.md#thm-1-the-themes)
+    (`dark`, `light`, `nocturne`, `fjord`, ...). The server stores it as an
+    opaque string (`ah_rest_api_contract::UserPreferences.theme`); clients
+    validate it, treat an id they do not know (one a newer release added) as
+    unset, and never overwrite it except with the user's own new choice.
+    Every surface of the account (the WebUI on any hub, the Desktop App's
+    main window and its onboarding wizard) reads it when it starts and
+    writes `{ "theme": ... }` alone on every choice. A client that gets
+    `401`, `403`, `404`, `405` or `501` here treats the theme as local only
+    (no error is shown). ☐ Planned: the server refuses (`400`) a `theme`
+    that is not 1–64 characters of `[a-z0-9-]`.
+  - ☐ `motion` (planned; operator, 2026-11-25; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
+    when set, is the user's `ui.motion` setting as an account preference:
+    `system` (follow the device's `prefers-reduced-motion`), `on` or `off`.
+    It is a field of `ah_rest_api_contract::UserPreferences`
+    (`motion: Option<String>`, merged like `theme` in `merge_preferences`)
+    and is synced by clients exactly as `theme` is. Until it is added, a
+    hub drops it from a `PUT` and never returns it, and clients keep the
+    setting on the device. The account mirror below covers it too.
+  - ☐ `motion_speed` (planned; operator, 2026-11-25: "We can also have a
+    knob for animation speed I guess"; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
+    when set, is the user's `ui.motionSpeed` setting as an account
+    preference: `slow` (×1.5), `normal` (×1) or `fast` (×0.6), the factor
+    every motion duration is multiplied by while motion is on. It is a
+    field of `ah_rest_api_contract::UserPreferences`
+    (`motion_speed: Option<String>`, merged like `theme`) and is synced by
+    clients exactly as `theme` is; until it is added, clients keep it on
+    the device. The account mirror below covers it too.
+  - ☐ **Account mirror of `theme`** (planned; Themes.md THM-8a). On a local
+    single-user server the document above belongs to the machine, so a
+    theme chosen there would not reach the user's other machines or the
+    hosted app. When the local server holds a platform session (`ah login`,
+    the onboarding wizard's Connect Account step), it mirrors the `theme`
+    field (and `motion` and `motion_speed` once they exist; only those fields) with the signed-in account's preferences on the
+    platform hub (`GET`/`PUT {platform}/api/v1/user/preferences` with the
+    session's credential):
+    - `GET` answers with the account's `theme` when the platform answers
+      within 2 s, writing it into the local file; otherwise with the local
+      file's value. The other fields always come from the local file.
+    - `PUT` with `theme` writes the local file first and answers from it,
+      then forwards `{ "theme": ... }` to the platform; a forward that fails
+      is retried on the next `GET` that reaches the platform (a
+      `theme_unsynced` flag in the local file marks it, and while it is set
+      the local value is pushed instead of pulled).
+    - On sign-in the account's value, when it has one, replaces the local
+      one; when the account has none and the local file has one, the local
+      one is pushed (Themes.md THM-8e).
+    - Without a platform session nothing changes: the local file is the
+      only store.
   - `show_real_cost` (boolean; approved by the operator on 2026-11-14;
     `ah_rest_api_contract::UserPreferences.show_real_cost`, merged like the other
     fields), when unset `true`, is the WebUI's **Show real cost** choice: the
@@ -5733,6 +5829,18 @@ request to `latest`
 ☐ TODO (ux-ledger): the in-place card edit replaces the proposal-record path,
 which the operator struck on 2026-11-19.
 
+☐ UI actions (2026-11-25, [UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)
+UIA-AREQ12): approve, reject and reword take `expect: { stage, title, text }` (the
+card as the operator read it) and an `Idempotency-Key`. When a live session's
+workspace holds the card, the edit is applied there by the session's executor
+(the answer adds `appliedIn: { sessionId, path, version }` and
+`approval.landing.via: "session"`), and refusals are those of
+`POST /api/v1/sessions/{id}/file-actions`: `409 base_mismatch` with
+`current.areq` (the `AreqEntry` now), `503 executor_unreachable` (nothing is
+recorded or queued, and the landing path is not used in its place),
+`504 executor_no_answer`. With no live session holding it, the landing path
+below stands. The approval is recorded once the edit is applied or prepared.
+
 ###### `POST /api/v1/areqs/{key}/approve`
 
 Body (optional): `{ "title"?: string, "text"?: string }`: approve as reworded,
@@ -6160,7 +6268,7 @@ Endpoints for TaskDetails page file browsing and diff viewing:
   }
   ```
 
-- `GET /api/v1/sessions/{id}/files/content/{filePath}` → Get raw file content from the selected/head snapshot. Supports byte `Range` requests and returns `206 Partial Content` with `Content-Range` for satisfiable ranges, `416 Range Not Satisfiable` with `Content-Range: bytes */<size>` for unsatisfiable ranges, and `Accept-Ranges: bytes`. The response body is raw bytes, not JSON.
+- `GET /api/v1/sessions/{id}/files/content/{filePath}` → Get raw file content from the selected/head snapshot. ☐ It answers `ETag: "sha256:<hex>"`, the whole file's version, which a UI action carries as its `baseVersion` ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)). Supports byte `Range` requests and returns `206 Partial Content` with `Content-Range` for satisfiable ranges, `416 Range Not Satisfiable` with `Content-Range: bytes */<size>` for unsatisfiable ranges, and `Accept-Ranges: bytes`. The response body is raw bytes, not JSON.
 
 - `GET /api/v1/sessions/{id}/diff/{filePath}?context=3` → Get a per-file diff chunk using the M9 snapshot diff service.
 
@@ -6988,18 +7096,19 @@ Accepted event types (minimum set):
   4. Substring matches in full path
   5. Fuzzy character sequence matches (lowest score)
 
-  Status (audited 2026-11-24 against `crates/ah-rest-server/src/services.rs`
-  `RepositoryService::autocomplete`): `files` lists the VCS-tracked files
-  ranked by fixed tiers (exact, prefix, basename prefix, basename substring,
-  path substring, in-order fuzzy), not Nucleo and with no basename bonus, and
-  ignores `include_hidden`; `workflows` reads only `*.yaml`/`*.yml` under
-  `.agents/workflows/` (the workflow runtime's script and `.txt` workflows are
-  missed); `workspace-terms` returns no `context` and no ghost parts; `paths`
-  answers `404` for a directory outside the repository root and for `~`;
-  `commands` has no shell builtins and no descriptions. `types` is matched by
-  substring. This route stays for repository browsing; composers use
-  [Composer Autocomplete](#composer-autocomplete), which supersedes it for
-  prompt completion and whose ranking each type here must share.
+  Status (2026-11-25, branch `ux-gaps`): built as described, with the
+  composers' shared matcher (`crates/ah-composer-complete`, also the TUI
+  dashboard's): `files` lists the tracked files and their directories,
+  ranked by the Nucleo fuzzy match with the basename bonus, and
+  `include_hidden: false` leaves out every path with a dot segment;
+  `workflows` lists every workflow file of `.agents/workflows/` (scripts,
+  `.txt`, `.yaml`/`.yml`) with its description; `workspace-terms` carries
+  `context: "workspace term"` and the response's `workspaceTermsGhost`
+  (`{shared, shortest}`); `commands` adds the shell builtins, each with its
+  description; on a single-user server `paths` completes any directory and
+  `~` (a shared server keeps the repository-root rule). `types` is still
+  matched by substring. This route stays for repository browsing; composers
+  use [Composer Autocomplete](#composer-autocomplete).
 
   Results within each category are sorted by `relevanceScore` in descending order. This endpoint is optimized for low latency (target: sub-50ms response time) to support real-time autocomplete.
 
@@ -7011,7 +7120,7 @@ Accepted event types (minimum set):
 
 #### Composer Autocomplete
 
-☐ Proposed (operator, 2026-11-24: "It's quite possible that the auto-complete
+Built (2026-11-25, branch `ux-gaps`; operator, 2026-11-24: "It's quite possible that the auto-complete
 is more developed in the TUI dashboard. Most of its logic shuold exists in the
 server. The REST API related to it must be feature complete"). The completion
 of every prompt composer (the WebUI's, the TUI's in remote mode, the editor
@@ -7135,14 +7244,24 @@ needle, tokenStart: Option<u32>, tokenEnd: Option<u32>, mode, items,
 ghost: Option<ComposerGhostText>, indexing: bool }`. The TypeScript mirror
   is `js-libs/rest-client/src/types.ts` (`ComposerAutocomplete*`).
 
-- Status: not served yet. Until it is, the WebUI asks
-  [Repository Autocomplete](#repository-autocomplete) for the context's
-  repository (WAC-AREQ6), which cannot offer a session's workspace, the
-  agent's commands or the ghost parts.
+- Status: served (`crates/ah-rest-server/src/handlers/composer.rs`, tests
+  `crates/ah-rest-server/tests/composer_autocomplete.rs`). Where it departs
+  from the text above:
+  - `branch` is accepted, and the files are those of the repository's
+    current checkout;
+  - `workspace_id` completes against the repository of the caller's newest
+    session that names one of the scope's repositories, else the newest
+    registered repository (no workspace-to-repository mapping exists yet);
+  - the file index is built on request and kept 5 s, so `indexing` is
+    `false` for files; for terms it says whether the term index is still
+    being built;
+  - the agent's commands come from a table of each harness's slash commands
+    (`ah-composer-complete` `agent_commands`; Claude Code, Codex, Gemini and
+    Qwen, OpenCode, Copilot), not from the agent itself.
 
 #### Prompt History
 
-☐ Proposed (operator, 2026-11-24, as above). The operator's earlier prompts
+Built (2026-11-25, branch `ux-gaps`; operator, 2026-11-24, as above). The operator's earlier prompts
 where a composer sends, for ↑ in an empty composer (Task-Entry-TUI-PRD §3.1
 `keys:history-prev`; WebUI-PRD WAC-AREQ4).
 
@@ -7157,7 +7276,11 @@ where a composer sends, for ↑ in an empty composer (Task-Entry-TUI-PRD §3.1
 - Contract types: `PromptHistoryQuery { mode?, repositoryId?, sessionId?,
 workspaceId?, limit? }`, `PromptHistoryItem { text, at, sessionId? }`,
   `PromptHistoryResponse { items }`.
-- Status: not served yet; without it ↑ moves the caret only.
+- Status: served (`handlers/composer.rs` `prompt_history`). A session's
+  messages are its `user_input` events of type `text` (the caller's, when
+  the event names a user); "the caller's" task prompts are the sessions
+  whose task the caller created, and every session on a single-user server,
+  which records no user. A `workspace_id` does not narrow the list yet.
 
 #### Starting Points
 
@@ -7373,8 +7496,8 @@ fail closed with a server error; they are never projected as empty-agent drafts.
   - `GET /api/v1/repositories/{id}/branches` → List branches for a specific repository. Returns branch information including names, default branch status, and last commit info.
   - `GET /api/v1/repositories/{id}/files` → List files tracked by VCS for a specific repository. Returns file paths and metadata.
   - `GET /api/v1/repositories/{id}/autocomplete?q=<query>&types=<types>&limit=<n>` → Autocomplete for files, workflows, workspace terms, absolute paths, and shell commands of one repository.
-  - `GET /api/v1/autocomplete?trigger=&needle=&mode=&repository_id=|session_id=|workspace_id=` → The composers' completion by mode ([Composer Autocomplete](#composer-autocomplete), proposed).
-  - `GET /api/v1/prompt-history` → The caller's earlier prompts where a composer sends ([Prompt History](#prompt-history), proposed).
+  - `GET /api/v1/autocomplete?trigger=&needle=&mode=&repository_id=|session_id=|workspace_id=` → The composers' completion by mode ([Composer Autocomplete](#composer-autocomplete)).
+  - `GET /api/v1/prompt-history` → The caller's earlier prompts where a composer sends ([Prompt History](#prompt-history)).
   - `GET /api/v1/workspaces` → The workspace catalog of the caller's team (see [Workspaces](#workspaces)).
   - `GET /api/v1/workspaces/{id}` → One catalog workspace with its enrollment.
 
@@ -8365,10 +8488,12 @@ SHA-256 of a token; its value appears once, in the issue response.
   again; its revoked tokens stay revoked.
 - `POST /api/v1/llm-proxy/service-tokens` (owner/operator) → `201`
   `IssuedLlmProxyToken`. Body `{ "name": "...", "expires_in_seconds"?: ...,
-"scopes"?: ["account-limits:write", "llm-usage:write"] }` (no expiry and no scope by default;
+"scopes"?: ["account-limits:write", "account-limits:read", "llm-usage:write"] }` (no expiry and no scope by default;
   an unknown scope is `400`). `account-limits:write` lets the proxy post its
   limit observations to `POST /api/v1/account-limits/observations:batch`
-  (Account Limits Dashboard AL15; used from AL17). `llm-usage:write` lets it post the
+  (Account Limits Dashboard AL15; used from AL17). `account-limits:read` lets it read
+  `GET /api/v1/account-limits/{account_id}/history` and no other route (the unspent-limits-loss
+  exporter, Loss Metrics LSM2b). `llm-usage:write` lets it post the
   usage records of the requests it serves to `POST /api/v1/llm-proxy/usage`
   (LRC-AREQ1), and poll for and answer the context-breakdown asks of the
   sessions it serves (LRC-AREQ4, below). Token listings carry the

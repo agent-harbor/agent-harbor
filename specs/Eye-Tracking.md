@@ -62,8 +62,8 @@ never leaves the front-end as coordinates or camera frames.
 
 - Controlling the UI by gaze (selecting, scrolling or clicking by looking).
 - Attention analytics, or any use of gaze outside an utterance's span.
-  (☐ _Proposed amendment, 2026-11-24, awaiting the operator:_ one exception,
-  the opt-in [reading estimate](#reading-estimate-statusproposed), which
+  (☑ _Amendment approved by the operator, 2026-11-25:_ one exception,
+  the opt-in [reading estimate](#reading-estimate-statusapproved), which
   reduces gaze records to word counts inside the front-end.)
 - Recording or transmitting camera frames or raw gaze coordinates.
 - Diagnosing or measuring the user (reading speed, fatigue, health). The
@@ -227,9 +227,9 @@ tracker, a webcam and the baseline.
    receives, gaze context is delivered with the transcript
    ([Voice Channel](Voice-Channel.md)).
 
-## Reading estimate `[status:proposed]`
+## Reading estimate `[status:approved]`
 
-Proposed 2026-11-24, awaiting the operator, for
+Proposed 2026-11-24 and approved by the operator on 2026-11-25 ("Approve the amendment"), for
 [FBAL-AREQ12](Fleet-Balance/Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity):
 operator capacity estimates how much the operator reads, "slighly more
 accurately when gaze tracking hardware is available - there is already a

@@ -40,6 +40,15 @@ which sends SIGHUP through supervise-daemon only to a daemon started with
 command after the payload is activated, and only when the service is
 started; the systemd branch never calls rc-service.
 
+The replacement deadline (specs/Daemon-Hot-Upgrades.md "Under OpenRC: idle
+re-exec", "Deadline"; IS-M6 Q3, approved 2026-11-25): upgrade() waits up to
+5 seconds after the signal and reports the outcome from the daemon's PID file
+(a new inode means a new image started) and its replacement-status.json:
+"replaced, now <version>" and "deferred by live work (...)" exit 0; an
+overdue or failed replacement, and a daemon started without --replace-via,
+exit 1 and name `rc-service ah-fs-snapshots-daemon restart`. The
+postinstall prints that outcome and still exits 0.
+
 With AH_OPENRC_CONTAINER_TEST=1 and docker reachable, the init script is
 also loaded by the real openrc-run in an alpine container this test creates
 and removes by its ID: `describe` and the dependency resolution must work,
@@ -183,16 +192,27 @@ class OpenRcServicePackagingTest(unittest.TestCase):
         self.assertIsNotNone(upgrade, "the script defines upgrade()")
         self.assertIn('supervise-daemon "${RC_SVCNAME}" --signal HUP', upgrade.group(1))
 
-    def run_upgrade(self, daemon_argv: list[str] | None) -> tuple[int, str, list[str]]:
+    def run_upgrade(self, daemon_argv: list[str] | None, on_signal: str = "",
+                    status: str | None = None) -> tuple[int, str, list[str]]:
         """Run the init script's upgrade() against a real process.
 
         `daemon_argv` is the stand-in daemon's command line, whose PID goes in
         the PID file the daemon writes beside its socket; None leaves no PID
-        file, as when the daemon is not running.
+        file, as when the daemon is not running. `status` is the
+        replacement-status.json the daemon has kept before the request, and
+        `on_signal` is shell run in place of the daemon's reaction to the
+        signal (with $socket_dir set): what the daemon writes there decides
+        what upgrade() reports. The report wait is cut to 1 s here; its
+        default is checked on its own.
         """
         work = Path(tempfile.mkdtemp(dir=self.work, prefix="upgrade-"))
         calls = work / "calls.log"
         calls.write_text("")
+        if status is not None:
+            (work / "replacement-status.json").write_text(status)
+        version = work / "launcher"
+        version.write_text("#!/bin/sh\necho 'ah-fs-snapshots-daemon 9.9.9'\n")
+        version.chmod(0o755)
         daemon = None
         if daemon_argv is not None:
             daemon = subprocess.Popen(daemon_argv)
@@ -200,12 +220,16 @@ class OpenRcServicePackagingTest(unittest.TestCase):
         harness = f"""
 ebegin() {{ printf 'ebegin %s\\n' "$*"; }}
 eend() {{ printf 'eend %s\\n' "$1"; return "$1"; }}
+einfo() {{ printf 'einfo %s\\n' "$*"; }}
 ewarn() {{ printf 'ewarn %s\\n' "$*"; }}
 eerror() {{ printf 'eerror %s\\n' "$*"; }}
-supervise-daemon() {{ printf 'supervise-daemon %s\\n' "$*" >> '{calls}'; }}
+supervise-daemon() {{ printf 'supervise-daemon %s\\n' "$*" >> '{calls}'; {on_signal}
+}}
 RC_SVCNAME=ah-fs-snapshots-daemon
 . '{INIT_SCRIPT}'
 socket_dir='{work}'
+command='{version}'
+replacement_report_wait=1
 upgrade
 """
         try:
@@ -226,13 +250,64 @@ upgrade
         status, out, calls = self.run_upgrade([*sleeper, "--socket-path", "/x"])
         self.assertEqual(calls, [], "a daemon without --replace-via got the signal")
         self.assertIn("rc-service ah-fs-snapshots-daemon restart", out)
+        self.assertEqual(status, 1, f"a daemon that cannot be replaced exits 0: {out}")
 
         status, out, calls = self.run_upgrade(None)
         self.assertEqual(calls, [], "signalled with no daemon running")
+        self.assertEqual(status, 0, out)
 
-    def run_hooked_postinstall(self, rc_status: int, systemd: bool = False) -> list[str]:
+    SLEEPER_WITH_FLAG = [sys.executable, "-c", "import time; time.sleep(30)", "--socket-path", "/x",
+                         "--replace-via", "/usr/bin/ah-fs-snapshots-daemon"]
+
+    @staticmethod
+    def status_json(state: str, live_work: str = "client connection (1)", deadline: int = 86400) -> str:
+        """A replacement-status.json as the daemon writes it (compact JSON)."""
+        return ('{"state":"%s","version":"0.7.0","activated_version":"ah-fs-snapshots-daemon 9.9.9",'
+                '"requested_at_unix":1,"updated_at_unix":2,"waited_secs":90000,"deadline_secs":%d,'
+                '"live_work":[{"kind":"client connection","count":1}],"live_work_text":"%s"}\n'
+                % (state, deadline, live_work))
+
+    def test_upgrade_reports_replaced_when_a_new_image_rewrote_the_pid_file(self) -> None:
+        # The new image writes its PID file under a new inode (rename).
+        replaced = ('pid=$(cat "$socket_dir/ah-fs-snapshots-daemon.pid"); '
+                    'printf "%s\\n" "$pid" > "$socket_dir/pid.new"; '
+                    'mv "$socket_dir/pid.new" "$socket_dir/ah-fs-snapshots-daemon.pid"')
+        status, out, calls = self.run_upgrade(self.SLEEPER_WITH_FLAG, on_signal=replaced,
+                                              status=self.status_json("failed"))
+        self.assertEqual(calls, ["supervise-daemon ah-fs-snapshots-daemon --signal HUP"], out)
+        self.assertEqual(status, 0, out)
+        self.assertIn("replaced, now ah-fs-snapshots-daemon 9.9.9", out)
+
+    def test_upgrade_reports_a_deferral_with_its_live_work_and_exits_0(self) -> None:
+        deferred = f"printf '%s' '{self.status_json('pending')}' > \"$socket_dir/replacement-status.json\""
+        status, out, _ = self.run_upgrade(self.SLEEPER_WITH_FLAG, on_signal=deferred)
+        self.assertEqual(status, 0, out)
+        self.assertIn("deferred by live work (client connection (1))", out)
+        self.assertIn("replaced when it ends", out)
+        self.assertIn("reported as overdue after 24 h", out)
+
+    def test_upgrade_exits_1_for_an_overdue_or_failed_replacement(self) -> None:
+        status, out, calls = self.run_upgrade(self.SLEEPER_WITH_FLAG, status=self.status_json("overdue"))
+        self.assertEqual(calls, ["supervise-daemon ah-fs-snapshots-daemon --signal HUP"], out)
+        self.assertEqual(status, 1, out)
+        self.assertIn("overdue", out)
+        self.assertIn("client connection (1)", out)
+        self.assertIn("rc-service ah-fs-snapshots-daemon restart", out)
+
+        status, out, _ = self.run_upgrade(self.SLEEPER_WITH_FLAG, status=self.status_json("failed", ""))
+        self.assertEqual(status, 1, out)
+        self.assertIn("failed", out)
+        self.assertIn("rc-service ah-fs-snapshots-daemon restart", out)
+
+    def test_upgrade_waits_up_to_5_seconds_by_default(self) -> None:
+        self.assertRegex(INIT_SCRIPT.read_text(), r'(?m)^replacement_report_wait="\$\{replacement_report_wait:-5\}"$|^replacement_report_wait=5$')
+
+    def run_hooked_postinstall(self, rc_status: int, systemd: bool = False,
+                               upgrade_status: int = 0) -> list[str]:
         """Run the postinstall with activation reaching a fake `ah`, and a fake
-        rc-service, both recording into one log, so their order shows."""
+        rc-service, both recording into one log, so their order shows. The
+        fake `upgrade` prints an outcome line and exits `upgrade_status`; the
+        postinstall must print it and still succeed."""
         work = Path(tempfile.mkdtemp(dir=self.work, prefix="hooked-"))
         calls = work / "calls.log"
         calls.write_text("")
@@ -241,7 +316,9 @@ upgrade
         rc_service = fake_bin / "rc-service"
         rc_service.write_text(
             '#!/bin/sh\nprintf "rc-service %s\\n" "$*" >> "$CALLS"\n'
-            'case "$*" in *status*) exit "$RC_STATUS";; esac\nexit 0\n')
+            'case "$*" in *status*) exit "$RC_STATUS";; esac\n'
+            'case "$*" in *upgrade*) echo "upgrade outcome: $RC_UPGRADE_OUTCOME"; exit "$RC_UPGRADE_STATUS";; esac\n'
+            'exit 0\n')
         rc_service.chmod(0o755)
         fake_ah = fake_bin / "ah"
         fake_ah.write_text('#!/bin/sh\nprintf "ah %s\\n" "$1 $2" >> "$CALLS"\n')
@@ -258,6 +335,8 @@ upgrade
             "PATH": f"{fake_bin}:{os.environ['PATH']}",
             "CALLS": str(calls),
             "RC_STATUS": str(rc_status),
+            "RC_UPGRADE_STATUS": str(upgrade_status),
+            "RC_UPGRADE_OUTCOME": "overdue" if upgrade_status else "replaced",
             "AH_NFPM_INSTALLED_VERSION_DIR": str(payload),
             "AH_NFPM_AH_BIN": str(fake_ah),
             "AH_ACTIVATION_STORE": str(work / "store"),
@@ -267,6 +346,9 @@ upgrade
         }
         result = subprocess.run(["sh", str(POSTINSTALL)], env=environment, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        if rc_status == 0 and not systemd:
+            self.assertIn(f"upgrade outcome: {environment['RC_UPGRADE_OUTCOME']}", result.stdout,
+                          "the postinstall hid the upgrade's outcome")
         return calls.read_text().splitlines()
 
     def test_postinstall_requests_the_upgrade_after_activation_when_started(self) -> None:
@@ -279,6 +361,12 @@ upgrade
             self.assertEqual(self.run_hooked_postinstall(rc_status=stopped),
                              ["ah daemon activate-installed-version",
                               "rc-service -q ah-fs-snapshots-daemon status"], stopped)
+        # An overdue or failed replacement (upgrade exits 1) never fails the
+        # package transaction.
+        self.assertEqual(self.run_hooked_postinstall(rc_status=0, upgrade_status=1),
+                         ["ah daemon activate-installed-version",
+                          "rc-service -q ah-fs-snapshots-daemon status",
+                          "rc-service ah-fs-snapshots-daemon upgrade"])
         calls = self.run_hooked_postinstall(rc_status=0, systemd=True)
         self.assertEqual(calls, ["ah daemon activate-installed-version"],
                          "the systemd branch called rc-service")

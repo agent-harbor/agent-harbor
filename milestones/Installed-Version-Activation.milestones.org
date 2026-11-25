@@ -38,7 +38,7 @@
     privileged LaunchDaemon stable-launcher behavior, and macOS VM or
     disposable-host package upgrade drivers.
   - Windows stable launcher, ProgramData/LocalAppData activation stores,
-    NSIS/MSI activation hooks, locked-file cleanup behavior, and Windows VM
+    MSI activation hooks, locked-file cleanup behavior, and Windows VM
     package upgrade drivers.
   - Prepared guest artifact recipes for Docker base images, Incus
     images/snapshots, VM base snapshots, and disposable-host profiles.
@@ -126,7 +126,7 @@
     | Homebrew formula | `packaging/homebrew/agent-harbor.rb` installs binaries directly into the Cellar prefix and generates completions. It does not stage an activation store, install a stable launcher, or pin old Cellar payloads. | Formula verification exists as a Just target, but current hot-upgrade coverage is only local cleanup simulation for Homebrew-like roots. | M4 must make formula upgrades activation-store aware and prove them in a macOS VM or disposable host. |
     | Homebrew cask and install-native path | The cask exposes `ah-launcher`; `install/install-native.sh` moves the old app bundle aside and symlinks `/usr/local/bin/ah` to the launcher. Neither path activates user and privileged payloads yet. | `m5_platform_package_matrix.rs` checks the launcher is exposed and old app bundles are moved aside. | M4 must add user/privileged activation and app/cask upgrade tests with LaunchAgent/LaunchDaemon evidence. |
     | macOS Electron app and privileged daemon | `electron-builder.yml` bundles `ah-launcher`, `ah`, `ah-lib`, sandbox tools, `ah-fs-snapshots-daemon`, `llm-api-proxy`, FSKit extension, and a LaunchDaemon plist. The LaunchDaemon plist still points at `/Applications/Agent Harbor.app/.../ah-fs-snapshots-daemon`. | `m5_platform_package_matrix.rs` checks payload inclusion and side-by-side cleanup simulation; macOS signing/bundle Just targets verify packaging shape. | M4 must point services at stable launchers and stage privileged payloads into a root-owned activation store. |
-    | Windows Electron installers | `electron-builder.yml` bundles Windows CLI resources, WinFsp host, interpose DLL, and voice assets. NSIS/MSI have WinFsp prerequisite checks. There is no stable Windows launcher or ProgramData/LocalAppData activation hook. | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` and `m5_platform_package_matrix.rs` cover static payload and WinFsp contracts plus locked-file cleanup simulation. | M5 must implement launcher/staging/hooks and run real NSIS/MSI VM upgrade tests with locked EXE/DLL/model files. |
+    | Windows Electron installers | `electron-builder.yml` bundles Windows CLI resources, WinFsp host, interpose DLL, and voice assets. The MSI (the only Windows installer since 2026-11-25) has a WinFsp prerequisite check. There is no stable Windows launcher or ProgramData/LocalAppData activation hook. | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` and `m5_platform_package_matrix.rs` cover static payload and WinFsp contracts plus locked-file cleanup simulation. | M5 must implement launcher/staging/hooks and run real NSIS/MSI VM upgrade tests with locked EXE/DLL/model files. |
     | Docker deployment | Docker is documented as a rolling-replacement path, not an in-place hot-upgrade package family. | `m5_platform_package_matrix.rs` asserts the Docker boundary in specs and compose docs. | M6 must keep Docker out of the in-place hot-upgrade claim while using Docker containers as Linux package test guests. |
     | Portable tarball | Side-by-side extraction/current-pointer semantics are specified; same-path overwrite is explicitly outside the guarantee. | `m5_platform_package_matrix.rs` simulates portable side-by-side cleanup behavior. | M3/M7 must ensure docs and release gates do not claim safety for overwrite-in-place usage. |
     | Prepared Linux guests | Existing Docker install scripts and `tests/fleet-container-harness` provide starting points. Incus has a profile, but there is no package-upgrade guest driver or lease manager. | `scripts/verify-*-install.sh`, `scripts/verify-install-script-e2e.sh`, `tests/nix-install-test/docker-test.sh`, and `tests/fleet-container-harness` are available patterns. | M6 must build base-image recipes, guest drivers, evidence collection, and lease/queue/quarantine behavior. |
@@ -808,7 +808,7 @@
    :depends_on: M1
    :END:
 
-   Make NSIS/MSI upgrades use versioned activation-store payloads so running
+   Make MSI upgrades use versioned activation-store payloads so running
    executables, DLLs, voice runtimes, WinFsp hosts, and session runners are not
    replaced in place.
 
@@ -818,11 +818,11 @@
     - [ ] Stage per-user installs under `%LOCALAPPDATA%\Agent Harbor\versions\<version>`.
     - [ ] Activate new versions after installer file validation and before daemon handoff.
     - [ ] Defer cleanup of locked old versions without requiring reboot for normal upgrades.
-    - [ ] Add Windows VM installer upgrade tests for NSIS and MSI packages.
+    - [ ] Add Windows VM installer upgrade tests for the MSI.
 
 *** Verification
     - test_name: windows_installer_stages_activation_store_payload
-      description: Verifies NSIS/MSI payloads are staged under ProgramData or LocalAppData before activation.
+      description: Verifies MSI payloads are staged under ProgramData or LocalAppData before activation.
       status: pending
     - test_name: windows_stable_launcher_resolves_current_json
       description: Verifies the stable launcher starts the activated version rather than installer-owned resources.
@@ -832,9 +832,6 @@
       status: pending
     - test_name: windows_restart_manager_does_not_define_hot_upgrade_safety
       description: Verifies the installer does not rely on Restart Manager shutdown behavior for session preservation.
-      status: pending
-    - test_name: vm_windows_nsis_upgrade_preserves_live_sessions
-      description: Installs version N with NSIS in a Windows VM, upgrades to N+1, and verifies live runners and locked DLLs survive.
       status: pending
     - test_name: vm_windows_msi_upgrade_preserves_live_sessions
       description: Installs version N with MSI in a Windows VM, upgrades to N+1, and verifies Restart Manager does not terminate live work.
@@ -849,14 +846,14 @@
     The Windows package proof leases a prepared Windows VM with SSH or WinRM
     from the test pool, restores it to the maintained base snapshot, installs
     version N silently, starts multiple sessions plus locked file and mapped DLL
-    probes, runs the NSIS or MSI upgrade to N+1, and then uses PowerShell
+    probes, runs the MSI upgrade to N+1, and then uses PowerShell
     evidence collection to prove old processes remain alive, old payload files
     are unchanged, `current.json` points to N+1, and new sessions launch from
     N+1. The harness restores the VM to the base snapshot before releasing the
     lease.
 
 *** Key Source Files
-    - electron-app/electron-builder.yml - Windows NSIS packaging source.
+    - electron-app/electron-builder.yml - Windows MSI packaging source.
     - packaging/windows - Windows installer scripts and helper assets.
     - crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs - Existing Windows packaging contract coverage.
     - specs/Packaging.md - Target Windows activation layout.
@@ -865,7 +862,7 @@
 *** Outstanding Tasks
     - [ ] Locate or add the Windows stable launcher crate.
     - [ ] Extend Windows packaging tests to include locked-file upgrade scenarios.
-    - [ ] Add VM guest driver scripts for silent NSIS/MSI install, upgrade, and evidence collection.
+    - [ ] Add VM guest driver scripts for silent MSI install, upgrade, and evidence collection.
     - [ ] Add cleanup tests for old activation-store versions.
 
 ** M6: Container and VM Cross-Package Upgrade E2E
@@ -1048,7 +1045,7 @@
       description: Fault-injects activation or successor-daemon failure in container/VM package flows and verifies the old generation remains usable.
       status: pending
     - test_name: container_vm_package_upgrade_matrix_uses_real_package_managers
-      description: Fails if the matrix replaces dpkg/rpm/apk/pacman/Homebrew/NSIS/MSI/Nix switch commands with local-only simulators.
+      description: Fails if the matrix replaces dpkg/rpm/apk/pacman/Homebrew/MSI/Nix switch commands with local-only simulators.
       status: pending
     - test_name: prepared_guest_leases_are_exclusive_and_queue_when_busy
       description: Verifies concurrent tests cannot use the same mutable prepared guest and wait for another matching guest or a released lease.
@@ -2138,12 +2135,12 @@
 
 *** Verification
     - test_name: verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint
-      description: Verifies Daemon-Hot-Upgrades.md documents operator-visible upgrade event semantics and common failure outcomes, Packaging.md documents cleanup/final-uninstall/forced-destructive-uninstall policy for Nix/Home Manager, native Linux packages, portable tarball, macOS DMG/cask, Homebrew formula, Windows NSIS/MSI, and Docker image, and M7 remains planned because the package-family activation release gate remains pending.
+      description: Verifies Daemon-Hot-Upgrades.md documents operator-visible upgrade event semantics and common failure outcomes, Packaging.md documents cleanup/final-uninstall/forced-destructive-uninstall policy for Nix/Home Manager, native Linux packages, portable tarball, macOS DMG/cask, Homebrew formula, Windows MSI, and Docker image, and M7 remains planned because the package-family activation release gate remains pending.
       evidence: `just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs` passed on 2026-05-28 for this focused documentation status-lint slice.
       status: completed
       file: crates/ah-cli/tests/milestone_lint_installed_version_activation_docs.rs
     - test_name: package_activation_release_gate_self_test_fails_closed_for_missing_family_coverage
-      description: Verifies the top-level package activation release-gate policy checker and fixture-backed self-test exist, require Nix Home Manager, NixOS system package, agent-harbor/nixpkgs fork, Debian, RPM, APK, Pacman, Linux portable tarball, Homebrew, macOS app bundle/DMG or cask, Windows NSIS, Windows MSI, and Docker rolling-replacement package families, and fail closed for missing, malformed, failing, non-release, local-simulator-only, stale, wrong-family, wrong-producer, Linux-only, missing rollback coverage, failing rollback coverage, missing post-takeover publication-failure rollback coverage, failing post-takeover publication-failure rollback coverage, and Docker in-place-hot-upgrade evidence. Standard non-Docker summaries must pass `coverage.activation`, `coverage.upgrade`, `coverage.rollback`, `coverage.post_takeover_rollback`, and `coverage.cleanup`; Docker rolling-replacement summaries remain boundary-only and are not required to provide in-place package rollback coverage. This is fixture evidence only and does not claim the production release gate is satisfied.
+      description: Verifies the top-level package activation release-gate policy checker and fixture-backed self-test exist, require Nix Home Manager, NixOS system package, agent-harbor/nixpkgs fork, Debian, RPM, APK, Pacman, Linux portable tarball, Homebrew, macOS app bundle/DMG or cask, Windows MSI, and Docker rolling-replacement package families, and fail closed for missing, malformed, failing, non-release, local-simulator-only, stale, wrong-family, wrong-producer, Linux-only, missing rollback coverage, failing rollback coverage, missing post-takeover publication-failure rollback coverage, failing post-takeover publication-failure rollback coverage, and Docker in-place-hot-upgrade evidence. Standard non-Docker summaries must pass `coverage.activation`, `coverage.upgrade`, `coverage.rollback`, `coverage.post_takeover_rollback`, and `coverage.cleanup`; Docker rolling-replacement summaries remain boundary-only and are not required to provide in-place package rollback coverage. This is fixture evidence only and does not claim the production release gate is satisfied.
       evidence: `just test-package-activation-release-gate-self-test` passed on 2026-05-28 with machine-readable summary `target/test-logs/package-activation-release-gate/<run-id>/self-test-summary.json`. The checker writes `target/test-logs/package-activation-release-gate/<run-id>/gate-summary.json` for release-mode runs and consumes evidence summaries; it does not produce real macOS, Windows, VM, or disposable-host activation evidence, and production macOS, Windows, VM, and disposable-host evidence remains outstanding.
       status: completed
     - test_name: verify_user_install_upgrade_docs_describe_installed_version_model

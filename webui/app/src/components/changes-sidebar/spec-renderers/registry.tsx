@@ -15,6 +15,7 @@ import { Show, type JSX } from 'solid-js';
 import { FeatureCatalogRenderer } from './FeatureCatalogRenderer';
 import { MilestonesRenderer } from './MilestonesRenderer';
 import { SpecProse } from './SpecProse';
+import type { UiActionsApi } from '../ui-actions';
 import type { LoadedSpecDocument } from './spec-document';
 import type { SpecKind } from './spec-kinds';
 
@@ -24,8 +25,15 @@ export interface SpecRenderContext {
   filter: string;
   /** Opens one file of the document in the Source view. */
   onOpenSource: (path: string) => void;
-  /** Sends an operator turn to the Manager (staged edits); absent: read-only. */
+  /** Sends an operator turn to the Manager (staged comments); absent: no comments. */
   onSend?: (text: string) => Promise<void>;
+  /** The session whose workspace holds the document. */
+  sessionId?: string;
+  /**
+   * The UI action service: a renderer's edits of the document's fields are
+   * written through it (specs/UI-Actions-On-Session-Files.md); absent: read-only.
+   */
+  actions?: UiActionsApi;
   /** Where a sent turn lands ("in this conversation"). */
   sendDestination: string;
   /** Story and test hooks: the renderer's initial state. */

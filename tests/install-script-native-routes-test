@@ -272,7 +272,41 @@ for variant in agent-harbor; do
   expect_contains "apk install completion ${variant}" "$out" "sudo rc-service ah-fs-snapshots-daemon start"
   expect_lacks "apk install completion ${variant}" "$out" "systemctl"
   expect_lacks "apk install completion ${variant}" "$out" "gpasswd"
+  expect_lacks "apk install completion ${variant}" "$out" "still runs"
 done
+# The package's upgrade hook asked a running daemon to replace itself, and
+# live work holds it: the daemon keeps that state in
+# /run/agentharborfsd/replacement-status.json (specs/Daemon-Hot-Upgrades.md,
+# "Under OpenRC: idle re-exec", "Deadline", approved 2026-11-25). The
+# completion message then warns that the daemon still runs the old version,
+# names the live work and the restart that forces it, and the install still
+# succeeds. AH_SNAPSHOT_DAEMON_STATUS_FILE points the installer at a test copy.
+for state in pending overdue failed; do
+  status_file="${work}/replacement-status-${state}.json"
+  printf '{"state":"%s","version":"0.7.0","activated_version":"ah-fs-snapshots-daemon 0.7.1","requested_at_unix":1,"updated_at_unix":2,"waited_secs":90000,"deadline_secs":86400,"live_work":[{"kind":"client connection","count":1}],"live_work_text":"client connection (1)"}\n' "$state" >"$status_file"
+  rm -f "${apk_full_bin:?}/ah" "${apk_full_bin:?}/oq" "${apk_full_bin:?}/agentharborfs-fuse"
+  ISH_ENV=(FAKE_INSTALLS="ah oq agentharborfs-fuse" AH_SNAPSHOT_DAEMON_STATUS_FILE="$status_file")
+  rm -rf "${work:?}/activated"
+  ish_run "$apk_full_bin" "$(osr alpine-run ID=alpine)" "stdin:dash" "$bundle" --native --yes
+  ISH_ENV=()
+  expect_rc "apk install, daemon replacement ${state}" 0
+  expect_contains "apk install, daemon replacement ${state}" "$out" "Agent Harbor installation complete!"
+  expect_contains "apk install, daemon replacement ${state}" "$out" "The snapshot daemon still runs its old version (0.7.0)"
+  expect_contains "apk install, daemon replacement ${state}" "$out" "sudo rc-service ah-fs-snapshots-daemon restart"
+  case "$state" in
+  failed) expect_contains "apk install, daemon replacement ${state}" "$out" "its last replacement failed" ;;
+  *) expect_contains "apk install, daemon replacement ${state}" "$out" "client connection (1)" ;;
+  esac
+done
+# On the systemd families the state file is not read: idle exit replaces the
+# daemon there, and the warning names an OpenRC command.
+status_file="${work}/replacement-status-pending.json"
+pm_full_bin="$(bin_for dnf-full dnf rpm)"
+ISH_ENV=(AH_SNAPSHOT_DAEMON_STATUS_FILE="$status_file")
+ish_run "$pm_full_bin" "$(osr fedora-run ID=fedora)" "stdin:dash" "$bundle" --native --yes
+ISH_ENV=()
+expect_rc "fedora install with a state file" 0
+expect_lacks "fedora install with a state file" "$out" "still runs"
 # The systemd families (Debian, RHEL and Arch: their packages ship the
 # systemd pair) name the systemd step and never the OpenRC commands.
 for family in fedora arch; do

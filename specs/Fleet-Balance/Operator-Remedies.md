@@ -5,7 +5,8 @@ last_updated: 2026-11-24
 
 # Operator Remedies
 
-> **Status:** ☐ Proposed, 2026-11-24, awaiting the operator. Nothing here is
+> **Status:** ☐ Proposed 2026-11-24; operator answers of 2026-11-25 recorded
+> in [Operator-Capacity.md](Operator-Capacity.md). Nothing here is
 > implemented. Serves
 > [FBAL-AREQ13](Fleet-Balance.md#fbal-areq13-an-operator-deficit-is-remedied-by-dreaming-and-an-interview-that-codifies-policy).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. Record, lifecycle,
@@ -66,6 +67,24 @@ The operator, 2026-11-24 (verbatim, typos included):
 | 3   | `operator.dream`             | The operator bound for `fleet.balance.window`, or `operator.dream.interval` passed since the last one | `execute` within the dreaming budget      |
 | 4   | `operator.interview`         | An interview agenda has questions whose expected saving exceeds their asking time                     | `prepare` (the operator answers)          |
 | 5   | `operator.autonomy`          | Dreaming found an item class the operator approves unchanged nearly always                            | `prepare` (the change needs the operator) |
+
+Their summary lines ([Remedies.md → The summary line](Remedies.md#the-summary-line))
+all say the outcome the operator wants, a fleet that needs less of them,
+then the action:
+
+| Action                       | Summary                                                                                              |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `operator.delegate`          | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts           |
+| `operator.prefer_autonomous` | Make Agent Harbor more autonomous by starting the ready work that needs you least first              |
+| `operator.dream`             | Make Agent Harbor more autonomous by learning from last week's sessions overnight                    |
+| `operator.interview`         | Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week       |
+| `operator.autonomy`          | Make Agent Harbor more autonomous by letting the manager approve dependency bumps you always approve |
+
+When the fleet runs [near the practical limit](Remedies.md#near-the-practical-limit)
+(the operator binds, the manager already resolves most blocked sessions and
+the operator already puts in a full load), these remedies are optional ("If
+you have time") and `backlog.unblock` is not offered: the presentations
+reassure instead of asking for more of the operator.
 
 Under an operator deficit, [`backlog.unblock`](Backlog-Remedies.md#1-unblock)
 (which asks for the operator's attention) is ranked after these: the

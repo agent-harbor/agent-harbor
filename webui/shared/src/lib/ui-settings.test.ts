@@ -60,7 +60,8 @@ describe('ui.theme', () => {
   it('defaults to system, which follows the OS between dark and light', () => {
     stubPage({});
     expect(readThemeSetting()).toBe('system');
-    expect(resolveTheme('system', false)).toBe('dark');
+    // The dark side of `system` is Graphite (Themes.md THM-5a).
+    expect(resolveTheme('system', false)).toBe('graphite');
     expect(resolveTheme('system', true)).toBe('light');
   });
 
@@ -95,7 +96,9 @@ describe('ui.theme', () => {
       light?: boolean;
       want: string;
     }[] = [
-      { want: 'dark' },
+      { want: 'graphite' },
+      { stored: { 'ah.ui.theme': 'system' }, want: 'graphite' },
+      { stored: { 'ah.ui.theme': 'dark' }, want: 'dark' },
       { light: true, want: 'light' },
       { stored: { 'ah.ui.theme': 'system' }, light: true, want: 'light' },
       { stored: { 'ah.ui.theme': 'solar-light' }, want: 'solar-light' },

@@ -296,7 +296,7 @@ can participate in interruption-free daemon upgrades.
   terminal resize, stop signals, and follower attach.
 - Let UI and API clients reconnect after a bounded, explicit drain signal.
 - Support Linux, macOS, Windows, Nix installs, native package managers,
-  Homebrew, app-bundle installs, and Windows NSIS/MSI installers.
+  Homebrew, app-bundle installs, and the Windows MSI.
 - Make rollback possible until the new daemon has committed the generation.
 - Keep the protocol testable with fake listeners, fake session runners, and
   deterministic fault injection.
@@ -1823,8 +1823,14 @@ on upgrade. Text approved by Zahary Karadjov on 2026-11-23
 (bpp-answers-2026-11-23.md Part 2: S1-S3; Q1, SIGHUP is the trigger; Q2, a
 signal, not a timer; Q4, macOS and the development daemon out of scope). The
 bound on the wait for the idle predicate (Q3) was changed by the operator to
-a deadline and awaits approval of its value and behaviour
-(bpp-is-m6-q3-deadline-question.md). -->
+a deadline; its value (D1: 24 hours, as `--replacement-deadline`), its
+behaviour (D2) and the "Deadline" rule below were Approved by Zahary
+Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md, IS-M6 Q3: "D1: approve,
+24 h, as --replacement-deadline. D2: approve. Text: approve, as written."),
+from bpp-is-m6-q3-deadline-question.md. Amended with the implementation
+(2026-11-25): how `upgrade` tells "replaced" from "deferred" (the PID file's
+inode; the last two sentences of the "Upgrade request" rule) and that a
+starting image removes an earlier image's state file. -->
 
 OpenRC has no socket activation. `supervise-daemon` starts the daemon, the
 daemon binds the socket itself, and once it exits nothing accepts
@@ -1844,7 +1850,8 @@ Rules:
   that it did, when the path is not absolute, not a regular file, owned by
   neither root nor the daemon's own user, or writable by group or others. (A
   file the daemon's own user owns grants nothing that user lacks; under the
-  OpenRC service the daemon runs as root, so only root's files pass.) It
+  OpenRC service the daemon runs as root, so only root's files pass.
+  Amendment AM1, the daemon's own user, approved by Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md).) It
   ignores the flag, and logs that it
   did, when a service manager owns its socket. There, idle exit applies. The
   OpenRC service passes `--replace-via /usr/bin/ah-fs-snapshots-daemon`; the
@@ -1857,14 +1864,46 @@ Rules:
   of replacement, so the daemon moves to the latest activated version. A
   daemon started without `--replace-via` ignores SIGHUP, as every earlier
   build does. For such a daemon, `upgrade` sends nothing and says that the
-  daemon is replaced at `rc-service ah-fs-snapshots-daemon restart`.
+  daemon is replaced at `rc-service ah-fs-snapshots-daemon restart`. Every
+  image writes its PID file beside its socket under a temporary name and
+  renames it into place, so an image that an idle re-exec started gives the
+  file a new inode in the same process; `upgrade` reads that change as
+  "replaced", and the state file below as "deferred", "overdue" or "failed".
 - **Idle predicate.** It is the predicate of idle exit, and the daemon never
   replaces its image while live work exists. There is no idle period, because
   a re-exec refuses no connection and restarts nothing. The daemon checks the
   predicate when the request arrives and then once a second. While live work
   holds the request, it logs `operation="replacement_deferred"` once, naming
-  the kinds of live work. The deadline on this wait, and what the daemon
-  reports when live work outlasts it, await approval (IS-M6 Q3).
+  the kinds of live work.
+- **Deadline.** A request that live work has held for
+  `--replacement-deadline` (24 hours by default) is overdue. The daemon does
+  not force the replacement: it keeps serving on the old binary, and keeps
+  the request, so it still replaces itself at its first moment without live
+  work. It reports the overdue request loudly:
+  - it logs `operation="replacement_overdue"` at error level, with its
+    version, the activated version, the time waited and the live work by kind
+    and count, and repeats it every 24 hours while the request is overdue;
+  - it keeps its replacement state (pending, overdue or failed, with the same
+    fields) in `/run/agentharborfsd/replacement-status.json`, mode 0640,
+    owned by root and the `agent-harbor` group, and removes it once
+    replaced; `ah health` shows a pending replacement as information and an
+    overdue or failed one as a failing check;
+  - `rc-service ah-fs-snapshots-daemon upgrade` waits up to 5 seconds and
+    says whether the daemon was replaced or is deferred, and by what. It
+    exits 0 when replaced or deferred, and 1 when a request is overdue or has
+    failed, or the daemon cannot be replaced. The package hook prints that
+    outcome and never fails the package transaction for it;
+  - on Alpine the installer's completion message warns when the daemon still
+    runs the old version, names the live work, and names
+    `rc-service ah-fs-snapshots-daemon restart` as the step that forces it,
+    stopping that work.
+
+  The state file sits in the socket's directory (the path above under the
+  OpenRC service), takes that directory's owner and group, and is replaced
+  atomically. Its activated version is what the launcher's `--version`
+  prints. An image removes any state file an earlier image left when it
+  starts, since a starting image is the activated one.
+
 - **No lost connections.** As for idle exit, the daemon stops polling the
   listener and re-checks the predicate. Then it executes the launcher.
   Connections that arrive meanwhile wait in the kernel backlog of the
@@ -1926,9 +1965,21 @@ Tests:
     pause are served by the new image;
   - it does not replace while a client connection, a live mount host or an
     unconsumed token exists, and it does once they end;
-  - a launcher that fails `--version` leaves the old image serving;
+  - a launcher that fails `--version` leaves the old image serving, with the
+    `failed` state kept, and a later replacement removes the state;
+  - with a 2-second `--replacement-deadline`, a held request is `pending`,
+    then `overdue` (logged once at error level, the state file at mode 0640
+    with its fields), the old image keeps serving, and it replaces once the
+    connection closes;
   - the new image holds no inherited descriptor but the listener;
   - a daemon without the flag ignores SIGHUP;
+- unit-test that a request held past a short deadline logs
+  `replacement_overdue`, writes the overdue state and still replaces once
+  idle, and that the report repeats only after its period;
+- test `upgrade` against a stand-in daemon for each outcome (replaced,
+  deferred, overdue, failed, not replaceable) and its exit status, and that
+  the package hook prints the outcome and still succeeds;
+- test the Alpine installer's completion warning against a kept state file;
 - container-test the Alpine package under OpenRC. Upgrade the `.apk` from N
   to N+1 while one client holds a connection and another sends requests
   continuously. Check:
@@ -1996,7 +2047,7 @@ Recommended layout:
 
 For per-user installs, the activation store may live under
 `%LOCALAPPDATA%\Agent Harbor\versions\<version>\` instead. The stable launcher
-reads `current.json` and starts the selected version. MSI/NSIS updates install
+reads `current.json` and starts the selected version. MSI updates install
 or update the package source, activate the new version directory, update
 `current.json` atomically, then ask the old daemon to hot-upgrade.
 
@@ -2008,7 +2059,7 @@ do not require reboot.
 The hot-upgrade guarantee on Windows starts after runners are launched from the
 activation store. Packages that launch `ah agent record` directly from
 installer-owned `resources\cli\ah.exe` are not hot-upgrade capable because
-MSI/NSIS may attempt to replace or remove that file.
+the MSI may attempt to replace or remove that file.
 
 Named pipe reconnect is the default Windows transport strategy. TCP REST socket
 sharing through `WSADuplicateSocket` is optional and must be capability-gated;
@@ -2163,7 +2214,7 @@ Expose metrics:
   while live runner references exist.
 - Package-test macOS install script behavior to prove it does not remove the
   existing app bundle before activation succeeds.
-- Package-test Windows NSIS/MSI behavior to prove runners execute from the
+- Package-test Windows MSI behavior to prove runners execute from the
   activation store, not installer-owned `resources\cli`.
 - Fault-inject new daemon crash before listener handoff, during listener
   handoff, during session adoption, and after commit.

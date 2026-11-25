@@ -123,6 +123,10 @@ mod task_names {
 /// when the server is spawned as a subprocess with `--bind-addr 127.0.0.1:0`.
 pub const PORT_ANNOUNCEMENT_PREFIX: &str = "[ah-rest-server] Server listening on port ";
 
+/// The largest body of a session's snapshot-intent request: a plan or an
+/// identity, a few hundred bytes (`crate::session_snapshot_intents`).
+const SESSION_INTENT_BODY_LIMIT: usize = 4 * 1024;
+
 /// REST API server
 pub struct Server {
     config: ServerConfig,
@@ -1610,6 +1614,31 @@ impl Server {
             // Session capability token only (`crate::data_auth`); a session
             // cannot raise a handoff (`crate::browser_handoffs`).
             .route("/browser-handoffs", get(crate::browser_handoffs::list))
+            // A sandboxed session's own rows of the daemon database, which its
+            // sandbox never opens (SDS3 items 8 and 9): its notification queue
+            // (`crate::session_queue`) and its retained snapshots' resource
+            // intents (`crate::session_snapshot_intents`). Session capability
+            // token only (`crate::data_auth::is_session_ledger_route`).
+            .route(
+                "/session-queue/:reader",
+                post(crate::session_queue::answer).layer(DefaultBodyLimit::max(
+                    crate::session_queue::MAX_REQUEST_BYTES,
+                )),
+            )
+            .route(
+                "/session-snapshot-intents",
+                post(crate::session_snapshot_intents::commit)
+                    .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
+            )
+            .route(
+                "/session-snapshot-intents/:token",
+                get(crate::session_snapshot_intents::get),
+            )
+            .route(
+                "/session-snapshot-intents/:token/:transition",
+                post(crate::session_snapshot_intents::transition)
+                    .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
+            )
             .route(
                 "/browser-runs",
                 post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
@@ -2593,6 +2622,13 @@ impl Server {
                 "/repositories/:id/autocomplete",
                 get(handlers::repositories::autocomplete),
             )
+            // The composers' completion and prompt history (API.md § Composer
+            // Autocomplete, § Prompt History).
+            .route(
+                "/autocomplete",
+                get(handlers::composer::composer_autocomplete),
+            )
+            .route("/prompt-history", get(handlers::composer::prompt_history))
             // Workspaces
             .route(
                 "/workspaces",

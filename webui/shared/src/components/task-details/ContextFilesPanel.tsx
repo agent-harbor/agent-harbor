@@ -38,7 +38,7 @@ const REASON_SECTIONS: Array<{
 
 const FileRow = (props: { file: ContextFileInfo }) => (
   <div
-    class="flex min-h-6 items-center gap-2 rounded px-2 text-xs text-secondary transition-colors duration-150 hover:bg-surface-hover"
+    class="flex min-h-6 items-center gap-2 rounded px-2 text-xs text-secondary transition-colors duration-fast hover:bg-surface-hover"
     title={props.file.path}
   >
     <span class="text-muted">
@@ -86,7 +86,7 @@ export const ContextFilesPanel = (props: ContextFilesPanelProps) => {
       {/* Header */}
       <button
         type="button"
-        class="flex min-h-9 w-full cursor-pointer items-center justify-between px-4 text-left transition-colors duration-150 hover:bg-surface-hover"
+        class="flex min-h-9 w-full cursor-pointer items-center justify-between px-4 text-left transition-colors duration-fast hover:bg-surface-hover"
         onClick={() => setExpanded(prev => !prev)}
         aria-expanded={expanded()}
       >

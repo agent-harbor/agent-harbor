@@ -453,7 +453,7 @@ export function TenantDetail(props: TenantDetailProps) {
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <A
                 href={`/admin/tenants/${props.tenantId}/quotas`}
-                class={`group rounded-lg border ${SESSION_CARD_SURFACE} p-4 hover:border-brand/40 transition-all duration-200`}
+                class={`group rounded-lg border ${SESSION_CARD_SURFACE} p-4 hover:border-brand/40 transition-all duration-base`}
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/10 text-brand group-hover:bg-brand/20">
@@ -475,7 +475,7 @@ export function TenantDetail(props: TenantDetailProps) {
 
               <A
                 href={`/admin/tenants/${props.tenantId}/api-keys`}
-                class={`group rounded-lg border ${SESSION_CARD_SURFACE} p-4 hover:border-brand/40 transition-all duration-200`}
+                class={`group rounded-lg border ${SESSION_CARD_SURFACE} p-4 hover:border-brand/40 transition-all duration-base`}
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-status-success-bg text-status-success-text group-hover:bg-status-success/25">
@@ -497,7 +497,7 @@ export function TenantDetail(props: TenantDetailProps) {
 
               <A
                 href={`/admin/tenants/${props.tenantId}/usage`}
-                class={`group rounded-lg border ${SESSION_CARD_SURFACE} p-4 hover:border-brand/40 transition-all duration-200`}
+                class={`group rounded-lg border ${SESSION_CARD_SURFACE} p-4 hover:border-brand/40 transition-all duration-base`}
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-status-queued-bg text-status-queued-text group-hover:bg-status-queued/25">
