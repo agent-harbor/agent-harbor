@@ -1,9 +1,15 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Install the Windows NSIS package into a temporary directory, then prove the
-# installed CLI payload serves the embedded WebUI. This catches packaging or
-# installer extraction regressions that a direct target/.../ah.exe smoke cannot.
+# Install the Windows MSI into a temporary directory, then prove the installed
+# CLI payload serves the embedded WebUI. This catches packaging or installer
+# extraction regressions that a direct target/.../ah.exe smoke cannot.
+#
+# The MSI is the only Windows installer (specs/Packaging.md, Windows Packaging,
+# Distribution Formats). It installs per user here, as the install script
+# does, with APPLICATIONFOLDER naming the temporary directory
+# (https://learn.microsoft.com/en-us/windows/win32/msi/command-line-options),
+# and is removed again with `msiexec /x`, which also removes its Path entry.
 
 param(
   [string]$InstallerPath = "",
@@ -32,13 +38,13 @@ function Find-DefaultInstaller {
     throw "[assert-webui-installed] Release directory not found: $releaseRoot"
   }
 
-  $installer = Get-ChildItem -Path $releaseRoot -Recurse -File -Filter "Agent Harbor Setup *.exe" |
-    Where-Object { $_.Name -notlike "*.blockmap" } |
+  # electron-builder names it "<productName> <version>[ <arch>].msi".
+  $installer = Get-ChildItem -Path $releaseRoot -Recurse -File -Filter "Agent Harbor *.msi" |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
 
   if (-not $installer) {
-    throw "[assert-webui-installed] NSIS installer not found under $releaseRoot"
+    throw "[assert-webui-installed] MSI installer not found under $releaseRoot"
   }
   return $installer.FullName
 }
@@ -62,11 +68,14 @@ function Stop-InstalledProcesses {
   }
 }
 
+# msiexec's success codes: 0, and 3010 (success, a restart is required).
+# https://learn.microsoft.com/en-us/windows/win32/msi/error-codes
 function Invoke-ProcessChecked {
   param(
     [string]$FilePath,
     [string[]]$ArgumentList,
-    [string]$Description
+    [string]$Description,
+    [int[]]$SuccessCodes = @(0, 3010)
   )
 
   Write-Host "[assert-webui-installed] $Description"
@@ -77,7 +86,7 @@ function Invoke-ProcessChecked {
   $psi.CreateNoWindow = $true
   $proc = [System.Diagnostics.Process]::Start($psi)
   $proc.WaitForExit()
-  if ($proc.ExitCode -ne 0) {
+  if ($SuccessCodes -notcontains $proc.ExitCode) {
     throw "[assert-webui-installed] $Description failed with exit code $($proc.ExitCode)"
   }
 }
@@ -87,18 +96,22 @@ if ([string]::IsNullOrWhiteSpace($InstallerPath)) {
 }
 
 $InstallerPath = (Resolve-Path -LiteralPath $InstallerPath).Path
-if ([System.IO.Path]::GetExtension($InstallerPath) -ne ".exe") {
-  throw "[assert-webui-installed] Expected an NSIS .exe installer, got: $InstallerPath"
+if ([System.IO.Path]::GetExtension($InstallerPath) -ne ".msi") {
+  throw "[assert-webui-installed] Expected an .msi installer, got: $InstallerPath"
 }
 
 if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
   $scratchBase = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
-  $InstallRoot = Join-Path $scratchBase ("ah-nsis-install-" + [System.Guid]::NewGuid().ToString("N"))
+  $InstallRoot = Join-Path $scratchBase ("ah-msi-install-" + [System.Guid]::NewGuid().ToString("N"))
 }
 
 $InstallRoot = [System.IO.Path]::GetFullPath($InstallRoot)
 $assertScript = Resolve-RepoPath "scripts\assert-ah-webui-embedded.ps1"
 $installedAh = Join-Path $InstallRoot "resources\cli\ah.exe"
+$msiexec = Join-Path $env:SystemRoot "System32\msiexec.exe"
+$installLog = "$InstallRoot.install.log"
+$uninstallLog = "$InstallRoot.uninstall.log"
+$installed = $false
 
 if (Test-Path $InstallRoot) {
   Remove-Item -LiteralPath $InstallRoot -Recurse -Force
@@ -110,8 +123,9 @@ try {
   Write-Host "[assert-webui-installed] Installer: $InstallerPath"
   Write-Host "[assert-webui-installed] Install root: $InstallRoot"
 
-  # electron-builder NSIS silent installs accept /S plus /D=<dir>, with /D last.
-  Invoke-ProcessChecked -FilePath $InstallerPath -ArgumentList @("/S", "/D=$InstallRoot") -Description "Installing NSIS package"
+  # A silent per-user install (the package default) into $InstallRoot.
+  $installed = $true
+  Invoke-ProcessChecked -FilePath $msiexec -ArgumentList @("/i", "`"$InstallerPath`"", "/qn", "/norestart", "APPLICATIONFOLDER=`"$InstallRoot\`"", "/l*v", "`"$installLog`"") -Description "Installing the MSI (log: $installLog)"
 
   $deadline = (Get-Date).AddSeconds(60)
   while ((Get-Date) -lt $deadline -and -not (Test-Path $installedAh)) {
@@ -130,20 +144,16 @@ try {
     throw "[assert-webui-installed] Installed ah.exe WebUI smoke failed with exit code $LASTEXITCODE"
   }
 
-  Write-Host "[assert-webui-installed] PASS: NSIS-installed ah.exe serves the embedded WebUI."
+  Write-Host "[assert-webui-installed] PASS: MSI-installed ah.exe serves the embedded WebUI."
   $smokePassed = $true
 }
 finally {
   try {
     Stop-InstalledProcesses -Root $InstallRoot
 
-    $uninstaller = Get-ChildItem -Path $InstallRoot -File -Filter "Uninstall*.exe" -ErrorAction SilentlyContinue |
-      Sort-Object LastWriteTime -Descending |
-      Select-Object -First 1
-
-    if ($uninstaller) {
+    if ($installed) {
       try {
-        Invoke-ProcessChecked -FilePath $uninstaller.FullName -ArgumentList @("/S") -Description "Uninstalling NSIS package"
+        Invoke-ProcessChecked -FilePath $msiexec -ArgumentList @("/x", "`"$InstallerPath`"", "/qn", "/norestart", "/l*v", "`"$uninstallLog`"") -Description "Uninstalling the MSI (log: $uninstallLog)"
       } catch {
         Write-Warning $_
       }

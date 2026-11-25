@@ -5,7 +5,9 @@ last_updated: 2026-11-24
 
 # Operator Capacity
 
-> **Status:** ☐ Proposed, 2026-11-24, awaiting the operator. Nothing here is
+> **Status:** ☐ Proposed 2026-11-24. Operator decisions 2026-11-25: the
+> configuration defaults stay ("Keep the guesses"); the gaze reading estimate
+> is approved (Eye-Tracking.md, "Approve the amendment"). Nothing here is
 > implemented. Serves
 > [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)
 > and [FBAL-AREQ14](Fleet-Balance.md#fbal-areq14-the-capacity-metrics-are-ready-for-prometheus-and-grafana).
@@ -297,6 +299,10 @@ viewport = false
 gaze = false
 cap-wpm = 300
 ```
+
+The operator kept these guesses as the defaults (2026-11-25: "Keep the
+guesses (Recommended)"); `min-observed-hours` replaces them with measured
+values.
 
 ## Testing Strategy
 

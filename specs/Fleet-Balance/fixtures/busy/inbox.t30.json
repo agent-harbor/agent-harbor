@@ -1,0 +1,173 @@
+{
+  "items": [
+    {
+      "id": "inbox-sim-0052",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0052",
+        "title": "Write the migration for accounts",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 1,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:11:44Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0051",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0051",
+        "title": "Port the parser to the new API",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 2,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T11:12:32Z"
+    },
+    {
+      "id": "inbox-sim-0047",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0047",
+        "title": "Split the settings page",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 3,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:13:13Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0010",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0010",
+        "title": "Review the cache eviction plan",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 4,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:19:10Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0068",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0068",
+        "title": "Write the migration for accounts",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 5,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:21:13Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0067",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0067",
+        "title": "Port the parser to the new API",
+        "host": "build-03",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 6,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:26:39Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0007",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0007",
+        "title": "Split the settings page",
+        "host": "mac-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 7,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:27:51Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0069",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0069",
+        "title": "Profile the slow dashboard query",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 8,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T11:28:13Z"
+    },
+    {
+      "id": "inbox-sim-0070",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0070",
+        "title": "Tidy the release notes",
+        "host": "mac-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 9,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:29:22Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0071",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0071",
+        "title": "Split the settings page",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 10,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:29:50Z",
+      "question": "Which of the two approaches should I take?"
+    }
+  ],
+  "generatedAt": "2026-11-24T11:30:00Z"
+}

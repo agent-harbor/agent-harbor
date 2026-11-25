@@ -142,7 +142,7 @@ function ExportButton(props: {
       disabled={props.disabled}
       type="button"
       title={props.title}
-      class="inline-flex h-7 flex-none items-center gap-1 rounded-md px-2 text-xs text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50"
+      class="inline-flex h-7 flex-none items-center gap-1 rounded-md px-2 text-xs text-secondary transition-colors duration-fast hover:bg-surface-hover hover:text-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50"
       data-testid={props.testId}
     >
       <Show
@@ -398,6 +398,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     active,
     handleSubmitPrompt,
     handleTimelineBranch,
+    cancelPendingBranch,
+    pendingForkCardId,
     healthChips,
     historyStepUp,
     initialActivityEvents,
@@ -1470,6 +1472,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                             setStreamTerminalSessionId(focusedSessionId() ?? null)
                           }
                           onBranch={handleTimelineBranch}
+                          forkCardId={pendingForkCardId()}
+                          onCancelFork={cancelPendingBranch}
                           onOpenFileLink={handleOpenFileLink}
                           onOpenInRawLlm={openInRawLlm}
                           verbosity={verbosity()}
@@ -1657,6 +1661,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       onStop={() => void handleStopFocusedSession()}
                       isProcessing={false}
                       isForkMode={pendingBranchPoint() !== null}
+                      onCancelFork={cancelPendingBranch}
                       {...(pendingBranchPoint() !== null
                         ? { placeholder: 'Continue from selected timeline moment...' }
                         : {})}

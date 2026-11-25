@@ -392,6 +392,139 @@ fn branch_listing_json(listing: &BranchListing) -> serde_json::Value {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Branch trees (WA3b D1, D5)
+// ---------------------------------------------------------------------------
+
+/// The branch this process runs inside, when an outer launcher exported its
+/// branch context (`AH_BRANCH_ID` and its paths) and the claim is confirmed
+/// here (`crate::branch_context::claim_presence`). An unconfirmed claim is no
+/// enclosing branch: it proves nothing about where the process is.
+fn enclosing_branch_id() -> Option<String> {
+    let id = std::env::var(crate::branch_context::ENV_BRANCH_ID)
+        .ok()
+        .filter(|id| !id.trim().is_empty())?;
+    let view = crate::branch_context::inherited_branch_view()?;
+    matches!(
+        crate::branch_context::claim_presence(&view),
+        crate::branch_context::ViewPresence::Inside
+    )
+    .then_some(id)
+}
+
+/// The session that is creating a branch, when `ah` runs inside one.
+fn creating_session_id() -> Option<String> {
+    std::env::var("AH_SESSION_ID").ok().filter(|id| !id.trim().is_empty())
+}
+
+/// Whether `branch` lies below `ancestor` in the tree of genesis recorded in
+/// the branch catalog (deleted branches included, since parentage outlives
+/// them). `branch == ancestor` counts only when `or_self`.
+async fn branch_descends_from(
+    catalog: &BranchWorkspaceStore<'_>,
+    branch: &str,
+    ancestor: &str,
+    or_self: bool,
+) -> Result<bool> {
+    if branch == ancestor {
+        return Ok(or_self);
+    }
+    let mut current = branch.to_string();
+    // Bounded: a corrupt record must not loop.
+    for _ in 0..4096 {
+        let Some(row) = catalog
+            .get(&current)
+            .await
+            .with_context(|| format!("Failed to look up branch {current} in the branch catalog"))?
+        else {
+            return Ok(false);
+        };
+        match row.parent_branch_id {
+            Some(parent) if parent == ancestor => return Ok(true),
+            Some(parent) => current = parent,
+            None => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// Inside branch `B`, `ah branch exec`/`enter` accept `B` and its
+/// descendants and `ah branch delete` only its strict descendants
+/// (`specs/CLI/snapshot.md`, "Branches inside branches"). Outside any branch
+/// every branch is reachable.
+async fn refuse_outside_enclosing_subtree(
+    catalog: &BranchWorkspaceStore<'_>,
+    target: &str,
+    verb: &str,
+    or_self: bool,
+) -> Result<()> {
+    let Some(enclosing) = enclosing_branch_id() else {
+        return Ok(());
+    };
+    if branch_descends_from(catalog, target, &enclosing, or_self).await? {
+        return Ok(());
+    }
+    let reach = if or_self {
+        "that branch and its descendants"
+    } else {
+        "that branch's descendants only"
+    };
+    bail!(
+        "`ah branch {verb}` run inside branch {enclosing} reaches {reach}; branch {target} is \
+         not among them"
+    )
+}
+
+/// One branch of `ah branch list`, with what places it in the tree.
+struct TreeEntry {
+    branch_id: String,
+    parent: Option<String>,
+    created_by_session: Option<String>,
+    lines: Vec<String>,
+    json: serde_json::Value,
+}
+
+/// Order `entries` depth first, each child after its parent, and return each
+/// with its depth. A branch whose parent is not listed (deleted, or outside
+/// the subtree shown) is a root. With `subtree_of`, only that branch and its
+/// descendants are kept.
+fn order_branch_tree(entries: Vec<TreeEntry>, subtree_of: Option<&str>) -> Vec<(usize, TreeEntry)> {
+    use std::collections::{BTreeMap, HashSet};
+    let ids: HashSet<String> = entries.iter().map(|e| e.branch_id.clone()).collect();
+    let mut children: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut roots = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        match &entry.parent {
+            Some(parent)
+                if ids.contains(parent) && Some(entry.branch_id.as_str()) != subtree_of =>
+            {
+                children.entry(parent.clone()).or_default().push(index)
+            }
+            _ => roots.push(index),
+        }
+    }
+    if let Some(top) = subtree_of {
+        roots.retain(|&index| entries[index].branch_id == top);
+    }
+    let mut order = Vec::with_capacity(entries.len());
+    let mut stack: Vec<(usize, usize)> = roots.into_iter().rev().map(|i| (0, i)).collect();
+    let mut seen = HashSet::new();
+    while let Some((depth, index)) = stack.pop() {
+        if !seen.insert(index) {
+            continue;
+        }
+        order.push((depth, index));
+        if let Some(kids) = children.get(&entries[index].branch_id) {
+            stack.extend(kids.iter().rev().map(|&kid| (depth + 1, kid)));
+        }
+    }
+    let mut slots: Vec<Option<TreeEntry>> = entries.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|(depth, index)| slots[index].take().map(|entry| (depth, entry)))
+        .collect()
+}
+
 /// Header above the local ledger's branch lines, and what it says when the
 /// ledger owns nothing. Shared so `resources` and `list` stay one vocabulary.
 const LEDGER_BRANCHES_HEADER: &str = "Resource branches:";
@@ -851,25 +984,78 @@ impl RestBranchListArgs {
             .filter(|row| !rows.iter().any(|(listing, _, _)| listing.branch_id == row.branch_id))
             .collect();
 
+        // The tree of genesis (WA3b D1): each branch's recorded parent, from
+        // the catalog or, for a branch it does not hold, the ledger.
+        let mut entries = Vec::with_capacity(rows.len() + catalog_only.len());
+        for (listing, resources, workspace) in &rows {
+            let parent = match workspace.as_ref().and_then(|w| w.parent_branch_id.clone()) {
+                Some(parent) => Some(parent),
+                None => store.branch_parent(&listing.branch_id).await.unwrap_or(None),
+            };
+            let mut lines = vec![branch_listing_line(listing)];
+            lines.extend(workspace.iter().map(workspace_line));
+            lines.extend(resources.iter().map(intent_line));
+            entries.push(TreeEntry {
+                branch_id: listing.branch_id.clone(),
+                parent,
+                created_by_session: workspace.as_ref().and_then(|w| w.created_by_session.clone()),
+                lines,
+                json: branch_with_resources_json(listing, resources, workspace.as_ref()),
+            });
+        }
+        for row in &catalog_only {
+            entries.push(TreeEntry {
+                branch_id: row.branch_id.clone(),
+                parent: row.parent_branch_id.clone(),
+                created_by_session: row.created_by_session.clone(),
+                lines: vec![
+                    format!("  {} — no owned resources", row.branch_id),
+                    workspace_line(row),
+                ],
+                json: catalog_only_branch_json(row),
+            });
+        }
+        let live: std::collections::HashSet<String> =
+            entries.iter().map(|e| e.branch_id.clone()).collect();
+        // Inside a branch, `list` shows that branch's subtree.
+        let enclosing = enclosing_branch_id();
+        let ordered = order_branch_tree(entries, enclosing.as_deref());
+
         if json {
-            let mut branches: Vec<_> = rows
-                .iter()
-                .map(|(listing, resources, workspace)| {
-                    branch_with_resources_json(listing, resources, workspace.as_ref())
+            let branches: Vec<_> = ordered
+                .into_iter()
+                .map(|(_, mut entry)| {
+                    let deleted = entry.parent.as_ref().is_some_and(|p| !live.contains(p));
+                    if let Some(object) = entry.json.as_object_mut() {
+                        object.insert("parent_branch_id".into(), json!(entry.parent));
+                        object.insert("parent_deleted".into(), json!(deleted));
+                        object.insert("created_by_session".into(), json!(entry.created_by_session));
+                    }
+                    entry.json
                 })
                 .collect();
-            branches.extend(catalog_only.iter().map(|row| catalog_only_branch_json(row)));
             print_json(&json!({ "branches": branches, "count": branches.len() }))
-        } else if rows.is_empty() && catalog_only.is_empty() {
+        } else if ordered.is_empty() {
             write_stdout_line(NO_LEDGER_BRANCHES)
         } else {
             write_stdout_line(LEDGER_BRANCHES_HEADER)?;
-            for (listing, resources, workspace) in &rows {
-                write_branch_with_resources(listing, resources, workspace.as_ref())?;
-            }
-            for row in &catalog_only {
-                write_stdout_line(format!("  {} — no owned resources", row.branch_id))?;
-                write_stdout_line(workspace_line(row))?;
+            for (depth, entry) in ordered {
+                let indent = "  ".repeat(depth);
+                for (index, line) in entry.lines.iter().enumerate() {
+                    let mut line = format!("{indent}{line}");
+                    if index == 0 {
+                        // An orphan: a root whose recorded parent is gone. It
+                        // is an obligation like any branch, closed by whoever
+                        // decides it is stale (HC1).
+                        if let Some(parent) = entry.parent.as_ref().filter(|p| !live.contains(*p)) {
+                            line.push_str(&format!(" — parent {parent} (deleted)"));
+                        }
+                        if let Some(session) = &entry.created_by_session {
+                            line.push_str(&format!(" — created by session {session}"));
+                        }
+                    }
+                    write_stdout_line(line)?;
+                }
             }
             Ok(())
         }
@@ -1033,6 +1219,17 @@ impl RestBranchCreateArgs {
         let fs_snapshots = self.fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let uses_agentharborfs = create_uses_agentharborfs(fs_snapshots, working_copy, &source_dir);
         let session_owned = std::env::var_os("AH_BRANCH_EPHEMERAL_OWNER").is_some();
+        // The branch's genesis parent (`specs/CLI/snapshot.md` § `ah branch
+        // create`, "Parent"): the confirmed enclosing branch when it branches
+        // that branch's current state. A `--from-snapshot` branch's parent is
+        // the branch the snapshot was taken of, which the local snapshot
+        // records do not carry yet (G1-4), so it is recorded as a root.
+        let parent_branch_id = if self.from_snapshot.is_none() {
+            enclosing_branch_id()
+        } else {
+            None
+        };
+        let created_by_session = creating_session_id();
 
         let prepare_args = WorkspacePrepareArgs {
             working_copy,
@@ -1150,6 +1347,10 @@ impl RestBranchCreateArgs {
                 &source_dir,
                 &workspace_root,
                 &output,
+                BranchGenesis {
+                    parent_branch_id: parent_branch_id.as_deref(),
+                    created_by_session: created_by_session.as_deref(),
+                },
             )
             .await
             {
@@ -2329,12 +2530,21 @@ async fn ensure_branch_name_available(name: &str) -> Result<()> {
 }
 
 /// Record the locator for a freshly created branch.
+/// Where a branch came from: the branch it was created inside and the
+/// session that created it (WA3b D1).
+#[derive(Clone, Copy, Default)]
+struct BranchGenesis<'a> {
+    parent_branch_id: Option<&'a str>,
+    created_by_session: Option<&'a str>,
+}
+
 async fn record_branch_workspace(
     branch_id: &str,
     name: Option<&str>,
     source_dir: &Path,
     workspace_root: &Path,
     output: &WorkspacePrepareOutput,
+    genesis: BranchGenesis<'_>,
 ) -> Result<()> {
     let source_path = absolute_utf8_path(source_dir, "--cwd")?;
     let workspace_root = absolute_utf8_path(workspace_root, "workspace root")?;
@@ -2352,10 +2562,20 @@ async fn record_branch_workspace(
             working_copy: &output.working_copy,
             cleanup_token: output.cleanup_token.as_deref().filter(|token| !token.is_empty()),
             task_branch: output.task_branch.as_deref(),
+            parent_branch_id: genesis.parent_branch_id,
+            created_by_session: genesis.created_by_session,
         })
         .await
         .map_err(anyhow::Error::from)
         .with_context(|| format!("Failed to record the working copy of branch {branch_id}"))?;
+    // The ledger obligation, when the provider holds one, carries the parent
+    // as well (`resource_branches.parent_branch_id`).
+    if let Some(parent) = genesis.parent_branch_id {
+        ResourceIntentStore::new(db.pool())
+            .record_branch_parent(branch_id, parent)
+            .await
+            .with_context(|| format!("Failed to record the parent of branch {branch_id}"))?;
+    }
     Ok(())
 }
 
@@ -2464,6 +2684,7 @@ async fn prepare_branch_launch(
     let intents = ResourceIntentStore::new(db.pool());
     let branch =
         resolve_enterable_branch(&catalog, &intents, arg, remote_target_configured).await?;
+    refuse_outside_enclosing_subtree(&catalog, &branch.workspace.branch_id, "exec", true).await?;
 
     // A ZFS branch's recorded path can exist as a bare directory while the clone
     // that gives it content is unmounted; running there would be unisolated.
@@ -2781,7 +3002,11 @@ async fn reclaim_local_branch(branch_ref: &str, json: bool) -> Result<()> {
         // name and cannot delete it by name has to go and look the id up.
         let (branch_id, recorded) = {
             let catalog = BranchWorkspaceStore::new(db.pool());
-            resolve_branch_ref(&catalog, branch_ref).await?
+            let resolved = resolve_branch_ref(&catalog, branch_ref).await?;
+            // Inside a branch only its strict descendants may be deleted:
+            // the branch itself and anything above or beside it are refused.
+            refuse_outside_enclosing_subtree(&catalog, &resolved.0, "delete", false).await?;
+            resolved
         };
 
         let in_ledger = store.branch_exists(&branch_id).await.with_context(|| {
@@ -4070,6 +4295,8 @@ mod tests {
                 working_copy: "cow-overlay",
                 cleanup_token: None,
                 task_branch: None,
+                parent_branch_id: None,
+                created_by_session: None,
             })
             .await
             .unwrap();
@@ -4152,6 +4379,8 @@ mod tests {
             created_at: "2026-09-30T00:00:00Z".to_string(),
             last_entered_at: None,
             deleted_at: None,
+            parent_branch_id: None,
+            created_by_session: None,
         }
     }
 
@@ -4440,6 +4669,8 @@ mod tests {
                     working_copy: "worktree",
                     cleanup_token: None,
                     task_branch: None,
+                    parent_branch_id: None,
+                    created_by_session: None,
                 })
                 .await
                 .expect("record");

@@ -3,6 +3,8 @@ status: Draft
 last_updated: 2026-11-24
 ---
 
+<!-- cspell:ignore autonous -- the operator's verbatim quote keeps its typo -->
+
 # Remedies
 
 > **Status:** ☐ Proposed, 2026-11-09. Serves
@@ -62,6 +64,86 @@ retiring. They are generated from perishable surplus and from
 such as buying a machine, likewise come from an
 [acquisition review](Fleet-Economics.md#acquisition-reviews) of the history
 (`compute.acquire`), never from a single deficit.
+
+## The summary line
+
+Every offered remedy carries a **`summary`**: one line, rendered by the
+server in the operator's words, that the fleet summary's presentations list
+under the bottleneck ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog)).
+The operator, 2026-11-25 (verbatim): "The remedies should also be described
+in a different language such as "Make agent harbor more autonous by ..."".
+So a summary names **the outcome the operator wants first, then the
+action**:
+
+```text
+summary = <outcome> " by " <what Agent Harbor or the operator does, as a gerund phrase>
+```
+
+One outcome per kind (and `backlog.unblock`, whose outcome is the sessions it
+frees), so a glance at the list says what each line buys:
+
+| Remedies                      | Outcome                           | Example                                                                                    |
+| ----------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------ |
+| `operator.*`                  | Make Agent Harbor more autonomous | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts |
+| `backlog.unblock`             | Get _n_ sessions moving again     | Get 13 sessions moving again by answering them                                             |
+| the other `backlog.*`         | Keep the fleet busy               | Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan       |
+| `inference.*`                 | Get more quota                    | Get more quota by signing in to review-pool again                                          |
+| `compute.*` (adding machines) | Get more throughput               | Get more throughput by renting a managed executor (16 cores) for 4 h                       |
+| `compute.acquisition_review`  | Decide how to grow the fleet      | Decide how to grow the fleet by reviewing the last month's compute-bound hours             |
+| `release.*`                   | Stop paying for idle capacity     | Stop paying for idle capacity by stopping rent-01, idle 1.4 h                              |
+
+The rules: no price in the line (prices stay on the remedy's page,
+[§ Prices](#prices)); at most about 100 characters; the action's own numbers
+where they say what it buys ("about 4 more sessions"); the same words in
+every presentation, because the server renders them. The phrases of the
+operator's own actions are in
+[Operator-Remedies.md → Catalogue](Operator-Remedies.md#catalogue).
+
+## Near the practical limit
+
+The operator, 2026-11-25 (verbatim): "I guess the autonomy metric
+("resolved without you") can also inform how we frame the remedies that we
+suggest. If this metric is already very high, and the operator attention
+seem to be the limiting factor and the operator is already putting in a lot
+of hours, etc, we can say something reassuring that the fleet is already
+operating near what's practically possible".
+
+A pool is **near the practical limit** when, over the operator's activity
+span ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog), the last
+7 days by default), all three hold:
+
+1. **The operator binds** the pool `any` (alone or with another capacity).
+2. **Resolved without you is high**: the blocked items answered by the
+   fleet manager or an automatic answer are at least
+   `fleet.balance.operator.near-limit-autonomy` (default `0.8`) of all
+   answered items, over at least 20 of them
+   ([Fleet-Summary.md → The operator's numbers](Fleet-Summary.md#the-operators-numbers)).
+3. **The operator already puts in a full load**: their active time is at
+   least `fleet.balance.operator.healthy-active-hours` (default `25` per 7
+   days, scaled to the span; at the prior 40 active minutes per present
+   hour of [Balance-Model.md → Operator supply](Balance-Model.md#operator-supply-o)
+   that is about 37 present hours a week).
+
+Then the fleet runs close to what is practically possible: more of the
+operator's time is not a remedy, and the manager already handles most of
+what reaches it. The state is `near-practical-limit` (else `normal`), and
+the presentations:
+
+- **Reassure** instead of naming a deficit: "The fleet is running close to
+  what's practically possible: the manager already resolves _s_% of blocked
+  sessions on its own, and you've been active _h_ h over _the span_.", then
+  the bottleneck sentence in the secondary text and "That is expected at
+  this level of autonomy."
+- **Do not ask the operator to answer faster**: `backlog.unblock` is not
+  offered, and the remaining remedies (the operator's own, which make Agent
+  Harbor more autonomous, and any other capacity's) are listed after "If
+  you have time", none highlighted. With none: "Nothing to do: this is a
+  healthy load."
+
+The server computes the state with the snapshot (the operator block's
+`verdict` gains `near_limit`, ☐ with G2) and ranks remedies accordingly; until
+it does, the presentations compute it from G7 and G8
+(`practicalLimit` in `webui/shared/src/lib/fleet-summary/operator-numbers.ts`).
 
 ## Lifecycle
 

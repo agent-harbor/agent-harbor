@@ -42,6 +42,12 @@ import {
 } from '../src/stand-ins/network';
 import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-controls';
 import { applyTheme, isThemeId, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
+import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
+
+// The motion setting (`ui.motion`, Design-System.md "Motion") marks the root
+// as in the app: `data-motion` and `--motion-scale`, following the OS's
+// reduced-motion preference while the choice is `system`.
+startMotion();
 
 /**
  * Global decorator that wraps all stories in a SolidJS Router with a catch-all route.

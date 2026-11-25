@@ -14,6 +14,8 @@ import { stepNumberIn, wizardTheme } from '../../main/onboarding-wizard/step-pla
 import { parseThemeSetting } from '@agent-harbor/webui-shared/lib/themes';
 import { ThemeProvider, useTheme } from '../../../../webui/app/src/contexts/ThemeContext';
 
+import { followWebuiMotion } from '../ui-motion';
+
 import './wizard.css';
 
 import { WelcomeScreen } from './welcome-screen';
@@ -35,6 +37,8 @@ const WizardApp = () => {
   const theme = useTheme();
 
   onMount(async () => {
+    // The WebUI's `ui.motion` / `ui.motionSpeed` (ThemeProvider marks the root).
+    void followWebuiMotion((window as any).electron?.uiMotion);
     try {
       const result = await (window as any).electron.wizardGetState();
       if (result.success) {
