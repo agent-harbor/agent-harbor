@@ -681,8 +681,8 @@ record-store-at = … }`. `resolve` then runs `repro ws restore` into a scratch
   reprobuild-pm issue `2026-11-17-mainline-false-is-accepted-and-reported-as-the-branch-false`).
 - **Reprobuild version.** The adapter needs Reprobuild 0.2.13 or newer (the first
   release with `ws projects resolve --at` and `ws restore`); the dev shell pins
-  the `repro` its tests use (the `repro-pin` flake input) and the tests refuse an
-  older one.
+  the `repro` its tests use (the organisation's pin, metacraft-github-actions
+  `pins/reprobuild.json`) and the tests refuse an older one.
 - **Remaining upstream gap.** Reprobuild cannot list the projects of a metadata
   revision without a working tree
   (reprobuild-pm issue `2026-11-17-projects-list-cannot-read-the-projects-of-a-metadata-revision`),
