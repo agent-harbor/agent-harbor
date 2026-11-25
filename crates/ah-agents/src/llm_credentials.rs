@@ -198,6 +198,17 @@ pub const META_API_KEY_ROLE: CredentialRole = CredentialRole {
     equivalents: &[],
 };
 
+/// The key MiniMax Code's launch carries to its adapter. `mcode`'s built-in
+/// MiniMax provider reads `MCODE_PROVIDER_API_KEY` (`mcode provider
+/// set-minimax-key`); for a launch at an LLM endpoint the adapter writes the
+/// key into the launch home's `config.yaml` custom provider instead and never
+/// passes the variable on (specs/3rd-Party-Agents/MiniMax-Code.md,
+/// "Credentials").
+pub const MINIMAX_CODE_API_KEY_ROLE: CredentialRole = CredentialRole {
+    vars: &["MCODE_PROVIDER_API_KEY"],
+    equivalents: &[],
+};
+
 /// Cursor's API key and hosted-service bearer token authenticate the same
 /// agent role, but the token must retain its own spelling.
 pub const CURSOR_API_KEY_ROLE: CredentialRole = CredentialRole {
@@ -317,6 +328,7 @@ pub fn launch_credential_roles(agent_name: &str) -> &'static [CredentialRole] {
         "goose" | "qwen" => &[OPENAI_API_KEY_ROLE],
         "grok" => &[XAI_API_KEY_ROLE],
         "muse" => &[META_API_KEY_ROLE],
+        "minimax-code" | "mcode" => &[MINIMAX_CODE_API_KEY_ROLE],
         "cursor" | "cursor-cli" | "cursor-gui" => &[CURSOR_API_KEY_ROLE],
         _ => &[],
     }
@@ -551,6 +563,8 @@ pub const AGENT_CREDENTIAL_ENV_VARS: &[&str] = &[
     "GOOSE_OPENROUTER_API_KEY",
     "GOOSE_PROVIDER__API_KEY",
     "GROK_CODE_XAI_API_KEY",
+    // MiniMax Code's Token Plan / endpoint key (`MINIMAX_CODE_API_KEY_ROLE`).
+    "MCODE_PROVIDER_API_KEY",
     // Muse Code's Meta API key (`META_API_KEY_ROLE`).
     "META_API_KEY",
     "OPENAI_API_KEY",
@@ -967,6 +981,7 @@ mod tests {
             "qwen",
             "grok",
             "muse",
+            "minimax-code",
             "cursor-cli",
         ];
         for agent in agents {
@@ -1007,6 +1022,11 @@ mod tests {
         assert!(muse.contains(&"OPENAI_API_KEY"));
         assert!(muse.contains(&"ANTHROPIC_API_KEY"));
         assert!(unrelated_credential_env_vars("claude").contains(&"META_API_KEY"));
+        // MiniMax Code keeps only its own key, and no other agent sees it.
+        let minimax = unrelated_credential_env_vars("minimax-code");
+        assert!(!minimax.contains(&"MCODE_PROVIDER_API_KEY"));
+        assert!(minimax.contains(&"ANTHROPIC_API_KEY"));
+        assert!(unrelated_credential_env_vars("claude").contains(&"MCODE_PROVIDER_API_KEY"));
         // An agent with no known credential table keeps none.
         assert_eq!(
             unrelated_credential_env_vars("cloud-jules").len(),

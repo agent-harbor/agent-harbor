@@ -1844,6 +1844,7 @@ fn rest_provider_credential_roles(agent_software: &AgentSoftware) -> &'static [C
         AgentSoftware::Goose | AgentSoftware::Qwen => &[llm_credentials::OPENAI_API_KEY_ROLE],
         AgentSoftware::Grok => &[llm_credentials::XAI_API_KEY_ROLE],
         AgentSoftware::Muse => &[llm_credentials::META_API_KEY_ROLE],
+        AgentSoftware::MinimaxCode => &[llm_credentials::MINIMAX_CODE_API_KEY_ROLE],
         // `cursor-agent` reads `CURSOR_API_KEY` (specs/3rd-Party-Agents/Cursor-CLI.md
         // "API key authentication"), the credential its recovery registry
         // entry declares; `ah cursor-cli` passes it on in the environment.
@@ -1905,6 +1906,12 @@ fn rest_provider_credential_transport(
         // released by `configure_llm_provider_env_vars`) and `ah muse` applies
         // the same precedence to it before spawning `muse` (Muse campaign M4).
         | AgentSoftware::Muse
+        // MiniMax Code reads its key as `MCODE_PROVIDER_API_KEY`
+        // (`llm_credentials::MINIMAX_CODE_API_KEY_ROLE`); `ah minimax-code`
+        // applies the same precedence and writes it into the launch home's
+        // `config.yaml` custom provider, never into argv (MiniMax Code campaign
+        // M19).
+        | AgentSoftware::MinimaxCode
         // Supported recovery entries (M2 P9b, Agent-Session-Supervision D2:
         // no credential in a launch argv, where any local user can read it).
         // Cursor CLI reads `CURSOR_API_KEY`, as its registry entry declares;
@@ -1919,11 +1926,7 @@ fn rest_provider_credential_transport(
         // ZCode reads no key variable (its endpoint and key live in
         // `provider_config.json`, which the adapter writes); its REST launch
         // contract arrives with the ZCode campaign's M19.
-        // MiniMax Code's endpoint and key live in `config.yaml`, which the
-        // adapter writes; its REST launch contract arrives with its campaign's
-        // M19.
         AgentSoftware::Zcode
-        | AgentSoftware::MinimaxCode
         | AgentSoftware::Cursor
         | AgentSoftware::Antigravity
         | AgentSoftware::Acp
@@ -1972,6 +1975,7 @@ fn append_rest_provider_cli_args(
 /// | Gemini      | `GOOGLE_GEMINI_BASE_URL` (without `/v1` suffix), `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
 /// | Amp         | `AMP_URL`, `AMP_API_KEY`                                       |
 /// | Muse        | `META_API_KEY` (the endpoint is the launcher's `--llm-api`)    |
+/// | MiniMax Code | `MCODE_PROVIDER_API_KEY` (the endpoint is the launcher's `--llm-api`) |
 ///
 /// An agent with no arm here falls through to the generic OpenAI names, which
 /// is right only for the agents that actually read them. Copilot, Gemini and
@@ -2145,6 +2149,16 @@ fn configure_llm_provider_env_vars_with(
             // are published; only `META_API_KEY` (added below) is.
             debug!("Configured Muse with META_API_KEY; the endpoint travels as --llm-api");
         }
+        AgentSoftware::MinimaxCode => {
+            // MiniMax Code reads its endpoint only from `config.yaml`, which
+            // the adapter writes from the launcher's `--llm-api`; the generic
+            // OpenAI names would only be noise. Only the key
+            // (`MCODE_PROVIDER_API_KEY`, added below) is published.
+            debug!(
+                "Configured MiniMax Code with MCODE_PROVIDER_API_KEY; the endpoint travels as \
+                 --llm-api"
+            );
+        }
         _ => {
             // For other agents, fall back to generic OpenAI-style env vars
             let url = ensure_v1_suffix(base_url);
@@ -2177,7 +2191,8 @@ fn configure_llm_provider_env_vars_with(
 /// credential) is refused, as is one whose configured key is not in hand
 /// (read back after a restart; the caller fills it from the session's vault
 /// first). An agent whose provider contract needs the command line
-/// (`--llm-api-key`, or the `--llm-api` endpoint of Muse and Cursor CLI) is
+/// (`--llm-api-key`, or the `--llm-api` endpoint of Muse, Cursor CLI and
+/// MiniMax Code) is
 /// refused too: a cloud VM session launch carries environment variables to
 /// the agent, not arguments. So is `agy`, which reads no provider endpoint or
 /// key at all. Each error names what cannot be carried, so the caller can
@@ -2209,10 +2224,11 @@ pub fn cloud_guest_llm_provider_env(
         );
     }
     // Muse and Cursor CLI read no endpoint variable: the launcher's `--llm-api`
-    // becomes their `--base-url` / `--endpoint`.
+    // becomes their `--base-url` / `--endpoint`. MiniMax Code reads its
+    // endpoint only from the `config.yaml` its adapter writes from `--llm-api`.
     if matches!(
         agent_software,
-        AgentSoftware::Muse | AgentSoftware::CursorCli
+        AgentSoftware::Muse | AgentSoftware::CursorCli | AgentSoftware::MinimaxCode
     ) {
         anyhow::bail!(
             "agent `{agent}` takes its LLM provider endpoint only on the command line \
