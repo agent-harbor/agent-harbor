@@ -35,6 +35,7 @@ SUPPORTED AGENTS
   ah grok        Grok Build
   ah muse        Muse Code
   ah zcode       ZCode (Z.ai)
+  ah minimax-code MiniMax Code (alias: ah mcode)
   ah amp         Sourcegraph Amp
   ah cursor      Cursor CLI (alias: ah cursor-agent, ah cursor-cli)
   ah opencode    OpenCode
@@ -368,6 +369,7 @@ non-interactively (`-p`, `exec`, `run`). The argument each agent receives:
 | `ah grok`     | `--always-approve`                           |
 | `ah muse`     | `--approval-mode never --disable-sandbox`    |
 | `ah zcode`    | `--mode yolo`                                |
+| `ah minimax-code` | `permissionMode: bypassPermissions` (TUI, ACP); `--permission full` (`exec`) |
 | `ah amp`      | `--dangerously-allow-all`                    |
 | `ah opencode` | none                                         |
 
@@ -386,6 +388,12 @@ writes into ZCode's synthetic HOME, and a one-shot turn also disallows
 answer ([Zai-ZCode.md](../3rd-Party-Agents/Zai-ZCode.md)). Its TUI takes no
 initial prompt, so an interactive `ah zcode` that carries one is refused until
 the output matcher can type it.
+MiniMax Code takes its bypass from the `config.yaml` Agent Harbor writes into
+its synthetic data dir (`MINIMAX_DATA_DIR`), where `--llm-api` also becomes an
+`agent-harbor` anthropic-messages custom provider selected as `defaultModel`;
+without `--llm-api`, `--minimax-code-model` (or `--model`) becomes `mcode
+--model`, a bare MiniMax id prefixed `minimax/`
+([MiniMax-Code.md](../3rd-Party-Agents/MiniMax-Code.md)).
 
 The bypass appears on the agent's argv exactly once. When the arguments after
 `--` already contain the same argument (`--flag` or `--flag=value`, before any
@@ -551,6 +559,7 @@ one-shot mode (before any inner `--`):
 | `ah grok`     | `-p`, `--single`             |
 | `ah muse`     | `exec`                       |
 | `ah zcode`    | `-p`, `--prompt`, `--target` |
+| `ah minimax-code` | `exec`                   |
 | `ah agy`      | `-p`, `--print`, `--prompt`  |
 | `ah amp`      | `-x`, `--execute`            |
 

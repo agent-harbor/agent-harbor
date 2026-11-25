@@ -456,7 +456,7 @@
 
 ** M16: Documentation and Campaign Sign-off
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M15, M17, M18, M19, M20, M21, M22
    :END:
 
@@ -464,7 +464,7 @@
    the surface map closed.
 
 *** Deliverables
-    - [ ] Docs updated everywhere tier-1 agents appear
+    - [-] Docs updated where tier-1 agents appear: AGENTS.md command index, specs/CLI/direct-launchers.md (launcher list, permission posture, one-shot table), docs/architecture/agent-integration-architecture.md (agent lists and tables); the remaining surface-map rows follow their milestones
     - [ ] Surface map fully checked
 
 *** Verification
