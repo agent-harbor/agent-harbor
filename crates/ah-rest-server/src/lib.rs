@@ -278,6 +278,7 @@ pub(crate) mod workspace_breaker;
 pub mod workspace_events;
 pub mod workspace_feed;
 pub mod workspace_feed_sweep;
+pub mod workspace_index;
 pub mod workspace_materializers;
 pub mod zulip_inbound;
 
