@@ -585,12 +585,14 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
           <FeedbackBadge pendingCount={props.pendingFeedbackCount!} />
         </Show>
 
-        {/* Compact cost chip: the figure alone, no rate and no popup (WUI-AREQ1 exception) */}
+        {/* Compact cost chip: the session's cost in subscription-equivalent dollars (WUI-AREQ1),
+            the figure alone, no rate and no popup */}
         <Show when={props.costChip}>
           <span
             data-testid="session-cost-chip"
             class="ml-auto whitespace-nowrap text-muted"
             aria-label={props.costChip!.ariaLabel}
+            title={props.costChip!.title}
           >
             {props.costChip!.text}
           </span>

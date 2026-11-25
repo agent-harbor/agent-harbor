@@ -12,6 +12,8 @@
  * - Click action triggers fork/branch at that position
  * - Animated appearance with fade-in effect
  * - Accessible with keyboard support
+ * - Once chosen, the host places the Instructions Card at the point (the
+ *   inline fork composer, TDP-AREQ7): the point itself draws nothing then
  *
  * **M14 Implementation**: Click-to-branch hover indicators for WebUI.
  *
@@ -111,7 +113,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
             absolute inset-x-0 top-1/2 z-20 -translate-y-1/2
             flex items-center justify-center
             h-8 rounded-lg
-            transition-all duration-200
+            transition-all duration-base
             ${props.disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}
             ${isClicking() ? 'scale-95' : 'hover:scale-[1.02]'}
             focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
@@ -123,7 +125,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
           <div
             class={`
               absolute inset-x-4 h-px
-              transition-all duration-300
+              transition-all duration-slow
               ${
                 showIndicator()
                   ? 'bg-gradient-to-r from-transparent via-brand-primary/50 to-transparent'
@@ -138,7 +140,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
             class={`
               flex items-center gap-2
               px-3 py-1 rounded-full
-              transition-all duration-300
+              transition-all duration-slow
               ${showIndicator() ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-1'}
               ${
                 props.disabled
@@ -155,7 +157,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
             <svg
               class={`
                 w-3.5 h-3.5
-                transition-colors duration-200
+                transition-colors duration-base
                 ${props.disabled ? 'text-muted' : 'text-brand'}
               `}
               fill="none"
@@ -175,7 +177,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
             <span
               class={`
                 text-xs font-medium whitespace-nowrap
-                transition-colors duration-200
+                transition-colors duration-base
                 ${props.disabled ? 'text-muted' : 'text-brand'}
               `}
             >
@@ -186,7 +188,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
             <svg
               class={`
                 w-3 h-3
-                transition-all duration-200
+                transition-all duration-base
                 ${props.disabled ? 'text-muted' : 'text-brand/70 group-hover:text-brand-hover'}
               `}
               fill="none"
@@ -210,7 +212,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
                 absolute inset-x-8 top-1/2 -translate-y-1/2
                 h-6 rounded-full
                 bg-brand-primary/10 blur-xl
-                transition-opacity duration-500
+                transition-opacity duration-slow
                 ${isHovered() ? 'opacity-100' : 'opacity-0'}
               `}
               aria-hidden="true"
@@ -222,7 +224,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
       {/* Minimal line shown when not hovered (subtle hint) */}
       <Show when={!showIndicator()}>
         <div
-          class="absolute inset-x-8 top-1/2 -translate-y-1/2 h-px bg-surface-hover/50 opacity-0 group-hover:opacity-100 transition-opacity duration-300"
+          class="absolute inset-x-8 top-1/2 -translate-y-1/2 h-px bg-surface-hover/50 opacity-0 group-hover:opacity-100 transition-opacity duration-slow"
           aria-hidden="true"
         />
       </Show>

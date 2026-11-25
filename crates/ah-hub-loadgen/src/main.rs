@@ -110,6 +110,18 @@ pub struct Args {
     #[arg(long, default_value_t = 5)]
     pub scheduler_pollers: usize,
 
+    /// Foreground wrappers (`ah claude` and friends), each polling
+    /// `GET /account-limits` every 30 s (ah-redundancy-audit R4). 300 is the
+    /// production rate of 2026-11-25: 597 requests a minute at macbook-2012.
+    #[arg(long, default_value_t = 300)]
+    pub wrappers: usize,
+
+    /// Account-limits event streams the wrappers hold (`/account-limits/events`),
+    /// each reconnecting every 5-15 min; a reconnect replays the history
+    /// (R4: 70 held from 37 wrappers on one host).
+    #[arg(long, default_value_t = 70)]
+    pub wrapper_streams: usize,
+
     /// Measured run length after warm-up, seconds.
     #[arg(long, default_value_t = 300)]
     pub duration_secs: u64,

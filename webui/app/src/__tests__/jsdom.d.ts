@@ -8,7 +8,10 @@
 
 declare module 'jsdom' {
   export class JSDOM {
-    constructor(html: string, options?: { url?: string; runScripts?: 'dangerously' | 'outside-only' });
+    constructor(
+      html: string,
+      options?: { url?: string; runScripts?: 'dangerously' | 'outside-only' },
+    );
     readonly window: Window & typeof globalThis & { eval(code: string): unknown };
   }
 }

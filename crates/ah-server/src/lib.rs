@@ -13,6 +13,7 @@ pub mod adaptive_stream;
 pub mod badge_delivery;
 pub mod client;
 pub mod current_build;
+pub mod daemon_placement;
 pub mod daemon_spawn_route;
 pub mod dashboards;
 pub mod desktop_input;

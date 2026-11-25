@@ -14,7 +14,8 @@
  * fallback keeps ad-hoc `npx playwright test` runs working.
  */
 
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import type { Readable } from 'node:stream';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 
@@ -79,7 +80,8 @@ function resolveBinary(): string {
 export class CredMockServer {
   private constructor(
     public readonly baseUrl: string,
-    private readonly child: ChildProcessWithoutNullStreams,
+    /** stdin is ignored; stdout and stderr are piped (`spawn`'s stdio). */
+    private readonly child: ChildProcessByStdio<null, Readable, Readable>,
   ) {}
 
   /** Spawn the mock on an ephemeral loopback port and wait until it listens. */

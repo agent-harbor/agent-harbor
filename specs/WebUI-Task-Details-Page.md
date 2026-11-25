@@ -1,6 +1,6 @@
 # WebUI Task Details Page: Operator Design Requirements
 
-<!-- cspell:words cardless lightbox visibile breadcrumps obscrures apprecaited -->
+<!-- cspell:words cardless lightbox visibile breadcrumps obscrures apprecaited timelne insturction scroller taskdetails -->
 
 > **Status:** Operator decisions of 2026-11-05, ☐ not yet implemented.
 > Milestone ledger: [`2026-11-05-WebUI-Task-Details-Page.milestones.org`](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org).
@@ -508,6 +508,115 @@ height and the hit area below are kept.
     into a visible terminal before the latest state shows, that the swap
     happens (by offset on a live terminal, at the end of a recording), and
     the fallback without keyframes.
+
+- ✓ Amended (operator, 2026-11-25; built): **a pending fork is marked in the
+  feed and in the composer, and can be dismissed.** "When I click a fork here
+  button, the position where the fork starts should continue to show an
+  indicator "The fork will start from here". In the instructions composer,
+  the current "Fork Point" label at the top of the composer should read Fork
+  Instructions. Both indicators should have a button that can be used to
+  dismiss the potential fork. Once the fork is dismissed, the timelne gets
+  back to normal (events past the fork point are no longer dimmed) and the
+  instruction composer returns to its normal state"; then, on the wording:
+  "The in-timeline label for the fork can also be something shorter like
+  "Fork starting point" or "Fork starts here". Up to you and the agent who
+  will be working on the visual design to make it pretty"; and on the
+  composer: "I don't quite appreciate the design with the yellow borders for
+  the fork instructions".
+  - **One pending fork.** "Fork here" between two top-level feed rows (or on
+    the strip's fork point) makes a pending fork: the page holds one, and
+    choosing another point moves it.
+  - **Where fork points are.** Only between top-level conversation events:
+    never inside a row, and never inside a question. A question (its prompt,
+    its choices or field, the agent's custom form and the Send) is one row
+    in the feed and one row in the question strip, with no fork point in
+    it. In the Executive style, a finished turn unfolded shows its events
+    inside the turn's row, with no fork point between them. The feed is its own stacking context (`isolate` on
+    `activity-timeline`), so its fork points never come up through what the
+    page lays over the feed, such as an open question growing over it
+    ([feedback.md](Design-System/WebUI/feedback.md) FB-27). The operator,
+    2026-11-25: "There is an issue within the dialogs. The "fork here" UI
+    appears when the mouse is on the line that separates the
+    content/choices from the submit button".
+  - **The fork point holds the composer** (the amendment below): the
+    divider that read "Fork starts here" is replaced by the Instructions
+    Card itself, and the composer's label shows only while the card is
+    stuck to an edge of the feed.
+  - **Dismissing.** The card's × (named "Cancel the fork"; inline, or in the stuck label) and Esc in the
+    composer's field cancel the pending fork (a completion popup takes Esc
+    first, the cancelled Esc does not also leave the page, and outside a
+    fork Esc is the page's as before). Dismissing ends the dimming in the
+    feed and returns the card to the bottom with its normal placeholder and
+    send target (an instruction to the session). Sending the fork, or
+    another session, also ends it.
+
+- ✓ Amended (operator, 2026-11-25, later; built): **the Instructions Card
+  moves to the fork point.** "The original spec defines that within the
+  regular timeline, clicking fork here was supposed to move the insturction
+  card to the position where the fork starts. Let's try to implement this
+  spec. I'll refine it a bit now. If the user scrolls the timeline in such a
+  way that the fork instructions composer would fall off the screen, it
+  sticks to either the top or the bottom of the screen depending in which
+  direction the fork point is (on which side it would have fallen off). I
+  guess we need to display the fork instructions label only in this
+  "sticked to the edge" state since the fork point is no longer visible on
+  screen. We can integrated the label in a better way with the instructions
+  card to make sure it looks good when sticked to both edges". The original
+  spec is [WebUI-PRD.md](WebUI-PRD.md)'s activity timeline: "**Forking
+  Behavior**: Users can branch the session by repositioning the
+  Instructions Card", the card's "**Position**: Below the Hero Card, or
+  movable for forking" and "**Forking behavior**: Dragging/positioning the
+  card between events sets the fork point; events below fork point become
+  "dimmed" (discarded timeline)" (and, for the TUI,
+  [Agent-Activity-TUI-PRD.md](Agent-Activity-TUI-PRD.md): "When the
+  Instructions Card is moved up into the timeline to fork the session").
+  - **The card at the fork point.** Fork here on a feed point moves the
+    page's one Instructions Card into the feed at that point, in place of
+    the point's Fork here; the rows after it stay dimmed. It is the same
+    card (moved, not a copy and not remounted): the draft, its attachments
+    and the caret come along, and focus goes to (or stays in) its field
+    through every move: picking a point, picking another, cancelling, and
+    sending. Choosing another point moves the card there.
+  - **The bottom slot is empty** while the card is in the feed (no
+    "composing above" bar): the card is always on screen (at its point or
+    stuck to an edge), so a bar would only repeat it and, with the card
+    stuck to the bottom edge, would sit right under it saying "above". The
+    feed gains the height.
+  - **Sticky at both edges.** The card stands in the feed's scroller with
+    `position: sticky` on both its top and its bottom (8 px from the
+    edge): while its place is on screen it scrolls with the rows; when the
+    fork point scrolls above the viewport the card sticks to the top edge,
+    and when its place would fall below the viewport it sticks to the
+    bottom edge. It never jumps: the browser keeps it there, and it goes
+    back inline as the fork point scrolls into view. Stuck, it floats over
+    the rows with the popup shadow; Jump to latest is lifted above it.
+  - **The label only while stuck.** Inline, the place says where the fork
+    starts, so the card shows no label, only the same × ("Cancel the
+    fork") alone at its top right, since the operator asked that "Both
+    indicators should have a button that can be used to dismiss the
+    potential fork". Stuck, its header strip reads
+    **Fork Instructions · from 10:42 ↑** (the time of the event the fork
+    follows; ↑ stuck to the top, the point above; ↓ stuck to the bottom):
+    an elevated fill across the card's top, the fork icon tinted, no
+    coloured edge or bar. Clicking it scrolls back to the fork point (the
+    motion helper's scroll); its × cancels the fork. A fork point chosen
+    on the activity strip (a recorded moment, no feed row) keeps the card
+    at the bottom, with the label and no direction; so does a view other
+    than the GUI (the feed is hidden).
+  - **Announced.** A polite live region says the card's moves:
+    "Composing a fork from 10:42" when it goes to (or moves between) fork
+    points, "Fork cancelled: the composer is back at the bottom" when it
+    returns.
+  - _Observed by:_ the page test `task-details-fork.test.tsx` (the card
+    goes inline and the bottom slot empties, moves to another point with
+    its draft, caret and focus, the label only while stuck with its
+    direction, the × and Esc return it, the send target, the
+    announcement), `fork-composer.test.ts` (top, bottom or inline from
+    geometry), `ActivityFeed.test.tsx` (the slot after its card, moved,
+    cleared), `InstructionsCard.test.tsx` (the label per edge, the reveal,
+    the ×, Esc); stories `pages-taskdetails--card-fork-mode` (inline),
+    `--card-fork-stuck-top`, `--card-fork-stuck-bottom` and
+    `--card-fork-dismissed`.
 
 ### TDP-AREQ8: The brand label is a hamburger menu of every destination
 
@@ -1055,6 +1164,21 @@ below, which replaced the three groups of the reference design's footer,
     All shortcuts. The bell and Next in inbox stay.
   - _Observed by:_ a component test of the order and the drop order; stories
     with 0, 1 and 12 waiting items.
+- ☐ Amended (operator, 2026-11-25): asked whether the inbox item's place
+  should show below 1536 px, where the footer hides the page's `start` group
+  and with it the item strip ("Inbox · Normal priority · … · 1 of 3"), the
+  operator answered "yes": below 1536 px, when the start group is hidden, a
+  compact "1 of 3" shows next to the bell, with the item's reason on hover and
+  on focus. It shows only while an inbox item is current (when the strip would
+  say "n of N"), hides from 1536 px (`2xl:hidden`, the strip's breakpoint, so
+  the two never show together), is keyboard-focusable, is named "Inbox item
+  1 of 3: <reason>", and its tooltip reads "Inbox · <reason>"
+  ([Design-System/WebUI/status-bar.md](Design-System/WebUI/status-bar.md)
+  STAT-22).
+  - _Observed by:_ a component test that the compact position renders in the
+    footer while an item is current and not otherwise, that its tooltip and
+    accessible name carry the reason, and that its class is `2xl:hidden`
+    against the strip's `hidden 2xl:flex`.
 - _Observed by:_ a component test of the order of the global hints, the
   contextual hints' alignment, the absent items and the drop order; a
   component test that every hint is a button doing what its key does; stories
@@ -1086,10 +1210,16 @@ opened feedback request/question item."
   the code.
 - **Rows at the very top.** Each open feedback request of the shown session is
   one collapsed row at the very top of the central column, above the feed or
-  the terminal, in the inbox's order. Clicking a row opens its feedback form,
-  which expands downward as an overlay over the column and stops above the
-  Instructions Card: the feed, the terminal and the card do not move.
-  `Escape` or the row again collapses it.
+  the terminal, in the inbox's order. Clicking a row (or Enter or Space on it)
+  opens it in place: the row grows into its feedback form, its header (the
+  row) staying where it was and the form growing under it, the rows after
+  it moving down with it. The grown strip lies over the column and stops
+  above the Instructions Card: the feed, the terminal and the card do not
+  move. `Escape` or the row again collapses it into the row (the operator,
+  2026-11-25: "these popups can have more visual continuity with the
+  collapsed rows of the feedback-requests/question, so the
+  expansion/collapsing of the popup looks more natural";
+  [feedback.md FB-26..FB-28](Design-System/WebUI/feedback.md#3-layout-and-density)).
 - **Too many questions.** The rows take at most three row heights (default;
   operator may revise). With more, the strip's header reads
   `Questions 1–3 of N` with ‹ and › buttons that page by whole pages of three,
@@ -1267,6 +1397,14 @@ indicators in the middle" / "No, I meant that they should be dropped".
     sub-agent may use a different model than the main session ("When I click
     on the money spent, the shown dialog will still show me the spend of
     sub-agents per model since sub-agents may use a different model").
+    Money in it follows [WUI-AREQ1](WebUI-PRD.md#wui-areq1): the session's
+    cost is the **Real cost** (subscription-equivalent dollars, the
+    subscription requests' share of the plan price), with the
+    **API-equivalent cost** labelled under it and, when the two differ,
+    **Saved vs API rates** (or **Cost more than API rates**). The per-model
+    table is headed **By model, with the sub-agents (API-equivalent)**: its
+    dollars are API-rate equivalents, and the heading's tooltip says so in the
+    cost popup's words.
   - **The context pie** is the context indicator drawn as a small pie whose
     figure is only in its tooltip ([WPAR-AREQ2](WebUI-PRD.md#wpar-areq2)).
     Clicking it opens the context breakdown popup.

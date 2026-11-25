@@ -965,6 +965,7 @@ dependencies = [
  "exec-image-compat",
  "flate2",
  "fs2",
+ "fsevent-sys 4.1.0",
  "futures",
  "hex",
  "inotify",
@@ -1495,6 +1496,7 @@ dependencies = [
  "ah-history-adapters",
  "ah-hub-metrics",
  "ah-identity-provider",
+ "ah-intents",
  "ah-ipc",
  "ah-key-custody",
  "ah-lib-loader",
@@ -1944,6 +1946,13 @@ dependencies = [
 [[package]]
 name = "ah-command-trace-shim-static"
 version = "0.6.17"
+
+[[package]]
+name = "ah-composer-complete"
+version = "0.6.17"
+dependencies = [
+ "nucleo-matcher",
+]
 
 [[package]]
 name = "ah-config-types"
@@ -4256,6 +4265,7 @@ dependencies = [
  "ah-cache-algebra",
  "ah-cli",
  "ah-command-trace-proto",
+ "ah-composer-complete",
  "ah-config-types",
  "ah-connectivity",
  "ah-context-channel",
@@ -4723,6 +4733,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-logging",
+ "ah-memory-guard",
  "ah-notification-routing",
  "ah-passthrough-protocol",
  "ah-proc-contain",
@@ -5052,6 +5063,7 @@ dependencies = [
  "ah-client-api",
  "ah-command-trace-proto",
  "ah-command-trace-server",
+ "ah-composer-complete",
  "ah-config-types",
  "ah-context-channel",
  "ah-core",

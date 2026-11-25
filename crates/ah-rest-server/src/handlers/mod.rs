@@ -42,6 +42,7 @@ pub mod approval_surfaces;
 pub mod approvals;
 pub mod areqs;
 pub mod capability_policy;
+pub mod composer;
 pub mod compute_orders;
 pub mod credentials;
 pub mod delegated_agent_drafts;
@@ -139,6 +140,7 @@ pub mod whatsapp_oauth;
 /// Graph-Workflows GW4 — durable workflow-graph runs: admission, the
 /// controller's committed steps and the progress driver's run pass.
 pub mod workflow_runs;
+pub mod workspace_index;
 pub mod workspace_org_chart;
 pub mod workspace_template_apply;
 pub mod workspace_templates;

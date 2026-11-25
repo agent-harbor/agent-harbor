@@ -64,7 +64,7 @@
   --af-d-details-max: 320px;
   --af-d-raw-max: 420px;
   --af-d-disclosure-size: 24px;
-  --af-d-fade: 120ms;
+  --af-d-fade: var(--motion-duration-fast);
 }
 
 /* ---- Time (FST-21/22): a fixed slot, faded until hover / focus ---------- */
@@ -76,7 +76,7 @@
   color: var(--af-d-time-fg);
   white-space: nowrap;
   opacity: 0;
-  transition: opacity var(--af-d-fade) ease-out;
+  transition: opacity var(--af-d-fade) var(--motion-ease-out);
   user-select: none;
 }
 
@@ -92,12 +92,6 @@
 /* A nested row's hover reveals its own time, not its parent's. */
 [data-feed-row]:hover [data-feed-row]:not(:hover):not(:focus-within) .af-d-time:not([data-newest]) {
   opacity: 0;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-d-time {
-    transition: none;
-  }
 }
 
 /* ---- Disclosure (FST-24) ------------------------------------------------ */
@@ -129,7 +123,7 @@
 }
 
 .af-d-disclosure svg {
-  transition: transform var(--af-d-fade) ease-out;
+  transition: transform var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af-d-disclosure[data-level='1'] svg {
