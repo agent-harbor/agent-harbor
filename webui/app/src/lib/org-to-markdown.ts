@@ -57,8 +57,9 @@ function body(lines: string[]): string[] {
     if (drawer) {
       if (/^:end:$/i.test(trimmed)) {
         if (drawer.length) {
-          out.push('| Property | Value |', '| --- | --- |');
-          for (const [k, v] of drawer) out.push(`| ${k} | ${inline(v).replace(/\|/g, '\\|')} |`);
+          // A property list, label then value, that wraps in a narrow
+          // sidebar (no table header to clip, WSI-31).
+          for (const [k, v] of drawer) out.push(`- **${k}:** ${inline(v)}`);
           out.push('');
         }
         drawer = null;

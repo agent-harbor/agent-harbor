@@ -42,16 +42,23 @@
  * Components use Tailwind utility classes mapped to these tokens.
  */
 
-:root {
+:root,
+:where([data-theme]) {
   /* Surfaces — aligned to website's blue-tinted dark palette */
   --surface-page: #05070d;
   --surface-card: #0a101f;
   --surface-overlay: #111a2e;
   --surface-hover: #1a2542;
+  /* The one loading-skeleton fill: about 1.3-1.45:1 on the card, section
+     and popup surfaces, so a skeleton's bars read in both themes. */
+  --surface-skeleton: #22304f;
   /* The one background of the page's sections: top bar, sidebars, centre
      column and status bar (the operator, 2026-11-19: "consistent background
      color with very subtle borders"), the centre column's colour. */
   --surface-section: #111a2e;
+  /* The top bar and the status bar: the section's colour, except where a
+     theme sets its chrome apart (Daylight's Primer canvas.subtle). */
+  --surface-chrome: var(--surface-section);
 
   /* Text — aligned to website's slightly brighter, purple-tinted text */
   --text-primary: #f7f5fd;
@@ -62,8 +69,13 @@
   --text-heading: #f7f5fd;
   --text-inverse: #05070d;
 
-  /* Borders — subtle but perceptible, content-first */
-  --border-default: #151c2c;
+  /* Borders: three tiers (Design-System.md, "Borders"; the operator,
+     2026-11-24: "too heavy on high-contrast borders"). --border-default
+     (`border-bdr`) is the structural hairline of cards, panels, tables and
+     section rules, 1.2-1.7:1 on the section and elevated fills; the control
+     edge (--border-interactive) and the popup edge (--border-popup) are the
+     >= 3:1 tiers. */
+  --border-default: #243049;
   --border-subtle: #0c1220;
   --border-active: rgba(143, 245, 255, 0.5);
 
@@ -72,6 +84,17 @@
   --brand-hover: #00deec;
   --brand-light: rgba(143, 245, 255, 0.1);
   --brand-glow: rgba(143, 245, 255, 0.5);
+  /* The one main action of a surface (.btn-primary): the brand, except
+     where a theme gives its main action a colour of its own (Daylight's
+     GitHub-green). The label >= 4.5:1 on both fills. */
+  --action-primary: var(--brand-primary);
+  --action-primary-hover: var(--brand-hover);
+  --action-primary-text: var(--text-inverse);
+  /* The one modal backdrop (POP-20): black at 60 % in dark, slate-900 at
+     50 % in light, a tint of its own surfaces in a theme (.modal-backdrop):
+     strong enough that the input edges behind a modal read well under the
+     modal's own edge (at 30 % in light they stayed at 2.9:1 beside it). */
+  --modal-backdrop: rgb(0 0 0 / 0.6);
 
   /* Status: the one colour of each state a session, task, step or check
      shows (as a chip, a dot, a ring or a word). Each state has
@@ -117,7 +140,7 @@
      stage statuses on command names, the pipe's inlay byte counter and the
      stop button. Each text colour is >= 4.5:1 on the feed's surfaces. */
   --cmd-flag: #facc15;
-  --cmd-string: #4ade80;
+  --cmd-string: #5eead4;
   --cmd-path: #60a5fa;
   --cmd-op: #c084fc;
   --cmd-var: #fb923c;
@@ -149,16 +172,28 @@
   --terminal-fg: #e6e9f2;
   --terminal-selection: rgba(129, 144, 181, 0.45);
   --terminal-frame: #24314f;
-  /* The LLM view's thread lanes (llm-traffic/TrafficTable.tsx): one
-     categorical set, each >= 3:1 on the section (VIEW-51, VIEW-52). */
+  /* The one categorical set of decorative identity hues, each >= 3:1 on the
+     section (VIEW-51, VIEW-52): the LLM view's thread lanes
+     (llm-traffic/TrafficTable.tsx, 1-6), agent roles, activity kinds and
+     memory types (task-details). Never a status. */
   --lane-1: #22d3ee;
   --lane-2: #e879f9;
   --lane-3: #facc15;
   --lane-4: #4ade80;
   --lane-5: #60a5fa;
   --lane-6: #f87171;
-  /* >= 3:1 against the chrome (#111a2e) and the popup fill (WUI-HF-5). */
-  --border-popup: #5a6e9a;
+  --lane-7: #c084fc;
+  --lane-8: #fb923c;
+  --lane-9: #2dd4bf;
+  --lane-10: #818cf8;
+  --lane-11: #38bdf8;
+  --lane-12: #f472b6;
+  /* The manager agent's accent (its popup header, its follow-up input):
+     a purple apart from the status hues, >= 4.5:1 as text in both themes. */
+  --manager-accent: #c084fc;
+  /* >= 3:1 against the chrome (#111a2e) and the popup fill (WUI-HF-5), and
+     never weaker than the control edge (--border-interactive). */
+  --border-popup: #6579a7;
   --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
 
   /* Extended borders. The boundary of a control (a button, an input, a
@@ -213,6 +248,9 @@
      values, never redefined by the light theme, so the light remap cannot
      turn their controls dark-on-dark. */
   --overlay-scrim: rgb(0 0 0 / 0.9);
+  /* The lightbox's toolbar band: opaque, so the page's top bar never reads
+     through it (the scrim's colour over black). */
+  --overlay-bar: #0b0d12;
   --overlay-text: #e5e7eb;
   --overlay-text-muted: #aab2c2;
   --overlay-heading: #ffffff;
@@ -236,10 +274,12 @@
 /* =============================================================================
  * Light Theme Overrides
  * =============================================================================
- * Activated by adding class="light" to <html>.
+ * Activated by the `light` class on <html>: the Figma Clean theme
+ * (data-theme="light") and the base of every light-based theme below.
  */
 
-:root.light {
+:root.light,
+:where([data-theme].light) {
   /* Output rows: the status hue over white (srgb), not a translucent tint
      over the grey inset, which turned mauve and khaki. */
   --output-error-bg: color-mix(in srgb, var(--status-error) 7%, white);
@@ -252,6 +292,7 @@
   --surface-card: #f3f3f3;
   --surface-overlay: #ffffff;
   --surface-hover: #f1f3f5;
+  --surface-skeleton: #d5dae1;
   --surface-section: #ffffff;
 
   /* Text */
@@ -261,8 +302,9 @@
   --text-heading: #000000;
   --text-inverse: #ffffff;
 
-  /* Borders */
-  --border-default: #e2e8f0;
+  /* Borders: the structural hairline, >= 1.2:1 on the elevated card fill
+     (#e2e8f0 was 1.18:1, so a card on white lost its edge). */
+  --border-default: #d9dfe8;
   --border-subtle: #dcdcdc;
   --border-active: #0044ff;
 
@@ -276,7 +318,7 @@
 
   /* Status: the same hues, dark enough for white (the 600 tones as dots,
      darker tones as words); waiting stays a yellow amber, not olive. */
-  --status-active: #0284c7;
+  --status-active: #0891b2;
   --status-active-text: #075985;
   --status-queued: #7c3aed;
   --status-queued-text: #6d28d9;
@@ -303,13 +345,17 @@
   --question-border: #f5d48b;
   --question-edge: #b45309;
 
-  /* The command line: the dark theme's hues at AA on white (>= 4.5:1). */
-  --cmd-flag: #a16207;
-  --cmd-string: #15803d;
+  /* The command line: the dark theme's hues at AA on white and on the grey
+     card (>= 4.5:1). */
+  --cmd-flag: #965900;
+  --cmd-string: #116f75;
   --cmd-path: #1d4ed8;
   --cmd-op: #7e22ce;
-  --cmd-var: #c2410c;
+  --cmd-var: #bb3a00;
   --cmd-redir: #be185d;
+  /* The added row, a brighter green than the status's on white: 13 % of it read
+     as grey (theme-contrast.test.ts, MIN_DIFF_TINT). */
+  --diff-add-bg: color-mix(in oklch, #16a34a 14%, transparent);
   --cmd-running: var(--status-active-text);
   --cmd-ok: #15803d;
   --cmd-fail: #b91c1c;
@@ -327,7 +373,8 @@
      the card's own grey). */
   --surface-input: #ffffff;
   --surface-popup: #ffffff;
-  --border-popup: #8b95a5;
+  /* >= 3:1 on the grey card too (#8b95a5 was 2.7:1 there). */
+  --border-popup: #7f8a9c;
   /* The terminal stays dark in light (the agents' TUIs pick colours for a
      dark background): a deliberately framed dark panel in the light shell. */
   --terminal-bg: #151a24;
@@ -340,6 +387,13 @@
   --lane-4: #15803d;
   --lane-5: #2563eb;
   --lane-6: #dc2626;
+  --lane-7: #7e22ce;
+  --lane-8: #c2410c;
+  --lane-9: #0f766e;
+  --lane-10: #4338ca;
+  --lane-11: #0369a1;
+  --lane-12: #be185d;
+  --manager-accent: #7e22ce;
   --shadow-popup: 0 16px 36px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.12);
 
   /* Extended borders (>= 3:1 on white and on the input fill, WUI-HF-5:
@@ -362,156 +416,1110 @@
      reads heavier than the row's other cues; 22% is GitHub's weight. */
   --diff-add-hl: color-mix(in oklch, var(--status-success) 22%, transparent);
   --diff-del-hl: color-mix(in oklch, var(--status-error) 22%, transparent);
+  --modal-backdrop: rgb(15 23 42 / 0.5);
 }
 
 /* =============================================================================
- * Light theme: the dark-first Tailwind palette
+ * Further themes (specs/Design-System/Themes.md)
  * =============================================================================
- * Much of the WebUI's markup predates the semantic tokens and was written for
- * the dark theme with Tailwind palette classes: light accent shades as text
- * and borders (`text-cyan-300`, `text-amber-400`, `border-emerald-400`), and
- * the gray scale for dark panels and their text (`bg-gray-900`,
- * `text-gray-400`). On white those were 1.3-2.5:1 or dark panels. In the
- * light theme the light accent shades (100-500) take the hue's 700 tone (AA
- * on white and on its own tints), the dark 900/950 fill shades take the hue's
- * pale tint, and the gray scale is inverted, so the same classes keep their
- * role in both themes. New markup uses the semantic
- * tokens above; the token audit migrates these classes to them.
+ * One block per theme, keyed by <html data-theme="<id>"> (the theme registry
+ * is webui/shared/src/lib/themes.ts). Each sets every token of the dark block
+ * above, so nothing leaks from its base; a light-based theme also carries
+ * the `light` class (for color-scheme and the other `.light` rules).
+ * The lightbox's overlay tokens stay dark in every theme. Contrast is checked
+ * by src/__tests__/theme-contrast.test.ts.
+ *
+ * Every block (the dark `:root`, `:root.light`, these) also applies to any
+ * element with the attribute (and the class), so a theme can be scoped to a
+ * subtree: the theme picker's live previews (ThemePreview). The scoped base
+ * blocks are `:where()` (no specificity), so a scoped theme's own block wins
+ * over them as its `:root` twin does over `:root.light`. The tokens are
+ * resolved on that element, so a scoped subtree reads the raw tokens
+ * (`var(--surface-card)`, the `.btn`/`.input`/`.chip` classes), not the
+ * Tailwind colour utilities, whose `--color-*` are resolved on the root.
  */
-:root.light {
-  --color-cyan-100: #0e7490;
-  --color-cyan-200: #0e7490;
-  --color-cyan-300: #0e7490;
-  --color-cyan-400: #0e7490;
-  --color-cyan-500: #0e7490;
-  --color-sky-100: #0369a1;
-  --color-sky-200: #0369a1;
-  --color-sky-300: #0369a1;
-  --color-sky-400: #0369a1;
-  --color-sky-500: #0369a1;
-  --color-blue-100: #1d4ed8;
-  --color-blue-200: #1d4ed8;
-  --color-blue-300: #1d4ed8;
-  --color-blue-400: #1d4ed8;
-  --color-blue-500: #1d4ed8;
-  --color-teal-100: #0f766e;
-  --color-teal-200: #0f766e;
-  --color-teal-300: #0f766e;
-  --color-teal-400: #0f766e;
-  --color-teal-500: #0f766e;
-  --color-emerald-100: #047857;
-  --color-emerald-200: #047857;
-  --color-emerald-300: #047857;
-  --color-emerald-400: #047857;
-  --color-emerald-500: #047857;
-  --color-green-100: #15803d;
-  --color-green-200: #15803d;
-  --color-green-300: #15803d;
-  --color-green-400: #15803d;
-  --color-green-500: #15803d;
-  --color-lime-100: #3f6212;
-  --color-lime-200: #3f6212;
-  --color-lime-300: #3f6212;
-  --color-lime-400: #3f6212;
-  --color-lime-500: #3f6212;
-  --color-yellow-100: #854d0e;
-  --color-yellow-200: #854d0e;
-  --color-yellow-300: #854d0e;
-  --color-yellow-400: #854d0e;
-  --color-yellow-500: #854d0e;
-  --color-amber-100: #b45309;
-  --color-amber-200: #b45309;
-  --color-amber-300: #b45309;
-  --color-amber-400: #b45309;
-  --color-amber-500: #b45309;
-  --color-orange-100: #c2410c;
-  --color-orange-200: #c2410c;
-  --color-orange-300: #c2410c;
-  --color-orange-400: #c2410c;
-  --color-orange-500: #c2410c;
-  --color-red-100: #b91c1c;
-  --color-red-200: #b91c1c;
-  --color-red-300: #b91c1c;
-  --color-red-400: #b91c1c;
-  --color-red-500: #b91c1c;
-  --color-rose-100: #be123c;
-  --color-rose-200: #be123c;
-  --color-rose-300: #be123c;
-  --color-rose-400: #be123c;
-  --color-rose-500: #be123c;
-  --color-pink-100: #be185d;
-  --color-pink-200: #be185d;
-  --color-pink-300: #be185d;
-  --color-pink-400: #be185d;
-  --color-pink-500: #be185d;
-  --color-purple-100: #7e22ce;
-  --color-purple-200: #7e22ce;
-  --color-purple-300: #7e22ce;
-  --color-purple-400: #7e22ce;
-  --color-purple-500: #7e22ce;
-  --color-violet-100: #6d28d9;
-  --color-violet-200: #6d28d9;
-  --color-violet-300: #6d28d9;
-  --color-violet-400: #6d28d9;
-  --color-violet-500: #6d28d9;
-  --color-indigo-100: #4338ca;
-  --color-indigo-200: #4338ca;
-  --color-indigo-300: #4338ca;
-  --color-indigo-400: #4338ca;
-  --color-indigo-500: #4338ca;
-  --color-fuchsia-100: #a21caf;
-  --color-fuchsia-200: #a21caf;
-  --color-fuchsia-300: #a21caf;
-  --color-fuchsia-400: #a21caf;
-  --color-fuchsia-500: #a21caf;
-  /* The dark tones that dark-first markup uses as tinted fills (`bg-green-900/30`,
-     `bg-cyan-950`) take the hue's pale 100 / 50 tint, so a light chip or banner
-     is a pale tint under its 700 text, not a muddy alpha of a near-black. */
-  --color-cyan-900: #cffafe;
-  --color-cyan-950: #ecfeff;
-  --color-sky-900: #e0f2fe;
-  --color-sky-950: #f0f9ff;
-  --color-blue-900: #dbeafe;
-  --color-blue-950: #eff6ff;
-  --color-teal-900: #ccfbf1;
-  --color-teal-950: #f0fdfa;
-  --color-emerald-900: #d1fae5;
-  --color-emerald-950: #ecfdf5;
-  --color-green-900: #dcfce7;
-  --color-green-950: #f0fdf4;
-  --color-lime-900: #ecfccb;
-  --color-lime-950: #f7fee7;
-  --color-yellow-900: #fef9c3;
-  --color-yellow-950: #fefce8;
-  --color-amber-900: #fef3c7;
-  --color-amber-950: #fffbeb;
-  --color-orange-900: #ffedd5;
-  --color-orange-950: #fff7ed;
-  --color-red-900: #fee2e2;
-  --color-red-950: #fef2f2;
-  --color-rose-900: #ffe4e6;
-  --color-rose-950: #fff1f2;
-  --color-pink-900: #fce7f3;
-  --color-pink-950: #fdf2f8;
-  --color-purple-900: #f3e8ff;
-  --color-purple-950: #faf5ff;
-  --color-violet-900: #ede9fe;
-  --color-violet-950: #f5f3ff;
-  --color-indigo-900: #e0e7ff;
-  --color-indigo-950: #eef2ff;
-  --color-fuchsia-900: #fae8ff;
-  --color-fuchsia-950: #fdf4ff;
-  --color-gray-50: #030712;
-  --color-gray-100: #111827;
-  --color-gray-200: #1f2937;
-  --color-gray-300: #374151;
-  --color-gray-400: #4b5563;
-  --color-gray-600: #6b7280;
-  --color-gray-700: #d1d5db;
-  --color-gray-800: #e5e7eb;
-  --color-gray-850: #f1f3f5;
-  --color-gray-900: #f3f4f6;
-  --color-gray-950: #f9fafb;
+
+/* Nocturne (dark): inspired by Dracula, MIT licence, https://github.com/dracula/dracula-theme.
+   Dracula's purple-grey background and its pastel accents; the purple is the brand. */
+:root[data-theme='nocturne'],
+[data-theme='nocturne'] {
+  --surface-page: #1b1c24;
+  --surface-card: #21222c;
+  --surface-overlay: #282a36;
+  --surface-hover: #363949;
+  --surface-skeleton: #44475a;
+  --surface-section: #282a36;
+  --text-primary: #f8f8f2;
+  --text-secondary: #c8cad8;
+  --text-muted: #a4a8c0;
+  --text-heading: #ffffff;
+  --text-inverse: #1b1c24;
+  --border-default: #44475a;
+  --border-subtle: #21222c;
+  --border-active: rgb(189 147 249 / 0.5);
+  --brand-primary: #bd93f9;
+  --brand-hover: #ff79c6;
+  --brand-light: rgb(189 147 249 / 0.1);
+  --brand-glow: rgb(189 147 249 / 0.4);
+  --status-active: #8be9fd;
+  --status-active-text: #8be9fd;
+  --status-queued: #ff79c6;
+  --status-queued-text: #ff9fd5;
+  --status-waiting: #f1fa8c;
+  --status-waiting-text: #f1fa8c;
+  --status-warning: #ffb86c;
+  --status-warning-text: #ffc98f;
+  --status-error: #ff5555;
+  --status-error-text: #ff8b8b;
+  --status-success: #50fa7b;
+  --status-success-text: #8bf9a5;
+  --status-paused: #a2aacb;
+  --status-paused-text: #c8cde0;
+  --status-skipped: #7c82a0;
+  --status-skipped-text: #a6abc4;
+  --status-neutral: #7c82a0;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #ffc98f;
+  --question-bg: rgb(255 184 108 / 0.08);
+  --question-bg-open: rgb(255 184 108 / 0.18);
+  --question-chip-bg: rgb(255 184 108 / 0.2);
+  --question-border: rgb(255 184 108 / 0.35);
+  --question-edge: #e09a50;
+  --cmd-flag: #ffb86c;
+  --cmd-string: #f1fa8c;
+  --cmd-path: #8be9fd;
+  --cmd-op: #ff79c6;
+  --cmd-var: #bd93f9;
+  --cmd-redir: #ff9580;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
+  --surface-elevated: #2c2e3b;
+  --surface-inset: #191a21;
+  --surface-input: #21222c;
+  --surface-popup: #2f3141;
+  --terminal-bg: #1e1f29;
+  --terminal-fg: #f8f8f2;
+  --terminal-selection: rgb(98 114 164 / 0.45);
+  --terminal-frame: #44475a;
+  --lane-1: #8be9fd;
+  --lane-2: #ff79c6;
+  --lane-3: #f1fa8c;
+  --lane-4: #50fa7b;
+  --lane-5: #6ea2f7;
+  --lane-6: #ff6e6e;
+  --lane-7: #bd93f9;
+  --lane-8: #ffb86c;
+  --lane-9: #5fe0c4;
+  --lane-10: #9d93f9;
+  --lane-11: #62c7f5;
+  --lane-12: #ff92d0;
+  --manager-accent: #d6acff;
+  --border-popup: #7f8ac0;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
+  --border-interactive: #7c87bb;
+  --ring-track: #44475a;
+  --text-ghost: rgb(248 248 242 / 0.3);
+  --scrollbar-track: #1b1c24;
+  --scrollbar-thumb: #44475a;
+  --scrollbar-thumb-hover: #6272a4;
+  --scrollbar-thumb-active: #bd93f9;
+  --output-error-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
+  --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
+  --diff-add-bg: color-mix(in oklch, var(--status-success) 10%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0d12;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #aab2c2;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(17 24 39 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #bd93f9;
+  --overlay-accent-text: #1b1c24;
+  --text-on-waiting: #1b1c24;
+  --status-waiting-fill: #f1fa8c;
+  --surface-chrome: var(--surface-section);
+  --action-primary: var(--brand-primary);
+  --action-primary-hover: var(--brand-hover);
+  --action-primary-text: var(--text-inverse);
+  --modal-backdrop: rgb(0 0 0 / 0.6);
+}
+
+/* Fjord (dark): inspired by Nord, MIT licence, https://github.com/nordtheme/nord.
+   Nord's Polar Night surfaces, Snow Storm text and Frost cyan brand; the Aurora hues as statuses. */
+:root[data-theme='fjord'],
+[data-theme='fjord'] {
+  --surface-page: #242933;
+  --surface-card: #2a2f3a;
+  --surface-overlay: #2e3440;
+  --surface-hover: #3b4252;
+  --surface-skeleton: #434c5e;
+  --surface-section: #2e3440;
+  --text-primary: #eceff4;
+  --text-secondary: #d8dee9;
+  --text-muted: #a7b1c6;
+  --text-heading: #eceff4;
+  --text-inverse: #242933;
+  --border-default: #434c5e;
+  --border-subtle: #2a2f3a;
+  --border-active: rgb(136 192 208 / 0.5);
+  --brand-primary: #88c0d0;
+  --brand-hover: #8fbcbb;
+  --brand-light: rgb(136 192 208 / 0.1);
+  --brand-glow: rgb(136 192 208 / 0.4);
+  --status-active: #58a3e6;
+  --status-active-text: #9ccbef;
+  --status-queued: #c895bf;
+  --status-queued-text: #dcb5d5;
+  --status-waiting: #ebcb8b;
+  --status-waiting-text: #ebcb8b;
+  --status-warning: #e09868;
+  --status-warning-text: #e0a593;
+  --status-error: #de6873;
+  --status-error-text: #e6a0a6;
+  --status-success: #a5bf84;
+  --status-success-text: #bcd3a8;
+  --status-paused: #8a8f99;
+  --status-paused-text: #c6c9cf;
+  --status-skipped: #8792a8;
+  --status-skipped-text: #a9b2c4;
+  --status-neutral: #8792a8;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #ebcb8b;
+  --question-bg: rgb(235 203 139 / 0.08);
+  --question-bg-open: rgb(235 203 139 / 0.18);
+  --question-chip-bg: rgb(235 203 139 / 0.2);
+  --question-border: rgb(235 203 139 / 0.35);
+  --question-edge: #c9a865;
+  --cmd-flag: #ebcb8b;
+  --cmd-string: #7cd3bd;
+  --cmd-path: #95cddd;
+  --cmd-op: #deb9d7;
+  --cmd-var: #f8b49f;
+  --cmd-redir: #feb2f2;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
+  --surface-elevated: #323845;
+  --surface-inset: #20242d;
+  --surface-input: #2a2f3a;
+  --surface-popup: #353c4a;
+  --terminal-bg: #272c36;
+  --terminal-fg: #e5e9f0;
+  --terminal-selection: rgb(129 161 193 / 0.4);
+  --terminal-frame: #434c5e;
+  --lane-1: #88c0d0;
+  --lane-2: #c895bf;
+  --lane-3: #ebcb8b;
+  --lane-4: #a3be8c;
+  --lane-5: #81a1c1;
+  --lane-6: #d9707a;
+  --lane-7: #b48ead;
+  --lane-8: #d08770;
+  --lane-9: #8fbcbb;
+  --lane-10: #9fa8da;
+  --lane-11: #7fb6e0;
+  --lane-12: #e68fae;
+  --manager-accent: #c9a5c2;
+  --border-popup: #8b96b0;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
+  --border-interactive: #8792ab;
+  --ring-track: #4c566a;
+  --text-ghost: rgb(236 239 244 / 0.3);
+  --scrollbar-track: #242933;
+  --scrollbar-thumb: #434c5e;
+  --scrollbar-thumb-hover: #4c566a;
+  --scrollbar-thumb-active: #88c0d0;
+  --output-error-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
+  --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
+  --diff-add-bg: color-mix(in oklch, var(--status-success) 22%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 17%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 40%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 38%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0d12;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #aab2c2;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(17 24 39 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #88c0d0;
+  --overlay-accent-text: #242933;
+  --text-on-waiting: #242933;
+  --status-waiting-fill: #ebcb8b;
+  --surface-chrome: var(--surface-section);
+  --action-primary: var(--brand-primary);
+  --action-primary-hover: var(--brand-hover);
+  --action-primary-text: var(--text-inverse);
+  --modal-backdrop: rgb(0 0 0 / 0.6);
+}
+
+/* Onyx (dark): inspired by Atom One Dark, MIT licence, https://github.com/atom/atom/tree/master/packages/one-dark-ui.
+   One Dark's grey-blue editor and sidebar, its blue as the brand and its syntax hues as statuses. */
+:root[data-theme='onyx'],
+[data-theme='onyx'] {
+  --surface-page: #1b1e23;
+  --surface-card: #21252b;
+  --surface-overlay: #282c34;
+  --surface-hover: #333842;
+  --surface-skeleton: #3e4451;
+  --surface-section: #282c34;
+  --text-primary: #d7dae0;
+  --text-secondary: #b4bac6;
+  --text-muted: #9ba2af;
+  --text-heading: #e6e8ec;
+  --text-inverse: #1b1e23;
+  --border-default: #3a3f4b;
+  --border-subtle: #21252b;
+  --border-active: rgb(97 175 239 / 0.5);
+  --brand-primary: #61afef;
+  --brand-hover: #82c0f3;
+  --brand-light: rgb(97 175 239 / 0.1);
+  --brand-glow: rgb(97 175 239 / 0.4);
+  --status-active: #47c6bf;
+  --status-active-text: #7fd3d6;
+  --status-queued: #c678dd;
+  --status-queued-text: #d7a0e8;
+  --status-waiting: #e5c07b;
+  --status-waiting-text: #e5c07b;
+  --status-warning: #d19a66;
+  --status-warning-text: #deb38b;
+  --status-error: #e06c75;
+  --status-error-text: #ec9aa0;
+  --status-success: #98c379;
+  --status-success-text: #b4d59c;
+  --status-paused: #8b93a3;
+  --status-paused-text: #bcc2cd;
+  --status-skipped: #7d8491;
+  --status-skipped-text: #a4aab6;
+  --status-neutral: #7d8491;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #e5c07b;
+  --question-bg: rgb(229 192 123 / 0.08);
+  --question-bg-open: rgb(229 192 123 / 0.18);
+  --question-chip-bg: rgb(229 192 123 / 0.2);
+  --question-border: rgb(229 192 123 / 0.35);
+  --question-edge: #c49a4e;
+  --cmd-flag: #e5c07b;
+  --cmd-string: #56b6c2;
+  --cmd-path: #61afef;
+  --cmd-op: #db8cf3;
+  --cmd-var: #d69f6b;
+  --cmd-redir: #ec8fb8;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
+  --surface-elevated: #2c313a;
+  --surface-inset: #181a1f;
+  --surface-input: #21252b;
+  --surface-popup: #2f343e;
+  --terminal-bg: #1e2127;
+  --terminal-fg: #d7dae0;
+  --terminal-selection: rgb(97 175 239 / 0.3);
+  --terminal-frame: #3e4451;
+  --lane-1: #56b6c2;
+  --lane-2: #d58ae6;
+  --lane-3: #e5c07b;
+  --lane-4: #98c379;
+  --lane-5: #61afef;
+  --lane-6: #e06c75;
+  --lane-7: #c678dd;
+  --lane-8: #d19a66;
+  --lane-9: #4fc1a6;
+  --lane-10: #959cf0;
+  --lane-11: #5cc2e6;
+  --lane-12: #e88bb4;
+  --manager-accent: #d293e5;
+  --border-popup: #7f88a0;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
+  --border-interactive: #7a839b;
+  --ring-track: #4b5263;
+  --text-ghost: rgb(215 218 224 / 0.3);
+  --scrollbar-track: #1b1e23;
+  --scrollbar-thumb: #3e4451;
+  --scrollbar-thumb-hover: #4b5263;
+  --scrollbar-thumb-active: #61afef;
+  --output-error-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
+  --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
+  --diff-add-bg: color-mix(in oklch, #4fbf3a 11%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0d12;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #aab2c2;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(17 24 39 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #61afef;
+  --overlay-accent-text: #1b1e23;
+  --text-on-waiting: #1b1e23;
+  --status-waiting-fill: #e5c07b;
+  --surface-chrome: var(--surface-section);
+  --action-primary: var(--brand-primary);
+  --action-primary-hover: var(--brand-hover);
+  --action-primary-text: var(--text-inverse);
+  --modal-backdrop: rgb(0 0 0 / 0.6);
+}
+
+/* Graphite (dark): inspired by Visual Studio Code's default "Dark Modern" theme, MIT licence,
+   https://github.com/microsoft/vscode/tree/main/extensions/theme-defaults. Its neutral greys
+   (#1f1f1f editor, #181818 side bars), its blue focus and button, and its syntax hues. */
+:root[data-theme='graphite'],
+[data-theme='graphite'] {
+  --surface-page: #181818;
+  --surface-card: #1c1c1c;
+  --surface-overlay: #1f1f1f;
+  --surface-hover: #2a2d2e;
+  --surface-skeleton: #333333;
+  --surface-section: #1f1f1f;
+  --text-primary: #cccccc;
+  --text-secondary: #b4b4b4;
+  --text-muted: #9d9d9d;
+  --text-heading: #e7e7e7;
+  --text-inverse: #141414;
+  --border-default: #363636;
+  --border-subtle: #262626;
+  --border-active: rgb(77 170 252 / 0.5);
+  --brand-primary: #4daafc;
+  --brand-hover: #73bcfd;
+  --brand-light: rgb(77 170 252 / 0.1);
+  --brand-glow: rgb(77 170 252 / 0.4);
+  --status-active: #3cc6c0;
+  --status-active-text: #72d6d1;
+  --status-queued: #c586c0;
+  --status-queued-text: #d7a6d3;
+  --status-waiting: #e2c08d;
+  --status-waiting-text: #e2c08d;
+  --status-warning: #f0883e;
+  --status-warning-text: #f5a56c;
+  --status-error: #f14c4c;
+  --status-error-text: #f48771;
+  --status-success: #89d185;
+  --status-success-text: #a9dfa6;
+  --status-paused: #8f8f8f;
+  --status-paused-text: #bdbdbd;
+  --status-skipped: #808080;
+  --status-skipped-text: #a8a8a8;
+  --status-neutral: #808080;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #e2c08d;
+  --question-bg: rgb(226 192 141 / 0.08);
+  --question-bg-open: rgb(226 192 141 / 0.18);
+  --question-chip-bg: rgb(226 192 141 / 0.2);
+  --question-border: rgb(226 192 141 / 0.35);
+  --question-edge: #c9a26a;
+  --cmd-flag: #dcdcaa;
+  --cmd-string: #ce9178;
+  --cmd-path: #9cdcfe;
+  --cmd-op: #c586c0;
+  --cmd-var: #4fc1ff;
+  --cmd-redir: #d7ba7d;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
+  --surface-elevated: #252526;
+  --surface-inset: #141414;
+  --surface-input: #313131;
+  --surface-popup: #262626;
+  --terminal-bg: #181818;
+  --terminal-fg: #cccccc;
+  --terminal-selection: rgb(38 79 120 / 0.6);
+  --terminal-frame: #3c3c3c;
+  --lane-1: #3cc6c0;
+  --lane-2: #c586c0;
+  --lane-3: #e2c08d;
+  --lane-4: #89d185;
+  --lane-5: #4daafc;
+  --lane-6: #f14c4c;
+  --lane-7: #b180d7;
+  --lane-8: #f0883e;
+  --lane-9: #4ec9b0;
+  --lane-10: #9c9cf0;
+  --lane-11: #5cc8e6;
+  --lane-12: #e88bb4;
+  --manager-accent: #d7a6d3;
+  --border-popup: #8b8b8b;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
+  --border-interactive: #808080;
+  --ring-track: #454545;
+  --text-ghost: rgb(204 204 204 / 0.3);
+  --scrollbar-track: #181818;
+  --scrollbar-thumb: #424242;
+  --scrollbar-thumb-hover: #4f4f4f;
+  --scrollbar-thumb-active: #4daafc;
+  --output-error-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
+  --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
+  --diff-add-bg: color-mix(in oklch, #4fbf3a 11%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0b0c;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #b0b3b8;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(24 24 27 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #4daafc;
+  --overlay-accent-text: #141414;
+  --text-on-waiting: #141414;
+  --status-waiting-fill: #e2c08d;
+  --surface-chrome: var(--surface-section);
+  --action-primary: #0078d4;
+  --action-primary-hover: #026ec1;
+  --action-primary-text: #ffffff;
+  --modal-backdrop: rgb(0 0 0 / 0.6);
+}
+
+/* Charcoal (dark): inspired by the JetBrains IDEs' New UI "Dark" theme, Apache-2.0 licence,
+   https://github.com/JetBrains/intellij-community (platform/platform-resources/src/themes/expUI).
+   Its neutral greys (#1e1f22 editor, #2b2d30 tool windows), its blue button and its accents. */
+:root[data-theme='charcoal'],
+[data-theme='charcoal'] {
+  --surface-page: #1e1f22;
+  --surface-card: #232427;
+  --surface-overlay: #2b2d30;
+  --surface-hover: #393b40;
+  --surface-skeleton: #43454a;
+  --surface-section: #2b2d30;
+  --text-primary: #dfe1e5;
+  --text-secondary: #bcbec4;
+  --text-muted: #a4a7ae;
+  --text-heading: #f0f1f3;
+  --text-inverse: #1e1f22;
+  --border-default: #43454a;
+  --border-subtle: #2b2d30;
+  --border-active: rgb(84 138 247 / 0.5);
+  --brand-primary: #7aa7ff;
+  --brand-hover: #99bbff;
+  --brand-light: rgb(122 167 255 / 0.1);
+  --brand-glow: rgb(122 167 255 / 0.4);
+  --status-active: #3fc1c9;
+  --status-active-text: #7ad3d8;
+  --status-queued: #c08af0;
+  --status-queued-text: #d4b0f7;
+  --status-waiting: #d6ae58;
+  --status-waiting-text: #e0c07a;
+  --status-warning: #e08855;
+  --status-warning-text: #eaa47c;
+  --status-error: #f75464;
+  --status-error-text: #fa8a95;
+  --status-success: #5fb865;
+  --status-success-text: #8ccf90;
+  --status-paused: #90939a;
+  --status-paused-text: #bcbec4;
+  --status-skipped: #8a8d95;
+  --status-skipped-text: #a4a7ae;
+  --status-neutral: #8a8d95;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #e0c07a;
+  --question-bg: rgb(214 174 88 / 0.08);
+  --question-bg-open: rgb(214 174 88 / 0.18);
+  --question-chip-bg: rgb(214 174 88 / 0.2);
+  --question-border: rgb(214 174 88 / 0.35);
+  --question-edge: #c29a46;
+  --cmd-flag: #e6ca8a;
+  --cmd-string: #dba386;
+  --cmd-path: #70b6f7;
+  --cmd-op: #dc9fd3;
+  --cmd-var: #c4b0f9;
+  --cmd-redir: #5cc4cc;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
+  --surface-elevated: #2f3134;
+  --surface-inset: #191a1c;
+  --surface-input: #2b2d30;
+  --surface-popup: #313337;
+  --terminal-bg: #1e1f22;
+  --terminal-fg: #dfe1e5;
+  --terminal-selection: rgb(33 66 131 / 0.6);
+  --terminal-frame: #43454a;
+  --lane-1: #3fc1c9;
+  --lane-2: #c77dbb;
+  --lane-3: #d6ae58;
+  --lane-4: #5fb865;
+  --lane-5: #7aa7ff;
+  --lane-6: #f75464;
+  --lane-7: #c08af0;
+  --lane-8: #e08855;
+  --lane-9: #4fc1a6;
+  --lane-10: #959cf0;
+  --lane-11: #56a8f5;
+  --lane-12: #e88bb4;
+  --manager-accent: #c9adf8;
+  --border-popup: #8c9099;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
+  --border-interactive: #868a92;
+  --ring-track: #4e5157;
+  --text-ghost: rgb(223 225 229 / 0.3);
+  --scrollbar-track: #1e1f22;
+  --scrollbar-thumb: #43454a;
+  --scrollbar-thumb-hover: #4e5157;
+  --scrollbar-thumb-active: #7aa7ff;
+  --output-error-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
+  --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
+  --diff-add-bg: color-mix(in oklch, #4fbf3a 11%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0b0c;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #b0b3b8;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(24 24 27 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #7aa7ff;
+  --overlay-accent-text: #1e1f22;
+  --text-on-waiting: #1e1f22;
+  --status-waiting-fill: #d6ae58;
+  --surface-chrome: var(--surface-section);
+  --action-primary: #2e6ce6;
+  --action-primary-hover: #2862d9;
+  --action-primary-text: #ffffff;
+  --modal-backdrop: rgb(0 0 0 / 0.6);
+}
+
+/* Dusk (dark): inspired by GitHub's "Dark Dimmed" theme (Primer primitives), MIT licence,
+   https://github.com/primer/primitives. Its soft grey canvas (#22272e, #2d333b), its blue links,
+   its green primary button and its status hues, lightened where a word needs 4.5:1. */
+:root[data-theme='dusk'],
+[data-theme='dusk'] {
+  --surface-page: #1c2128;
+  --surface-card: #22272e;
+  --surface-overlay: #2d333b;
+  --surface-hover: #333a43;
+  --surface-skeleton: #444c56;
+  --surface-section: #22272e;
+  --text-primary: #adbac7;
+  --text-secondary: #a3afbb;
+  --text-muted: #9ca8b4;
+  --text-heading: #cdd9e5;
+  --text-inverse: #1c2128;
+  --border-default: #3d444d;
+  --border-subtle: #2d333b;
+  --border-active: rgb(83 155 245 / 0.5);
+  --brand-primary: #6cb6ff;
+  --brand-hover: #96d0ff;
+  --brand-light: rgb(108 182 255 / 0.1);
+  --brand-glow: rgb(108 182 255 / 0.4);
+  --status-active: #3fd0c6;
+  --status-active-text: #6fdcd4;
+  --status-queued: #b083f0;
+  --status-queued-text: #dcbdfb;
+  --status-waiting: #dbb02b;
+  --status-waiting-text: #e3bd4a;
+  --status-warning: #e0823d;
+  --status-warning-text: #f69d50;
+  --status-error: #ef5f57;
+  --status-error-text: #ff938a;
+  --status-success: #57ab5a;
+  --status-success-text: #8ddb8c;
+  --status-paused: #8593a1;
+  --status-paused-text: #adbac7;
+  --status-skipped: #7d8995;
+  --status-skipped-text: #9ca8b4;
+  --status-neutral: #7d8995;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #e3bd4a;
+  --question-bg: rgb(219 176 43 / 0.08);
+  --question-bg-open: rgb(219 176 43 / 0.18);
+  --question-chip-bg: rgb(219 176 43 / 0.2);
+  --question-border: rgb(219 176 43 / 0.35);
+  --question-edge: #c49a22;
+  --cmd-flag: #f69d50;
+  --cmd-string: #96d0ff;
+  --cmd-path: #6cb6ff;
+  --cmd-op: #ff938a;
+  --cmd-var: #dcbdfb;
+  --cmd-redir: #8ddb8c;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
+  --surface-elevated: #2d333b;
+  --surface-inset: #1c2128;
+  --surface-input: #22272e;
+  --surface-popup: #2d333b;
+  --terminal-bg: #1c2128;
+  --terminal-fg: #adbac7;
+  --terminal-selection: rgb(83 155 245 / 0.3);
+  --terminal-frame: #444c56;
+  --lane-1: #3fd0c6;
+  --lane-2: #dcbdfb;
+  --lane-3: #dbb02b;
+  --lane-4: #57ab5a;
+  --lane-5: #6cb6ff;
+  --lane-6: #e5534b;
+  --lane-7: #b083f0;
+  --lane-8: #f69d50;
+  --lane-9: #4fc1a6;
+  --lane-10: #959cf0;
+  --lane-11: #96d0ff;
+  --lane-12: #fc8dc7;
+  --manager-accent: #dcbdfb;
+  --border-popup: #8d9aa8;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
+  --border-interactive: #8492a0;
+  --ring-track: #545d68;
+  --text-ghost: rgb(173 186 199 / 0.3);
+  --scrollbar-track: #1c2128;
+  --scrollbar-thumb: #444c56;
+  --scrollbar-thumb-hover: #545d68;
+  --scrollbar-thumb-active: #6cb6ff;
+  --output-error-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
+  --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
+  --diff-add-bg: color-mix(in oklch, #4fbf3a 11%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0b0c;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #b0b3b8;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(24 24 27 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #6cb6ff;
+  --overlay-accent-text: #1c2128;
+  --text-on-waiting: #1c2128;
+  --status-waiting-fill: #dbb02b;
+  --surface-chrome: var(--surface-section);
+  --action-primary: #347d39;
+  --action-primary-hover: #2f7535;
+  --action-primary-text: #ffffff;
+  --modal-backdrop: rgb(0 0 0 / 0.6);
+}
+
+/* Solar Dark (dark): inspired by Solarized (dark), MIT licence, https://github.com/altercation/solarized.
+   Solarized base03/base02 surfaces and its accents, lightened where a word needs 4.5:1. */
+:root[data-theme='solar-dark'],
+[data-theme='solar-dark'] {
+  --surface-page: #00212b;
+  --surface-card: #002630;
+  --surface-overlay: #002b36;
+  --surface-hover: #073642;
+  --surface-skeleton: #0d4351;
+  --surface-section: #002b36;
+  --text-primary: #eee8d5;
+  --text-secondary: #a9b7b7;
+  --text-muted: #8fa1a3;
+  --text-heading: #fdf6e3;
+  --text-inverse: #002b36;
+  --border-default: #0d4351;
+  --border-subtle: #002630;
+  --border-active: rgb(108 180 234 / 0.5);
+  --brand-primary: #6cb4ea;
+  --brand-hover: #2aa198;
+  --brand-light: rgb(108 180 234 / 0.1);
+  --brand-glow: rgb(108 180 234 / 0.4);
+  --status-active: #268bd2;
+  --status-active-text: #6db5ec;
+  --status-queued: #8d8adc;
+  --status-queued-text: #a9adea;
+  --status-waiting: #b58900;
+  --status-waiting-text: #d9a92a;
+  --status-warning: #e7782f;
+  --status-warning-text: #f08d62;
+  --status-error: #e8504c;
+  --status-error-text: #f58784;
+  --status-success: #5fa83c;
+  --status-success-text: #8ccf6a;
+  --status-paused: #839496;
+  --status-paused-text: #a9b7b7;
+  --status-skipped: #6c8188;
+  --status-skipped-text: #93a1a1;
+  --status-neutral: #6c8188;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #d9a92a;
+  --question-bg: rgb(181 137 0 / 0.08);
+  --question-bg-open: rgb(181 137 0 / 0.18);
+  --question-chip-bg: rgb(181 137 0 / 0.2);
+  --question-border: rgb(181 137 0 / 0.35);
+  --question-edge: #b58900;
+  --cmd-flag: #c99c14;
+  --cmd-string: #35ada2;
+  --cmd-path: #4aa3e3;
+  --cmd-op: #94a717;
+  --cmd-var: #f27e49;
+  --cmd-redir: #f672ac;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
+  --surface-elevated: #032f3b;
+  --surface-inset: #001c24;
+  --surface-input: #002630;
+  --surface-popup: #05333f;
+  --terminal-bg: #002430;
+  --terminal-fg: #e6e0cd;
+  --terminal-selection: rgb(88 110 117 / 0.55);
+  --terminal-frame: #0d4351;
+  --lane-1: #2aa198;
+  --lane-2: #d33682;
+  --lane-3: #b58900;
+  --lane-4: #5fa83c;
+  --lane-5: #268bd2;
+  --lane-6: #e8504c;
+  --lane-7: #8a8fdb;
+  --lane-8: #df5f28;
+  --lane-9: #3fb3a8;
+  --lane-10: #7e86d6;
+  --lane-11: #4aa3e3;
+  --lane-12: #e2609b;
+  --manager-accent: #ec7fa8;
+  --border-popup: #6b8a91;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
+  --border-interactive: #5f7f87;
+  --ring-track: #0d4351;
+  --text-ghost: rgb(238 232 213 / 0.3);
+  --scrollbar-track: #00212b;
+  --scrollbar-thumb: #0d4351;
+  --scrollbar-thumb-hover: #586e75;
+  --scrollbar-thumb-active: #4aa3e3;
+  --output-error-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
+  --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
+  --diff-add-bg: color-mix(in oklch, var(--status-success) 13%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 16%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0d12;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #aab2c2;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(17 24 39 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #4aa3e3;
+  --overlay-accent-text: #002b36;
+  --text-on-waiting: #00212b;
+  --status-waiting-fill: #b58900;
+  --surface-chrome: var(--surface-section);
+  --action-primary: var(--brand-primary);
+  --action-primary-hover: var(--brand-hover);
+  --action-primary-text: var(--text-inverse);
+  --modal-backdrop: rgb(0 0 0 / 0.6);
+}
+
+/* Solar Light (light): inspired by Solarized (light), MIT licence, https://github.com/altercation/solarized.
+   Solarized base3/base2 surfaces; its accents darkened for AA, green and red pulled apart from yellow and orange. */
+:root[data-theme='solar-light'],
+[data-theme='solar-light'] {
+  --surface-page: #fdf6e3;
+  --surface-card: #f6efdb;
+  --surface-overlay: #fdf6e3;
+  --surface-hover: #eee8d5;
+  --surface-skeleton: #ddd6c1;
+  --surface-section: #fdf6e3;
+  --text-primary: #073642;
+  --text-secondary: #3f5a62;
+  --text-muted: #53686f;
+  --text-heading: #002b36;
+  --text-inverse: #fdf6e3;
+  --border-default: #e4ddc8;
+  --border-subtle: #ebe4cf;
+  --border-active: #1b6aa6;
+  --brand-primary: #1b6aa6;
+  --brand-hover: #155a8d;
+  --brand-light: rgb(27 106 166 / 0.08);
+  --brand-glow: transparent;
+  --status-active: #2888dd;
+  --status-active-text: #175d91;
+  --status-queued: #7a52b3;
+  --status-queued-text: #643f9c;
+  --status-waiting: #977a00;
+  --status-waiting-text: #735d00;
+  --status-warning: #b25a00;
+  --status-warning-text: #8f4700;
+  --status-error: #c8283a;
+  --status-error-text: #a81f30;
+  --status-success: #3d7f2a;
+  --status-success-text: #2f6620;
+  --status-paused: #6b7f86;
+  --status-paused-text: #4f6369;
+  --status-skipped: #7c878b;
+  --status-skipped-text: #57696f;
+  --status-neutral: #7c878b;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #6e5200;
+  --question-bg: #fbf0cf;
+  --question-bg-open: #f6e6b4;
+  --question-chip-bg: #efd98f;
+  --question-border: #e3cb7c;
+  --question-edge: #9a7400;
+  --cmd-flag: #7b5d00;
+  --cmd-string: #006e68;
+  --cmd-path: #1666a2;
+  --cmd-op: #576800;
+  --cmd-var: #a63d0d;
+  --cmd-redir: #ad2a69;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error-text);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 50%, var(--text-secondary));
+  --cmd-inlay: var(--text-secondary);
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 5%, transparent);
+  --cmd-stop: var(--status-error-text);
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error-text) 8%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error-text) 30%, transparent);
+  --surface-elevated: #fbf4e1;
+  --surface-inset: #f3ecd7;
+  --surface-input: #fffbf0;
+  --surface-popup: #fffbf0;
+  --terminal-bg: #002b36;
+  --terminal-fg: #eee8d5;
+  --terminal-selection: rgb(88 110 117 / 0.55);
+  --terminal-frame: #8a9a9c;
+  --lane-1: #1d7f79;
+  --lane-2: #ad2a69;
+  --lane-3: #8a6800;
+  --lane-4: #3d7f2a;
+  --lane-5: #1f74b3;
+  --lane-6: #c8283a;
+  --lane-7: #5c61b8;
+  --lane-8: #b8430f;
+  --lane-9: #13756e;
+  --lane-10: #4a55b0;
+  --lane-11: #1b6aa6;
+  --lane-12: #b8336f;
+  --manager-accent: #5c61b8;
+  --border-popup: #74868a;
+  --shadow-popup: 0 16px 36px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.12);
+  --border-interactive: #74868a;
+  --ring-track: #ddd6c1;
+  --text-ghost: rgb(7 54 66 / 0.3);
+  --scrollbar-track: #eee8d5;
+  --scrollbar-thumb: #d6cfb9;
+  --scrollbar-thumb-hover: #93a1a1;
+  --scrollbar-thumb-active: #1b6aa6;
+  --output-error-bg: color-mix(in srgb, var(--status-error) 7%, white);
+  --output-error-gutter: color-mix(in srgb, var(--status-error) 14%, white);
+  --output-warning-bg: color-mix(in srgb, var(--status-warning) 8%, white);
+  --output-warning-gutter: color-mix(in srgb, var(--status-warning) 16%, white);
+  --diff-add-bg: color-mix(in oklch, #2aa198 19%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 14%, transparent);
+  --diff-add-hl: color-mix(in oklch, #2aa198 26%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 22%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0d12;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #aab2c2;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(17 24 39 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #4aa3e3;
+  --overlay-accent-text: #05070d;
+  --text-on-waiting: #002b36;
+  --status-waiting-fill: #e0b22e;
+  --surface-chrome: #f6efdb;
+  --action-primary: var(--brand-primary);
+  --action-primary-hover: var(--brand-hover);
+  --action-primary-text: var(--text-inverse);
+  --modal-backdrop: rgb(0 43 54 / 0.5);
+}
+
+/* Daylight (light): inspired by GitHub Light (Primer primitives), MIT licence, https://github.com/primer/primitives.
+   Primer's light canvas, foreground and functional colours (accent, success, attention, severe, danger, done). */
+:root[data-theme='daylight'],
+[data-theme='daylight'] {
+  --surface-page: #ffffff;
+  --surface-card: #ffffff;
+  --surface-overlay: #ffffff;
+  --surface-hover: #eef1f4;
+  --surface-skeleton: #d8dee4;
+  --surface-section: #ffffff;
+  --text-primary: #1f2328;
+  --text-secondary: #424a53;
+  --text-muted: #59636e;
+  --text-heading: #1f2328;
+  --text-inverse: #ffffff;
+  --border-default: #d1d9e0;
+  --border-subtle: #d1d9e0;
+  --border-active: #0969da;
+  --brand-primary: #0969da;
+  --brand-hover: #0550ae;
+  --brand-light: rgb(9 105 218 / 0.08);
+  --brand-glow: transparent;
+  --status-active: #054a9c;
+  --status-active-text: #054a9c;
+  --status-queued: #8250df;
+  --status-queued-text: #6639ba;
+  --status-waiting: #9a6700;
+  --status-waiting-text: #7d4e00;
+  --status-warning: #c55a00;
+  --status-warning-text: #953800;
+  --status-error: #d0213a;
+  --status-error-text: #a40e26;
+  --status-success: #1a7f37;
+  --status-success-text: #116329;
+  --status-paused: #6e7781;
+  --status-paused-text: #57606a;
+  --status-skipped: #818b98;
+  --status-skipped-text: #59636e;
+  --status-neutral: #818b98;
+  --status-neutral-text: var(--text-secondary);
+  --question-fg: #7d4e00;
+  --question-bg: #fff8c5;
+  --question-bg-open: #fff1a8;
+  --question-chip-bg: #f5e08a;
+  --question-border: #eac54f;
+  --question-edge: #9a6700;
+  --cmd-flag: #7d4e00;
+  --cmd-string: #0a3069;
+  --cmd-path: #8041d6;
+  --cmd-op: #c9182b;
+  --cmd-var: #0550ae;
+  --cmd-redir: #b52f81;
+  --cmd-running: var(--status-active-text);
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error-text);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 50%, var(--text-secondary));
+  --cmd-inlay: var(--text-secondary);
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 5%, transparent);
+  --cmd-stop: var(--status-error-text);
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error-text) 8%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error-text) 30%, transparent);
+  --surface-elevated: #ffffff;
+  --surface-inset: #f6f8fa;
+  --surface-input: #ffffff;
+  --surface-popup: #ffffff;
+  --terminal-bg: #161b22;
+  --terminal-fg: #e6edf3;
+  --terminal-selection: rgb(56 139 253 / 0.35);
+  --terminal-frame: #818b98;
+  --lane-1: #1b7c83;
+  --lane-2: #bf3989;
+  --lane-3: #9a6700;
+  --lane-4: #1a7f37;
+  --lane-5: #0969da;
+  --lane-6: #cf222e;
+  --lane-7: #8250df;
+  --lane-8: #bc4c00;
+  --lane-9: #0e7a6d;
+  --lane-10: #5a5fd6;
+  --lane-11: #0a6fb5;
+  --lane-12: #a8336f;
+  --manager-accent: #8250df;
+  --border-popup: #818b98;
+  --shadow-popup: 0 16px 36px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.12);
+  --border-interactive: #818b98;
+  --ring-track: #d8dee4;
+  --text-ghost: rgb(31 35 40 / 0.3);
+  --scrollbar-track: #f6f8fa;
+  --scrollbar-thumb: #d1d9e0;
+  --scrollbar-thumb-hover: #818b98;
+  --scrollbar-thumb-active: #0969da;
+  --output-error-bg: color-mix(in srgb, var(--status-error) 7%, white);
+  --output-error-gutter: color-mix(in srgb, var(--status-error) 14%, white);
+  --output-warning-bg: color-mix(in srgb, var(--status-warning) 8%, white);
+  --output-warning-gutter: color-mix(in srgb, var(--status-warning) 16%, white);
+  --diff-add-bg: color-mix(in oklch, var(--status-success) 18%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 22%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 22%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-bar: #0b0d12;
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #aab2c2;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(17 24 39 / 0.85);
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #54aeff;
+  --overlay-accent-text: #05070d;
+  --text-on-waiting: #1f2328;
+  --status-waiting-fill: #d4a72c;
+  --surface-chrome: #f6f8fa;
+  --action-primary: #1f883d;
+  --action-primary-hover: #1a7f37;
+  --action-primary-text: #ffffff;
+  --modal-backdrop: rgb(31 35 40 / 0.5);
 }
 
 @theme {
@@ -521,12 +1529,50 @@
   --font-headline: 'Space Grotesk', var(--font-manrope);
   --font-jetbrains-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
 
-  /* Semantic color tokens — values come from :root / :root.light */
+  /* Shared insets and gutters (Design-System.md, "Insets and gutters"): two
+     edges that are close share one of these, so they align exactly.
+     - inset-panel: a side column's controls, lists, rules and tab bar from
+       the column edge (both sidebars): `p-inset-panel`, `px-inset-panel`;
+     - inset-card: a compact card's padding (AREQ, approval, session cards);
+     - gutter-page: a full-page route's side gutter (dashboard, settings,
+       portal, arena, leaderboard), tab bar and content alike;
+     - gutter-grid: every card or chip grid, rows and columns. */
+  --spacing-inset-panel: 0.5rem;
+  --spacing-inset-card: 0.625rem;
+  --spacing-gutter-page: 1.5rem;
+  --spacing-gutter-grid: 0.5rem;
+  /* The top bar's leading controls (the left sidebar toggle, the menu, the
+     workspace crumb's ▾) are evenly spaced as the eye sees them (the
+     operator, 2026-11-24; top-bar.md TOP-68), and a little wider than they
+     were ("slightly increase the distances"): 10 px between the toggle's and
+     the menu's boxes, 6 px between the menu's box and the crumb, whose ▾ has
+     2 px of padding before it; with the glyphs' own insets both visible gaps
+     are 18 px. */
+  --spacing-topbar-toggle: 0.625rem;
+  --spacing-topbar-leading: 0.375rem;
+  /* The fleet pulse strip: its padding around the indicators equals its gap
+     to the + New button (the operator, 2026-11-24; Fleet-Summary.md). */
+  --spacing-pulse: 0.25rem;
+  /* Both sidebars' header band, from the column's top edge to the filter
+     box's inset (the operator, 2026-11-24: the right sidebar's tab bar "a
+     height that precisely matches the height of the indicator and the + New
+     button area, so the positions of the filter boxes in both sidebars can be
+     vertically aligned"): the right sidebar's tab bar is this tall, and the
+     left sidebar's top row (the fleet pulse strip and + New) is this less its
+     top inset (inset-panel), so 34 px; both filter boxes then start
+     `inset-panel` below the band, at the same y (`h-sidebar-header`;
+     right-sidebar.md RSB-1, left-sidebar.md LSB-52). */
+  --spacing-sidebar-header: 2.625rem;
+
+  /* Semantic color tokens — values come from :root / :root.light and the
+     :root[data-theme] blocks */
   --color-surface-page: var(--surface-page);
   --color-surface-card: var(--surface-card);
   --color-surface-overlay: var(--surface-overlay);
   --color-surface-section: var(--surface-section);
+  --color-surface-chrome: var(--surface-chrome);
   --color-surface-hover: var(--surface-hover);
+  --color-surface-skeleton: var(--surface-skeleton);
   --color-surface-elevated: var(--surface-elevated);
   --color-surface-inset: var(--surface-inset);
   --color-surface-input: var(--surface-input);
@@ -631,11 +1677,13 @@
   --color-cmd-stop: var(--cmd-stop);
   --color-cmd-stop-bg: var(--cmd-stop-bg);
   --color-cmd-stop-border: var(--cmd-stop-border);
+  --color-manager: var(--manager-accent);
 
   /* Keep existing brand colors for backward compat during migration */
   --color-brand: var(--brand-primary);
 
   --color-overlay-scrim: var(--overlay-scrim);
+  --color-overlay-bar: var(--overlay-bar);
   --color-overlay-text: var(--overlay-text);
   --color-overlay-text-muted: var(--overlay-text-muted);
   --color-overlay-heading: var(--overlay-heading);
@@ -647,10 +1695,6 @@
   --color-overlay-accent: var(--overlay-accent);
   --color-overlay-accent-text: var(--overlay-accent-text);
   --color-on-waiting: var(--text-on-waiting);
-
-  /* Extended gray scale for backward compat */
-  --color-gray-850: #1f2937;
-  --color-gray-975: #0a0f1a;
 }
 
 /* =============================================================================
@@ -864,10 +1908,12 @@ h3 {
    purpose, so a call site's leftover fill/border utilities cannot undo it
    (its height, inline padding and text utilities still apply: the 32 px /
    13 px default is in the base layer). */
-:root {
+:root,
+:where([data-theme]) {
   color-scheme: dark;
 }
-:root.light {
+:root.light,
+:where([data-theme].light) {
   color-scheme: light;
 }
 input[type='range'],
@@ -888,6 +1934,12 @@ progress {
     padding-left: 0.625rem;
     font-size: 0.8125rem;
     line-height: 1.25;
+  }
+  /* Every placeholder is the muted text token (>= 4.5:1 on the input fill in
+     both themes), not the preflight's half-transparent current colour. */
+  ::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
   }
 }
 input[type='checkbox'],
@@ -965,11 +2017,25 @@ select:not([multiple], [size]) {
   padding-bottom: 0;
   padding-right: 1.75rem;
   text-overflow: ellipsis;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238b95a5' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 0.5rem center;
-  background-size: 0.875rem;
   cursor: pointer;
+}
+/* The one select chevron, the native select's and TomSelect's (whose own is a
+   fixed #343a40: 1.17-1.57:1 on the dark themes, so a borderless select read
+   as a label): two 1.5 px strokes drawn in --text-secondary, a theme token
+   (>= 4.5:1 on every surface in every theme), so it follows the theme, a
+   scoped theme preview and the overlay chrome. */
+select:not([multiple], [size]),
+.ts-wrapper:not(.form-control, .form-select).single .ts-control {
+  --chevron-stroke:
+    transparent calc(50% - 1.25px), var(--text-secondary) calc(50% - 0.5px),
+    var(--text-secondary) calc(50% + 0.5px), transparent calc(50% + 1.25px);
+  background-image:
+    linear-gradient(45deg, var(--chevron-stroke)), linear-gradient(-45deg, var(--chevron-stroke));
+  background-repeat: no-repeat;
+  background-position:
+    right calc(0.625rem + 5px) center,
+    right 0.625rem center;
+  background-size: 5px 5px;
 }
 /* A call site that draws its own chevron icon after the select keeps it (as
    specific as the rule above, or its chevron is drawn twice). */
@@ -1118,22 +2184,11 @@ select option {
 .high-contrast {
   --border-opacity: 1;
   --text-opacity: 1;
-}
-
-.high-contrast .border-gray-800 {
-  border-color: theme('colors.gray.600');
-}
-
-.high-contrast .text-gray-400 {
-  color: theme('colors.gray.200');
-}
-
-.high-contrast .text-gray-500 {
-  color: theme('colors.gray.300');
-}
-
-.high-contrast .bg-gray-900 {
-  background-color: theme('colors.gray.800');
+  /* On the semantic tokens (the palette-class rules it had targeted classes
+     the WebUI no longer uses): muted text and quiet borders step up. */
+  --text-muted: var(--text-secondary);
+  --border-default: var(--border-interactive);
+  --border-subtle: var(--border-interactive);
 }
 
 /* =============================================================================
@@ -1187,24 +2242,31 @@ select option {
 }
 
 /* =============================================================================
- * Shiki Syntax Highlighting — Dual Theme Support
+ * Syntax highlighting (Shiki): the theme's own colours
  * =============================================================================
- * Shiki generates elements with --shiki-dark and --shiki-light CSS variables.
- * We map them to the active theme using the root class.
+ * Shiki colours code with its CSS-variables theme (lib/syntax-highlighter.ts):
+ * every token is `color: var(--syntax-token-<kind>)`. The kinds are the
+ * command line's colours (--cmd-*), so code in a diff, a code block and a
+ * command line are one palette per theme, each >= 4.5:1 on the surfaces
+ * (theme-contrast.test.ts); a theme changes them by changing its --cmd-*.
  */
-
-/* Dark theme (default): use --shiki-dark values */
-:root .shiki,
-:root .shiki span {
-  color: var(--shiki-dark) !important;
-  background-color: transparent !important;
-}
-
-/* Light theme: use --shiki-light values */
-:root.light .shiki,
-:root.light .shiki span {
-  color: var(--shiki-light) !important;
-  background-color: transparent !important;
+:root,
+:where([data-theme]) {
+  --syntax-foreground: var(--text-primary);
+  --syntax-token-keyword: var(--cmd-op);
+  --syntax-token-string: var(--cmd-string);
+  --syntax-token-string-expression: var(--cmd-string);
+  --syntax-token-constant: var(--cmd-var);
+  --syntax-token-function: var(--cmd-path);
+  --syntax-token-parameter: var(--cmd-flag);
+  --syntax-token-punctuation: var(--text-secondary);
+  /* Quieter than code, between the muted and the secondary text: the muted
+     text alone is under 4.5:1 on an added row's tint. */
+  --syntax-token-comment: color-mix(in oklab, var(--text-muted) 55%, var(--text-secondary));
+  --syntax-token-link: var(--brand-primary);
+  --syntax-token-inserted: var(--status-success-text);
+  --syntax-token-deleted: var(--status-error-text);
+  --syntax-token-changed: var(--status-warning-text);
 }
 
 /* Override Shiki's default <pre> background — use our surface tokens */
@@ -1259,14 +2321,14 @@ select option {
     font-size: 12px;
   }
   .btn-primary {
-    background-color: var(--brand-primary);
-    border-color: var(--brand-primary);
-    color: var(--text-inverse);
+    background-color: var(--action-primary);
+    border-color: var(--action-primary);
+    color: var(--action-primary-text);
     font-weight: 600;
   }
   .btn-primary:not(:disabled):hover {
-    background-color: var(--brand-hover);
-    border-color: var(--brand-hover);
+    background-color: var(--action-primary-hover);
+    border-color: var(--action-primary-hover);
   }
   /* The one disabled primary (Go with no text, a dialog's Apply or Switch
      model before a choice): a neutral fill with the muted label, no brand
@@ -1280,9 +2342,9 @@ select option {
     opacity: 1;
   }
   .btn-primary[aria-busy='true'] {
-    background-color: var(--brand-primary);
-    border-color: var(--brand-primary);
-    color: var(--text-inverse);
+    background-color: var(--action-primary);
+    border-color: var(--action-primary);
+    color: var(--action-primary-text);
     opacity: 1;
     cursor: progress;
   }
@@ -1390,6 +2452,50 @@ select option {
 }
 
 /* =============================================================================
+ * Tabs
+ * =============================================================================
+ * The one underline tab of a tab bar (the right sidebar's categories, the
+ * Settings, Arena and Leaderboard sections; the Portal and Admin sections,
+ * where each tab is a link): 32 px, 12 px label, a 2 px brand underline and
+ * heading text when selected (`aria-selected`, or `aria-current="page"` on a
+ * link), secondary text otherwise. A count rides after the label. A call site's
+ * padding utilities still apply (the sidebar's narrow tabs).
+ */
+@layer components {
+  .tab {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 0.25rem;
+    height: 2rem;
+    padding: 0 0.5rem;
+    border-bottom: 2px solid transparent;
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    line-height: 1rem;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      color 120ms,
+      border-color 120ms,
+      opacity 120ms;
+  }
+  .tab:hover {
+    color: var(--text-heading);
+  }
+  .tab[aria-selected='true'],
+  .tab[aria-current='page'] {
+    border-bottom-color: var(--brand-primary);
+    color: var(--text-heading);
+    font-weight: 500;
+  }
+  .tab:focus-visible {
+    outline: 2px solid var(--brand-primary);
+    outline-offset: -2px;
+  }
+}
+
+/* =============================================================================
  * Chips
  * =============================================================================
  * The one status chip (stages, change kinds, file statuses, `stuck`, `wide
@@ -1421,9 +2527,12 @@ select option {
     text-transform: uppercase;
     white-space: nowrap;
   }
+  /* Neutral: a fill without an edge, like every chip (the border rule): a
+     stronger tint of the secondary text, so it still reads as a chip on any
+     surface (a grey card in light included) without drawing a ring. */
   .chip-neutral {
-    background-color: var(--surface-hover);
-    color: var(--text-secondary);
+    --chip-fg: var(--text-secondary);
+    background-color: color-mix(in oklab, var(--text-secondary) 20%, transparent);
   }
   .chip-brand {
     --chip-tone: var(--brand-primary);
@@ -1514,13 +2623,10 @@ select option {
     }
   }
 
-  /* The one modal backdrop (POP-20): black at 50 % in dark, slate-900 at
-     30 % in light (the Modal frame and the search palette). */
+  /* The one modal backdrop (POP-20; the Modal frame and the search
+     palette): the theme's --modal-backdrop. */
   .modal-backdrop {
-    background-color: rgb(0 0 0 / 0.6);
-  }
-  :root.light .modal-backdrop {
-    background-color: rgb(15 23 42 / 0.3);
+    background-color: var(--modal-backdrop);
   }
 
   /* The chrome of a surface that is dark in both themes (the lightbox bar):
@@ -1567,17 +2673,19 @@ select option {
     background-color: color-mix(in oklab, var(--text-primary) 9%, transparent);
     outline: none;
   }
-  /* The keyboard highlight differs from pointer hover: a leading brand bar. */
+  /* The keyboard highlight differs from pointer hover: a 1 px brand outline
+     round the filled row (no left-edge bar: Design-System.md, "No left-edge
+     accent bars"). */
   .popup-item[data-highlighted],
   .popup-item:focus-visible {
-    box-shadow: inset 2px 0 0 var(--brand-primary);
+    box-shadow: inset 0 0 0 1px var(--brand-primary);
   }
   .popup-item:is(:disabled, [aria-disabled='true']) {
     color: var(--text-muted);
     cursor: not-allowed;
   }
   /* A row of an item and its trailing links (the workspace switcher's
-     counters): the item's fill and keyboard bar span the whole row. */
+     counters): the item's fill and keyboard outline span the whole row. */
   .popup-row {
     display: flex;
     align-items: center;
@@ -1598,7 +2706,7 @@ select option {
     background-color: color-mix(in oklab, var(--text-primary) 9%, transparent);
   }
   .popup-row:has(> .popup-item:is([data-highlighted], :focus-visible)) {
-    box-shadow: inset 2px 0 0 var(--brand-primary);
+    box-shadow: inset 0 0 0 1px var(--brand-primary);
   }
   .popup-row > .popup-item {
     flex: 1;
@@ -1626,14 +2734,16 @@ select option {
     margin: 0.25rem;
     border-top: 1px solid var(--border-subtle);
   }
-  /* A key cap (WUI-HF-2: 11 px mono in a 16 px box with a visible edge). */
+  /* A key cap (WUI-HF-2: 11 px mono in a 16 px box): a fill, no edge. It is
+     a label, not a control, and sits inside bordered fields (the search's
+     Ctrl K) and in rows of six (the status bar), where frames only add lines. */
   .kbd {
     display: inline-flex;
     align-items: center;
     min-height: 1rem;
     padding: 0 0.25rem;
-    border: 1px solid var(--border-interactive);
     border-radius: 0.25rem;
+    background-color: color-mix(in oklab, var(--text-primary) 9%, transparent);
     font-family: var(--font-jetbrains-mono);
     font-size: 0.6875rem;
     font-weight: 500;
@@ -1643,18 +2753,23 @@ select option {
   }
 
   /* The one segmented control (Share mode, history kind/origin, the centre
-     view switch, Milestones | Sessions): a framed track; the selected segment
-     is a brand-tinted fill with heading text and a brand edge, readable in
-     both themes. Selection comes from aria-pressed/-selected/-checked (or
+     view switch, Milestones | Sessions, Send to, Arena think levels): one
+     control, one edge — a track that is a fill without a border (12 % of
+     the primary text over whatever it sits on: >= 1.2:1 against every
+     surface in every theme, so the group's extent reads), and a selected
+     segment that is a brand-tinted fill with heading text and the one
+     edge, a 1 px brand hairline (>= 3:1 against the track) plus a soft
+     shadow. The track has no edge, so no two edges run side by side
+     (Design-System.md "Borders"; theme-contrast.test.ts). Focus shows the
+     focus ring. Selection comes from aria-pressed/-selected/-checked (or
      data-selected on a segment that wraps two controls). */
   .segmented {
     display: inline-flex;
     align-items: stretch;
     gap: 2px;
     padding: 2px;
-    border: 1px solid var(--border-interactive);
     border-radius: 0.5rem;
-    background-color: var(--surface-inset);
+    background-color: color-mix(in srgb, var(--text-primary) 12%, transparent);
   }
   .segmented-item {
     display: inline-flex;
@@ -1692,13 +2807,20 @@ select option {
     ):hover {
     color: var(--text-heading);
     font-weight: 600;
-    background-color: color-mix(in oklab, var(--brand-primary) 18%, var(--surface-popup));
-    /* A brand-tinted edge, not the bare accent: that is the focus ring's. */
-    box-shadow: inset 0 0 0 1px
-      color-mix(in oklab, var(--brand-primary) 45%, var(--border-interactive));
+    background-color: color-mix(in oklab, var(--brand-primary) 24%, var(--surface-popup));
+    /* Its one edge (the brand hairline) and a soft lift. */
+    box-shadow:
+      inset 0 0 0 1px var(--brand-primary),
+      0 1px 2px rgb(0 0 0 / 0.25);
   }
+  .segmented-item:focus-visible {
+    outline: 2px solid var(--border-active);
+    outline-offset: 1px;
+  }
+  /* A segment that cannot be chosen now (Share the code / branch with no
+     branch): the muted label, still readable (>= 4.5:1), not faded. */
   .segmented-item:is(:disabled, [aria-disabled='true']) {
-    opacity: 0.45;
+    color: var(--text-muted);
     cursor: not-allowed;
   }
 }
@@ -1716,7 +2838,7 @@ select option {
 @layer components {
   .prose-card-grid {
     display: grid;
-    gap: 0.5rem;
+    gap: var(--spacing-gutter-grid);
     font-size: 0.75rem;
     /* auto-fit, not auto-fill: a tab with fewer cards than columns stretches
        them instead of leaving empty columns at the right (the operator,
@@ -1737,72 +2859,65 @@ select option {
  * Window-controls safe area (WUI-SH-9; specs/Design-System/WebUI/top-bar.md
  * TOP-57..TOP-59)
  * =============================================================================
- * In the Electron app on macOS the window has no title bar (`hiddenInset`):
- * the OS window controls (the traffic lights) are drawn over the WebUI's
- * top-left corner and the WebUI provides the window's drag area. Client start
- * marks the document `<html data-window-controls="macos-inset">`
- * (src/lib/window-controls.ts); Storybook sets the same attribute from its
- * `windowControls` toolbar global. Nothing here applies without it, so the
- * browser and the Windows/Linux app (native frame) are unaffected.
- *
- * The values are the CSS twin of `TRAFFIC_LIGHT_POSITION` in
- * electron-app/src/main/index.ts ({ x: 16, y: 25 }): three 12 px lights whose
- * centres are at x = 23, 43, 63 and y = 32, so the cluster ends at x ~= 70.
- *   --window-controls-inset-start  where a top bar's first control may start:
- *                                  the cluster's end and a 10 px gap.
- *   --window-controls-center-y     the lights' vertical centre, which is the
- *                                  centre of the top bar's control row (the
- *                                  shared top bar: a 10 px edge strip, then a
- *                                  44 px row, so 10 + 22 = 32).
- *   --window-titlebar-height       the height of the blank drag band a frame
- *                                  without a top bar draws (the shared top
- *                                  bar's height, so the lights sit as they do
- *                                  over a bar).
- * The window does not use `titleBarOverlay`, so the `titlebar-area-*` env()
- * variables are undefined and the values are fixed here rather than read from
- * env(): the lights' position is ours (trafficLightPosition), not the OS's.
+ * In the desktop app the WebUI draws the whole window and leaves room for the
+ * OS window controls, which the OS (macOS, Windows) or Electron (Linux) draws
+ * over it: the traffic lights at the top-left on macOS, minimize / maximize /
+ * close at the top-right on Windows and Linux. Client start reads where they
+ * are from the Window Controls Overlay (the same API on every OS) and marks
+ * the document `<html data-window-controls="start|end|both">` with the room
+ * they take as inline variables (src/lib/window-controls.ts); Storybook's
+ * `windowControls` global drives the same function with a simulated overlay.
+ * Nothing here applies without the mark, so the browser and the app with the
+ * native frame (or in full screen) are unaffected.
+ *   --window-controls-inset-start  the room at the left edge (macOS: the
+ *                                  lights with their 16 px margins, 86 px)
+ *   --window-controls-inset-end    the room at the right edge (Windows: three
+ *                                  ~46 px buttons; Linux: three 32 px buttons)
+ *   --window-controls-center-y     the controls' vertical centre (macOS 32 px,
+ *                                  the top bar row's axis; Windows/Linux 27 px,
+ *                                  the whole bar's centre)
+ *   --window-titlebar-height       the overlay's height: the blank drag band
+ *                                  a frame without a top bar draws
+ * The insets already hold the controls' own breathing room (the lights'
+ * margins, the buttons' padding), so a bar's padding next to them is
+ * `max(inset, own padding)`.
  *
  * A top bar carries `.window-titlebar`: it becomes the drag area, and every
- * interactive element in it stays clickable (`no-drag`). The bar itself
- * reserves the inset with the `window-inset:` variant on its first row, e.g.
- * `window-inset:pl-[var(--window-controls-inset-start)]`.
+ * interactive element in it stays clickable (`no-drag`). The bar reserves the
+ * insets with the `window-inset:` variant, e.g.
+ * `window-inset:pl-[max(var(--window-controls-inset-start),0.75rem)]`. The
+ * mark can sit on an element other than the root (a story with several bars),
+ * so every rule here is a descendant rule of `[data-window-controls]`.
  */
-@custom-variant window-inset (&:where([data-window-controls='macos-inset'] *));
+@custom-variant window-inset (&:where([data-window-controls] *));
 
 :root {
   --window-controls-inset-start: 0px;
+  --window-controls-inset-end: 0px;
   --window-controls-center-y: 0px;
   --window-titlebar-height: 0px;
 }
 
-:root[data-window-controls='macos-inset'] {
-  --window-controls-inset-start: 80px;
-  --window-controls-center-y: 32px;
-  --window-titlebar-height: 54px;
-}
-
 @layer components {
-  /* The blank drag band of a frame that has no top bar (AppFrame): the lights
-     sit in it instead of over the page's first row. */
+  /* The blank drag band of a frame that has no top bar (AppFrame): the
+     window controls sit in it instead of over the page's first row. */
   .window-titlebar-band {
     display: none;
   }
-  :root[data-window-controls='macos-inset']
-    .app-frame:not(:has(.window-titlebar))
-    > .window-titlebar-band {
+  :where([data-window-controls]) .app-frame:not(:has(.window-titlebar)) > .window-titlebar-band {
     display: block;
     flex: none;
     height: var(--window-titlebar-height);
     -webkit-app-region: drag;
   }
 
-  :root[data-window-controls='macos-inset'] .window-titlebar {
+  :where([data-window-controls]) .window-titlebar {
     -webkit-app-region: drag;
   }
   /* Everything one can click, type in or hover for a popup stays a control,
      inside a top bar and wherever an overlay (a menu, a dialog, a popup)
      covers one. `.window-no-drag` marks the rest (the activity strip). */
-  :root[data-window-controls='macos-inset']
+  :where([data-window-controls])
     .window-titlebar
     :is(
       a,
@@ -1827,7 +2942,7 @@ select option {
       [role='slider'],
       [role='tooltip']
     ),
-  :root[data-window-controls='macos-inset'] :is(.window-no-drag, .popup-surface, [role='dialog']) {
+  :where([data-window-controls]) :is(.window-no-drag, .popup-surface, [role='dialog']) {
     -webkit-app-region: no-drag;
   }
 }

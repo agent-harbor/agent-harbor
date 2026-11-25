@@ -1,7 +1,7 @@
 ---
 title: Agent Question Automation & Test Design
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-11-24
 ---
 
 # Agent Question Automation & Test Design
@@ -284,6 +284,30 @@ rule before it delivers, so it records such an evaluation as deferred. This is t
 rule [Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing)
 states for the deadline evaluation, applied to every Manager delivery.
 
+The answer reaches the held question by the route that parked it:
+
+- **A feedback request** (an SDK or ACP question, parked under the feedback
+  request's id) is answered through the feedback table, which releases the held
+  RPC.
+- **A native TUI question** (parked by the session recorder's question pipe,
+  under the agent's own id for it) is answered through that recorder. The server
+  sends it `DeliverManagerQuestionAnswer`. The pipe drives the answer into the
+  agent's question exactly as it drives a human's `DeliverQuestionAnswer`:
+  recognize, drive, confirm. It then resumes the session as `Manager`. A human
+  answer marks the session attended; the Manager's does not. The recorder takes
+  either frame on its control connection or on its session socket. Nothing is
+  typed into the terminal, where it would be taken as the reply.
+  When the question is a native tool-approval dialog (a permission gate,
+  § Answering a permission gate), the answer is first mapped onto the option it
+  chooses by that section's rules. The pipe drives that option's label. An
+  answer that chooses none is refused, and the dialog stays open for the
+  operator.
+
+A person's answer to a held question takes the same route as the Manager's, with the person as
+the deliverer: a feedback request through the feedback table, a native TUI question through the
+session's recorder as `DeliverQuestionAnswer`
+([AQA-AREQ1](#aqa-areq1) – [AQA-AREQ3](#aqa-areq3), ☐ proposed).
+
 <a id="answering-a-permission-gate"></a>
 
 ### Answering a permission gate
@@ -302,10 +326,20 @@ ACP `session/request_permission`, and any other wait the server cannot tell apar
   it needs `permissions`.
 - A native agent's tool-approval dialog that the recorder's screen recognizers turn into an
   `agentQuestion` (OpenCode's "Allow once / Allow always / Reject", Cursor's "Run (once)", and the
-  like) is a gate too, and its options must carry their permission kinds as an ACP gate's do. ☐
-  Not built: the recognizers do not mark them yet. Until they do, the Manager does not deliver to
-  native-TUI questions at all (their request ids are not feedback requests), so no such dialog is
-  answered under `questions`; marking them is a precondition of that delivery.
+  like) is a gate too, and its options carry their permission kinds as an ACP gate's do. ✓ Built
+  (2026-11-24). Each recognition says whether it read a gate (`RecognizedQuestion::gate`). The
+  approval-dialog recognizers of Amp, Copilot, Cursor, OpenCode, Goose and the Antigravity CLI
+  read only gates. So does Claude Code's tool-permission dialog recognizer ("Do you want to
+  …?" over `1. Yes` … `N. No, …`). It runs before the `AskUserQuestion` one, which would
+  otherwise read the dialog as a question. A gate's options are marked from their labels:
+  - `Reject`, `Skip` and `No` refuse;
+  - `Always`, `All`, "don't ask again", or an allowlist or auto-run grant allows from now on;
+  - `Allow`, `Run` and `Yes` allow once.
+
+  A bare yes/no dialog gets the options `Yes` (allow once) and `No` (reject once)
+  (`ah_agents::native_tui_question::recognized_to_contract`). Marking them is what lets the
+  Manager deliver to native-TUI questions without answering a dialog under `questions` alone
+  (§ Delivering to a held question).
 
 **How an answer releases it.** The Manager's answer to a gate is text, and a gate takes an
 option. The release maps one onto the other, and never approves what it cannot read as an
@@ -534,6 +568,159 @@ This is the human half of the same mechanism the Manager uses when a category **
 `--auto-answer`: the answer transport (`Session::deliver`) and the originating request's
 lifecycle (reaching `Answered`) are identical; only the **answerer** (human vs. Manager)
 differs.
+
+<a id="aqa-areq1"></a>
+
+### AQA-AREQ1: A person's answer to a native TUI question is delivered to the session's recorder
+
+☐ Proposed (2026-11-24). Operator requirement (2026-11-24), verbatim: "You should build the
+gaps that were identified."
+
+The gap: the inline card's answer never reaches a native third-party TUI agent. Observed
+(2026-11-24, from the code): the WebUI's `ApiClient.answerQuestion`
+(`js-libs/rest-client/src/client.ts`) posts `{ "response": <answer> }` to
+`POST /api/v1/sessions/{id}/feedback/{requestId}/respond`, a route `ah-rest-server` does not
+register (`server.rs` has only the task-scoped `/tasks/:id/feedback/:fid/respond`, and no
+`/sessions/:id/feedback/*` route at all, so the card's answer is a `404` for every session, ACP
+ones included). The recorder side exists: `TaskManagerMessage::DeliverQuestionAnswer`
+(`crates/ah-core/src/task_manager_wire.rs`) reaches `RecorderQuestionPipe::deliver_answer`
+(`crates/ah-tui/src/native_tui_question_pipe.rs`), which drives the answer and resumes the
+session as `Human`; only tests send it
+(`tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs`). The question the pipe
+parks is held under the recorder's own id `<session>:native-question:<n>` (the
+`SessionAwaitingInput` / `AgentQuestion` `request`), which is not a feedback id: the feedback
+handlers parse ids as `i64` (`handlers/feedback.rs` `parse_feedback_id`) and refuse it. The
+Manager's path to the same question is the separate frame `DeliverManagerQuestionAnswer`
+(§ Delivering to a held question; [issue](../issues/2026-11-24-the-managers-answer-to-a-native-tui-sessions-held-question-is-refused-as-a-bad-feedback-id.org)).
+
+Stated as an outcome: a person who answers a held native TUI question from the WebUI card or
+the inbox has that answer driven into the agent's question, or is told why it was not.
+
+- **The route.** `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` exists
+  ([REST-Service/API.md § Answer a held question](REST-Service/API.md#answer-a-held-question)).
+  Its body is the card's: `{ "response": AgentQuestionAnswer }` with exactly one of
+  `{ "text" }`, `{ "optionIds": [...] }`, `{ "confirm" }`.
+- **Routing on the hold.** The server reads the session's open question: the latest
+  `agent_question` whose `request` is `{requestId}` and that no `session_resumed` (or answer)
+  has closed since.
+  - A `{requestId}` that is a feedback id (an SDK/ACP question parked under a feedback
+    request) is answered exactly as the task-scoped respond route answers it, on the session's
+    task.
+  - Any other `{requestId}` (a recorder-parked native question) is delivered to the session's
+    recorder as `DeliverQuestionAnswer(answer)`, through a new
+    `TaskController::deliver_question_answer` beside 9e9d7b0ff1's
+    `deliver_manager_question_answer`, over the recorder's control connection or its session
+    socket, whichever the executor reaches. The answer bytes are the text the pipe matches
+    against the dialog's options: `text` as given; each of `optionIds` mapped to its option's
+    `label` from the `agent_question` (several labels newline-separated, in the order given); for
+    a permission gate, `confirm` and the chosen option mapped by
+    § Answering a permission gate (`gate_option_for`). An answer naming an id the question did
+    not offer is refused before anything is sent.
+- **What the recorder does** is unchanged: the pipe drives the keystrokes, confirms them on the
+  re-read screen, emits `SessionResumed { deliverer: Human }`, and marks the session attended
+  ([Halt-Discovery.md HD-AREQ2](Halt-Discovery.md#hd-areq2-a-session-that-stops-making-llm-requests-is-noticed-whatever-the-cause)).
+  Nothing is typed into the terminal by the server.
+- **Acknowledgement.** The route answers once the recorder has reported: success when the
+  session's events show `SessionResumed { Human }` after the frame was sent; refusal when the
+  recorder reports it. Today `deliver_answer` returns `false` and says nothing, so the recorder
+  reports a refusal as a new session event `question_answer_refused { request, reason, message,
+deliverer }` (appended last to `SessionEvent`, so it is also in the session's history), sent
+  when nothing is parked, when injecting the answer fails (the option is no longer visible), and
+  when the answer is not confirmed before the pipe's confirm deadline (`CONFIRM_TIMEOUT`, 3 s;
+  the question is re-parked). The server waits at most 15 s for either; then it answers
+  `recorder_timeout` and the question stays open.
+
+Built (2026-11-24, branch `ux-gaps`): the route, the routing on the hold, the answer-to-label
+mapping and the `DeliverQuestionAnswer` frame
+(`crates/ah-rest-server/src/handlers/session_question_answer.rs`,
+`TaskController::deliver_question_answer`, `TaskExecutor::deliver_question_answer`). The
+executor sends the frame as it sends the Manager's `DeliverManagerQuestionAnswer`: on the
+recorder's control connection, else its session socket. ☐ Not built: the acknowledgement on `SessionResumed` and the
+`question_answer_refused` event; the route answers `accepted: true` once the recorder's socket
+took the frame, and `no_recorder` when it could not be reached.
+
+Observed by: `native_question_takes_the_persons_answer_over_rest` in
+`crates/ah-rest-server/tests` (a session parked by an `agent_question` whose request is
+`<session>:native-question:1`; the route sends `DeliverQuestionAnswer` with the chosen option's
+label to the test controller, which replies with `SessionResumed { Human }`; the response is
+`accepted: true`), and a native-TUI e2e in `tests/e2e-tests/acp-client-runs-scenario` (a real
+Claude Code leaf's `AskUserQuestion`, answered through the route, continues with the chosen
+option, and the session is attended).
+
+<a id="aqa-areq2"></a>
+
+### AQA-AREQ2: The answer route says whether the answer was taken, with a reason code
+
+☐ Proposed (2026-11-24). Operator requirement (2026-11-24), verbatim: "You should build the
+gaps that were identified."
+
+Stated as an outcome: one contract for every answer that reaches an existing session and
+question. A refusal to deliver is a `200 OK` whose body says `accepted: false`; it is never
+reported as a success, and never only as a transport error the client must interpret.
+
+- **Accepted:** `200 { "accepted": true, "request": "<requestId>", "deliverer": "human",
+"status": "answered" | "pending", ... }`. `answered` when the recorder reported the resume (or
+  the feedback path committed `answered`); `pending` when a feedback-path answer was durably
+  queued (the task-scoped route's `pending`, with its `delivery_operation_id` and
+  `delivery_operation_state`).
+- **Refused:** `200 { "accepted": false, "reason": "<code>", "message": "<one sentence for a
+person>", "request": "<requestId>" }`. Reason codes:
+
+  | `reason`                | When                                                                                                                                                  |
+  | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `question_not_held`     | `{requestId}` is not the session's open question: already answered (by the Manager, from the terminal, or before), withdrawn, unknown.                |
+  | `session_closed`        | The session has ended (completed, failed, cancelled) and its question can no longer be answered.                                                      |
+  | `no_recorder`           | A native question, but the session has no live recorder connection, or its recorder runs no question pipe.                                            |
+  | `answer_not_recognized` | The answer chooses none of the question's options (an unknown option id, a gate answer that maps to no option), or the option is no longer on screen. |
+  | `answer_not_confirmed`  | The keystrokes were driven but the screen did not show the answer before the confirm deadline; the question is open again.                            |
+  | `recorder_timeout`      | The recorder reported neither a resume nor a refusal within 15 s.                                                                                     |
+  | `session_unreachable`   | A feedback-path answer that the task-scoped route reports as a transport failure (no reachable transport, refused frame, `uncertain`).                |
+
+  The feedback path maps the task-scoped route's refusals onto these: its `409 Conflict` is
+  `question_not_held`, its `400` for an answer it rejects is `answer_not_recognized`, its
+  transport failures are `session_unreachable`. An exact replay of an answer already accepted is
+  `accepted: true` with the committed state, delivering nothing twice.
+
+- **Still non-2xx** (problem responses): `400` for a malformed body, `401`/`403`, `404` for an
+  unknown session.
+- **Field names** are exactly `accepted`, `reason`, `message` (and `request`, `deliverer`,
+  `status`). `reason` is a stable machine code from the table; `message` is for display and may
+  change.
+
+Observed by: `answer_route_reports_each_refusal_reason` in `crates/ah-rest-server/tests` (one
+case per row: the response is `200` with `accepted: false` and that `reason`, a non-empty
+`message`, and the question still open where the row says so), plus `answer_route_replay_is_not_a_conflict`.
+
+<a id="aqa-areq3"></a>
+
+### AQA-AREQ3: The WebUI shows a refused answer as a failure, with the server's message
+
+☐ Proposed (2026-11-24). Operator requirement (2026-11-24), verbatim: "You should build the
+gaps that were identified."
+
+Stated as an outcome: a person whose answer was not taken sees that it was not, and why, on
+the card they answered, and can answer again.
+
+- The rest-client treats a body with `accepted === false` as a failure: `answerQuestion` (and
+  the task-scoped `respondToFeedback`) throw `AnswerNotAcceptedError`
+  (`js-libs/rest-client/src/errors.ts` `assertDeliveryAccepted`) carrying `reason` (falling back
+  to `stopReason`) and `message` (falling back to `detail`, then to a sentence naming the reason).
+- The card keeps the question open, keeps what the person entered, and shows the error's
+  `message` beside **Submit**; it never shows the question as answered. The same holds for a
+  feedback request's row in the question strip of the task page and of a Manager conversation
+  (FB-6: "Not sent: <message>" with **Retry**). ☐ Not built: a `question_not_held` or
+  `session_closed` refusal should also close the card's input, since answering again cannot
+  help; today the card stays answerable for every reason.
+- A `200` without `accepted`, or with `accepted: true`, is a success, as before.
+
+Built in the WebUI (2026-11-24, branch `ux-gaps`); the server half is AQA-AREQ1 and AQA-AREQ2.
+Observed by: `js-libs/rest-client/tests/answer-not-accepted.test.ts` (a `200 { accepted: false,
+reason: "no_recorder", message: "…" }` rejects with that reason and message; one with only
+`stopReason` rejects with it; `accepted: true` resolves),
+`webui/app/src/test/__tests__/agent-question-not-accepted.test.tsx` (the card over the real
+rest-client shows the server's message and stays answerable), and
+`webui/app/src/pages/home/__tests__/home-gaps.test.tsx` (the strip row shows the reason and
+keeps the question).
 
 ## Question Taxonomy (grounded in the agents' real tools)
 

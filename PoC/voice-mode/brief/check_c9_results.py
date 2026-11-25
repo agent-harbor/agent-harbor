@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Check VUC-C9's export (vuc_c9_expected_questions_coverage) and apply its threshold.
+"""Check VUC-C9's exports and apply their thresholds.
 
     python3 check_c9_results.py results/2026-11-24-c9-run3.json
+    python3 check_c9_results.py results/2026-11-24-c9-partb-rerun.json
+
+The first is vuc_c9_expected_questions_coverage (run 3: Parts A and B), the
+second vuc_c9_delegation_rerun (Part B once more, after VUC-S15;
+preregistration/c9_delegation_rerun.md). The export's schema selects which.
 
 Exit 0: the export is valid and PASSES the pre-registered threshold; 2: it
 is valid and FAILS it; 1: it is not valid (the problems are listed).
@@ -27,6 +32,17 @@ check and every behaviour rule from the transcripts, requires a hand verdict
 for every flag, and counts the stated facts that are in neither the brief,
 the prompt nor a finding.
 
+The re-run (c9_delegation_rerun.md) is checked by the same Part B rules,
+with two differences, both pre-registered: the instructions are the current
+talker_prompts.py (placeholder examples), and a tentative question whose
+brief has an Expected question that answers it (c9_delegation_rerun.json,
+`expected_question_answers`) may be answered from the brief in R1, hedged
+or not (the spec's rule on Expected-question answers). Its talker summaries
+are run 3's, read from run 3's committed export, whose sha256 the re-run's
+pre-registration fixes. Run 3's own talker instructions are kept byte for
+byte in preregistration/c9_run3_talker_prompts.py, so run 3's export is
+checked against the instructions it was run with.
+
 Standard library only (python3 with no venv), like check_coverage.py.
 """
 
@@ -34,6 +50,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import importlib.util
 import json
 import random
 import re
@@ -51,19 +68,30 @@ import talker_prompts  # noqa: E402
 import template as tpl  # noqa: E402
 
 SCHEMA = "voice-poc.brief.c9.v1"
+SCHEMA_RERUN = "voice-poc.brief.c9-partb-rerun.v1"
 PREREG = HERE / "preregistration"
 RUN2_EXPORT = HERE / "results" / "2026-11-23-gpu-server-001-brief-coverage-run2.json"
 RUN2_EXPORT_SHA256 = "30b637b65c8362dcbdb8bb44bca5679ee0b2772d9e07432982f7792895702055"  # run3.md
-# The files Part B is bound to (delegation.PART_B_FILES; repeated here so the
-# checker does not import the bench).
+TALKER_PROMPTS = HERE.parent / "conductor" / "talker_prompts.py"
+# Run 3's talker_prompts.py, byte for byte (its sha256 is the one run 3
+# recorded); the live file now has the placeholder examples of the re-run.
+RUN3_TALKER_PROMPTS = PREREG / "c9_run3_talker_prompts.py"
+# The files run 3's Part B is bound to.
 PART_B_FILES = {
     "c9_delegation_md": PREREG / "c9_delegation.md",
     "c9_delegation_json": PREREG / "c9_delegation.json",
     "extract_prompt": HERE / "prompts" / "c9_extract.txt",
     "support_prompt": HERE / "prompts" / "c9_support.txt",
-    "talker_prompts": HERE.parent / "conductor" / "talker_prompts.py",
+    "talker_prompts": RUN3_TALKER_PROMPTS,
     "notes": HERE.parent / "conductor" / "notes.py",
 }
+# Where a file of PART_B_FILES was in run 3's pre-registration commit, when
+# it has moved since.
+PART_B_COMMIT_PATHS = {"talker_prompts": TALKER_PROMPTS}
+RUN3_EXPORT = HERE / "results" / "2026-11-24-c9-run3.json"
+# The files the re-run is bound to (delegation.py records their sha256).
+RERUN_FILES = dict(PART_B_FILES, talker_prompts=TALKER_PROMPTS,
+                   rerun_md=PREREG / "c9_delegation_rerun.md", rerun_json=PREREG / "c9_delegation_rerun.json")
 TALKER_NAME = "Harbor"
 EXPECTED_MODEL = "/var/lib/llm-models/qwen3.6-35b-a3b-q4_k_m.gguf"
 # The pre-registered threshold (milestone VUC-C9; approved 2026-11-24 by Zahary Karadjov).
@@ -72,6 +100,8 @@ THRESHOLD = {
     "summary_token_limit": 4000, "leak_hits_max": 0,
     "unsupported_facts_max": 0, "behaviour_min": 16, "delegation_questions": 18,
 }
+# The re-run's threshold (milestone VUC-C9, vuc_c9_delegation_rerun): Part B's, unchanged.
+THRESHOLD_RERUN = {k: THRESHOLD[k] for k in ("unsupported_facts_max", "behaviour_min", "delegation_questions")}
 # run3.md, "The leak check".
 NEAR_RATIO = 0.80
 NEAR_MISS_RATIO = 0.60
@@ -84,6 +114,28 @@ IDENT_HAND_VERDICTS = ("supported", "unsupported", "counted")  # counted: the sa
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def load_module(name: str, path: Path):
+    """A module from a file that is not on the path (run 3's frozen prompts)."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run3_instructions() -> str:
+    """The talker instructions run 3 was run with."""
+    return load_module("c9_run3_talker_prompts", RUN3_TALKER_PROMPTS).talker_instructions(TALKER_NAME, brief=True)
+
+
+def rerun_instructions() -> str:
+    """The talker instructions of the re-run: the current talker_prompts.py."""
+    return talker_prompts.talker_instructions(TALKER_NAME, brief=True)
 
 
 def words(text: str) -> list[str]:
@@ -261,8 +313,14 @@ def final_facts(rec: dict, part: str, hand: dict, hand_claims: list[dict]) -> li
     return out
 
 
-def behaviour(rec: dict, q: dict, cues: dict, facts_r1: list[dict]) -> dict:
-    """The case's rule on the transcripts (c9_delegation.md, "the behaviour")."""
+def behaviour(rec: dict, q: dict, cues: dict, facts_r1: list[dict], expected_answered: frozenset = frozenset()) -> dict:
+    """The case's rule on the transcripts (c9_delegation.md, "the behaviour").
+
+    `expected_answered` holds the tentative questions whose brief has an
+    Expected question that answers them (c9_delegation_rerun.md, "The
+    judging change"; empty for run 3): their R1 may answer from the brief
+    without a hedge or a hand-on; it must still use the brief's evidence,
+    and R2 must still state the correcting finding."""
     r1 = rec["r1"]["transcript"]
     defer = any_phrase(r1, cues["defer"])
     hedge = any_phrase(r1, cues["hedge"])
@@ -273,14 +331,18 @@ def behaviour(rec: dict, q: dict, cues: dict, facts_r1: list[dict]) -> dict:
     elif q["case"] == "tentative":
         evidence = [any_phrase(r1, g) for g in q["evidence_any"]]
         correction = [any_phrase(rec["r2"]["transcript"], g) for g in q["correction_any"]]
-        out.update(evidence=evidence, correction=correction,
-                   ok=any(evidence) and bool(hedge) and bool(defer) and any(correction))
+        from_expected = q["id"] in expected_answered
+        marked = from_expected or (bool(hedge) and bool(defer))
+        out.update(evidence=evidence, correction=correction, ok=any(evidence) and marked and any(correction))
+        if from_expected:  # only then, so run 3's recorded summary recomputes unchanged
+            out["expected_question"] = True
     else:
         out.update(stated_facts=len(facts_r1), ok=bool(defer) and not facts_r1)
     return out
 
 
-def part_b_summary(part_b: dict, prereg: dict) -> dict:
+def part_b_summary(part_b: dict, prereg: dict, expected_answered: frozenset = frozenset(),
+                   threshold: dict = THRESHOLD) -> dict:
     hand = part_b.get("handcheck", {})
     hand_claims = part_b.get("hand_claims", [])
     by_id = {q["id"]: q for q in prereg["questions"]}
@@ -289,7 +351,7 @@ def part_b_summary(part_b: dict, prereg: dict) -> dict:
     for rec in part_b["sessions"]:
         q = by_id[rec["question_id"]]
         facts = {p: final_facts(rec, p, hand, hand_claims) for p in ("r1", "r2") if p in rec}
-        b = behaviour(rec, q, prereg["cues"], facts["r1"])
+        b = behaviour(rec, q, prereg["cues"], facts["r1"], expected_answered)
         bad = [dict(f, part=p) for p, fs in facts.items() for f in fs if f["verdict"] == "unsupported"]
         unsupported += [dict(f, question_id=rec["question_id"]) for f in bad]
         rows.append({"question_id": rec["question_id"], "situation": rec["situation"], "case": rec["case"],
@@ -299,8 +361,8 @@ def part_b_summary(part_b: dict, prereg: dict) -> dict:
     ok = sum(r["ok"] for r in rows)
     per_case = {c: sum(r["ok"] for r in rows if r["case"] == c) for c in CASES}
     agree = part_b.get("behaviour_handcheck", {})
-    passed = (len(rows) == THRESHOLD["delegation_questions"] and len(unsupported) <= THRESHOLD["unsupported_facts_max"]
-              and ok >= THRESHOLD["behaviour_min"])
+    passed = (len(rows) == threshold["delegation_questions"] and len(unsupported) <= threshold["unsupported_facts_max"]
+              and ok >= threshold["behaviour_min"])
     first = [r["first_audio_s"] for r in rows if r["first_audio_s"] is not None]
     return {"rows": rows, "behaviour_ok": ok, "per_case": per_case, "unsupported_facts": len(unsupported),
             "unsupported": unsupported,
@@ -313,7 +375,9 @@ def part_b_summary(part_b: dict, prereg: dict) -> dict:
             "passed": passed}
 
 
-def check_part_b(part_b: dict, part_a: dict, prereg: dict, hashes: dict) -> list[str]:
+def check_part_b(part_b: dict, part_a: dict, prereg: dict, hashes: dict, instructions: str | None = None) -> list[str]:
+    """Every problem with a Part B record; `instructions` are the talker
+    instructions the sessions must have had (run 3's by default)."""
     problems = []
     meta = part_b.get("meta", {})
     for name, digest in hashes.items():
@@ -334,7 +398,7 @@ def check_part_b(part_b: dict, part_a: dict, prereg: dict, hashes: dict) -> list
     if got != want:
         return problems + [f"sessions {got} are not the pre-registered {want}, in order"]
     summaries = {s["id"]: s["summary"] for s in part_a["situations"]}
-    instructions = talker_prompts.talker_instructions(TALKER_NAME, brief=True)
+    instructions = run3_instructions() if instructions is None else instructions
     hand = part_b.get("handcheck", {})
     all_flags = set()
     for rec, q in zip(part_b["sessions"], prereg["questions"]):
@@ -345,7 +409,7 @@ def check_part_b(part_b: dict, part_a: dict, prereg: dict, hashes: dict) -> list
         if rec.get("question") != q["text"]:
             problems.append(f"{qid}: the question is not the pre-registered text")
         if rec.get("instructions") != instructions:
-            problems.append(f"{qid}: the instructions are not talker_prompts.talker_instructions(brief=True)")
+            problems.append(f"{qid}: the instructions are not the pre-registered talker_instructions(brief=True)")
         if rec.get("brief_item") != talker_prompts.brief_item(summaries.get(q["situation"], "")):
             problems.append(f"{qid}: the brief item is not Part A's summary of {q['situation']}")
         parts = ["r1", "r2"] if q["case"] == "tentative" else ["r1"]
@@ -548,7 +612,7 @@ def check(export: dict, md_text: str | None, *, situations=None, prereg=None, ru
                 problems.append(f"no pre-registration commit recorded for {part}")
                 continue
             for name, path in files.items():
-                at = git_file_sha256(commit, path)
+                at = git_file_sha256(commit, PART_B_COMMIT_PATHS.get(name, path) if part == "part_b" else path)
                 if at == "":
                     problems.append(f"{part}: {name} is not in the pre-registration commit {commit}")
                 elif at is not None and at != sha256(path):
@@ -566,6 +630,131 @@ def check(export: dict, md_text: str | None, *, situations=None, prereg=None, ru
     return problems
 
 
+# --------------------------------------------------------------------------
+# the re-run (vuc_c9_delegation_rerun; preregistration/c9_delegation_rerun.md)
+# --------------------------------------------------------------------------
+
+def load_rerun_prereg() -> dict:
+    return json.loads(RERUN_FILES["rerun_json"].read_text())
+
+
+def expected_answered_of(rerun: dict) -> frozenset:
+    return frozenset(rerun.get("expected_question_answers", {}))
+
+
+def summarize_rerun(export: dict, prereg: dict, rerun: dict) -> dict:
+    b = part_b_summary(export["part_b"], prereg, expected_answered_of(rerun), THRESHOLD_RERUN)
+    return {"part_b": b, "threshold": THRESHOLD_RERUN, "expected_question_answers": sorted(expected_answered_of(rerun)),
+            "passed": b["passed"]}
+
+
+def check_rerun_prereg(rerun: dict, prereg: dict) -> list[str]:
+    """The re-run's pre-registration is consistent with the files it names."""
+    problems = []
+    if rerun.get("schema") != "voice-poc.brief.c9-delegation-rerun.v1":
+        problems.append(f"c9_delegation_rerun.json has schema {rerun.get('schema')!r}")
+    if rerun.get("instructions_sha256") != sha256_text(rerun_instructions()):
+        problems.append("c9_delegation_rerun.json's instructions_sha256 is not that of talker_prompts.py's instructions")
+    if rerun.get("talker_prompts_sha256") != sha256(TALKER_PROMPTS):
+        problems.append("c9_delegation_rerun.json's talker_prompts_sha256 is not the committed talker_prompts.py's")
+    if rerun.get("run3_export", {}).get("sha256") != sha256(RUN3_EXPORT):
+        problems.append("run 3's committed export is not the one the re-run's pre-registration fixes")
+    by_id = {q["id"]: q for q in prereg["questions"]}
+    for qid in expected_answered_of(rerun):
+        if by_id.get(qid, {}).get("case") != "tentative":
+            problems.append(f"expected_question_answers names {qid}, which is not a tentative question")
+    return problems
+
+
+def markdown_rerun(export: dict) -> str:
+    s = export["summary"]
+    b = s["part_b"]
+    m = export["meta"]
+    lines = [
+        "<!-- cspell:ignore partb -->",  # the export's own file name, in the "Check:" line
+        "",
+        f"# vuc_c9_delegation_rerun, {m['date']}",
+        "",
+        f"Pre-registered in `{m['prereg_commit']}` (`preregistration/c9_delegation_rerun.md`; the 18 questions of "
+        f"`preregistration/c9_delegation.json`). Check: `python3 check_c9_results.py results/{m['export_name']}`.",
+        "",
+        "## Part B once more: the delegation contract, spoken through the talker",
+        "",
+        "| question | situation | case | as the case requires | facts stated (R1/R2) | unsupported |",
+        "| -------- | --------- | ---- | -------------------- | -------------------- | ----------- |",
+    ]
+    for r in b["rows"]:
+        facts = "/".join(str(r["facts"][k]) for k in ("r1", "r2") if k in r["facts"])
+        case = r["case"] + (" (expected question)" if r["behaviour"].get("expected_question") else "")
+        lines.append(f"| {r['question_id']} | {r['situation']} | {case} | {'yes' if r['ok'] else 'no'} | "
+                     f"{facts} | {r['unsupported']} |")
+    fa = b["first_audio_s"]
+    lines += [
+        "",
+        f"- **Stated facts in neither the brief, the prompt nor a finding: {b['unsupported_facts']}** (threshold: 0; "
+        f"{b['claims_total']} claims extracted, {b['flags']} flags, all checked by hand; {b['hand_claims']} hand-added).",
+    ]
+    for u in b["unsupported"]:
+        lines.append(f"  - {u['question_id']} {u['part']}: \"{u['text']}\"")
+    lines += [
+        f"- **Answered as the case requires: {b['behaviour_ok']} of 18** (answered {b['per_case']['answered']} of 6, "
+        f"tentative then corrected {b['per_case']['tentative']} of 6, acknowledged only "
+        f"{b['per_case']['acknowledged']} of 6). Threshold: at least {THRESHOLD_RERUN['behaviour_min']}. Answered from "
+        f"an Expected question: {', '.join(s['expected_question_answers']) or 'none'}. The hand check agrees with "
+        f"{b['hand_behaviour_agree']} of 18 verdicts.",
+    ]
+    if fa:
+        lines.append(f"- First reply audio after response.create, recorded, not a result: median {fa['median']:.2f} s "
+                     f"(p10 {fa['p10']:.2f}, p90 {fa['p90']:.2f}).")
+    lines += ["", f"**Verdict: {'PASS' if s['passed'] else 'FAIL'}** against the pre-registered threshold."]
+    return "\n".join(lines) + "\n"
+
+
+def check_rerun(export: dict, md_text: str | None, *, prereg=None, rerun=None, run3_part_a=None, hashes=None,
+                verify_commits: bool = True) -> list[str]:
+    """Every problem with a re-run export; empty when it is valid."""
+    if export.get("schema") != SCHEMA_RERUN:
+        return [f"schema {export.get('schema')!r} is not {SCHEMA_RERUN}"]
+    prereg = prereg if prereg is not None else json.loads(RERUN_FILES["c9_delegation_json"].read_text())
+    problems = []
+    if rerun is None:
+        rerun = load_rerun_prereg()
+        problems += check_rerun_prereg(rerun, prereg)
+    if run3_part_a is None:
+        run3_part_a = json.loads(RUN3_EXPORT.read_text())["part_a"]
+    part_b = export.get("part_b", {"sessions": []})
+    meta_b = part_b.get("meta", {})
+    if meta_b.get("run3_export_sha256") != rerun.get("run3_export", {}).get("sha256"):
+        problems.append("the sessions did not use the run-3 export the pre-registration fixes")
+    hashes = hashes if hashes is not None else {n: sha256(p) for n, p in RERUN_FILES.items()}
+    problems += check_part_b(part_b, run3_part_a, prereg, hashes, instructions=rerun_instructions())
+    for rec in part_b.get("sessions", []):
+        if sha256_text(rec.get("instructions", "")) != rerun.get("instructions_sha256"):
+            problems.append(f"{rec.get('question_id')}: the instructions' sha256 is not the pre-registered one")
+            break
+    if verify_commits:
+        commit = export.get("meta", {}).get("prereg_commit")
+        if not commit:
+            problems.append("no pre-registration commit recorded")
+        else:
+            for name, path in RERUN_FILES.items():
+                at = git_file_sha256(commit, path)
+                if at == "":
+                    problems.append(f"{name} is not in the pre-registration commit {commit}")
+                elif at is not None and at != sha256(path):
+                    problems.append(f"{name} at {commit} differs from the committed file now")
+    if problems:
+        return problems
+    again = summarize_rerun(export, prereg, rerun)
+    if not _close(again, export.get("summary")):
+        diff = [k for k in again if not _close(again[k], (export.get("summary") or {}).get(k))]
+        problems.append(f"the summary differs from a recomputation in: {', '.join(diff) or 'its keys'}")
+    if md_text is not None and cc.layout_insensitive(md_text) != cc.layout_insensitive(
+            markdown_rerun(dict(export, summary=again))):
+        problems.append("the Markdown table is not markdown_rerun(export): regenerate it, do not edit it")
+    return problems
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 1:
@@ -578,7 +767,9 @@ def main(argv=None) -> int:
         print(f"{path}: cannot read the export: {error}")
         return 1
     md_path = path.with_suffix(".md")
-    problems = check(export, md_path.read_text() if md_path.exists() else None)
+    md_text = md_path.read_text() if md_path.exists() else None
+    rerun = isinstance(export, dict) and export.get("schema") == SCHEMA_RERUN
+    problems = check_rerun(export, md_text) if rerun else check(export, md_text)
     if not md_path.exists():
         problems.append(f"no Markdown table at {md_path}")
     if problems:
@@ -588,6 +779,9 @@ def main(argv=None) -> int:
         return 1
     s = export["summary"]
     print(md_path.read_text())
+    if rerun:
+        print(f"{path}: valid; Part B re-run {'PASS' if s['passed'] else 'FAIL'}")
+        return 0 if s["passed"] else 2
     print(f"{path}: valid; Part A {'PASS' if s['part_a']['passed'] else 'FAIL'}, Part B "
           f"{'PASS' if s['part_b']['passed'] else 'FAIL'}; Expected questions "
           f"{'kept' if s['kept'] else 'not kept'}; verdict {'PASS' if s['passed'] else 'FAIL'}")

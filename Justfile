@@ -1158,6 +1158,13 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
 test-packer-session-image:
     ./tests/packer-session-image/run.sh
 
+# The AWS session image's agent CLI step (infra/packer/scripts/install-agents.sh)
+# run for real against local release archives: the pinned agent installs only
+# after its SHA-256 and version match (specs/Cloud-VM-Base-Images.md §3.0,
+# "Agent CLIs"). No network, no root.
+test-packer-install-agents:
+    python3 -I ./tests/packer-session-image/test_install_agents.py
+
 # NSP10: the AWS session base image's provisioning scripts on a real local
 # VM (Ubuntu 24.04 cloud image under QEMU/KVM), whose guest enrolls with a
 # local `ah server start` and runs a session (tests/nsp10-session-guest/).
@@ -2717,6 +2724,18 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
         AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=webui-term/playwright.config.ts "$@"
+
+# M12c (WPAR-AREQ3, WPAR-AREQ4) against a real hub: the WebUI's account switch
+# in a real browser, with the in-process hub, the real remote LLM proxy with two
+# enrolled accounts, the replay provider and the WebUI sidecar that the Rust
+# launcher starts (crates/ah-cli/tests/remote_llm_proxy_e2e.rs,
+# webui_account_switch_real_hub). The launcher runs the browser child
+# (webui/e2e-tests/tests/status-row-parity-account-switch.real-hub.spec.ts) and
+# asserts on the credentials the replay provider saw; it stops every process it
+# started. Builds the proxy and its probe agent first.
+webui-account-switch-real-hub:
+    cargo build --locked -p llm-api-proxy --bins
+    "{{ root-dir }}/scripts/run-test-suite.sh" cargo nextest run --locked --profile single -p ah-cli --test remote_llm_proxy_e2e webui_account_switch_real_hub --run-ignored only
 
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
@@ -5120,6 +5139,14 @@ check-tarball-ah-channel channel +tarballs:
 # each defect it exists for put into the directory (IS-M9).
 test-check-nfpm-packages:
     @python3 "{{root-dir}}/tests/check_nfpm_packages_test.py"
+
+# The packages scripts/verify-electron-linux.sh mounts into its containers are
+# readable by a container user that is not the file owner, and the guests of
+# it and verify-{deb,rpm,arch,alpine}-install.sh refuse a package they cannot
+# read instead of passing an unexpanded glob on (dry runs 45320467851 and
+# 45414257822).
+test-verify-electron-linux-staging:
+    @python3 -I "{{root-dir}}/tests/verify_electron_linux_staging_test.py"
 
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor

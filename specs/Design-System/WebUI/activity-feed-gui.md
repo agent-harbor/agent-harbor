@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed -->
 
 # The activity feed (GUI) — specification
 
@@ -38,34 +38,40 @@ operator's words and the dropped styles are Appendix A.
   identity → `operator`; sub-agent rows and their members → `subagent`;
   technical, hidden, orchestration, starting point → `system`; everything
   else → `agent`).
-- **FST-2** Author colour tokens, both themes, defined once
+- **FST-2** Author colour tokens, defined once for every theme
   (`--author-self`, `--author-agent`, `--author-subagent`,
-  `--author-system`, `--author-operator-0..7`), in OKLCH so lightness is
-  constant across hues:
-  - dark: marks/rails L 0.78 C 0.13; name text the same (≥ 4.5:1 on
-    `--surface-page` #05070d);
-  - light: marks/rails L 0.52 C 0.15 (≥ 4.5:1 on #ffffff as text, ≥ 3:1 as
-    a mark).
+  `--author-system`, `--author-operator-0..7`; `tokens.css`), in OKLCH: an
+  author colour takes its **lightness from the theme's text**, a fixed
+  point between `--text-muted` and `--text-primary`
+  (`oklch(from color-mix(in oklab, var(--text-primary) s%, var(--text-muted)) l C H)`),
+  and keeps its own hue and chroma, the chroma capped by the sRGB gamut at
+  that lightness. Because every theme holds its muted and primary text at
+  ≥ 4.5:1 on the page, section, card and hover surfaces (THM-6), every
+  author name is ≥ 4.6:1 there in every theme; nothing is keyed on the
+  `light` class. Neon Cyan: L 0.65..0.87; Figma Clean: L 0.32..0.53.
 - **FST-3** Hue plan (degrees, OKLCH), chosen so no author hue is a status
   hue (FEED-3: success ~145, running/active ~50, warning ~90, error ~25) and
   none is the brand cyan (~200, reserved for links, focus and running —
   FEED-81):
   - `self` 262 (blue);
-  - `agent` 250 at chroma 0.03 (a cool neutral: the agent writes most rows,
-    so its cue is the mark and the rail, not a hue);
-  - `subagent` 290 at low chroma (a greyed violet, dark L 0.74 C 0.05,
-    light L 0.48 C 0.05): it is always paired with its own model mark and
-    a dashed rail, which frees the violet band for operators (round 3);
+  - `agent` 251 at chroma 0.03 (a cool neutral: the agent writes most rows,
+    so its cue is the mark, not a hue);
+  - `subagent` 298 at chroma 0.026 (a greyed violet): it is always paired
+    with its own model mark and its indented strip under the neutral guide
+    (no coloured rail (Design-System.md, "Borders", rule 7)), which frees the violet band
+    for operators (round 3);
   - `system` neutral (chroma 0), shown only as quieter type (FEED-7);
-  - `operator-0..3` (round 3; dark L/C, light L/C): rose 350 (0.76/0.15,
-    0.54/0.18), orchid 312 (0.72/0.17, 0.48/0.19), lilac 295 (0.87/0.07,
-    0.40/0.15), steel blue 235 (0.70/0.11, 0.44/0.09); `operator-4..7` the
-    same hues at the other lightness, used only from a fifth operator on.
+  - `operator-0..3`: rose 350, orchid 317, lilac 296 (pale in dark themes,
+    deep in light ones), steel blue 235; `operator-4..7` the same hues at
+    another lightness, used only from a fifth operator on. The lightness
+    point `s` and chroma of each are in `tokens.css`.
     Every author hue is ≥ 35° from the status hues and brand cyan (olive
-    115 read as warning next to the question callout in round 3); text
-    contrast ≥ 7:1 dark, ≥ 5.6:1 light; the closest pair among `self`,
-    `subagent` and `operator-0..3` is ΔE OK 0.098 dark / 0.084 light (≥
-    0.08 required). Each operator is also paired with initials (FST-5).
+    115 read as warning next to the question callout in round 3); the
+    closest pair among `self`, `subagent` and `operator-0..3` is ΔE OK
+    0.095 in Neon Cyan and 0.121 in Figma Clean (≥ 0.08 required), 0.093..0.111
+    in Solar Dark, Solar Light and Daylight, 0.074..0.078 in Nocturne, Fjord
+    and Onyx (their text spans a shorter lightness range). Each operator is
+    also paired with initials (FST-5).
 - **FST-4** Other operators' colour index = a stable hash (FNV-1a 32-bit)
   of the operator's identity (account id; the display name only when no id
   exists) modulo 4 (round 3; was 8); a second operator in the same session that hashes to a
@@ -381,9 +387,10 @@ style proposals; the name is gone with the alternatives, Appendix A.)
 
 ### 3.7 The GUI style control (operator point 6)
 
-- **FST-B-25 `[GUI [E]]`.** In the view switch at the bottom of the
-  central column, the GUI choice is drawn as the word "GUI" with a nested,
-  slightly tinted box (frameless since FST-B-43: a slightly different
+- **FST-B-25 `[[E] GUI]`.** In the view switch at the bottom of the
+  central column, the GUI choice is drawn as a nested, slightly tinted box
+  in front of the word "GUI" (operator, 2026-11-24: "In the [GUI [C/E/etc]] button, let's move the [C/E/etc] part in front of the label") (it followed the word until
+  2026-11-24), the box (frameless since FST-B-43: a slightly different
   background, radius one step smaller than the choice's) holding the current GUI style's initial: **E** Executive,
   **C** Compact (cross-event coalescing), **D** Detailed, **F** Full.
   Clicking "GUI" switches views as today; clicking the nested box opens
@@ -397,7 +404,7 @@ style proposals; the name is gone with the alternatives, Appendix A.)
   with cross-type groups (FST-B-18); Detailed → one row per call; Full →
   Detailed plus technical rows inline. Production labels change with the
   Executive spec, not in this round.
-  _Check:_ the `gui-popup` capture shows `[GUI [E]]` and the popup; the
+  _Check:_ the `gui-popup` capture shows `[[E] GUI]` and the popup; the
   initial follows the chosen style and the feed changes accordingly.
 
 ### 3.8 The operator's second review of round 4 (2026-11-23)
@@ -575,7 +582,10 @@ FST-B-29:
   boxes are identical before and during hover; the chip's box intersects
   no button of the entry.
 
-- **FST-B-38 Time/avatar variants to choose from.** The operator
+- **FST-B-38 Time/avatar variants to choose from.** Historical: the
+  variants were reviewed, T1 was kept (FST-B-37, FST-B-41) and the
+  prototypes are retired (FST-B-56); the `timeVariant` arg and the In Page
+  stories no longer exist. The operator
   (2026-11-23, verbatim): "You can drop the old abandoned prototypes and build some for solving the timestamp/avatars issues". The chat prototype offers four
   treatments behind the story arg `timeVariant`, on the same In Page
   stories (multi-author, Codex, Claude Code), all with no reserved column,
@@ -676,15 +686,17 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
 - **FST-B-43 The GUI style box: a background, not a frame.** "I think
   the GUI type button should use a smaller box with a different
   backgroun instead of a frame. The contrast with the larger GUI button
-  should not be high." The nested box of `[GUI [E]]` is 16 px (was 18),
+  should not be high." The nested box of `[[E] GUI]` is 16 px (was 18),
   radius 3 px, with NO border: it is told apart only by its fill — the
   text colour at 9 % over the GUI choice (14 % on hover or while the
   popup is open; on the shown GUI choice, the accent at 14 %, 22 % on
   hover) — and its initial in the choice's own ink. The popup's style
   initials use the same frameless box. This supersedes FST-B-25's "1 px
   edge ≥ 3:1"; the 24 × 24 px target, the accessible name and the popup
-  are unchanged.
-  _Check:_ the `gui-popup` capture shows `[GUI [C]]` with a frameless box
+  are unchanged. The box sits in front of "GUI" (FST-B-25, 2026-11-24): its
+  4 px gap and the label's padding swap sides, so the segment's width, and
+  the TUI and LLM segments' places, are the same whatever the style.
+  _Check:_ the `gui-popup` capture shows `[[C] GUI]` with a frameless box
   a step darker or lighter than the GUI choice, in both themes.
 
 - **FST-B-44 A sub-agent opens to its prompt and its response.** "When
@@ -704,8 +716,9 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   its label). The recordings carry both (`claude_code_all_events`'s
   `Task` call and its `<task-notification>` result, the synthetic
   session's `Explore` sub-agent), so no fixture was extended.
-  _Check:_ opening the sub-agent row in Chat / Claude Code and Chat /
-  Authors and Models shows "Prompt" with the call's `prompt` and
+  _Check:_ opening the sub-agent row in the
+  `Components/TaskDetails/ActivityFeed` stories `ClaudeCodeCompact` and
+  `AuthorsAndModelsCompact` shows "Prompt" with the call's `prompt` and
   "Response" with the report; production's toggle shows both
   (`activity-feed-recordings.test.tsx`).
 
@@ -728,9 +741,9 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   and lets the eye compare a diff with the output that produced it.
   Defined once in `webui/app/src/app.css`: `--content-prose-size` 14 px
   / `--content-prose-line` 1.55 and `--content-code-size` 12.5 px /
-  `--content-code-line` 1.5. Prose: the chat feed, production's markdown
+  `--content-code-line` 1.5. Prose: the activity feed, production's markdown
   (`.ah-markdown`: the feed's turns, the index), the composer, AREQ card
-  bodies (summary, criteria, their editor). Code: the chat feed's code,
+  bodies (summary, criteria, their editor). Code: the activity feed's code,
   output and diffs (`CodeLines`, `--fd-code-size`), markdown code blocks,
   production's feed output (`ActivityRows`) and the changes pane's diffs
   (`DiffViewer`). Chrome — headers, badges, counters, labels, gutters,
@@ -851,10 +864,11 @@ commands`;
 - **FST-B-52 A spacing knob, Comfortable by default.** "I think we can
   afford just a little bit more vertical whitespace between
   lines/paragraphs in the compact mode (we can also have a configuration
-  knob for it)". The chat feed's vertical rhythm comes from three
+  knob for it)". The activity feed's vertical rhythm comes from three
   variables on its root, set by a per-GUI-style personal setting,
-  `ui.activity.styles.<style>.spacing` (ETS-AREQ16; production has no
-  store for it yet, so the In Page stories' **Spacing** arg stands in):
+  `ui.activity.styles.<style>.spacing` (ETS-AREQ16; ☐ production has no
+  store or Settings control for it yet, so the feed's `spacing` prop, set
+  by the `Components/TaskDetails/ActivityFeed` stories, stands in):
 
   | Spacing                 | `--feed-line-height` | `--feed-paragraph-gap` | `--feed-row-gap` |
   | ----------------------- | -------------------: | ---------------------: | ---------------: |
@@ -867,8 +881,9 @@ commands`;
   row gap is added to every gap between rows (4 px in a turn, 12 px
   between turns, 8 px at dividers — FST-B-6); work lines inside one strip
   stay flush (24 px lines). Every style defaults to Comfortable.
-  _Check:_ the `…--chat-authors-and-models-tight`, the default and
-  `…-relaxed` stories (`chat-round-2/spacing-*.png`); the computed line
+  _Check:_ the `AuthorsAndModelsTight`, `AuthorsAndModelsCompact` (the
+  default) and `AuthorsAndModelsRelaxed` stories of
+  `Components/TaskDetails/ActivityFeed` (`chat-round-2/spacing-*.png`); the computed line
   height of a prose paragraph is 1.5 / 1.6 / 1.7 × 14 px.
 
 - **FST-B-53 Pipe bytes in the recorded scenarios.** The operator
@@ -919,7 +934,8 @@ anymore as well"
   links instead of rendered markdown), the branch insertion points
   between top-level rows and the dimming after a fork (M8), the running
   session's Stop at the end of the feed (`hero-stop-button`), Jump to
-  latest, the seek to a moment (TDP-AREQ7), a polite announcement of new
+  latest (the small round button in the bottom-right corner with the
+  unseen count, [FEED-51](activity-feed.md)), the seek to a moment (TDP-AREQ7), a polite announcement of new
   rows. The e2e test ids the feed's surfaces carry are kept
   (`activity-timeline`, `activity-timeline-scroll-container`,
   `jump-to-latest-button`, `loading-indicator`).

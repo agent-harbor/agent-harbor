@@ -1484,8 +1484,11 @@ encryption that hides its structure. That means encrypting the database pages.
   `PRAGMA key` and would write plaintext), and reads the schema so a wrong key
   fails at connect time.
 - Migration: existing chat rows are decrypted with the current key hierarchy
-  and copied into `history.sqlite`. The old tables are then dropped and
-  `VACUUM`ed.
+  and copied into `history.sqlite`. **Proposed (for operator approval; changes
+  this requirement, which said the old tables are then dropped and
+  `VACUUM`ed):** the old tables are left in `daemon.sqlite` and the completed
+  copy is recorded in a marker. Dropping them and reclaiming the space is an
+  explicit offline step (see "The migration never blocks the server" below).
 - **The seam SDS3 replaces (since SDS8).** Agents and the CLI read history
   only through `ah_local_db::history::HistoryStore` (the conversation model of
   [Sensitive-Data-Sources.md § History conversation model and delivery as implemented (SDS8)](Sensitive-Data-Sources.md#history-conversation-model-and-delivery-as-implemented-sds8)).
@@ -1715,12 +1718,40 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     (`*.pre-sds3.bak`, once: the main file read through SQLite's file
     layer and the `-wal` copied, the `-shm` left for the backup's first
     opener to rebuild, so the copy drops none of the daemon's own locks;
-    see SDS3, "An opener without the key fails clearly"), copies
-    (idempotent, paged), and drops the legacy history tables and vacuums
-    only after a completed copy. A failed
-    drop is logged and retried at the next open. Rows a process still
-    writes to the legacy tables (an older binary) are copied at the next
-    open; an update of a session already copied is not (skip by id).
+    see SDS3, "An opener without the key fails clearly"), and copies
+    (idempotent, one record per transaction). **Proposed (for operator approval; replaces "drops the
+    legacy history tables and vacuums only after a completed copy"):** it
+    does not drop the legacy tables or `VACUUM`; it records the completed
+    copy in `<history.sqlite>.sds3-migrated`, and an open that finds the
+    marker (and `history.sqlite`) does not copy again. Rows a process
+    writes to the legacy tables (an older binary) after the marker are not
+    copied; an update of a session already copied is not either (skip by
+    id).
+  - **The migration never blocks the server** (**Proposed**, for operator
+    approval; the production hub hung on 2026-11-22 because it did). On a
+    44 GB `daemon.sqlite` the copy ran at about three records a minute and
+    the closing `DROP TABLE`s held the daemon's write lock for over an hour,
+    during which every write failed after the busy timeout; `VACUUM` builds
+    its temporary copy in memory under the bundled SQLCipher
+    (`SQLITE_TEMP_STORE=2`).
+    1. The server opens the session-index store once, in a background task
+       started with the server, never under a lock a request takes. A
+       request that needs the store while it opens is answered at once with
+       `503 service-unavailable` ("the session index is still opening"), the chat-history routes included; a
+       finalize or an append is accepted and not indexed, and the next
+       catch-up indexes any session whose entry is missing or stale.
+    2. `history.sqlite` is in WAL mode (as the first bullet of this section
+       requires: every page is encrypted "including … the WAL"), so a write
+       transaction does not block readers.
+    3. The copy pauses after each record for at least 250 ms and for a quarter of the time
+       as the record took (at most 5 s), so a writer that waits for the
+       lock (a reimport holds the events lock and a daemon transaction
+       while it waits for it) gets it.
+    4. The server never runs `DROP TABLE` or `VACUUM` on `daemon.sqlite`.
+       `ah server maintenance drop-legacy-history --db-path <daemon.sqlite> --server-is-stopped`
+       and `ah server maintenance vacuum --db-path <daemon.sqlite> --server-is-stopped` do, on
+       a stopped server; `vacuum` sets `PRAGMA temp_store = FILE` first
+       (point `SQLITE_TMPDIR` at a disk with room for the database).
   - **The CLI becomes a history-key holder.** `ah chat-history` installs
     the foreign-database helper and declares isolation before it opens the
     store, as the daemon does, so its cookie checks run in `ah foreign-helper`.
@@ -1732,9 +1763,9 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     open attaches the request's own (its scope included) without running
     the open-time merge, seeding and repair again, which ran when the
     process first opened it (a crash between two commits ends the process,
-    so the next process repairs). The legacy check runs on every open, so
-    rows an older binary writes, or a drop that failed, are migrated at the
-    next open whether or not the store is cached.
+    so the next process repairs). The legacy check runs on every open until
+    the marker is written, so rows an older binary writes before then are
+    migrated at the next open whether or not the store is cached.
   - **What `status` reports of the first open.** The SDS8 store's open
     still merges and seeds what `daemon.sqlite` holds before the migration
     takes it over; the report `ah chat-history status` prints adds those
@@ -2002,7 +2033,12 @@ Constraints this places on SDS3 and later work:
     `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
     `cell_size_check = ON` and `mmap_size = 0`, and disables `ATTACH`
     (`SQLITE_LIMIT_ATTACHED = 0`). It reads every setting back and runs
-    `PRAGMA quick_check` before it returns the connection. The crate is
+    `PRAGMA quick_check` before it returns the connection. On an engine
+    before SQLite 3.45, whose built-in JSON functions `trusted_schema = OFF`
+    wrongly refuses (they carry the bit that internally means unsafe), it
+    first defines an innocuous `json_extract` that forwards each call to the
+    built-in on a schema-less in-memory connection. Without it, ZCode's store,
+    which indexes `json_extract`, does not open (2026-11-25). The crate is
     separate from `ah-local-db`, so the cookie readers do not pull in SQLx,
     the vault or the key store. These opens use it:
     - browser cookie stores: `cookie_check`, the `ah-browser-detect` Linux
@@ -2274,7 +2310,8 @@ Built on Linux (2026-11-17); keyed at daemon start since 2026-11-19, switched of
 The three questions found on 2026-11-17 are settled: decisions 3a (keys
 in tests), 3b (convert only when no other process has the file open) and
 3c (only the daemon loads the daemon key) in the SDS3 milestone's
-"Decisions (2026-11-17)". Tests use [Keys in tests](#keys-in-tests): the
+"Decisions (2026-11-17)". Decision 3c is replaced by the operator's
+decision of 2026-11-24 ([Who loads the daemon key](#who-loads-the-daemon-key)). Tests use [Keys in tests](#keys-in-tests): the
 daemon-key loader is built by `ChatHistoryMasterKeyLoader::new`, so a
 harness's `AH_TEST_INJECTED_KEYS_DIR` gives it
 `agent-harbor.daemon-db.daemon-key-v1.key` in the injected directory, and
@@ -2291,7 +2328,8 @@ production).**
   encryption toggle. Turning keying on in production is a code change in
   that function. It waits until every open item under "Openers outside the
   daemon" below is decided and its openers are migrated (manager decision,
-  2026-11-19).
+  2026-11-19). The items are decided (operator, 2026-11-24); the steps to
+  the switch are in [Plan: switching keying on in release builds](#plan-switching-keying-on-in-release-builds).
 - **At start.** Before anything else in the daemon opens the file
   (`daemon::runtime::key_daemon_database`, right after the foreign-database
   helpers are installed), the daemon loads the key
@@ -2330,7 +2368,9 @@ production).**
   through a connect hook that `ah` installs at start
   (`ah_notification_routing::store::install_sqlite_connect_hook`). An open
   of any other file is unaffected.
-- **Children the daemon starts directly are handed the key (decision 3c).**
+- **Children the daemon starts directly are handed the key.** Since
+  2026-11-24 this saves them a keystore read; they may also load it
+  themselves ([Who loads the daemon key](#who-loads-the-daemon-key)).
   `daemon_db_key::hand_daemon_database_key_to_child` writes the key and the
   file's path into a pipe and sets `AH_DAEMON_DB_KEY_FD` to its read end.
   The read end is made inheritable only in the child, between fork and
@@ -2342,9 +2382,12 @@ production).**
   (manager decision, 2026-11-19).
 - **An opener without the key fails clearly.** `Database::open` (and every
   variant) and `open_sqlite_read_only` refuse a non-empty file that does not
-  start with the plaintext SQLite header when they hold no key for it. They
-  return `Error::EncryptedWithoutKey`, which names the file and says that only
-  the daemon opens it, and they do this before anything touches the file:
+  start with the plaintext SQLite header when they hold no key for it and
+  cannot load it. They
+  return `Error::EncryptedWithoutKey`, which names the file and says why
+  the daemon key could not be loaded (a sandboxed process, a file that is
+  not a daemon database, or the keystore's answer), and they do this before
+  anything touches the file:
   nothing is created, migrated or changed. A raw `sqlx` or `rusqlite` opener
   without the key gets SQLite's "file is not a database". A non-empty file
   that is not a database at all is refused the same way. The header is read
@@ -2372,7 +2415,8 @@ production).**
   through the test helper (`tests/common/history_db.rs`, whose `ATTACH` of
   `daemon.sqlite` is now keyed when the file is).
 
-**Openers outside the daemon (inventory, 2026-11-19).** About 75
+**Openers outside the daemon (inventory, 2026-11-19; the open items are
+decided in [Who loads the daemon key](#who-loads-the-daemon-key)).** About 75
 production sites open `daemon.sqlite`. Each route is one of:
 
 - _in-daemon_: keyed by the registry;
@@ -2472,6 +2516,181 @@ The open items, each with its options:
 14. **The recorder's injection claimer.** (a) A daemon peek and claim
     endpoint. (b) For daemon-started recorders, the key handoff (see 2(c)).
 
+#### Who loads the daemon key
+
+Operator decision (2026-11-24, Zahary Karadjov; relayed by the fleet
+manager; replaces decision 3c): any Agent Harbor
+process of the user that does not run in an agent's sandbox may load the
+daemon key from the OS keystore itself, through the same loader as the
+daemon (`daemon_database_key_loader`, `[history] key-storage`). A process in
+an agent's sandbox never gets the key, neither loaded nor handed, and reaches
+`daemon.sqlite` only through the daemon. Decision 3c (only the daemon loads
+the key) is withdrawn; the hand-off pipe stays, as a way for the daemon's
+children to skip a keystore read, not as the only route. The reasoning of
+the SDS2 exemption above already assumes this: a process that opens the
+file can load the key as the daemon does.
+
+- **Opening the file loads the key.** When an opener in `ah-local-db`
+  (`Database::open` and its variants, `open_sqlite_read_only`, the
+  notification store's connect hook) is asked for the daemon's file and the
+  process holds no key for it, it loads the key once, installs it in the
+  process registry (`daemon_db_key::install_daemon_database_key`) and opens
+  keyed. It loads only when the key is needed: the file is encrypted, or it
+  is created while keying is on. A plaintext file not yet converted opens
+  without the key. A load that fails leaves the error as today
+  (`Error::EncryptedWithoutKey`, naming the file); nothing is created or
+  changed. Openers that bypass these helpers (raw `sqlx` or `rusqlite`
+  pools) are moved onto them. No per-site key plumbing is added.
+- **A sandboxed process does not try.** The key's storage is outside the
+  sandbox: the Linux key file `daemon-db.key` sits beside `daemon.sqlite`, in
+  the daemon directory the sandbox hides (SDS1), and the sandbox profile
+  does not reach the OS keystore. A process that knows it runs in an
+  agent's sandbox does not call the loader at all, so it never raises a
+  keystore prompt; it uses the daemon's endpoints.
+- **Only the daemon converts.** Converting a plaintext file stays the
+  daemon's step at start, under the exclusive lock (decision 3b). Another
+  process that loads the key opens an encrypted file keyed, or a plaintext
+  one unkeyed, and never converts.
+
+**Built on Linux (2026-11-24, plan steps 1 and 2; amendments of this
+section).** Implementation made five choices the decision left open; each is
+part of the rule:
+
+- **Which file is "the daemon's file".** A key is loaded only for a _daemon
+  database_ (`daemon_db_key::is_daemon_database`): the process's own
+  (`Database::default_daemon_path`: `AH_DAEMON_DB_PATH`, else
+  `$AH_HOME/daemon.sqlite`, else the platform's daemon directory with the
+  development build's worktree suffix), one the process declared
+  (`daemon_db_key::declare_daemon_database`, used by
+  `ah daemon activate-installed-version` for another isolated daemon's file,
+  item 10), or one it already holds a key for. Files are compared by identity
+  (absolute path, directory resolved through symbolic links), never by
+  name: a `daemon.sqlite` a test or a tool keeps elsewhere is not the
+  daemon's, and loading for it would reach for the user's real keystore
+  entry. An encrypted file that is not a daemon database is refused without
+  a keystore call.
+- **An opener reads an existing key; only a creating `ah` process makes
+  one.** An opener of an encrypted file loads with the loader in
+  read-only mode (`ChatHistoryMasterKeyLoader::existing_only`): it never
+  creates, stores, imports or retires a key, because a key minted for a file
+  encrypted under another would not open it, and the daemon would then load
+  the wrong one. When the file is being created while keying is on, a
+  program that installed the daemon's loader
+  (`daemon_db_key::install_daemon_database_key_loader`; every `ah` process
+  does at start) may create the key where the policy keeps it, as the daemon
+  would. A program without it (the standalone `llm-api-proxy`), or a load
+  that fails, creates the file plaintext, logs why, and the daemon converts
+  it at its next start.
+- **The storage policy is the host's.** The daemon key's loader applies
+  `[history] key-storage` from the host's own layers (system, user,
+  environment; `ah_cli::config::load_host_config`), in the daemon and in
+  every opener, never from a workspace's: the key is one per host, and
+  reading a workspace's configuration can itself open `daemon.sqlite`
+  (item 1). The daemon previously read the full configuration of its
+  working directory. A keystore dialog may appear only for a command a
+  person runs at a terminal (`KeystoreInteraction::of_command_line_process`);
+  the daemon never asks.
+- **One load per file per process.** Concurrent opens wait for the first
+  load; a failed load is remembered for the process, so an opener that opens
+  the file many times asks the keystore once.
+- **A loaded or installed key never converts.** An open that finds the file
+  plaintext opens it without the key, even when the process holds one; only
+  the daemon's start-time open, which passes the key explicitly
+  (`Database::open_daemon_database`), converts.
+
+**The sandbox marker.** A process knows it runs in an agent's sandbox from
+`AH_AGENT_SANDBOX=1` (`ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV`).
+On Linux every sandboxed workload passes through `sandbox-core`'s setup
+helper, which sets it after the caller's environment and after a cleared
+environment, so neither an inherited value nor the launcher's environment can
+remove it; a path-preserving view (`ah branch exec`/`enter`) is not a sandbox
+and does not get it. `container=agent-harbor-sandbox`, which the same helper
+has always set, is also read as the marker. The marker only spares a
+sandboxed process a futile keystore call; the protection is that the key's
+storage is out of reach. The macOS and Windows launchers do not set it yet
+(Outstanding Tasks of SDS3).
+
+**The key file was not hidden (found by the measurement, fixed).**
+`daemon-db.key` was not in the sensitive-state set, so a sandboxed agent
+could read it whenever the key is kept in a file. It is now in
+`SENSITIVE_STATE_FILE_NAMES`, and beside an `AH_DAEMON_DB_PATH` database.
+
+**Openers moved onto the keyed helpers.** Raw `sqlx` openers of the file now
+key through `daemon_db_key::keyed_sqlite_connect_options`: `ah agent
+monitor`'s queue pool and its endpoint fallback pool, the notification drain's
+write probe (`database_accepts_writes`) and `live_sessions` of an isolated
+daemon. The notification store's presence reader
+(`MonitorPresence::open_read_only`) goes through the store's connect hook,
+which `ah` and the standalone `llm-api-proxy` install
+(`daemon_db_key::key_sqlite_connect_options_or_log`); a hook cannot fail, so
+without a key it opens unkeyed and SQLite refuses the file. Left raw: the
+fleet hub's volume check (`hub_selection::sqlite_holds_hub_state`), which
+opens the file only after it found the plaintext header and counts an
+encrypted file as holding state.
+
+**Tests.** `ah-local-db` `tests/sds3_daemon_db_keying.rs`: a process the
+daemon did not start (this test binary again, keys injected, keying on) opens
+the encrypted file with no hand-off, loading once for two opens; a process
+marked by either marker never calls the loader (a counting loader factory)
+and gets `EncryptedWithoutKey`; a plaintext file opens with no load and stays
+plaintext; an encrypted file that is not the daemon database is not loaded
+for; a file created while keying is on is created encrypted; an installed
+key never converts a plaintext file. `ah-cli`
+`tests/sandbox_repository_boundary.rs`
+`sds3_the_daemon_key_file_is_hidden_and_the_sandbox_is_marked`: in the real
+Linux sandbox, in both postures and the release, development and named-daemon
+layouts, `daemon-db.key` is unreadable, a sibling control file is readable,
+and the agent sees `AH_AGENT_SANDBOX=1`.
+
+The open items under this decision:
+
+| Item                                      | Route                                                                                                                                                                                                                                                                                                           |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Configuration-time opens               | Load the key. Inside a sandbox the local layer is skipped as when the file is absent.                                                                                                                                                                                                                           |
+| 2. Direct launches and the launch process | Load the key.                                                                                                                                                                                                                                                                                                   |
+| 3. Offline fallbacks                      | Load the key.                                                                                                                                                                                                                                                                                                   |
+| 4. Interactive consent writes             | Load the key.                                                                                                                                                                                                                                                                                                   |
+| 5. The CLI's local branch ledger          | Load the key.                                                                                                                                                                                                                                                                                                   |
+| 6. Commands that work with no daemon      | Load the key.                                                                                                                                                                                                                                                                                                   |
+| 7. `llm-api-proxy`                        | Load the key (it runs outside the sandbox).                                                                                                                                                                                                                                                                     |
+| 8. Snapshots from agent hooks             | Outside a sandbox, load the key. Inside one, a daemon endpoint allocates and closes the snapshot's intent (option a).                                                                                                                                                                                           |
+| 9. Readers in the agent's sandbox         | A daemon endpoint for the queue drain and presence (option b); the file fallback inside the sandbox is removed.                                                                                                                                                                                                 |
+| 10. An isolated daemon's sessions         | Load that daemon's key (its own key file on Linux).                                                                                                                                                                                                                                                             |
+| 11. The fleet-hub backup                  | The unit runs an `ah` command that loads the key and writes the copy with `VACUUM INTO` on a keyed connection, so the backup is encrypted under the same key; `sqlite3` alone cannot read the file. The access point's `open_fleet_database` moves after the daemon's start-time keying, so conversion can run. |
+| 12. The standalone `ah-rest-server`       | Its opens of `daemon.sqlite` (the resource-intent ledger) load the key. Its own `--database` file is not `daemon.sqlite` and stays unkeyed (option a), as today.                                                                                                                                                |
+| 13. TUI session lineage                   | Load the key.                                                                                                                                                                                                                                                                                                   |
+| 14. The recorder's injection claimer      | Load the key (the recorder runs outside the sandbox).                                                                                                                                                                                                                                                           |
+
+The "handed (to wire)" rows above (`ah branch create --branch-id`, the
+`ah sandbox` jobs, the executor's `ah agent record`) load the key themselves
+too, unless they run in a sandbox, where items 8 and 9 apply.
+
+#### Plan: switching keying on in release builds
+
+`keying_enabled` becomes
+true in release builds only after these steps, each with its tests:
+
+1. Self-loading in `ah-local-db`: the openers above load and install the key;
+   raw `sqlx`/`rusqlite` openers of `daemon.sqlite` move onto them. Tests: a
+   process the daemon did not start opens the keyed file with no hand-off; a
+   process marked as sandboxed never calls the loader and gets
+   `EncryptedWithoutKey`; a plaintext file opens without a key load. Built
+   on Linux, 2026-11-24 (above).
+2. The sandbox: the daemon key's storage is unreachable from a sandboxed
+   agent, measured with the real sandbox (the key file is hidden; on macOS
+   and Windows the keystore item is not readable). Linux measured,
+   2026-11-24 (above); macOS and Windows not yet.
+3. The daemon endpoints of items 8 and 9, with the in-sandbox file fallback
+   removed.
+4. The fleet-hub backup command and the access point's open after keying
+   (item 11).
+5. An end-to-end run with keying on: daemon, a direct `ah <agent>` launch,
+   an offline CLI command and a sandboxed agent's hooks, against one keyed
+   file, with no opener refused.
+6. The switch: `keying_enabled` returns true in release builds on Linux.
+   macOS and Windows follow when SDS3's suites pass there (Outstanding
+   Tasks), each a separate change. The test hook stays for debug builds.
+
 ### ☐ Key storage: remaining work (SDS3)
 
 The OS-store-first policy, the removal of the file mirror on macOS and
@@ -2522,8 +2741,14 @@ to a local deployment and back, and the commercial platform can be licensed
 on-premise. Milestone FSA12 of
 [2026-10-21-Fleet-Session-Archive](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org)
 implements it. Moving a tenant's data between deployments is specified in
-[Tenant-Data-Moves.md](./Tenant-Data-Moves.md) (draft, awaiting operator
-approval).
+[Tenant-Data-Moves.md](./Tenant-Data-Moves.md) (approved by the operator,
+2026-11-24).
+
+**Approved by the operator (Zahary Karadjov) on 2026-11-24**, relayed by
+the fleet manager: this section, with the PostgreSQL content store and its
+amendments made while building it (search as candidates, then masking,
+then ranking; the query compiler; the chat-session seam; the strict owner
+of `history_sync_cursors`).
 
 Operator decisions (2026-11-17, Zahary Karadjov), each applied below:
 

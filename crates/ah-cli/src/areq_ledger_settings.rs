@@ -46,6 +46,18 @@ const REFRESH_INTERVAL: LayeredSetting = LayeredSetting {
     expected: "a duration above zero such as 5m",
 };
 
+const APPROVAL: LayeredSetting = LayeredSetting {
+    env_var: "AH_AREQ_LEDGER_APPROVAL",
+    env_key: "areq-ledger-approval",
+    env_label: "AREQ approval policy",
+    file_key: "areq-ledger.approval",
+    file_label: "[areq-ledger] approval",
+    expected: "manual, judgement or automatic",
+};
+
+/// The approval policy's default (`specs/Manager-Agent.md` `FM-AREQ50`).
+pub const DEFAULT_APPROVAL_POLICY: &str = "judgement";
+
 const HIDE_SETTLED_AFTER: LayeredSetting = LayeredSetting {
     env_var: "AH_MANAGER_CONVERSATION_HIDE_SETTLED_AFTER",
     env_key: "manager-conversation-hide-settled-after",
@@ -67,6 +79,21 @@ impl FromStr for Positive {
             Ok(value) if value.is_zero() => Err("must be above zero".to_string()),
             Ok(value) => Ok(Self(value)),
             Err(error) => Err(format!("{raw:?} is not a duration: {error}")),
+        }
+    }
+}
+
+/// One of the approval policy's values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Policy(String);
+
+impl FromStr for Policy {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim() {
+            value @ ("manual" | "judgement" | "automatic") => Ok(Self(value.to_string())),
+            other => Err(format!("{other:?} is not manual, judgement or automatic")),
         }
     }
 }
@@ -127,6 +154,20 @@ pub fn configured_areq_ledger() -> ah_rest_server::areq_ledger::AreqLedgerSettin
     settings
 }
 
+/// `[areq-ledger] approval` (`FM-AREQ50`): how an AREQ an agent writes
+/// enters the ledger. Read from the host's own layers (system, user, the
+/// environment), never a repository's, so an agent working in a repository
+/// cannot raise its own approval level. `judgement` when unset or invalid.
+pub fn configured_approval_policy() -> String {
+    let from_config = crate::config::load_host_config()
+        .ok()
+        .and_then(|config| read::<Policy>(&APPROVAL, &config.provenance));
+    from_config.map_or_else(
+        || DEFAULT_APPROVAL_POLICY.to_string(),
+        |Policy(value)| value,
+    )
+}
+
 /// The Manager conversation registry's settings, kept in `dir`.
 pub fn configured_conversations(
     dir: PathBuf,
@@ -159,6 +200,8 @@ mod tests {
         assert!("0s".parse::<Positive>().is_err());
         assert!("soon".parse::<Positive>().is_err());
         assert!("/home/u/ah".parse::<Absolute>().is_ok());
+        assert_eq!("manual".parse::<Policy>().unwrap().0, "manual");
+        assert!("lenient".parse::<Policy>().is_err());
         assert!("ah".parse::<Absolute>().is_err());
     }
 }

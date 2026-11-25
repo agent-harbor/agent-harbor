@@ -11808,6 +11808,15 @@ pub struct CreateSessionRequest {
     /// record, marked superseded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replace: bool,
+
+    /// The Manager's consent for this session: which waiting items it may
+    /// answer and when it evaluates them. The same block as
+    /// [`CreateTaskRequest::manager`], stored with the session and enforced
+    /// the same way (`specs/Manager-Agent.md` FM-AREQ8). An interactive
+    /// session that carries it lets the Manager answer its questions and
+    /// permission requests mid-session. Omitted, the Manager drafts only.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub manager: Option<ManagerRequest>,
 }
 
 /// Response body for session creation.

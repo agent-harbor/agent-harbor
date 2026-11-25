@@ -47,7 +47,7 @@ import {
   type InboxIndexing,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
-import { InputRequiredIndicator } from './InputRequiredIndicator';
+import { InputRequiredIndicator } from '@agent-harbor/webui-shared/components/common/InputRequiredIndicator';
 import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
 import { ShortcutButton } from '../layout/status-bar-shortcuts';
 
@@ -197,7 +197,7 @@ export function StatusBarInbox(): JSX.Element {
             {line => (
               <span
                 class={`flex items-center gap-2 text-xs ${
-                  line().kind === 'failed' ? 'text-amber-400' : 'text-muted'
+                  line().kind === 'failed' ? 'text-status-waiting-text' : 'text-muted'
                 } ${where === 'list' ? 'px-3 py-2' : 'px-1'}`}
                 role="status"
                 data-testid={`inbox-read-${line().kind}${where === 'list' ? '-list' : ''}`}
@@ -276,7 +276,7 @@ export function StatusBarInbox(): JSX.Element {
                   <For each={inbox().degraded()}>
                     {missing => (
                       <p
-                        class="px-3 py-2 text-xs text-amber-400"
+                        class="px-3 py-2 text-xs text-status-waiting-text"
                         data-testid="inbox-list-degraded"
                         title={missing.reason}
                       >

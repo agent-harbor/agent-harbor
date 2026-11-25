@@ -1,0 +1,55 @@
+#+TITLE: =mcode= 0.7.6 aborts in better-sqlite3's teardown in about a third of runs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: MiniMax Code 0.7.6 (=/nix/store/02cs04r3wn68548cs6zgm0sf8a207b8d-minimax-code-0.7.6=, Node 24.21.0, better-sqlite3 12.11.1) on nixos-ci-bare-001
+  :area: upstream =@minimax-ai/code= / its Nix package; crates/ah-agents/src/minimax_code.rs (real-binary test)
+  :END:
+
+* Observed
+
+  During the MiniMax Code campaign's M1 PoC, =mcode exec= (every output
+  format) and =mcode acp= die with SIGABRT (exit 134) in roughly 30% of runs,
+  in a fresh synthetic data dir as well as a reused one:
+
+  #+begin_example
+  #  minimax-code[1982408]: void node::RemoveEnvironmentCleanupHook(v8::Isolate*, CleanupHook, void*) at ../../src/api/hooks.cc:142
+  #  Assertion failed: (env) != nullptr
+   3: node::RemoveEnvironmentCleanupHook(v8::Isolate*, void (*)(void*), void*) [minimax-code]
+   4: Statement::~Statement() [.../node_modules/better-sqlite3/build/Release/better_sqlite3.node]
+  #+end_example
+
+  Ten fresh-home =exec --output-format stream-json= runs gave
+  =134 134 0 0 0 134 0 0 0 0=. Most aborted =exec= runs print nothing on
+  stdout and send no model request; one (2026-11-24 20:54 UTC, under heavy host
+  load) aborted after printing =exec.started=, =session.started= and
+  =turn.started=. =mcode acp= aborted after completing a prompt, at exit. A data dir that has seen several aborts is "quarantined"
+  (=Startup recovery skipped: startup execution is quarantined= in
+  =v2/observability/logs/=) and then aborted in every run.
+
+  A better-sqlite3 =Statement= is finalized from a GC'd handle after its
+  Node environment (a worker thread's, most likely) was torn down; nothing in
+  the bundle selects another SQLite binding (=MAVIS_SQLITE3_MODULE_PATH= only
+  relocates better-sqlite3).
+
+* Expected
+
+  Every run exits with the status of the turn; teardown never aborts.
+
+* Impact on Agent Harbor
+
+  - =test_minimax_code_real_binary_exec_turn_in_synthetic_home= retries a run
+    that shows exactly this signature (SIGABRT, the assertion on stderr, and
+    no =exec.completed= on stdout) in a fresh home, at most three attempts;
+    any other failure fails the test at once.
+  - Session automation (M7, M11) must treat a SIGABRT at exit after a
+    completed ACP prompt as this defect, not as an agent failure.
+
+* Next steps
+
+  - Reproduce with the upstream installer's own Node build, to tell a Nix
+    packaging fault (M15) from an upstream one; report upstream if it
+    reproduces there.
+  - Re-measure on every pinned version (M21).

@@ -65,6 +65,13 @@ That manager knows where every campaign stands, mostly from the plans and issues
 the repositories rather than from session screens, well enough to spot duplicated
 work and conflicting plans or directions.
 
+**Wherever the sessions run** (approved by the operator, 2026-11-24, verbatim: "the
+hub and the daemons form a communication substrate that should abstract details like
+where sessions are running, how notifications are delivered, etc."). The Manager sees
+every session's events, and acts on them, through the hub and the daemons, whatever
+host the Manager runs on and whatever hosts the sessions run on. Nothing in its
+behaviour depends on where a session runs or how its notifications travel.
+
 ### FM-AREQ3: Fleet-wide operational problems are solved proactively
 
 Problems that affect many sessions — disk space, the aftermath of outages, tooling
@@ -75,6 +82,13 @@ operator having to find them.
 
 Every manager is a session the operator can see and interact with, surfaced on the
 main dashboard, never a hidden sub-agent.
+
+**Launched from the command line** (approved by the operator, 2026-11-24). The
+Manager can be launched as a TUI from the command line, in any working directory,
+with its workspace given by path (for example `--workspace <dir>`). The workspace
+supplies the Manager's state: the Manager Journal, the Workspace Index and the
+Behavior Files (FM-AREQ22). The working directory supplies the environment and the
+tools the Manager's agent runs with. ☐ Open: the command's name.
 
 ### FM-AREQ5: Management can be reorganized freely
 
@@ -101,7 +115,22 @@ system is configured for drafting and the operator has not answered by
 click. If it is configured for automatic answers and `time-to-answer` is reached,
 the manager answers on the operator's behalf. Drafting without automatic answers is
 a supported configuration. Which agent drafts — the campaign's manager or a fresh
-agent given the specs — is configurable.
+agent given the specs — is configurable. Every answer reaches the agent through Agent
+Harbor's wrapper, its only writer ([How a decision is delivered](#how-a-decision-is-delivered)).
+
+Which waiting items a manager may answer on its own is the session's consent:
+the `manager` block (`autoAnswer`, `autoAnswerTiming`) given when the session
+starts. A task carries it on `POST /api/v1/tasks`, and an interactive session
+carries the same block on `POST /api/v1/sessions`. Both are stored with the
+session and enforced the same way. So an interactive session can let the
+manager answer its questions and permission requests while it stays open
+(operator decision, 2026-11-24). A session with no consent gets drafts only.
+A session launched directly (`ah <agent>`, `ah agent start`) gives the block
+with `--auto-answer` and `--auto-answer-timing` or their configuration layers
+([CLI/direct-launchers.md](CLI/direct-launchers.md)). The launch records it
+on the session's row, and the machine's daemon sends it with the session's
+registration to each server it registers the session with, so a manager on
+another machine sees the same consent.
 
 ### FM-AREQ9: The inbox models the operator's memory of a session
 
@@ -144,6 +173,13 @@ and there is no manager tier between it and the campaign managers that
 When an agent's event monitor expires, Agent Harbor re-arms it without relying on
 the model, by the same proxy mechanism that armed it, if the agent offers no way to
 automate this.
+
+**The Manager's watches live on the Agent Harbor side** (approved by the operator,
+2026-11-24). The watches a Manager session arms are Agent Harbor monitors
+(`ah agent monitor`), not background processes inside the agent's process, so every
+fork of the Manager session and every restart of it sees them. A fork is a new
+process, and a monitor armed inside the forked session's process would not carry
+over.
 
 ### FM-AREQ15: Specs describe the product, not one operator's fleet
 
@@ -206,7 +242,10 @@ it (FM-AREQ25), from three file groups:
    discovering governing specs;
 2. **The Manager Behavior Files (`manager-behavior-paths`)** — the files defining the
    behavior, operating rules, and autonomy policy of the Manager Agent (`AGENTS.md`,
-   `.ah/manager/*.md`, `.ah/autonomy.md` in the workspace root repository); and
+   `.ah/manager/*.md`, `.ah/autonomy.md` in the workspace root repository). A
+   deployment changes the Manager's role by changing the Behavior Files its workspace
+   lists, not the product's role prompt (approved by the operator, 2026-11-24): two
+   Managers with different roles differ only in those files; and
 3. **The Manager Journal (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository)** —
    hierarchical, timestamped Org-mode entry files at
    `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (alongside
@@ -456,7 +495,9 @@ every fork can read one provider cache. Observed (☐ not yet): the live runs of
 § How a Manager Session Is Made report, per fork, the cache-read share of its first
 request, through a local and through the remote proxy.
 
-### FM-AREQ33: Manager forks can run in an agent's terminal UI
+<a id="fm-areq33-manager-forks-can-run-in-an-agents-terminal-ui"></a>
+
+### FM-AREQ33: Manager forks can run in an agent's terminal UI, from the seeded state
 
 Operator requirement (2026-11-13), verbatim: "I hope that we'll be able to drive the
 fork creation even in TUI mode (non-ACP) as I hope our multiplexer-like interface will
@@ -468,6 +509,12 @@ yet): per agent, a fork started from a TUI baseline appears as a multiplexer pan
 its first request's prefix is recorded in the fork matrix
 ([Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made),
 item 3).
+
+**Forks start from the seeded state and inherit its environment** (approved by the
+operator, 2026-11-24). An event fork starts from the Manager session's seeded state
+(the seeded start, FM-AREQ36), so every fork shares its prefix and the prompt cache
+serves it. A fork runs with the working directory and the environment of the session
+it forks from (FM-AREQ4), so it can use the same tools.
 
 ### FM-AREQ34: Each agent's Manager session mechanism is the most efficient one buildable
 
@@ -539,6 +586,28 @@ The grounds are § Results (2026-11-14, part 4): at 200 entries it is at cache
 parity with continuing forward, each journal entry written once, and costs about
 2.8 times less per event in steady state than the native fork.
 
+**The seeded start** (approved by the operator, 2026-11-24). Before the Manager
+session is handed to the upstream model, it is built through the proxy-fed baseline:
+the proxy answers the agent's requests with scripted model turns, and the real agent
+executes the tool calls those turns make. In order:
+
+1. the Manager's system prompt: what the fleet or workspace is, where its Behavior
+   Files are and how to change them, and what the Manager Journal and the Workspace
+   Index are and where;
+2. reads of the Behavior Files (FM-AREQ22);
+3. reads of the journal's current window and of the Workspace Index, with any cut
+   stated in the tool result (for example "the last N entries; older ones in
+   `<path>`");
+4. the arming of the Manager's watches (FM-AREQ14).
+
+Because the agent executes the reads, the session holds the files' exact current
+bytes, and none of this reaches the upstream model. Then the proxy hands off: from the
+next turn on it forwards the session's turns upstream. The operator's rationale
+(2026-11-24, verbatim): "simulating the reading of the files with simulated
+in-session tool use will prime the LLMs better … so they make more accurate edits
+right away instead of first orienting themselves". Event forks start from this
+seeded state (FM-AREQ33).
+
 Stated as an outcome: the proxy's feed stage is a production part of the proxy,
 not a test-only measurement build
 ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
@@ -561,8 +630,8 @@ model as Claude Code. agy uses the IN-PROCESS FORK with prefix normalization
 after pin 22 deploys (the hub needs listed Codex accounts and Q119)."
 
 Stated as an outcome: a Manager whose agent is claude-code-acp makes its sessions
-as Claude Code's do (`FM-AREQ36`): one baseline session the proxy feeds, each
-event a fork of it, on one pinned account. A Manager whose agent is agy keeps one
+as Claude Code's do (`FM-AREQ36`): one baseline session the proxy feeds, starting
+with the seeded start, each event a fork of it, on one pinned account. A Manager whose agent is agy keeps one
 agy instance holding the journal, and each event is a `ForkConversation` fork of
 it whose requests the proxy normalizes with rule 4 (§ Prefix normalization), so
 several events can be evaluated at once. "Rule 4" ships as both of the proxy's agy
@@ -984,6 +1053,122 @@ templates of [Manager-Agent-Invocations.md](Manager-Agent-Invocations.md)
 A command without its instructions, or instructions without a command, does not
 meet this requirement.
 
+### The operator's decisions of 2026-11-24: the Manager is a session like any other
+
+> **Status:** Approved by the operator 2026-11-24 (relayed by fm-mgr); the text below is
+> settled except the blocks marked `☐ Proposed (2026-11-25)`, which wait for approval.
+
+**D1** (plan: Bridge Manager BRM1): "The manager session is not different from any other session.
+The user can start by designating an executor and the system can use its standard algorithm to
+pick an executor when it's not specified. I don't understand why the manager is refusing to
+install on a PostgreSQL instance. This should be possible."
+
+**D2** (plan: Bridge Manager BRM2): "The manager uses primarily the CLI. There are existing
+commands that it can use such as ah session new, ah <agent>, etc."
+
+They supersede, where marked, three earlier statements: the Manager installs only on a
+single-user server (§ The Manager's Three-Part Context, the Seed, and the Zero-Compaction Rolling Restart, the fresh spawn host), its environment is the SDK pair only (§ Channel
+Management) and it acts on other sessions only by its decisions (§ The evaluation scheduler,
+"Where it runs, and what it may touch"). They leave the read-mostly rule for the repository, the
+journal's append-only seed and the consent boundary as they were.
+
+### FM-AREQ51: The Manager session is placed like any session, on any server
+
+A Manager session is created like any task, by the same placement as any session (D1):
+
+- **Executor.** When the user designates one, the Manager runs there: the `[manager] executor`
+  key (`--manager-executor`, `AH_MANAGER_EXECUTOR`; [Configuration.md → `[manager]`
+  Section](Configuration.md#manager-section)), a name or id as `ah task create --executor`
+  takes one. When none is designated, the system's standard executor selection picks one, as
+  for a task without `--executor`, and the Manager has no placement code of its own.
+- **A pinned launch keeps its executor.** A Manager session that carries a launch configuration
+  (`ManagerFeedLaunch::launch` is `Some`, `pins_executor()`: a baseline and its forks, which resume
+  the baseline's transcript with `--resume <baseline>` and find it only on the executor that
+  started it) runs on the executor that started its baseline. Placement honours "pinned"; the
+  standard selection and `[manager] executor` apply only to an unpinned Manager, and only to its
+  first placement.
+- **Any server.** Installing the Manager does not depend on the server's deployment mode. A
+  multi-tenant server, including one backed by PostgreSQL, installs a Manager for each tenant; the
+  Manager's install, its journal, its conversations and the sessions it starts belong to its
+  owner's organization or tenant, and one tenant's request, listing or status never shows another
+  tenant's Manager, journal or conversation. The single-user server's Manager is the case with one
+  tenant. The Manager's session is an ordinary task of that tenant with no `runtime: local`
+  special case: it runs on whatever runtime its executor offers, and its working directory is the
+  one that executor gives the workspace.
+- Every other property of a session holds for it: it is visible, attachable and recorded
+  (§ Visible, attachable sessions), it counts against the same quotas, and it shows in the same
+  listings under its `role` label.
+
+_Serves: D1. Plan: FM22 in [Fleet-and-Campaign-Manager](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org)._
+
+### FM-AREQ52: The Manager uses the ordinary CLI, with credentials the ordinary CLI accepts
+
+The Manager's tool for acting on the fleet is the CLI (D2). To start a worker it runs a command
+that exists today:
+
+| To                                                                     | Command                                                                                                            | Notes                                                     |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| Start a worker session, agent chosen by configuration                  | `ah session new [PROMPT] [--agent TYPE] [--branch B] [--role R]` ([CLI/session.md](CLI/session.md#ah-session-new)) | `default-agents` decides when `--agent` is absent         |
+| Start a worker with a named agent                                      | `ah <agent> [PROMPT]` (`ah claude`, `ah codex`, …; [CLI/direct-launchers.md](CLI/direct-launchers.md))             |                                                           |
+| Submit a task to the server, for a repository, an executor, a delivery | `ah task create [--executor NAME] [--labels k=v] …` ([CLI/task.md](CLI/task.md#ah-task-create))                    | the only one of the three that takes labels today (below) |
+| Steer or end a worker                                                  | `ah session prompt`, `ah session stop`                                                                             |                                                           |
+
+(Each is checked against the clap tree by `crates/ah-cli/tests/manager_prompt_commands.rs`.)
+
+**Credentials.** The Manager session's environment carries what the ordinary CLI accepts to reach
+a server: the server (`AH_REMOTE_SERVER`, or `AH_REST_BASE_URL`, or `AH_API_BASE_URL`) and one of
+`AH_API_KEY`, `AH_JWT` or `AH_BEARER` (the precedence of `rest_cli.rs`), together with the
+session capability variables every session gets. They are put there by the route every session's
+capabilities take (`push_session_capability_env`, and the launch-configuration environment seam
+of a seeded Manager): there is no Manager-only route and no Manager-only token, so what the CLI
+does from inside a Manager is what it does from any session with the same credentials. The
+credential is its **owner's**, scoped to the Manager's tenant (FM-AREQ51), and never wider: the
+Manager can start what its owner could start and nothing else. Superseded by this: the SDK pair
+as the Manager's only environment (§ Channel Management) and the session listener's refusal
+of `POST /api/v1/tasks` as the Manager's situation
+(`issues/2026-11-24-a-manager-session-cannot-start-a-worker-and-no-spec-says-how.org`).
+
+**Instructions.** The Manager's prompts name the commands above, as FM-AREQ49 requires of every
+power (a command without its instructions does not meet it), and the label convention below.
+
+**The label of a conversation's worker.** A worker started from a conversation carries the label
+`ah.conversation=<id>` (the conversation's id). Today only `ah task create --labels k=v` accepts
+labels; `ah session new` and `ah <agent>` take none, so for those the convention is a
+requirement on the FM23 worker-to-conversation spec (whether they gain `--label k=v`, or the
+daemon applies it from the Manager's session environment), to be fixed there before the prompts
+promise it.
+
+_Serves: D2. Plan: FM23 in [Fleet-and-Campaign-Manager](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org)._
+
+### FM-AREQ53: A worker started from a conversation is linked to it
+
+☐ Proposed (2026-11-25), not approved. A worker started from a Manager conversation carries the
+label `ah.conversation=<id>` (FM-AREQ52). When that worker's turn ends, the end becomes a
+turn in that conversation (§ Manager Conversations: the registry's turn, with the worker's
+summary and a link to the session), so the Manager learns the result without polling and the
+operator sees it in the conversation. A label that names no conversation, or one the worker's
+owner cannot see, produces no turn.
+
+### FM-AREQ54: The Manager answers and approves inbox items with `ah inbox`
+
+☐ Proposed (2026-11-25), not approved. `ah inbox` gains `answer`, `route` and `approve`
+([CLI/inbox.md](CLI/inbox.md) has `list` today; FM9 adds `watch|next|prev`). Each is a thin
+client of a route that exists, and adds no server behaviour:
+
+- `ah inbox answer <ITEM> <TEXT>` answers a blocked question:
+  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` (or
+  `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond` for an async feedback request);
+- `ah inbox approve <ITEM>` decides a permission gate:
+  `POST /api/v1/sessions/{id}/permissions/{reqId}`;
+- `ah inbox route <ITEM> <SESSION>` hands an item's text to another session as
+  `POST /api/v1/sessions/{id}/prompt`. ☐ Open: no inbox route re-assigns an item today, so what
+  "route" means (a prompt to another session, or a re-assignment that needs a new route) is the
+  operator's to say; the other two are not blocked by it.
+
+These are the same actions the operator has in the inbox, and the consent boundary
+(`--auto-answer`, [the consent boundary](#the-consent-boundary-and-the---auto-answer-knob))
+still decides what a Manager may answer without the operator.
+
 ## Manager Roles
 
 Decided (operator, 2026-11-17): a manager role belongs to the workspace's
@@ -1363,7 +1548,8 @@ process, through admission as `POST /api/v1/tasks` launches one, under the launc
 seed and then the event part as its prompt, no repository, and the agent and model that
 `manager.agent` and `manager.model` resolve to. It carries the label
 `ah.manager.role = evaluation` and runs in the default organization, as its owner on a
-single-user deployment. Every session runs in one fixed directory outside any git
+single-user deployment (on a multi-tenant one, in its tenant's organization, as that tenant's owner:
+[FM-AREQ51](#fm-areq51-the-manager-session-is-placed-like-any-session-on-any-server)). Every session runs in one fixed directory outside any git
 repository, so the agent's start-up puts the same context ahead of the seed each time.
 The directory must be an absolute path that the server's execution settings allow for
 a workspace. A directory inside a repository is refused, because the agent would add
@@ -1387,9 +1573,11 @@ The server starts this Manager when its configuration resolves a Manager agent a
 names where the Manager's sessions are made from: the workspace whose journal seeds
 them and the directory they run in. Without the second, it reports
 `manager_session_unavailable`. It also reports that code, with the reason, when it
-could not start the Manager. It does not start one on a multi-tenant server, which has
-no single organization for it to serve, or for an ACP agent, since `manager.agent`
-names no ACP command to launch one with. ☐ Open, for the operator: which workspace the per-user daemon's Manager reads
+could not start the Manager. _Superseded: "It does not start one on a multi-tenant server, which has
+no single organization for it to serve" (operator decision, 2026-11-24, D1 of
+[FM-AREQ51](#fm-areq51-the-manager-session-is-placed-like-any-session-on-any-server)): a
+multi-tenant server installs a Manager scoped to each tenant._ It does not start one for
+an ACP agent, since `manager.agent` names no ACP command to launch one with. ☐ Open, for the operator: which workspace the per-user daemon's Manager reads
 its seed from, since one machine may enroll several. Until that is decided, the daemon
 names none and starts no Manager.
 
@@ -2587,12 +2775,16 @@ Channel registration is workspace-scoped: each workspace's Manager Agent maintai
 
 When a Manager Agent joins a channel, it begins routing notifications and feedback requests through that channel according to the user's [notification preferences](Communication-Channels.md).
 
-At runtime, the Manager Agent itself does not receive full REST credentials or
-channel-registration knobs. Manager sessions are launched with `AH_SDK_TOKEN`
-and `AH_SDK_BASE_URL` only, and communicate through the task-scoped
-TaskOrchestrationSDK. The SDK exposes `channels.notify` for outbound messages;
-creating, updating, testing, and deleting channels remains a user/admin REST or
-CLI operation.
+_Superseded: "At runtime, the Manager Agent itself does not receive full REST credentials or
+channel-registration knobs. Manager sessions are launched with `AH_SDK_TOKEN` and
+`AH_SDK_BASE_URL` only, and communicate through the task-scoped TaskOrchestrationSDK" (operator
+decision, 2026-11-24: [FM-AREQ52](#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)).
+The Manager session's environment carries the credentials the ordinary CLI accepts, so it starts
+workers with `ah` (FM-AREQ52), and the SDK pair is no longer its only route. What stays: the SDK's
+`channels.notify` is how a Manager sends an outbound message, and creating, updating, testing and
+deleting channels remains a user/admin REST or CLI operation. A Manager's credentials are those of
+its owner's session, never wider (FM-AREQ52), so a Manager cannot do to a channel what its owner
+may not._
 
 ## WebUI Follow-Up Surface
 
@@ -3018,7 +3210,8 @@ was given, and so it does not schedule evaluations.
   one session before). The decision is still clamped by
   `DecisionFramework`'s consent boundary and carried out by the server
   (§ How a decision is delivered); the Manager session does not deliver it
-  itself.
+  itself. That is the evaluation's decision only: starting a worker is not
+  a decision, and the Manager does it with the ordinary CLI (FM-AREQ52).
   The user chooses the agent software and model in configuration
   ([Configuration.md → `[manager]` Section](Configuration.md#manager-section)):
   - `manager.agent` (`--manager-agent`, `AH_MANAGER_AGENT`): the agent the
@@ -3043,15 +3236,28 @@ was given, and so it does not schedule evaluations.
     reports that nothing is evaluated and why
     ([REST-Service/API.md → Manager Status](REST-Service/API.md#manager-status)).
   - **Where it runs, and what it may touch** (operator decision,
-    2026-11-11). The Manager session runs in the **workspace root**, the
-    directory that holds the workspace's `.ah/`, and it is **read-mostly**:
+    2026-11-11, amended 2026-11-24 by [FM-AREQ51](#fm-areq51-the-manager-session-is-placed-like-any-session-on-any-server)
+    and [FM-AREQ52](#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)).
+    The Manager session runs in the **workspace root**, the directory that holds
+    the workspace's `.ah/`, and it is **read-mostly with respect to the repository**:
     - it runs sandboxed, like any session Agent Harbor launches;
-    - the only files it writes are its own, under `.ah/`: the Manager
+    - the only repository files it writes are its own, under `.ah/`: the Manager
       Journal, the Workspace Index and the Manager Behavior Files (§ The
       Manager's Three-Part Context);
-    - it acts on other sessions only by the decisions it returns, which the
-      server delivers (§ How a decision is delivered);
-    - it edits no code.
+    - it edits no code;
+    - it acts on a **waiting** session by the decision it returns, which the
+      server delivers (§ How a decision is delivered), and it acts **otherwise**
+      as any session does, with the ordinary CLI (`ah session new`,
+      `ah <agent>`, `ah task create`, `ah session prompt`, `ah session stop`;
+      FM-AREQ52), under its owner's credentials.
+    - _Superseded: "it acts on other sessions only by the decisions it returns,
+      which the server delivers" (operator decision, 2026-11-11), and the
+      placement it implied, a fixed `runtime: local` task on a single-user
+      server (operator decision, 2026-11-24). D1 and D2 of § The operator's
+      decisions of 2026-11-24 (FM-AREQ51) replace them: the Manager session is
+      not different from any other session._
+    - _Where a Manager runs is FM-AREQ51's: placed like any session, on any
+      server._
   - **Its lifetime: one spawned session per evaluation** (operator
     decision, 2026-11-13). The scheduler follows the execution model this
     spec gives the Manager (FM-AREQ25; § Spawn-From-Journal Execution), and
@@ -3377,6 +3583,22 @@ agent's process is still alive:
 - if the session is **`Live`**, the message is pushed to the running agent;
 - if the session has gone **`Dormant`** while parked, `deliver` **restores and resumes** it,
   and the resumed process consumes the message on startup.
+
+**The wrapper is the only writer into the agent's terminal** (approved by the operator,
+2026-11-24). A third-party agent running in its own TUI runs under Agent Harbor's
+wrapper, which owns the agent's PTY: it reads the screen and carries out decisions by
+writing to the PTY. Every Manager decision reaches the agent through the wrapper, never
+by typing into a terminal or multiplexer pane that shows the session: those bytes reach
+the same PTY behind the wrapper's back, and can land in the composer or collide with
+what the wrapper or the operator types.
+
+A Manager session that **starts or steers** a worker (`ah session new`, `ah <agent>`,
+`ah task create`, `ah session prompt`, `ah session stop`) does not deliver a decision: it runs
+the ordinary CLI as any session does (operator decision, 2026-11-24, D2 of
+[FM-AREQ52](#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)).
+What this section requires of the wrapper (it is the only writer into the agent's terminal)
+concerns a decision the server delivers; _Superseded: "Every Manager decision reaches the agent
+through the wrapper" read as the Manager's only way to act on a session_.
 
 For the unblock-a-parked-session case, the session leaves `Dormant` emitting `SessionResumed`
 with the deliverer marked as the **Manager** — which is what lets analytics count it as a

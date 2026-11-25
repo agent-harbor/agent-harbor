@@ -153,6 +153,7 @@ impl AgentLauncher {
             AgentType::ClaudeCode,
             AgentType::Goose,
             AgentType::Grok,
+            AgentType::MinimaxCode,
             AgentType::MockAgent,
             AgentType::AntiGravity,
         ] {
@@ -211,6 +212,7 @@ impl AgentLauncher {
             AgentType::ClaudeCode => self.spawn_claude_code_agent(proxy_port, session_id).await,
             AgentType::Goose => self.spawn_goose_agent(proxy_port, session_id).await,
             AgentType::Grok => self.spawn_grok_agent(proxy_port, session_id).await,
+            AgentType::MinimaxCode => self.spawn_minimax_code_agent(proxy_port).await,
             AgentType::Gemini => anyhow::bail!(
                 "Gemini is only driven through its native TUI in this harness (RA-Gemini), \
                  not the ACP launcher"
@@ -548,6 +550,41 @@ impl AgentLauncher {
     /// `~/.grok/auth.json`. They seed non-empty dummy xAI API-key env vars so
     /// Grok selects API-key auth non-interactively while all LLM traffic is
     /// routed to the local `llm-api-proxy`.
+    /// Spawn MiniMax Code's ACP server (`mcode acp`) through the production
+    /// adapter ([`ah_agents::minimax_code::MinimaxCodeAgent`]), so the matrix
+    /// drives the launch Agent Harbor itself performs: a synthetic data dir
+    /// (`HOME`, `MINIMAX_DATA_DIR`) under the workspace's `.minimax-home/`,
+    /// whose `config.yaml` routes an `agent-harbor` anthropic-messages custom
+    /// provider to the proxy, with `permissionMode: bypassPermissions`.
+    async fn spawn_minimax_code_agent(&self, proxy_port: u16) -> Result<AgentHandle> {
+        use ah_agents::minimax_code::{MinimaxCodeAgent, MinimaxCodeLaunchMode};
+
+        let home = self.working_dir.join(".minimax-home");
+        std::fs::create_dir_all(&home)
+            .with_context(|| format!("creating the MiniMax Code home {}", home.display()))?;
+        let binary = self.resolve_agent_binary(AgentType::MinimaxCode)?;
+        let base_url = format!("http://localhost:{proxy_port}");
+        debug!(
+            "Spawning MiniMax Code ACP against {} with its data dir under {}",
+            base_url,
+            home.display()
+        );
+        let config = ah_agents::AgentLaunchConfig::new(&home)
+            .working_dir(&self.working_dir)
+            .api_server(base_url)
+            .unrestricted(true)
+            .interactive(true);
+        let mut cmd = MinimaxCodeAgent::with_binary(binary.to_string_lossy())
+            .prepare_launch_mode(config, MinimaxCodeLaunchMode::Acp)
+            .await
+            .map_err(|e| anyhow::anyhow!("preparing the MiniMax Code ACP launch: {e}"))?;
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // The adapter writes config.yaml itself; the handle only needs a
+        // path to report.
+        let config_path = home.join(ah_agents::minimax_code::CONFIG_FILE);
+        AgentHandle::spawn(cmd, config_path).await
+    }
+
     async fn spawn_grok_agent(&self, proxy_port: u16, session_id: &str) -> Result<AgentHandle> {
         let proxy_base_url = format!("http://localhost:{}/v1", proxy_port);
 
@@ -658,6 +695,12 @@ impl AgentLauncher {
             }
             AgentType::Grok => {
                 self.spawn_grok_agent_resume(proxy_port, session_id, session_file_path).await
+            }
+            AgentType::MinimaxCode => {
+                anyhow::bail!(
+                    "MiniMax Code resume from a session file arrives with its session writer \
+                     (MiniMax Code campaign M10)"
+                )
             }
             AgentType::Gemini => {
                 anyhow::bail!("Gemini is native-TUI only in this harness; no ACP resume")
@@ -1446,6 +1489,7 @@ mod tests {
             AgentType::ClaudeCode,
             AgentType::Goose,
             AgentType::Grok,
+            AgentType::MinimaxCode,
             AgentType::MockAgent,
             AgentType::AntiGravity,
         ] {

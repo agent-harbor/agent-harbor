@@ -11,10 +11,10 @@
 
 import { createResource, createSignal, For, Show } from 'solid-js';
 
-import { apiClient } from '~/lib/api';
 import type { ExecutorSummaryResponse } from '~/lib/api';
 import { usePlatform } from '~/contexts/PlatformContext';
-import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
+import { ExecutorSummaryVM } from '@agent-harbor/webui-shared/viewmodel/executor-summary-vm';
+import type { ExecutorSummaryService } from '~/services/executor-summary';
 
 const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = {
   total: 0,
@@ -23,25 +23,24 @@ const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = {
 };
 
 async function fetchExecutorSummary(
+  read: ExecutorSummaryService,
   activeTeam: string | undefined,
 ): Promise<ExecutorSummaryResponse> {
   try {
-    // setActiveTeam already makes this the default on the singleton client; the
-    // source argument is intentionally read so Solid refreshes the fleet badge
-    // after a team switch on any route.
-    apiClient.setActiveTeam(activeTeam);
-    return await apiClient.getExecutorSummary();
+    // The shell's executor-summary service: the fleet pulse strip's executor
+    // count reads the same one.
+    return await read(activeTeam);
   } catch (error) {
     console.error('[ExecutorSummary] Failed to fetch executor summary:', error);
     return EMPTY_EXECUTOR_SUMMARY;
   }
 }
 
-export const ExecutorSummary = () => {
+export const ExecutorSummary = (props: { read: ExecutorSummaryService }) => {
   const { activeTeam } = usePlatform();
   const [data] = createResource(
     () => activeTeam() ?? '',
-    teamId => fetchExecutorSummary(teamId || undefined),
+    teamId => fetchExecutorSummary(props.read, teamId || undefined),
   );
 
   const [open, setOpen] = createSignal(false);
@@ -68,19 +67,19 @@ export const ExecutorSummary = () => {
 
       <Show when={open()}>
         <div class="absolute right-0 top-full z-50 mt-2 min-w-[200px] popup-surface p-3">
-          <h3 class="mb-2 font-mono text-xs font-semibold uppercase tracking-wider text-gray-400">
+          <h3 class="mb-2 font-mono text-xs font-semibold uppercase tracking-wider text-secondary">
             Executor Fleet
           </h3>
 
           <Show
             when={vm().hasData && !vm().isEmpty}
-            fallback={<p class="py-2 text-center font-mono text-sm text-gray-500">No executors</p>}
+            fallback={<p class="py-2 text-center font-mono text-sm text-muted">No executors</p>}
           >
             <div class="space-y-1.5">
               <For each={vm().osBadges}>
                 {badge => (
-                  <div class="flex items-center justify-between rounded px-2 py-1 hover:bg-gray-800/50">
-                    <span class="font-mono text-sm text-gray-300">{badge.label}</span>
+                  <div class="flex items-center justify-between rounded px-2 py-1 hover:bg-surface-hover">
+                    <span class="font-mono text-sm text-primary">{badge.label}</span>
                     <span class={`font-mono text-sm font-medium ${badge.color}`}>
                       {badge.countText}
                     </span>
@@ -88,9 +87,9 @@ export const ExecutorSummary = () => {
                 )}
               </For>
 
-              <div class="mt-2 border-t border-white/10 pt-2">
+              <div class="mt-2 border-t border-bdr pt-2">
                 <div class="flex items-center justify-between px-2">
-                  <span class="font-mono text-sm font-semibold text-gray-300">Total</span>
+                  <span class="font-mono text-sm font-semibold text-primary">Total</span>
                   <span class={`font-mono text-sm font-bold ${vm().statusColor}`}>
                     {vm().countText}
                   </span>
@@ -100,7 +99,7 @@ export const ExecutorSummary = () => {
           </Show>
 
           <Show when={vm().serverRows.length > 0}>
-            <div class="mt-2 space-y-1.5 border-t border-white/10 pt-2">
+            <div class="mt-2 space-y-1.5 border-t border-bdr pt-2">
               <For each={vm().serverRows}>
                 {row => (
                   <div
@@ -108,7 +107,7 @@ export const ExecutorSummary = () => {
                     data-testid={`executor-server-${row.server}`}
                     title={row.error ?? undefined}
                   >
-                    <span class="font-mono text-sm text-gray-300">{row.server}</span>
+                    <span class="font-mono text-sm text-primary">{row.server}</span>
                     <span class={`font-mono text-sm font-medium ${row.color}`}>
                       {row.countText}
                     </span>

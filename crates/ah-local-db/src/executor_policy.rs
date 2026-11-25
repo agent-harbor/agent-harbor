@@ -114,14 +114,14 @@ impl<'a> OrgExecutorPolicyStore<'a> {
         match row {
             None => Ok(OrgExecutorPolicy::defaults_for(org_id)),
             Some(row) => Ok(OrgExecutorPolicy {
-                org_id: row.try_get("org_id").map_err(Error::Database)?,
+                org_id: row.try_get("org_id").map_err(Error::from)?,
                 self_enroll_allowed: row
                     .try_get::<i64, _>("self_enroll_allowed")
-                    .map_err(Error::Database)?
+                    .map_err(Error::from)?
                     != 0,
-                policy_name: row.try_get("policy_name").map_err(Error::Database)?,
-                policy_version: row.try_get("policy_version").map_err(Error::Database)?,
-                access_epoch: row.try_get("access_epoch").map_err(Error::Database)?,
+                policy_name: row.try_get("policy_name").map_err(Error::from)?,
+                policy_version: row.try_get("policy_version").map_err(Error::from)?,
+                access_epoch: row.try_get("access_epoch").map_err(Error::from)?,
             }),
         }
     }
@@ -173,7 +173,7 @@ impl<'a> OrgExecutorPolicyStore<'a> {
             .fetch_one(tx.as_mut())
             .await?
             .try_get("access_epoch")
-            .map_err(Error::Database)?;
+            .map_err(Error::from)?;
         tx.commit().await?;
         Ok(OrgExecutorPolicy {
             org_id: org_id.to_string(),
@@ -220,7 +220,7 @@ impl<'a> OrgExecutorPolicyStore<'a> {
             .fetch_one(tx.as_mut())
             .await?
             .try_get("access_epoch")
-            .map_err(Error::Database)?;
+            .map_err(Error::from)?;
         tx.commit().await?;
         Ok(access_epoch)
     }

@@ -143,10 +143,10 @@ pub async fn open_sqlite_read_only(path: &Path) -> crate::Result<AnyPool> {
             path.display()
         )));
     }
-    let key = crate::daemon_db_key::daemon_database_key(path);
-    if key.is_none() {
-        refuse_unkeyed_open_of_encrypted_file(path)?;
-    }
+    // SDS3: the daemon key this process holds or loads for the file
+    // (`crate::daemon_db_key::key_for_open`); an encrypted file it has no key
+    // for is refused here, naming the file, before anything opens it.
+    let key = crate::daemon_db_key::key_for_open_async(path).await?;
     ensure_drivers_installed();
     let url = SqliteConnectOptions::new()
         .filename(path)
@@ -577,7 +577,7 @@ pub fn sqlite_file_is_plaintext(path: &Path) -> std::io::Result<bool> {
 /// file and corrupt it (issue
 /// `2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic`).
 /// The daemon opens its `daemon.sqlite` many times in one process, and each
-/// open looked at the header first ([`refuse_unkeyed_open_of_encrypted_file`]).
+/// open looks at the header first ([`crate::daemon_db_key::key_for_open`]).
 ///
 /// The read therefore goes through SQLite's default VFS
 /// (<https://www.sqlite.org/c3ref/vfs.html>, <https://www.sqlite.org/c3ref/io_methods.html>).
@@ -885,25 +885,6 @@ async fn convert_plaintext_sqlite_file(url: &str, key: &DatabaseKey) -> crate::R
             Err(crate::Error::DatabaseInUse { path, reason })
         }
     }
-}
-
-/// Refuse an open without a key of a SQLite file that is not plaintext: a
-/// SQLCipher file (SDS3, the encrypted `daemon.sqlite`), or a file that is not
-/// a database at all. Without this, the open would fail deep in the migration
-/// path with SQLite's "file is not a database", which names neither the file
-/// nor the remedy. A missing or empty file passes (the open creates it).
-fn refuse_unkeyed_open_of_encrypted_file(path: &Path) -> crate::Result<()> {
-    let length = match std::fs::metadata(path) {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(crate::Error::Io(error)),
-    };
-    if length == 0 || sqlite_file_is_plaintext(path).map_err(crate::Error::Io)? {
-        return Ok(());
-    }
-    Err(crate::Error::EncryptedWithoutKey {
-        path: path.to_path_buf(),
-    })
 }
 
 /// Whether the SQLite file behind `url` exists, is in WAL mode and is already
@@ -1711,6 +1692,16 @@ async fn ensure_no_hosted_security_layer(options: &PgConnectOptions) -> crate::R
     Ok(())
 }
 
+/// A `sqlx` pool log level (a `log::LevelFilter`) by name. `log` is not a
+/// dependency of this crate, whose dependency list the platform workspace's
+/// lock also records, so the type is inferred from the setter it is passed to.
+fn sqlx_level<L: std::str::FromStr>(name: &str) -> L
+where
+    L::Err: std::fmt::Debug,
+{
+    name.parse().expect("a valid log level name")
+}
+
 /// Connections in [`Database::read_pool`] of a SQLite file database. A few
 /// suffice: its reads are point lookups that take milliseconds.
 const SQLITE_READ_POOL_CONNECTIONS: u32 = 4;
@@ -1726,6 +1717,11 @@ fn sqlite_read_only_pool(connect_options: AnyConnectOptions, key: Option<Databas
         .min_connections(0)
         .max_connections(SQLITE_READ_POOL_CONNECTIONS)
         .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+        // HHP-M1: acquisitions reported at DEBUG, and slow ones (over 1 s) at
+        // WARN with that threshold, mark this pool's acquisitions as the read
+        // pool's (`ah_logging::hub_perf::pool_of_acquire`).
+        .acquire_time_level(sqlx_level("debug"))
+        .acquire_slow_threshold(Duration::from_secs(1))
         .idle_timeout(Duration::from_secs(600))
         .after_connect(move |conn, _meta| {
             let key = key.clone();
@@ -2071,18 +2067,17 @@ impl Database {
                 ));
             }
 
-            // SDS3: an open of the file this process holds the daemon key for
-            // (the daemon, or a child it handed the key to) is keyed with it,
-            // whichever opener asks (`crate::daemon_db_key`). Any other
-            // unkeyed open of an encrypted file fails here, naming the file,
-            // before anything touches it.
+            // SDS3: an open of a daemon database is keyed with the daemon key
+            // this process holds, was handed, or loads now, whichever opener
+            // asks (`crate::daemon_db_key::key_for_open`). Such a key never
+            // converts a plaintext file: only a key passed explicitly (the
+            // daemon's start-time open) does. An encrypted file this process
+            // has no key for fails here, naming the file, before anything
+            // touches it.
             let mut key = key;
             if key.is_none() && backend == DatabaseBackend::Sqlite && !is_in_memory {
                 if let Some(path) = sqlite_file_path_from_url(url)? {
-                    key = crate::daemon_db_key::daemon_database_key(&path);
-                    if key.is_none() {
-                        refuse_unkeyed_open_of_encrypted_file(&path)?;
-                    }
+                    key = crate::daemon_db_key::key_for_open_async(&path).await?;
                 }
             }
 
@@ -2209,7 +2204,12 @@ impl Database {
             let mut pool_options = AnyPoolOptions::new()
                 .min_connections(config.min_connections)
                 .max_connections(config.max_connections)
-                .acquire_timeout(Duration::from_secs(config.connect_timeout));
+                .acquire_timeout(Duration::from_secs(config.connect_timeout))
+                // HHP-M1: report every acquisition at TRACE, which marks this
+                // pool's acquisitions as the main pool's
+                // (`ah_logging::hub_perf::pool_of_acquire`); nothing logs them
+                // unless the subscriber's metrics layer or `RUST_LOG` asks.
+                .acquire_time_level(sqlx_level("trace"));
 
             if let Some(max_lifetime) = config.max_lifetime {
                 pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
@@ -2333,7 +2333,9 @@ impl Database {
         let mut pool_options = AnyPoolOptions::new()
             .min_connections(config.min_connections)
             .max_connections(config.max_connections)
-            .acquire_timeout(Duration::from_secs(config.connect_timeout));
+            .acquire_timeout(Duration::from_secs(config.connect_timeout))
+            // HHP-M1: timed as the main pool (see `Database::connect`).
+            .acquire_time_level(sqlx_level("trace"));
         if let Some(max_lifetime) = config.max_lifetime {
             pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
         }
@@ -2847,7 +2849,9 @@ impl Database {
         let mut pool_options = AnyPoolOptions::new()
             .min_connections(config.pool.min_connections)
             .max_connections(config.pool.max_connections)
-            .acquire_timeout(Duration::from_secs(config.pool.connect_timeout));
+            .acquire_timeout(Duration::from_secs(config.pool.connect_timeout))
+            // HHP-M1: timed as the main pool (see `Database::connect`).
+            .acquire_time_level(sqlx_level("trace"));
 
         if let Some(max_lifetime) = config.pool.max_lifetime {
             pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));

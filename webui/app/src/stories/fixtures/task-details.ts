@@ -14,7 +14,7 @@ import type {
   BranchMaintenanceStatusResponse,
   StartingPointImageGcStatusResponse,
 } from '@agent-harbor/rest-client';
-import type { ModifiedFile } from '../../components/task-details/file-types';
+import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 
 // =============================================================================
 // Session fixture
@@ -334,7 +334,7 @@ export const mockFileDiffs: Record<string, string> = {
 // Mock API data — models, repositories, branches
 // =============================================================================
 
-import type { DraftRepository } from '../../components/task-feed/draft/draftCardUtils';
+import type { DraftRepository } from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
 
 /**
  * Available models from the API. Arena options appear at the top.
@@ -405,7 +405,7 @@ export const mockAvailableBranches: string[] = [
 // Task list fixtures
 // =============================================================================
 
-import type { TaskListItemProps } from '../../components/task-details/TaskListItem';
+import type { TaskListItemProps } from '@agent-harbor/webui-shared/components/task-details/TaskListItem';
 
 export const mockTaskList: TaskListItemProps[] = [
   {

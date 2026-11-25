@@ -22,7 +22,7 @@ import {
   type PixelPoint,
 } from '@agent-harbor/webui-shared/viewmodel/feedback-annotation-vm';
 
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 
 export interface FeedbackAttachment {
   /** Stable id annotations use to name this attachment (falls back to src). */
@@ -70,7 +70,7 @@ export const MARK_LABELS: Record<AnnotationMark['kind'], string> = {
 const MarkShape: Component<{ mark: AnnotationMark; draft?: boolean }> = props => {
   const common = () => ({
     fill: 'none',
-    stroke: props.mark.kind === 'strikethrough' ? '#f87171' : '#f59e0b',
+    stroke: props.mark.kind === 'strikethrough' ? 'var(--status-error)' : 'var(--status-waiting)',
     'stroke-width': 3,
     'stroke-linecap': 'round' as const,
     'stroke-linejoin': 'round' as const,
@@ -166,7 +166,7 @@ export const RenderedHtmlFrame: Component<{
   return (
     <div
       ref={container}
-      class="relative overflow-hidden rounded border border-gray-700 bg-white"
+      class="relative overflow-hidden rounded border border-bdr-interactive bg-surface-inset"
       style={
         props.fill
           ? { width: '100%', height: '100%' }
@@ -256,7 +256,7 @@ export const AnnotatableAttachment: Component<{
             width={props.attachment.width}
             height={props.attachment.height}
             draggable={false}
-            class="block select-none rounded border border-gray-700 bg-gray-950"
+            class="block select-none rounded border border-bdr-interactive bg-surface-inset"
             classList={{ 'h-auto max-w-full': !props.fill, 'h-full w-full': !!props.fill }}
           />
         }
@@ -317,7 +317,7 @@ export const AnnotatableAttachment: Component<{
             <Present when={mark.kind === 'pin' ? mark : null}>
               {pin => (
                 <span
-                  class="pointer-events-none absolute flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-amber-500 text-[10px] font-bold text-gray-950 shadow"
+                  class="pointer-events-none absolute flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-status-waiting-fill text-[10px] font-bold text-on-waiting shadow"
                   style={{ left: `${pin().at.x * 100}%`, top: `${pin().at.y * 100}%` }}
                   data-testid="feedback-annotation-pin"
                 >

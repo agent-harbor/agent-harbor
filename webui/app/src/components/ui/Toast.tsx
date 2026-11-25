@@ -5,7 +5,7 @@
 import { createSignal, onMount, onCleanup, For } from 'solid-js';
 import { Effect } from 'effect';
 
-import { getLiveClock } from '~/services/clock';
+import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 
@@ -51,14 +51,14 @@ const ToastItem = (props: ToastItemProps) => {
 
     switch (type) {
       case 'success':
-        return `${baseStyles} bg-green-900/50 text-green-300 border border-green-700`;
+        return `${baseStyles} bg-status-success-bg text-status-success-text border border-status-success/50`;
       case 'error':
-        return `${baseStyles} bg-red-900/50 text-red-300 border border-red-700`;
+        return `${baseStyles} bg-status-error-bg text-status-error-text border border-status-error/50`;
       case 'warning':
-        return `${baseStyles} bg-yellow-900/50 text-yellow-300 border border-yellow-700`;
+        return `${baseStyles} bg-status-waiting-bg text-status-waiting-text border border-status-waiting/50`;
       case 'info':
       default:
-        return `${baseStyles} bg-cyan-900/50 text-cyan-300 border border-cyan-700`;
+        return `${baseStyles} bg-brand-light text-brand border border-bdr-active`;
     }
   };
 
@@ -124,8 +124,8 @@ const ToastItem = (props: ToastItemProps) => {
           class={`
             flex-shrink-0 rounded p-1 text-current transition-opacity
             hover:opacity-75
-            focus-visible:ring-2 focus-visible:ring-cyan-400
-            focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900
+            focus-visible:ring-2 focus-visible:ring-brand-primary
+            focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
           `}
           aria-label="Dismiss notification"
         >

@@ -7,8 +7,10 @@
  * Gates on the `teams` platform capability: in local / OSS mode the
  * `PlatformOnly` guard renders the UpgradeCTA stub, and in a platform deployment
  * it renders the real `TeamManagementPage` from the platform submodule via the
- * `@agent-harbor/platform-contract/team` seam. The shell injects the `apiClient`
- * and the org id resolved from the platform context; all team logic (create /
+ * `@agent-harbor/platform-contract/team` seam
+ * (pages/portal/TeamManagementPageView). The shell supplies the team calls
+ * (`usePortalPlatformServices`) and the org id resolved from the platform
+ * context; all team logic (create /
  * rename / delete teams, member roster + team-role assignment) lives in the
  * commercial component + its `team-management-vm` viewmodel.
  *
@@ -19,39 +21,22 @@
  * than calling the API with an empty org id.
  */
 
-import { Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { TeamManagementPage } from '@agent-harbor/platform-contract/team';
-import { apiClient } from '~/lib/api';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
+
 import { usePlatform } from '~/contexts/PlatformContext';
-
-function TeamManagementContent() {
-  const { user } = usePlatform();
-  const orgId = () => user()?.orgId ?? '';
-
-  return (
-    <Show
-      when={orgId()}
-      fallback={
-        <div class="mx-auto max-w-3xl px-4 py-8">
-          <h1 class="text-xl font-semibold text-heading">Teams</h1>
-          <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
-        </div>
-      }
-    >
-      <TeamManagementPage api={apiClient} orgId={orgId()} />
-    </Show>
-  );
-}
+import { TeamManagementPageView } from '~/pages/portal/TeamManagementPageView';
+import { createOrgPlatformPageVM } from '~/pages/portal/org-platform-page-vm';
+import { usePortalPlatformServices } from '~/pages/portal/platform-services-context';
 
 export default function TeamManagementRoute() {
+  const { user } = usePlatform();
+  const vm = createOrgPlatformPageVM(usePortalPlatformServices().teamManagement, {
+    orgId: () => user()?.orgId ?? '',
+  });
   return (
     <>
       <Title>Teams - Agent Harbor</Title>
-      <PlatformOnly feature="teams" featureLabel="Teams">
-        <TeamManagementContent />
-      </PlatformOnly>
+      <TeamManagementPageView vm={vm} />
     </>
   );
 }

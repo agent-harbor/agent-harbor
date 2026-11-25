@@ -10,10 +10,25 @@
  * sources for the task list, activity timeline, and file diff panels.
  */
 
-import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
+import {
+  Show,
+  createEffect,
+  createSignal,
+  on,
+  onCleanup,
+  onMount,
+  untrack,
+  type JSX,
+} from 'solid-js';
 
 import type { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm.js';
 import { trackScrollbarActivity } from '../../lib/scrollbar-activity.js';
+import {
+  CENTER_MIN_WIDTH_PX,
+  RESIZE_HANDLE_PX,
+  SIDEBAR_MIN_WIDTH_PX,
+  sidebarPresentation,
+} from '../../lib/shell-layout.js';
 import { barIconButtonClass } from './bar-icon-button.js';
 
 export interface TaskDetailsShellProps {
@@ -24,16 +39,14 @@ export interface TaskDetailsShellProps {
   class?: string;
   testId?: string;
   /**
-   * Show the task-list column at every width. By default it shows from the
-   * `lg` breakpoint up; a page whose list is its only navigation (the home
-   * page's tree) keeps it on narrow windows too.
+   * Show the task-list column at every width (the fixed mode only). By default
+   * it shows from the `lg` breakpoint up. The resizable mode shows a sidebar
+   * whenever its toggle is on, at every width (see `onSidebarHide`).
    */
   taskListAlwaysVisible?: boolean;
   /**
-   * Show the files sidebar at every width. By default it shows from the `xl`
-   * breakpoint up (in the resizable mode from `md` up, narrowed to fit, and at
-   * any width while it is widened to the full width), so that a phone keeps
-   * the centre column.
+   * Show the files sidebar at every width (the fixed mode only). By default it
+   * shows from the `xl` breakpoint up, so that a phone keeps the centre column.
    */
   filesAlwaysVisible?: boolean;
   /**
@@ -48,6 +61,24 @@ export interface TaskDetailsShellProps {
   expanded?: 'left' | 'right' | null;
   /** Called when a handle's double-click or Escape changes `expanded`. */
   onExpandedChange?: (side: 'left' | 'right' | null) => void;
+  /**
+   * Hides a sidebar, when the resizable shell closes one itself
+   * (shell-layout.ts, WUI-SH-12): narrower than both sidebars and the centre
+   * need, opening one sidebar hides the other; an overlay's close button or
+   * Escape hides it; and the window narrowing into the overlay width hides
+   * the sidebars that were beside the centre. Each is `'layout'`: the width,
+   * not the user, closed it, so the page hides it without changing the
+   * user's saved choice (`createShownSidebars`), which comes back with
+   * `onSidebarsFit`.
+   */
+  onSidebarHide?: (side: 'left' | 'right', cause: 'layout') => void;
+  /**
+   * The window widened back to where both sidebars fit beside the centre:
+   * the sidebars the width hid show again as the user left them.
+   */
+  onSidebarsFit?: () => void;
+  /** Each sidebar's name as a full-screen overlay (its dialog's name and title). */
+  sidebarLabels?: { left?: string; right?: string };
 }
 
 export interface TaskDetailsSidebarToggleButtonProps {
@@ -78,7 +109,16 @@ export interface TaskDetailsSidebarToggleButtonProps {
    * for a second one.
    */
   onMaximizedChange?: (maximized: boolean) => void;
+  /**
+   * The page has no such sidebar: the toggle is still drawn, at its place, in
+   * the bar buttons' disabled style, with this tooltip (TOP-66: "When a
+   * particular page doesn't have a right sidebar, we can gray its button out").
+   */
+  disabledReason?: string;
 }
+
+/** The tooltip of a right toggle on a page with no side panel (TOP-66). */
+export const NO_SIDE_PANEL_REASON = 'This page has no side panel';
 
 /** How long a sidebar toggle's single click waits for a second click (a double click). */
 export const SIDEBAR_TOGGLE_DOUBLE_CLICK_MS = 220;
@@ -127,6 +167,7 @@ export function TaskDetailsSidebarToggleButton(
           ? 'normal'
           : 'hidden';
   const label = () => {
+    if (props.disabledReason) return props.disabledReason;
     if (!props.onMaximizedChange) return baseLabel();
     return state() === 'maximized'
       ? `${baseLabel()}: click to restore the normal width, double-click or Shift+Enter to hide`
@@ -220,12 +261,13 @@ export function TaskDetailsSidebarToggleButton(
       onKeyDown={onKeyDown}
       onKeyUp={onKeyUp}
       class={`
-        ${barIconButtonClass({ on: props.active })} cursor-pointer touch-manipulation select-none
+        ${barIconButtonClass({ on: props.active && !props.disabledReason })} ${props.disabledReason ? '' : 'cursor-pointer'} touch-manipulation select-none
         ${props.class ?? ''}
       `}
+      disabled={props.disabledReason !== undefined}
       title={label()}
       aria-label={label()}
-      aria-pressed={props.active && !props.otherMaximized}
+      aria-pressed={props.active && !props.otherMaximized && !props.disabledReason}
       aria-keyshortcuts={props.onMaximizedChange ? 'Shift+Enter Shift+Space' : undefined}
       data-maximized={props.maximized ? '' : undefined}
       data-testid={`task-details-${props.side}-sidebar-toggle`}
@@ -246,10 +288,49 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
   );
 }
 
-const MIN_SIDEBAR = 220;
-/** The width of a resize handle between two columns (its `w-1`), px. */
-const HANDLE_PX = 4;
-const MIN_CENTER = 360;
+const MIN_SIDEBAR = SIDEBAR_MIN_WIDTH_PX;
+const HANDLE_PX = RESIZE_HANDLE_PX;
+const MIN_CENTER = CENTER_MIN_WIDTH_PX;
+
+/** The overlay's default names (`sidebarLabels`). */
+const OVERLAY_LABELS = { left: 'Conversations and branches', right: 'Side panel' } as const;
+
+/** The focusable elements inside `root`, in tab order (the overlay's focus trap). */
+function tabbables(root: HTMLElement): HTMLElement[] {
+  return Array.from(
+    root.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter(el => el.tabIndex >= 0 && !el.closest('[inert]') && el.getClientRects().length > 0);
+}
+
+/** A full-screen sidebar's top row: its name and its close button. */
+function OverlayBar(props: { label: string; onClose: () => void; side: 'left' | 'right' }) {
+  return (
+    <div class="flex h-9 flex-none items-center justify-between gap-2 border-b border-bdr px-inset-panel">
+      <h2 class="truncate text-xs font-medium text-secondary">{props.label}</h2>
+      <button
+        type="button"
+        class={`${barIconButtonClass()} cursor-pointer`}
+        aria-label={`Close the ${props.label.toLowerCase()}`}
+        title="Close (Esc)"
+        aria-keyshortcuts="Escape"
+        data-testid={`task-details-${props.side}-overlay-close`}
+        onClick={() => props.onClose()}
+      >
+        <svg
+          class="h-4 w-4"
+          fill="none"
+          stroke="currentColor"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <path stroke-linecap="round" stroke-width="1.75" d="M6 6l12 12M18 6L6 18" />
+        </svg>
+      </button>
+    </div>
+  );
+}
 
 /**
  * The widths the two sidebars get in a shell `width` px wide: what the viewer
@@ -310,8 +391,6 @@ function ResizeHandle(props: {
   onDrag: (dx: number) => void;
   onDragEnd: () => void;
   onToggleFull: () => void;
-  /** Extra classes (the breakpoint that hides the handle with its sidebar). */
-  class?: string | undefined;
 }): JSX.Element {
   let stop: (() => void) | undefined;
   onCleanup(() => stop?.());
@@ -381,7 +460,7 @@ function ResizeHandle(props: {
       aria-valuemin={Math.round(props.min)}
       aria-valuemax={Math.round(Math.max(props.min, props.max))}
       title="Drag or use the arrow keys to resize; double-click or Enter for full width"
-      class={`group relative w-1 flex-none cursor-col-resize touch-none transition-colors before:absolute before:inset-y-0 before:left-1/2 before:w-px before:-translate-x-1/2 before:bg-bdr-subtle hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none ${props.class ?? ''}`}
+      class={`group relative w-1 flex-none cursor-col-resize touch-none transition-colors before:absolute before:inset-y-0 before:left-1/2 before:w-px before:-translate-x-1/2 before:bg-bdr-subtle hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none`}
       data-testid={`task-details-${props.side}-resize-handle`}
       onPointerDown={start}
       onKeyDown={onKeyDown}
@@ -467,10 +546,104 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     raw = undefined;
     setDragging(false);
   };
+  // How the sidebars sit at this width (shell-layout.ts, WUI-SH-12): beside
+  // the centre, one at a time, or one as a full-screen overlay.
+  const presentation = () => sidebarPresentation(width());
+  const overlayMode = () => presentation() === 'overlay';
+  // The sidebar shown last, the one that stays where only one fits.
+  const [lastShown, setLastShown] = createSignal<'left' | 'right'>('right');
+  createEffect(
+    on(
+      () => [props.layout.isTaskListVisible, props.layout.isFilesVisible, presentation()] as const,
+      ([left, right, mode], prev) => {
+        const [wasLeft, wasRight, wasMode] = prev ?? [left, right, mode];
+        if (left && !wasLeft) setLastShown('left');
+        if (right && !wasRight) setLastShown('right');
+        if (mode === 'side-by-side') {
+          if (wasMode !== 'side-by-side') props.onSidebarsFit?.();
+          return;
+        }
+        const hide = (side: 'left' | 'right') => props.onSidebarHide?.(side, 'layout');
+        if (mode === 'overlay' && wasMode !== 'overlay') {
+          // The window narrowed past the centre's room: the sidebars beside
+          // it hide (the page alone); a toggle then opens one as an overlay.
+          if (left) hide('left');
+          if (right) hide('right');
+          return;
+        }
+        // Only one fits: opening one hides the other.
+        if (left && right) hide(untrack(lastShown) === 'left' ? 'right' : 'left');
+      },
+    ),
+  );
+  /** The sidebar shown as the full-screen overlay, if any. */
+  const overlaySide = (): 'left' | 'right' | null => {
+    if (!overlayMode()) return null;
+    const left = props.layout.isTaskListVisible;
+    const right = props.layout.isFilesVisible;
+    if (left && right) return lastShown();
+    return left ? 'left' : right ? 'right' : null;
+  };
+  const overlayLabel = (side: 'left' | 'right') =>
+    props.sidebarLabels?.[side] ?? OVERLAY_LABELS[side];
+  const closeOverlay = (side: 'left' | 'right') => {
+    if (props.expanded) props.onExpandedChange?.(null);
+    // A look at the sidebar where it does not fit; closing it keeps the
+    // user's choice for a wider window.
+    props.onSidebarHide?.(side, 'layout');
+  };
+  const asides: Partial<Record<'left' | 'right', HTMLElement>> = {};
+  // While an overlay is open: the page behind it does not scroll, the focus
+  // moves to its close button and stays inside it (the Tab trap below), and
+  // on close it returns to what opened it (the toggle).
+  createEffect(
+    on(overlaySide, side => {
+      if (!side || typeof document === 'undefined') return;
+      const html = document.documentElement;
+      const overflow = html.style.overflow;
+      html.style.overflow = 'hidden';
+      const opener = document.activeElement;
+      queueMicrotask(() =>
+        asides[side]
+          ?.querySelector<HTMLElement>(`[data-testid="task-details-${side}-overlay-close"]`)
+          ?.focus(),
+      );
+      onCleanup(() => {
+        html.style.overflow = overflow;
+        if (untrack(overlaySide) !== null) return;
+        const toggle = document.querySelector<HTMLElement>(
+          `[data-testid="task-details-${side}-sidebar-toggle"]`,
+        );
+        const back = opener instanceof HTMLElement && opener.isConnected ? opener : toggle;
+        back?.focus();
+      });
+    }),
+  );
+  const trapFocus = (side: 'left' | 'right', e: KeyboardEvent) => {
+    const panel = asides[side];
+    if (e.key !== 'Tab' || overlaySide() !== side || !panel) return;
+    const items = tabbables(panel);
+    if (items.length === 0) return;
+    const first = items[0]!;
+    const last = items[items.length - 1]!;
+    const active = document.activeElement;
+    if (e.shiftKey && (active === first || !panel.contains(active))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (active === last || !panel.contains(active))) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
   onMount(() => {
     const onKey = (e: KeyboardEvent) => {
       // Escape in a field is the field's (a draft, a composition), not the layout's.
-      if (e.key === 'Escape' && props.expanded && !e.defaultPrevented && !isEditable(e.target)) {
+      if (e.key !== 'Escape' || e.defaultPrevented || isEditable(e.target)) return;
+      const side = overlaySide();
+      if (side) {
+        e.preventDefault();
+        closeOverlay(side);
+      } else if (props.expanded) {
         e.preventDefault();
         props.onExpandedChange?.(null);
       }
@@ -478,7 +651,8 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     document.addEventListener('keydown', onKey);
     onCleanup(() => document.removeEventListener('keydown', onKey));
   });
-  const sideStyle = (side: 'left' | 'right') => {
+  const sideStyle = (side: 'left' | 'right'): JSX.CSSProperties => {
+    if (overlayMode()) return {};
     const full = props.expanded === side;
     const hidden = props.expanded !== null && props.expanded !== undefined && !full;
     return {
@@ -486,33 +660,53 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       transition: dragging() ? 'none' : 'width 150ms ease-out',
     };
   };
-  const centerHidden = () => props.expanded === 'left' || props.expanded === 'right';
-  // Only on a phone-sized window (below md) do the sidebars give way to the
-  // centre, unless the page keeps them at every width or the sidebar is widened
-  // to the full width. Above that a sidebar shows whenever its toggle is on,
-  // narrowed to fit (`fitSidebarWidths`): a breakpoint that hid it anyway made
-  // the toggle look dead on a 1280 px window.
-  const leftNarrowHidden = () => !props.taskListAlwaysVisible && props.expanded !== 'left';
-  const rightNarrowHidden = () => !props.filesAlwaysVisible && props.expanded !== 'right';
+  const centerHidden = () =>
+    !overlayMode() && (props.expanded === 'left' || props.expanded === 'right');
+  // A sidebar shows whenever its toggle is on, at every width: beside the
+  // centre, narrowed to fit (`fitSidebarWidths`), or, where it no longer fits
+  // beside it, as the full-screen overlay (a breakpoint that hid it whatever
+  // the toggle said made the toggle look dead).
+  const asideClass = (side: 'left' | 'right') => {
+    if (overlaySide() === side) return 'absolute inset-0 z-30 flex';
+    if (overlayMode()) return 'hidden';
+    return 'flex flex-none';
+  };
+  // Shown as the overlay, the sidebar is a modal dialog named after it.
+  const isOverlay = (side: 'left' | 'right') => overlaySide() === side;
+  const handles = () => !props.expanded && !overlayMode();
   return (
     <div
       ref={root}
-      class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-section ${props.class ?? ''}`}
+      class={`scrollbars-autohide relative flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-section ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
       data-expanded={props.expanded ?? undefined}
+      data-sidebars={presentation()}
     >
       <Show when={props.layout.isTaskListVisible}>
         <aside
+          ref={el => (asides.left = el)}
           // No border of its own: the resize handle after it draws the one
           // 1 px line between it and the centre (a border beside the handle's
           // line read as a double rule), and maximized it has no neighbour.
-          class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden bg-surface-section`}
+          class={`@container ${asideClass('left')} flex-col overflow-hidden bg-surface-section`}
           style={sideStyle('left')}
           data-testid="task-details-task-list-panel"
+          onKeyDown={e => trapFocus('left', e)}
+          role={isOverlay('left') ? 'dialog' : undefined}
+          aria-modal={isOverlay('left') ? 'true' : undefined}
+          aria-label={isOverlay('left') ? overlayLabel('left') : undefined}
+          data-overlay={isOverlay('left') ? '' : undefined}
         >
+          <Show when={overlaySide() === 'left'}>
+            <OverlayBar
+              label={overlayLabel('left')}
+              side="left"
+              onClose={() => closeOverlay('left')}
+            />
+          </Show>
           {props.taskList}
         </aside>
-        <Show when={!props.expanded}>
+        <Show when={handles()}>
           <ResizeHandle
             side="left"
             value={left()}
@@ -521,7 +715,6 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             onDrag={dx => drag('left', dx)}
             onDragEnd={dragEnd}
             onToggleFull={() => toggleFull('left')}
-            class={leftNarrowHidden() ? 'hidden md:block' : undefined}
           />
         </Show>
       </Show>
@@ -529,13 +722,17 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       <section
         class="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-section"
         classList={{ hidden: centerHidden() }}
+        // Under an overlay the page is inert: no focus, no pointer, no
+        // assistive technology (the overlay is modal).
+        inert={overlaySide() !== null || undefined}
+        aria-hidden={overlaySide() !== null ? 'true' : undefined}
         data-testid="task-details-activity-panel"
       >
         {props.center}
       </section>
 
       <Show when={props.layout.isFilesVisible}>
-        <Show when={!props.expanded}>
+        <Show when={handles()}>
           <ResizeHandle
             side="right"
             value={right()}
@@ -544,14 +741,26 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             onDrag={dx => drag('right', dx)}
             onDragEnd={dragEnd}
             onToggleFull={() => toggleFull('right')}
-            class={rightNarrowHidden() ? 'hidden md:block' : undefined}
           />
         </Show>
         <aside
-          class={`@container ${rightNarrowHidden() ? 'hidden md:flex' : 'flex'} min-w-0 flex-none flex-col overflow-hidden bg-surface-section`}
+          ref={el => (asides.right = el)}
+          class={`@container ${asideClass('right')} min-w-0 flex-col overflow-hidden bg-surface-section`}
           style={sideStyle('right')}
           data-testid="task-details-files-panel"
+          onKeyDown={e => trapFocus('right', e)}
+          role={isOverlay('right') ? 'dialog' : undefined}
+          aria-modal={isOverlay('right') ? 'true' : undefined}
+          aria-label={isOverlay('right') ? overlayLabel('right') : undefined}
+          data-overlay={isOverlay('right') ? '' : undefined}
         >
+          <Show when={overlaySide() === 'right'}>
+            <OverlayBar
+              label={overlayLabel('right')}
+              side="right"
+              onClose={() => closeOverlay('right')}
+            />
+          </Show>
           {props.files}
         </aside>
       </Show>

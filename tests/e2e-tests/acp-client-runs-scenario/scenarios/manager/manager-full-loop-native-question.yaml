@@ -1,0 +1,71 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The Manager's full loop on the native TUI path, case 2: a blocking question
+# is answered (milestone M15 of
+# milestones/2026-10-14-Inbox-Prioritization.milestones.org; served by
+# tests/manager_full_loop_e2e.rs).
+#
+# One mock serves both sides, routed by what each request says (see
+# manager-full-loop-native-continue.yaml):
+#
+# - `leaf`: a native TUI Claude Code session whose `manager.autoAnswer` is
+#   `questions`. It asks a genuine AskUserQuestion and holds on it. Its
+#   recorder's question pipe parks the question under the tool-use id.
+# - `manager`: the Manager's evaluation of the held question
+#   (Answer-Implementer-Question). It answers with the option that is NOT the
+#   recommended one, so only the Manager's choice explains what the leaf
+#   receives.
+#
+# The answer reaches the leaf through its recorder's question pipe
+# (DeliverManagerQuestionAnswer), which selects the option in Claude's
+# question dialog. The leaf's next request carries the tool result with that
+# option, and the leaf finishes its turn.
+name: manager_full_loop_native_question
+server:
+  roles:
+    leaf:
+      promptContains: 'FULL-LOOP-LEAF'
+      promptExcludes:
+        - 'Answer Implementer Question'
+        - 'Heartbeat Decision'
+    manager:
+      promptContains: 'Answer Implementer Question'
+timeline:
+  - role: leaf
+    userInputs:
+      - relativeTime: 0
+        input: 'FULL-LOOP-LEAF-QUESTION-TASK'
+  - role: leaf
+    agentQuestion:
+      answeredBy: manager
+      timeoutMs: 60000
+      questions:
+        - id: auth_method
+          prompt: 'Which authentication method should I implement?'
+          header: 'Auth'
+          kind: single_choice
+          options:
+            - id: jwt
+              label: 'JWT'
+              description: 'Stateless bearer tokens'
+              recommended: true
+            - id: sessions
+              label: 'Sessions'
+              description: 'Server-side session store'
+          expectedAnswer:
+            optionIds: [sessions]
+  - role: leaf
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-LEAF-QUESTION-ANSWERED'
+  - role: manager
+    userInputs:
+      - relativeTime: 0
+        input: 'Answer Implementer Question'
+  - role: manager
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The operator prefers server-side state here. {"action":"answer_blocking_question","answer":"Sessions"}'

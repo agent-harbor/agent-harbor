@@ -619,6 +619,12 @@ Configuration keys are therefore split into two classes:
     reported (see [`[repository-fetcher]`](#repository-fetcher-section)).
     The daemon goes further and reads the section only from the system,
     managed and user files.
+  - `[badges] merge-detector-interval` and `merge-detector-lookback`
+    (☐ badge M6, approval pending) — honoured only from trusted scopes
+    (`TrustedScopesOnly`), and read by the daemon only from the system,
+    managed and user files, as `[repository-fetcher]` is: a repository could
+    otherwise stop the periodic merge detector watching the user's requests
+    or make it pass at its floor (see [`[badges]`](#badges-section)).
   - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
     repository may turn reporting off (or into a dry run) and remove
     subsystems, never turn it on, and its `endpoint`, which would receive the
@@ -771,6 +777,302 @@ repo `.agents/config.toml` that requests `mode = "disabled"`, `allow-network = t
 (for a normal session) to no-weaker-than the user/system value, and (for a third-party
 grant) to the enforced floor or a refused launch — never to the relaxed repo values; and
 `--explain-security` MUST show both the requested and the effective constrained values.
+
+### Key scopes: daemon-wide and task-scoped keys
+
+> **Status:** ☐ Planned. Direction approved 2026-11-24 by operator (relayed
+> by fm-mgr); this text: approval pending. Only the statements marked
+> _(direction)_ restate the direction. Everything else in this section is a
+> proposal awaiting review, including the scope names, the layer sets, the
+> reporting format and the migration rule.
+>
+> **Milestones:** [2026-11-24-Configuration-Key-Scopes](../milestones/2026-11-24-Configuration-Key-Scopes.milestones.org)
+> (CKS-M0 to CKS-M3). Triggering defect:
+> [issues/2026-11-24-explain-security-reports-a-workspace-files-repository-fetcher-value-as-honoured-although-the-daemon-ignores-it.org](../issues/2026-11-24-explain-security-reports-a-workspace-files-repository-fetcher-value-as-honoured-although-the-daemon-ignores-it.org).
+
+The layer model above says which layers exist and how they combine. It does
+not say which layers a given key may come from. Each reader decides that for
+itself today, and the readers disagree:
+
+- the daemon's `[repository-fetcher]` reader admits the system, managed and
+  user files only ([`[repository-fetcher]` Section](#repository-fetcher-section));
+- `daemon.idle-timeout-secs` is read from the system and user files and the
+  environment, never a workspace's;
+- `[servers.<name>] enroll` and `join_vault` are read from the system, managed
+  and user layers;
+- `ah server start` takes `llm-proxy.allow-plain-http` from the system and
+  user files, the environment and the command line;
+- `user-config-location` is honoured only at system scope;
+- other daemon readers (the autostart self-heal, `daemon.accept-remote-tasks`,
+  the account limits scheduler and importer) resolve the configuration of
+  the daemon's working directory, so a workspace or database layer there
+  reaches them.
+
+`ah config --explain-security` knows none of these rules. It reports the
+monotonic policy floor over the layers of the directory it runs in, so for a
+key the daemon reads only from host files it can report a value as honoured
+that the daemon never sees. This section replaces the per-reader rules with
+one declaration per key.
+
+#### Requirements
+
+##### CKS-AREQ1: A daemon started from any directory applies each task's own configuration
+
+_(direction)_ The daemon can be started from any directory, and it can know
+about several workspaces. It applies the configuration of workspaces and
+repositories per task, not once for the directory it was started in.
+Observed by: two tasks in two workspaces, launched by one daemon, each
+resolving the task-scoped values of its own workspace and repository.
+
+##### CKS-AREQ2: Every configuration key declares its scope
+
+_(direction)_ The configuration system defines the scope of each
+configuration key. Observed by: every key the configuration schema describes
+having a declared scope, and no reader choosing its own layers.
+
+##### CKS-AREQ3: A daemon-wide key cannot be loaded from workspace settings
+
+_(direction)_ A key that affects the daemon's behaviour regardless of
+workspace is not loadable from workspace settings. Observed by: such a key
+set in a workspace file, at any revision, having no effect and being
+reported.
+
+##### CKS-AREQ4: Task-scoped keys can be set in the workspace
+
+_(direction)_ Keys that affect the tasks the daemon starts can be specified
+in the workspace. Observed by: a task-scoped key in a workspace file or
+repository file taking effect for tasks in that workspace, subject to the
+monotonic policy floor.
+
+##### CKS-AREQ5: One declaration for every reader and for the report
+
+_(direction, fm-mgr's restatement)_ `ah config --explain-security` reports
+from the same declarations the daemon and the per-task resolver read, so the
+three cannot disagree. Observed by: for every key, the report's effective
+value being the value its reader uses.
+
+#### The scopes (proposed)
+
+`Serves: CKS-AREQ1, CKS-AREQ2, CKS-AREQ3, CKS-AREQ4`
+
+Each key has exactly one scope:
+
+| Scope        | Read by                                                                                                                                                                                                                                                                         | Layers admitted                                                                                                                                                                                                                                                    |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `host`       | A long-lived process shared by every workspace on the host, for its own behaviour: the per-user daemon (`ah daemon serve`, `ah server start`, the auto-daemonization target) and its subsystems (repository fetcher, account limits scheduler, idle shutdown, fleet enrollment) | Built-in defaults, system, managed and user files. Never the workspace file (at any revision), a database layer, a repository file, or the repo-user file. The reading process's environment and command line only when the key's declaration admits them (below). |
+| `task`       | Whoever acts for one task or session: `ah agent start` and the launchers, and the daemon when it prepares, launches or observes the task (its telemetry table, its Extras scope, its credential projection)                                                                     | Every layer, resolved at the task's workspace and repository ([Per-task resolution](#per-task-resolution-proposed)).                                                                                                                                               |
+| `invocation` | The foreground `ah` process, for its own presentation: `ui`, the TUI keys, `editor`, `terminal-multiplexer`, `[keymap]`                                                                                                                                                         | Every layer, resolved at the invocation's working directory (or `--repo`), as `load_config` does today. The daemon never reads an invocation key.                                                                                                                  |
+
+Why a third scope: these keys are neither daemon-wide (a workspace may choose
+its own editor) nor about a task (a TUI launched outside any task reads
+them). Declaring them separately lets the daemon refuse to read one by
+accident, and lets `ah config --explain` say which process uses the value.
+Whether `invocation` should instead be folded into `task` is open (§ Open
+questions).
+
+A scope bounds the layers a key may come from; a key may admit fewer.
+`user-config-location` stays system-only within `host`, and a security-critical
+`task` key keeps its lattice. Scope and security-criticality are independent:
+`repository-fetcher.*` keys are `host` and security-critical, and the
+`[sandbox]` keys are `task` and security-critical.
+
+**The daemon's own environment and command line.** By default a `host` key
+does not admit the environment, `--config` or flags of the process that reads
+it. A daemon a CLI auto-started inherits the environment of the shell that
+started it, so admitting it would make the daemon's behaviour depend on how
+and where it was started, which is what CKS-AREQ3 rules out for workspace
+files. A key whose purpose is a per-process override declares
+`process-input = admitted` and names the variable or flag
+(`daemon.idle-timeout-secs` and `ah server start --idle-timeout`;
+`llm-proxy.allow-plain-http` for `ah server start`). Each such admission is
+listed in the key's section.
+
+#### The declaration (proposed)
+
+`Serves: CKS-AREQ2, CKS-AREQ5`
+
+The scopes are declared once, in `ah_config_types` beside
+`policy_floor::SecurityCriticalKey`: a table of dotted keys or section
+prefixes, each with its scope and, for a `host` key, whether process input is
+admitted. The longest matching prefix decides, so `repository-fetcher` covers
+the whole section and a key inside a section may override its section's
+entry.
+
+Every consumer reads this table and nothing else:
+
+- the loader (`config-core`), which applies it while building layers (below);
+- `load_host_config`, which becomes the only resolution a `host` reader uses;
+- the per-task resolver;
+- `ah config --explain`, `ah config --explain-security`, `ah config get` and
+  `ah config set`.
+
+Completeness is tested, not assumed. A test walks the schema `config-core`
+validates against (`config_core::schema::SchemaRoot`) and fails for any key
+with no explicit entry. A second test fails for any `SecurityCriticalKey`
+with no explicit entry. The table replaces `DAEMON_SCOPE_TAGS` and the scope
+filter of `resolve_repository_fetcher` (RSF-M1 amendment 27): the
+`[repository-fetcher]` keys are declared `host`, process input not admitted.
+
+#### Enforcement at load (proposed)
+
+`Serves: CKS-AREQ3, CKS-AREQ5`
+
+The loader applies scope admission to each layer before it applies pins and
+before the monotonic floor:
+
+1. **Scope admission.** A `host` key set in a layer its scope does not admit
+   is removed from that layer's document. The provenance records it as a scope
+   refusal: the key, the layer (with its loaded tier, so an enrolled workspace
+   file is named as such), and the key's scope.
+2. **Pins.** A pin a layer declares on a key that layer may not set is
+   refused and recorded with the existing refused pins, as an untrusted
+   layer's pin on a security-critical key is (`PinRefusal`). A workspace or
+   database layer therefore cannot pin a `host` key and so mask the user's own
+   value (the defect RSF-M1 amendment 34 avoided by loading host
+   configuration only).
+3. **Ordinary merge** over the admitted values.
+4. **Monotonic policy floor** over the admitted layers, then the third-party
+   grant floor, as in
+   [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor).
+
+A refused value does not stop the load. The layer's other keys load, and each
+`(layer, key)` pair is reported once per process as a warning naming the key
+and the layer, never the value. A committed workspace file that sets a
+daemon-wide key must not deny the CLI to everyone who checks the workspace
+out, for the reason an invalid workspace file is reported and skipped
+([A layer that does not load](#a-layer-that-does-not-load)). The behaviour
+matches `UntrustedValueIgnored` (ignored and reported), but the cause is the
+key's scope, not the layer's trust.
+
+Because refused values are removed at load, a `host` key resolves the same
+way in every directory. `ah config get repository-fetcher.interval` in a
+workspace prints the value the daemon uses.
+
+**Writes.** `ah config set --scope repo`, `--scope repo-user` and a write to
+the workspace file or a database layer of a `host` key fail, naming
+`--scope user` as the remedy. A database fragment write of a `host` key
+through the REST API is refused the same way. Nothing is written.
+
+#### Per-task resolution (proposed)
+
+`Serves: CKS-AREQ1, CKS-AREQ4`
+
+The daemon resolves `task` keys for each task, from that task's inputs:
+
+- the task's workspace root (the session's workspace path) and the workspace
+  file of that workspace's selected configuration source, with the tier its
+  loaded revision earns;
+- the repository root found from the workspace root by
+  [Repository discovery](#repository-discovery), with its repo and repo-user
+  files;
+- the database layers selected by the task's organization, team, workspace
+  identity and catalog repository (as the server's session resolution
+  selects them);
+- the launch request's own flags.
+
+The daemon's working directory is never an input. The daemon's own
+environment is not a task input either (open question 6).
+
+One resolver serves every reader of a task key: the daemon's executor and the
+launched `ah agent start`. Today these are two resolutions over different
+layer sets. The daemon's `resolve_session_config` has no workspace file
+layer. `ah agent start --cwd` resolves the workspace file and the database
+workspace layer from its `--cwd` with `load_config`. Under this proposal the
+daemon passes the inputs above explicitly. The launched process resolves with
+the same function and the same inputs, so both see the same layers. A daemon
+serving several workspaces thus applies each task's own workspace
+configuration, and the same `host` values to all of them.
+
+A task resolves once, at launch. A running task keeps that resolution, except
+where a key's section says it is re-read.
+
+#### Reporting (proposed)
+
+`Serves: CKS-AREQ5`
+
+`ah config --explain-security` and `ah config <key> --explain` add to each
+key's entry:
+
+- `key scope:` and the scope with its admitted layers, e.g.
+  `host (read by the daemon from the system, managed and user files)` or
+  `task (resolved for each task in its workspace and repository)`;
+- one `refused:` line per scope refusal, naming the layer and its tier, e.g.
+  `refused: workspace-file (enrolled revision) requested "1m" — a daemon-wide key is not read from workspace, database or repository layers`;
+- for a `host` key, the value from the host resolution as the effective value,
+  so the report shows what the daemon uses.
+
+The values printed are the ones the report prints today, and the report never
+prints the value of a secret. `ah config --explain` lists, for each layer, the
+number of keys refused from it by scope.
+
+#### Default scope and migration (proposed)
+
+`Serves: CKS-AREQ2`
+
+- **Default.** Until CKS-M1 classifies every key, a key with no entry is
+  `task`, which is what `load_config` admits today. The completeness tests
+  then make the default unreachable for every key the schema describes. A new
+  key without an entry fails the tests, so after CKS-M1 the default is only a
+  guard against keys outside the schema.
+- **First `host` set.** The keys whose spec sections already say they are
+  read from host files only, or that the daemon reads for its own behaviour:
+  every `[repository-fetcher]` key; the `[badges]` detector keys (badge M6);
+  `user-config-location` (system only);
+  `daemon.autostart`, `daemon.accept-remote-tasks`,
+  `daemon.idle-timeout-secs`; `[servers.<name>] enroll`, `join_vault`,
+  `vault_fingerprint` and `device_name`; the account limits scheduler's keys
+  (open question 3); `llm-proxy.allow-plain-http` as `ah server start` reads it.
+  CKS-M1 publishes the complete table in
+  [configuration-keys-inventory.md](configuration-keys-inventory.md).
+- **Behaviour change.** A `host` value set in a workspace, database or
+  repository layer is refused where some readers honoured it before. These are
+  the readers that resolved the daemon's working directory (the autostart
+  self-heal, `daemon.accept-remote-tasks`, the account limits scheduler and
+  importer). CKS-M1 lists each reader it moves to the host resolution. The
+  loader's warning and the `refused:` line are how a user finds such a value.
+  Nothing is migrated automatically, because the right destination (the user
+  file or the managed file) is the user's choice.
+
+#### Open questions
+
+1. **Database organization and team layers for `host` keys.** They are
+   administratively authored, not workspace settings, but which organization
+   applies depends on the task, and a server serves several. Proposed:
+   refused for `host` keys (RSF-M1 amendment 27's rule), with an organization
+   that wants to set a device-wide key doing so through the managed file its
+   deployment tool writes. Alternative: admitted on a device daemon signed in
+   to exactly one organization.
+2. **The daemon's environment and command line.** Proposed: not admitted
+   unless declared. Today the existing rules disagree: `daemon.idle-timeout-secs`
+   and `llm-proxy.allow-plain-http` admit the environment, and
+   `[repository-fetcher]` ignores it.
+3. **Keys with a daemon default that a workspace or task may narrow.** The
+   account limits probe's `enabled` "may be turned off by a repository", but
+   the scheduler is daemon-wide and no repository is in its resolution.
+   `[inbox] default-priority` sets a session's priority per task, while the
+   daemon orders the inbox from host configuration. A workspace may want its
+   own remotes left out of background fetching, while
+   `repository-fetcher.exclude` is `host`. Options: a
+   fourth scope (`host`, narrowable per task, combined by the key's lattice),
+   or declaring such keys as two keys.
+4. **`invocation` as its own scope** or a case of `task` (the foreground
+   process acting for the workspace it runs in).
+5. **The REST server's TOML file.** `ah-rest-server --config` sections
+   (`[workspace-feed]`, `[named-starting-points]`, `[repository-fetcher]`,
+   `[llm-proxy]`) are read only by the server and are `host` by nature.
+   Proposed: declared in the same table, so the report and the inventory list
+   them. Open: whether `ah server start`, which reads the same keys from the
+   `ah` configuration, should read only `host`-admitted layers for all of
+   them.
+6. **A task's environment layer.** The launched `ah agent start` inherits the
+   daemon's environment, minus the server's secrets and the variables a launch
+   removes. Its environment layer is therefore the environment of whatever
+   shell started the daemon. Proposed: open. Whether a task's environment
+   layer should hold only the variables the launch request carries is a
+   separate change with its own compatibility cost.
+7. **Reporting for one task.** Whether `ah config --explain-security` needs a
+   `--session <id>` form that explains the resolution a running task used, as
+   opposed to the one the current directory would get.
 
 ### Non-overridable pins (generalized)
 
@@ -1662,6 +1964,16 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   host, as `ah session new` resolves it.
 - `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
   that same `default-agents` entry; when it names none, the agent's own default.
+- `manager.executor`: **Flag** `--manager-executor`, **ENV** `AH_MANAGER_EXECUTOR`. The executor
+  (a name or id, as `ah task create --executor` names one) an unpinned Manager session runs on
+  (operator decision, 2026-11-24: "The user can start by designating an executor and the system
+  can use its standard algorithm to pick an executor when it's not specified.";
+  [Manager-Agent.md → FM-AREQ51](Manager-Agent.md#fm-areq51-the-manager-session-is-placed-like-any-session-on-any-server)).
+  Default: none, and the standard executor selection picks one, as for a task without
+  `--executor`. A Manager session whose launch configuration pins its executor (a baseline and
+  its forks) runs on the executor that started its baseline and ignores this key. A named
+  executor the server does not have is refused, as a task's is, and the Manager is reported as
+  unavailable with that reason in `GET /api/v1/manager/status`.
 - ☐ Proposed: `manager.account`: **ENV** `AH_MANAGER_ACCOUNT`. The account every launch of
   the Manager's sessions names, as `--account` names one: the provider's prompt cache is per
   account, so a Manager whose sessions share a cached prefix (a proxy-fed baseline and its
@@ -2204,7 +2516,10 @@ section only from the system file, the account's managed file and the user's
 own file: a value in any other layer (a repository's `.agents/config.toml`, a
 workspace file even at its enrolled revision, a database layer, the
 environment, the command line) is ignored and logged with its scope, because
-the daemon is a machine-wide background job, not a per-workspace process. A
+the daemon is a machine-wide background job, not a per-workspace process.
+(☐ Proposed: this filter becomes the section's `host` scope,
+[Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys), so
+`ah config --explain-security` reports the value the daemon uses.) A
 malformed or out-of-range value in those files turns the daemon's fetcher off
 (logged with the key; `ah workspace repos` shows the model as not being
 refreshed) and the rest of the daemon runs; so does one of those files that
@@ -2263,6 +2578,79 @@ mirror-location = "reprobuild-clones"
   loaded and again at boot.
 - On the server, `interval` replaces the workspace feed's
   `ServerConfig::workspace_feed_sweep_interval` (RSF-M2).
+
+### `[badges]` Section
+
+☐ Badge milestone M6 (operator decision 2026-11-24, D7: make the periodic merge
+detector's cadence and lookback configurable; relayed by fm-mgr. The section
+name, the key names, the bounds and the readers below: approval pending). The
+daemon-wide settings of the
+[periodic git merge detector](Public-Telemetry-Badges.md) (`DetectorSettings`
+in `ah-rest-server`; `BadgesConfig` in `ah-config-types`).
+
+The section is `[badges]` rather than a part of `[repository-fetcher]` because
+the detector is a consumer of the fetcher, not the fetcher: the fetcher's
+section is shared with the REST server's TOML file under
+`deny_unknown_fields` and describes fetching alone, and the badge's other
+settings are per user (`TelemetryBadgeConfig`, stored in the database), so
+they have no TOML section to extend. `[badges]` holds only keys of the
+machine's own badge work.
+
+Both keys are `host` scope in the
+[Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys) proposal: the
+detector is one per daemon and watches the requests of every workspace on
+the machine. Until that proposal is implemented they are read exactly as
+`[repository-fetcher]` is, by the same reader
+(`ah_config_types::host_section`, the daemon scopes `system`, `managed` and
+`user`): from the system file, the account's managed file and the user's own
+file only. A value in any other layer (a repository's `.agents/config.toml`,
+a workspace file even at its enrolled revision, a database layer, the
+environment, `--config` or the command line) is ignored and logged with its
+scope. Both keys are also
+[security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
+with the `TrustedScopesOnly` rule, so `ah config --explain-security` lists
+them and reports a repository's value as ignored. (It does not yet report an
+enrolled workspace file's or the environment's value as ignored, though the
+daemon ignores it: the defect recorded for `[repository-fetcher]` in
+`issues/2026-11-24-explain-security-reports-a-workspace-files-repository-fetcher-value-as-honoured-although-the-daemon-ignores-it.org`,
+which the `host` scope of CKS-M1 resolves for both sections.)
+
+| Key                              | Type     | Purpose                                                                                                                                                                           | Default |
+| -------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `badges.merge-detector-interval` | duration | How often the detector folds its candidates again, runs a full pass and retries undelivered observations. A fetch that moves a watched remote is judged at once, whatever this is | `1m`    |
+| `badges.merge-detector-lookback` | duration | The oldest request the detector watches, by when a session first opened it                                                                                                        | `90d`   |
+
+```toml
+[badges]
+merge-detector-interval = "5m"
+merge-detector-lookback = "30d"
+```
+
+- Durations use the duration-string form of
+  [`[repository-fetcher]`](#repository-fetcher-section) (`15m`, `1h`, `7d`; a
+  bare number is seconds) and are written as strings.
+- `merge-detector-interval` is at least `10s`: each pass reads the request
+  events of every badge owner on the machine and the fetcher's tables, and a
+  shorter cadence would keep the database busy for no gain, since a
+  fetcher round (the only thing that can show a merge) triggers a judgment
+  of its own.
+- `merge-detector-lookback` is positive and at most `90d`, the badge's longest
+  window: a request opened earlier counts in no window, so watching it longer
+  would change no badge while keeping its head and the fetcher's interest in
+  its remote.
+- **Readers.** The device daemon (`ah daemon serve`) and `ah server start`
+  each read the section from their own host configuration as above; both
+  default to `1m` and `90d` (there is no per-process default, unlike the
+  fetcher's interval). The standalone `ah-rest-server` reads a `[badges]`
+  table from its own TOML file (unknown keys refused). A multi-tenant
+  server runs no detector and ignores the section.
+- **Refusal.** A malformed or out-of-range value in the files the daemon reads
+  (or one of those files that does not load at all) turns the periodic
+  detector off, logged with the key or the file, and the rest of the daemon
+  (the fetcher included) runs: running on the defaults would watch requests
+  the user chose not to, or at a cadence they turned down. A session's
+  finalization still observes merges (M3). The standalone `ah-rest-server`
+  refuses to start, as for `[repository-fetcher]`.
 
 ### Repository LLM Provider/Account Policy and Credential Switching
 

@@ -149,7 +149,7 @@ export const OrgInspectionDrawer = (props: OrgInspectionDrawerProps) => {
     role()?.title ?? role()?.id ?? person()?.name ?? person()?.id ?? props.selection.id;
   return (
     <aside
-      class="w-full shrink-0 border-l border-bdr-subtle bg-surface-page p-4 lg:w-96"
+      class="h-full min-h-0 w-full overflow-y-auto p-4"
       aria-labelledby="drawer-heading"
       data-testid="inspection-drawer"
     >
@@ -164,7 +164,7 @@ export const OrgInspectionDrawer = (props: OrgInspectionDrawerProps) => {
         </div>
         <button
           type="button"
-          class="rounded p-1 text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+          class="rounded p-1 text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
           aria-label="Close inspection drawer"
           data-testid="drawer-close"
           onClick={() => props.onClose()}

@@ -221,7 +221,7 @@ export class TokenUsageVM {
    * Determines semantic usage level based on percentage thresholds.
    *
    * The ViewModel exposes semantic state, not colors. The View layer maps
-   * usageLevel to CSS classes (e.g., 'low' -> text-green-400, etc.).
+   * usageLevel to CSS classes (e.g., 'low' -> text-status-success, etc.).
    *
    * Thresholds (from M5 spec):
    * - low:    0-79%  (safe, green in View)

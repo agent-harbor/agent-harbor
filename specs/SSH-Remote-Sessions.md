@@ -660,6 +660,20 @@ AF_UNIX or loopback-TCP endpoint that OpenSSH-for-Windows can forward.
   session, a detached agent with no FS or command traffic for the whole timeout
   loses its daemon. The hold is taken on Unix clients only; on a Windows client,
   whose forward is not yet reachable from `std` (M6), it is a no-op.
+- **Forward lifetime.** The local end of each forward is a listener inside
+  the session's SSH ControlMaster: the `ssh -N -L` client that requests it
+  over the control socket hands it to the master and exits. A master with
+  `ControlPersist` exits once that long has passed with no channel open, and
+  its listeners go with it while their socket files remain, so a client then
+  gets `ECONNREFUSED` from a session whose daemon is still running.
+  `RemoteSession::open` therefore starts the ControlMaster with a
+  `ControlPersist` no shorter than the managed idle timeout (a configured
+  longer value, or OpenSSH's indefinite `0`, is kept). Every connection
+  through a forward is a channel of the master, so the master's countdown and
+  the daemon's idle clock run over the same gaps: the forwards accept for as
+  long as the daemon may still serve them, and an abandoned master still
+  exits. The cost is that the master of an owner that crashed without
+  `close()` lingers, like its daemon, for up to the idle timeout.
 
 ## 8. Performance
 
@@ -694,10 +708,11 @@ local AgentHarborFS) is part of the hardening milestone.
   connection teardown and shutdown. Signal, explicit-close, and idle-timeout
   shutdown paths sweep the complete session scratch directory.
 - **Detached `ah task --remote` local transport:** the task launcher currently
-  transfers the two `ssh -N -L` forwards and ControlMaster out of Rust ownership
-  so the multiplexer-hosted agent can outlive the command that created it. The
-  managed daemon timeout bounds remote resources, but cannot signal those local
-  SSH processes. Agent-exit supervision for this intentionally detached local
+  transfers the ControlMaster, which holds both forwards' listeners (§7
+  "Forward lifetime"), out of Rust ownership so the multiplexer-hosted agent
+  can outlive the command that created it. The master exits after the same
+  no-connection period that idles the daemon out, but nothing ties it to the
+  agent's exit. Agent-exit supervision for this intentionally detached local
   transport remains required; transport loss or remote idle cleanup must not be
   documented as providing it.
 - **Stale deploy:** checksum mismatch triggers re-upload.

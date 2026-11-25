@@ -566,6 +566,7 @@ pub(crate) fn to_wire(record: &ProposalRecord) -> Proposal {
         arguments: record.arguments.clone(),
         amount_usd: record.amount_usd,
         session_id: record.session_id.clone(),
+        policy_revision: None,
         artifact_path: record.artifact_path.clone(),
         summary: record.summary.clone(),
         supporting_documents: record.supporting_documents.clone(),
@@ -809,6 +810,14 @@ pub async fn create_proposal(
         "held a write-gated tool call as an approval proposal"
     );
     let answer = held.agent_answer();
+    let policy_revision = Box::pin(proposal_policy_revision(
+        &state,
+        &tenant_ctx,
+        held.record.session_id.as_deref(),
+    ))
+    .await;
+    let mut proposal = to_wire(&held.record);
+    proposal.policy_revision = policy_revision;
     Ok((
         StatusCode::CREATED,
         Json(CreateProposalResponse {
@@ -816,7 +825,8 @@ pub async fn create_proposal(
             proposal_id: held.record.id.clone(),
             artifact_path: held.record.artifact_path.clone(),
             approval_category: answer["approval_category"].as_str().unwrap_or_default().to_string(),
-            proposal: to_wire(&held.record),
+            proposal,
+            policy_revision,
         }),
     ))
 }
@@ -897,7 +907,42 @@ pub async fn get_proposal(
 ) -> ServerResult<Json<Proposal>> {
     ensure_supported(&state)?;
     let record = proposal_store(&state, &tenant_ctx).get(&id).await.map_err(store_error)?;
-    Ok(Json(to_wire(&record)))
+    let mut proposal = to_wire(&record);
+    proposal.policy_revision = Box::pin(proposal_policy_revision(
+        &state,
+        &tenant_ctx,
+        record.session_id.as_deref(),
+    ))
+    .await;
+    Ok(Json(proposal))
+}
+
+/// The current revision of the capability policy session `session_id`'s
+/// workspace reads, carried by every answer to the gateway about a held call
+/// (`specs/Interactive-Login-Requests.md` APR-AREQ11). `None` when it cannot
+/// be read: the answer is still given, without it.
+async fn proposal_policy_revision(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: Option<&str>,
+) -> Option<u64> {
+    let workspace = match session_id {
+        Some(session) => crate::handlers::capability_policy::session_workspace(
+            state.db.as_ref(),
+            tenant,
+            session,
+        )
+        .await
+        .ok()?,
+        None => None,
+    };
+    crate::handlers::capability_policy::policy_revision(
+        state.db.as_ref(),
+        tenant,
+        workspace.as_deref(),
+    )
+    .await
+    .ok()
 }
 
 // ---------------------------------------------------------------------------

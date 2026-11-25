@@ -62,8 +62,13 @@ never leaves the front-end as coordinates or camera frames.
 
 - Controlling the UI by gaze (selecting, scrolling or clicking by looking).
 - Attention analytics, or any use of gaze outside an utterance's span.
+  (☐ _Proposed amendment, 2026-11-24, awaiting the operator:_ one exception,
+  the opt-in [reading estimate](#reading-estimate-statusproposed), which
+  reduces gaze records to word counts inside the front-end.)
 - Recording or transmitting camera frames or raw gaze coordinates.
-- Diagnosing or measuring the user (reading speed, fatigue, health).
+- Diagnosing or measuring the user (reading speed, fatigue, health). The
+  reading estimate uses a fixed reading cap, not a measured speed, and is
+  not a diagnosis.
 - Working around a platform's gaze privacy restrictions.
 
 ## Terms
@@ -221,6 +226,30 @@ tracker, a webcam and the baseline.
 4. **Context for agents.** In a prepared call, and in what a session
    receives, gaze context is delivered with the transcript
    ([Voice Channel](Voice-Channel.md)).
+
+## Reading estimate `[status:proposed]`
+
+Proposed 2026-11-24, awaiting the operator, for
+[FBAL-AREQ12](Fleet-Balance/Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity):
+operator capacity estimates how much the operator reads, "slighly more
+accurately when gaze tracking hardware is available - there is already a
+spec for this" (the operator, verbatim). A fifth consumer, separate from the
+four above:
+
+<!-- cspell:ignore slighly -->
+
+- **What it computes.** In the front-end, for each gaze record whose object is
+  text: `min(words(object), dwell_ms / 1000 × cap_wpm / 60) × quality`,
+  summed per surface per minute
+  ([Operator-Capacity.md → S6](Fleet-Balance/Operator-Capacity.md#s6-estimated-reading)).
+  `cap_wpm` is a fixed ceiling (default 300), not the user's measured speed.
+- **What leaves the front-end.** Only the per-minute word count per surface,
+  to the user's local daemon. No `ref`, `label`, timing, dwell or quality
+  leaves it, and the records it reads are the ring buffer's, discarded as
+  they are today.
+- **Consent.** Its own opt-in (`operator_signals.reading.gaze`), on top of
+  `eye_tracking.enabled`, disclosed separately; the eye-tracking stop control
+  stops it too.
 
 ## Privacy and Consent
 

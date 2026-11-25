@@ -2659,6 +2659,118 @@ export interface RepositoryBranchesResponse {
 }
 
 // =============================================================================
+// Autocomplete (specs/REST-Service/API.md "Repository Autocomplete" and
+// "Composer Autocomplete")
+// =============================================================================
+
+/** `GET /api/v1/repositories/{id}/autocomplete` query (the contract's `AutocompleteQuery`). */
+export interface RepositoryAutocompleteQuery {
+  q?: string;
+  /** Any of `files`, `workflows`, `workspace-terms`, `paths`, `commands`. */
+  types?: Array<'files' | 'workflows' | 'workspace-terms' | 'paths' | 'commands'>;
+  limit?: number;
+  includeHidden?: boolean;
+  currentPath?: string;
+}
+
+/** The contract's `AutocompleteResponse`: each list present when its type was asked for. */
+export interface RepositoryAutocompleteResponse {
+  repositoryId: string;
+  query: string;
+  files?: Array<{
+    path: string;
+    type?: 'file' | 'directory' | string;
+    basename?: string;
+    relevanceScore: number;
+  }>;
+  workflows?: Array<{
+    name: string;
+    path: string;
+    description?: string | null;
+    relevanceScore: number;
+  }>;
+  'workspace-terms'?: Array<{ term: string; context?: string | null; relevanceScore: number }>;
+  paths?: Array<{ path: string; type: string; basename: string; relevanceScore: number }>;
+  commands?: Array<{
+    command: string;
+    subcommands?: string[];
+    description?: string | null;
+    relevanceScore: number;
+  }>;
+}
+
+/** The composer's trigger (API.md "Composer Autocomplete"). */
+export type ComposerAutocompleteTrigger = 'at' | 'slash' | 'backtick' | 'term';
+
+/**
+ * `GET /api/v1/autocomplete` query: the token (`trigger` + `needle`, or
+ * `line` + `cursor` for the server to tokenize) and what it completes
+ * against (exactly one of `repositoryId`, `sessionId`, `workspaceId`).
+ */
+export interface ComposerAutocompleteQuery {
+  trigger?: ComposerAutocompleteTrigger;
+  needle?: string;
+  line?: string;
+  cursor?: number;
+  /** `new-task` (default without `sessionId`) or `session`. */
+  mode?: 'new-task' | 'session';
+  repositoryId?: string;
+  /** With `repositoryId`: the branch the new task starts from (default: the default branch). */
+  branch?: string;
+  sessionId?: string;
+  workspaceId?: string;
+  limit?: number;
+}
+
+export type ComposerAutocompleteItemKind =
+  | 'workspace-file'
+  | 'file'
+  | 'directory'
+  | 'workflow'
+  | 'agent-command'
+  | 'command'
+  | 'term';
+
+export interface ComposerAutocompleteItem {
+  label: string;
+  /** Replaces the token, the trigger included. */
+  replacement: string;
+  kind: ComposerAutocompleteItemKind;
+  detail?: string | null;
+  score: number;
+  /** Accepting it keeps the menu open (a directory, a command with subcommands). */
+  keepOpen?: boolean;
+}
+
+export interface ComposerAutocompleteResponse {
+  trigger: ComposerAutocompleteTrigger | null;
+  needle: string;
+  /** Offsets into `line` (UTF-16 code units); null in the `trigger`/`needle` form. */
+  tokenStart: number | null;
+  tokenEnd: number | null;
+  mode: 'new-task' | 'session';
+  items: ComposerAutocompleteItem[];
+  /** The two-part ghost text after the typed token; null when none. */
+  ghost: { shared: string; shortest: string } | null;
+  /** The file or term index is still being built: the list may grow; ask again. */
+  indexing: boolean;
+}
+
+/** `GET /api/v1/prompt-history` (API.md "Prompt History"). */
+export interface PromptHistoryQuery {
+  mode?: 'new-task' | 'session';
+  repositoryId?: string;
+  sessionId?: string;
+  workspaceId?: string;
+  limit?: number;
+}
+
+export interface PromptHistoryResponse {
+  /** Newest first, without consecutive duplicates. */
+  items: Array<{ text: string; at: string; sessionId?: string | null }>;
+}
+
+// =============================================================================
 // Extras Management Types (EX5 — `/api/v1/extras`)
 // =============================================================================
 // These mirror the Rust contract types in
@@ -6719,6 +6831,13 @@ export interface RespondToFeedbackResponse {
   response: unknown;
   /** Optional user response comment */
   comment?: string;
+  /**
+   * `false` when the server took the request but could not deliver the answer;
+   * the client throws `AnswerNotAcceptedError` for it, so a caller never sees it.
+   */
+  accepted?: boolean;
+  /** Why the answer was not accepted (a machine-readable code), with `accepted: false`. */
+  reason?: string;
 }
 
 // =============================================================================
@@ -9205,6 +9324,13 @@ export interface AccountLimits {
    * predates it, which reads as `unknown`.
    */
   five_hour_limit?: AccountFiveHourLimit;
+  /**
+   * The latest decision by which a new session was bound to the account, as
+   * a proxy host reported it (EWS10; spec § REST API, "`latest_binding`").
+   * Absent for an account never bound through a proxy and from a hub that
+   * predates it: show nothing then.
+   */
+  latest_binding?: AccountLatestBinding;
   /** The plan tier after the 2026-10-30 rename (AL48): Pro, Max or Ultra; `anthropic` accounts only. */
   plan?: AccountPlan;
   /**
@@ -9733,6 +9859,29 @@ export interface AccountLimitObservationsBatch {
   roster?: AccountLimitsRoster;
   /** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
   device_status?: AccountLimitsDeviceStatus;
+  /**
+   * A proxy host's latest binding per account since the hub last acknowledged
+   * them (EWS10): accepted only from a proxy credential, at most one element
+   * per account.
+   */
+  bindings?: AccountBindingUpload[];
+}
+
+/**
+ * An account's latest binding (EWS10): the decision reason and whether the
+ * weekly reset ordering decided it (`ah_rest_api_contract::AccountLatestBinding`).
+ */
+export interface AccountLatestBinding {
+  /** `policy`, `load_fallback`, `only_account`, … */
+  reason: string;
+  reset_ordering_decided: boolean;
+  /** When the binding was made, on the proxy host's clock (Unix ms). */
+  at_ms: number;
+}
+
+/** One element of a batch's `bindings` (EWS10): the account and its latest binding. */
+export interface AccountBindingUpload extends AccountLatestBinding {
+  account_id: string;
 }
 
 /**
@@ -10607,6 +10756,37 @@ export interface ApprovalDecisionRecord {
   approvedText?: string;
   edited: boolean;
   reason?: string;
+  /** Who settled it (APR-AREQ9): a person, a grant or the workspace policy. */
+  kind?: DecisionKind;
+  /** For a policy settlement, `policy:<policy id>@<revision>`. */
+  subject?: string;
+  /** For a policy settlement, the entry that decided. */
+  policy?: PolicySettlement;
+}
+
+/** Who settled a request (APR-AREQ9). */
+export type DecisionKind = 'person' | 'grant' | 'policy';
+
+/** The entry of the workspace policy that settled a step (APR-AREQ9). */
+export interface PolicySettlement {
+  scope: 'org' | 'workspace';
+  /** The workspace whose policy it was; absent for the tenant default. */
+  workspace?: string;
+  revision: number;
+  key: string;
+  context: PolicyContext;
+  effect: PolicyEffect;
+}
+
+/** A step the workspace policy settled, waiting out its cancel window (APR-AREQ9). */
+export interface ApprovalPendingPolicy {
+  policyId: string;
+  settlement: PolicySettlement;
+  capabilities: string[];
+  /** The entries a use was recorded on; omitted when there are none. */
+  uses?: string[];
+  /** When it runs unless cancelled (ISO 8601). */
+  runsAt: string;
 }
 
 /** A granted step waiting out its cancel window. */
@@ -10663,6 +10843,12 @@ export interface ApprovalRequest {
    */
   alsoCoveredBy?: string[];
   pendingGrant?: ApprovalPendingGrant;
+  /** A step the workspace policy settled, waiting out its cancel window. */
+  pendingPolicy?: ApprovalPendingPolicy;
+  /** Who settled it: `person`, `grant:<id>` or `policy:<id>@<revision>`. */
+  settledBy?: string;
+  /** The current revision of the policy the step's workspace reads (answers to an agent). */
+  policyRevision?: number;
   audit: ApprovalAuditEntry[];
   links: { self: string; decision: string; withdraw: string };
 }
@@ -10671,6 +10857,192 @@ export interface ApprovalRequest {
 export interface ApprovalRequestListResponse {
   items: ApprovalRequest[];
   total: number;
+}
+
+// ---------------------------------------------------------------------------
+// The capability policy (specs/Interactive-Login-Requests.md APR-AREQ7 to
+// APR-AREQ11). These mirror `crates/ah-rest-api-contract/src/capability_policy.rs`
+// and the policy types of `approvals.rs`.
+// ---------------------------------------------------------------------------
+
+/** What the policy does with an operation, loosest first. */
+export type PolicyEffect = 'unattended' | 'approval' | 'denied';
+
+/** Who asks for a step: an agent session, or the server for a trigger. */
+export type PolicyContext = 'session' | 'trigger';
+
+/** How consequential a capability's step is, least to most. */
+export type CapabilityClass =
+  | 'read'
+  | 'local'
+  | 'draft'
+  | 'record'
+  | 'outward'
+  | 'spend'
+  | 'binding';
+
+/** The presets Agent Harbor owns (APR-AREQ8), strictest first. */
+export type PolicyPreset =
+  | 'approve-all'
+  | 'standard'
+  | 'unattended-reads'
+  | 'unattended-drafts'
+  | 'unattended-internal'
+  | 'unattended-all';
+
+/** The limits of a grant or of an unattended policy entry; amounts in minor units. */
+export interface CapabilityLimits {
+  maxPerStepMinor?: number;
+  periodCap?: { maxMinor: number; windowSeconds: number };
+  currency?: string;
+  counterparties?: string[];
+  sites?: string[];
+  templates?: string[];
+}
+
+/** One entry of a workspace policy: an effect for both contexts or for each. */
+export interface PolicyEntry {
+  effect?: PolicyEffect;
+  session?: PolicyEffect;
+  trigger?: PolicyEffect;
+  limits?: CapabilityLimits;
+  cancelWindowSeconds?: number;
+}
+
+/** One entry of an organization cap: the loosest effect a workspace may set. */
+export interface PolicyCapEntry {
+  effect?: PolicyEffect;
+  session?: PolicyEffect;
+  trigger?: PolicyEffect;
+  limits?: CapabilityLimits;
+  minCancelWindowSeconds?: number;
+}
+
+/** Where an effect came from. */
+export type EffectSource =
+  | { kind: 'entry'; key: string }
+  | { kind: 'preset'; preset: PolicyPreset; key: string }
+  | { kind: 'default' }
+  | { kind: 'refines'; capability: string; from: EffectSource }
+  | { kind: 'sessionDeny'; by: string }
+  | { kind: 'cap'; layer: string; key: string };
+
+/** The effect of one operation in one context, and why. */
+export interface ContextEffect {
+  effect: PolicyEffect;
+  source: EffectSource;
+}
+
+/** The effective effects of one operation (a capability, and its tier for a connector tool). */
+export interface OperationEffect {
+  capability: string;
+  tier?: string;
+  class: CapabilityClass;
+  session: ContextEffect;
+  trigger?: ContextEffect;
+}
+
+/** One capability of the registry, and with `?workspace=` its effects. */
+export interface CapabilitySummary {
+  name: string;
+  family: string;
+  class: CapabilityClass;
+  bundle: string;
+  refines?: string;
+  defaultCancelWindowSeconds: number;
+  limitFields: Array<'amount' | 'counterparties' | 'sites' | 'templates'>;
+  tiers?: string[];
+  hasTriggerOperation: boolean;
+  effects?: OperationEffect[];
+}
+
+/** One entry a policy change touched, with its old and new values. */
+export interface PolicyEntryChange {
+  key: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+/** A capability whose effective effect a change changed, in one context. */
+export interface EffectChange {
+  capability: string;
+  tier?: string;
+  context: PolicyContext;
+  before: PolicyEffect;
+  after: PolicyEffect;
+}
+
+/** What a `policy_changed` audit entry records (APR-AREQ10). */
+export interface PolicyChangeRecord {
+  credential: string;
+  revisionBefore: number;
+  revisionAfter: number;
+  presetBefore?: PolicyPreset;
+  presetAfter?: PolicyPreset;
+  entries: PolicyEntryChange[];
+  fields: string[];
+  effective: EffectChange[];
+}
+
+/** A capability policy as `GET /api/v1/capability-policy` serves it. */
+export interface CapabilityPolicy {
+  scope: 'org' | 'workspace';
+  workspace?: string;
+  /** The workspace asked for has no policy of its own; this is the tenant default. */
+  inherited: boolean;
+  revision: number;
+  ceiling: unknown[];
+  defaults: Array<{ capability: string; deny?: boolean } & Record<string, unknown>>;
+  profiles: Record<string, unknown[]>;
+  templates: Record<string, unknown>;
+  preset: PolicyPreset;
+  effects: Record<string, PolicyEntry>;
+  cap: Record<string, PolicyCapEntry>;
+  audit: Array<ApprovalAuditEntry & { policyChange?: PolicyChangeRecord }>;
+}
+
+/** Body of `PUT /api/v1/capability-policy/{scope}`: a field left out keeps its value. */
+export interface CapabilityPolicyUpdate {
+  ceiling?: unknown[];
+  defaults?: unknown[];
+  profiles?: Record<string, unknown[]>;
+  templates?: Record<string, unknown>;
+  preset?: PolicyPreset;
+  effects?: Record<string, PolicyEntry>;
+  cap?: Record<string, PolicyCapEntry>;
+}
+
+/** A preset and its entries (`GET /api/v1/capability-policy/presets`). */
+export interface PresetDescription {
+  name: PolicyPreset;
+  description: string;
+  effects: Record<string, PolicyEntry>;
+}
+
+/** What a policy change would do (`POST /api/v1/capability-policy/{scope}/preview`). */
+export interface PolicyPreview {
+  /** The change as it would be audited, with every effective change. */
+  change: PolicyChangeRecord;
+  /** How saving it confirms the person: the server asks the OS, or a passkey. */
+  confirmation?: 'os' | 'passkey';
+  /** The keys of unattended entries with no limits. */
+  uncapped: string[];
+}
+
+/** One pending request a loosening would let the policy settle (APR-AREQ10). */
+export interface PendingSettlement {
+  requestId: string;
+  summary: string;
+  capabilities: string[];
+  approvable: boolean;
+  whyNot?: string;
+}
+
+/** The pending requests the policy would settle, and those settled after a POST. */
+export interface PendingSettlements {
+  revision: number;
+  items: PendingSettlement[];
+  settled?: string[];
 }
 
 /** Body of `POST /api/v1/approval-requests/{id}/decision`. */

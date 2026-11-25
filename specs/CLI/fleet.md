@@ -29,15 +29,19 @@ OPTIONS
 ```text
 ah fleet balance [OPTIONS]
 
-DESCRIPTION: The balance of inference, compute and backlog per capacity pool:
-             sustainable sessions of each resource, throughput, the binding
-             resource and the deficit, work waiting on the operator, and the
+DESCRIPTION: The balance of inference, compute, backlog and operator
+             capacity per capacity pool: sustainable sessions of each
+             resource, throughput, the binding resource and the deficit,
+             work waiting on the operator, the operator verdict, and the
              largest perishable surplus.
 
 OPTIONS:
   --pool <POOL>           Only this pool (e.g. any, macos-arm64)
   --accounts              Add one row per account (its sustainable sessions)
   --executors             Add one row per executor (its sustainable sessions)
+  --operator              Add the operator block: verdict, basis, attention per
+                          session-hour, attention available, median present
+                          latency against the target, oldest wait
   --history <RANGE>       Samples and waste events over RANGE (e.g. 7d, 2026-10)
   --step <DURATION>       Sample step for --history (default: 1h)
   --watch                 Stay attached and reprint on every balance event
@@ -46,14 +50,17 @@ OPTIONS:
 Default output:
 
 ```text
-POOL          INFERENCE  COMPUTE  BACKLOG  THROUGHPUT  STATE     DEFICIT  ON YOU
-any                  22       14        6           6  backlog         8  6
-macos-arm64          18        2        5           2  compute         3  0
+POOL          INFERENCE  COMPUTE  BACKLOG  OPERATOR  THROUGHPUT  STATE     DEFICIT  ON YOU
+any                  22       14        6        16           6  backlog         8  6
+macos-arm64          18        2        5         8           2  compute         3  0
 
+Operator: ok · answers in 6m50s (median, present; target 15m) · oldest wait 21m
 Perishable: 31.5 session-hours of quota on acc_01H… reset unused at 2026-11-10 07:00
 ```
 
-Sessions are shown rounded to whole numbers.
+Sessions are shown rounded to whole numbers. The `OPERATOR` column and the
+`Operator:` line are proposed (2026-11-24,
+[Operator-Capacity.md](../Fleet-Balance/Operator-Capacity.md)).
 
 ## `ah fleet remedy`
 

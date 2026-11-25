@@ -34,12 +34,29 @@ import {
   questionPageSlice,
   questionStripHeader,
 } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
+
+/**
+ * The kind word's colour: a question is the question amber, a notice (an
+ * `information` request, nothing to answer) the informational blue, so the
+ * two never read alike. Shared with the opened form's eyebrow
+ * (FeedbackResponse).
+ */
+export function feedbackKindTextClass(type: string): string {
+  return feedbackRequestKindLabel(type) === 'Notice'
+    ? 'text-status-active-text'
+    : 'text-question-fg';
+}
+
+/** The kind word as a chip (the strip's rows): its colour on its own tint. */
+function feedbackKindChipClass(type: string): string {
+  return feedbackRequestKindLabel(type) === 'Notice'
+    ? 'bg-status-active/15 text-status-active-text'
+    : 'bg-question-chip-bg text-question-fg';
+}
 
 /** The form's least height before it falls back to a share of the window. */
 const MIN_FORM_HEIGHT_PX = 160;
-/** The space the open form leaves at the column's bottom edge (FB-28). */
-const FORM_BOTTOM_GAP_PX = 8;
 
 /** A 14 px chevron: ‹ › of the pager, ▾ ▴ of a row. */
 function Chevron(props: { direction: 'left' | 'right' | 'down' | 'up' }): JSX.Element {
@@ -81,6 +98,11 @@ export interface QuestionStripProps {
   form: (item: () => FeedbackResponseItem) => JSX.Element;
   /** Rows per page (the default three). */
   perPage?: number;
+  /**
+   * The element below the strip the open form stops above (the centre's dock:
+   * the composer and the request cards); none: the column's bottom edge.
+   */
+  bottomEdge?: () => Element | undefined;
 }
 
 export function QuestionStrip(props: QuestionStripProps): JSX.Element {
@@ -100,6 +122,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
   const [listOpen, setListOpen] = createSignal(false);
   const [formHeight, setFormHeight] = createSignal<number | null>(null);
   let root: HTMLDivElement | undefined;
+  let rows: HTMLDivElement | undefined;
 
   // Opening a question (a row, the list, an inbox step) shows its page. Only
   // when the open question or its place changes: a refresh of the same list
@@ -116,15 +139,17 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
     ),
   );
 
-  // The open form gets the rest of the column: from under the strip to the
-  // column's bottom edge.
+  // The open form gets the rest of the column: from the rows' bottom edge to
+  // the top of the column's bottom dock (the composer and the request cards,
+  // which it must not cover), else to the column's bottom edge. Its bottom
+  // edge settles on that line (POP-54): the composer's field is 8 px under it,
+  // and no sliver of the feed (the Working · Stop strip) shows in between.
   const measure = () => {
     const column = root?.parentElement;
-    if (!root || !column) return;
-    const rest =
-      column.getBoundingClientRect().bottom -
-      root.getBoundingClientRect().bottom -
-      FORM_BOTTOM_GAP_PX;
+    if (!root || !rows || !column) return;
+    const edge = props.bottomEdge?.();
+    const limit = edge ? edge.getBoundingClientRect().top : column.getBoundingClientRect().bottom;
+    const rest = limit - rows.getBoundingClientRect().bottom;
     setFormHeight(rest >= MIN_FORM_HEIGHT_PX ? Math.floor(rest) : null);
   };
   createEffect(
@@ -151,6 +176,11 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
     if (typeof ResizeObserver !== 'undefined' && root?.parentElement) {
       observer = new ResizeObserver(() => measure());
       observer.observe(root.parentElement);
+      // The dock grows with a multi-line instruction or a request card.
+      createEffect(() => {
+        const edge = props.bottomEdge?.();
+        if (edge) observer?.observe(edge);
+      });
     }
     onCleanup(() => {
       document.removeEventListener('pointerdown', onPointer);
@@ -207,8 +237,9 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
           </button>
           <button
             type="button"
-            class="btn btn-secondary btn-sm tabular-nums"
-            classList={{ 'bg-surface-hover': listOpen() }}
+            // Open is the fill alone, as on every other trigger: the focus
+            // ring only while it is closed (bar-icon-button's rule).
+            class="btn btn-secondary btn-sm tabular-nums aria-expanded:bg-surface-hover aria-expanded:focus-visible:outline-none"
             aria-expanded={listOpen()}
             aria-haspopup="menu"
             data-testid="feedback-requests-all"
@@ -248,7 +279,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
                     <span class="w-6 flex-none text-right tabular-nums text-secondary">
                       {index() + 1}.
                     </span>
-                    <span class="w-16 flex-none font-medium text-question-fg">
+                    <span class={`w-16 flex-none font-medium ${feedbackKindTextClass(item.type)}`}>
                       {feedbackRequestKindLabel(item.type)}
                     </span>
                     {/* The asker only when the askers differ. */}
@@ -265,97 +296,107 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
           </Show>
         </div>
       </Show>
-      <div class="@container space-y-1">
-        <For each={shown()}>
-          {item => {
-            const open = () => props.openId === item.id;
-            const failed = () => (props.error?.id === item.id ? props.error : null);
-            return (
-              <div class="flex min-w-0 items-stretch gap-1">
-                <button
-                  type="button"
-                  class="flex min-h-7 w-full min-w-0 items-center gap-2 rounded border border-l-[3px] border-l-question-edge px-2 py-1 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
-                  classList={{
-                    'border-question-border bg-question-bg hover:bg-question-bg-open': !open(),
-                    'border-question-edge bg-question-bg-open': open(),
-                  }}
-                  aria-expanded={open()}
-                  data-testid={`feedback-request-${item.id}`}
-                  onClick={() => props.onOpen(open() ? null : item.id)}
-                >
-                  {/* From the user's side a request is a question from the
-                      agent (TDP-AREQ22, amended 2026-11-19, later):
-                      "Question" ("Notice"), who asks, the title. */}
-                  <span
-                    class="flex-none rounded bg-question-chip-bg px-1.5 py-px text-[11px] font-medium leading-4 text-question-fg"
-                    data-testid={`feedback-request-kind-${item.id}`}
-                  >
-                    {feedbackRequestKindLabel(item.type)}
-                  </span>
-                  {/* A failed row in a narrow column gives the asker's room
-                      to the title (FB-30); the asker stays in the tooltip. */}
-                  <span
-                    class="max-w-[25%] min-w-0 shrink truncate text-xs text-secondary"
-                    classList={{ '@max-[35rem]:hidden': !!failed() }}
-                    title={props.asker(item)}
-                    data-testid={`feedback-request-asker-${item.id}`}
-                  >
-                    {props.asker(item)}
-                  </span>
-                  <span
-                    class="min-w-0 flex-1 truncate text-heading"
-                    classList={{ 'min-w-[30%]': !!failed() }}
-                  >
-                    {item.question}
-                  </span>
-                  {/* An answer the server did not record, on the row itself
-                      (not only in the form or a log). */}
-                  <Present when={failed()}>
-                    {error => (
-                      <span
-                        class="max-w-[45%] min-w-0 shrink truncate text-xs text-status-error-text"
-                        title={`Not sent: ${error().message}`}
-                        role="alert"
-                        data-testid={`feedback-request-row-error-${item.id}`}
-                      >
-                        {/* Narrow: "Not sent" only; the reason is in the
-                            tooltip and the open form's alert band. */}
-                        Not sent<span class="@max-[35rem]:hidden">: {error().message}</span>
-                      </span>
-                    )}
-                  </Present>
-                  <span class="ml-auto flex-none text-secondary">
-                    <Chevron direction={open() ? 'up' : 'down'} />
-                  </span>
-                </button>
-                <Show when={failed()}>
+      {/* The rows and the open form: the form hangs from the rows' bottom edge
+          and shares their sides exactly (FB-26, FB-27, POP-54), over the
+          strip's bottom padding and rule, so no gap or second edge runs
+          under the open row. */}
+      <div class="relative">
+        <div ref={rows} class="@container space-y-1" data-testid="feedback-requests-rows">
+          <For each={shown()}>
+            {item => {
+              const open = () => props.openId === item.id;
+              const failed = () => (props.error?.id === item.id ? props.error : null);
+              return (
+                <div class="flex min-w-0 items-stretch gap-1">
                   <button
                     type="button"
-                    class="btn btn-danger btn-sm h-auto min-h-7 flex-none"
-                    disabled={props.retrying === item.id}
-                    data-testid={`feedback-request-retry-${item.id}`}
-                    onClick={() => props.onRetry?.(item.id)}
+                    // A tinted row with no edge: a full frame on every row stacked
+                    // seven parallel lines in a hundred px, and a left bar is the
+                    // cliché the design avoids; the kind chip says "Question"
+                    // (Design-System.md, "Borders", "No left-edge accent bars").
+                    class="flex min-h-7 w-full min-w-0 items-center gap-2 rounded px-2 py-1 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
+                    classList={{
+                      'bg-question-bg hover:bg-question-bg-open': !open(),
+                      'bg-question-bg-open': open(),
+                    }}
+                    aria-expanded={open()}
+                    data-testid={`feedback-request-${item.id}`}
+                    onClick={() => props.onOpen(open() ? null : item.id)}
                   >
-                    {props.retrying === item.id ? 'Sending…' : 'Retry'}
+                    {/* From the user's side a request is a question from the
+                      agent (TDP-AREQ22, amended 2026-11-19, later):
+                      "Question" ("Notice"), who asks, the title. */}
+                    <span
+                      class={`flex-none rounded px-1.5 py-px text-[11px] font-medium leading-4 ${feedbackKindChipClass(item.type)}`}
+                      data-testid={`feedback-request-kind-${item.id}`}
+                    >
+                      {feedbackRequestKindLabel(item.type)}
+                    </span>
+                    {/* A failed row in a narrow column gives the asker's room
+                      to the title (FB-30); the asker stays in the tooltip. */}
+                    <span
+                      class="max-w-[25%] min-w-0 shrink truncate text-xs text-secondary"
+                      classList={{ '@max-[35rem]:hidden': !!failed() }}
+                      title={props.asker(item)}
+                      data-testid={`feedback-request-asker-${item.id}`}
+                    >
+                      {props.asker(item)}
+                    </span>
+                    <span
+                      class="min-w-0 flex-1 truncate text-heading"
+                      classList={{ 'min-w-[30%]': !!failed() }}
+                    >
+                      {item.question}
+                    </span>
+                    {/* An answer the server did not record, on the row itself
+                      (not only in the form or a log). */}
+                    <Present when={failed()}>
+                      {error => (
+                        <span
+                          class="max-w-[45%] min-w-0 shrink truncate text-xs text-status-error-text"
+                          title={`Not sent: ${error().message}`}
+                          role="alert"
+                          data-testid={`feedback-request-row-error-${item.id}`}
+                        >
+                          {/* Narrow: "Not sent" only; the reason is in the
+                            tooltip and the open form's alert band. */}
+                          Not sent<span class="@max-[35rem]:hidden">: {error().message}</span>
+                        </span>
+                      )}
+                    </Present>
+                    <span class="ml-auto flex-none text-secondary">
+                      <Chevron direction={open() ? 'up' : 'down'} />
+                    </span>
                   </button>
-                </Show>
-              </div>
-            );
-          }}
-        </For>
+                  <Show when={failed()}>
+                    <button
+                      type="button"
+                      class="btn btn-danger btn-sm h-auto min-h-7 flex-none"
+                      disabled={props.retrying === item.id}
+                      data-testid={`feedback-request-retry-${item.id}`}
+                      onClick={() => props.onRetry?.(item.id)}
+                    >
+                      {props.retrying === item.id ? 'Sending…' : 'Retry'}
+                    </button>
+                  </Show>
+                </div>
+              );
+            }}
+          </For>
+        </div>
+        <Present when={opened()}>
+          {item => (
+            <div
+              class="popup-surface absolute inset-x-0 top-full flex flex-col overflow-y-auto"
+              classList={{ 'max-h-[70vh]': formHeight() === null }}
+              style={formHeight() === null ? undefined : { 'max-height': `${formHeight()}px` }}
+              data-testid={`feedback-request-form-${item().id}`}
+            >
+              {props.form(item)}
+            </div>
+          )}
+        </Present>
       </div>
-      <Present when={opened()}>
-        {item => (
-          <div
-            class="popup-surface absolute inset-x-3 top-full flex flex-col overflow-y-auto"
-            classList={{ 'max-h-[70vh]': formHeight() === null }}
-            style={formHeight() === null ? undefined : { 'max-height': `${formHeight()}px` }}
-            data-testid={`feedback-request-form-${item().id}`}
-          >
-            {props.form(item)}
-          </div>
-        )}
-      </Present>
     </div>
   );
 }

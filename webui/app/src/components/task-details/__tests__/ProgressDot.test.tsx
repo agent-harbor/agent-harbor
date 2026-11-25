@@ -11,7 +11,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, render, screen } from '@solidjs/testing-library';
 
-import { PROGRESS_DOT_TRACK, ProgressDot, ringDashArray, ringStroke } from '../ProgressDot';
+import {
+  PROGRESS_DOT_TRACK,
+  ProgressDot,
+  ringDashArray,
+  ringStroke,
+} from '@agent-harbor/webui-shared/components/task-details/ProgressDot';
 
 afterEach(() => cleanup());
 

@@ -25,7 +25,7 @@ export default {
   },
   decorators: [
     (Story: () => any) => (
-      <div class="relative min-h-[200px] w-full bg-gray-50">
+      <div class="relative min-h-[200px] w-full bg-surface-page">
         <Story />
       </div>
     ),

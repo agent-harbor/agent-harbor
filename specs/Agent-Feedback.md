@@ -644,10 +644,10 @@ The helper library exposes it as `AhFeedback.submit(response, annotations?)`.
 
 ### Parent → iframe messages
 
-| `type`             | Payload                                                           | Meaning                                                                                                                                                                                                                                                                       |
-| ------------------ | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah.feedback.init` | `{ taskId, feedbackId, locale, theme: "dark" \| "light", font? }` | Sent immediately after the iframe posts `ready` (once the WebUI's font is read). Carries the context the page needs to render. `font` is `{ family, weight, data: ArrayBuffer }`, the WebUI's sans face, which the page's opaque origin cannot fetch itself; the kit adds it. |
-| `ah.feedback.echo` | `{ message: string }`                                             | Optional debug hook for round-trip testing.                                                                                                                                                                                                                                   |
+| `type`             | Payload                                                                              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------ | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah.feedback.init` | `{ taskId, feedbackId, locale, theme: "dark" \| "light", themeId?, tokens?, font? }` | Sent immediately after the iframe posts `ready` (once the WebUI's font is read). Carries the context the page needs to render. `theme` is the WebUI theme's base, dark or light, as before. `themeId` (optional) is the theme's id (`dark`, `light`, `fjord`, `daylight`, …; [Themes.md](Design-System/Themes.md)). `tokens` (optional) maps the kit's `--ah-*` tokens to their values resolved in that theme (CSS colours, e.g. `{ "--ah-page": "#353c4a", "--ah-brand": "#88c0d0" }`); the kit sets them on its root, so the page matches every theme, not only the two bases. A page or kit that ignores `themeId` and `tokens` keeps working from `theme`. `font` is `{ family, weight, data: ArrayBuffer }`, the WebUI's sans face, which the page's opaque origin cannot fetch itself; the kit adds it. `font` is optional: the WebUI sends `init` without it when it cannot read the font, and an older WebUI never sends it (nor `themeId` or `tokens`); the kit then keeps its fallback sans and its own dark/light tokens. |
+| `ah.feedback.echo` | `{ message: string }`                                                                | Optional debug hook for round-trip testing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ### Helper library
 
@@ -663,6 +663,8 @@ Roughly 60 lines of JavaScript. Loadable from any feedback content page:
 <script src="/api/v1/feedback-client.js"></script>
 <script>
   AhFeedback.onInit(ctx => {
+    // ctx.theme: "dark" | "light"; ctx.themeId: "fjord", ...; the kit has
+    // already applied ctx.tokens (--ah-*) to <html>.
     document.body.dataset.theme = ctx.theme;
   });
 
@@ -694,8 +696,9 @@ Next to the helper, the server serves a **kit** that makes a well-designed
 form the short path, without hiding plain HTML:
 
 - **`GET /api/v1/feedback-kit.css`** carries:
-  - the WebUI's design tokens for both themes, switched by the `theme` the
-    parent sends in `ah.feedback.init`;
+  - the WebUI's design tokens for both base themes, switched by the `theme`
+    the parent sends in `ah.feedback.init`, and overridden by the theme's
+    resolved `tokens` when the parent sends them (every WebUI theme);
   - classless defaults for the native elements: text, headings, tables,
     inputs, selects, radios, checkboxes, sliders and buttons, looking like
     the WebUI's own controls;

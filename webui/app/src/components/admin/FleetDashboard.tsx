@@ -12,7 +12,7 @@
  * rendering and user interaction.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Brand accent: the brand-primary token
  * - Dark surface backgrounds
  * - Connection lines between leader and followers
  */
@@ -27,7 +27,8 @@ import {
   groupByOs,
   type FleetHost,
   type FleetStatus,
-} from '~/viewmodel/fleet-vm';
+} from '@agent-harbor/webui-shared/viewmodel/fleet-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================
 // Types
@@ -50,11 +51,11 @@ export interface FleetDashboardProps {
 function hostStatusDotClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'success':
-      return 'bg-emerald-400';
+      return 'bg-status-success';
     case 'error':
-      return 'bg-red-400';
+      return 'bg-status-error';
     case 'warning':
-      return 'bg-amber-400 animate-pulse';
+      return 'bg-status-waiting animate-pulse';
     case 'muted':
       return 'bg-muted';
     default:
@@ -67,9 +68,9 @@ function syncStateBannerClass(syncState: string): string {
     case 'idle':
       return 'bg-surface-hover/50 border-bdr text-muted';
     case 'syncing':
-      return 'bg-amber-400/10 border-amber-400/20 text-amber-400';
+      return 'bg-status-waiting-bg border-status-waiting/20 text-status-waiting-text';
     case 'fenced':
-      return 'bg-cyan-400/10 border-cyan-400/20 text-cyan-400';
+      return 'bg-brand-primary/10 border-brand-primary/20 text-brand';
     default:
       return 'bg-surface-hover/50 border-bdr text-muted';
   }
@@ -124,10 +125,10 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
       onClick={() => props.onClick?.(props.host.id)}
       class={`
         w-full p-3 rounded-lg border transition-all duration-200
-        bg-surface-card/80 border-bdr
-        hover:bg-surface-hover/80 hover:border-cyan-500/20
+        ${SESSION_CARD_SURFACE}
+        hover:bg-surface-hover
         text-left cursor-pointer
-        focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
+        focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary
       `}
       data-testid={`host-card-${props.host.id}`}
     >
@@ -217,12 +218,12 @@ export function FleetDashboard(props: FleetDashboardProps): JSX.Element {
         <span class="text-sm font-medium text-primary">Fleet Health</span>
         <div class="flex items-center gap-3 text-xs">
           <div class="flex items-center gap-1">
-            <div class="w-2 h-2 rounded-full bg-emerald-400" />
+            <div class="w-2 h-2 rounded-full bg-status-success" />
             <span class="text-muted">{healthSummary().online} online</span>
           </div>
           <Show when={healthSummary().syncing > 0}>
             <div class="flex items-center gap-1">
-              <div class="w-2 h-2 rounded-full bg-amber-400" />
+              <div class="w-2 h-2 rounded-full bg-status-waiting" />
               <span class="text-muted">{healthSummary().syncing} syncing</span>
             </div>
           </Show>
@@ -234,7 +235,7 @@ export function FleetDashboard(props: FleetDashboardProps): JSX.Element {
           </Show>
           <Show when={healthSummary().error > 0}>
             <div class="flex items-center gap-1">
-              <div class="w-2 h-2 rounded-full bg-red-400" />
+              <div class="w-2 h-2 rounded-full bg-status-error" />
               <span class="text-muted">{healthSummary().error} error</span>
             </div>
           </Show>
@@ -258,7 +259,7 @@ export function FleetDashboard(props: FleetDashboardProps): JSX.Element {
         {/* Connection line */}
         <Show when={leader() && followers().length > 0}>
           <div class="flex justify-center">
-            <div class="w-px h-6 bg-gradient-to-b from-cyan-400/40 to-default" />
+            <div class="w-px h-6 bg-gradient-to-b from-brand-primary/40 to-default" />
           </div>
         </Show>
 

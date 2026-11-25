@@ -180,9 +180,33 @@
     - [X] A launch no longer pins its agent to its own store path when
       =PATH= already reaches the same =ah= through the profile link (issue
       2026-11-02).
-    - [ ] dotfiles: import the Home Manager module so =home-switch= hands the
+    - [X] dotfiles: import the Home Manager module so =home-switch= hands the
       per-user daemon over (branch =lu-m2-per-user-daemon-activation=, 30da928);
-      merge after the fleet pin carries LU-M1 and LU-M2.
+      merged into dotfiles =main= once the fleet pin carried LU-M1 and LU-M2.
+      Observed on m4 on 2026-11-23: the switch to pin 24.1 handed the per-user
+      daemon over (=server.pid.handover= phase =serving=), and the sessions
+      started under pin 24 still ran under the successor.
+    - [ ] From the hub's SDS3 cutover (added 2026-11-24, approved by the
+      manager agent-upgrades; issue
+      =2026-11-22-the-hubs-sds3-cutover-copied-the-history-but-never-dropped-41-gb-of-legacy-tables-from-daemon-sqlite=):
+      the hub's first history open after the cutover backed =daemon.sqlite= up
+      (43.8 GB) and copied the history, but never dropped the legacy tables,
+      so by the code every later history open runs the migration again (the
+      issue's § Why it matters). =open_history_backend= serves per-user daemons
+      too, so a hand-over successor can meet the same first open. Two
+      hand-over tests; each needs a fix only if it fails:
+      - *Slow start.* A session whose runner lives is still spared
+        (Auto-Daemonization.md § Adoption, the startup grace and the live
+        runner evidence) when the successor's start or its first history
+        open takes minutes.
+        Passes with no fix (2026-11-24): since ff83cc5bcc and 2ae706a3ba
+        (committed 2026-11-23) the first open copies in the background and
+        never drops or vacuums =daemon.sqlite= online, so it takes no write
+        lock there.
+      - *Failed drop.* A successor whose history open finds a failed earlier
+        drop still answers and re-registers its sessions while the retry
+        runs. How often the drop is retried is
+        Encrypted-Chat-History-Database.md's (SDS3 step 3), not LU-M2's.
 
 *** Verification
     - test_name: older_client_does_not_downgrade_the_current_daemon
@@ -213,6 +237,10 @@
       file: crates/ah-cli/src/agent/start_tests.rs
       description: Under the Nix layout, the agent keeps the profile route to ah and loses the store directory that pins the launching build.
       status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: a_restart_during_a_long_first_history_open_keeps_live_sessions_running
+      file: crates/ah-server/tests/daemon_restart_adoption.rs
+      description: A restart that overlaps the first history open's SDS3 copy of a legacy history (60 records, at least 15 s) keeps a live runner's session running past the grace and after the copy, and a session row written during the copy lands within 10 s.
+      status: passing; no fix was needed. Failed with daemon.sqlite's write lock held across the copy, as the online DROP held it (2026-11-24)
 
 ** LU-M3: `ah <agent>` runs its agent under a headless runner and becomes its viewer
    :PROPERTIES:
@@ -938,6 +966,56 @@
       (clippy of the whole workspace) takes tens of minutes, so a push can lose the
       race: merge and push again at once.
 
+*** Hand-off (written 2026-11-25 by fleet session lu-m5, high-mem-server, launched by agent-upgrades)
+    - Nothing of this session has landed yet. The work is on the local branch
+      =lu-m5= in the worktree =~/ah/lu-m5-wt= on high-mem-server (a worktree of
+      =~/ah/dev/agent-harbor=, cut from =agents= b69068b3d2), uncommitted,
+      *not built and not tested*: the host's =~/.heavy-build.lock= queue held
+      every run for hours (2026-11-24/25). The test unit =lu-m5-tests.service=
+      (=systemd-run --user=, =flock= on the lock, =CARGO_TARGET_DIR=~/ah/lu-target=)
+      runs the green checks, the codex lab tests and three fix-disabled red runs
+      in one hold; its script restores every file it disables. Its log is in the
+      session's scratchpad; rerun it from the script copy if the session is gone.
+    - Step 1, the passthrough recorder's process tree (Linux), written:
+      =ProcessTreeObserver::for_agent= (the agent's own descendants; outermost
+      relays and in-place commands are tool executions, nothing is background:
+      the recorder is no subreaper), =process_start= (the root is pinned by pid
+      and start time), =TreeFeed::AgentTree=, =activity_tree::spawn_passthrough_feed=,
+      the call in =execute_with_passthrough_api=. Tests: the hand-written
+      =under_the_agent_…= and the real-reader =the_real_reader_rooted_at_an_agent_…=
+      (=tests/process_tree.rs=), =the_passthrough_tree_feeds_tool_executions_not_background=,
+      =the_passthrough_feed_needs_a_local_agent= and the end-to-end
+      =a_passthrough_agents_command_reaches_the_record= (=activity_tree.rs=).
+      macOS stays open, pending a Mac lane (the lead asked agent-upgrades).
+    - Step 2, the relay check, written: =LabScreenDriver::relay_check= binds
+      =ah_agents::RelayTakeover= (the smaller option; no supervisor) and preloads
+      the shim, both found beside the mock binary; =run_relay_turn= holds a
+      scripted shell call until the driver has read the agent's tree;
+      =PrivateTmux::pane_pid=. Codex only (=RELAY_LAB_AGENTS=); the others stay
+      unavailable with the reason. Lab tests: =codex_runs_its_tool_call_under_the_relay=,
+      =the_probe_passes_the_real_codex= (=probe_lab_agents.rs=; codex removed
+      from the "unavailable" list).
+    - Measured by hand (2026-11-24, codex 0.167.1, no takeover server): codex's
+      app-server runs the tool's =sh -c= through the shim, run in place
+      (=AH_COMMAND_RELAY_IN_PLACE=1=). lu-m5e's 0.165.0 "no relay" reading is
+      kept beside it in =specs/evidence/live-upgrades-lu-m5/relay-check.md= (in
+      the worktree); the 0.165.0 re-run could not be made (the public release
+      binary starts no app-server). Found: codex's "background terminal" reads as
+      a tool execution after its turn ends.
+    - Spec amendments in the worktree, both proposed, awaiting approval
+      (Live-Upgrades.md § Generic signals): the passthrough recorder lists the
+      agent's own tree (replaces "has no tree to read"); a command moved to the
+      background after the turn ends is background work, not a tool execution.
+      Issue (in the worktree): =2026-11-24-a-codex-background-terminal-reads-as-a-tool-execution=.
+    - Not started: steps 3 (dialogs), 4 (codex's footer edge), 5 (LLM-stream turn
+      state), 6 (=started=, agent report, open review findings). amp stays
+      blocked on the mock's thread wire (issue 2026-11-08).
+    - Lab notes: the dev shell's target dir is =~/.cache/ah/cargo-target/<hash>=,
+      not =<workspace>/target=, and honours a preset =CARGO_TARGET_DIR=; the Bash
+      tool's shell is zsh, which does not word-split =$PIDS=; run lock-holding
+      work as a =systemd-run --user= unit under =flock=, never by stopping
+      processes; the standalone codex 0.165.0 release refuses its app-server.
+
 ** LU-M6: Agent upgrade policies, version transitions and the restart binary rule
    :PROPERTIES:
    :status: in_progress
@@ -1454,12 +1532,41 @@
         itself (§ Display; REST-Service/API.md =PUT /api/v1/sessions/{id}/direct=).
       - [ ] From LU-M4: =ViewerUpgradeRequested=, sent by step (2) of
         =apply= and acted on by every viewer (today viewers follow the
-        activation pointer only).
+        activation pointer only). Amended (proposed, awaiting approval;
+        supported by the lead ah-live-upgrades, 2026-11-24): a request file in
+        each session's run directory reaching every local viewer, not a frame
+        (§ Viewer Upgrades, LU-M7 amendment). The viewer side is built by
+        worker session lu-m3 as a follow-up to LU-M4. Not built before
+        approval.
       - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, and the
         agent upgrade states in the column (the ones a policy acting gives).
-    - [ ] dotfiles: the per-user activation on =home-switch= (once the pin has
-      LU-M1 and LU-M2), then =ah upgrade apply=.
+      - [ ] From infra's executor hosts (infra issue
+        =2026-11-24-the-hybrid-executor-hosts-user-daemon-hand-over-never-runs-ah-upgrade-apply=,
+        infra PR #2491): =nix/nixos-modules/ah-user-daemon.nix='s user
+        activation runs =ah upgrade apply= after its
+        =activate-installed-version= (not instead: =apply= repeats the
+        activation the pointer records), each with the Home Manager module's
+        report-don't-abort rule (§ Fleet Procedure, LU-M7 amendment, proposed,
+        awaiting approval). Added 2026-11-24 at the lead's request. Not built
+        before approval.
+    - [ ] dotfiles: =ah upgrade apply= after the per-user activation on
+      =home-switch= (that activation is LU-M2's, done).
     - [ ] The fleet procedure in dotfiles =docs/agent-harbor-deployment.md=.
+      Added 2026-11-24, approved by the manager agent-upgrades, from the
+      hub's busy stall of 2026-11-20 (recorded in the fix's commit,
+      cafcc2e7c7) and its SDS3 cutover (issue
+      =2026-11-22-the-hubs-sds3-cutover-copied-the-history-but-never-dropped-41-gb-of-legacy-tables-from-daemon-sqlite=):
+      - The rollout gate checks that the hub answers (registration and an
+        authenticated read) within a bound, not only that its process runs:
+        on 2026-11-20 the pin-24 hub ran but answered nothing for 85-98 s
+        every few minutes.
+      - A hub restart's pre-start backup counts as downtime in the rollout
+        window (about 9 minutes per restart before infra #2438).
+      - In the =hub= stage of a pin that carries a first-open data migration
+        (§ Canary Rollout, Order of the stages), the hub's log is captured
+        before it rotates. It rotates after about 6 hours, and the SDS3
+        cutover's failed-drop warning, if it was logged, could not be found
+        for that reason.
 
 *** Verification
     - =upgrade_apply_end_to_end=, =upgrade_asap_waits_and_now_interrupts=;
@@ -1504,6 +1611,64 @@
       file: webui/app/src/pages/__tests__/task-details-mock-services.test.tsx
       description: The real session page over fake services shows the upgrade and reconnecting badges in its header, reads the session again while it shows reconnecting until the recorder is back, and drops the badges when its stream reports the end.
       status: passing (failed before the change, and the last two with the re-read or the end check disabled, 2026-11-07)
+
+*** Hand-off (written 2026-11-24 by lu-m7, high-mem-server)
+    Landed today:
+    - Issue =2026-11-24-a-cold-restart-of-the-fleet-hub-fails-every-placed-session-whatever-the-downtime=
+      (provisional, high). On agents as 69ef108094.
+    - The two § Live-Upgrades amendments, proposed and awaiting approval by
+      agent-upgrades, and the deliverables above. On agents as da3c88c139.
+      - § Viewer Upgrades: =ViewerUpgradeRequested= is a request file, not a
+        frame.
+      - § Fleet Procedure: a NixOS activation runs =apply= after
+        =activate-installed-version=.
+    - The dotfiles fleet procedure, =docs/agent-harbor-deployment.md= § The
+      fleet procedure for a pin rollout. On zah/dotfiles main as 3442e5d.
+    - Infra issue
+      =2026-11-24-the-hybrid-executor-hosts-user-daemon-hand-over-never-runs-ah-upgrade-apply=.
+      On infra live as 58f3f4eabe (PR #2491).
+
+    Agreed with lu-m6 (it owns =upgrade_eager.rs=, the runner side and the
+    =--now= spec text):
+    - =EagerUpgrades::request_now(sessions)= returns a per-session outcome.
+      - It sends through =EagerHost::send_prepare_upgrade=, so
+        =note_requested= and =note_request_undelivered= apply.
+      - An explicit request is not held back by the once-per-change rule, and
+        is recorded as asked afterwards.
+    - =--now= is =TaskManagerMessage::PrepareUpgradeNow(PrepareUpgradeNowPayload
+      { prepare, notify_wait_secs, fallback_wait_secs })=, appended last.
+      - It is sent only to runners whose =runner_behind= is false. A behind
+        runner gets the asap request and the CLI line
+        =runner behind: --now not available, waiting for checkpoint=.
+      - The bounds come from =UPGRADE_NOW_NOTIFY_WAIT= (120 s) and
+        =UPGRADE_NOW_FALLBACK_WAIT= (30 s).
+      - Print a stop deadline of 180 s and an outcome deadline of 300 s.
+    - lu-m6 lands =agent_upgrade_state= (=waiting_for_checkpoint= |
+      =upgrading=, absent when idle; =agent_upgrade_failed= wins) on the list
+      and detail responses and in the hub registration. The column reads
+      =upgrading <from>→<to>=, by lu-m6's amendment of § Display.
+
+    Next, tests first:
+    1. A daemon request for =request_now=: REST, with an amendment to
+       REST-Service/API.md and § CLI, proposed.
+    2. =apply= step (3) and =--policy=.
+    3. =ah upgrade <agent>… | --all | --session … [--asap]=; =--now= after
+       lu-m6's frame.
+    4. =upgrade_apply_end_to_end=, then =upgrade_asap_waits_and_now_interrupts=.
+
+    Not before approval: the =ViewerUpgradeRequested= sender, whose viewer side
+    is lu-m3's (no reply from it yet), and the =ah-user-daemon.nix= change.
+
+    Workspace: =~/ah/lu-m7b= on high-mem-server, a half-finished =repro
+    branch= fork made usable by hand.
+    - =agent-harbor= is on =lu-m7=, registered with the landing queue
+      (=scripts/land_queue.py=; push =HEAD:refs/heads/lu-m7=).
+    - The siblings are on =agents=, except =reprobuild-packages= at the lock's
+      pin =d3f0c04= and =reprobuild= at =v0.2.31=, the release of the =repro=
+      installed there. Other revisions fail the pre-push gate.
+    - After a merge, the post-merge hook rewrites =repro.lock='s =self= pin.
+      Discard it (=git checkout -- repro.lock=) before pushing.
+    - =~/ah/lu-m7= is a dead fork for a person to remove.
 
 ** LU-W1: Windows: the agent's ConPTY under a headless runner, the console as a follower
    :PROPERTIES:

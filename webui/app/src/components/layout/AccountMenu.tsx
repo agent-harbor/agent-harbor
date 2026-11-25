@@ -18,7 +18,7 @@ import {
   type ManagerChannel,
   groupExecutorsByOs,
   getRoleLabel,
-} from '~/viewmodel/account-menu-vm';
+} from '@agent-harbor/webui-shared/viewmodel/account-menu-vm';
 import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { ChannelOnboardingWizard } from './ChannelOnboardingWizard';
 
@@ -87,7 +87,7 @@ function ManagerSection(props: { manager: ManagerStatus; onOnboard?: () => void 
         aria-expanded={isExpanded()}
       >
         <span
-          class={`w-1.5 h-1.5 rounded-full ${props.manager.isOnline ? 'bg-green-400' : 'bg-gray-500'}`}
+          class={`w-1.5 h-1.5 rounded-full ${props.manager.isOnline ? 'bg-status-success' : 'bg-status-neutral'}`}
         />
         <span>Manager Agent</span>
         <span class="popup-item-meta">{props.manager.isOnline ? 'online' : 'offline'}</span>
@@ -99,7 +99,7 @@ function ManagerSection(props: { manager: ManagerStatus; onOnboard?: () => void 
               <div class="flex min-h-7 items-center justify-between gap-2 px-2.5 text-xs">
                 <div class="flex items-center gap-1.5">
                   <span
-                    class={`w-1 h-1 rounded-full ${channel.status === 'online' ? 'bg-green-400' : 'bg-gray-600'}`}
+                    class={`w-1 h-1 rounded-full ${channel.status === 'online' ? 'bg-status-success' : 'bg-status-neutral'}`}
                   />
                   <span class="text-secondary">{channel.network}</span>
                 </div>

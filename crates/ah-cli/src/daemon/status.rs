@@ -26,17 +26,59 @@ pub struct StatusArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// Internal: probe one database in this process and print `ok: <detail>`
+    /// or `error: <detail>`. `status` starts itself with this flag as the
+    /// account that owns the database when it runs as root.
+    #[cfg(unix)]
+    #[arg(long, hide = true, value_name = "KIND", requires = "probe_target")]
+    pub probe_database: Option<String>,
+
+    /// Internal: the SQLite file or PostgreSQL URL of `--probe-database`.
+    #[cfg(unix)]
+    #[arg(long, hide = true, value_name = "TARGET")]
+    pub probe_target: Option<String>,
 }
 
 impl StatusArgs {
     pub async fn run(self, json: bool) -> Result<()> {
+        #[cfg(unix)]
+        if let (Some(kind), Some(target)) = (&self.probe_database, &self.probe_target) {
+            let code = crate::server::hub_status::run_probe(kind, target).await;
+            std::process::exit(code);
+        }
         let path = resolve_status_pid_file_path(self.pid_file.as_deref());
         let outcome = compute_status(&path);
-        let (stdout_text, exit_code) = if json || self.json {
-            render_status_json(&outcome)?
+        // The appliance's selection block (specs/One-Click-Cloud-Launchers.md
+        // § Runtime Selection of TLS Mode and Database, section 3). The probes
+        // block (a database, a child process), so they run off the runtime's
+        // threads.
+        #[cfg(unix)]
+        let selection = tokio::task::spawn_blocking(|| {
+            crate::server::hub_status::collect(
+                &crate::server::hub_status::StatusPaths::from_env(),
+                Utc::now(),
+                &crate::server::hub_status::Probes::real(),
+            )
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("join the selection probes: {error}"))?;
+        #[cfg(not(unix))]
+        let selection: Option<()> = None;
+        let (mut stdout_text, mut exit_code) = if json || self.json {
+            render_status_json_with(&outcome, selection_value(&selection))?
         } else {
             render_status(&outcome)
         };
+        #[cfg(unix)]
+        if let Some(selection) = &selection {
+            if !(json || self.json) {
+                stdout_text.push_str(&selection.render());
+            }
+            if selection.failed() {
+                exit_code = 1;
+            }
+        }
         // Direct stdout write; this is a user-facing CLI command.
         #[allow(clippy::disallowed_methods)]
         {
@@ -48,6 +90,19 @@ impl StatusArgs {
             std::process::exit(exit_code)
         }
     }
+}
+
+/// The `selection` member of the JSON output: the appliance block, if any.
+#[cfg(unix)]
+fn selection_value(
+    selection: &Option<crate::server::hub_status::SelectionStatus>,
+) -> Option<serde_json::Value> {
+    selection.as_ref().and_then(|s| serde_json::to_value(s).ok())
+}
+
+#[cfg(not(unix))]
+fn selection_value(_selection: &Option<()>) -> Option<serde_json::Value> {
+    None
 }
 
 /// Result of inspecting the PID file for `ah daemon status`.
@@ -234,7 +289,16 @@ pub fn render_status(outcome: &StatusOutcome) -> (String, i32) {
 }
 
 pub fn render_status_json(outcome: &StatusOutcome) -> Result<(String, i32)> {
-    let (value, exit_code) = match outcome {
+    render_status_json_with(outcome, None)
+}
+
+/// [`render_status_json`] with the appliance's `selection` object added when
+/// there is one (a workstation daemon's output keeps its keys exactly).
+pub fn render_status_json_with(
+    outcome: &StatusOutcome,
+    selection: Option<serde_json::Value>,
+) -> Result<(String, i32)> {
+    let (mut value, exit_code) = match outcome {
         StatusOutcome::Running {
             pid,
             control_sock,
@@ -268,6 +332,9 @@ pub fn render_status_json(outcome: &StatusOutcome) -> Result<(String, i32)> {
             1,
         ),
     };
+    if let (Some(selection), Some(object)) = (selection, value.as_object_mut()) {
+        object.insert("selection".to_string(), selection);
+    }
     Ok((
         format!("{}\n", serde_json::to_string_pretty(&value)?),
         exit_code,
@@ -528,6 +595,23 @@ mod tests {
         assert_eq!(path, hub_pid);
         assert!(text.contains("not readable by this user"), "{text}");
         assert!(text.contains("sudo"), "{text}");
+        assert_eq!(exit, 1);
+    }
+
+    /// The appliance's `selection` object joins the JSON output when there is
+    /// one and is absent otherwise, so a workstation daemon's output keeps its
+    /// keys exactly.
+    #[test]
+    fn json_adds_the_selection_object_only_when_there_is_one() {
+        let outcome = StatusOutcome::NotRunning("no PID file".to_string());
+        let (plain, _) = render_status_json(&outcome).unwrap();
+        let plain: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        assert!(plain.get("selection").is_none(), "{plain}");
+        let selection = serde_json::json!({"tls_mode": "acme", "database": "sqlite"});
+        let (with, exit) = render_status_json_with(&outcome, Some(selection)).unwrap();
+        let with: serde_json::Value = serde_json::from_str(&with).unwrap();
+        assert_eq!(with["selection"]["tls_mode"], "acme");
+        assert_eq!(with["status"], "not-running");
         assert_eq!(exit, 1);
     }
 }
