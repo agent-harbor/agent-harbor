@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed expandes -->
 
 # The activity feed (GUI) — specification
 
@@ -302,7 +302,8 @@ style proposals; the name is gone with the alternatives, Appendix A.)
   tools"), the failures said in text in error colour (`1 failed`), the
   total duration when ≥ 1 s, a combined state glyph and one disclosure.
   Opened, its members appear in order, each in its own one-line form and
-  each expandable once (FST-B-11). The multi-author synthetic session
+  each expandable once (FST-B-11); a group of ONE call opens straight to
+  that call's content instead (FST-B-39a). The multi-author synthetic session
   carries at least one such run with ≥ 3 kinds, one failing member and a
   pipeline member.
   _Check:_ the `group` capture shows the row at rest and open; the row's
@@ -638,13 +639,36 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   2026-11-23; the counts — "Read 1 file", "Read 3 files" — are now the
   ladder's last rung, and the "Read 1 file Chat.tsx" subject form is
   gone). The row has the same dot, chevron, dimming (FST-B-16) and
-  members' indent as any group; opened, its members (one for a single
-  call) appear in their one-line form, each expandable once (FST-B-11).
+  members' indent as any group; opened, a run of N ≥ 2 calls shows its
+  members in their one-line form, each expandable once (FST-B-11), and a
+  single call shows its own content (FST-B-39a).
   Detailed and Full are unchanged (one row per call).
   _Check:_ in Compact no top-level row of the agent or a sub-agent is a
   lone call or a production per-kind group
   (`components/activity-feed/__tests__/gui-styles.test.ts`); a lone read renders as
-  "Read utils.rs" (FST-B-48) and opens to its one member.
+  "Read utils.rs" (FST-B-48) and opens to its file text (FST-B-39a).
+
+- **FST-B-39a A group of one opens to its call's content.** Operator
+  (2026-11-25): "When an event like Read Cargo.toml is collapsed,
+  expanding it expandes into the same single sub-event. I guess this is
+  reusing an UI that's intended for the case of expanding into N events.
+  THe correct solution is to expand it directly to the single event
+  contents". A Compact group row of exactly one call ("Read Cargo.toml",
+  "$ cargo test", "Edit main.rs") opens in ONE step to that call's own
+  content — a read's file text, a command's output (and the rest of a
+  multi-line command), an edit's diff — under the group's line, inside
+  the group's open surface: no members guide, no nested one-line row of
+  the same call, no second disclosure. The group's line, its title ladder
+  (FST-B-48), dot, duration and disclosure are unchanged; the call's
+  "less" closes the group. A single call with nothing to show (no output,
+  no diff) has no disclosure. A group of N ≥ 2 calls opens to its N
+  one-line rows as before (FST-B-18). One implementation: the group row
+  draws the call's own row body without its line (`soleCallOf`,
+  `GroupRow`), not a separate view.
+  _Check:_ `components/task-details/__tests__/activity-feed.test.tsx`
+  (the one-command group opens to its whole output with no
+  `[data-feed-row]` inside; the three-read group opens to 3 rows) and
+  `components/activity-feed/__tests__/gui-styles.test.ts` (`soleCallOf`).
 
 - **FST-B-40 A human message is its bubble and its avatar.** No name
   (nor "You") leads a human bubble, an answer folded into a question, or
