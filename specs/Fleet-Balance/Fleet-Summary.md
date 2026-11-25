@@ -1017,7 +1017,11 @@ it animates:
   development server, which adds its own module and HMR work, so they
   overstate a production page; the production Storybook build could not be
   made on that machine because it records the stories' session fixtures,
-  which needs a native build the machine's disk did not allow.
+  which needs a native build the machine's disk did not allow. Re-measured
+  2026-11-25 with the CPU tile as a time series (the same method, server
+  and fleet): the still sidebar 1.06 ms/s (0.11 %), the live one 5.32 ms/s
+  (script 2.32, layout 0.14, style 0.36 ms/s): **0.53 % of a core**, the
+  strip adding 0.43 %, within the budget.
 - **Stand-in.** Storybook drives the strip with a simulated fleet
   (`webui/app/src/stand-ins/fleet-sim.ts`) through the same service
   interface the SSE feeds, so the ViewModel's real update path runs:
