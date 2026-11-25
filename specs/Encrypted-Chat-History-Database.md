@@ -1429,7 +1429,7 @@ ends with the `error` (the first line of it), not with the retry time
 
 ## Planned Changes
 
-<!-- cspell:ignore sqlcipher contentless unhex DBCONFIG cpan -->
+<!-- cspell:ignore sqlcipher contentless unhex DBCONFIG cpan spellfix -->
 
 ### Why not encrypt the trigrams themselves
 
@@ -1667,7 +1667,8 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     none. This is the one observable difference the cutover will bring, and
     it is in `status` only.
   - **The coding-session index (decided 2026-11-18, fsa-mgr manager
-    decision, reversible: the two-step backlog).** The index's operations
+    decision, reversible: the two-step backlog; its token rows are replaced
+    by the operator's decision of 2026-11-25, next item).** The index's operations
     (`prepare`, rebuilds in one transaction and in batches, live appends,
     deletes, entries, covered sequences, the backlog, search, excerpts) are
     one interface, `ah_local_db::history::SessionIndexStore`, which the SDS8
@@ -1693,6 +1694,98 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     same rebuilds, appends, deletes and two tenants and compares every read,
     and checks the paged backlog against the SDS8 statement with more
     sessions and recordings than a page.
+  - **The coding-session index moves onto FTS5 (operator decision,
+    2026-11-25, Zahary Karadjov, relayed by the fleet manager; reverses
+    SDS3 decision 5).** One kind of index serves coding sessions and chat
+    history: SQLite FTS5, a stemmed-word table and a trigram table, or
+    whatever SQLite supports most efficiently for those two query types.
+    The per-session token rows (`chat_session_tokens`) are retired. The
+    choices the decision leaves to measurement, and the constraints they
+    must meet:
+    - **Tokenizers.** Words: `unicode61` behind `porter` (stemmed), unless
+      a measurement shows another tokenizer smaller or faster for the same
+      matches. Substrings: `trigram` (also serving `LIKE`/`GLOB`). The
+      measured choice is recorded here with its numbers.
+    - **No text stored twice.** The entry keeps its transcript once, as
+      the compressed `AHZ1` payload. The FTS5 tables are contentless (or
+      external-content over a table that holds the text and replaces the
+      payload), whichever the measurement shows smaller. The bundled
+      SQLCipher is SQLite 3.39.4, which has no `contentless_delete`; a
+      contentless table is maintained with FTS5's `delete` command, given
+      the original column values decompressed from the payload.
+    - **Live appends stay incremental.** An entry is indexed as a sequence
+      of FTS5 rows (segments of the rendered transcript), so a live append
+      inserts the new segments only and never re-indexes the whole entry
+      (up to 16 MiB); a rebuild or a delete removes the entry's segments.
+      Search groups the matching segments by session and ranks sessions,
+      so a hit's ranking and excerpt are per session as before.
+    - **One index with chat history.** The segments live in the same FTS5
+      tables as the history conversations (the conversation model's
+      `conversations_words` / `conversations_subs`, or their successors),
+      keyed so that the tenant (`org_id`), the source (coding session or
+      chat) and the owner filter every query as today.
+    - **Behaviour kept.** The `SessionIndexStore` interface, the query
+      language, masking before ranking, the creator-first ranking of
+      `/api/v1/search/sessions` and the excerpts are unchanged; the seam
+      tests (`tests/sds3_session_index_seam.rs`) keep proving the SQLite
+      store equal to the PostgreSQL one on every read.
+    - **Before FSA8 enables more hosts**, FSA13's local import is run again
+      and records the size per session, the fleet estimate and search
+      latency (Fleet-Session-Archive FSA8, FSA13).
+    - **PostgreSQL (operator decision, 2026-11-25, same relay).** The same
+      rule on PostgreSQL: whatever it supports most efficiently for
+      stemmed-word and substring search, for example a stored `tsvector`
+      with a GIN index for words and a `pg_trgm` GIN index for substrings.
+      The two stores need not share a layout, only the query semantics;
+      the search code adapts to each backend. FSA12's content store already
+      keeps no token rows (`PgSessionIndex` on `conversations`: a stored
+      `tsvector` over `simple` and the IMMUTABLE unaccent wrapper, GIN, and
+      `pg_trgm` GIN over the folded title and body), but its words are not
+      stemmed and a session search finds candidates through the trigram
+      `LIKE` only. It moves to a stemming text-search configuration for the
+      word vector and serves word queries from it, keeping `pg_trgm` for
+      substrings; the size per session is measured on PostgreSQL as well,
+      against an ephemeral server with the same sessions as the SQLite
+      measurement (the fleet hub runs SQLite).
+    - **Whether the substring table earns its size (operator, 2026-11-25,
+      same relay).** FSA13's re-run measures each backend three ways:
+      (a) stemmed words only; (b) words plus a trigram table over all the
+      text; (c) words plus a vocabulary-only trigram table (trigrams of the
+      distinct indexed words), for typo tolerance, did-you-mean and prefix
+      help. On SQLite (b) is the FTS5 `trigram` tokenizer and (c) a small
+      FTS5 trigram table over the vocabulary (`fts5vocab`), or `spellfix1`
+      if the bundled SQLCipher has it; on PostgreSQL (b) is `pg_trgm` GIN
+      over the text and (c) `pg_trgm` over a words table. Each reports the
+      size per session, the fleet estimate and search latency, and which
+      queries (a) and (c) can no longer answer (substrings inside
+      identifiers and paths, for example). The operator chooses among them
+      on those numbers; until then the implementation keeps (b) and makes
+      the substring table one that can be left out.
+    - **Index features are configurable (operator direction, 2026-11-25,
+      same relay).** A store's indexing and search features are a setting,
+      implemented per backend: `words` (stemmed words, always on),
+      `identifier-parts` (below), `vocabulary-trigrams` (typo tolerance,
+      did-you-mean and prefix help over the distinct indexed words) and
+      `full-trigrams` (substrings anywhere in the text). A search reports
+      the features its store has, and a query that needs a feature the store
+      lacks is answered honestly: the answer says which part of the query
+      the store cannot serve, instead of returning a silently incomplete
+      result. Changing the setting rebuilds the affected index tables. The
+      default is a measured recommendation, recorded with the numbers of
+      FSA13's re-run, not a final choice.
+    - **Identifier parts (operator direction, 2026-11-25).** camelCase,
+      PascalCase, snake_case and kebab-case terms (and dotted or path
+      segments where that is cheap) are indexed both whole and as their
+      parts, so `session_archive`, `SessionArchive` and `sessionArchive` are
+      all found by `session` and by `archive`. The splitting is our own code,
+      run before indexing and before querying, as an extra token stream, so
+      both backends index the same tokens: a separate token column of the
+      FTS5 words table on SQLite (a custom FTS5 tokenizer only if a
+      measurement shows it clearly better), and a second `tsvector` on
+      PostgreSQL. The parts are stemmed as the words index stems.
+    - **FSA13's re-run adds option (d)**: words plus identifier parts, with
+      its size, latency, and which of the substring queries that option (a)
+      misses it recovers.
   - **Own sources are derived from the records in `history.sqlite` too.**
     Keeping a conversation row in `conversations` for every coding entry
     would re-index the whole entry (up to 16 MiB, through both FTS5
