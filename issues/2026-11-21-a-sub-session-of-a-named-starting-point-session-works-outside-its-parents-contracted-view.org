@@ -1,0 +1,122 @@
+#+TITLE: A sub-session of a named starting-point session works outside its parent's contracted view
+
+* Issue
+  :PROPERTIES:
+  :status: resolved by refusal (interim, 2026-11-21); confinement open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor branch =nsp5= (NSP5 review round 3, nixos-ci-bare-003), based on =agents= @ 5b9246cdf89; found by reading the code, not reproduced
+  :resolved_by: NSP5 fix round 4 (manager decision 2026-11-21, Option R): refused at sub-session admission
+  :follow_up: confinement of descendants to the parent's view (Option C), with =issues/2026-11-15-a-sub-session-of-a-prepared-task-works-in-the-tasks-request-path-not-its-parents-prepared-workspace.org=
+  :area: =crates/ah-rest-server/src/handlers/sdk.rs= (=create_sub_session_admitted=: =workspace_path=, the template's =vcs=), =crates/ah-rest-server/src/executor.rs= (=start_task_inner=: =prepares_from_named_starting_point=, =provision_workspace(session, from_named_view)=, =resolve_session_starting_point_launch=), =specs/Named-Starting-Points.md= § "Eligibility at admission (NSP5)", NSP-AREQ6, NSP-AREQ12
+  :END:
+
+* Observed
+
+  The session of a launch from a named starting point works in its
+  contracted view: the executor prepares it through =Preparer::start_session=
+  and the view's session root becomes its =workspace.mount_path=. Its
+  children do not inherit that confinement. An SDK sub-session (and a
+  task-graph node or a GW1 session operation, which are admitted the same
+  way) is admitted under a child contract narrowed from the parent's
+  (=is_narrowed_from_parent=), which records no =contraction= ("a sub-session's
+  contract carries none"), so for it =prepares_from_named_starting_point= is
+  false and the executor treats it as an ordinary sub-session:
+
+  - *Placement.* =create_sub_session_admitted= places the child at the task's
+    =workspace_path= (the request's or the profile's =workspace-path=; the
+    template session's mount path only when the task has none). That is the
+    unprepared request directory, not the parent's view, so the child works
+    in a tree that can hold the repositories the parent's contraction
+    removed. This is the placement recorded for WA3 in
+    =issues/2026-11-15-a-sub-session-of-a-prepared-task-works-in-the-tasks-request-path-not-its-parents-prepared-workspace.org=
+    ("needs product decision"); for a named starting-point parent it is no
+    longer only a placement question but a hole in the access boundary.
+  - *Starting-point selection.* The child's =Session.vcs= is copied from the
+    template (the parent), so a parent launched with =repo.url= (accepted by
+    fix round 3) gives the child a =vcs.repo_url=. =start_task_inner= calls
+    =provision_workspace(session, false)= for it, which runs
+    =resolve_session_starting_point_launch=: the =auto= selection picks a
+    recorded =clean-build= image of that repository for the child's runtime
+    (a local runtime selects =LocalHost= OCI images) and launches it through
+    the provider-native image launcher, whose workspace the child then works
+    in. Fix round 3 skips the selection only for a session whose own contract
+    records a contraction.
+
+  The agent of the contracted parent is the restricted party, and it can
+  spawn the sub-session itself through the SDK, so a child running on the
+  full tree (with whatever account the launcher's RAR6 selection admits
+  there) can carry content of a removed repository back into the parent's
+  transcript.
+
+* Expected (grounded)
+
+  NSP-AREQ6 and NSP-AREQ12 (=specs/Named-Starting-Points.md=): on a hosted
+  executor the contracted view is an access boundary, decided from the
+  server's accounts and lineage; § "Eligibility at admission (NSP5)" says
+  "The view is the session's only starting point" and that only a child
+  contract narrowed from its parent's "works where its spawner placed it".
+  =specs/Workspace-Repositories.md= § "Server-side preparation under the
+  admitted contract": a sub-session works where its spawner placed it (its
+  parent's workspace, or a sub-session workspace derived from it). A child of
+  a named starting-point session therefore works in its parent's view (or a
+  workspace derived from it) and runs no starting-point selection of its own,
+  or its spawn is refused (fail closed); it never works in the request
+  directory or in another starting point.
+
+* Decision needed (not made here)
+
+  Either place every descendant sub-session of a session prepared from a
+  named starting point in that session's view (or a workspace derived from
+  it) and skip its starting-point selection (the executor must then tell a
+  descendant of a named session from any other sub-session, for example by
+  carrying the parent's contraction in the child contract or by walking its
+  parent contracts), or refuse spawning sub-sessions, task-graph nodes and
+  GW1 operations under such a session until the WA3 placement decision of
+  2026-11-15 is made. Either choice changes how sub-sessions are placed, which
+  the 2026-11-15 issue leaves to a product decision.
+
+* Decision (manager, 2026-11-21): Option R
+
+  On a hosted executor, admission refuses every SDK sub-session, task-graph
+  node and GW1 session operation whose ancestry includes a session prepared
+  from a named starting point, with the stable diagnostic
+  =named-starting-point-sub-sessions-unsupported=, and nothing is placed.
+  Developer-machine contraction (focus only) is unchanged. Not Option L.
+
+* Resolution (interim): refused at admission
+
+  =crate::admission::refuse_named_starting_point_descendant=
+  (=crates/ah-rest-server/src/admission.rs=), called by =admit_sub_session=
+  (=crates/ah-rest-server/src/handlers/sdk.rs=), the one admission of SDK
+  sub-sessions, task-graph nodes and operation sessions, before the spend
+  reservation, the child contract, the session row or any workspace. The
+  ancestry is read from the server's records: the task's contract, the
+  task's first session and the sessions the spawn names (=parentSessionIds=,
+  =continuesFrom=), followed transitively through each session's recorded
+  parents, fork source and continuation (the =launch_history= bound of 256
+  sessions, each read once). A contract (the session's own or its task's)
+  that records a =contraction= marks a named starting-point session; an
+  ancestry that cannot be read is refused with the same code. Every
+  contraction the server records was sealed by its own admission and
+  prepared on a hosted placement, so the record is the hosted test.
+  Specified in =specs/Named-Starting-Points.md= § "Eligibility at admission
+  (NSP5)" ("Sub-sessions under a named starting-point session", "Not in
+  version 1") and =specs/REST-Service/API.md= (the sub-session route).
+  Covered by =e2e_nsp5_sub_session_under_named_session_is_refused=
+  (=nsp5_contraction_e2e=, real ZFS) and
+  =admission::tests::sub_session_ancestry_is_read_from_the_records_and_fails_closed=.
+
+* Still open: confinement
+
+  Confining the descendants of a named starting-point session to its
+  contracted view (each works in the view or a sub-session workspace derived
+  from it and runs no starting-point selection; the view is kept while a
+  descendant works in it) is not done. It decides where a sub-session of a
+  prepared task works, so it is taken up with the WA3 placement decision in
+  =issues/2026-11-15-a-sub-session-of-a-prepared-task-works-in-the-tasks-request-path-not-its-parents-prepared-workspace.org=.
+  Until then such children are refused.
+
+* Workaround in place
+
+  The refusal above (fail closed); no child of a named starting-point
+  session runs on a hosted executor.

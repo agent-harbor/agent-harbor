@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-25
 ---
 
 # Balance Model
@@ -24,6 +24,21 @@ pure function of the verdicts and measurements
 [Fleet-Capacity.md](../Fleet-Capacity.md) already defines and the operator
 signals of [Operator-Capacity.md](Operator-Capacity.md), plus the measured
 footprints. It holds no state except the [balance history](#balance-history).
+
+_Amended 2026-11-25 (☐ proposed,
+[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
+the four are not symmetric. The operator: "The ultimate objective of agent
+harbor is to develop projects as fast as possible. The ultimate bottleneck
+is decision making." `I`, `C` and `B` can be grown, by buying subscriptions
+(within the workspace's policy), adding compute and adding ready work; `O`
+grows only as the attention per session `a` falls
+([§ Operator supply](#operator-supply-o)). So the balance the suite aims at
+is not four equal supplies but a fleet where `O` binds and the reasonable
+remedies are exhausted
+([Fleet-Balance.md → Objective and the end state](Fleet-Balance.md#objective-and-the-end-state)).
+A binding `I`, `C` or `B` is a step on the way, and the snapshot says
+whether inference can still be bought (`inference.acquisition`,
+[Inference-Remedies.md → Acquisition open or capped](Inference-Remedies.md#acquisition-open-or-capped)).
 
 ## Capacity pools
 
@@ -174,7 +189,11 @@ O     = min(O_fit, demand × target_response / present_latency_p50)   when it is
   summed over `fleet.balance.footprint-window` and divided by the session-hours
   run in it. Items answered by the fleet manager or automatically cost the
   operator nothing and are not in `a`, so raising the manager's autonomy
-  lowers `a` and grows `O`. Without attention signals, `a` is the operator
+  lowers `a` and grows `O`. _Amended 2026-11-25:_ `a` is the steering a
+  session needs, and detailed specs, well-defined issues with clear
+  verification criteria and codified policies lower it as well
+  ([Operator-Remedies.md → Summary](Operator-Remedies.md#summary)); it is
+  the one lever on `O` the suite pulls. Without attention signals, `a` is the operator
   items per session-hour times the median handling time of their channels.
   Before `fleet.balance.operator.min-observed-hours` of present time, the
   prior `attention-per-session-hour` (default 3 minutes) applies.
@@ -201,8 +220,8 @@ O     = min(O_fit, demand × target_response / present_latency_p50)   when it is
 - **No upper bound.** A fleet whose questions are all answered by the manager
   has `a → 0` and a very large `O`. The snapshot reports `O` capped at
   `fleet.balance.operator.max-sessions` (default 1000) with
-  `operator.capped = true`, and the [balance square](Fleet-Summary.md#the-balance-square)
-  draws it at its outer edge.
+  `operator.capped = true`, and the fleet dialog's capacity rows draw it at
+  their scale's end ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog)).
 
 ## Binding resource and state
 
@@ -283,6 +302,11 @@ per `fleet.balance.sample-interval` (default 5 minutes). It also records
   inference had slack.
 - `operator_bound` (_amended 2026-11-24_): hours in which the operator bound
   while the other three had slack, tagged `present` or `away`.
+- `away_unused` (_proposed 2026-11-25_): per [away window](Away-Hours.md#away-windows),
+  the session-hours of compute and of inference no session used, and the
+  session-hours worked by origin. The samples also record `I_away`, the
+  inference the operator's own hours do not need
+  ([Away-Hours.md → The evidence](Away-Hours.md#the-evidence-away-capacity-unused)).
 
 Samples roll up to hourly after 7 days. History is kept for
 `fleet.balance.retention` (default 400 days), long enough to compare seasons and
@@ -293,6 +317,9 @@ turns into recommendations.
 ## Interfaces
 
 - **REST.** `GET /api/v1/fleet/balance` returns the current snapshot.
+  `GET /api/v1/fleet/away` and `GET /api/v1/fleet/away/evidence` (_proposed
+  2026-11-25_) return the away condition and the away evidence
+  ([Away-Hours.md → REST and CLI](Away-Hours.md#rest-and-cli)).
   `GET /api/v1/fleet/balance/history?from=&to=&step=&pool=` returns samples and
   waste events. A `balance` SSE event on the fleet event stream fires on every
   state change and at most once per sample interval otherwise. Visibility follows

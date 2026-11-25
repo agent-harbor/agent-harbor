@@ -2138,6 +2138,17 @@ impl DaemonState {
                 let _guard = self.zfs_mutations.lock().await;
                 handle_zfs_unmount_exact(target, policy).await
             }
+            Request::PrepareZfsCloneTeardownExact((target, policy)) => {
+                let target = match decode_zfs_wire_target(target, "exact ZFS teardown target") {
+                    Ok(target) => target,
+                    Err(message) => return Response::error(message),
+                };
+                if let Err(msg) = self.validate_zfs_dataset(&target) {
+                    return Response::error(msg);
+                }
+                let _guard = self.zfs_mutations.lock().await;
+                crate::operations::handle_zfs_prepare_clone_teardown_exact(target, policy).await
+            }
             Request::ConfirmZfsAbsentExact((target, policy)) => {
                 let target = match decode_zfs_wire_target(target, "exact ZFS absence target") {
                     Ok(target) => target,

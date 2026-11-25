@@ -1,0 +1,42 @@
+#+TITLE: The REST voice call's Anthropic responder sends no anthropic-version header
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor origin/agents 29d0d52b21, by reading the code (not observed at run time)
+  :area: =crates/ah-rest-server/src/handlers/voice.rs= (the LLM responder behind =POST /api/v1/voice/calls=)
+  :related: [[file:../specs/Voice-Channel.md][Voice-Channel.md]] § "Persistent Voice Call Contract" (the REST chunk bridge); found by the call-demo campaign (VUC-D1 proposal) while mapping the product voice-call path
+  :END:
+
+* Observed
+
+  When a call is started with =llmProvider.apiStyle= "anthropic" (the only accepted
+  style), each user turn is answered by a POST to ={baseUrl}/v1/messages=
+  (=voice.rs:2331-2344=). The request carries =x-api-key= and a JSON body
+  (=model=, =system=, =max_tokens= 512, =stream= false, =messages=), and no
+  =anthropic-version= header. No other place in the crate adds it.
+
+  Not observed at run time: no call was made. The existing REST tests
+  (=crates/ah-rest-server/tests/voice.rs=) use scripted replies and do not reach a
+  Messages endpoint, so nothing would notice.
+
+* Expected
+
+  Voice-Channel.md § "Persistent Voice Call Contract" says the bridge takes "an
+  Anthropic-compatible LLM proxy URL". The Anthropic Messages API requires the
+  =anthropic-version= header on every request
+  (https://docs.anthropic.com/en/api/versioning,
+  https://docs.anthropic.com/en/api/messages). A client of that API, or of a
+  proxy that forwards it unchanged, must send the header. Without it, a request
+  that reaches api.anthropic.com directly, or through a pass-through proxy, is
+  expected to be refused with HTTP 400. The responder turns that into
+  =VoiceError::Transcription("LLM voice call request failed")=, and the call gets
+  no reply.
+
+* Suggested direction
+
+  Send =anthropic-version: 2023-06-01= with each request, and add a REST test whose
+  stub Messages server refuses a request without the header. Note too that a
+  transport failure is reported as a =Transcription= error, which misnames where
+  it happened.

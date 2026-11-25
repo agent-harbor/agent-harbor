@@ -1,30 +1,30 @@
 {
   "items": [
     {
-      "id": "rem_answer",
-      "kind": "operator",
-      "action": "operator.answer",
-      "pool": "any",
-      "summary": "Answer 18 sessions waiting on you",
-      "runs_inline": true,
-      "href": "/"
-    },
-    {
       "id": "rem_delegate",
       "kind": "operator",
       "action": "operator.delegate",
       "pool": "any",
-      "summary": "Let the manager answer routine permission prompts",
+      "summary": "Make Agent Harbor more autonomous by letting the manager answer routine permission prompts",
       "runs_inline": false,
       "href": "/settings"
     },
     {
-      "id": "rem_interview",
-      "kind": "operator",
-      "action": "operator.interview",
+      "id": "rem_stop",
+      "kind": "release",
+      "action": "release.stop_rented",
       "pool": "any",
-      "summary": "Take the operator interview: 9 questions from last week",
+      "summary": "Stop paying for idle capacity by stopping rent-01, idle 1h24m",
       "runs_inline": false,
+      "href": "/portal/executors"
+    },
+    {
+      "id": "rem_away",
+      "kind": "operator",
+      "action": "operator.away_work",
+      "pool": "any",
+      "summary": "Use the hours you're away by asking the manager to plan for them (about 125 session-hours a night)",
+      "runs_inline": true,
       "href": "/"
     }
   ]

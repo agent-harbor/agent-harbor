@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed expandes timelne -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed expandes timelne insturction scroller -->
 
 # The activity feed (GUI) — specification
 
@@ -484,9 +484,12 @@ some sort"
   **Order:** outstanding feedback items (questions, approvals; TDP-AREQ22,
   FEED-53) stay first at the top of the column; the sticky message sits
   directly under them, both fully visible, never overlapping. An open
-  question grows in place ([feedback.md](feedback.md) FB-26, FB-27): the
-  strip grows down over the feed and this sticky message, and takes its
-  collapsed height again when the question closes. The sticky message reflows
+  question grows in place ([feedback.md](feedback.md) FB-26, FB-27), in
+  120 ms at Normal motion speed (`--motion-duration-fast`, scaled by
+  `ui.motionSpeed`, at once with motion off; the operator, 2026-11-25: "The
+  default speed for expanding questions/feedback-requests should be
+  higher"): the strip grows down over the feed and this sticky message, and
+  takes its collapsed height again when the question closes. The sticky message reflows
   nothing below it (an overlay over the scroll area with the scroll
   padding accounting for it), cross-fades ≤ 120 ms (instant under reduced
   motion), and works in both themes and for other operators' colours.
@@ -1008,26 +1011,68 @@ fork can also be something shorter like "Fork starting point" or "Fork starts
 here". Up to you and the agent who will be working on the visual design to
 make it pretty".
 
-- **FST-B-57 The pending fork's marker.** The page holds at most one pending
-  fork (TDP-AREQ7); the feed draws it from the host's `forkCardId` (the card
-  the fork follows) and owns no fork state of its own. Where the fork starts
-  (the branch insertion point after that card), the point's hover-only
-  "Fork here" gives way to a full-width divider row, `.af-fork-marker`:
-  the label **Fork starts here** (12 px, weight 500, primary text) with the
-  fork icon tinted in `--status-waiting-text` (the one tint, shared with the
-  composer's "Fork Instructions" chip), a 24 px × button named "Cancel the
-  fork" (secondary text, the feed's hover fill and focus outline), and the
-  feed's neutral divider rules (`--af-edge`) either side, as the other
-  dividers (FST-B-5) draw them. No coloured frame and no left-edge accent
-  bar (Design-System.md "Borders" rule 7). The rows after it are dimmed
-  (`.af[data-dimmed]`, 45 %). Choosing another point moves the marker;
-  the × (or the composer's ×, or Esc in the composer) cancels the fork, and
-  the feed returns to normal: the point offers Fork here again and nothing
-  is dimmed.
-  _Check:_ `ActivityFeed.test.tsx` (marker, move, dismiss),
-  `BranchInsertionPoint.test.tsx`, `task-details-fork.test.tsx`; stories
-  `pages-taskdetails--card-fork-mode` (pending) and
-  `pages-taskdetails--card-fork-dismissed`.
+The operator, later the same day: "The original spec defines that within
+the regular timeline, clicking fork here was supposed to move the
+insturction card to the position where the fork starts. Let's try to
+implement this spec. I'll refine it a bit now. If the user scrolls the
+timeline in such a way that the fork instructions composer would fall off
+the screen, it sticks to either the top or the bottom of the screen
+depending in which direction the fork point is (on which side it would have
+fallen off). I guess we need to display the fork instructions label only in
+this "sticked to the edge" state since the fork point is no longer visible
+on screen. We can integrated the label in a better way with the
+instructions card to make sure it looks good when sticked to both edges".
+
+- **FST-B-57 The pending fork's place: the inline fork composer.** The
+  page holds at most one pending fork (TDP-AREQ7); the feed draws it from
+  the host's `forkCardId` (the card the fork follows) and owns no fork
+  state of its own. Where the fork starts (the branch insertion point after
+  that card), the point's hover-only "Fork here" gives way to the slot the
+  page moves its Instructions Card into (`onForkSlot`; the divider that
+  read "Fork starts here" is gone): an 8 px gap (`.af-fork-point`, the
+  point the page measures), the slot `.af-fork-slot`, and an 8 px gap after
+  it, all direct children of the feed's row list. The slot is a panel: the
+  feed's surface, the structural hairline (`--border-default`), 8 px
+  radius, no coloured frame and no left-edge accent bar (Design-System.md
+  "Borders" rules 4 and 7). It is `position: sticky` with `top` and
+  `bottom` 8 px inside the scroller, above the sticky message band: while
+  its place is on screen it scrolls with the rows; when the fork point is
+  above the viewport it stays at the top edge, when its place is below it
+  stays at the bottom edge, and it returns inline as the point comes back
+  into view, with no jump (the browser keeps it). Stuck, it carries the
+  popup shadow (`--shadow-popup`) and Jump to latest is lifted above it
+  (`--af-jump-lift`). Which edge (`data-edge`: `inline`, `top`, `bottom`)
+  is computed from the point's and the scroller's geometry on scroll and
+  resize (`forkComposerEdge`, webui/shared/src/lib/activity-feed/
+  fork-composer.ts), the rule `position: sticky` follows; the card shows its
+  "Fork Instructions · from HH:MM ↑/↓" strip only when stuck; inline it
+  shows only its × ("Cancel the fork") at the top right (CARD-36). A
+  long session's virtual list keeps the fork's row rendered wherever the
+  viewport is (`keepRowId`), so the stuck card never leaves the DOM. The
+  rows after it are dimmed (`.af[data-dimmed]`, 45 %). Choosing another
+  point moves the slot, and the card with it; cancelling (the card's ×, inline or in the strip, or
+  Esc in the composer) removes the slot, the card returns to the bottom,
+  the point offers Fork here again and nothing is dimmed.
+  **Placement.** Fork points (and so the slot) stand only between
+  top-level rows (`beforeRow`), never inside one: an agent question's card
+  (prompt, choices, answer field, Send) is one row. In Executive, a finished turn's
+  unfolded entries (FST-B-19) are inside that turn's row: their list has
+  no `beforeRow`, so no fork point stands between them. The feed's root is
+  its own stacking context (`isolate`), so a point (z-20) never paints or takes
+  the pointer over the question strip growing over the feed. The operator,
+  2026-11-25: "There is an issue within the dialogs. The "fork here" UI
+  appears when the mouse is on the line that separates the content/choices
+  from the submit button": a feed point under the open question had won the
+  strip's z-20 by document order.
+  _Check:_ `ActivityFeed.test.tsx` (the slot after its card, moved,
+  cleared; the question is one row, the feed isolated),
+  `fork-composer.test.ts` (the edge from geometry), `activity-feed.test.tsx`
+  (an expanded Executive turn has no fork point between its entries), `task-details-questions.test.tsx` (no fork
+  point in an open question, the custom form included),
+  `BranchInsertionPoint.test.tsx`, `task-details-fork.test.tsx` (the card moves in and out with its draft,
+  caret and focus; the label only while stuck); stories
+  `pages-taskdetails--card-fork-mode` (inline), `--card-fork-stuck-top`,
+  `--card-fork-stuck-bottom` and `--card-fork-dismissed`.
 
 ## 4. Anti-patterns (in addition to FEED §8)
 

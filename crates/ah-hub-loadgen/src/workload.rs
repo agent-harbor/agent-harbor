@@ -511,6 +511,10 @@ pub mod target {
     pub const WATCH_FIRST_FRAME: &str = "watch_first_frame";
     /// Watch streams the hub refused with 429 (its stream limits).
     pub const WATCH_REFUSED: &str = "watch_refused";
+    /// The wrappers' `GET /account-limits` poll (R4).
+    pub const ACCOUNT_LIMITS: &str = "account_limits";
+    /// The first frame of a wrapper's `/account-limits/events` stream (R4).
+    pub const ACCOUNT_LIMITS_EVENTS_FIRST: &str = "account_limits_events_first";
 
     /// Every timed target, so a report lists a path that got no samples.
     pub const ALL: &[&str] = &[
@@ -525,6 +529,8 @@ pub mod target {
         INBOX,
         WATCH_FIRST_FRAME,
         WATCH_REFUSED,
+        ACCOUNT_LIMITS,
+        ACCOUNT_LIMITS_EVENTS_FIRST,
     ];
 }
 
@@ -764,6 +770,44 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
         });
     }
 
+    // Foreground wrappers (ah-redundancy-audit R4): each polls the account
+    // limits every 30 s, and some hold the account-limits event stream,
+    // reconnecting every 5-15 min.
+    for w in 0..args.wrappers {
+        let jitter = Duration::from_millis((w as u64 * 97) % 30_000);
+        spawn_poller(
+            &mut tasks,
+            &hub,
+            &recorder,
+            &stop,
+            target::ACCOUNT_LIMITS,
+            "/account-limits",
+            30,
+            jitter,
+        );
+    }
+    for w in 0..args.wrapper_streams {
+        let (hub, recorder, stop) = (Arc::clone(&hub), Arc::clone(&recorder), Arc::clone(&stop));
+        let mut rng = Prng::fork(args.rng_seed, 50_000 + w as u64);
+        tasks.spawn(async move {
+            // Spread the first connects over the warm-up.
+            tokio::time::sleep(Duration::from_secs_f64(20.0 * rng.unit())).await;
+            while !stop.load(Ordering::Relaxed) {
+                let lifetime = Duration::from_secs_f64(300.0 + 600.0 * rng.unit());
+                hold_stream(
+                    &hub,
+                    &recorder,
+                    &stop,
+                    "/account-limits/events",
+                    target::ACCOUNT_LIMITS_EVENTS_FIRST,
+                    lifetime,
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
+
     crate::progress(&format!("warming up for {} s", args.warmup_secs));
     tokio::time::sleep(Duration::from_secs(args.warmup_secs)).await;
     let proc_start = args.hub_pid.and_then(proc_sample::sample);
@@ -973,6 +1017,52 @@ async fn watch(
             }
             // The card's lifetime ended, or the stream did: no first frame
             // by then is a failure.
+            _ => {
+                if let Some(ticket) = first_frame.take() {
+                    recorder.finish(ticket, false);
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Hold an SSE stream at `path` for `lifetime`, timing its first frame
+/// under `target`; a refusal or an error before the first frame is a
+/// failure.
+async fn hold_stream(
+    hub: &Hub,
+    recorder: &Recorder,
+    stop: &AtomicBool,
+    path: &str,
+    target: &'static str,
+    lifetime: Duration,
+) {
+    let ticket = recorder.begin(target);
+    let response = match hub
+        .request(Method::GET, path)
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .timeout(Duration::from_secs(24 * 3600))
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        _ => {
+            recorder.finish(ticket, false);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            return;
+        }
+    };
+    let mut first_frame = Some(ticket);
+    let mut stream = response.bytes_stream();
+    let until = Instant::now() + lifetime;
+    while !stop.load(Ordering::Relaxed) {
+        match tokio::time::timeout_at(until.into(), stream.next()).await {
+            Ok(Some(Ok(_))) => {
+                if let Some(ticket) = first_frame.take() {
+                    recorder.finish(ticket, true);
+                }
+            }
             _ => {
                 if let Some(ticket) = first_frame.take() {
                     recorder.finish(ticket, false);

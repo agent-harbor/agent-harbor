@@ -16,6 +16,7 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
+import { createSignal } from 'solid-js';
 
 import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 
@@ -348,6 +349,73 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(onCancelFork).toHaveBeenCalledTimes(1);
       expect(escape.defaultPrevented).toBe(true);
       expect(onPromptKeyDown).not.toHaveBeenCalled();
+    });
+
+    it('inline at its fork point the card has no label (its place says it), only the ×; both it and Esc cancel', () => {
+      const onCancelFork = vi.fn();
+      render(() => (
+        <InstructionsCard
+          onSubmit={() => {}}
+          isForkMode={true}
+          forkEdge="inline"
+          forkFrom="10:42"
+          onCancelFork={onCancelFork}
+        />
+      ));
+      expect(screen.queryByTestId('fork-indicator')).toBeNull();
+      expect(screen.getByTestId('fork-inline-header').textContent).toBe('');
+      const dismiss = screen.getByRole('button', { name: 'Cancel the fork' });
+      expect(dismiss.getAttribute('data-testid')).toBe('fork-inline-dismiss');
+      fireEvent.click(dismiss);
+      expect(onCancelFork).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(screen.getByTestId('instructions-input'), { key: 'Escape' });
+      expect(onCancelFork).toHaveBeenCalledTimes(2);
+    });
+
+    it('inline without a cancel handler there is no ×', () => {
+      render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} forkEdge="inline" />);
+      expect(screen.queryByTestId('fork-inline-header')).toBeNull();
+    });
+
+    it('stuck to an edge, the header strip names the fork point and points at it; a click reveals it', () => {
+      const [edge, setEdge] = createSignal<'inline' | 'top' | 'bottom'>('top');
+      const onRevealFork = vi.fn();
+      const onCancelFork = vi.fn();
+      render(() => (
+        <InstructionsCard
+          onSubmit={() => {}}
+          isForkMode={true}
+          forkEdge={edge()}
+          forkFrom="10:42"
+          onRevealFork={onRevealFork}
+          onCancelFork={onCancelFork}
+        />
+      ));
+      const strip = () => screen.getByTestId('fork-indicator');
+      expect(strip().textContent).toContain('Fork Instructions');
+      expect(strip().textContent).toContain('from 10:42');
+      expect(strip().getAttribute('data-edge')).toBe('top');
+      expect(screen.getByTestId('fork-direction').textContent).toBe('↑');
+      const reveal = screen.getByRole('button', { name: /scroll up to the fork point/ });
+      fireEvent.click(reveal);
+      expect(onRevealFork).toHaveBeenCalledTimes(1);
+
+      setEdge('bottom');
+      expect(screen.getByTestId('fork-direction').textContent).toBe('↓');
+      expect(screen.getByRole('button', { name: /scroll down to the fork point/ })).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel the fork' }));
+      expect(onCancelFork).toHaveBeenCalledTimes(1);
+
+      // Back at its point: the label goes.
+      setEdge('inline');
+      expect(screen.queryByTestId('fork-indicator')).toBeNull();
+    });
+
+    it('docked at the bottom (a fork point with no feed row) the label has no direction', () => {
+      render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
+      expect(screen.getByTestId('fork-indicator').getAttribute('data-edge')).toBe('docked');
+      expect(screen.queryByTestId('fork-direction')).toBeNull();
+      expect(screen.queryByTestId('fork-reveal')).toBeNull();
     });
 
     it('Esc outside fork mode is left to the page', () => {

@@ -21,13 +21,11 @@ last_updated: 2026-11-24
 > both the tray icon popup and this popup." The approved text below is kept;
 > the amended passages are marked _Amended 2026-11-24_.
 >
-> ☐ **Under redesign (2026-11-25).** The operator released the earlier
-> visualization requirements of this popup and the WebUI dialog ("You can
-> drop the specific requirements I had for how to visualize it"). The
-> brief is
-> [Fleet-Summary.md → What the summary is for](Fleet-Summary.md#what-the-summary-is-for),
-> and the candidate concepts are in [Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog).
-> The layout below stays until the operator chooses one.
+> ☐ **Amended 2026-11-25 (the operator chose the layout).** The popup
+> presents [Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation):
+> the WebUI dialog's settled layout at the popup's size. The layout below
+> is the amended one; the balance bars, the balance square and the fleet
+> rows of the earlier text are superseded (marked where they appear).
 >
 > **For implementers:** what is settled and what is still moving, and what
 > this popup should do today in each case, is
@@ -84,35 +82,44 @@ differ, Fleet-Summary.md's content and this document's presentation hold.
   ([Slint-Tier1-Launcher-PRD.md → Visual Requirements](../Slint-Tier1-Launcher-PRD.md#visual-requirements)):
   neutral surfaces, one accent, amber for warnings and red for errors, macOS
   translucency, system light and dark themes, no nested cards.
-- No dollar figure appears anywhere in the popup
-  ([WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)). Offers that
-  cost money show their price on the offer page they open
+- Money follows
+  [WUI-AREQ1](../WebUI-PRD.md#wui-areq1) (amended 2026-11-25): what the
+  subscriptions saved against API rates, the subscription spend where there is
+  room, and API-rate equivalents labelled as such, in the Token burn details
+  ([Fleet-Summary.md → The tree of details](Fleet-Summary.md#the-tree-of-details)).
+  Offers that cost money show their price on the offer page they open
   ([Remedies.md → Prices](Remedies.md#prices)).
 
 ## Layout
 
 From top to bottom:
 
+_Amended 2026-11-25_ ([Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation)):
+
 ```text
 ┌────────────────────────────────────────────┐
 │ 12 active · 3 waiting · answer 4m          │  header
 │ 3.4k tok/s · 88% on 5 machines             │
-│ ∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿ │  burn, target line
 ├────────────────────────────────────────────┤
-│ Limited by backlog: 6 of 14 sessions       │  balance
-│ ┌────────┐  Inference      22            › │
-│ │ square │  Compute        14            › │
-│ │  96 px │  Backlog         6 limiting   › │
-│ └────────┘  Operator       16            › │
-│ macOS: limited by compute (2 of 5)       › │
-│ ⚠ 31 session-hours of quota reset in 21 h │
+│ Sessions  12 working · 3 waiting   ↩ 4m  › │  indicators: the last
+│ ▁▂▃▅▅▆▅▅▆▆▇▆▆▅▆▇▇▆  -–-–-–-–-–-–-–-–-–-  │  hour, 24 px each;
+│ Token burn  ▼ 3.4k tok/s · 88% of 3.9k   › │  a click opens the
+│ ∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿ ──────── target ── │  app's dialog with
+│ Fleet CPU  62% avg · 91% high          6 › │  it in focus
+│ ‾‾⁀⁀‾‾⁀⁀‾‾ ──────── ideal ── ____‿‿____  │
 ├────────────────────────────────────────────┤
-│ Machines  4/5 executors ▲1  ‿⁀‿ CPU line  │  fleet
-│ Accounts  7 in rotation · 1 exhausted 4h › │
-│ Work      6 running · 0 ready · 6 on you › │
+│ The current bottleneck is ready work:      │  bottleneck
+│ 6 sessions can run; 14 could without it.   │
+│ Keep the fleet busy by reviewing the 2   › │  what would help
+│   plans waiting on you                     │  (two)
+│ Keep the fleet busy by starting a spe…   › │
 ├────────────────────────────────────────────┤
-│ Review 2 plans waiting on you            › │  remedies
-│ Start a spec-review hunt in agent-harbor › │
+│ You        █████│█████████            16 › │  capacity now: bars
+│ Accounts   █████│██████████████       22 › │  on one scale, the
+│ Machines   █████│███████              14 › │  rule is what runs
+│ Ready work █████│                      6 › │
+├────────────────────────────────────────────┤
+│ ⚠ 32 session-hours of team-pool-b quota … │  going to waste
 ├────────────────────────────────────────────┤
 │ Open Agent Harbor · Account limits · Health│  footer
 └────────────────────────────────────────────┘
@@ -136,6 +143,24 @@ _Amended 2026-11-24 (proposed, presenting
 the waiting count, the operator response latency and the burn sparkline.
 
 ### Balance
+
+_Amended 2026-11-25:_ the balance is the bottleneck sentence, the two
+remedies phrased as outcomes and the four capacity rows of the amended
+layout ([Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation));
+the headline, bars and square below are superseded and kept as the approved
+record.
+_Amended 2026-11-25_ ([FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
+the section reads in three states, `normal`, `remedies-left` (the bottleneck
+sentence, then "What's left before the practical limit" without
+`backlog.unblock`, the first highlighted) and `near-practical-limit` (the
+reassurance and "Nothing to do: this is a healthy load."), and, while
+inference is capped, ends the sentence "Inference is at the workspace's
+limit." ([Fleet-Summary.md → Balance](Fleet-Summary.md#balance)).
+_Amended 2026-11-25_ (the operator): the capacities are named You,
+**Inference**, Machines and Ready work ("Accounts" is no longer a capacity
+name), and a `release.*` remedy is never one of the two remedies: it has
+its own "Going to waste" line under them, in every state
+([Fleet-Summary.md → Remedies](Fleet-Summary.md#remedies)).
 
 - **Headline.** It names the state of the pool `any` from the
   [balance model](Balance-Model.md#binding-resource-and-state): "Limited by
@@ -171,6 +196,10 @@ the waiting count, the operator response latency and the burn sparkline.
   than an hour, qualify.
 
 ### Fleet
+
+_Amended 2026-11-25:_ superseded as a section: machines are in the Fleet CPU
+indicator's executor status, accounts in the Inference capacity row, work in
+the Sessions indicator and the Ready work row.
 
 Three rows, each linking to its page:
 

@@ -139,8 +139,10 @@ the implementation").
 - **The fleet dialog under redesign** (Fleet-Summary.md § What the summary
   is for; Fleet-Popup.md): concepts A, B and C wait for the operator's pick.
 - **A group of one call opens directly** to the event (FST-B-39a).
-- **The pending fork** (FST-B-57, CARD-36, TDP-AREQ7): "Fork starts here"
-  with its ×, "Fork Instructions" in the composer, no amber edge.
+- **The pending fork** (FST-B-57, CARD-36, TDP-AREQ7): the Instructions
+  Card moves to the fork point and sticks to the feed's top or bottom edge
+  when scrolled away, labelled "Fork Instructions · from HH:MM ↑/↓" only
+  while stuck (this replaced the "Fork starts here" divider), no amber edge.
 - **Question rows grow in place** (feedback.md FB-26–28).
 - **`ui.motion` and `ui.motionSpeed`** (Design-System.md § Motion, SET-51,
   THM-8l): one setting turns animation off everywhere, a second scales it.
@@ -263,7 +265,7 @@ rewritten on this branch.
 | 55  | "Fork Instructions" label                             | CUR                            | CARD-36; TDP-AREQ7                                            |
 | 56  | No yellow fork borders                                | CUR                            | CARD-36                                                       |
 | 57  | Question popups continue the collapsed rows           | CUR                            | feedback.md FB-5, FB-26–28; TDP-AREQ22                        |
-| 58  | "Fork starts here"                                    | CUR                            | FST-B-57; TDP-AREQ7                                           |
+| 58  | "Fork starts here" (now the card at the fork point)   | CUR                            | FST-B-57; TDP-AREQ7                                           |
 | 59  | Animations controlled by one setting everywhere       | CUR; OUT and Electron fixed    | Design-System.md § Motion (incl. "Other surfaces"); WUI-HF-12 |
 | 60  | A knob for animation speed                            | CUR WebUI; NI server (planned) | Design-System.md § Motion; SET-51                             |
 | 61  | Specs and implementation both                         | N/A                            | Meta rule                                                     |
@@ -299,9 +301,10 @@ The 17 coordinator items checked beside them (K1–K17) are all CUR.
   (Fleet-Summary.md § Charts, Anti-aliasing; #21).
 - **server/crates (CLI):** `ah webui` opening `/welcome` after its first-run
   wizard (THM-9 ☐).
-- **TUI / tray:** a motion setting for the non-WebUI surfaces (#59), owner
-  the TUI/agents side (agent-upgrades for the tray), once the operator
-  confirms the scope.
+- **TUI / tray:** motion applies to all surfaces (the operator, 2026-11-25),
+  so the TUI and the tray popup follow `ui.motion` / `ui.motionSpeed` too
+  (#59; Design-System.md § Motion "Other surfaces"). Owners: the TUI, the
+  Rust/gaps agent; the tray, the Slint fleet-popup session.
 
 **Uncertain points in the audit:**
 
@@ -309,6 +312,6 @@ The 17 coordinator items checked beside them (K1–K17) are all CUR.
   coordinator confirmed it: keep the tiles filling the 34 px header row
   rather than padding them inside it. Recorded in Fleet-Summary.md § The top
   row.
-- #59: whether the operator's "everywhere" covers the TUI and the tray popup
-  is still an open question to the operator; Design-System.md § Motion marks
-  them ☐ planned.
+- #59: resolved: the operator answered that motion applies to all surfaces,
+  the TUI and the tray popup included; both are ☐ planned with their owners
+  above.

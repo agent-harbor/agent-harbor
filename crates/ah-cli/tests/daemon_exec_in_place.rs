@@ -1157,3 +1157,333 @@ fn a_fallback_finds_the_database_as_the_previous_build_left_it() {
     drop(daemon);
     let _ = std::fs::remove_dir_all(&env.root);
 }
+
+// ---------------------------------------------------------------------------
+// `specs/Auto-Daemonization.md` AD-AREQ10: an `AH_HOME` daemon's task-manager
+// sockets across the in-place exec.
+// ---------------------------------------------------------------------------
+
+/// Whether a daemon accepts connections on the task-manager socket at `path`
+/// now (`ah_core::task_manager_wire::task_manager_socket_answers`, the probe
+/// a current client runs before it settles on `run/`).
+fn task_manager_socket_answers(path: &Path) -> bool {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(ah_core::task_manager_wire::task_manager_socket_answers(
+            path,
+            Duration::from_secs(10),
+        ))
+}
+
+impl Env {
+    /// The daemon of an `AH_HOME` with no `AH_SOCKET_DIR`, on its default
+    /// task-manager sockets (no `--task-manager-sock`) and its default ACP
+    /// socket, from the bundle.
+    fn start_ah_home_daemon(&self, extra_env: &[(&str, &str)]) -> Daemon {
+        let mut cmd = self.command(&self.bundle_bin.clone());
+        cmd.env_remove("AH_SOCKET_DIR")
+            .env_remove("AH_TASK_MANAGER_SOCKET")
+            .args([
+                "server",
+                "start",
+                "--no-access-point-loop",
+                "--daemon-child",
+                "--idle-timeout",
+                "600",
+                "--rest-port",
+                "0",
+                "--pid-file",
+            ])
+            .arg(&self.pid_file)
+            .arg("--control-sock")
+            .arg(&self.control_sock)
+            .arg("--recordings-dir")
+            .arg(self.root.join("recordings"));
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        cmd.stdout(std::fs::File::create(self.root.join("daemon.stdout.log")).expect("log"));
+        cmd.stderr(std::fs::File::create(self.root.join("daemon.stderr.log")).expect("log"));
+        let child = cmd.spawn().expect("start the daemon");
+        let daemon = Daemon { child };
+        let pid = daemon.child.id();
+        self.wait_for_pid_file(Duration::from_secs(120), |pf| pf.pid == pid);
+        daemon
+    }
+
+    /// Check what an `AH_HOME` daemon publishes and serves (AD-AREQ10): its
+    /// PID file names the transition path in `task_manager_sock` and
+    /// `run/task-manager/task-manager.sock` in `task_manager_run_sock`; both
+    /// answer; `run/task-manager/` is owner-only and holds the task-manager
+    /// socket and nothing else.
+    fn assert_both_task_manager_sockets(&mut self, pf: &DaemonPidFile, when: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ah_home = self.root.join("ah-home");
+        let legacy = ah_home.join("task-manager.sock");
+        let run_dir = ah_home.join("run").join("task-manager");
+        let run = run_dir.join("task-manager.sock");
+        let entries: Vec<String> = std::fs::read_dir(&run_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mode = std::fs::metadata(&run_dir).map(|m| m.permissions().mode() & 0o777);
+        let answers = (
+            task_manager_socket_answers(&legacy),
+            task_manager_socket_answers(&run),
+        );
+        self.log(format!(
+            "{when}: pid file task_manager_sock={:?} task_manager_run_sock={:?} acp_sock={:?}; \
+             run/task-manager/ = {entries:?} mode {:?}; answers (legacy, run) = {answers:?}",
+            pf.task_manager_sock,
+            pf.task_manager_run_sock,
+            pf.acp_sock,
+            mode.as_ref().map(|mode| format!("{mode:o}"))
+        ));
+        assert_eq!(
+            pf.task_manager_sock.as_deref(),
+            Some(legacy.as_path()),
+            "{when}; {}",
+            self.hint()
+        );
+        assert_eq!(
+            pf.task_manager_run_sock.as_deref(),
+            Some(run.as_path()),
+            "{when}; {}",
+            self.hint()
+        );
+        assert_eq!(
+            answers,
+            (true, true),
+            "{when}: both answer; {}",
+            self.hint()
+        );
+        assert_eq!(
+            entries,
+            vec!["task-manager.sock".to_string()],
+            "{when}: run/task-manager/ holds the task-manager socket only; {}",
+            self.hint()
+        );
+        assert_eq!(
+            mode.ok(),
+            Some(0o700),
+            "{when}: run/task-manager/ is owner-only; {}",
+            self.hint()
+        );
+        for other in [Some(&pf.control_sock), pf.acp_sock.as_ref()].into_iter().flatten() {
+            assert_ne!(
+                other.parent(),
+                Some(run_dir.as_path()),
+                "{when}: {} is never in run/; {}",
+                other.display(),
+                self.hint()
+            );
+        }
+        assert_ne!(self.pid_file.parent(), Some(run_dir.as_path()));
+    }
+}
+
+/// AD-AREQ10 on the real daemon: an `AH_HOME` daemon serves
+/// `$AH_HOME/run/task-manager/task-manager.sock` and the transition path
+/// `$AH_HOME/task-manager.sock`, and keeps both across an in-place exec of a
+/// build that has both (both descriptors pass and are adopted at their own
+/// paths), under the same pid; `run/` holds only the task-manager socket.
+#[test]
+fn an_ah_home_daemon_keeps_both_task_manager_sockets_across_an_in_place_exec() {
+    let mut env =
+        Env::new("an_ah_home_daemon_keeps_both_task_manager_sockets_across_an_in_place_exec");
+    let daemon = env.start_ah_home_daemon(&[]);
+    let pid = daemon.child.id();
+    let before = env.wait_for_pid_file(Duration::from_secs(5), |pf| pf.pid == pid);
+    env.assert_both_task_manager_sockets(&before, "before the exec");
+    env.update_bundle_in_place();
+    let outcome = hand_over(&mut env, pid);
+    env.log(format!("outcome: {outcome:?}"));
+    assert!(outcome.is_ok(), "{outcome:?}; {}", env.hint());
+    let after = env.wait_for_pid_file(Duration::from_secs(30), |pf| {
+        pf.pid == pid && pf.started_at != before.started_at
+    });
+    env.assert_both_task_manager_sockets(&after, "after the exec");
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+/// AD-AREQ10 and step 6 on the real daemon: an `AH_HOME` daemon whose new
+/// build fails to start runs the previous build in place with both
+/// task-manager sockets, and both still answer.
+#[test]
+fn an_ah_home_daemons_fallback_keeps_both_task_manager_sockets() {
+    let mut env = Env::new("an_ah_home_daemons_fallback_keeps_both_task_manager_sockets");
+    let daemon =
+        env.start_ah_home_daemon(&[(ah_server::exec_handover::TEST_FAULT_ENV, "fail-startup")]);
+    let pid = daemon.child.id();
+    let before = env.wait_for_pid_file(Duration::from_secs(5), |pf| pf.pid == pid);
+    env.assert_both_task_manager_sockets(&before, "before the exec");
+    env.update_bundle_in_place();
+    let outcome = hand_over(&mut env, pid);
+    env.log(format!("outcome: {outcome:?}"));
+    assert!(
+        outcome.is_err(),
+        "the hand-over fell back: {outcome:?}; {}",
+        env.hint()
+    );
+    let after = env.wait_for_pid_file(Duration::from_secs(30), |pf| {
+        pf.pid == pid && pf.started_at != before.started_at
+    });
+    env.assert_both_task_manager_sockets(&after, "after the fallback");
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+/// AD-AREQ10, AQ7 (a): an `AH_HOME` so deep that
+/// `$AH_HOME/run/task-manager/task-manager.sock` does not fit `sun_path` (104
+/// bytes on macOS, 108 on Linux), here under a "Library/Application
+/// Support"-like scratch path, while the transition path does: the daemon
+/// serves the transition path alone, publishes no `task_manager_run_sock`,
+/// and binds nothing in `run/task-manager/`; a client computing the path
+/// (`task_manager_socket_candidates`, by the same rule) looks there.
+#[test]
+fn an_ah_home_too_deep_for_the_run_socket_serves_the_transition_path_alone() {
+    let mut env =
+        Env::new("an_ah_home_too_deep_for_the_run_socket_serves_the_transition_path_alone");
+    let limit = ah_core::task_manager_wire::UNIX_SOCKET_PATH_SIZE;
+    let base = env.root.join("Library").join("Application Support");
+    let fixed = base.join("ah-").join("task-manager.sock");
+    let pad = limit - 1 - ah_core::task_manager_wire::unix_socket_bound_len(&fixed) - 5;
+    let ah_home = base.join(format!("ah-{}", "x".repeat(pad)));
+    std::fs::create_dir_all(&ah_home).expect("deep AH_HOME");
+    let legacy = ah_home.join("task-manager.sock");
+    let run = ah_home.join("run").join("task-manager").join("task-manager.sock");
+    assert!(
+        ah_core::task_manager_wire::unix_socket_path_fits(&legacy)
+            && !ah_core::task_manager_wire::unix_socket_path_fits(&run),
+        "precondition: {} fits, {} does not (limit {limit})",
+        legacy.display(),
+        run.display()
+    );
+    let ah_home_value = ah_home.clone().into_os_string();
+    let ah_home_env = ah_home_value.to_string_lossy().into_owned();
+    let daemon = env.start_ah_home_daemon(&[("AH_HOME", ah_home_env.as_str())]);
+    let pid = daemon.child.id();
+    let pf = env.wait_for_pid_file(Duration::from_secs(5), |pf| pf.pid == pid);
+    let answers = task_manager_socket_answers(&legacy);
+    env.log(format!(
+        "pid file task_manager_sock={:?} task_manager_run_sock={:?}; legacy answers {answers}",
+        pf.task_manager_sock, pf.task_manager_run_sock
+    ));
+    assert_eq!(
+        pf.task_manager_sock.as_deref(),
+        Some(legacy.as_path()),
+        "{}",
+        env.hint()
+    );
+    assert_eq!(
+        pf.task_manager_run_sock,
+        None,
+        "no run/ socket; {}",
+        env.hint()
+    );
+    assert!(answers, "the transition path answers; {}", env.hint());
+    assert!(
+        !run.exists(),
+        "nothing bound in run/task-manager/; {}",
+        env.hint()
+    );
+    let candidates = {
+        let vars = |name: &str| (name == "AH_HOME").then(|| ah_home_value.clone());
+        ah_core::task_manager_wire::ah_home_task_manager_sockets_from(vars)
+    };
+    assert_eq!(
+        candidates,
+        None,
+        "a client computes no run/ path either; {}",
+        env.hint()
+    );
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+/// AD-AREQ10, AQ7 (b) and the manager's ruling of 2026-11-25, on a fresh
+/// start: an `AH_HOME` daemon that finds `run/task-manager/` left `0755`
+/// refuses it (binds nothing there, does not tighten it) but still starts. It
+/// serves the transition path alone, publishes no `task_manager_run_sock`,
+/// and reports why: in its PID file, in `ah daemon status`
+/// (`task_manager_run_sock_problem=`) and in its log, each naming the path.
+#[test]
+fn an_ah_home_daemon_with_a_loose_run_directory_serves_the_transition_path_and_reports() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut env = Env::new(
+        "an_ah_home_daemon_with_a_loose_run_directory_serves_the_transition_path_and_reports",
+    );
+    let ah_home = env.root.join("ah-home");
+    let leaf = ah_home.join("run").join("task-manager");
+    std::fs::create_dir_all(&leaf).expect("a loose leaf");
+    std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o755)).expect("0755");
+    let legacy = ah_home.join("task-manager.sock");
+    let daemon = env.start_ah_home_daemon(&[]);
+    let pid = daemon.child.id();
+    let pf = env.wait_for_pid_file(Duration::from_secs(5), |pf| pf.pid == pid);
+    let status = env
+        .command(assert_cmd::cargo::cargo_bin!("ah"))
+        .args(["daemon", "status", "--pid-file"])
+        .arg(&env.pid_file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .reliable_output()
+        .expect("ah daemon status");
+    let status_text = String::from_utf8_lossy(&status.stdout).into_owned();
+    let log_text = std::fs::read_to_string(&env.daemon_log).unwrap_or_default();
+    env.log(format!(
+        "pid file task_manager_sock={:?} task_manager_run_sock={:?} problem={:?}\nstatus:\n{status_text}",
+        pf.task_manager_sock, pf.task_manager_run_sock, pf.task_manager_run_sock_problem
+    ));
+    assert_eq!(
+        pf.task_manager_sock.as_deref(),
+        Some(legacy.as_path()),
+        "{}",
+        env.hint()
+    );
+    assert_eq!(
+        pf.task_manager_run_sock,
+        None,
+        "no run/ socket; {}",
+        env.hint()
+    );
+    let problem = pf.task_manager_run_sock_problem.clone().unwrap_or_default();
+    assert!(
+        problem.contains(&leaf.display().to_string()) && problem.contains("755"),
+        "the PID file names the directory and why: {problem:?}; {}",
+        env.hint()
+    );
+    assert!(
+        task_manager_socket_answers(&legacy),
+        "the transition path answers; {}",
+        env.hint()
+    );
+    assert!(
+        !leaf.join("task-manager.sock").exists(),
+        "nothing bound in the refused directory; {}",
+        env.hint()
+    );
+    assert_eq!(
+        std::fs::metadata(&leaf).unwrap().permissions().mode() & 0o7777,
+        0o755,
+        "refused, not tightened; {}",
+        env.hint()
+    );
+    assert!(
+        status_text.contains(&format!("task_manager_run_sock_problem={problem}\n")),
+        "ah daemon status prints it; {}",
+        env.hint()
+    );
+    assert!(
+        log_text.contains("not binding the task-manager socket in its run/ directory")
+            && log_text.contains(&leaf.display().to_string()),
+        "the daemon logs the path and the reason; {}",
+        env.hint()
+    );
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&env.root);
+}

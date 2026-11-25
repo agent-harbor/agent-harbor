@@ -21,6 +21,7 @@ import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { Suspense, createSignal } from 'solid-js';
 import type { SessionEvent } from '@agent-harbor/rest-client';
 import { modelDisplayName } from '@agent-harbor/webui-shared/lib/model-display-name';
+import { API_EQUIVALENT_TOOLTIP } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -560,6 +561,22 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
       expect.stringContaining('Sonnet 5.5'),
     ]);
     for (const row of rows) expect(row.textContent).toMatch(/\$\d+\.\d{2}$/);
+    // The per-model dollars are API-rate equivalents, labelled so with the cost
+    // popup's wording and tooltip (WUI-AREQ1).
+    const heading = within(within(popup).getByTestId('spend-by-model')).getByRole('heading');
+    expect(heading.textContent).toBe('By model, with the sub-agents (API-equivalent)');
+    expect(heading.getAttribute('title')).toBe(API_EQUIVALENT_TOOLTIP);
+    // The session's cost above it: the subscription-equivalent figure first, the
+    // API-rate equivalent labelled under it, and the savings labelled as savings.
+    expect(within(popup).getByTestId('cost-popup-figure-real').textContent).toMatch(
+      /^Real cost~\$0\.41/,
+    );
+    expect(within(popup).getByTestId('cost-popup-figure-api-equivalent').textContent).toMatch(
+      /^API-equivalent cost\$/,
+    );
+    expect(within(popup).getByTestId('cost-popup-savings').textContent).toBe(
+      'Saved vs API rates~$0.20',
+    );
     // The summary does not split a model's cost between the main session and
     // the sub-agents, so no per-agent parts are made up.
     expect(popup.textContent).not.toContain('↳');

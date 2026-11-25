@@ -44,14 +44,14 @@ stay the source of truth; nothing here is a record store.
 | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Counters in the workspace selector (WSIX-AREQ1, 2)      | ✓ implemented in the WebUI (`WorkspaceSwitcher`, `WorkspaceIndexCounters`); against a daemon without the endpoints a count is unknown and not shown (WSIX-AREQ2) |
 | Browse page `/workspaces/:id/issues` and `/areqs` (3–4) | ✓ implemented in the WebUI (`WorkspaceIndexPageView`, `workspace-index-page-vm.ts`)                                                                              |
-| Status rules (WSIX-AREQ5, 6)                            | ☐ planned for the daemon's index (`crates/ah-rest-server/src/workspace_index.rs`, not in the tree; no Rust build below the disk floor, 2026-11-23/24)            |
+| Status rules (WSIX-AREQ5, 6)                            | ✓ implemented in the daemon's index (`crates/ah-rest-server/src/workspace_index.rs`, 2026-11-25)                                                                 |
 | Counters in the breadcrumb (8)                          | ✓ implemented in the WebUI (2026-11-24; TOP-60..TOP-62)                                                                                                          |
-| Endpoints (WSIX-AREQ7)                                  | ☐ planned with `crates/ah-rest-server/tests/workspace_index.rs` (not in the tree; the disk floor, 2026-11-23/24)                                                 |
+| Endpoints (WSIX-AREQ7)                                  | ✓ implemented (`handlers/workspace_index.rs`), tested by `crates/ah-rest-server/tests/workspace_index.rs` (2026-11-25)                                           |
 
 The operator asked for WSIX-AREQ1..4 and 8 (2026-11-23 and 2026-11-24), so
 their cards are `[status:approved]`; the ledger reads them `implemented` once a
-completed milestone cites them. WSIX-AREQ5..7 stay `[status:proposed]` until
-the daemon's index is built.
+completed milestone cites them. WSIX-AREQ5..7 are built (2026-11-25) and keep
+`[status:proposed]` until the operator approves them.
 
 ## Requirements
 
@@ -249,7 +249,7 @@ which is never stale and re-parses only changed files. A workspace whose
 checkout the server does not host answers `409`, and the selector shows no
 counters for it (WSIX-AREQ2).
 
-Observed (☐ not yet): `crates/ah-rest-server/tests/workspace_index.rs`
+Observed: `crates/ah-rest-server/tests/workspace_index.rs`
 checks the counts and listings over a real checkout, that an unchanged checkout
 keeps its revision, that an added and a deleted issue file show at the next
 read, and the `409` and `404` answers.

@@ -1991,7 +1991,9 @@ fn mode_label(mode: ResidentMode) -> &'static str {
 /// The sentence under each checkbox.
 fn mode_help(mode: ResidentMode) -> &'static str {
     match mode {
-        ResidentMode::Autostart => "With this off, every `ah` command still starts it on demand.",
+        ResidentMode::Autostart => {
+            "One setting covers the server and the menu-bar icon. With this off, nothing starts when you sign in, and every `ah` command still starts the server on demand."
+        }
         ResidentMode::AcceptRemoteTasks => {
             "Only you can start tasks here. Turning this off keeps everything else working."
         }
@@ -2416,6 +2418,18 @@ fn render_complete(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
 
 #[cfg(test)]
 mod tests {
+    /// The one "Start at startup" toggle covers the daemon and the menu-bar
+    /// icon (operator, 2026-11-18, Q5), so the sentence under it says both and
+    /// says what off means. The words come from specs/Agent-Harbor-GUI.md B7
+    /// ("Turning it off"), not from the string under test.
+    #[test]
+    fn test_start_at_startup_help_covers_the_daemon_and_the_tray() {
+        let help = super::mode_help(ResidentMode::Autostart);
+        assert!(help.contains("menu-bar icon"), "{help}");
+        assert!(help.contains("nothing starts when you sign in"), "{help}");
+        assert!(help.contains("on demand"), "{help}");
+    }
+
     /// Inputs for a test wizard.
     ///
     /// The multiplexers and agents are passed in rather than defaulted: several

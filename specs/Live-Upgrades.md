@@ -3258,7 +3258,13 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     [Auto-Daemonization.md](Auto-Daemonization.md) § Sockets and ports).
     A successor takes the task-manager socket its predecessor's PID file
     names, so a dev daemon of an older build that holds the per-user socket
-    keeps it across a hot upgrade; only a restart moves it.
+    keeps it across a hot upgrade; only a restart moves it. An `AH_HOME`
+    daemon's socket moved to `$AH_HOME/run/task-manager/` on 2026-11-25
+    (AD-AREQ10): a successor handed the transition path
+    `$AH_HOME/task-manager.sock` serves it and binds the
+    `run/task-manager/` socket too, and keeps the transition path in its
+    PID file's `task_manager_sock`, so a rollback successor of an older
+    build is handed the path it serves.
   - A stale row (a session whose recorder died) keeps its daemon running
     and reported on every rollout. No release build starts that daemon
     again, so an operator stops it.

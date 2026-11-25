@@ -82,12 +82,15 @@
    :PROPERTIES:
    :status: planned
    :depends_on:
-   :external_prereqs: 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2h 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2i 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2k 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2m 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2n 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2o 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2p 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2 2026-11-19-Install-Script-and-Nix-Route.milestones.org#IS-M1 2026-11-19-Install-Script-and-Nix-Route.milestones.org#IS-M2 2026-11-19-Install-Script-and-Nix-Route.milestones.org#IS-M3
+   :external_prereqs: 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2h 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2i 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2k 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2m 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2n 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2o 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2p 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2q 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2 2026-11-19-Install-Script-and-Nix-Route.milestones.org#IS-M1 2026-11-19-Install-Script-and-Nix-Route.milestones.org#IS-M2 2026-11-19-Install-Script-and-Nix-Route.milestones.org#IS-M3
    :END:
 
    The BPP and IS milestones listed are those that were not =completed= or
    =superseded= on 2026-11-23. BPP-M2a to BPP-M2g, BPP-M2j, BPP-M0, BPP-M1
    and BPP-M3 are =completed=; BPP-M2l is =superseded= by BPP-M2o.
+   BPP-M2q was added on 2026-11-25 (operator decision AS5, Zahary
+   Karadjov, bpp-answers-2026-11-25.md Part 12): it is listed directly, not
+   only through BPP-M2p, so the dependency of 0.7.0 on it is explicit.
 
 *** Deliverables
     - [ ] BPP-M2h is closed in its plan. It waits for a dry run in which "Build Docker image (amd64)" completes, a job that BPP-M2o (the end-user Docker image is discontinued) removes; its plan decides how it closes.
@@ -97,6 +100,7 @@
     - [ ] BPP-M2n is =completed=: no Nix-bundler =agent-harbor= .deb, .rpm or AppImage is built, and the AppImage activation channel is retired.
     - [ ] BPP-M2o is =completed=: the end-user Docker image is no longer built, pushed or offered as an install route.
     - [ ] BPP-M2p is =completed=: one =agent-harbor= package combines the CLI core and the Electron app on every platform, and =agent-harbor-cli= is gone (PKG-AREQ10).
+    - [ ] BPP-M2q is =completed=: an ordinary user's =ah= and app run from the native packages' store, and cleanup counts their references.
     - [ ] BPP-M2 is =completed=: Linux packages ship the Background Process.
     - [ ] IS-M1 is =completed=: install/ is the one installer that is served, and the tests run it.
     - [ ] IS-M2 is =completed=: the Nix route is retired, and NixOS hosts get the fork's NixOS module.
@@ -158,6 +162,7 @@
       status: pending
 
 *** Deviations
+    - *BPP-M2u is a condition of REL-M3 only if the Windows signing certificate exists when 0.7.0 is cut* (MSI5 (a), approved by Zahary Karadjov, 2026-11-25, =bpp-answers-2026-11-25.md= Part 4). BPP-M2u ([[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]]: the MSI-only installer, signed inside the build, updated from channel 3) is a prerequisite of the first signed Windows publication on channel 3. Without the certificate nothing Windows is published there, and REL-M3 does not wait for it; with the certificate at the cut, REL-M3 also requires BPP-M2u to be =completed=, so the first public Windows installs can update themselves.
     - *An arm64 Windows installer is published only from a real arm64 build.* Until the arm64 row above is ticked, the publish job leaves the arm64 MSI out (no =--include-arm64=) and the PowerShell installer stops on arm64 with "no arm64 build is published yet" (IS-M11, WQ5 as amended by the operator on 2026-11-21). If the release is cut before that, it ships Windows x64 only, and the release notes say so.
 
 ** REL-M4: The fleet's macOS app is signed and installed in full

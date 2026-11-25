@@ -762,6 +762,9 @@ live work, which is the operator's decision. No file is `ok`; a host without
 Linux) is `not-applicable`; a file the user cannot read (not a member of
 `agent-harbor`) or cannot parse is `unknown`, with no finding.
 
+<!-- The check id `snapshot-daemon` and its three finding ids (QA5) Approved
+by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md Part 13). -->
+
 **Daemon resource pressure (`daemon.fd-pressure`, `daemon.udp-sockets`,
 `daemon.host-udp-pressure`).** The `daemon` check also reports whether the
 daemon is leaking descriptors, so a fleet check-in sees a leak days before it

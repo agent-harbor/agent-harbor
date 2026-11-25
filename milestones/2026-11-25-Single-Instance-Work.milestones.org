@@ -108,6 +108,41 @@
      runtime, the traffic report's connection; then the =sysinfo= call sites
      and the stall diagnosis walk.
 
+** Worktree prerequisites
+
+   Found by ra-cli-start (RA-M2), 2026-11-25. A new =git worktree add= of
+   agent-harbor outside the main checkout (=~/ah/fixes/<name>=, for example)
+   lacks two things, and each fails late:
+   - *The submodules.* =platform= and =agent-harbor-public= are not checked
+     out, and every =cargo= command fails reading the workspace (=failed to
+     read platform/crates/ah-auth/Cargo.toml=). Check them out at the commits
+     the branch pins:
+     =git -c protocol.file.allow=always submodule update --init --reference ~/ah/agent-harbor/<s> <s>=
+     for each of the two. If you borrow objects with =--reference=, then
+     =git -C <s> repack -a -d= and delete =objects/info/alternates= in the
+     submodule's git directory, so a prune of the main checkout cannot break
+     yours.
+   - *A sibling =reprobuild-llm-agent-packages=.* =repro.nim= imports it by
+     relative path, so the =repro= pre-push gate needs it *beside the
+     worktree* (=~/ah/fixes/reprobuild-llm-agent-packages=), at the revision
+     the branch's base pins. A symlink to the workspace's own checkout is not
+     enough when that checkout is at another revision: the gate then fails
+     with =provisioning contribution interface mismatch for package
+     "claude-code"=. The base's pin is in its lock record,
+     =~/ah/.repro/records/locks/agent-harbor/agent-harbor/<base-sha>.toml=.
+     Make a detached worktree there:
+     =git -C ~/ah/reprobuild-llm-agent-packages worktree add --detach ~/ah/fixes/reprobuild-llm-agent-packages <revision>=.
+     On nixos-ci-bare-003 one already exists at =73db50af= (the pin of
+     =agents= at 92faa74486).
+
+   Also: on nixos-ci-bare-003 the =repro= 0.2.34 pre-push gate refuses
+   lock publication ("immutable record-store push refused: destination
+   already contains conflicting published record
+   locks/agent-harbor/ah-vm-image-templates/b3a0cafc….toml"), because
+   another ref of agent-harbor-manifests holds a different record. It is a
+   reprobuild defect, reported to repro-issues by agent-upgrades. Do not edit
+   the record store: push from nixos-ci-bare-002 or -004.
+
 * Milestones
 
 ** RA-M0: The audit, the spec and the bench land

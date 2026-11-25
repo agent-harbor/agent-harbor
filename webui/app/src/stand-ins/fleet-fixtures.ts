@@ -29,10 +29,27 @@ import type {
 } from '@agent-harbor/rest-client';
 
 import { createFleetSim, type FleetSim, type SimScenario } from './fleet-sim';
-import { simBalance, simHistory, simRemedies } from './fleet-sim-balance';
+import { simHistory } from './fleet-sim-balance';
+import { attentionSteps, policiesCodified, responseSteps, simOffer } from './fleet-sim-operator';
+import {
+  gitActivity,
+  modelUsage,
+  responseHistogram,
+  sessionsBreakdown,
+  subscriptionCost,
+} from './fleet-detail-data';
 
 export const FIXTURE_SEED = 11;
-export const FIXTURE_SCENARIOS = ['calm', 'busy', 'overloaded', 'away', 'today'] as const;
+export const FIXTURE_SCENARIOS = [
+  'calm',
+  'busy',
+  'overloaded',
+  'away',
+  'limit',
+  'remedies-left',
+  'capped',
+  'today',
+] as const;
 export type FixtureScenario = (typeof FIXTURE_SCENARIOS)[number];
 /** The snapshots' points: minutes after the warm-up. */
 export const FIXTURE_POINTS = [
@@ -159,7 +176,7 @@ function executorSummary(sim: FleetSim): ExecutorSummaryResponse {
 }
 
 /** G2: `GET /api/v1/fleet/balance` (`fleet-balance-snapshot.v1`). */
-const balance = (sim: FleetSim) => simBalance(sim.state());
+const balance = (sim: FleetSim, scenario: SimScenario) => simOffer(sim, scenario).snapshot;
 
 /** G4: `GET /api/v1/fleet/executors/cpu`. */
 function executorCpu(sim: FleetSim) {
@@ -167,7 +184,9 @@ function executorCpu(sim: FleetSim) {
 }
 
 /** G5: `GET /api/v1/fleet/remedies?status=offered`. */
-const remedies = (sim: FleetSim) => ({ items: simRemedies(simBalance(sim.state()), sim.state()) });
+const remedies = (sim: FleetSim, scenario: SimScenario) => ({
+  items: simOffer(sim, scenario).remedies,
+});
 
 /** G6: `GET /api/v1/inbox/response-times?window=24h`. */
 const responseTimes = (sim: FleetSim) => sim.responseTimes();
@@ -212,7 +231,12 @@ function executorHistory(sim: FleetSim) {
       cores: m.cores,
       samples: samples.map(s => {
         const row = s.rows.find(r => r.executor === m.name)!;
-        return { at: iso(s.t), busy_cores: row.busy_cores, sessions: row.sessions };
+        return {
+          at: iso(s.t),
+          busy_cores: row.busy_cores,
+          pressure: row.pressure,
+          sessions: row.sessions,
+        };
       }),
     })),
   };
@@ -223,105 +247,70 @@ function cpuHistory(sim: FleetSim) {
   return { steps: sim.cpuHistory().map(({ t, ...s }) => ({ at: iso(t), ...s })) };
 }
 
-/** Answers per hour before the simulation ran: the scenario's pace, nobody answering at night or while away. */
-function pastAnswers(scenario: SimScenario, hourStart: number): { count: number; median: number } {
-  const hour = new Date(hourStart).getUTCHours();
-  if (scenario === 'away' || hour < 7 || hour >= 22) return { count: 0, median: 0 };
-  const base = { calm: 4, busy: 9, overloaded: 11, away: 0 }[scenario];
-  const median = { calm: 180, busy: 300, overloaded: 240, away: 0 }[scenario];
-  return { count: base + (hour % 3), median: median * (1 + 0.1 * (hour % 4)) };
-}
-
-/** The hour steps of the last 24 h, ending at `now`. */
-function hours(now: number): number[] {
-  const end = Math.floor(now / 3_600_000) * 3_600_000;
-  return Array.from({ length: 24 }, (_, i) => end - (23 - i) * 3_600_000);
-}
-
-/** G7: `GET /api/v1/inbox/response-times/history` over the last 24 h, a step per hour. */
+/** G7: `GET /api/v1/inbox/response-times/history` over the last 7 days, a step per hour. */
 function responseTimesHistory(sim: FleetSim, scenario: SimScenario) {
-  const answers = sim.answers();
-  const first = sim.history()[0]?.t ?? sim.now();
-  const steps = hours(sim.now()).map(at => {
-    const inStep = answers
-      .filter(a => a.at >= at && a.at < at + 3_600_000)
-      .map(a => a.seconds)
-      .sort((a, b) => a - b);
-    const q = (f: number) => inStep[Math.min(inStep.length - 1, Math.floor(f * inStep.length))]!;
-    if (at + 3_600_000 <= first - 3_600_000) {
-      const past = pastAnswers(scenario, at);
-      return {
-        at: iso(at),
-        count: past.count,
-        median_seconds: past.count ? past.median : null,
-        p90_seconds: past.count ? past.median * 3.4 : null,
-        present_median_seconds: past.count ? past.median * 0.85 : null,
-        by_responder: { operator: past.count, manager: past.count ? 2 : 1, auto_answer: 1 },
-      };
-    }
-    return {
-      at: iso(at),
-      count: inStep.length,
-      median_seconds: inStep.length ? q(0.5) : null,
-      p90_seconds: inStep.length ? q(0.9) : null,
-      present_median_seconds: inStep.length ? q(0.5) * 0.85 : null,
-      by_responder: { operator: inStep.length, manager: inStep.length ? 2 : 0, auto_answer: 1 },
-    };
-  });
-  return {
-    from: steps[0]!.at,
-    to: iso(sim.now()),
-    step_seconds: 3600,
-    target_seconds: 900,
-    steps,
-  };
+  const steps = responseSteps(sim, scenario, 168).map(({ t, ...s }) => ({ at: iso(t), ...s }));
+  return { from: steps[0]!.at, to: iso(sim.now()), step_seconds: 3600, target_seconds: 900, steps };
 }
 
 /**
- * G8: `GET /api/v1/operator/attention` over the last 24 h, a step per hour
+ * G8: `GET /api/v1/operator/attention` over the last 7 days, a step per hour
  * (the local daemon only): per surface, active seconds, input characters by
- * mode, input events by action and the reading estimate by method, from the
- * answers given in that hour.
+ * mode, input events by action and the reading estimate by method.
  */
 function attention(sim: FleetSim, scenario: SimScenario) {
-  const answers = sim.answers();
-  const first = sim.history()[0]?.t ?? sim.now();
-  const steps = hours(sim.now()).map(at => {
-    const n =
-      at + 3_600_000 <= first - 3_600_000
-        ? pastAnswers(scenario, at).count
-        : answers.filter(a => a.at >= at && a.at < at + 3_600_000).length;
-    const surface = (name: string, perAnswer: number, front_end: string) => ({
-      surface: name,
-      front_end,
-      active_seconds: Math.min(3600, Math.round(n * perAnswer)),
-      input_characters: { typed: n * (name === 'inbox' ? 140 : 20), dictated: 0, pasted: 0 },
-      words_spoken: 0,
-      input_events: {
-        answer: name === 'inbox' ? n : 0,
-        approve: name === 'review' ? Math.floor(n / 4) : 0,
-        reject: 0,
-        message: name === 'session' ? Math.floor(n / 3) : 0,
-        review_comment: name === 'review' ? Math.floor(n / 5) : 0,
-        interrupt: 0,
-        dismiss: 0,
-        remedy_accept: 0,
-        other: 0,
-      },
-      read_words_estimated: { viewport: n * (name === 'review' ? 220 : 90), gaze: null },
-    });
-    return {
-      at: iso(at),
-      surfaces: n
-        ? [
-            surface('inbox', 70, 'webui'),
-            surface('session', 45, 'webui'),
-            surface('review', 60, 'webui'),
-          ]
-        : [],
-    };
-  });
+  const steps = attentionSteps(sim, scenario, 168).map(({ t, surfaces }) => ({
+    at: iso(t),
+    surfaces,
+  }));
   return { from: steps[0]!.at, to: iso(sim.now()), step_seconds: 3600, steps };
+}
+
+/** G9: `GET /api/v1/operator/policies/codified?from=&to=` over the last 7 days. */
+function policies(sim: FleetSim, scenario: SimScenario) {
+  const to = sim.now();
+  const from = to - 7 * 86_400_000;
+  return { from: iso(from), to: iso(to), ...policiesCodified(scenario, from, to) };
+}
+
+const WEEK = 7 * 86_400_000;
+const COMMITS: Record<SimScenario, number> = {
+  calm: 6,
+  busy: 18,
+  overloaded: 22,
+  away: 8,
+  limit: 16,
+  'remedies-left': 16,
+  capped: 18,
+};
+
+/** G10: `GET /api/v1/metrics/tokens/by-model?from=&to=` over the last 7 days. */
+function tokensByModel(sim: FleetSim) {
+  const h = sim.history();
+  const mean = h.length ? h.reduce((a, s) => a + s.tokensPerSec, 0) / h.length : 0;
+  return {
+    from: iso(sim.now() - WEEK),
+    to: iso(sim.now()),
+    models: modelUsage(mean, sim.frame().tokensPerSec, WEEK / 1000),
+    subscription_cost_usd: subscriptionCost(WEEK / 1000),
+  };
+}
+
+/** G11: `GET /api/v1/sessions/breakdown?group_by=project,agent`, now. */
+function breakdown(sim: FleetSim) {
+  const st = sim.state();
+  return { at: iso(sim.now()), ...sessionsBreakdown(st.working, st.waiting) };
+}
+
+/** G12: `GET /api/v1/inbox/response-times/histogram?window=7d`. */
+function histogram(sim: FleetSim, scenario: SimScenario) {
+  const count = responseSteps(sim, scenario, 168).reduce((a, s) => a + s.count, 0);
+  return responseHistogram(count, sim.responseTimes().median_seconds ?? 300, WEEK / 1000);
+}
+
+/** G13: `GET /api/v1/operator/git-activity?from=&to=` over the last 7 days. */
+function git(sim: FleetSim, scenario: SimScenario) {
+  return { from: iso(sim.now() - WEEK), to: iso(sim.now()), ...gitActivity(COMMITS[scenario], 7) };
 }
 
 /** The reads a server of today answers without a body, and their status. */
@@ -336,6 +325,11 @@ export const TODAY_GAPS: Record<string, number> = {
   'GET /api/v1/inbox/response-times': 404,
   'GET /api/v1/inbox/response-times/history': 404,
   'GET /api/v1/operator/attention': 404,
+  'GET /api/v1/operator/policies/codified': 404,
+  'GET /api/v1/metrics/tokens/by-model': 404,
+  'GET /api/v1/sessions/breakdown': 404,
+  'GET /api/v1/inbox/response-times/histogram': 404,
+  'GET /api/v1/operator/git-activity': 404,
 };
 
 /** Every fixture file: its path under specs/Fleet-Balance/fixtures and its body. */
@@ -356,8 +350,8 @@ export function fleetFixtures(): Map<string, unknown> {
       put('account-limits', accountLimits(sim));
       put('executors-summary', executorSummary(sim));
       if (today) continue;
-      put('fleet-balance', balance(sim));
-      put('fleet-remedies', remedies(sim));
+      put('fleet-balance', balance(sim, simScenario));
+      put('fleet-remedies', remedies(sim, simScenario));
       put('fleet-executors-cpu', executorCpu(sim));
       put('inbox-response-times', responseTimes(sim));
     }
@@ -372,6 +366,11 @@ export function fleetFixtures(): Map<string, unknown> {
     put('fleet-executors-cpu-history', cpuHistory(sim));
     put('inbox-response-times-history', responseTimesHistory(sim, simScenario));
     put('operator-attention', attention(sim, simScenario));
+    put('operator-policies-codified', policies(sim, simScenario));
+    put('metrics-tokens-by-model', tokensByModel(sim));
+    put('sessions-breakdown', breakdown(sim));
+    put('inbox-response-times-histogram', histogram(sim, simScenario));
+    put('operator-git-activity', git(sim, simScenario));
   }
   return out;
 }

@@ -257,6 +257,17 @@ fn main() -> Result<()> {
     {
         std::process::exit(code);
     }
+    // The status line and the recorder-only hooks an agent runs at every
+    // update and turn edge (`ah agent status-line`, `ah agent fs snapshot
+    // --activity/--subagent`, `ah agent turn-boundary`): dispatched here, on
+    // a current-thread runtime, before the command-line grammar, the
+    // configuration, logging and the lease sweep, none of which they use
+    // (`ah_cli::hook_fast_path`; `specs/Auto-Daemonization.md` R5). After the
+    // process-start duties above: the inherited key and launch secrets are
+    // already out of this process's reach and its children's.
+    if let Some(code) = ah_cli::hook_fast_path::run_if_requested(&arguments) {
+        std::process::exit(code);
+    }
     // A daemon takes its secrets out of its own environment before anything can
     // start a thread, so that no process it starts inherits one, whatever crate
     // builds the command (`ah_proc_contain::server_secrets::take_at_server_start`;
@@ -729,14 +740,14 @@ async fn run() -> Result<()> {
 
     // Reap what a crashed Agent Harbor left running, before this command does
     // anything of its own (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
-    // Guarantees" item 3). Bounded, because every `ah` invocation runs it: in
-    // the ordinary case — nothing crashed — it is one read of an empty
-    // directory, and a sweep that cannot finish in its budget leaves the rest
-    // for the next one rather than delaying the command the user typed.
+    // Guarantees" item 3) — when it is due: the daemon sweeps on its own
+    // period and stamps the lease directory, and without a daemon the host's
+    // processes sweep at most once per interval between them, so the ordinary
+    // cost is one `stat` (`specs/Auto-Daemonization.md` R5). Bounded: a sweep
+    // that cannot finish in its budget leaves the rest, and the directory
+    // due, for the next one rather than delaying the command the user typed.
     #[cfg(unix)]
-    ah_cli::live_anti_halting::reap_orphaned_processes(
-        ah_cli::live_anti_halting::CLI_STARTUP_REAP_BUDGET,
-    );
+    ah_cli::live_anti_halting::reap_orphaned_processes_if_due();
 
     // Helper function to get TUI dependencies for record/replay commands
     async fn get_record_tui_dependencies(
