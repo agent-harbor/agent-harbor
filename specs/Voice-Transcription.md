@@ -266,9 +266,9 @@ directory deletes everything collected.
   the record says "context excluded".
 - Audio cannot be redacted: a user who expects to speak a secret aloud pauses collection.
 
-**Pause.** Each surface that captures voice has a pause toggle: the desktop hold-to-talk, and the
-voice input of the TUI session viewer. While paused, voice input works as usual and nothing is
-written.
+**Pause.** The desktop hold-to-talk has a pause toggle. The pause applies to every voice
+surface on that machine, `ah task --voice-input` included. While paused, voice input works as
+usual and nothing is written.
 
 **Microphone.** Collection never opens a microphone. It keeps only what a voice surface captured
 on the user's own action (a key held, a button pressed, a command run). Automated tests use
@@ -283,7 +283,8 @@ host the configuration names; without one, it is replayed from the record after 
 the same inputs.
 
 _Real-Use Data Collection: approved 2026-11-25 by Zahary Karadjov, from VUC-T7 (enabled by
-configuration only; redaction implemented and on by default)._
+configuration only; redaction implemented and on by default; no voice input in the TUI session
+viewer, so the pause lives on the desktop hold-to-talk)._
 
 ## Configuration
 

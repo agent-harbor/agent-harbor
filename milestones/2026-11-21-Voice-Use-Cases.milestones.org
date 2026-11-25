@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23 on synthetic speech: T4 KEEP, T2, T3 and T5 DROP, all preliminary; on 2026-11-25 the operator redirected them to real use: VUC-T7a (the data-collection spec) approved and applied 2026-11-25; next VUC-T7b, the product's first build of voice input (ah task --voice-input, the desktop hold-to-talk and a TUI session-viewer button; T4 live, T2, T3 and T5 in shadow; redaction on; absorbs I3), then a week of his use (T7c) and the pre-registered analysis (T7d); T6 waits for it; R5's scripted recordings dropped (R5 from the collected records); Decision 3 applied as VUC-S16. Second-wave thresholds approved 2026-11-25 (R1, R4, I1, I2, I4), running in parallel; D1 and D2 approved 2026-11-24 and applied (VUC-S14); R6 PASS at pause 200 / hold 1200 (2026-11-24), applied with C9-2 as VUC-S15 (approved 2026-11-24); C9 FAIL kept on record, and its Part B re-run (2026-11-24) FAIL too (5 unbacked facts, 13 of 18), then widened into a nudging study, approved 2026-11-24 and run except its last cell M12, which waits for the talker's redeploy (infra PR metacraft-labs/infra#2492); C9-4 applied as part of VUC-S15; the PoC detector defaults to 200 / 1200; the prototype phrases done (VUC-R7). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463, deployed 2026-11-24, for reboots). E4 waits on the webcam library choice and per-run approval.
+  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23 on synthetic speech: T4 KEEP, T2, T3 and T5 DROP, all preliminary; on 2026-11-25 the operator redirected them to real use: VUC-T7a (the data-collection spec) approved and applied 2026-11-25; next VUC-T7b, the product's first build of voice input (ah task --voice-input run locally and the desktop hold-to-talk on m1-mini; no TUI voice and nothing over ssh for now (T7-6); T4 live, T2, T3 and T5 in shadow; redaction on; absorbs I3), then a week of his use (T7c) and the pre-registered analysis (T7d); T6 waits for it; R5's scripted recordings dropped (R5 from the collected records); Decision 3 applied as VUC-S16. Second-wave thresholds approved 2026-11-25 (R1, R4, I1, I2, I4), running in parallel; D1 and D2 approved 2026-11-24 and applied (VUC-S14); R6 PASS at pause 200 / hold 1200 (2026-11-24), applied with C9-2 as VUC-S15 (approved 2026-11-24); C9 FAIL kept on record, and its Part B re-run (2026-11-24) FAIL too (5 unbacked facts, 13 of 18), then widened into a nudging study, approved 2026-11-24 and run except its last cell M12, which waits for the talker's redeploy (infra PR metacraft-labs/infra#2492); C9-4 applied as part of VUC-S15; the PoC detector defaults to 200 / 1200; the prototype phrases done (VUC-R7). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463, deployed 2026-11-24, for reboots). E4 waits on the webcam library choice and per-run approval.
   :last_updated: 2026-11-23
   :current_milestone: C1
   :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 13 of 13 spec milestones applied; first wave: C1, R2, E5, T1, R3 and T4 completed, E1 partial, T2/T3/T5 dropped (decision pending)
@@ -950,12 +950,15 @@
    :END:
 
 *** Deliverables
-    - [ ] `ah task --voice-input` and the desktop hold-to-talk (one path), with the read-back per Voice-Read-Back.md: dictation ends on an explicit end or a closing phrase (200 / 1200 ms), OK commits, auto_submit = false, answers parsed by R3's rules (plus R4's fallback if R4 passes)
-    - [ ] A voice-input button in the TUI session viewer with the same read-back flow (its UI wording goes to the operator first)
+    - [ ] `ah task --voice-input` run locally, and the desktop hold-to-talk on m1-mini (one path; an installed build, never built on m1-mini), with the read-back per Voice-Read-Back.md: dictation ends on an explicit end or a closing phrase (200 / 1200 ms), OK commits, auto_submit = false, answers parsed by R3's rules (plus R4's fallback if R4 passes)
     - [ ] Correction: T4 compound terms live in ah-voice; T2, T3 and T5 in shadow (T5 live in shadow on redacted text against gpu-server-001), logged, never blocking the live path
     - [ ] The Real-Use Data Collection mode as VUC-T7a specifies, redaction on by default
     - [ ] VUC-I3's deliverable: nothing committed without OK, OK commits exactly the read-back text; the REST confirm route
-    - [ ] Test-first; landed through the landing queue; run on m4 (m1-mini only by an install built elsewhere)
+    - [ ] One capture interface in ah-voice that every surface implements (the desktop hold-to-talk now; the call demo's Electron and WebUI capture later), built once
+    - [ ] Test-first; landed through the landing queue; built and tested on m4, installed on m1-mini
+
+*** Implementation Details
+    - No voice input in the TUI session viewer, and nothing for voice over ssh or tmux, for now (decided 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, T7-6)). The finding behind it: a TUI or =ah task= on a fleet host reached over ssh and tmux has no path to the microphone of m1-mini, where the user sits. Four designs were weighed: hub routing (needs AD-AREQ1 and cross-machine delivery, owned by the Self-Hosted-Fleet and Session-Routing plans), an escape-sequence request through tmux (needs passthrough in every layer and input injection), keystroke injection (loses the remote read-back and context), and an ssh-forwarded voice socket like ssh-agent forwarding (recommended then). Filed as =issues/2026-11-25-voice-input-has-no-path-from-the-users-microphone-to-an-ah-tui-or-ah-task-reached-over-ssh-and-tmux.org=
 
 *** Verification
     - test_name: vuc_t7b_voice_input_product_tests
@@ -970,7 +973,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The operator uses the build with collection on for about a week, until at least 300 utterances holding 400 spoken identifiers are kept; it starts only after VUC-T7d's pre-registration is committed
+    - [ ] The operator uses the build on m1-mini, where the microphone is, on local sessions (decided 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, T7-6)), with collection on for about a week, until at least 300 utterances holding 400 spoken identifiers are kept; it starts only after VUC-T7d's pre-registration is committed
 
 *** Verification
     - test_name: vuc_t7c_collection_complete
