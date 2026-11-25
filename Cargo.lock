@@ -2510,6 +2510,7 @@ dependencies = [
  "ah-lib-loader",
  "ah-org-context",
  "ah-process-output",
+ "ah-rest-api-contract",
  "ah-vault-crypto",
  "anyhow",
  "blake3",

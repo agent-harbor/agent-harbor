@@ -749,6 +749,13 @@ impl RecordingAggregator {
                 }
                 return self.serve_recorder_control(stream, claim, session_socket).await;
             }
+            // A client's probe of whether this socket is accepted on
+            // (`ah_core::task_manager_wire::task_manager_socket_answers`,
+            // AD-AREQ10): answered, and the connection ends.
+            TaskManagerMessage::PassthroughPing(nonce) => {
+                let _ = TaskManagerMessage::PassthroughPong(nonce).write_to(&mut stream).await;
+                return Ok(());
+            }
             other => {
                 bail!(
                     "task_manager_sock connection sent {} as opening frame; expected \
@@ -2931,15 +2938,14 @@ impl DaemonSessionClient {
             return Err(err);
         }
 
-        // Read PID file to learn task_manager_sock, with a bounded poll
-        // for the in-process daemon to publish it.
+        // Read PID file to learn the task-manager sockets, with a bounded
+        // poll for the in-process daemon to publish them.
         let deadline = std::time::Instant::now() + self.overall_timeout;
-        let tm_sock = loop {
+        let tm_socks = loop {
             if let Ok(pid) = crate::pidfile::read_pid_file(&self.pid_file_path) {
-                if let Some(p) = pid.task_manager_sock.clone() {
-                    if p.exists() {
-                        break p;
-                    }
+                let socks = pid.task_manager_socks();
+                if socks.iter().any(|p| p.exists()) {
+                    break socks;
                 }
             }
             if std::time::Instant::now() >= deadline {
@@ -2952,16 +2958,11 @@ impl DaemonSessionClient {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
 
-        let mut stream = match ah_ipc::connect(&tm_sock).await {
+        let mut stream = match connect_daemon_task_manager_socket(&tm_socks).await {
             Ok(s) => s,
             Err(err) => {
                 self.bump_backoff(attempt_started.elapsed());
-                return Err(err).with_context(|| {
-                    format!(
-                        "connecting to daemon task_manager_sock at {}",
-                        tm_sock.display()
-                    )
-                });
+                return Err(err);
             }
         };
         let frame = TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
@@ -3129,25 +3130,40 @@ pub async fn connect_recorder_to_daemon(
 
     let pid = crate::pidfile::read_pid_file(&pid_file_path)
         .with_context(|| format!("reading PID file {}", pid_file_path.display()))?;
-    let tm_sock = pid.task_manager_sock.ok_or_else(|| {
-        anyhow::anyhow!(
+    let tm_socks = pid.task_manager_socks();
+    if tm_socks.is_empty() {
+        bail!(
             "daemon at {} did not advertise task_manager_sock; was --no-recording set?",
             pid_file_path.display()
-        )
-    })?;
+        );
+    }
 
-    let mut stream = ah_ipc::connect(&tm_sock).await.with_context(|| {
-        format!(
-            "connecting to daemon task_manager_sock at {}",
-            tm_sock.display()
-        )
-    })?;
+    let mut stream = connect_daemon_task_manager_socket(&tm_socks).await?;
     let frame = TaskManagerMessage::RegisterSession(RegisterSessionPayload {
         session_id: session_id.as_bytes().to_vec(),
         last_event_seq: 0,
     });
     let bytes = frame.to_length_prefixed_bytes();
     stream.write_all(&bytes).await.context("sending RegisterSession handshake")?;
+    Ok(stream)
+}
+
+/// Connect to the first of a daemon's task-manager sockets (its PID file's
+/// `task_manager_socks`, `run/` first) that it serves: `specs/Auto-Daemonization.md`
+/// AD-AREQ10, through `ah_core::task_manager_wire::connect_task_manager_socket`,
+/// which skips a socket that does not answer within its probe budget.
+async fn connect_daemon_task_manager_socket(socks: &[PathBuf]) -> Result<BoxedIpcStream> {
+    let (_, stream) = ah_core::task_manager_wire::connect_task_manager_socket(
+        socks,
+        ah_core::task_manager_wire::TASK_MANAGER_CANDIDATE_PROBE_TIMEOUT,
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "connecting to daemon task_manager_sock at {}",
+            socks.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" or ")
+        )
+    })?;
     Ok(stream)
 }
 
@@ -3177,12 +3193,11 @@ where
     drop(control);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let tm_sock = loop {
+    let tm_socks = loop {
         if let Ok(pid) = crate::pidfile::read_pid_file(&pid_file_path) {
-            if let Some(p) = pid.task_manager_sock.clone() {
-                if p.exists() {
-                    break p;
-                }
+            let socks = pid.task_manager_socks();
+            if socks.iter().any(|p| p.exists()) {
+                break socks;
             }
         }
         if std::time::Instant::now() >= deadline {
@@ -3194,12 +3209,7 @@ where
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
 
-    let mut stream = ah_ipc::connect(&tm_sock).await.with_context(|| {
-        format!(
-            "connecting to daemon task_manager_sock at {}",
-            tm_sock.display()
-        )
-    })?;
+    let mut stream = connect_daemon_task_manager_socket(&tm_socks).await?;
     let frame = TaskManagerMessage::RegisterSession(RegisterSessionPayload {
         session_id: session_id.as_bytes().to_vec(),
         last_event_seq: 0,
