@@ -695,6 +695,12 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     environment or command-line scope may only lower `policy` or narrow the
     caps, classes, pools and providers, never enable renting or raise a cap
     (see [Compute-Remedies.md → Rental policy](Fleet-Balance/Compute-Remedies.md#rental-policy)).
+  - `intents.from-links.session-popup` — whether a session popup link from the
+    operating system's URL handler or `ah open` asks first. A link a web page
+    fires must not reach a popup unconfirmed against the user's choice, so the
+    key is a ladder from `open` (the default) to `ask`: any scope may turn the
+    confirmation on, and none can turn off a stricter value
+    ([Intents.md § Open a session popup](Intents.md#open-a-session-popup)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then

@@ -2970,6 +2970,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-intents"
+version = "0.6.17"
+dependencies = [
+ "ah-config-types",
+ "ah-link-surface",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-ipc"
 version = "0.6.17"
 dependencies = [
