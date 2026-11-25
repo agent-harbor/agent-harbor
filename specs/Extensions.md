@@ -1101,9 +1101,15 @@ precision) applies it. The schema-driven forms validate it as they validate
 
 🚧 **`json`** (2026-11-11, operator decision recorded as
 [Plugin-Framework PF-AREQ2](Plugin-Framework.md#pf-areq2); built 2026-11-17 for
-a plugin manifest's `options`, not yet for an Extension's `[[options]]`, so
-`ah extensions options --set` and the `${options.<key>}` refusal below are
-still to come) is the type for a
+a plugin manifest's `options`. For an Extension's `[[options]]` only the
+declaration is built, on 2026-11-24, for a connector's `escalate` condition
+([Department-SaaS-Connectors → The manifest rule](Department-SaaS-Connectors.md#the-manifest-rule)):
+`type = "json"` and `schema`, which only a `json` option may declare and which
+must be a JSON object. Still to come are validation against `schema`,
+`ah extensions options --set` (it refuses a `json` option until then), a
+`default` (refused until it can be validated) and the `${options.<key>}`
+refusal below; until that refusal lands, a `json` option is left out of
+interpolation, so a reference to one fails when it is interpolated) is the type for a
 structured value, such as the promotion monitor's campaign map (a table from a
 session description to its repositories). Its value is any JSON value, a TOML
 table or array in a configuration file, validated against the option's

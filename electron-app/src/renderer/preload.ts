@@ -36,6 +36,7 @@ contextBridge.exposeInMainWorld('electron', {
   wizardSignIn: (server?: string) => ipcRenderer.invoke('wizard:sign-in', server),
   wizardSignInStatus: () => ipcRenderer.invoke('wizard:sign-in-status'),
   wizardSkipSignIn: () => ipcRenderer.invoke('wizard:skip-sign-in'),
+  wizardSetTheme: (theme: string) => ipcRenderer.invoke('wizard:set-theme', theme),
   wizardSetMode: (mode: string, enabled: boolean) =>
     ipcRenderer.invoke('wizard:set-mode', mode, enabled),
   wizardPreviousStep: () => ipcRenderer.invoke('wizard:previous-step'),
@@ -128,6 +129,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   wizardSignIn: (server?: string) => ipcRenderer.invoke('wizard:sign-in', server),
   wizardSignInStatus: () => ipcRenderer.invoke('wizard:sign-in-status'),
   wizardSkipSignIn: () => ipcRenderer.invoke('wizard:skip-sign-in'),
+  wizardSetTheme: (theme: string) => ipcRenderer.invoke('wizard:set-theme', theme),
   wizardSetMode: (mode: string, enabled: boolean) =>
     ipcRenderer.invoke('wizard:set-mode', mode, enabled),
   wizardPreviousStep: () => ipcRenderer.invoke('wizard:previous-step'),

@@ -153,8 +153,6 @@ export function createLiveHomeServices(
   });
   return {
     api,
-    // Production shows no fixture data (rest-api.ts): nothing is mocked.
-    mocked: () => [],
     navigate,
     sidebar: createLiveWorkspaceSidebarServices(
       path => navigate(path),

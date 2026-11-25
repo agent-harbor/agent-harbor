@@ -8,21 +8,24 @@
  * from the stand-in's catalog files, in the real file format.
  */
 
-import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import {
   diffCatalog,
+  featureEditKey,
   parseFeatureFile,
   type FeatureEntry,
-  type FeaturePriority,
+  type FeatureFieldEdit,
 } from '@agent-harbor/webui-shared/viewmodel/feature-catalog-vm';
 
 import { FeatureCatalog } from '@agent-harbor/webui-shared/components/task-details/FeatureCatalog';
+import { createCatalogEditor } from '../changes-sidebar/spec-renderers/catalog-edits';
+import { createStandInUiActions } from '../../stand-ins/ui-actions';
 import {
   AFTER_FEATURES,
   BEFORE_FEATURES,
   CATALOG_DIR,
   featureOrg,
+  whiteboardHeads,
 } from '../../stand-ins/whiteboard-session';
 
 const parse = (specs: typeof AFTER_FEATURES): FeatureEntry[] =>
@@ -51,25 +54,81 @@ type Story = StoryObj<typeof meta>;
 /** Read-only: the catalog as written, nothing changed. */
 export const ReadOnly: Story = { args: { features: after, title: 'Whiteboard features' } };
 
-/** With the session's changes and staging (the Specs tab's configuration). */
+/**
+ * With the session's changes, and priorities and statuses written through the
+ * UI action stand-in (specs/UI-Actions-On-Session-Files.md): the agent changed
+ * Export Formats' priority after the catalog was read (a conflict), and Offline
+ * Mode's status (another field: the priority edit is applied on top).
+ */
 export const Interactive: Story = {
   render: () => {
-    const [staged, setStaged] = createSignal<Record<string, FeaturePriority>>({});
+    const files = { story: whiteboardHeads() };
+    const editor = createCatalogEditor({
+      actions: createStandInUiActions({
+        files,
+        latencyMs: 400,
+        agentEdits: {
+          'export-formats': { priority: 'P4' },
+          'offline-mode': { status: 'approved' },
+        },
+      }),
+      sessionId: 'story',
+      features: () => after,
+      fileOf: () => new Map(after.map(f => [f.id, f.path ?? ''])),
+      textOf: path => files.story[path],
+    });
     return (
       <FeatureCatalog
         features={after}
         changes={changes}
         title="Whiteboard features"
-        staged={staged()}
-        onStage={(id, p) => setStaged(s => ({ ...s, [id]: p }))}
-        onDiscardStaged={() => setStaged({})}
-        onSendStaged={() => {
-          console.log('send', staged());
-          setStaged({});
-        }}
+        edits={editor.edits()}
+        onSetField={editor.set}
+        onRetryEdit={editor.retry}
+        onReapplyEdit={editor.reapply}
+        onDismissEdit={editor.dismiss}
         sendDestination="in a new conversation"
       />
     );
+  },
+};
+
+const edit = (
+  featureId: string,
+  from: string,
+  to: string,
+  state: FeatureFieldEdit['state'],
+  extra: Partial<FeatureFieldEdit> = {},
+): FeatureFieldEdit => ({ featureId, field: 'priority', from, to, state, ...extra });
+
+/** Every state an edit shows on its row (UIA-AREQ10). */
+export const EditStates: Story = {
+  args: {
+    features: after,
+    changes,
+    title: 'Whiteboard features',
+    onSetField: () => {},
+    edits: Object.fromEntries(
+      [
+        edit('real-time-collaboration', 'P2', 'P1', 'saving'),
+        edit('canvas-engine', 'P1', 'P2', 'saved'),
+        edit('export-formats', 'P7', 'P5', 'conflict', {
+          current: 'P4',
+          message: 'The file’s priority of export-formats is P4, not P7 as your edit assumed.',
+        }),
+        edit('offline-mode', 'P7', 'P5', 'not_saved', {
+          message: 'The machine running this session cannot be reached. Nothing was changed.',
+        }),
+        {
+          featureId: 'plugin-api',
+          field: 'status' as const,
+          from: 'deferred',
+          to: 'approved',
+          state: 'refused' as const,
+          message: 'The session’s workspace no longer exists on its executor.',
+        },
+      ].map(e => [featureEditKey(e.featureId, e.field), e]),
+    ),
   },
 };
 

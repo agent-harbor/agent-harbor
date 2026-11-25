@@ -314,7 +314,9 @@ jobs:
       # The four unified packages above (.deb, .rpm, .apk, Arch) must carry the
       # app build-electron-linux-x64 built: each one's
       # usr/lib/agent-harbor/pkg/<version>/opt/agent-harbor/electron/ tree must
-      # have the manifest's content digest (BPP-M2m).
+      # have the manifest's content digest (BPP-M2m). The app's CLI is a link
+      # into the package's bin/ (BPP-M2p), read as the file it resolves to, so
+      # the payload's binaries must be the bytes the app was built with.
       - name: Check the unified packages carry the Electron x64 app
         run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
 
@@ -327,10 +329,13 @@ jobs:
       # --electron-libraries: every library the shipped Electron executable
       # links (its ELF NEEDED entries) is a hard dependency of agent-harbor in
       # the .deb, .rpm and Arch package (BPP-M2p), read from the real binary.
+      # BPP-M2p size follow-ups: the app's resources/cli/ copies of the CLI are
+      # links to the payload's bin/ (always checked), and --stripped-ah: the
+      # `ah` payload has no symbol table.
       # Reads the files with dpkg-deb, rpm and bsdtar from the release shell;
       # tests/check_nfpm_packages_test.py checks each refusal.
       - name: Check the nFPM packages agree across formats and activate on upgrade
-        run: just check-nfpm-packages dist --ah-channel=release --electron-libraries
+        run: just check-nfpm-packages dist --ah-channel=release --electron-libraries --stripped-ah
 
       # Build portable binaries for distribution without package managers.
       # These are fully static musl builds with libseccomp and OpenSSL
@@ -739,13 +744,23 @@ jobs:
 
       # The release CLI derivations the app will carry, for build-linux to
       # check against its own evaluation (BPP-M2m). Recorded before the build:
-      # the release outputs refuse a dirty tree at evaluation, and the build
-      # rewrites a tracked file (`yarn generate-build-info`).
+      # the release outputs refuse a dirty tree at evaluation, so they are
+      # evaluated on the clean checkout.
       - name: Record the release CLI derivations of the Electron x64 app
         run: just record-electron-linux-x64-derivations "${RUNNER_TEMP}/electron-linux-x64-derivations.tsv"
 
       - name: Build the Electron Linux x64 AppImage
         run: just build-electron-linux-x64
+
+      # The packaged app reports the tag's version (in a dry run, the version
+      # the job built at) and this job's commit (specs/Packaging.md § "Version
+      # and revision stamp", "Checked"; scripts/check-electron-app-stamp.py).
+      - name: Check the app's version and revision stamp
+        run: |
+          VERSION="$(python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          python3 -I scripts/check-electron-app-stamp.py \
+            --app "electron-app/release/${VERSION}/linux-unpacked" \
+            --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
 
       - name: Collect x64 artifacts
         run: just collect-electron-artifacts x64
@@ -861,6 +876,16 @@ jobs:
 
       - name: Build the Electron Linux arm64 AppImage
         run: just build-electron-linux-arm64
+
+      # The packaged app reports the tag's version (in a dry run, the version
+      # the job built at) and this job's commit (specs/Packaging.md § "Version
+      # and revision stamp", "Checked"; scripts/check-electron-app-stamp.py).
+      - name: Check the app's version and revision stamp
+        run: |
+          VERSION="$(python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          python3 -I scripts/check-electron-app-stamp.py \
+            --app "electron-app/release/${VERSION}/linux-arm64-unpacked" \
+            --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
 
       - name: Collect arm64 artifacts
         run: just collect-electron-artifacts arm64
@@ -1140,6 +1165,16 @@ jobs:
           PROVISION_PROFILE_APP: ~/Library/Developer/Xcode/UserData/Provisioning Profiles/AgentHarbor.provisionprofile
           PROVISION_PROFILE_EXTENSION: ~/Library/Developer/Xcode/UserData/Provisioning Profiles/AgentHarborFS.provisionprofile
         run: just build-macos-electron-app "${MAC_VERSION}"
+
+      # The packaged app reports the tag's version (in a dry run, the version
+      # the job built at) and this job's commit (specs/Packaging.md § "Version
+      # and revision stamp", "Checked"; scripts/check-electron-app-stamp.py).
+      - name: Check the app's version and revision stamp
+        run: |
+          VERSION="${MAC_VERSION}"
+          python3 -I scripts/check-electron-app-stamp.py \
+            --app "electron-app/release/${VERSION}/mac-arm64/Agent Harbor.app" \
+            --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${MAC_VERSION}"
 
       # Sign the Electron app bundle inside-out per Apple TN2206:
       #   1. Sign the ExtensionKit .appex with Apple's codesign.
@@ -1687,6 +1722,17 @@ jobs:
         shell: bash
         run: dev-exec just build-electron-windows-x64
 
+      # The packaged app reports the tag's version (in a dry run, the version
+      # the job built at) and this job's commit (specs/Packaging.md § "Version
+      # and revision stamp", "Checked"; scripts/check-electron-app-stamp.py).
+      - name: Check the app's version and revision stamp
+        shell: bash
+        run: |
+          VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          dev-exec python3 -I scripts/check-electron-app-stamp.py \
+            --app "electron-app/release/${VERSION}/win-unpacked" \
+            --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
+
       # Prove the freshly built ah.exe (the binary the Windows Electron app spawns
       # as `ah webui`) actually serves the embedded WebUI rather than the "WebUI
       # not available" fallback. `build-electron-windows-x64` builds the CSR
@@ -1921,6 +1967,17 @@ jobs:
       - name: Build Windows Electron installers (NSIS + MSI)
         shell: bash
         run: dev-exec just build-electron-windows-arm64
+
+      # The packaged app reports the tag's version (in a dry run, the version
+      # the job built at) and this job's commit (specs/Packaging.md § "Version
+      # and revision stamp", "Checked"; scripts/check-electron-app-stamp.py).
+      - name: Check the app's version and revision stamp
+        shell: bash
+        run: |
+          VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          dev-exec python3 -I scripts/check-electron-app-stamp.py \
+            --app "electron-app/release/${VERSION}/win-arm64-unpacked" \
+            --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
 
       # Prove the freshly built ah.exe serves the embedded WebUI.
       - name: Verify Windows ah.exe serves the embedded WebUI
@@ -2876,6 +2933,24 @@ jobs:
     uses: ./.github/workflows/public-channels-gate.yml
     with:
       tag: ${{ inputs.republish_tag || github.ref_name }}
+
+  # --------------------------------------------------------------------------
+  # The install script on each distribution, on a dry run only (operator
+  # decision H2 (a), Zahary Karadjov, 2026-11-25): the reusable
+  # install-script-distro-test.yml, which also runs nightly. It installs the
+  # full agent-harbor from the production repositories with this commit's
+  # install script, so it needs nothing this run builds. Pinned by
+  # tests/install_script_distro_schedule_contract.py.
+  # --------------------------------------------------------------------------
+  test-distro-install:
+    name: Install script on each distribution (dry run)
+    needs: release-ref-check
+    if: ${{ inputs.dry_run }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/install-script-distro-test.yml
+    with:
+      distros: all
 
   # --------------------------------------------------------------------------
   # Dry-Run Summary (M5)

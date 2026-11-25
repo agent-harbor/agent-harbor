@@ -122,9 +122,9 @@ product").
   Guarded by `no-left-accent-bars.test.ts`.
 - **`[[E] GUI]`** (FST-B-25, CARD-5, ETS-AREQ2): the GUI style box sits in
   front of the GUI label.
-- **Neutral grey dark themes** (Themes.md THM-1..3, THM-7): Graphite (VS
-  Code Dark Modern), Charcoal (JetBrains New UI Dark), Dusk (GitHub Dark
-  Dimmed), each passing the theme-contrast test. Whether one replaces Neon
+- **Neutral grey dark themes** (Themes.md THM-1..3, THM-7): Graphite (Dark
+  Modern-inspired), Charcoal (New UI Dark-inspired), Dusk (Dark
+  Dimmed-inspired), each passing the theme-contrast test. Whether one replaces Neon
   Cyan as the default dark theme is an open operator decision.
 
 ## Spec accuracy

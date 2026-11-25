@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-11-18
 ---
 
-<!-- cspell:ignore jornal makese overriden reivewed shoudl -->
+<!-- cspell:ignore jornal makese overriden principes reivewed shoudl -->
 
 # Manager Agent
 
@@ -1791,7 +1791,9 @@ description?, timeout?}`. The calls of one step run in parallel and their result
   ◐ Version 1: the proxy refuses a script that lists watches (the launch fails
   before the agent starts, so no list is dropped silently). The launcher keeps
   `watches` empty, and arms them through the operator's fork's first message, which
-  names each watch's command for the model to start with its stream-watching tool.
+  names each watch's command for the model to start with its stream-watching tool,
+  and says to re-arm each one at its expiry notice (Claude Code's `Monitor` ends a
+  stream after 30 minutes).
   ☐ Next: the operator fork's proxy plays the list as that fork's first turn, folded
   as the bootstrap folds its call.
 - **Tool-use ids** are not in the script. The proxy derives them from position
@@ -1860,7 +1862,18 @@ and a `[manager_agent.seed]` table:
 system-prompt-path = ".ah/manager/system-prompt.md"   # optional
 watches = [ { name = "fleet-events", command = "ah agent monitor" } ]  # description optional
 inherit-env = []   # beyond PATH and SSH_AUTH_SOCK, which are always inherited
+operator-env = ["TMUX", "TMUX_PANE"]   # the operator's fork only
 ```
+
+`operator-env` names variables that only the **operator's** fork inherits, such as a
+terminal multiplexer's. The launcher adds them to its own fork and never to the
+launch configuration, which S and the event forks share, so a fork that runs
+unwatched never has them (bridge-behaviour, 2026-11-25: panes for root or
+credential steps belong to the watched conversation only). Every process also
+learns its part from `AH_MANAGER_FORK_ROLE`: `baseline` for S, `event` for a fork
+the host starts, `operator` for the fork the terminal is attached to. Environment
+variables are not part of the agent's prompt, so none of this changes the cached
+prefix.
 
 Only the variables named are inherited from the launching environment (`PATH`,
 `SSH_AUTH_SOCK` and `inherit-env`), so a credential in the operator's shell reaches
@@ -2585,10 +2598,21 @@ The operator acts on a proposed AREQ in the changes sidebar
   to the conversation the AREQ came from
   ([RS-AREQ18](Task-Details-Review-Sidebar.md#rs-areq18-a-comment-on-a-selection-goes-to-the-manager-as-regarding-quote)).
 
-Every such edit lands the way any change to that repository lands: through the
-landing queue for a repository with an `agents` branch, or as a pull request to
-`latest` for a spec repository (decided, operator, 2026-11-19). The server never
-commits to a mainline directly.
+Where the edit is made (operator, 2026-11-25: "This is a general principes for
+the actions the user takes through the UI (approving or rejecting Areqs, etc)"):
+approving, rejecting and rewording are UI actions
+([UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ12).
+When a live session's workspace holds the card, the action is routed to that
+session's executor, which edits the card in place in the session's spec file
+with optimistic concurrency (a card the agent changed since the operator read
+it is a conflict the operator sees), and tells the session's agent through
+`ah agent monitor`; the card lands with the session's branch. An unreachable
+session refuses the action, and nothing is recorded. When no live session holds
+the card, the server prepares the edit itself, and it lands the way any change
+to that repository lands: through the landing queue for a repository with an
+`agents` branch, or as a pull request to `latest` for a spec repository
+(decided, operator, 2026-11-19). The server never commits to a mainline
+directly. The approval is recorded when the edit is applied or prepared.
 
 Each action appends a journal entry (FM-AREQ22), so the Manager's next fork
 knows. The Manager may not approve an AREQ: approval is the operator's.

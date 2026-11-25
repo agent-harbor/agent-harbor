@@ -1579,6 +1579,19 @@ security_critical_keys! {
         // absent floor: the built-in default (90d) stands.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[intents.from-links] session-popup` (`specs/Intents.md` § Open a
+    /// session popup, INT-AREQ4's one named exception): whether a
+    /// `session/<id>/popup/<popup>` link from the operating system's URL
+    /// handler or `ah open` asks before it opens the popup. `ask` is the
+    /// stricter rung, so a repository's `.agents/config.toml` may turn the
+    /// confirmation on and never off against a stricter value above it.
+    IntentsFromLinksSessionPopup => "intents.from-links.session-popup",
+        Monotonicity::Ladder(&["open", "ask"]),
+        // absent floor: the default is `open`, the weaker rung, so with no
+        // trusted value a lower scope's request stands.
+        AbsentFloor::LowerScopeStands,
+        // Opening a popup is the user's own UI; a grant adds nothing.
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -3016,7 +3029,8 @@ mod tests {
         // passkey-unattended.<provider> — Passkey-Credential-Importer PCI-M1)
         // and 14 repository-fetcher keys (the whole `[repository-fetcher]`
         // section — Repository-State-Fetcher RSF-M1 stage 4) and 2 badge
-        // detector keys (the whole `[badges]` section — badge M6, D7).
+        // detector keys (the whole `[badges]` section — badge M6, D7) and 1
+        // intents key (`intents.from-links.session-popup` — Intents D3).
         assert_eq!(
             10 + 3
                 + 5
@@ -3041,10 +3055,11 @@ mod tests {
                 + 5
                 + 2
                 + 14
-                + 2,
-            112
+                + 2
+                + 1,
+            113
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 112);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 113);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3838,6 +3853,11 @@ mod tests {
             ),
             (
                 K::BadgesMergeDetectorLookback,
+                AbsentFloor::LowerScopeStands,
+            ),
+            // Intents D3: the default `open` is the weaker rung.
+            (
+                K::IntentsFromLinksSessionPopup,
                 AbsentFloor::LowerScopeStands,
             ),
         ];

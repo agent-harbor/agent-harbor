@@ -54,6 +54,7 @@ pub mod chat_history_cmd;
 pub mod chat_history_staleness;
 pub(crate) mod chat_history_status;
 pub(crate) mod chat_history_sync;
+pub mod cloud;
 pub mod cloud_coding;
 pub mod code;
 pub mod common_agent_flags;
@@ -104,6 +105,7 @@ pub mod login;
 pub mod login_acquisition;
 pub mod logout;
 pub mod manager;
+pub mod manager_seed_assembly;
 pub mod manager_session_agent;
 pub mod memory_guard;
 pub mod messages;
@@ -644,6 +646,16 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: inbox_cmd::InboxCommands,
     },
+    /// Claude Code for web cloud sessions: list, status, log and send
+    ///
+    /// Reads and drives the sessions of a claude.ai account through the
+    /// cloud-session API, and records each session read in the session
+    /// registry. `specs/3rd-Party-Agents/Claude-Code-Web.md` § Commands is the
+    /// reference, including the exit codes.
+    Cloud {
+        #[command(subcommand)]
+        subcommand: cloud::commands::CloudCommands,
+    },
     /// Inspect and act on write-gated SaaS tool calls held for approval
     ///
     /// A department connector's write tools (refunds, journal entries, posts,
@@ -1143,6 +1155,7 @@ impl Cli {
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
             Some(Commands::Inbox { .. }) => {}
+            Some(Commands::Cloud { .. }) => {}
             Some(Commands::Proposals { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::ForeignHelper(_)) => {}

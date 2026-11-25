@@ -12,6 +12,8 @@ import { Suspense, onMount } from 'solid-js';
 import { AppErrorBoundary } from './components/common/AppErrorBoundary';
 import { PlatformProvider } from './contexts/PlatformContext';
 import { ThemeProvider } from './contexts/ThemeContext';
+import { apiClient } from './lib/api';
+import { createLiveThemePreferenceService } from './lib/theme-account-sync';
 import { SessionProvider } from './contexts/SessionContext';
 import { DraftProvider } from './contexts/DraftContext';
 import { FocusProvider } from './contexts/FocusContext';
@@ -57,7 +59,8 @@ export default function App() {
       */}
       <AppErrorBoundary>
         <PlatformProvider>
-          <ThemeProvider>
+          {/* The theme is an account preference (Themes.md THM-8). */}
+          <ThemeProvider preferences={() => createLiveThemePreferenceService(apiClient)}>
             <ToastProvider>
               <SessionProvider>
                 <DraftProvider>

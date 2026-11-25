@@ -318,6 +318,17 @@ subscription_backed: true # both the OAuth login and the Token Plan key draw the
 multi_executor: unknown
 ```
 
+**REST launches** _(Agent Harbor source, M19)_: the REST executor hands a
+session's provider key to MiniMax Code as `MCODE_PROVIDER_API_KEY` in the
+recorder's environment, never as `--llm-api-key`
+(`llm_credentials::MINIMAX_CODE_API_KEY_ROLE`); the endpoint travels as the
+launcher's `--llm-api`. The adapter strips the inherited variable from
+`mcode`'s environment and writes the key into the launch home's `config.yaml`
+custom provider instead, by the shared precedence: a configured key, else the
+operator's exported key (for a placeholder), else the placeholder. A cloud VM
+launch is refused, because the endpoint can reach `config.yaml` only through
+the launcher's argv.
+
 ## Credential switching
 
 **Not measured yet (required before M18 closes).** To be filled by
