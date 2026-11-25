@@ -782,8 +782,12 @@ fn reconcile_startup_image_artifacts(
         let image_gc_started_at = Utc::now();
         match crate::gc::ProductionImageGcBackend::with_default_backends_async(db, &tenant).await {
             Ok(backend) => {
-                match crate::gc::reconcile_image_artifacts(&starting_point_store, &backend, false)
-                    .await
+                // HHP-M1: timed as the `gc` job.
+                match ah_hub_metrics::time_job(
+                    ah_hub_metrics::Job::Gc,
+                    crate::gc::reconcile_image_artifacts(&starting_point_store, &backend, false),
+                )
+                .await
                 {
                     Ok(outcome) => {
                         let image_gc_finished_at = Utc::now();
