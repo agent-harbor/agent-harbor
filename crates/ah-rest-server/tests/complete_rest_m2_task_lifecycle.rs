@@ -198,7 +198,22 @@ async fn spawn_m2_server() -> anyhow::Result<M2Server> {
     spawn_m2_server_with_recordings_dir(None).await
 }
 
-async fn spawn_m2_server_with_recordings_dir(
+/// [`spawn_m2_server_with_recordings_dir_inline`] behind a pointer.
+///
+/// The server's start-up is deep in an unoptimized build (see
+/// `ah_rest_server::server::ServerFuture`), and a `#[tokio::test]` keeps the
+/// test body's future, with every future it awaits inline, on the 2 MiB stack
+/// of its test thread. Awaited inline, building the `AppState` and the server
+/// here overflowed that stack. Boxed, the test body holds only a pointer; the
+/// same pattern as `2d0402799` (box server start-up futures so tests fit their
+/// stack).
+fn spawn_m2_server_with_recordings_dir(
+    recordings_dir: Option<std::path::PathBuf>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<M2Server>> + Send>> {
+    Box::pin(spawn_m2_server_with_recordings_dir_inline(recordings_dir))
+}
+
+async fn spawn_m2_server_with_recordings_dir_inline(
     recordings_dir: Option<std::path::PathBuf>,
 ) -> anyhow::Result<M2Server> {
     let db = Arc::new(Database::open_in_memory().await?);
