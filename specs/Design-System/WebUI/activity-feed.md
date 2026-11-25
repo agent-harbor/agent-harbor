@@ -341,15 +341,17 @@ Requirements per kind (all styles):
   Stop on hover or focus; it never adds a row of chrome. One turn-level
   "working" line with the elapsed time is allowed at the end of the feed
   while the agent works (AFP-AREQ5), ≤ 24 px.
-- **FEED-39 Branch insertion point.** Between top-level rows, hovering (or
-  focusing with the keyboard) reveals a "Branch here" line with a branch
-  glyph; it overlays the gap and moves no row (no layout shift ≥ 1 px).
-  Disabled (`--disabled`) it shows nothing or a disabled cursor with a
-  tooltip saying why.
-- **FEED-40 Fork state.** Rows after a fork point are dimmed to 50 % (still
-  ≥ 3:1 for their text) with a "Forked" cue that does not overlap text
-  (today's badge sits at `top-1 left-1` over the avatar); the fork point is
-  one labelled separator.
+- **FEED-39 Fork insertion point.** Between top-level rows, hovering (or
+  focusing with the keyboard) reveals a "Fork here" line with the fork
+  glyph (TDP-AREQ7 naming, 2026-11-18); it overlays the gap and moves no row
+  (no layout shift ≥ 1 px). Disabled (`--disabled`) it shows nothing or a
+  disabled cursor with a tooltip saying why.
+- **FEED-40 Fork state.** While a fork is pending, the rows after its point
+  are dimmed to 45 % (`.af[data-dimmed]`; still ≥ 3:1 for their text), and
+  the point is one divider, "Fork starts here" with its × (FST-B-57 in
+  [activity-feed-gui.md](activity-feed-gui.md); TDP-AREQ7). Dismissing it
+  (the marker's ×, the composer's ×, or Esc in the composer) restores every
+  row.
 - **FEED-41 Manager conversation turns** (`home-conversation-turn--*`) use
   the same author marks, colours and row grammar as the task feed; a
   citation list is muted links, one per line.
@@ -709,7 +711,7 @@ The three GUI stories at 1600, dark vs light side by side.
 - `components-taskdetails-activityfeed--group-expanded` and
   `--output-expanded` (play: click a group header and a `+N lines`).
 - `components-taskdetails-activityfeed--fork-mode`: rows dimmed after a
-  fork point with the Fork Point separator (FEED-40).
+  fork point with the "Fork starts here" marker (FEED-40).
 - `components-taskdetails-activityfeed--seek-highlight`: a row selected from
   LLM's GUI button (FEED-48).
 - Capture tooling: a scroll-fraction option (top / middle / bottom) and the
