@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-25
 ---
 
 <!-- cspell:ignore autonous -- the operator's verbatim quote keeps its typo -->
@@ -32,6 +32,9 @@ resource:
 - [Operator-Remedies.md](Operator-Remedies.md) (_amended 2026-11-24_):
   delegating answers, preferring work that needs the operator least,
   dreaming sessions, the operator interview, and codifying its answers
+- [Away-Hours.md](Away-Hours.md) (_proposed 2026-11-25_): `operator.away_work`,
+  offered on evidence that compute or inference went unused while the
+  operator was away; it asks the fleet manager to set up away-hours work
 
 ## The remedy record
 
@@ -42,8 +45,8 @@ Remedy
   action        catalog name, e.g. inference.upgrade_plan, compute.rent_managed, backlog.hunt,
                 operator.interview
   pool          the capacity pool it serves (Balance-Model.md § Capacity pools)
-  condition     correlation id of the deficit or perishable surplus it answers,
-                e.g. balance:deficit:any:backlog
+  condition     correlation id of the deficit, perishable surplus or evidence it answers,
+                e.g. balance:deficit:any:backlog, balance:away-capacity-unused
   options       1–2 concrete choices, each with:
                   effect_sessions   expected change in the pool's supply (sustainable sessions)
                   time_to_effect    expected delay until the supply changes
@@ -82,15 +85,16 @@ summary = <outcome> " by " <what Agent Harbor or the operator does, as a gerund 
 One outcome per kind (and `backlog.unblock`, whose outcome is the sessions it
 frees), so a glance at the list says what each line buys:
 
-| Remedies                      | Outcome                           | Example                                                                                    |
-| ----------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------ |
-| `operator.*`                  | Make Agent Harbor more autonomous | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts |
-| `backlog.unblock`             | Get _n_ sessions moving again     | Get 13 sessions moving again by answering them                                             |
-| the other `backlog.*`         | Keep the fleet busy               | Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan       |
-| `inference.*`                 | Get more quota                    | Get more quota by signing in to review-pool again                                          |
-| `compute.*` (adding machines) | Get more throughput               | Get more throughput by renting a managed executor (16 cores) for 4 h                       |
-| `compute.acquisition_review`  | Decide how to grow the fleet      | Decide how to grow the fleet by reviewing the last month's compute-bound hours             |
-| `release.*`                   | Stop paying for idle capacity     | Stop paying for idle capacity by stopping rent-01, idle 1.4 h                              |
+| Remedies                       | Outcome                           | Example                                                                                             |
+| ------------------------------ | --------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `operator.*` (but `away_work`) | Make Agent Harbor more autonomous | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts          |
+| `operator.away_work`           | Use the hours you're away         | Use the hours you're away by asking the manager to plan for them: 41 session-hours unused last week |
+| `backlog.unblock`              | Get _n_ sessions moving again     | Get 13 sessions moving again by answering them                                                      |
+| the other `backlog.*`          | Keep the fleet busy               | Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan                |
+| `inference.*`                  | Get more quota                    | Get more quota by signing in to review-pool again                                                   |
+| `compute.*` (adding machines)  | Get more throughput               | Get more throughput by renting a managed executor (16 cores) for 4 h                                |
+| `compute.acquisition_review`   | Decide how to grow the fleet      | Decide how to grow the fleet by reviewing the last month's compute-bound hours                      |
+| `release.*`                    | Stop paying for idle capacity     | Stop paying for idle capacity by stopping rent-01, idle 1.4 h                                       |
 
 The rules: no price in the line (prices stay on the remedy's page,
 [§ Prices](#prices)); at most about 100 characters; the action's own numbers

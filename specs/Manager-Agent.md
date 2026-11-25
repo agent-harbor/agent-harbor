@@ -1,7 +1,7 @@
 ---
 title: Manager Agent
 status: Draft
-last_updated: 2026-11-18
+last_updated: 2026-11-25
 ---
 
 <!-- cspell:ignore jornal makese overriden principes reivewed shoudl -->
@@ -1304,7 +1304,13 @@ responsibilities, in priority order:
    short side ([Backlog-Remedies.md](Fleet-Balance/Backlog-Remedies.md)), and
    offers the operator the rest, such as adding accounts, renting executors and,
    when the fleet economics favour it, buying a machine
-   ([Remedies.md](Fleet-Balance/Remedies.md)).
+   ([Remedies.md](Fleet-Balance/Remedies.md)). _Proposed 2026-11-25:_ when
+   compute or inference went unused while the operator was away, the
+   `operator.away_work` remedy asks it to set up away-hours work; it follows
+   [`ah-lib/guides/Away-Hours-Work.md`](../ah-lib/guides/Away-Hours-Work.md),
+   keeps the policy in `.ah/manager/away-hours.md`, acts on the
+   `fleet.away_spare` condition and reports to the operator when they return
+   ([Away-Hours.md](Fleet-Balance/Away-Hours.md)).
 6. **Reorganizing management.** It may assign a campaign manager to several sibling
    plans, merge or split campaigns between managers, retire a manager whose campaign
    ended, and start **ad-hoc oracles**: persistent agents that build expertise in
@@ -2917,18 +2923,19 @@ fallback. In field use, a manager woken every thirty minutes produced a stream o
 cheap "no change" turns, and still lacked the one prompt that mattered: what should
 this campaign do next.
 
-| Trigger                 | Source                                                                                                                                                                      | Woken                                                               | Default                       |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------- |
-| Question asked          | `session.awaiting_input`, a new feedback request                                                                                                                            | Campaign manager of the session                                     | Immediate                     |
-| Session finished        | `session.finished` / `session.ended` of a session it launched                                                                                                               | Its launcher                                                        | Immediate                     |
-| Feedback received       | The operator responds to a feedback request                                                                                                                                 | The requester's manager                                             | Immediate                     |
-| Halt concluded          | `stall.concluded`, `loop.detected`, `thinking.stall`, `safety.prompt.parked` ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#1-halting-and-stall-detection)) | Campaign manager; fleet manager when several campaigns are affected | Immediate                     |
-| Account limit hit       | A limit window reaching its cap, a credential expiring ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                         | Fleet manager                                                       | Immediate                     |
-| Capacity signal changed | A [capacity signal](Fleet-Capacity.md) starting or clearing                                                                                                                 | Fleet manager                                                       | Immediate                     |
-| Error threshold         | A task accumulates N consecutive failures                                                                                                                                   | Campaign manager                                                    | Immediate                     |
-| Feed events             | Unread [workspace feed](Workspace-Feed.md) events (commits, plan and issue changes)                                                                                         | Fleet manager                                                       | Batched to the cache lifetime |
-| Operator message        | The operator types to the manager, or appends to its instructions inbox                                                                                                     | That manager                                                        | Immediate                     |
-| Fallback timer          | No other wake for the interval                                                                                                                                              | Both roles                                                          | Every 4 hours                 |
+| Trigger                       | Source                                                                                                                                                                      | Woken                                                               | Default                       |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------- |
+| Question asked                | `session.awaiting_input`, a new feedback request                                                                                                                            | Campaign manager of the session                                     | Immediate                     |
+| Session finished              | `session.finished` / `session.ended` of a session it launched                                                                                                               | Its launcher                                                        | Immediate                     |
+| Feedback received             | The operator responds to a feedback request                                                                                                                                 | The requester's manager                                             | Immediate                     |
+| Halt concluded                | `stall.concluded`, `loop.detected`, `thinking.stall`, `safety.prompt.parked` ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#1-halting-and-stall-detection)) | Campaign manager; fleet manager when several campaigns are affected | Immediate                     |
+| Account limit hit             | A limit window reaching its cap, a credential expiring ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                         | Fleet manager                                                       | Immediate                     |
+| Capacity signal changed       | A [capacity signal](Fleet-Capacity.md) starting or clearing                                                                                                                 | Fleet manager                                                       | Immediate                     |
+| Operator away, capacity spare | The [`fleet.away_spare` condition](Fleet-Balance/Away-Hours.md#the-away-condition-fleetaway_spare) starting or clearing (☐ proposed 2026-11-25); its updates are routine    | Fleet manager                                                       | Immediate                     |
+| Error threshold               | A task accumulates N consecutive failures                                                                                                                                   | Campaign manager                                                    | Immediate                     |
+| Feed events                   | Unread [workspace feed](Workspace-Feed.md) events (commits, plan and issue changes)                                                                                         | Fleet manager                                                       | Batched to the cache lifetime |
+| Operator message              | The operator types to the manager, or appends to its instructions inbox                                                                                                     | That manager                                                        | Immediate                     |
+| Fallback timer                | No other wake for the interval                                                                                                                                              | Both roles                                                          | Every 4 hours                 |
 
 The needs of launched sessions arrive on the [fleet stream](Fleet-Monitoring.md) (draft, awaiting operator approval); the fallback timer is only a fallback to it, not the way to find out.
 

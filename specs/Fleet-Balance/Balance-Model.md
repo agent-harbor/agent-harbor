@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-25
 ---
 
 # Balance Model
@@ -283,6 +283,11 @@ per `fleet.balance.sample-interval` (default 5 minutes). It also records
   inference had slack.
 - `operator_bound` (_amended 2026-11-24_): hours in which the operator bound
   while the other three had slack, tagged `present` or `away`.
+- `away_unused` (_proposed 2026-11-25_): per [away window](Away-Hours.md#away-windows),
+  the session-hours of compute and of inference no session used, and the
+  session-hours worked by origin. The samples also record `I_away`, the
+  inference the operator's own hours do not need
+  ([Away-Hours.md → The evidence](Away-Hours.md#the-evidence-away-capacity-unused)).
 
 Samples roll up to hourly after 7 days. History is kept for
 `fleet.balance.retention` (default 400 days), long enough to compare seasons and
@@ -293,6 +298,9 @@ turns into recommendations.
 ## Interfaces
 
 - **REST.** `GET /api/v1/fleet/balance` returns the current snapshot.
+  `GET /api/v1/fleet/away` and `GET /api/v1/fleet/away/evidence` (_proposed
+  2026-11-25_) return the away condition and the away evidence
+  ([Away-Hours.md → REST and CLI](Away-Hours.md#rest-and-cli)).
   `GET /api/v1/fleet/balance/history?from=&to=&step=&pool=` returns samples and
   waste events. A `balance` SSE event on the fleet event stream fires on every
   state change and at most once per sample interval otherwise. Visibility follows
