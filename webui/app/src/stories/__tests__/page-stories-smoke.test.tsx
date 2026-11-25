@@ -15,16 +15,20 @@ import { MetaProvider } from '@solidjs/meta';
 import type { JSX } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import * as accountLimits from '../pages/AccountLimits.stories';
 import * as admin from '../pages/Admin.stories';
 import * as login from '../auth/LoginPage.stories';
 import * as resetPassword from '../auth/ResetPasswordPage.stories';
 import * as signup from '../auth/SignupPage.stories';
+import * as credentials from '../pages/Credentials.stories';
 import * as dataSourceAudit from '../pages/DataSourceAudit.stories';
 import * as marketplace from '../pages/Marketplace.stories';
 import * as onboarding from '../pages/Onboarding.stories';
 import * as plan from '../pages/Plan.stories';
 import * as scheduledTasks from '../pages/ScheduledTasks.stories';
 import * as sessionAnalytics from '../pages/SessionAnalytics.stories';
+import * as signIn from '../pages/SignIn.stories';
+import * as portal from '../pages/Portal.stories';
 import * as sharedSession from '../pages/SharedSession.stories';
 
 afterEach(() => {
@@ -39,6 +43,8 @@ interface StoryLike {
 
 /** Each story file and a test id its page always draws. */
 const files: [string, Record<string, unknown>, string][] = [
+  ['account limits', accountLimits, '[data-testid="account-limits-page"]'],
+  ['credentials', credentials, '[data-testid="add-account-button"]'],
   // The admin layout's section tabs frame every admin page.
   ['admin', admin, '[data-testid="app-shell-page"] h1, [data-testid="app-shell-page"] h2'],
   [
@@ -58,11 +64,13 @@ const files: [string, Record<string, unknown>, string][] = [
     scheduledTasks,
     '[data-testid="scheduled-tasks-list"], [data-testid="scheduled-task-detail"]',
   ],
+  ['portal', portal, '[data-testid="app-shell-page"] h1, [data-testid="app-shell-page"] h2'],
   [
     'session analytics',
     sessionAnalytics,
     '[data-testid="analytics-screen"], [data-testid="session-analytics-loading"]',
   ],
+  ['sign in', signIn, 'form, [data-testid="sign-in-passkey-alternative"], h1'],
   [
     'shared session',
     sharedSession,

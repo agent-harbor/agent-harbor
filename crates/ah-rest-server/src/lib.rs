@@ -16,6 +16,7 @@ pub mod account_switch_asks;
 pub mod acp;
 pub mod acp_bridge;
 pub mod acp_bridge_terminals;
+pub mod active_session;
 pub mod admission;
 mod spawn_audit;
 // SC32 — additive RunningAgent adapter for AcpAgentHandle. Existing
@@ -146,6 +147,7 @@ pub mod operation_registry;
 pub use ah_outbound_address as outbound_address;
 pub mod output_schema;
 pub mod payment_methods;
+pub mod perf;
 pub mod person_credential;
 pub mod person_passkey;
 pub mod placement;

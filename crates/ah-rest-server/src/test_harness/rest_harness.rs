@@ -450,6 +450,9 @@ impl RestHarness {
             grantee_resolver: std::sync::Arc::new(
                 crate::grantee_resolver::StubGranteeResolver::owner(),
             ),
+            capability_registry: std::sync::Arc::new(
+                ah_rest_api_contract::CapabilityRegistry::default(),
+            ),
             suggestion_notifier: None,
             share_meter: None,
             grantee_sso_gate: None,

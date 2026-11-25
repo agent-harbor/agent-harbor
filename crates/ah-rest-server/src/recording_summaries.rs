@@ -160,7 +160,10 @@ pub fn start(state: &AppState) -> bool {
             let Some(current) = maintainer.upgrade() else {
                 return;
             };
-            if let Err(error) = current.backfill().await {
+            // HHP-M1: timed as `summary_fold`, logged when over 1 s.
+            if let Err(error) =
+                ah_hub_metrics::time_job(ah_hub_metrics::Job::SummaryFold, current.backfill()).await
+            {
                 warn!("comparing the recordings with their summaries failed: {error:#}");
             }
             drop(current);

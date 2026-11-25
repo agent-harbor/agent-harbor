@@ -231,6 +231,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // The deprecated `ah daemon serve` takes no in-place hand-over; the
         // per-user daemon is `ah server start --no-access-point-loop`.
         exec_in_place: false,
+        // The per-user daemon serves no metrics; a hub does
+        // (`ah server start --metrics-listen`).
+        metrics_listen: None,
     };
 
     run_unified_server(config).await

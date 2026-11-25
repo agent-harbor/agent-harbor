@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: in_progress
+  :status: resolved
   :recorded: 2026-11-24
   :observed_in: agent-harbor =agents= at =b95d8a457a= (from the code; no run yet)
   :area: =crates/ah-rest-server/src/session_delivery.rs= (=deliver_manager_decision=); =crates/ah-rest-server/src/inbox.rs=; =crates/ah-tui/src/native_tui_question_pipe.rs=
@@ -57,7 +57,7 @@
   the full-loop e2e with a real Claude Code leaf: =AskUserQuestion=, and a
   =Bash= permission prompt.
 
-* Resolution (in progress)
+* Resolution
 
   Inbox7 (Inbox Prioritization =M15=) delivers this, on the shared core of
   Agent Question Automation =M12=; its milestone notes say so.
@@ -95,3 +95,5 @@
   - The full-loop e2e has case 2 (=AskUserQuestion=, consent =questions=)
     and case 3 (a =Bash= call gated by =permissions.ask=, consent
     =permissions=).
+  - Cases 2 and 3 passed on 2026-11-24, once the headless recorder ran the
+    pipe (=issues/2026-11-24-a-headless-passthrough-recording-runs-no-native-tui-question-pipe.org=).

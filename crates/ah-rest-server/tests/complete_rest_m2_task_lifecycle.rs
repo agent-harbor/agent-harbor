@@ -442,6 +442,9 @@ async fn spawn_m2_server_with_recordings_dir(
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        capability_registry: std::sync::Arc::new(
+            ah_rest_api_contract::CapabilityRegistry::default(),
+        ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),
     };

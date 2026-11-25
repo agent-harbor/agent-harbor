@@ -2309,6 +2309,14 @@ pub struct AccessPointArgs {
     #[arg(long = "fleet-listen")]
     pub fleet_listen: Option<String>,
 
+    /// Serve the hub's Prometheus metrics at `GET /metrics` on this address
+    /// (e.g. "127.0.0.1:39031"), on a listener of its own. Off by default.
+    /// The endpoint has no authentication and carries no credential or
+    /// per-session label: bind it to loopback or to a network only the
+    /// metrics collector reaches.
+    #[arg(long = "metrics-listen", value_name = "ADDR:PORT")]
+    pub metrics_listen: Option<std::net::SocketAddr>,
+
     /// Fleet name for this access point (used in inventory responses).
     #[arg(long = "fleet-name")]
     pub fleet_name: Option<String>,
@@ -3131,6 +3139,7 @@ impl AccessPointArgs {
             pid_file_written: None,
             // Set by the per-user daemon mode only (no fleet listener).
             exec_in_place: false,
+            metrics_listen: self.metrics_listen,
         })
     }
 
@@ -3258,6 +3267,7 @@ impl AccessPointArgs {
             pid_file_written: None,
             // Set by the per-user daemon mode only (no fleet listener).
             exec_in_place: false,
+            metrics_listen: self.metrics_listen,
         })
     }
 
@@ -9056,6 +9066,7 @@ mod tests {
             acp_standard_agents: true,
             account: None,
             fleet_listen: None,
+            metrics_listen: None,
             fleet_name: None,
             fleet_config: None,
             db_path: None,
@@ -9115,6 +9126,7 @@ mod tests {
             acp_standard_agents: true,
             account: None,
             fleet_listen: None,
+            metrics_listen: None,
             fleet_name: None,
             fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),
             db_path: None,
