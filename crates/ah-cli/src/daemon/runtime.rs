@@ -782,8 +782,12 @@ fn reconcile_startup_image_artifacts(
         let image_gc_started_at = Utc::now();
         match crate::gc::ProductionImageGcBackend::with_default_backends_async(db, &tenant).await {
             Ok(backend) => {
-                match crate::gc::reconcile_image_artifacts(&starting_point_store, &backend, false)
-                    .await
+                // HHP-M1: timed as the `gc` job.
+                match ah_hub_metrics::time_job(
+                    ah_hub_metrics::Job::Gc,
+                    crate::gc::reconcile_image_artifacts(&starting_point_store, &backend, false),
+                )
+                .await
                 {
                     Ok(outcome) => {
                         let image_gc_finished_at = Utc::now();
@@ -1118,8 +1122,7 @@ async fn key_daemon_database() -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the directory of {}", path.display()))?;
     }
-    let storage = crate::chat_history_cmd::configured_history_key_storage();
-    let loader = ah_local_db::history::migration::daemon_database_key_loader(storage, &path);
+    let loader = crate::chat_history_cmd::host_daemon_database_key_loader(&path);
     let loaded = tokio::task::spawn_blocking(move || loader.load_or_provision())
         .await
         .context("the daemon key loader stopped unexpectedly")?;

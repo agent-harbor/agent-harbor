@@ -186,6 +186,11 @@ impl RemoteSession {
 
         // ControlMaster is mandatory: the forwards ride it.
         ssh_config.use_control_master = true;
+        // ...and their local listeners live in it, so its `ControlPersist`
+        // must not end it before the daemon idles out (see
+        // `forward_control_persist`).
+        ssh_config.control_master_persist =
+            forward_control_persist(ssh_config.control_master_persist, idle_timeout_secs);
 
         info!(host = %host.connection_string(), "opening remote session");
         let executor = SshRemoteExecutor::new(host.clone(), ssh_config.clone()).await?;
@@ -778,6 +783,28 @@ pub(crate) fn validate_managed_idle_timeout(seconds: u64) -> Result<u64> {
     Ok(seconds)
 }
 
+/// The `ControlPersist` a session's ControlMaster is started with: the
+/// configured value, raised to the daemon's managed idle timeout.
+///
+/// The local end of each forward is a listener inside the ControlMaster: the
+/// `ssh -N -L` process that requests it over the master's control socket hands
+/// it to the master and exits. A master started with `ControlPersist` exits
+/// once that long has passed with no channel open, and its listeners go with
+/// it while their socket files stay, so a client then gets `ECONNREFUSED`
+/// although the daemon is still running. The daemon's idle clock runs over
+/// the same gaps (every connection through a forward is a channel of the
+/// master), so with the master persisting at least as long the forwards
+/// accept until the daemon has idled out, and an abandoned master still exits.
+/// Zero is OpenSSH's "persist indefinitely" and stays as it is.
+///
+/// <https://man.openbsd.org/ssh_config#ControlPersist>
+fn forward_control_persist(configured: Duration, idle_timeout_secs: u64) -> Duration {
+    if configured.is_zero() {
+        return configured;
+    }
+    configured.max(Duration::from_secs(idle_timeout_secs))
+}
+
 /// Minimal single-quote shell escaping for paths embedded in remote commands.
 fn sh(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -845,6 +872,29 @@ mod test_log {
 mod tests {
     use super::*;
     use crate::test_log::TestLog;
+
+    /// The session's ControlMaster persists at least as long as the daemon's
+    /// idle timeout, so its forwards' listeners outlive no-traffic gaps the
+    /// daemon survives; a longer configured persist and OpenSSH's indefinite
+    /// zero are kept.
+    ///
+    /// @tag ah-remote-session ssh-remote-sessions lifecycle forwards
+    /// @spec specs/SSH-Remote-Sessions.md
+    #[test]
+    fn forward_control_persist_covers_the_idle_timeout() {
+        let mut log = TestLog::new("forward_control_persist_covers_the_idle_timeout");
+        let cases = [
+            (Duration::from_secs(30), 3600, Duration::from_secs(3600)),
+            (Duration::from_secs(120), 60, Duration::from_secs(120)),
+            (Duration::from_secs(60), 60, Duration::from_secs(60)),
+            (Duration::ZERO, 3600, Duration::ZERO),
+        ];
+        for (configured, idle, expected) in cases {
+            let got = forward_control_persist(configured, idle);
+            log.record(format!("configured={configured:?} idle={idle} -> {got:?}"));
+            assert_eq!(got, expected, "configured={configured:?} idle={idle}");
+        }
+    }
 
     /// Managed sessions always resolve to a finite cleanup timeout, and invalid
     /// opt-out/effectively-unbounded values are rejected by the pure policy

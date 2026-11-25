@@ -185,18 +185,22 @@ pub enum Error {
     DataSourcePolicy(ah_domain_types::DisjointDataSourcePolicy),
 
     /// SDS3: the SQLite file is not plaintext (it is a SQLCipher file, the
-    /// daemon's encrypted `daemon.sqlite`) and the open carries no key.
-    /// Nothing was opened, created or changed. Only the daemon holds the
-    /// daemon key (decision 3c): a process that meets this reaches the
-    /// database through the daemon, or is handed the key by it.
+    /// daemon's encrypted `daemon.sqlite`) and the open has no key for it: the
+    /// process holds none, and could not load the daemon key
+    /// (`daemon_db_key::key_for_open`): it runs in an agent's sandbox, the
+    /// file is not a daemon database, or the keystore did not give the key.
+    /// Nothing was opened, created or changed
+    /// (`specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon
+    /// key").
     #[error(
-        "{} is encrypted and this process has no key for it; only the Agent Harbor daemon \
-         opens it (reach it through the daemon)",
+        "{} is encrypted and the daemon key could not be loaded: {reason}",
         path.display()
     )]
     EncryptedWithoutKey {
         /// The file the open refused.
         path: std::path::PathBuf,
+        /// Why no key could be loaded. Never contains key material.
+        reason: String,
     },
 
     /// SDS3 decision 3b: a plaintext SQLite file was not converted to an
