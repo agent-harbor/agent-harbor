@@ -58,7 +58,7 @@ describe('the strip', () => {
     const vm = await scenario('above');
     expect(vm.balanceWord()).toBe('Compute');
     expect(vm.headline()).toBe(
-      'The current bottleneck is machines: 9 sessions can run; 19 could without it.',
+      'The current bottleneck is machines: 11 sessions can run; 19 could without it.',
     );
   });
 

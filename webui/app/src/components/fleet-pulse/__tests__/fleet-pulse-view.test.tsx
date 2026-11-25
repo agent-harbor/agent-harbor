@@ -8,8 +8,10 @@
  */
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
-import { Show } from 'solid-js';
+import { Show, createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
 
 import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../../sidebar/WorkspaceSidebar';
@@ -188,7 +190,7 @@ describe('the dialog', () => {
     );
     expect(within(dialog).getByTestId('fleet-factor-backlog').textContent).toContain('Ready work');
     expect(within(dialog).getByTestId('fleet-perishable').textContent).toContain(
-      'team-pool-b quota resets in 21h with 32 session-hours unused',
+      "team-pool-b's quota resets in 21h, 32 session-hours unused",
     );
     fireEvent.click(within(dialog).getByTestId('fleet-node-changes'));
     await within(dialog).findByTestId('fleet-changes');
@@ -318,7 +320,7 @@ describe('the dialog', () => {
     fireEvent.click(strip());
     const dialog = await screen.findByTestId('fleet-dialog');
     expect(within(dialog).getByTestId('fleet-balance-unavailable').textContent).toMatch(
-      /^The current bottleneck is not measured yet\. The server does not measure the four capacities yet\.$/,
+      /^The current bottleneck is not measured: the server does not measure the four capacities yet\.$/,
     );
     // The capacities show what each reports today.
     fireEvent.click(within(dialog).getByTestId('fleet-node-capacity'));
@@ -361,21 +363,42 @@ describe('the dialog', () => {
     expect(screen.queryByTestId('fleet-dialog')).toBeNull();
   });
 
-  it('leaves Escape to a modal opened on top of the dialog', async () => {
-    const { strip } = mount('onTarget');
+  it('leaves Escape to a modal opened on top of the dialog, the focus on the body too', async () => {
+    const [above, setAbove] = createSignal(false);
+    let vm!: FleetPulseVM;
+    render(() => {
+      vm = createFleetPulseVM(createStandInFleetPulseServices({ scenario: 'onTarget' }));
+      return (
+        <div>
+          <FleetPulseStrip vm={vm} />
+          <Show when={vm.isOpen()}>
+            <FleetDialog vm={vm} />
+          </Show>
+          <Show when={above()}>
+            <Modal title="Above" onClose={() => setAbove(false)} testId="modal-above">
+              <button type="button">Inside</button>
+            </Modal>
+          </Show>
+        </div>
+      );
+    });
+    const strip = () => screen.getByTestId('fleet-pulse-strip');
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
     fireEvent.click(strip());
     await screen.findByTestId('fleet-dialog');
     fireEvent.click(screen.getByTestId('fleet-node-capacity'));
-    const above = document.createElement('div');
-    above.setAttribute('role', 'dialog');
-    const button = document.createElement('button');
-    above.appendChild(button);
-    document.body.appendChild(above);
-    fireEvent.keyDown(button, { key: 'Escape' });
-    // The fleet dialog's open node stays open: the key was the other modal's.
+    setAbove(true);
+    await screen.findByTestId('modal-above');
+    // The focus left on the body (WebKit after a click on plain text).
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    // The key was the modal's: it closed, and the fleet dialog's open node stays open.
+    await waitFor(() => expect(screen.queryByTestId('modal-above')).toBeNull());
     expect(screen.getByTestId('fleet-node-capacity').getAttribute('aria-expanded')).toBe('true');
-    above.remove();
+    // The fleet dialog on top again: Escape closes its deepest node.
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-node-capacity').getAttribute('aria-expanded')).toBe('false'),
+    );
   });
 
   it('shows open nodes as open, and the root rows as one surface with a live summary', async () => {
@@ -386,7 +409,7 @@ describe('the dialog', () => {
     await waitFor(() =>
       expect(screen.getByTestId('fleet-root-summary-capacity').textContent).toMatch(
         // What is going to waste, never the verdict again.
-        /^Quota resets in 21h with 32 session-hours unused$/,
+        /^team-pool-b's quota resets in 21h, 32 session-hours unused$/,
       ),
     );
     expect(screen.getByTestId('fleet-root-summary-changes').textContent).not.toBe('');

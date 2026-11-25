@@ -48,10 +48,10 @@
   "perishable": [
     {
       "kind": "quota_resetting_unused",
-      "account": "team-pool-b",
+      "account": "ci-pool",
       "window": "weekly",
-      "session_hours": 19.8,
-      "resets_at": "2026-11-25T07:00:00.000Z"
+      "session_hours": 15.8,
+      "resets_at": "2026-11-25T03:00:00.000Z"
     }
   ],
   "inference": {
@@ -71,15 +71,15 @@
   },
   "fleet": {
     "machines": {
-      "room": 3,
-      "ok": 1,
+      "room": 4,
+      "ok": 0,
       "full": 0,
       "unknown": 0,
       "offline": 2,
       "executors": [
         {
           "name": "build-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "build-02",

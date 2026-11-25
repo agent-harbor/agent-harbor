@@ -39,7 +39,10 @@ import {
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
 import type { SeriesPoint } from '@agent-harbor/webui-shared/lib/charts/series-geometry';
-import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import {
+  cpuDemand,
+  type ExecutorCpu,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 import { cpuStat, type CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 
 import {
@@ -255,6 +258,8 @@ function machineRows(kind: StandInCpu): Array<{
   cores: number;
   online: boolean;
   util: number;
+  /** The demand the cores could not serve (the load is `util + pressure`). */
+  pressure: number;
   overloaded: boolean;
 }> {
   if (kind === 'unavailable')
@@ -263,6 +268,7 @@ function machineRows(kind: StandInCpu): Array<{
       cores: i === 3 ? 10 : 16,
       online: i !== MACHINES.length - 1,
       util: 0.55,
+      pressure: 0,
       overloaded: false,
     }));
   return standInExecutorCpu(kind).map(e => ({
@@ -270,6 +276,7 @@ function machineRows(kind: StandInCpu): Array<{
     cores: e.cores,
     online: e.online,
     util: e.cpu_util,
+    pressure: cpuDemand(e).pressure,
     overloaded: e.online && (e.psi_cpu_some ?? 0) > 0.2,
   }));
 }
@@ -357,12 +364,13 @@ const SHAPES: Record<'onTarget' | 'above' | 'below', Shape> = {
     state: 'backlog',
     supply: { compute: 14, inference: 22, backlog: 6, operator: 16 },
   },
+  // About 18 working at a 118% average load: at the ideal 75%, about 11 run.
   above: {
     sessions: 16,
     rate: 6100,
     target: 3900,
     state: 'compute',
-    supply: { compute: 9, inference: 24, backlog: 19, operator: 20 },
+    supply: { compute: 11, inference: 24, backlog: 19, operator: 20 },
   },
   below: {
     sessions: 5,
@@ -585,7 +593,19 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       href: '/',
     },
   ],
+  // The machines' CPU binds: the remedy that adds cores first; reclaiming
+  // disk adds none (Remedies.md § Ranking, throughput gained).
   above: [
+    {
+      id: 'rem_rent',
+      kind: 'compute',
+      action: 'compute.rent_managed',
+      pool: 'any',
+      summary:
+        'Get more throughput by renting a managed 16-core machine for 4h (about 4 more sessions)',
+      runs_inline: false,
+      href: '/',
+    },
     {
       id: 'rem_reclaim',
       kind: 'compute',
@@ -593,15 +613,6 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       pool: 'any',
       summary: 'Get more throughput by reclaiming 180 GiB of build caches on build-02',
       runs_inline: true,
-      href: '/',
-    },
-    {
-      id: 'rem_rent',
-      kind: 'compute',
-      action: 'compute.rent_managed',
-      pool: 'any',
-      summary: 'Get more throughput by renting a managed 16-core machine (about 4 more sessions)',
-      runs_inline: false,
       href: '/',
     },
   ],
@@ -620,7 +631,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'inference',
       action: 'inference.upgrade_plan',
       pool: 'any',
-      summary: 'Get more quota by upgrading team-pool-a to the next tier (about 6 more sessions)',
+      summary: 'Get more quota by upgrading team-pool-a to the next plan (about 6 more sessions)',
       runs_inline: false,
       href: '/',
     },
@@ -694,12 +705,16 @@ function standInExecutors(
   // machine went offline a third of the range ago.
   return machineRows(cpu).map((m, k): ExecutorCpuSeries => {
     const points = [];
+    const load = [];
     const sessions = [];
     for (let t = from; t <= now; t += step) {
       const offline = !m.online && t > now - RANGE_MS[range] / 3;
       const fade = Math.min(1, (now - t) / 900_000);
-      const u = Math.min(1, Math.max(0.02, m.util * (1 + fade * 0.22 * drift(t, k * 1.7))));
+      const w = fade * 0.22 * drift(t, k * 1.7);
+      const u = Math.min(1, Math.max(0.02, m.util * (1 + w)));
       points.push({ t, v: offline ? null : round2(u) });
+      // The load ends on the CPU read's (busy share plus pressure), as the Fleet CPU table shows it.
+      load.push({ t, v: offline ? null : round2(u + Math.max(0, m.pressure * (1 + 1.5 * w))) });
       sessions.push({ t, v: offline ? null : Math.max(0, Math.round(u * 5)) });
     }
     return {
@@ -707,6 +722,7 @@ function standInExecutors(
       ownership: m.executor.startsWith('rent-') ? 'managed' : 'owned',
       cores: m.cores,
       points,
+      load,
       sessions,
     };
   });

@@ -13,7 +13,8 @@
  * in a vertical gradient from the warning colour at the ideal to the error
  * colour at the top, so overload reads by position and colour together.
  * Loads past the scale's top (1.5 ideals unless the caller passes the
- * window's highest) are capped at the top. Gaps (no sample, or no executor
+ * window's highest) are capped at the top, or, with `clipAbove`, leave the
+ * plot, a dotted mark along the top where they do. Gaps (no sample, or no executor
  * online) break the lines. A dot marks the latest average. With
  * `statusColours={false}` (the dialog) every line keeps its own colour and
  * dash above the ideal too, matching its legend.
@@ -65,6 +66,13 @@ export interface CpuLoadChartProps {
    * the status is in the value text.
    */
   statusColours?: boolean;
+  /**
+   * Loads above `top` leave the plot instead of riding its top edge, and a
+   * dotted mark along the top shows where the highest load is off the scale
+   * (the dialog's tile, scaled to the average and the ideal so they stay
+   * readable when one machine is far above them).
+   */
+  clipAbove?: boolean;
   label: string;
   class?: string;
   testId?: string;
@@ -81,7 +89,8 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
     const s = props.span;
     return s.to > s.from ? ((t - s.from) / (s.to - s.from)) * W : W / 2;
   };
-  const y = (v: number) => INSET + inner - (Math.min(Math.max(v, 0), top()) / top()) * inner;
+  const y = (v: number) =>
+    INSET + inner - (Math.min(Math.max(v, 0), props.clipAbove ? Infinity : top()) / top()) * inner;
   // The box stretches, so a user unit is not a pixel: the ideal rule is
   // placed on whole device pixels from the rendered height.
   let svg: SVGSVGElement | undefined;
@@ -136,6 +145,24 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
   const meanPath = createMemo(() => path(runs(series().mean)));
   const minPath = createMemo(() => path(runs(series().min)));
   const maxPath = createMemo(() => path(runs(series().max)));
+  /** Where the highest load is above the scale (`clipAbove`): its stretches' x ranges. */
+  const offScale = createMemo(() => {
+    if (!props.clipAbove) return [];
+    const out: Array<{ x0: number; x1: number }> = [];
+    let start: number | null = null;
+    let prev: number | null = null;
+    for (const p of series().max) {
+      const over = p.v !== null && p.v > top();
+      if (over && start === null) start = x(p.t);
+      if (!over && start !== null) {
+        out.push({ x0: start, x1: prev ?? start });
+        start = null;
+      }
+      prev = x(p.t);
+    }
+    if (start !== null) out.push({ x0: start, x1: prev ?? start });
+    return out;
+  });
   const last = createMemo(() => {
     const m = series().mean;
     for (let i = m.length - 1; i >= 0; i--) {
@@ -262,6 +289,23 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
         <Layer over={false} />
         <Layer over={true} />
       </Show>
+      <For each={offScale()}>
+        {r => (
+          <line
+            x1={r.x0}
+            x2={Math.max(r.x1, r.x0 + 0.5)}
+            y1={INSET / 2}
+            y2={INSET / 2}
+            stroke="currentColor"
+            stroke-opacity="0.55"
+            stroke-width="1.5"
+            stroke-dasharray="0 3"
+            stroke-linecap="round"
+            vector-effect="non-scaling-stroke"
+            data-off-scale=""
+          />
+        )}
+      </For>
       <Show when={last()}>
         {p => (
           <line

@@ -5,8 +5,10 @@
  * TimeSeriesChart -- the fleet dialog's plot (specs/Fleet-Balance/
  * Fleet-Summary.md § Charts): one value axis (never two), one or two series
  * of the same unit, an optional dashed reference line (a target, a
- * threshold), optional shaded spans (the hours a resource bound), 3 round
- * value ticks and the span's start, middle and end times.
+ * threshold) drawn over the series, optional shaded spans (the hours a
+ * resource bound), 3 round value ticks (in the caller's steps when given)
+ * and the span's start, middle and end times. Zero sits 3 px above the axis
+ * rule, so a series at 0 reads as a line of its own.
  *
  * Marks: 2 px lines in the series' token colour (the first the brand, the
  * second the secondary text colour, dashed, so identity is never colour
@@ -72,12 +74,22 @@ export interface TimeSeriesChartProps {
   } | null;
   /** The value axis's top at least this (a capacity, 100 %). */
   domainFloor?: number;
+  /**
+   * The ticks' candidate steps, in the values' unit (a duration's 15 m,
+   * 30 m, 1 h, 2 h), so the axis reads in even steps; else 1, 2, 5 × 10^n.
+   */
+  tickSteps?: readonly number[];
   /** The plot area's height in px (default 112). */
   height?: number;
   testId?: string;
 }
 
 const PAD = { left: 40, right: 8, top: 6, bottom: 18 };
+/**
+ * Zero sits this far above the axis rule: a series that stays at 0 (no
+ * ready work) is drawn as its own line, never as the axis.
+ */
+const ZERO_LIFT = 3;
 const TABLE_ROWS = 24;
 const SERIES_CLASS = ['text-brand-primary', 'text-secondary'] as const;
 
@@ -121,11 +133,15 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
       Math.max(((props.reference?.value ?? 0) * 1.5) / 1.1, props.domainFloor ?? 0),
     ),
   );
-  const ticks = createMemo(() => niceTicks(domain().max * 0.95, 3));
+  const ticks = createMemo(() => niceTicks(domain().max * 0.95, 3, props.tickSteps));
+  // The values' box: the plot less the zero lift at its foot.
+  const valueBox = () => ({ width: plot().width, height: plot().height - ZERO_LIFT });
   const yOf = (v: number) =>
     PAD.top +
-    plot().height -
-    ((v - domain().min) / (domain().max - domain().min || 1)) * plot().height;
+    valueBox().height -
+    ((v - domain().min) / (domain().max - domain().min || 1)) * valueBox().height;
+  /** A tick's rule: 0 on the axis itself, the plot's foot. */
+  const tickY = (v: number) => (v === domain().min ? PAD.top + plot().height : yOf(v));
   const xOf = (t: number) => {
     const s = props.span;
     return (
@@ -277,14 +293,14 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                 <line
                   x1={PAD.left}
                   x2={PAD.left + plot().width}
-                  y1={crispY(yOf(tick))}
-                  y2={crispY(yOf(tick))}
+                  y1={crispY(tickY(tick))}
+                  y2={crispY(tickY(tick))}
                   stroke="var(--border-subtle)"
                   stroke-width="1"
                 />
                 <text
                   x={PAD.left - 6}
-                  y={yOf(tick)}
+                  y={tickY(tick)}
                   text-anchor="end"
                   dominant-baseline="middle"
                   class="fill-[var(--text-secondary)] text-[10px] tabular-nums"
@@ -306,6 +322,37 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
               </text>
             )}
           </For>
+          <g transform={`translate(${PAD.left} ${PAD.top})`}>
+            <For each={props.series}>
+              {(s, i) => (
+                <g class={s.class ?? SERIES_CLASS[i()] ?? 'text-secondary'} data-series={s.id}>
+                  <Show when={s.area}>
+                    <path
+                      d={seriesAreaPath(s.points, valueBox(), props.span, domain(), {
+                        step: !!s.step,
+                        smooth: !!s.smooth,
+                      })}
+                      fill="currentColor"
+                      opacity="0.12"
+                    />
+                  </Show>
+                  <path
+                    d={seriesPath(s.points, valueBox(), props.span, domain(), {
+                      step: !!s.step,
+                      smooth: !!s.smooth,
+                    })}
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linejoin="round"
+                    stroke-linecap="round"
+                    stroke-dasharray={(s.dashed ?? i() === 1) ? '5 3' : undefined}
+                  />
+                </g>
+              )}
+            </For>
+          </g>
+          {/* The reference over the series: a target is never hidden under a line at the floor. */}
           <Show when={props.reference}>
             {ref => (
               <line
@@ -321,36 +368,6 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
               />
             )}
           </Show>
-          <g transform={`translate(${PAD.left} ${PAD.top})`}>
-            <For each={props.series}>
-              {(s, i) => (
-                <g class={s.class ?? SERIES_CLASS[i()] ?? 'text-secondary'} data-series={s.id}>
-                  <Show when={s.area}>
-                    <path
-                      d={seriesAreaPath(s.points, plot(), props.span, domain(), {
-                        step: !!s.step,
-                        smooth: !!s.smooth,
-                      })}
-                      fill="currentColor"
-                      opacity="0.12"
-                    />
-                  </Show>
-                  <path
-                    d={seriesPath(s.points, plot(), props.span, domain(), {
-                      step: !!s.step,
-                      smooth: !!s.smooth,
-                    })}
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linejoin="round"
-                    stroke-linecap="round"
-                    stroke-dasharray={(s.dashed ?? i() === 1) ? '5 3' : undefined}
-                  />
-                </g>
-              )}
-            </For>
-          </g>
           <Show when={cursorT() !== null}>
             <line
               x1={crispX(xOf(cursorT()!))}

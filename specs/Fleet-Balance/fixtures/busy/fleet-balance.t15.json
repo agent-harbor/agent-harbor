@@ -71,9 +71,9 @@
   },
   "fleet": {
     "machines": {
-      "room": 3,
+      "room": 4,
       "ok": 1,
-      "full": 1,
+      "full": 0,
       "unknown": 0,
       "offline": 1,
       "executors": [
@@ -83,7 +83,7 @@
         },
         {
           "name": "build-02",
-          "status": "full"
+          "status": "ok"
         },
         {
           "name": "build-03",
@@ -99,7 +99,7 @@
         },
         {
           "name": "rent-01",
-          "status": "ok"
+          "status": "room"
         }
       ]
     },

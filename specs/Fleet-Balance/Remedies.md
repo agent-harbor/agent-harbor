@@ -92,7 +92,7 @@ frees), so a glance at the list says what each line buys:
 | `backlog.unblock`              | Get _n_ sessions moving again     | Get 13 sessions moving again by answering them                                                             |
 | the other `backlog.*`          | Keep the fleet busy               | Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan                       |
 | `inference.*`                  | Get more quota                    | Get more quota by signing in to review-pool again                                                          |
-| `compute.*` (adding machines)  | Get more throughput               | Get more throughput by renting a managed executor (16 cores) for 4 h                                       |
+| `compute.*` (adding machines)  | Get more throughput               | Get more throughput by renting a managed 16-core machine for 4h (about 4 more sessions)                    |
 | `compute.acquisition_review`   | Decide how to grow the fleet      | Decide how to grow the fleet by reviewing the last month's compute-bound hours                             |
 | `release.*`                    | Stop paying for idle capacity     | Stop paying for idle capacity by stopping rent-01, idle 1.4 h                                              |
 
@@ -338,7 +338,10 @@ Open remedies of all kinds are ranked by, in order:
    resource in deficit. _Amended 2026-11-25:_ cost class orders the ways
    of growing the same capacity; it never holds back a costing remedy that
    the free ones do not cover, because the objective is speed
-   ([§ Ranking principles](#ranking-principles)).
+   ([§ Ranking principles](#ranking-principles)). Nor does it put first a
+   free remedy that frees a resource other than the one in deficit
+   (reclaiming disk while the machines' CPU binds): it gains nothing by
+   rule 3 and ranks after the remedies that relieve the bottleneck.
 2. **Perishability.** Remedies that use perishable surplus before its deadline.
 3. **Throughput gained.** `min(effect_sessions, deficit)`.
 4. **Time to effect.** Shorter first.
