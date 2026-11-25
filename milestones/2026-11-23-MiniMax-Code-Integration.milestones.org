@@ -344,7 +344,9 @@
    Resume-from-AHR, stuck-command and fault-injection vectors.
 
 *** Deliverables
-    - [ ] Vectors for each matrix
+    - [ ] Stuck-command vector: =tests/agent-matrix/stuck-commands/tests/minimax_code_stuck_commands.rs= (=interactive_stdin= over ACP, strict: no skipped verification)
+    - [ ] Resume-from-AHR vectors — the import registers the session under a new id, which needs the two =runtime-state.sqlite= rows the foreign-SQLite hardening refuses (=issues/2026-11-25-the-foreign-sqlite-hardening-refuses-minimax-codes-runtime-state-store.org=, parked)
+    - [ ] Fault-injection rows — the probe's MiniMax Code profile needs the built-in provider's model catalog (=agent.minimax.io=), whose responses are uncaptured: without them the provider refuses its model (spec § Measured behaviour); needs a live account (M18)
 
 *** Verification
     - Matrix cells pass
