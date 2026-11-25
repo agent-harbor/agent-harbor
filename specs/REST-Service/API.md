@@ -5038,12 +5038,21 @@ are updated.
     and is synced by clients exactly as `theme` is. Until it is added, a
     hub drops it from a `PUT` and never returns it, and clients keep the
     setting on the device. The account mirror below covers it too.
+  - ☐ `motion_speed` (planned; operator, 2026-11-25: "We can also have a
+    knob for animation speed I guess"; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
+    when set, is the user's `ui.motionSpeed` setting as an account
+    preference: `slow` (×1.5), `normal` (×1) or `fast` (×0.6), the factor
+    every motion duration is multiplied by while motion is on. It is a
+    field of `ah_rest_api_contract::UserPreferences`
+    (`motion_speed: Option<String>`, merged like `theme`) and is synced by
+    clients exactly as `theme` is; until it is added, clients keep it on
+    the device. The account mirror below covers it too.
   - ☐ **Account mirror of `theme`** (planned; Themes.md THM-8a). On a local
     single-user server the document above belongs to the machine, so a
     theme chosen there would not reach the user's other machines or the
     hosted app. When the local server holds a platform session (`ah login`,
     the onboarding wizard's Connect Account step), it mirrors the `theme`
-    field (and `motion` once it exists; only those fields) with the signed-in account's preferences on the
+    field (and `motion` and `motion_speed` once they exist; only those fields) with the signed-in account's preferences on the
     platform hub (`GET`/`PUT {platform}/api/v1/user/preferences` with the
     session's credential):
     - `GET` answers with the account's `theme` when the platform answers

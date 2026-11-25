@@ -14,6 +14,7 @@ import { PlatformProvider } from './contexts/PlatformContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { apiClient } from './lib/api';
 import { createLiveThemePreferenceService } from './lib/theme-account-sync';
+import { createLiveMotionPreferenceServices } from './lib/motion-account-sync';
 import { SessionProvider } from './contexts/SessionContext';
 import { DraftProvider } from './contexts/DraftContext';
 import { FocusProvider } from './contexts/FocusContext';
@@ -60,7 +61,10 @@ export default function App() {
       <AppErrorBoundary>
         <PlatformProvider>
           {/* The theme is an account preference (Themes.md THM-8). */}
-          <ThemeProvider preferences={() => createLiveThemePreferenceService(apiClient)}>
+          <ThemeProvider
+            preferences={() => createLiveThemePreferenceService(apiClient)}
+            motionPreferences={() => createLiveMotionPreferenceServices(apiClient)}
+          >
             <ToastProvider>
               <SessionProvider>
                 <DraftProvider>

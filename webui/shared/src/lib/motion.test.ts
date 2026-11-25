@@ -12,6 +12,8 @@ import {
   motionDuration,
   motionEnabled,
   motionScale,
+  motionSetting,
+  onMotionChoice,
   scrollBehavior,
   setMotionSetting,
   setMotionSpeed,
@@ -190,5 +192,26 @@ describe('the motion helper (lib/motion.ts)', () => {
     osChanges(true);
     expect(motionEnabled()).toBe(true);
     stop();
+  });
+
+  it("tells the account sync of the user's choices, not of the account's (THM-8l)", () => {
+    const { items, root } = stubPage({});
+    const heard: unknown[] = [];
+    const stop = onMotionChoice(choice => heard.push(choice));
+    setMotionSetting('off');
+    setMotionSpeed('slow');
+    expect(heard).toEqual([
+      { name: 'ui.motion', value: 'off' },
+      { name: 'ui.motionSpeed', value: 'slow' },
+    ]);
+    items.clear();
+    setMotionSetting('on', { fromAccount: true });
+    expect(motionSetting()).toBe('on');
+    expect(root.getAttribute('data-motion')).toBe('on');
+    expect(items.has('ah.ui.motion')).toBe(false);
+    expect(heard).toHaveLength(2);
+    stop();
+    setMotionSetting('off');
+    expect(heard).toHaveLength(2);
   });
 });

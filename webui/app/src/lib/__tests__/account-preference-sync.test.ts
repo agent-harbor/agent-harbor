@@ -50,7 +50,11 @@ function motionSync(account: { value?: string }, saved: Motion | null, pending =
 
 describe('ui.motion syncs as ui.theme does (THM-8l)', () => {
   it('keeps each preference in its own field', () => {
-    expect(ACCOUNT_UI_PREFERENCE_FIELDS).toEqual({ 'ui.theme': 'theme', 'ui.motion': 'motion' });
+    expect(ACCOUNT_UI_PREFERENCE_FIELDS).toEqual({
+      'ui.theme': 'theme',
+      'ui.motion': 'motion',
+      'ui.motionSpeed': 'motion_speed',
+    });
   });
 
   it("takes the account's value", async () => {

@@ -177,6 +177,23 @@ export function saveMotionSpeedSetting(speed: MotionSpeed): void {
   save('ui.motionSpeed', speed);
 }
 
+/** The device's own saved `ui.motion`, without the URL's override: `null` if never saved (THM-8l). */
+export function readSavedMotionSetting(): MotionSetting | null {
+  const value = stored('ui.motion');
+  return value === null ? null : parseMotionSetting(value);
+}
+
+/** The device's own saved `ui.motionSpeed`, without the URL's override: `null` if never saved. */
+export function readSavedMotionSpeedSetting(): MotionSpeed | null {
+  const value = stored('ui.motionSpeed');
+  return value === null ? null : parseMotionSpeed(value);
+}
+
+/** Whether `?motion=` / `?motionSpeed=` pins that setting on this page (it does not sync, THM-8b 1). */
+export function hasMotionUrlOverride(name: 'ui.motion' | 'ui.motionSpeed'): boolean {
+  return fromUrl(name) !== null;
+}
+
 /**
  * The device's own saved `ui.theme`, without the URL's override or the
  * legacy key: `null` when this device never saved a choice (THM-8e).

@@ -17,7 +17,10 @@
  * Every accessor is a Solid signal read, so it is reactive inside a tracking
  * scope (JSX, createEffect) and a plain value outside one. The state is the
  * user's `ui.motion` and `ui.motionSpeed` (lib/ui-settings.ts) and the OS's
- * `prefers-reduced-motion`, which `startMotion` follows.
+ * `prefers-reduced-motion`, which `startMotion` follows. Both settings are
+ * account preferences (Themes.md THM-8l): the app's sync
+ * (webui/app/src/lib/motion-account-sync.ts) hears the user's choices through
+ * `onMotionChoice` and shows the account's with `{ fromAccount: true }`.
  */
 
 import { createSignal } from 'solid-js';
@@ -84,18 +87,45 @@ function show(): void {
   applyMotion(motion(), speed());
 }
 
-/** Saves and applies the user's `ui.motion`. */
-export function setMotionSetting(next: MotionSetting): void {
-  setSettingSignal(next);
-  saveMotionSetting(next);
-  show();
+/** A user's choice of one of the two settings, as the account sync hears it. */
+export type MotionChoice =
+  | { name: 'ui.motion'; value: MotionSetting }
+  | { name: 'ui.motionSpeed'; value: MotionSpeed };
+
+const choiceListeners = new Set<(choice: MotionChoice) => void>();
+
+/**
+ * Calls `listener` with every choice the user makes (not one the account
+ * gave): the app's account sync writes it to the account (Themes.md THM-8l).
+ * Returns the unsubscribe function.
+ */
+export function onMotionChoice(listener: (choice: MotionChoice) => void): () => void {
+  choiceListeners.add(listener);
+  return () => choiceListeners.delete(listener);
 }
 
-/** Saves and applies the user's `ui.motionSpeed`. */
-export function setMotionSpeed(next: MotionSpeed): void {
-  setSpeedSignal(next);
-  saveMotionSpeedSetting(next);
+/** How a value arrives: the user's choice (the default) or the account's (THM-8b). */
+export interface MotionSetOptions {
+  /** The account gave it: the device's copy is already saved and nothing is written back. */
+  fromAccount?: boolean;
+}
+
+/** Saves and applies the user's `ui.motion` (or shows the account's). */
+export function setMotionSetting(next: MotionSetting, options: MotionSetOptions = {}): void {
+  setSettingSignal(next);
   show();
+  if (options.fromAccount) return;
+  saveMotionSetting(next);
+  for (const listener of choiceListeners) listener({ name: 'ui.motion', value: next });
+}
+
+/** Saves and applies the user's `ui.motionSpeed` (or shows the account's). */
+export function setMotionSpeed(next: MotionSpeed, options: MotionSetOptions = {}): void {
+  setSpeedSignal(next);
+  show();
+  if (options.fromAccount) return;
+  saveMotionSpeedSetting(next);
+  for (const listener of choiceListeners) listener({ name: 'ui.motionSpeed', value: next });
 }
 
 /**
