@@ -41,6 +41,8 @@
 //! | Goose | `<goose sessions dir>/sessions.db` (current, shared SQLite/WAL) or legacy `YYYYMMDD_HHMMSS.jsonl` (platform-specific directory; see `ah_core::agent_paths`) |
 //! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
 //! | Muse Code | `$XDG_DATA_HOME/muse/sessions/<YYYY>/<MM>/<DD>/<session-uuid>/session.jsonl` (`XDG_DATA_HOME` defaults to `~/.local/share` on macOS too; child sessions under `<session-uuid>/subagent/<child-uuid>/session.jsonl`) |
+//! | ZCode | `<data root>/.zcode/cli/db/db.sqlite` (one SQLite/WAL store for every session; `<data root>` = `ZCODE_DATA_BASE_DIR`, else `HOME`; OpenCode's message/part schema, read by [`zcode`]) |
+//! | MiniMax Code | `<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<HH>-<mm>-<ss>-<mmm>-session_<b64>/messages.jsonl` (`<data-dir>` = `MINIMAX_DATA_DIR`, default `~/.minimax`; read by [`minimax_code`]) |
 //! | OpenCode | `<data>/opencode.db` (current) or `<data>/storage/session/{projectID}/ses_*.json` (1.1.x), `<data>` = `$XDG_DATA_HOME/opencode` on every platform (default `~/.local/share/opencode`; see `ah_core::agent_paths`) |
 //! | Cursor | `~/.cursor/chats/<md5(cwd)>/<id>/store.db` (CLI store), `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` (lossy transcript), or one conversation of `<Cursor user dir>/globalStorage/state.vscdb` (IDE); see `crate::cursor_session` |
 //! | VS Code Copilot Chat | `<VS Code user dir>/workspaceStorage/<window>/chatSessions/<id>.json` (flat, before 1.109) or `.jsonl` (mutation log), or `globalStorage/emptyWindowChatSessions/<id>.json[l]`; see `crate::copilot_chat_session` |
@@ -86,12 +88,14 @@ pub mod copilot;
 pub mod copilot_chat;
 pub mod cursor;
 /// When native-session discovery runs its next pass.
-pub(crate) mod discovery_wake;
+pub mod discovery_wake;
 pub mod gemini;
 pub mod goose;
 pub mod grok;
 pub mod ignored;
+pub mod minimax_code;
 pub mod muse;
+pub mod native_watch_hub;
 pub mod one_shot;
 #[cfg(test)]
 mod one_shot_tests;
@@ -103,6 +107,7 @@ pub mod rendered;
 pub mod session_attribution;
 pub mod store_layout;
 pub mod store_records;
+pub mod zcode;
 pub mod zed;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -132,6 +137,7 @@ pub use gemini::{
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
 pub use ignored::IgnoredRecordReason;
+pub use minimax_code::{MinimaxCodeSessionWatcher, is_minimax_code_session_log};
 pub use muse::{MuseRecordParser, MuseSessionWatcher};
 pub use one_shot::{holds_recognized_records, read_complete_session_file};
 pub use opencode::{OpenCodeSessionWatcher, OpenCodeSqliteSession, OpenCodeSqliteSessionRow};
@@ -143,6 +149,7 @@ pub use store_layout::{
     GrokSessionSummary, GrokTranscriptlessSession, NonSessionStoreFile,
     grok_sessions_without_transcript, non_session_store_file, read_grok_session_summary,
 };
+pub use zcode::{is_zcode_session_store, zcode_session_watcher, zcode_session_watcher_pinned};
 pub use zed::ZedSessionWatcher;
 
 /// Maximum time to wait for file events before timing out.
@@ -1242,6 +1249,16 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Grok;
     }
 
+    // ZCode: <data root>/.zcode/cli/db/db.sqlite (one store for every session).
+    if zcode::is_zcode_session_store(&path_str) {
+        return AgentType::Zcode;
+    }
+
+    // MiniMax Code: <data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<time>-session_<b64>/messages.jsonl
+    if minimax_code::is_minimax_code_session_log(&path_str) {
+        return AgentType::MinimaxCode;
+    }
+
     // Muse Code: $XDG_DATA_HOME/muse/sessions/<YYYY>/<MM>/<DD>/<uuid>/session.jsonl
     // (and a child session's log below its parent's `subagent/<uuid>/`).
     if muse::is_muse_session_log(&path_str) {
@@ -1355,6 +1372,8 @@ pub async fn create_watcher_for_path(
         AgentType::OpenCode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
         AgentType::Muse => Box::new(MuseSessionWatcher::new(path.to_path_buf())),
+        AgentType::MinimaxCode => Box::new(MinimaxCodeSessionWatcher::new(path.to_path_buf())),
+        AgentType::Zcode => Box::new(zcode_session_watcher(path.to_path_buf())),
         AgentType::Gemini => Box::new(GeminiSessionWatcher::new(path.to_path_buf())),
         AgentType::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
         AgentType::Copilot => Box::new(CopilotSessionWatcher::new(path.to_path_buf())),

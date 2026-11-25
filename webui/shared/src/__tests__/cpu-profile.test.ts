@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The fleet CPU profile (specs/Fleet-Balance/Fleet-Summary.md § Fleet CPU
- * profile): demand, the overload rule, and the line: the hump order, few and
- * many executors, and the offline ends.
+ * profile): demand, the overload rule, and the line: the descending order,
+ * few and many executors, and the offline end.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -13,7 +13,6 @@ import {
   CPU_TARGET,
   cpuDemand,
   fleetCpuSummary,
-  humpOrder,
   profileLine,
   type ExecutorCpu,
 } from '../lib/fleet-summary/cpu-profile';
@@ -72,22 +71,11 @@ describe('CPU demand', () => {
 });
 
 describe('the profile line', () => {
-  it('lays the executors as a hump: the most loaded in the centre, the less loaded to both sides', () => {
-    expect(humpOrder([5, 4, 3, 2, 1])).toEqual([4, 2, 1, 3, 5].map(i => 6 - i));
+  it('sorts the executors descending: the most loaded at the left', () => {
     const l = profileLine([ex('low', 0.2), ex('high', 0.9), ex('mid', 0.6)], 60);
-    expect(l.points.map(p => p.executors[0])).toEqual(['mid', 'high', 'low']);
-    expect(l.points.map(p => p.x)).toEqual([10, 30, 50]);
-    expect(l.points[1]!.length).toBeCloseTo(0.9 / CPU_TARGET);
-  });
-
-  it('sorts descending left to right when asked', () => {
-    const l = profileLine(
-      [ex('low', 0.2), ex('high', 0.9), ex('mid', 0.6)],
-      60,
-      CPU_TARGET,
-      'descending',
-    );
     expect(l.points.map(p => p.executors[0])).toEqual(['high', 'mid', 'low']);
+    expect(l.points.map(p => p.x)).toEqual([10, 30, 50]);
+    expect(l.points[0]!.length).toBeCloseTo(0.9 / CPU_TARGET);
   });
 
   it('draws one executor as one point across the whole box: a flat line', () => {
@@ -96,7 +84,7 @@ describe('the profile line', () => {
     expect(l.points).toHaveLength(1);
   });
 
-  it('puts offline machines at both ends, where the line breaks', () => {
+  it('puts offline machines at the right end, where the line breaks', () => {
     const l = profileLine(
       [
         ex('a', 0.7),
@@ -107,20 +95,17 @@ describe('the profile line', () => {
       ],
       50,
     );
-    // Five slots of 10 px: one offline on the left, two on the right.
-    expect(l.offline).toEqual([
-      { x0: 0, x1: 10, count: 1 },
-      { x0: 30, x1: 50, count: 2 },
-    ]);
-    expect([l.x0, l.x1]).toEqual([10, 30]);
-    expect(l.points.map(p => p.x)).toEqual([15, 25]);
+    // Five slots of 10 px: the two online at the left, the three offline at the right.
+    expect(l.offline).toEqual([{ x0: 20, x1: 50, count: 3 }]);
+    expect([l.x0, l.x1]).toEqual([0, 20]);
+    expect(l.points.map(p => p.x)).toEqual([5, 15]);
   });
 
   it('averages several machines a pixel column, keeping an overload visible', () => {
     const fleet = Array.from({ length: 500 }, (_, i) =>
       ex(`m${String(i).padStart(3, '0')}`, 0.5, i === 0 ? { cpu_util: 1, psi_cpu_some: 0.5 } : {}),
     );
-    const l = profileLine(fleet, 100, CPU_TARGET, 'descending');
+    const l = profileLine(fleet, 100);
     expect(l.points).toHaveLength(100);
     expect(l.points[0]!.executors).toHaveLength(5);
     expect(l.points[0]!.overloaded).toBe(true);
@@ -128,7 +113,7 @@ describe('the profile line', () => {
     expect(l.points[1]!.overloaded).toBe(false);
   });
 
-  it('gives the offline share pixels in proportion, at least one each side of the line', () => {
+  it('gives the offline share pixels in proportion, at least one', () => {
     const fleet = Array.from({ length: 500 }, (_, i) => ex(`m${i}`, 0.6, { online: i % 10 !== 0 }));
     const l = profileLine(fleet, 100);
     const offPx = l.offline.reduce((s, o) => s + (o.x1 - o.x0), 0);
@@ -138,7 +123,7 @@ describe('the profile line', () => {
     expect(profileLine(one, 100).offline.reduce((s, o) => s + (o.x1 - o.x0), 0)).toBe(1);
   });
 
-  it('is all offline ends when every machine is offline, and has none when none is', () => {
+  it('is all offline when every machine is offline, and has none when none is', () => {
     const off = [ex('a', 0, { online: false }), ex('b', 0, { online: false })];
     const l = profileLine(off, 60);
     expect(l.points).toEqual([]);

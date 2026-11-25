@@ -1,4 +1,4 @@
-<!-- cspell:words topbar hte cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps -->
+<!-- cspell:words topbar hte cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps harmburger autohide -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Top bar — design brief (prefix `TOP`)
@@ -93,11 +93,14 @@ conversation and the new-conversation page show only the "every page" slots
   from the hamburger menu." The gaps are measured between what is
   **visible**: from the left toggle's pressed fill (its state whenever the
   left sidebar is shown; its glyph when it is not) to the menu's glyph, and
-  from the menu's glyph to the workspace crumb's ▾ (TOP-65). Both are
-  **14 px** at every width (± 1 px). The menu is the bar's 28 px icon button
+  from the menu's glyph to the workspace crumb's ▾ (TOP-65). Then, the
+  operator, 2026-11-24 (verbatim): "slightly increase the distances between
+  the sidebar button, the harmburger menu and the workspace picker
+  chevron." Both are **18 px** at every width (equal within 1 px, each
+  17–20 px). The menu is the bar's 28 px icon button
   (TOP-7), its glyph 6 px inside its box like the toggles'; the spacing
-  tokens `topbar-toggle` (6 px, between the toggle's and the menu's boxes)
-  and `topbar-leading` (2 px, between the menu's box and the crumb) and the
+  tokens `topbar-toggle` (10 px, between the toggle's and the menu's boxes)
+  and `topbar-leading` (6 px, between the menu's box and the crumb) and the
   crumb's 2 px of padding before its ▾ make the two visible gaps equal once
   the glyphs' own insets (about 2 px in a 16 px icon, 2.25 px in the 12 px ▾)
   are counted. With the left sidebar hidden the first gap is measured from
@@ -105,20 +108,29 @@ conversation and the new-conversation page show only the "every page" slots
   applies the tokens to its `left` and `crumbs` slots, so every page with
   its own top bar (task, home, conversation, workspace index) and every page
   in the shell's `Navbar` gets them; the window-controls inset (TOP-57)
-  only moves where the toggle starts. The `TopBarSpacing` story measures the
-  glyphs' and the fill's drawn boxes, not the buttons'.
+  only moves where the toggle starts. The `TopBarSpacing` story renders the
+  shell's own bar (`AppShellView` in the story frame) at two widths and
+  under each OS's window controls, and measures the glyphs' and the fill's
+  drawn boxes, not the buttons', and fails when the two differ by more
+  than 1 px or either leaves 17–20 px.
 - **TOP-4** Every control's vertical centre is on the row's axis (± 0.5 px);
   icon glyphs are 16 px in 28 px buttons and 14 px in 24 px crumb buttons;
   stroke width 2 px everywhere in the bar (the priority chevrons may be
   2.5 px, "a bit bolder", TDP-AREQ5).
-- **TOP-57 Window controls (macOS app).** Under
-  `data-window-controls="macos-inset"` (the desktop app on macOS, where the
-  traffic lights are drawn over the WebUI, WUI-SH-9) the row's first control
-  starts at `--window-controls-inset-start` (80 px: the lights end at about
-  70 px, then a 10 px gap) instead of the 12 px padding, and the lights are
+- **TOP-57 Window controls (desktop app).** Under
+  `data-window-controls="start|end|both"` (the desktop app on every OS,
+  WUI-SH-9; the operator, 2026-11-24: "we draw the entire window, but we
+  leave room for the window control buttons and we let the desktop system
+  to draw them") the row keeps `--window-controls-inset-start` free at its
+  start (macOS's traffic lights: 80 px) and `--window-controls-inset-end`
+  free at its end (Windows' and Linux's minimize / maximize / close), with
+  its controls centred on `--window-controls-center-y`. The macOS case:
+  the row's first control starts at 80 px (the lights end at about 70 px,
+  then a 10 px gap) instead of the 12 px padding, and the lights are
   centred on the row's axis (`--window-controls-center-y`, 32 px = 10 px
   edge + half the 44 px row; `trafficLightPosition` `{ x: 16, y: 25 }`).
-  Nothing — a control, the title, a strip tick — is under the lights.
+  Nothing — a control, the title, a strip tick — is under the window
+  controls.
 - **TOP-58 Drag area.** In that mode the bar (`.window-titlebar`) is the
   window's drag area (`-webkit-app-region: drag`; a double click zooms the
   window as a title bar does), and every interactive element in it is
@@ -153,6 +165,19 @@ conversation and the new-conversation page show only the "every page" slots
   pages never shifts the hamburger, the crumbs or the search. The user's
   open/closed choice is remembered per sidebar across pages (`ui.sidebar.left`,
   `ui.sidebar.right`; LSB-58).
+- **TOP-69 The toggles on narrow windows.** At every width both toggles keep
+  their places (TOP-66) and their pressed state shows whether the sidebar is
+  shown. Below 808 px a toggle shows its sidebar beside the centre and hides
+  the other one; below 584 px it opens its sidebar as a full-screen overlay
+  under the top bar (pressed while it is open; a second click, the overlay's
+  ×, or Escape closes it), never pushing or squeezing the centre; what the
+  width hides is not a choice: widening the window shows the sidebars the
+  user had open (only a toggle saves the open/closed choice, TOP-66)
+  ([WUI-SH-12](../WebUI-Design-Brief.md#one-layout-on-every-page-wui-sh-10-wui-sh-11);
+  the operator, 2026-11-24: "When the screen becomes narrow enough, the
+  sidebars should autohide as they do now, but then the their buttons should
+  start switching to their full screen version (so they hide the content below
+  them when toggled)").
 
 ### 2.3 Hamburger menu
 
@@ -500,15 +525,19 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   included — and nothing (an inbox strip, a banner) is stacked inside it.
   The InboxItemStrip and the mock/deployment banners sit below the bar, in
   the page.
-- **TOP-59 Window-controls layout.** The macOS inset (TOP-57) replaces the
-  row's leading padding, it is not added to it, so the bar shows no empty
-  band beyond the lights' own corner. The `Navbar` reserves the same inset
-  and centres its 36 px row on the lights (14 px top padding); the portal
-  and admin sidebars' 64 px brand rows reserve it too. A page frame with no
-  top bar (`AppFrame` without one) draws a blank 54 px drag band so the
-  lights never sit on the page's first row. In full screen macOS hides the
-  lights and the inset is dropped; in a browser and in the Windows and Linux
-  app (native frame) the bar is unchanged.
+- **TOP-59 Window-controls layout.** The window-controls insets (TOP-57)
+  replace the row's padding at their edge, they are not added to it, so the
+  bar shows no empty band beyond the controls' own corner. The `Navbar`
+  reserves the same insets and centres its 36 px row on the controls (on
+  macOS 14 px top padding); the portal and admin sidebars' 64 px brand rows
+  reserve them too. A page frame with no top bar (`AppFrame` without one)
+  draws a blank 54 px drag band so the controls never sit on the page's
+  first row. The 54 px band and the Navbar/portal insets apply to both
+  edges. In full screen macOS hides the lights and the inset is dropped; in
+  a browser, and in the app with the native frame
+  (`gui.windowFrame = "native"`, or `auto` on a Linux tiling compositor;
+  Agent-Harbor-GUI.md § Window Management), nothing is marked and the bar
+  is unchanged.
 
 ## 4. Typography
 
@@ -589,10 +618,11 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 - Hard-coded Tailwind colours (`text-cyan-300`, `bg-cyan-500/80`,
   `border-purple-400/30`, `border-white/[0.08]`) where tokens exist.
 - The stand-in story looking different from the page (WHOME-AREQ7).
-- In the macOS app: a control, the title or a strip tick under the traffic
-  lights; a bar control that drags the window instead of responding; an
-  inset added on top of the row padding (a visible empty band after the
-  lights); lights not centred on the row (TOP-57 to TOP-59).
+- In the desktop app: a control, the title or a strip tick under the
+  window controls; a bar control that drags the window instead of
+  responding; an inset added on top of the row padding (a visible empty
+  band after the controls); controls not centred on the row (TOP-57 to
+  TOP-59).
 
 ## 9. Review groups and captures
 

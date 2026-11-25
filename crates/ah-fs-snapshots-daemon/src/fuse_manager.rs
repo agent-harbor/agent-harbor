@@ -422,6 +422,12 @@ impl AgentHarborFsFuseManager {
         !self.state.lock().await.mounts.is_empty()
     }
 
+    /// How many mount hosts [`Self::has_live_mount`] sees, for the reports
+    /// that name what holds a replacement.
+    pub async fn live_mount_count(&self) -> usize {
+        self.state.lock().await.mounts.len()
+    }
+
     /// Status of the host at `mount_point`. An empty `mount_point` (legacy
     /// callers, `ah health`) reports a representative live host if any exists,
     /// else `Unmounted`.

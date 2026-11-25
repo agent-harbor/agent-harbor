@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home obscrures apprecaited achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard timelinesearchoverlay usercard -->
+<!-- cspell:words AREQ AREQs cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home obscrures apprecaited achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard timelinesearchoverlay usercard insturction -->
 
 # The activity feed (the central column's GUI view) — design brief
 
@@ -329,21 +329,42 @@ Requirements per kind (all styles):
   milestone, memory) are `system` rows (FEED-7) of one line each, with a
   plain glyph per kind (no emoji) and the target session as a link.
 - **FEED-37 Starting point.** The starting-point row sits above the first
-  event, one or two lines, quiet (`system`), with its source as a link.
+  event, one or two lines, quiet (`system`), with its source as a link. It is
+  a feed row, not a framed card: no border, and its text starts on the feed's
+  text edge, the left margin of the rows below it. The operator (2026-11-24):
+  "At the top of the event feed, there is a card-like element called started.
+  It's left border is not aligned with the rest of the elements in the feed
+  (it doesn't have the same margin on the left). I think it may actually work
+  better without a border."
 - **FEED-38 Hero (the running row).** The active row is marked by one quiet
   cue (a running bullet, never a left accent (Design-System.md, "Borders", rule 7)) and shows elapsed time and
   Stop on hover or focus; it never adds a row of chrome. One turn-level
   "working" line with the elapsed time is allowed at the end of the feed
   while the agent works (AFP-AREQ5), ≤ 24 px.
-- **FEED-39 Branch insertion point.** Between top-level rows, hovering (or
-  focusing with the keyboard) reveals a "Branch here" line with a branch
-  glyph; it overlays the gap and moves no row (no layout shift ≥ 1 px).
-  Disabled (`--disabled`) it shows nothing or a disabled cursor with a
-  tooltip saying why.
-- **FEED-40 Fork state.** Rows after a fork point are dimmed to 50 % (still
-  ≥ 3:1 for their text) with a "Forked" cue that does not overlap text
-  (today's badge sits at `top-1 left-1` over the avatar); the fork point is
-  one labelled separator.
+- **FEED-39 Fork insertion point.** Between top-level rows, hovering (or
+  focusing with the keyboard) reveals a "Fork here" line with the fork
+  glyph (TDP-AREQ7 naming, 2026-11-18); it overlays the gap and moves no row
+  (no layout shift ≥ 1 px). Clicking it moves the Instructions Card to that
+  point (FEED-40). Never inside a row: a question with its choices,
+  form and Send is one row, and an Executive turn's unfolded events are
+  inside the turn's row. The feed is an isolated stacking context, so a
+  point never shows through an overlay above the feed (the open question
+  strip, FB-27). Disabled (`--disabled`) it shows nothing or a
+  disabled cursor with a tooltip saying why.
+- **FEED-40 Fork state.** While a fork is pending, the rows after its point
+  are dimmed to 45 % (`.af[data-dimmed]`; still ≥ 3:1 for their text), and
+  the point holds the page's Instructions Card itself, in the sticky
+  `.af-fork-slot` (the operator, 2026-11-25: "clicking fork here was
+  supposed to move the insturction card to the position where the fork
+  starts [...] If the user scrolls the timeline in such a way that the fork
+  instructions composer would fall off the screen, it sticks to either the
+  top or the bottom of the screen depending in which direction the fork
+  point is"; FST-B-57 in [activity-feed-gui.md](activity-feed-gui.md);
+  TDP-AREQ7). Inline it has no label, only its × at the top right; stuck to the top or bottom edge its
+  header strip reads "Fork Instructions · from HH:MM ↑/↓" (CARD-36 in
+  [instruction-card.md](instruction-card.md)). Dismissing it (the card's ×,
+  inline or in the strip, or Esc in the composer) restores every row and returns the card to
+  the bottom.
 - **FEED-41 Manager conversation turns** (`home-conversation-turn--*`) use
   the same author marks, colours and row grammar as the task feed; a
   citation list is muted links, one per line.
@@ -394,8 +415,8 @@ Requirements per kind (all styles):
 
 - **FEED-50** Streaming text grows in place without reflowing earlier
   rows; the row's height grows only downward. A running tool shows a
-  running state (pulsing bullet or spinner) that stops under
-  `prefers-reduced-motion` (a static "running" glyph remains).
+  running state (pulsing bullet or spinner) that stops with
+  motion off (Design-System.md § Motion) (a static "running" glyph remains).
 - **FEED-51** Follow mode (TDP-AREQ25): while following, new rows keep the
   bottom in view; after the user scrolls up, nothing moves. The only sign
   of paused follow is **Jump to latest**: a 32 px round icon button (a
@@ -702,8 +723,9 @@ The three GUI stories at 1600, dark vs light side by side.
   row) and `--hover-actions` (play: hover a command row) (FEED-46, FEED-47).
 - `components-taskdetails-activityfeed--group-expanded` and
   `--output-expanded` (play: click a group header and a `+N lines`).
-- `components-taskdetails-activityfeed--fork-mode`: rows dimmed after a
-  fork point with the Fork Point separator (FEED-40).
+- `pages-taskdetails--card-fork-mode`, `--card-fork-stuck-top` and
+  `--card-fork-stuck-bottom`: rows dimmed after a fork point holding the
+  Instructions Card, inline and stuck to each edge (FEED-40).
 - `components-taskdetails-activityfeed--seek-highlight`: a row selected from
   LLM's GUI button (FEED-48).
 - Capture tooling: a scroll-fraction option (top / middle / bottom) and the

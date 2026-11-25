@@ -246,7 +246,12 @@ let
   # Hourly online snapshot of the SQLite database: `VACUUM INTO` writes a
   # transactionally consistent copy while the hub keeps writing (WAL readers do
   # not block writers; https://www.sqlite.org/lang_vacuum.html#vacuuminto), and
-  # zstd compresses it. The newest `keep` snapshots survive.
+  # zstd compresses it. The newest `keep` snapshots survive. The copy is made by
+  # `ah server backup-database`, which loads the daemon key the way the hub
+  # does, so an encrypted `daemon.sqlite` is copied encrypted under the same
+  # key (`sqlite3` has no key and cannot read it;
+  # specs/Encrypted-Chat-History-Database.md, "Who loads the daemon key",
+  # item 11).
   sqliteBackupScript = pkgs.writeShellScript "ah-hub-sqlite-backup" ''
     set -euo pipefail
     umask 0077
@@ -256,7 +261,7 @@ let
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     work="$(mktemp -d "$dest/.snapshot.XXXXXX")"
     trap 'rm -rf "$work"' EXIT
-    ${pkgs.sqlite}/bin/sqlite3 -cmd '.timeout 30000' "$src" "VACUUM INTO '$work/daemon.sqlite'"
+    ${cfg.package}/bin/ah server backup-database --db-path "$src" --output "$work/daemon.sqlite"
     ${pkgs.zstd}/bin/zstd --quiet --force -o "$work/daemon.sqlite.zst" "$work/daemon.sqlite"
     mv "$work/daemon.sqlite.zst" "$dest/daemon-$stamp.sqlite.zst"
     # Prune: keep the newest ${toString cfg.database.sqlite.backup.keep}.
@@ -324,6 +329,8 @@ let
     if [ "$before" != "$after" ]; then
       ${config.systemd.package}/bin/systemctl try-restart nginx.service
     fi
+    note ok "the certificate for $domain is current"
+    finished=1
   '';
 
   # ---- Runtime selection (One-Click-Cloud-Launchers § Runtime Selection of
@@ -538,8 +545,23 @@ let
     email="''${AH_SELECTED_ACME_EMAIL:-}"
     directory="''${AH_ACME_DIRECTORY_URL:?}"
 
+    # What `ah server status` prints as the ACME state: one line,
+    # `<ok|failed> <time> <message>`, on tmpfs (a reboot starts with "no run
+    # has finished yet"), world-readable because nothing in it is secret. It is
+    # replaced atomically so a reader never sees half a line.
+    status_file=/run/${selectionRunDirName}/acme-status
+    note() {
+      printf '%s %s %s\n' "$1" "$(${pkgs.coreutils}/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" > "$status_file.new"
+      ${pkgs.coreutils}/bin/mv -T -- "$status_file.new" "$status_file"
+    }
+    # A failure that `fail` did not name (a `set -e` exit) still leaves a state.
+    finished=0
+    trap 'rc=$?; if [ "$finished" = 0 ] && [ "$rc" != 0 ]; then note failed "the unit exited with status $rc (see the journal of ah-hub-acme.service)"; fi' EXIT
+
     fail() {
       echo "Error: ah-hub-acme: $1" >&2
+      note failed "$1"
+      finished=1
       exit 1
     }
     [ -n "$domain" ] || fail "no domain selected (AH_PUBLIC_DOMAIN)"
@@ -577,6 +599,8 @@ let
       echo "ah-hub-acme: the certificate for $domain changed; restarting nginx onto it"
       ${config.systemd.package}/bin/systemctl try-restart nginx.service
     fi
+    note ok "the certificate for $domain is current"
+    finished=1
   '';
 
   # The first-boot token is pinned to the internal CA's root when that is the
@@ -1535,6 +1559,15 @@ in
       }
       # Nothing to snapshot before the hub has created its database.
       // gateConditions [ dbPath ] [ "db-sqlite" ];
+      # The hub's own environment for the parts the daemon key's loader reads:
+      # `AH_HOME` and `HOME` select the host configuration and the key's
+      # storage, and the key file sits beside the database, in `dbDir`, which
+      # the unit reads.
+      environment = {
+        AH_HOME = cfg.stateDir;
+        HOME = cfg.stateDir;
+      }
+      // lib.optionalAttrs volume { AH_DAEMON_DB_PATH = dbPath; };
       serviceConfig = {
         Type = "oneshot";
         User = cfg.user;

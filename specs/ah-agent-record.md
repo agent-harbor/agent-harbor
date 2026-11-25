@@ -226,6 +226,37 @@ master, the child's `pidfd` and a wake-up descriptor. The process group is
 refreshed once, when the child exit is reported and before the leader is reaped
 (a zombie leader still pins the group), not on a timer.
 
+#### PTYE-AREQ2: The Linux event-driven path is verified on Linux
+
+_Authoritative requirement (operator, 2026-11-18)._ The Linux half of
+PTYE-AREQ1 (`poll(2)` on the master, a `pidfd`, an `eventfd`) is built, run and
+measured on Linux, and each Linux-specific hazard below is pinned by a Linux
+test in `ah-recorder`:
+
+- **No `pidfd_open`.** On a kernel without it (`ENOSYS`, before 5.3) or where
+  a seccomp profile denies it (`EPERM`), registration fails and the recorder
+  keeps the timed path: it still delivers all output before `Exit`, reports
+  the status, and ends promptly on shutdown.
+- **Signals.** A signal that interrupts the wait (`EINTR`) neither ends it nor
+  stretches it: an unbounded wait keeps waiting, and a bounded one (the
+  post-exit quiet period) still ends at its original deadline.
+- **Hang-up.** When the slave closes with output still buffered, Linux reports
+  `POLLIN|POLLHUP`: that output is read first, and only then is the bare
+  hang-up (reads failing with `EIO`) treated as the end of the stream.
+- **Early exits.** An exit before registration is reported at once (zombie:
+  readable `pidfd`; already reaped: `ESRCH`), and the wait reports an exit
+  even when somebody else reaped the child after registration (the `pidfd`
+  stays readable). The wait never blocks on an exit that already happened.
+  (What the recorder then sends when the status is gone is not settled here:
+  see `issues/2026-11-20-recorder-sends-no-exit-when-its-child-was-reaped-elsewhere.md`.)
+- **Wake-ups.** A shutdown wake-up sent at any moment around a wait is never
+  lost.
+- **Descriptors.** The `pidfd` and `eventfd` are close-on-exec, and a finished
+  recorder leaves no descriptor open in the recording process.
+
+_Observed by:_ `pty_wait::tests` and the Linux tests in `pty::tests`, and the
+idle measurement in the commit that verified this requirement.
+
 While the relay is degraded the live viewer's footer says so, at its left
 edge in the warning color, in both the native view and the Agent Activity
 view. Each indication appears once its condition has lasted 1 s and clears
@@ -268,6 +299,42 @@ struct AhrBlockHeader {
 ```
 
 Immediately after the header, `compressed_len` bytes of Brotli payload follow.
+
+#### 5.1.3 Tail hint (`<recording>.tail`)
+
+<!-- cspell:words AHRTAIL -->
+
+A writer that appends to an existing recording must know where its complete
+blocks end and the PTY byte offset after them. Without help that means decoding
+every block, which is seconds for a recording of hundreds of MB and is paid on
+every reopen. A writer configured with `WriterConfig::with_tail_hint(true)` (the
+hub's event writers) keeps a **tail hint** next to the recording, in a file named
+after it with `.tail` appended (`events.ahr.tail`):
+
+```
+struct AhrTailHint {      // 56 bytes, little-endian
+  u8  magic[8];           // "AHRTAIL1"
+  u64 device, inode;      // the recording's identity; 0, 0 where there is none
+  u64 verified_len;       // the prefix made only of complete, valid blocks
+  u64 last_block_offset;  // where the prefix's last block starts
+  u64 byte_off;           // the PTY byte offset after the prefix
+  u64 checksum;           // 64-bit FNV-1a of the 48 bytes before it
+}
+```
+
+- **A hint, not an authority.** A reopen uses the hint only when it decodes, names
+  the same file, the file is at least `verified_len` long, and the block at
+  `last_block_offset` is complete and ends exactly at `verified_len`. It then
+  validates the blocks after `verified_len` as a full scan would, torn-tail
+  handling included. Otherwise it scans the whole file. A missing, torn, stale or
+  copied hint costs a full scan, never a wrong append position.
+- **When it is written.** After a flush, at most once per MiB appended; on close
+  and on finalize after the recording is synced; and on open after a scan that
+  went past the old hint. It is never synced and never creates a directory. A
+  writer whose file grew behind its back (another writer appended) stops writing
+  hints, because it no longer knows the file's PTY byte offset. The last hint
+  stays a valid checkpoint.
+- **Removal.** Creating (truncating) a recording removes its hint.
 
 #### 5.1.2 Records Segment (uncompressed, then Brotli-compressed)
 

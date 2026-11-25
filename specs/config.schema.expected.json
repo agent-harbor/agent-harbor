@@ -2,6 +2,30 @@
   "$schema": "https://json-schema.org/draft/2019-09/schema",
   "description": "The root configuration schema",
   "properties": {
+    "badges": {
+      "additionalProperties": false,
+      "description": "Minimal badges section for schema generation (mirrors `ah_config_types::badges::BadgesConfig`, field for field and with the same descriptions). Both keys are security-critical (`TrustedScopesOnly`).",
+      "properties": {
+        "merge-detector-interval": {
+          "description": "How often the periodic merge detector folds its candidates again, runs a full pass and retries undelivered observations; at least 10s (default 1m). A fetch that moves a watched remote is judged at once.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merge-detector-lookback": {
+          "description": "The oldest request the periodic merge detector watches, by when a session first opened it; positive and at most 90d (default 90d).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "breakage-reports": {
       "additionalProperties": false,
       "description": "Minimal breakage reports section for schema generation (mirrors `ah_config_types::breakage_reports::BreakageReportsConfig`). Every key is security-critical: a repository scope may turn reporting off, never on, and its endpoint is ignored.",
@@ -1165,6 +1189,53 @@
         "null"
       ]
     },
+    "intents": {
+      "additionalProperties": false,
+      "description": "Minimal intents section for schema generation (mirrors `ah_config_types::intents::IntentsConfig`, field for field and with the same descriptions). Its one key is security-critical (`Ladder`).",
+      "properties": {
+        "from-links": {
+          "additionalProperties": false,
+          "description": "`[intents.from-links]`.",
+          "properties": {
+            "session-popup": {
+              "anyOf": [
+                {
+                  "description": "Whether a session popup link from `os` asks first (mirrors `ah_config_types::intents::SessionPopupFromLinks`).",
+                  "oneOf": [
+                    {
+                      "description": "The popup opens with no confirmation (the operator's default, D3).",
+                      "enum": [
+                        "open"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Agent Harbor asks before it opens the popup.",
+                      "enum": [
+                        "ask"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether a session popup link asks before it opens the popup (default `open`; `ask` turns a confirmation on)."
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "llm-providers": {
       "additionalProperties": {
         "additionalProperties": false,
@@ -1465,6 +1536,63 @@
             "object",
             "null"
           ]
+        },
+        "seed": {
+          "additionalProperties": false,
+          "default": {},
+          "description": "The seeded launch (`ah manager tui --workspace`).",
+          "properties": {
+            "inherit-env": {
+              "description": "The variables of the launching environment that the baseline and its forks inherit, besides `PATH` and `SSH_AUTH_SOCK`, which they always do. Nothing else is copied, so a credential in the launching shell stays out of the Manager's sessions unless the workspace names it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "operator-env": {
+              "description": "Variables only the operator's conversation fork inherits, such as a terminal multiplexer's (`TMUX`, `TMUX_PANE`): never the baseline or an event's fork, which run unwatched.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "system-prompt-path": {
+              "description": "A file appended to the product's Manager role prompt in the system prompt of the baseline and every fork of it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "watches": {
+              "description": "The Manager's watches, armed in the operator's conversation fork.",
+              "items": {
+                "additionalProperties": false,
+                "description": "One watch: a command the operator's fork runs under its stream-watching tool (`ah agent monitor …`, or any command that prints one event a line).",
+                "properties": {
+                  "command": {
+                    "default": "",
+                    "description": "The command.",
+                    "type": "string"
+                  },
+                  "description": {
+                    "description": "What it watches, shown with each event.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "default": "",
+                    "description": "A short name the Manager knows the watch by.",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
         }
       },
       "type": [

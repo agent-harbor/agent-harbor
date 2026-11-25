@@ -26,17 +26,59 @@ pub struct StatusArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// Internal: probe one database in this process and print `ok: <detail>`
+    /// or `error: <detail>`. `status` starts itself with this flag as the
+    /// account that owns the database when it runs as root.
+    #[cfg(unix)]
+    #[arg(long, hide = true, value_name = "KIND", requires = "probe_target")]
+    pub probe_database: Option<String>,
+
+    /// Internal: the SQLite file or PostgreSQL URL of `--probe-database`.
+    #[cfg(unix)]
+    #[arg(long, hide = true, value_name = "TARGET")]
+    pub probe_target: Option<String>,
 }
 
 impl StatusArgs {
     pub async fn run(self, json: bool) -> Result<()> {
+        #[cfg(unix)]
+        if let (Some(kind), Some(target)) = (&self.probe_database, &self.probe_target) {
+            let code = crate::server::hub_status::run_probe(kind, target).await;
+            std::process::exit(code);
+        }
         let path = resolve_status_pid_file_path(self.pid_file.as_deref());
         let outcome = compute_status(&path);
-        let (stdout_text, exit_code) = if json || self.json {
-            render_status_json(&outcome)?
+        // The appliance's selection block (specs/One-Click-Cloud-Launchers.md
+        // § Runtime Selection of TLS Mode and Database, section 3). The probes
+        // block (a database, a child process), so they run off the runtime's
+        // threads.
+        #[cfg(unix)]
+        let selection = tokio::task::spawn_blocking(|| {
+            crate::server::hub_status::collect(
+                &crate::server::hub_status::StatusPaths::from_env(),
+                Utc::now(),
+                &crate::server::hub_status::Probes::real(),
+            )
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("join the selection probes: {error}"))?;
+        #[cfg(not(unix))]
+        let selection: Option<()> = None;
+        let (mut stdout_text, mut exit_code) = if json || self.json {
+            render_status_json_with(&outcome, selection_value(&selection))?
         } else {
             render_status(&outcome)
         };
+        #[cfg(unix)]
+        if let Some(selection) = &selection {
+            if !(json || self.json) {
+                stdout_text.push_str(&selection.render());
+            }
+            if selection.failed() {
+                exit_code = 1;
+            }
+        }
         // Direct stdout write; this is a user-facing CLI command.
         #[allow(clippy::disallowed_methods)]
         {
@@ -50,6 +92,19 @@ impl StatusArgs {
     }
 }
 
+/// The `selection` member of the JSON output: the appliance block, if any.
+#[cfg(unix)]
+fn selection_value(
+    selection: &Option<crate::server::hub_status::SelectionStatus>,
+) -> Option<serde_json::Value> {
+    selection.as_ref().and_then(|s| serde_json::to_value(s).ok())
+}
+
+#[cfg(not(unix))]
+fn selection_value(_selection: &Option<()>) -> Option<serde_json::Value> {
+    None
+}
+
 /// Result of inspecting the PID file for `ah daemon status`.
 #[derive(Debug)]
 pub enum StatusOutcome {
@@ -60,6 +115,12 @@ pub enum StatusOutcome {
         fleet: Option<RestEndpoint>,
         acp_sock: Option<PathBuf>,
         task_manager_sock: Option<PathBuf>,
+        /// An `AH_HOME` daemon's `run/task-manager/` socket, which a current
+        /// client tries first (`specs/Auto-Daemonization.md` AD-AREQ10).
+        task_manager_run_sock: Option<PathBuf>,
+        /// Why such a daemon serves no `run/task-manager/` socket: its
+        /// directory was refused (AD-AREQ10).
+        task_manager_run_sock_problem: Option<String>,
         uptime_ms: u128,
         /// Which build the daemon is and where it logs ([`DaemonFacts`]).
         daemon: Box<DaemonFacts>,
@@ -177,6 +238,8 @@ pub fn compute_status(path: &Path) -> StatusOutcome {
         fleet: parsed.fleet,
         acp_sock: parsed.acp_sock,
         task_manager_sock: parsed.task_manager_sock,
+        task_manager_run_sock: parsed.task_manager_run_sock,
+        task_manager_run_sock_problem: parsed.task_manager_run_sock_problem,
         uptime_ms,
         daemon: Box::new(DaemonFacts {
             version: parsed.version,
@@ -207,11 +270,13 @@ pub fn render_status(outcome: &StatusOutcome) -> (String, i32) {
             fleet,
             acp_sock,
             task_manager_sock,
+            task_manager_run_sock,
+            task_manager_run_sock_problem,
             uptime_ms,
             daemon,
         } => {
             let s = format!(
-                "running\npid={pid}\ncontrol_sock={}\nrest={}\nfleet={}\nacp_sock={}\ntask_manager_sock={}\nuptime={uptime_ms}\nversion={}\ncommit={}\nlog_file={}\n",
+                "running\npid={pid}\ncontrol_sock={}\nrest={}\nfleet={}\nacp_sock={}\ntask_manager_sock={}\ntask_manager_run_sock={}\ntask_manager_run_sock_problem={}\nuptime={uptime_ms}\nversion={}\ncommit={}\nlog_file={}\n",
                 control_sock.display(),
                 render_endpoint(rest),
                 render_endpoint(fleet),
@@ -220,6 +285,11 @@ pub fn render_status(outcome: &StatusOutcome) -> (String, i32) {
                     .as_ref()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default(),
+                task_manager_run_sock
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+                task_manager_run_sock_problem.as_deref().unwrap_or_default(),
                 daemon.version,
                 daemon.commit.as_deref().unwrap_or(NOT_REPORTED),
                 daemon.log_file.as_ref().map_or_else(
@@ -234,7 +304,16 @@ pub fn render_status(outcome: &StatusOutcome) -> (String, i32) {
 }
 
 pub fn render_status_json(outcome: &StatusOutcome) -> Result<(String, i32)> {
-    let (value, exit_code) = match outcome {
+    render_status_json_with(outcome, None)
+}
+
+/// [`render_status_json`] with the appliance's `selection` object added when
+/// there is one (a workstation daemon's output keeps its keys exactly).
+pub fn render_status_json_with(
+    outcome: &StatusOutcome,
+    selection: Option<serde_json::Value>,
+) -> Result<(String, i32)> {
+    let (mut value, exit_code) = match outcome {
         StatusOutcome::Running {
             pid,
             control_sock,
@@ -242,6 +321,8 @@ pub fn render_status_json(outcome: &StatusOutcome) -> Result<(String, i32)> {
             fleet,
             acp_sock,
             task_manager_sock,
+            task_manager_run_sock,
+            task_manager_run_sock_problem,
             uptime_ms,
             daemon,
         } => (
@@ -253,6 +334,8 @@ pub fn render_status_json(outcome: &StatusOutcome) -> Result<(String, i32)> {
                 "fleet": fleet,
                 "acp_sock": acp_sock,
                 "task_manager_sock": task_manager_sock,
+                "task_manager_run_sock": task_manager_run_sock,
+                "task_manager_run_sock_problem": task_manager_run_sock_problem,
                 "uptime_ms": uptime_ms,
                 "version": daemon.version,
                 "commit": daemon.commit,
@@ -268,6 +351,9 @@ pub fn render_status_json(outcome: &StatusOutcome) -> Result<(String, i32)> {
             1,
         ),
     };
+    if let (Some(selection), Some(object)) = (selection, value.as_object_mut()) {
+        object.insert("selection".to_string(), selection);
+    }
     Ok((
         format!("{}\n", serde_json::to_string_pretty(&value)?),
         exit_code,
@@ -384,6 +470,7 @@ mod tests {
             }),
             acp_sock: Some(PathBuf::from("/tmp/acp.sock")),
             task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
+            task_manager_run_sock: Some(PathBuf::from("/tmp/run/task-manager/task-manager.sock")),
             ..Default::default()
         };
         write_pid_file_atomic(&path, &contents).unwrap();
@@ -405,6 +492,9 @@ mod tests {
         assert!(text.contains("fleet=127.0.0.1:4433"));
         assert!(text.contains("acp_sock=/tmp/acp.sock"));
         assert!(text.contains("task_manager_sock=/tmp/task-manager.sock"));
+        // AD-AREQ10: an `AH_HOME` daemon's `run/task-manager/` socket, which a
+        // current client tries first, is shown beside the transition path.
+        assert!(text.contains("task_manager_run_sock=/tmp/run/task-manager/task-manager.sock\n"));
         assert!(text.contains("uptime="));
         assert_eq!(exit, 0);
 
@@ -414,6 +504,77 @@ mod tests {
         assert_eq!(parsed["status"], "running");
         assert_eq!(parsed["rest"]["port"], 3001);
         assert_eq!(parsed["fleet"]["port"], 4433);
+        assert_eq!(parsed["task_manager_sock"], "/tmp/task-manager.sock");
+        assert_eq!(
+            parsed["task_manager_run_sock"],
+            "/tmp/run/task-manager/task-manager.sock"
+        );
+    }
+
+    /// A daemon that predates AD-AREQ10, or one without its own `AH_HOME`,
+    /// names one task-manager socket: `task_manager_run_sock` prints empty and
+    /// is `null` in JSON, the way the other optional sockets are.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn status_of_a_daemon_without_a_run_socket_leaves_the_field_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alive.pid");
+        let contents = DaemonPidFile {
+            task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
+            ..pid_doc(std::process::id())
+        };
+        write_pid_file_atomic(&path, &contents).unwrap();
+        let outcome = compute_status(&path);
+        let (text, exit) = render_status(&outcome);
+        assert_eq!(exit, 0);
+        assert!(text.contains("task_manager_run_sock=\n"), "{text}");
+        let (json, _) = render_status_json(&outcome).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed["task_manager_run_sock"].is_null(), "{json}");
+    }
+
+    /// AD-AREQ10, the manager's ruling of 2026-11-25: a daemon whose
+    /// `run/task-manager/` directory was refused serves the transition path
+    /// alone and says why; `status` prints the reason after the run socket
+    /// (empty, and `null` in JSON, when there is none).
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn status_reports_why_a_daemon_serves_no_run_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alive.pid");
+        let reason = "refusing the task-manager socket directory /h/run/task-manager: its mode is 755, not 700";
+        let contents = DaemonPidFile {
+            task_manager_sock: Some(PathBuf::from("/h/task-manager.sock")),
+            task_manager_run_sock_problem: Some(reason.to_string()),
+            ..pid_doc(std::process::id())
+        };
+        write_pid_file_atomic(&path, &contents).unwrap();
+        let outcome = compute_status(&path);
+        let (text, exit) = render_status(&outcome);
+        assert_eq!(exit, 0);
+        assert!(
+            text.contains(&format!(
+                "task_manager_run_sock=\ntask_manager_run_sock_problem={reason}\n"
+            )),
+            "{text}"
+        );
+        let (json, _) = render_status_json(&outcome).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["task_manager_run_sock_problem"], reason, "{json}");
+
+        let fine = DaemonPidFile {
+            task_manager_sock: Some(PathBuf::from("/h/task-manager.sock")),
+            ..pid_doc(std::process::id())
+        };
+        write_pid_file_atomic(&path, &fine).unwrap();
+        let outcome = compute_status(&path);
+        let (text, _) = render_status(&outcome);
+        assert!(text.contains("task_manager_run_sock_problem=\n"), "{text}");
+        let (json, _) = render_status_json(&outcome).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed["task_manager_run_sock_problem"].is_null(), "{json}");
     }
 
     /// A PID file document for the fallback tests.
@@ -528,6 +689,23 @@ mod tests {
         assert_eq!(path, hub_pid);
         assert!(text.contains("not readable by this user"), "{text}");
         assert!(text.contains("sudo"), "{text}");
+        assert_eq!(exit, 1);
+    }
+
+    /// The appliance's `selection` object joins the JSON output when there is
+    /// one and is absent otherwise, so a workstation daemon's output keeps its
+    /// keys exactly.
+    #[test]
+    fn json_adds_the_selection_object_only_when_there_is_one() {
+        let outcome = StatusOutcome::NotRunning("no PID file".to_string());
+        let (plain, _) = render_status_json(&outcome).unwrap();
+        let plain: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        assert!(plain.get("selection").is_none(), "{plain}");
+        let selection = serde_json::json!({"tls_mode": "acme", "database": "sqlite"});
+        let (with, exit) = render_status_json_with(&outcome, Some(selection)).unwrap();
+        let with: serde_json::Value = serde_json::from_str(&with).unwrap();
+        assert_eq!(with["selection"]["tls_mode"], "acme");
+        assert_eq!(with["status"], "not-running");
         assert_eq!(exit, 1);
     }
 }

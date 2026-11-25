@@ -24,6 +24,14 @@ import {
 } from 'solid-js';
 import { buildDisabledCard } from '@agent-harbor/rest-client';
 import { ThemeList } from '~/components/common/ThemeList';
+import {
+  motionEnabled,
+  motionSetting,
+  motionSpeed,
+  setMotionSetting,
+  setMotionSpeed,
+} from '@agent-harbor/webui-shared/lib/motion';
+import { MOTION_SETTINGS, MOTION_SPEEDS } from '@agent-harbor/webui-shared/lib/motion-setting';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import {
   VoicePanel,
@@ -31,6 +39,7 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
 import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
+import { CapabilityPolicySettings } from '~/components/settings/CapabilityPolicySettings';
 import type {
   ExtrasListResponse,
   ExtraDefaultsResponse,
@@ -265,6 +274,9 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
               <ExtrasSettings />
               <ExtrasDefaultEditors />
             </div>
+          </Show>
+          <Show when={activeTab() === 'capability-policy'}>
+            <CapabilityPolicySettings />
           </Show>
           <Show when={activeTab() === 'telemetry'}>
             <TelemetryHealthSettings />
@@ -936,6 +948,50 @@ function GeneralSettings() {
             data-testid="settings-theme-list"
           />
         </section>
+        <SettingRow
+          label="Motion"
+          description="Animations and smooth scrolling. System follows the OS's reduced-motion setting."
+        >
+          <div class="segmented" role="radiogroup" aria-label="Motion">
+            <For each={MOTION_SETTINGS}>
+              {choice => (
+                <button
+                  type="button"
+                  class="segmented-item"
+                  role="radio"
+                  aria-checked={motionSetting() === choice.id}
+                  data-testid={`settings-motion-${choice.id}`}
+                  onClick={() => setMotionSetting(choice.id)}
+                >
+                  {choice.label}
+                </button>
+              )}
+            </For>
+          </div>
+        </SettingRow>
+        <SettingRow
+          label="Motion speed"
+          description="How long every animation takes. No effect while motion is off."
+        >
+          <div class="segmented" role="radiogroup" aria-label="Motion speed">
+            <For each={MOTION_SPEEDS}>
+              {speed => (
+                <button
+                  type="button"
+                  class="segmented-item"
+                  role="radio"
+                  aria-checked={motionSpeed() === speed.id}
+                  aria-disabled={!motionEnabled()}
+                  title={`${speed.label}: ×${speed.factor}`}
+                  data-testid={`settings-motion-speed-${speed.id}`}
+                  onClick={() => motionEnabled() && setMotionSpeed(speed.id)}
+                >
+                  {speed.label}
+                </button>
+              )}
+            </For>
+          </div>
+        </SettingRow>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
           <select>
             <option>VS Code</option>
@@ -1057,7 +1113,7 @@ function ActiveAgentsSettings() {
         <For each={agents}>
           {agent => (
             <div
-              class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4 transition-all duration-200`}
+              class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4 transition-all duration-base`}
             >
               <div>
                 <p class="text-sm font-medium text-heading">{agent.name}</p>

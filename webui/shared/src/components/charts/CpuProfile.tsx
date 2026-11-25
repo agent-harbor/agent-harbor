@@ -5,20 +5,21 @@
  * CpuProfile -- the fleet CPU profile as a line
  * (specs/Fleet-Balance/Fleet-Summary.md § Fleet CPU profile), drawn like the
  * strip's other two plots (the operator, 2026-11-24): the executors along x,
- * the most loaded in the centre and the less loaded towards both ends (a
- * hump), each one's CPU demand over the ideal as y; one uninterrupted line
+ * sorted by load, the most loaded at the left descending to the right, each
+ * one's CPU demand over the ideal as y; one uninterrupted line
  * through them, a faint area under it, and the ideal as a thin horizontal
- * reference line at two thirds of the height (the tok/s target's style). A
+ * reference line at two thirds of the height (the tok/s target's style), or
+ * against the caller's `top`, uncapped (the dialog). A
  * healthy fleet is a straight line on the ideal; one executor is a flat line
  * at its load. The part of the area above the ideal is shaded from the
- * warning to the error colour. Offline executors are the ends of the box,
- * where the line breaks and a dotted baseline marks them, in proportion to
+ * warning to the error colour. Offline executors are the right end of the
+ * box, where the line breaks and a dotted baseline marks them, in proportion to
  * their number. With more executors than pixels, a point is a pixel column's
  * mean, with an error dot when any machine in it is overloaded.
  *
  * With `executors === null` (the server does not report CPU) it draws the
  * reference line alone over the online share and, given the executor counts,
- * the offline ends: the designed unavailable state.
+ * the offline end: the designed unavailable state.
  *
  * Interactive (the dialog): hover or the left and right arrows show a point's
  * machines and numbers; a visually hidden table lists every executor.
@@ -42,19 +43,22 @@ import {
   profileLine,
   type ExecutorCpu,
   type ProfileLine,
-  type ProfileOrder,
 } from '../../lib/fleet-summary/cpu-profile.js';
 
 export interface CpuProfileProps {
   executors: readonly ExecutorCpu[] | null;
   /**
    * Without CPU samples (`executors === null`): the online and total
-   * executor counts from the executor summary, so the offline ends still show.
+   * executor counts from the executor summary, so the offline end still shows.
    */
   counts?: { online: number; total: number } | null;
   target?: number;
-  /** How the executors are laid along x; the hump by default. */
-  order?: ProfileOrder;
+  /**
+   * The scale's top load (1 = all cores busy); default 1.5 ideals, higher
+   * points capped. The dialog passes its highest machine's load rounded up
+   * (the Fleet CPU area's scale), so 111 % and 172 % never draw alike.
+   */
+  top?: number;
   /** The accessible name: what it shows and the fleet's numbers. */
   label: string;
   /** Size classes (height and width), or `absolute inset-0` to fill a slot. */
@@ -88,9 +92,8 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
   });
   const target = () => props.target ?? CPU_TARGET;
   const line = createMemo<ProfileLine>(() => {
-    if (props.executors)
-      return profileLine(props.executors, box().w, target(), props.order ?? 'hump');
-    // No samples: placeholder machines from the counts, for the offline ends alone.
+    if (props.executors) return profileLine(props.executors, box().w, target());
+    // No samples: placeholder machines from the counts, for the offline end alone.
     const c = props.counts;
     const placeholders = Array.from({ length: c && c.total > 0 ? c.total : 0 }, (_, i) => ({
       executor: `#${i}`,
@@ -101,12 +104,14 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
       steal: null,
       online: i < (c?.online ?? 0),
     }));
-    return { ...profileLine(placeholders, box().w, target(), 'hump'), points: [] };
+    return { ...profileLine(placeholders, box().w, target()), points: [] };
   });
   // 1.5 px of inset top and bottom so the stroke is not clipped.
   const inner = () => Math.max(1, box().h - 3);
+  // The top in ideal lengths (a point's `length` is its load over the ideal).
+  const topLength = () => (props.top !== undefined ? props.top / target() : MAX_LENGTH);
   const yOf = (v: number) =>
-    1.5 + inner() - (Math.min(Math.max(v, 0), MAX_LENGTH) / MAX_LENGTH) * inner();
+    1.5 + inner() - (Math.min(Math.max(v, 0), topLength()) / topLength()) * inner();
   const idealY = () => yOf(1);
   /** The line: flat from the online share's left edge to the first point, through every point, flat to its right edge. */
   const path = createMemo(() => {

@@ -74,7 +74,7 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
       <div class="h-3 w-full overflow-hidden rounded-full bg-surface-hover">
         <Show when={!isUnlimited()}>
           <div
-            class={`h-full rounded-full transition-all duration-300 ${colorClass()}`}
+            class={`h-full rounded-full transition-all duration-slow ${colorClass()}`}
             style={{ width: `${percentage()}%` }}
           />
         </Show>

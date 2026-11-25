@@ -1208,7 +1208,7 @@ pub fn hold_write_gated_call(
 ) -> Result<HeldProposal, ProposalError> {
     let rule: &WriteGatedToolRule = match evaluate_connector_tool(request.policy, request.tool) {
         ConnectorToolDecision::WriteGated(rule) => rule,
-        ConnectorToolDecision::ReadOnly => {
+        ConnectorToolDecision::ReadOnly(_) => {
             return Err(ProposalError::NotWriteGated {
                 tool: request.tool.to_string(),
                 reason: "it is read-only".to_string(),
@@ -1221,10 +1221,19 @@ pub fn hold_write_gated_call(
             });
         }
     };
-    let category = RequestCategory::parse(&rule.approval_category).ok_or_else(|| {
+    // The rule's bundle is the category it routes to: for every built-in
+    // rule, the one it named before capabilities replaced
+    // `approval_category`.
+    let approval_category = rule.approval_category().ok_or_else(|| {
         ProposalError::InvalidArguments(format!(
-            "rule for '{}' has the unknown approval category '{}'",
-            rule.tool, rule.approval_category
+            "rule for '{}' names the unregistered capability '{}'",
+            rule.tool, rule.capability
+        ))
+    })?;
+    let category = RequestCategory::parse(approval_category).ok_or_else(|| {
+        ProposalError::InvalidArguments(format!(
+            "rule for '{}' has the unknown approval category '{approval_category}'",
+            rule.tool
         ))
     })?;
 
@@ -1282,7 +1291,7 @@ pub fn hold_write_gated_call(
         extension: request.extension.to_string(),
         department: request.policy.department.clone(),
         tool: rule.tool.clone(),
-        approval_category: rule.approval_category.clone(),
+        approval_category: approval_category.to_string(),
         arguments,
         amount_field: rule.amount_field.clone(),
         amount_usd,

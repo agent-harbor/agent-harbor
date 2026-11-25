@@ -6,18 +6,22 @@
  * SSR-AREQ8): a research session that produced a feature catalog, over the
  * changes stand-in, at the narrow right column (320 px) and the maximized
  * sidebar (1400 px), in dark and light — the card list, the Feature Catalog
- * renderer's three views, a changed feature's detail, staged priorities, the
- * Diff and Source views, the Milestones renderer and the plain view.
+ * renderer's three views, a changed feature's detail, priorities written as
+ * UI actions with their states (saved, a conflict with the agent's write, an
+ * unreachable executor; specs/UI-Actions-On-Session-Files.md), staged
+ * comments, the Diff and Source views, the Milestones renderer and the plain
+ * view.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { expect, userEvent, within } from 'storybook/test';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
 import type { JSX } from 'solid-js';
 
 import { ChangesSidebar, type ChangesSidebarProps } from '../ChangesSidebar';
 import {
   createFeatureCatalogSessionFixture,
   createMockChangesApi,
+  type MockChangesOptions,
 } from '../../../stand-ins/changes';
 import { CATALOG_DIR, MILESTONES_PATH, OVERVIEW_PATH } from '../../../stand-ins/whiteboard-session';
 
@@ -37,9 +41,11 @@ const MAXIMIZED = 1400;
 function sidebar(
   width: number,
   opts: Pick<ChangesSidebarProps, 'initialSpecDocument' | 'initialFilter'> = {},
+  actions: MockChangesOptions['actions'] = { latencyMs: 600 },
 ): JSX.Element {
   const api = createMockChangesApi({
     fixture: createFeatureCatalogSessionFixture({ sessionId: 'wb-research' }),
+    actions,
   });
   return (
     <div class="flex h-screen bg-surface-page">
@@ -107,19 +113,86 @@ export const CatalogMilestones: Story = {
   render: () => sidebar(MAXIMIZED, catalog({ view: 'milestones' })),
 };
 
-/** Two priorities staged (one by the keyboard, one from the picker): the send bar. */
-export const CatalogStagedPriorities: Story = {
+async function raise(canvasElement: HTMLElement, id: string, state: string): Promise<void> {
+  const canvas = within(canvasElement);
+  const badge = await canvas.findByTestId(`feature-priority-${id}`);
+  badge.focus();
+  await userEvent.keyboard('{ArrowUp}');
+  await waitFor(
+    async () =>
+      expect((await canvas.findByTestId(`feature-edit-${id}-priority`)).dataset['state']).toBe(
+        state,
+      ),
+    { timeout: 4000 },
+  );
+}
+
+/** A priority raised from the keyboard is written at once: "was P7 · saved" on its row. */
+export const CatalogPriorityWritten: Story = {
   render: () => sidebar(640, catalog()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) =>
+    raise(canvasElement, 'offline-mode', 'saved'),
+};
+export const CatalogPriorityWrittenLight: Story = {
+  ...LIGHT,
+  render: () => sidebar(640, catalog()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) =>
+    raise(canvasElement, 'offline-mode', 'saved'),
+};
+
+/**
+ * The agent set Export Formats to P4 after the catalog was read: the edit
+ * P7 → P5 is refused, the row shows the file's P4, Re-apply P5 and Keep P4.
+ */
+export const CatalogPriorityConflictNarrow: Story = {
+  render: () =>
+    sidebar(NARROW, catalog(), {
+      latencyMs: 600,
+      agentEdits: { 'export-formats': { priority: 'P4' } },
+    }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) =>
+    raise(canvasElement, 'export-formats', 'conflict'),
+};
+export const CatalogPriorityConflictLight: Story = {
+  ...LIGHT,
+  render: () =>
+    sidebar(640, catalog(), {
+      latencyMs: 600,
+      agentEdits: { 'export-formats': { priority: 'P4' } },
+    }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) =>
+    raise(canvasElement, 'export-formats', 'conflict'),
+};
+
+/** The session's executor is unreachable: nothing written, the row says so, Retry and Dismiss. */
+export const CatalogPriorityUnreachable: Story = {
+  render: () => sidebar(640, catalog(), { latencyMs: 600, unreachable: true }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) =>
+    raise(canvasElement, 'offline-mode', 'not_saved'),
+};
+
+/** The detail's status menu, the feature approved and saved (maximized). */
+export const CatalogStatusWrittenMaximized: Story = {
+  render: () => sidebar(MAXIMIZED, catalog({ selected: 'offline-mode' })),
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
     const canvas = within(canvasElement);
-    const badge = await canvas.findByTestId('feature-priority-offline-mode');
-    badge.focus();
-    await userEvent.keyboard('{ArrowUp}');
-    const plugin = await canvas.findByTestId('feature-priority-plugin-api');
-    await userEvent.click(plugin);
-    await userEvent.click(await canvas.findByTestId('feature-priority-option-P3'));
-    await expect(await canvas.findByTestId('feature-catalog-staged')).toBeVisible();
+    await userEvent.selectOptions(
+      await canvas.findByTestId('feature-status-offline-mode'),
+      'approved',
+    );
+    await waitFor(
+      async () =>
+        expect(
+          (await canvas.findAllByTestId('feature-edit-offline-mode-status'))[0]!.dataset['state'],
+        ).toBe('saved'),
+      { timeout: 4000 },
+    );
   },
+};
+
+/** Without the action service (an older client): priorities are read-only. */
+export const CatalogReadOnlyPriorities: Story = {
+  render: () => sidebar(NARROW, catalog(), false),
 };
 
 /** The catalog's Diff view: the session's change as lines, the same panel as every tab. */
@@ -179,9 +252,9 @@ export const CatalogCommentFromRowNarrowLight: Story = {
 };
 
 /**
- * Comments staged with a priority, maximized: one on a row, one on an
- * acceptance criterion of the open feature (its list under the header), and
- * the bar sending all of it as one turn.
+ * Comments staged, maximized: one on a row, one on an acceptance criterion
+ * of the open feature (its list under the header), and the bar sending them
+ * as one turn. The priority raised meanwhile is written, not in the bar.
  */
 async function stageReview(canvasElement: HTMLElement): Promise<void> {
   const canvas = within(canvasElement);

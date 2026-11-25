@@ -525,11 +525,12 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         class="min-h-0 flex-1"
         layout={vm.layout()}
         testId="home-page"
-        taskListAlwaysVisible
-        filesAlwaysVisible
         resizable
         expanded={vm.fullWidth()}
         onExpandedChange={vm.setFullWidth}
+        onSidebarHide={vm.hideSidebar}
+        onSidebarsFit={vm.sidebarsFit}
+        sidebarLabels={{ right: 'Changes' }}
         taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={
           <section
@@ -541,13 +542,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               {note => (
                 <PageNotice tone="info" role="note" text={note()} testId="home-deployment-note" />
               )}
-            </Show>
-            <Show when={vm.mocked().length > 0}>
-              <PageNotice
-                tone="warning"
-                text={`Fixture data (the server has no route yet): ${vm.mocked().join(', ')}`}
-                testId="home-mock-badge"
-              />
             </Show>
             <Show when={vm.error()}>
               {error => <PageNotice tone="error" role="alert" text={error()} />}

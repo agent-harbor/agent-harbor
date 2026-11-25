@@ -302,6 +302,22 @@ fn grok_timed_out_after_plain_output(stdout: &str, stderr: &str) -> bool {
 /// though the composer was mounted and correct. Gemini and Qwen only escaped
 /// that because their live tests happen to request `capture_terminal_output`,
 /// which allocates a recording for an unrelated reason.
+/// ZCode's isolated data root, relative to the per-test workspace.
+const ZCODE_HOME_DIR: &str = ".zcode-home";
+/// The model ZCode's proxy-routed provider selects (any id the proxy accepts).
+const ZCODE_NATIVE_SMOKE_MODEL: &str = "glm-5.3";
+
+/// The variables that put ZCode's data root at `home`, as the production
+/// adapter sets them (`ZCODE_DATA_BASE_DIR`, else `HOME`, else
+/// `USERPROFILE`).
+fn zcode_isolated_environment(home: &Path) -> [(&'static str, &std::ffi::OsStr); 3] {
+    [
+        ("HOME", home.as_os_str()),
+        ("USERPROFILE", home.as_os_str()),
+        ("ZCODE_DATA_BASE_DIR", home.as_os_str()),
+    ]
+}
+
 fn uses_recorder_screen_gate(agent_type: AgentType) -> bool {
     matches!(
         agent_type,
@@ -312,6 +328,7 @@ fn uses_recorder_screen_gate(agent_type: AgentType) -> bool {
             | AgentType::Copilot
             | AgentType::AntiGravity
             | AgentType::Goose
+            | AgentType::Zcode
     )
 }
 use crate::test_harness::{TestEvent, TestHarness, TestState};
@@ -2576,6 +2593,7 @@ impl NativeTuiHarness {
                     | AgentType::Gemini
                     | AgentType::Qwen
                     | AgentType::AntiGravity
+                    | AgentType::Zcode
                     // OpenCode drives a piped-stdio `opencode run` child instead of
                     // a PTY, so it leaves no recorder `.ahr` and no terminal
                     // capture. Without the request trace a stalled turn is
@@ -3307,6 +3325,31 @@ impl NativeTuiHarness {
                      agy has no endpoint-override environment or flag"
                 );
             }
+            AgentType::Zcode => {
+                // ZCode's TUI in an isolated data root whose provider_config.json
+                // routes it to the scenario proxy (Anthropic Messages). The TUI
+                // takes no initial prompt; the harness types it.
+                let home = self.prepare_zcode_home(proxy_port)?;
+                for (key, value) in zcode_isolated_environment(&home) {
+                    cmd.env(key, value);
+                }
+                cmd.arg("--cwd");
+                cmd.arg(&self.working_dir);
+                cmd.arg("--mode");
+                cmd.arg("yolo");
+            }
+            AgentType::MinimaxCode => {
+                // MiniMax Code native TUI in the per-test HOME: the data dir's
+                // config.yaml (written by the production adapter's
+                // `config_yaml`) routes an anthropic-messages custom provider
+                // to the mock proxy and bypasses approvals, as Grok's
+                // `--always-approve` does.
+                let data_dir = self.prepare_minimax_code_home()?;
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("MINIMAX_DATA_DIR", &data_dir);
+                cmd.env("AH_AGENT_WORKING_DIR", &self.working_dir);
+            }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
                 anyhow::bail!("MockAgent does not support native TUI mode");
@@ -3816,6 +3859,38 @@ impl NativeTuiHarness {
                     esc(backend),
                 ))
             }
+            AgentType::Zcode => {
+                // As the direct launch above: an isolated data root routed to
+                // the proxy, `--mode yolo`, the prompt typed by the harness.
+                let home = self.prepare_zcode_home(proxy_port)?;
+                let env_prefix = zcode_isolated_environment(&home)
+                    .into_iter()
+                    .map(|(key, value)| {
+                        format!("{key}={}", shell_escape::escape(value.to_string_lossy()))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Ok(format!(
+                    "{env_prefix} {} --cwd {} --mode yolo",
+                    self.agent_type.binary_name(),
+                    shell_escape::escape(self.working_dir.to_string_lossy()),
+                ))
+            }
+            AgentType::MinimaxCode => {
+                let data_dir = self.prepare_minimax_code_home()?;
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                let env_prefix = [
+                    ("HOME", home_str.clone()),
+                    ("USERPROFILE", home_str.clone()),
+                    ("MINIMAX_DATA_DIR", data_dir.to_string_lossy().into_owned()),
+                    ("AH_AGENT_WORKING_DIR", home_str.clone()),
+                ]
+                .into_iter()
+                .map(|(key, value)| format!("{key}={}", shell_escape::escape(value.into())))
+                .collect::<Vec<_>>()
+                .join(" ");
+                Ok(format!("{} {}", env_prefix, self.agent_type.binary_name()))
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support native TUI mode")
             }
@@ -3883,6 +3958,30 @@ impl NativeTuiHarness {
     /// the validated settings file, and empty environment overrides plus the
     /// local `.env` boundary prevent ambient state from selecting another
     /// provider.
+    /// Prepare ZCode's isolated data root under the workspace: the
+    /// `provider_config.json` that routes it to the scenario proxy (one
+    /// Anthropic Messages provider, the adapter's own shape) and the runtime
+    /// config with the English locale the recognizers read. Returns the root.
+    fn prepare_zcode_home(&self, proxy_port: u16) -> Result<PathBuf> {
+        use ah_agents::zcode::{PROVIDER_CONFIG, RUNTIME_CONFIG, ZcodeAgent};
+        let home = self.working_dir.join(ZCODE_HOME_DIR);
+        let provider = ZcodeAgent::provider_config_json(
+            &format!("http://localhost:{proxy_port}"),
+            "test-session",
+            ZCODE_NATIVE_SMOKE_MODEL,
+        );
+        let runtime = ZcodeAgent::runtime_config_json(None, &[], None)
+            .map_err(|e| anyhow::anyhow!("ZCode runtime config: {e}"))?;
+        for (relative, value) in [(PROVIDER_CONFIG, provider), (RUNTIME_CONFIG, runtime)] {
+            let path = home.join(relative);
+            std::fs::create_dir_all(path.parent().context("ZCode config has a parent")?)
+                .with_context(|| format!("create {}", path.display()))?;
+            std::fs::write(&path, value.to_string())
+                .with_context(|| format!("write {}", path.display()))?;
+        }
+        Ok(home)
+    }
+
     fn native_qwen_launch(&self) -> Result<NativeAgentLaunch> {
         let native_program = self
             .agent_type
@@ -4708,6 +4807,28 @@ impl NativeTuiHarness {
         Ok(())
     }
 
+    /// Write the MiniMax Code data dir (`<home>/.minimax`) a native launch
+    /// uses: the production adapter's `config.yaml`, routing to the mock proxy
+    /// with approvals bypassed. Returns the data dir.
+    fn prepare_minimax_code_home(&self) -> Result<PathBuf> {
+        use ah_agents::minimax_code::{CONFIG_FILE, MinimaxCodeAgent};
+        let base_url = format!("http://localhost:{}", self.effective_proxy_port());
+        let model = ah_domain_types::model_defaults::provider_model("minimax");
+        let yaml = MinimaxCodeAgent::config_yaml(
+            None,
+            Some((&base_url, "agent-harbor-placeholder", &model)),
+            true,
+        )
+        .map_err(|e| anyhow::anyhow!("MiniMax Code config.yaml: {e}"))?;
+        let config_path = self.working_dir.join(CONFIG_FILE);
+        if let Some(parent) = config_path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        fs::write(&config_path, serde_yaml::to_string(&yaml)?)
+            .with_context(|| format!("write {}", config_path.display()))?;
+        Ok(self.working_dir.join(".minimax"))
+    }
+
     fn prepare_grok_home(&self) -> Result<PathBuf> {
         let grok_home = self.working_dir.join(".grok");
         fs::create_dir_all(&grok_home)
@@ -4968,6 +5089,13 @@ impl NativeTuiHarness {
                 dirs
             }
             AgentType::Grok => {
+                let mut dirs = Vec::new();
+                collect_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
+            // MiniMax Code nests each session four levels below the sessions
+            // root (date, then the session directory).
+            AgentType::MinimaxCode => {
                 let mut dirs = Vec::new();
                 collect_session_search_dirs(session_dir, &mut dirs);
                 dirs
@@ -5621,6 +5749,9 @@ impl NativeTuiHarness {
             AgentType::AntiGravity => {
                 ah_agents::agy_session::source::is_transcript_file_name(&file_name)
             }
+            // ZCode keeps every session of its home in one SQLite store.
+            AgentType::Zcode => file_name == "db.sqlite",
+            AgentType::MinimaxCode => file_name == "messages.jsonl",
             AgentType::MockAgent => false,
         }
     }
@@ -5750,6 +5881,11 @@ impl NativeTuiHarness {
             AgentType::AntiGravity => {
                 self.working_dir.join(".ah-home/agents/agy/.gemini/antigravity-cli/brain")
             }
+            // `<data root>/.zcode/cli/db/db.sqlite`.
+            AgentType::Zcode => self.working_dir.join(ZCODE_HOME_DIR).join(".zcode/cli/db"),
+            // MiniMax Code: <data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<time>-session_<b64>/
+            // (`ah_agents::session_watchers::minimax_code`).
+            AgentType::MinimaxCode => self.working_dir.join(".minimax/v2/sessions"),
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");
             }
@@ -6727,6 +6863,14 @@ impl NativeTuiHarness {
     /// FOREGROUND (`◐ starting 7 extensions: …`) and used a different composer
     /// glyph. Only the pinned build is described here; a future rewording
     /// fails this gate loudly instead of silently typing into nothing.
+    /// ZCode 0.18.0's prompt box is mounted and empty: the framed box titled
+    /// with the permission mode (`╭─ Yolo ─…`) holds the `Type a prompt`
+    /// placeholder (measured; specs/3rd-Party-Agents/Zai-ZCode.md § Measured
+    /// behaviour).
+    fn zcode_composer_ready_on_screen(screen: &str) -> bool {
+        screen.contains("\u{256d}\u{2500} Yolo") && screen.contains("Type a prompt")
+    }
+
     fn goose_composer_ready_on_screen(screen: &str) -> bool {
         let banner_ready = screen.contains("( O)>")
             && screen.contains("new session")
@@ -6759,6 +6903,7 @@ impl NativeTuiHarness {
                 .as_deref()
                 .is_some_and(|version| Self::copilot_composer_ready_in_output(output, version)),
             AgentType::Goose => Self::goose_composer_ready_on_screen(output),
+            AgentType::Zcode => Self::zcode_composer_ready_on_screen(output),
             _ => false,
         };
         self.current_terminal_screen_text().as_deref().map(ready).unwrap_or(false)
@@ -6876,6 +7021,7 @@ impl NativeTuiHarness {
                     | AgentType::Copilot
                     | AgentType::AntiGravity
                     | AgentType::Goose
+                    | AgentType::Zcode
             ),
             "rendered prompt gate is unsupported for {:?}",
             self.agent_type
@@ -6886,6 +7032,7 @@ impl NativeTuiHarness {
             AgentType::Copilot => "Copilot",
             AgentType::AntiGravity => "AntiGravity",
             AgentType::Goose => "Goose",
+            AgentType::Zcode => "ZCode",
             _ => unreachable!("validated screen-gated prompt agent"),
         };
         self.write_screen_gated_prompt_text(input)?;
@@ -6940,6 +7087,7 @@ impl NativeTuiHarness {
             // AntiGravity is screen-gated too, but through its own dedicated
             // wait (`wait_for_antigravity_composer`) rather than this one.
             AgentType::AntiGravity => "AntiGravity",
+            AgentType::Zcode => "ZCode",
             _ => unreachable!("validated composer-gated agent"),
         };
         let wait_budget = deadline.saturating_duration_since(Instant::now());
@@ -8104,7 +8252,7 @@ impl TestHarness for NativeTuiHarness {
             self.send_ink_prompt(prompt).await?;
         } else if matches!(
             self.agent_type,
-            AgentType::Codex | AgentType::ClaudeCode | AgentType::Copilot
+            AgentType::Codex | AgentType::ClaudeCode | AgentType::Copilot | AgentType::Zcode
         ) {
             self.wait_for_native_composer().await?;
             self.send_screen_gated_prompt(prompt).await?;

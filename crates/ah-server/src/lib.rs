@@ -10,22 +10,29 @@
 //! `ah-vault-sync-client`'s `run_interval` on the daemon's lifecycle.
 
 pub mod adaptive_stream;
+pub mod badge_delivery;
 pub mod client;
 pub mod current_build;
+pub mod daemon_placement;
 pub mod daemon_spawn_route;
 pub mod dashboards;
 pub mod desktop_input;
 pub mod direct_upstream;
+#[cfg(unix)]
+pub mod exec_handover;
 pub mod fleet_sessions;
 pub mod fleet_tasks;
+pub mod launchd_start;
 pub mod lifecycle;
 pub mod lifecycle_sync;
 pub mod paths;
 pub mod pidfile;
 pub mod port;
 pub mod primary_state_guard;
+pub mod private_request;
 pub mod queue_forwarder;
 pub mod recorder;
+mod recording_tail;
 pub mod rpc;
 pub mod server_pool;
 pub mod session_adoption;

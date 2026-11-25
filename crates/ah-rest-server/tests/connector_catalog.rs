@@ -109,7 +109,8 @@ async fn test_list_extensions_by_saas_connector_category_serves_the_builtin_conn
                 entry.name
             );
             assert_eq!(
-                wire.read_only_tools, policy.read_only_tools,
+                wire.read_only_tools,
+                policy.read_only_tool_names().collect::<Vec<_>>(),
                 "{}",
                 entry.name
             );
@@ -131,7 +132,7 @@ async fn test_list_extensions_by_saas_connector_category_serves_the_builtin_conn
             let expected: Vec<(&str, &str)> = policy
                 .write_gated_tools
                 .iter()
-                .map(|t| (t.tool.as_str(), t.approval_category.as_str()))
+                .map(|t| (t.tool.as_str(), t.approval_category().expect("registered")))
                 .collect();
             assert_eq!(gated, expected, "{}", entry.name);
             assert_eq!(entry.version, manifest.version);

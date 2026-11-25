@@ -30,6 +30,7 @@ pub mod attach_screen;
 pub mod auto_answer;
 pub mod auto_answer_timing;
 pub mod autocomplete;
+pub mod badges_config;
 pub mod branch;
 pub mod branch_context;
 pub mod breakage_reports_cmd;
@@ -47,11 +48,13 @@ pub mod browser_session;
 pub(crate) mod browser_site_pack;
 pub mod bundle;
 pub mod bundled_oq;
+pub mod capabilities_cmd;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_staleness;
 pub(crate) mod chat_history_status;
 pub(crate) mod chat_history_sync;
+pub mod cloud;
 pub mod cloud_coding;
 pub mod code;
 pub mod common_agent_flags;
@@ -68,6 +71,7 @@ pub mod data_access_cmd;
 pub mod design_cmd;
 pub mod detach;
 pub(crate) mod display_session;
+pub mod drive_join_confirm;
 pub mod editor;
 pub mod editor_mux;
 pub mod email_threads_cmd;
@@ -86,6 +90,8 @@ pub mod grants;
 pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
+pub mod hook_fast_path;
+pub mod host_section_config;
 pub mod implement;
 pub mod inbox_cmd;
 pub mod layered_setting;
@@ -101,6 +107,7 @@ pub mod login;
 pub mod login_acquisition;
 pub mod logout;
 pub mod manager;
+pub mod manager_seed_assembly;
 pub mod manager_session_agent;
 pub mod memory_guard;
 pub mod messages;
@@ -641,6 +648,16 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: inbox_cmd::InboxCommands,
     },
+    /// Claude Code for web cloud sessions: list, status, log and send
+    ///
+    /// Reads and drives the sessions of a claude.ai account through the
+    /// cloud-session API, and records each session read in the session
+    /// registry. `specs/3rd-Party-Agents/Claude-Code-Web.md` § Commands is the
+    /// reference, including the exit codes.
+    Cloud {
+        #[command(subcommand)]
+        subcommand: cloud::commands::CloudCommands,
+    },
     /// Inspect and act on write-gated SaaS tool calls held for approval
     ///
     /// A department connector's write tools (refunds, journal entries, posts,
@@ -675,6 +692,12 @@ pub enum Commands {
     /// consented to them; `ah grants revoke` closes the site's relay sockets,
     /// terminates its in-flight tool calls, and stops it reconnecting.
     Grants(grants::GrantsArgs),
+    /// The capability registry, the capability policy and who settled each
+    /// approval request (`specs/Interactive-Login-Requests.md` APR-AREQ7 to
+    /// APR-AREQ11). Read only: `ah capabilities list`, `ah capabilities policy
+    /// show` and `ah capabilities requests`; a policy is changed in the WebUI
+    /// (Settings → Capability policy), which asks for the person credential.
+    Capabilities(capabilities_cmd::CapabilitiesArgs),
     /// Your public profile: `ah profile badge` configures your public
     /// telemetry badge, prints its README embed snippet and exports a static
     /// copy (`specs/Public-Telemetry-Badges.md`, `specs/CLI/profile.md`).
@@ -715,6 +738,9 @@ pub enum Commands {
     /// Launch ZCode (Z.ai) agent
     #[command(name = "zcode")]
     ZcodeAgent(agent_launchers::ZcodeArgs),
+    /// Launch MiniMax Code agent
+    #[command(name = "minimax-code", alias = "mcode")]
+    MinimaxCodeAgent(agent_launchers::MinimaxCodeArgs),
     /// Launch Sourcegraph Amp agent
     #[command(name = "amp")]
     AmpAgent(agent_launchers::AmpArgs),
@@ -1131,12 +1157,14 @@ impl Cli {
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
             Some(Commands::Inbox { .. }) => {}
+            Some(Commands::Cloud { .. }) => {}
             Some(Commands::Proposals { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::ForeignHelper(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
             Some(Commands::Grants(_)) => {}
+            Some(Commands::Capabilities(_)) => {}
             Some(Commands::Profile(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
@@ -1151,6 +1179,7 @@ impl Cli {
             Some(Commands::GrokAgent(_)) => {}
             Some(Commands::MuseAgent(_)) => {}
             Some(Commands::ZcodeAgent(_)) => {}
+            Some(Commands::MinimaxCodeAgent(_)) => {}
             Some(Commands::AmpAgent(_)) => {}
             Some(Commands::Cursor(_)) => {}
             Some(Commands::CursorAgent(_)) => {}

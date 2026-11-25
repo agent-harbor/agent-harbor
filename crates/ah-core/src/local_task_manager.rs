@@ -73,6 +73,9 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
         TaskManagerMessage::SessionControlAckRequest(_) => "SessionControlAckRequest",
         TaskManagerMessage::SessionControlAck(_) => "SessionControlAck",
+        TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
+        TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
+        TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
     }
 }
 
@@ -1911,7 +1914,7 @@ impl GenericLocalTaskManager {
     /// Build the curated environment vector to pass to a multiplexer pane
     /// (or to a `PreparedSession`). Mirrors the env-collection code that
     /// used to live inline in `launch_task` so both code paths share it.
-    fn build_pane_env_vars() -> Vec<(String, String)> {
+    fn build_pane_env_vars() -> Result<Vec<(String, String)>, String> {
         let mut env_vars: Vec<(String, String)> = Vec::new();
         let mut env_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut push_env = |key: &str, value: String| {
@@ -1974,10 +1977,11 @@ impl GenericLocalTaskManager {
             push_env("COLORTERM", colorterm);
         }
 
-        if let Some(real_home) = crate::user_home::resolve_real_user_home() {
-            push_env("HOME", real_home.to_string_lossy().to_string());
-        } else if let Ok(env_home) = std::env::var("HOME") {
-            push_env("HOME", env_home);
+        if let Some(home) = pane_home_with(
+            |name| std::env::var_os(name),
+            crate::user_home::resolve_real_user_home,
+        )? {
+            push_env("HOME", home);
         }
 
         for key in [
@@ -2035,7 +2039,7 @@ impl GenericLocalTaskManager {
             push_env("AH_DAEMON_DB_PATH", path.to_string_lossy().into_owned());
         }
 
-        env_vars
+        Ok(env_vars)
     }
 
     /// Allocate broadcast + watch channels for a session id and ensure the
@@ -3061,7 +3065,10 @@ impl GenericLocalTaskManager {
                 }
                 Ok(
                     TaskManagerMessage::SessionControlAckRequest(_)
-                    | TaskManagerMessage::SessionControlAck(_),
+                    | TaskManagerMessage::SessionControlAck(_)
+                    | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
+                    | TaskManagerMessage::NativeWatchVerdict(_)
+                    | TaskManagerMessage::NativeFilesChanged(_),
                 ) => {
                     // Acknowledgements of session-socket commands travel
                     // between a recorder and its followers only.
@@ -3424,6 +3431,12 @@ impl TaskManager for GenericLocalTaskManager {
             ));
         }
 
+        // The window's environment is fixed before anything is set up, so a
+        // refusal (see `pane_home_with`) leaves no channels or workspace to
+        // roll back, and it is read while this process is still in its own
+        // cwd (see `build_pane_env_vars` on `AH_DAEMON_DB_PATH`).
+        let env = Self::build_pane_env_vars()?;
+
         let model = params
             .models()
             .first()
@@ -3529,8 +3542,6 @@ impl TaskManager for GenericLocalTaskManager {
                 }
             };
         }
-
-        let env = Self::build_pane_env_vars();
 
         let workspace_path = workspace_prepare_output.as_ref().map(|w| w.exec_path.clone());
 
@@ -4424,6 +4435,45 @@ impl Drop for GenericLocalTaskManager {
     }
 }
 
+/// The `HOME` a task window is given, from an injected environment lookup
+/// and real-home resolver (`Ok(None)` leaves `HOME` out of the window's
+/// environment).
+///
+/// Outside the test harness it is the real user's home (`real_home`: the
+/// passwd entry, or `_AH_TEST_HOME`), so an agent CLI launched from a
+/// sandboxed dashboard still finds the user's credentials, with `$HOME` as
+/// the fallback.
+///
+/// Under the test harness
+/// ([`ah_domain_types::test_harness::under_test_run_with`], the predicate a
+/// daemon's primary-state guard asks) it is this process's own `HOME`. The
+/// window runs `ah agent start`, which drops `AH_HOME` and `AH_DAEMON_*`, so a
+/// daemon started from it resolves its state from the window's `HOME`; with
+/// the real one it ran in the developer's state root with the developer's
+/// configuration (`specs/Auto-Daemonization.md` § "Test-run binding"). With no
+/// `HOME` the window is refused rather than opened without one: it would
+/// inherit the multiplexer server's `HOME`, which may be the real user's.
+fn pane_home_with(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    real_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<String>, String> {
+    if ah_domain_types::test_harness::under_test_run_with(&env) {
+        return env("HOME")
+            .filter(|home| !home.to_string_lossy().trim().is_empty())
+            .map(|home| Some(home.to_string_lossy().into_owned()))
+            .ok_or_else(|| {
+                "refusing to open a task window under the test harness: HOME is unset or \
+                 empty, and the window must not fall back to the real user's home \
+                 (specs/Auto-Daemonization.md § Test-run binding)"
+                    .to_string()
+            });
+    }
+    if let Some(real_home) = real_home() {
+        return Ok(Some(real_home.to_string_lossy().into_owned()));
+    }
+    Ok(env("HOME").map(|home| home.to_string_lossy().into_owned()))
+}
+
 /// Type alias retained for callers that imported `LocalTaskManager` before
 /// the headless transition.
 pub type LocalTaskManager = GenericLocalTaskManager;
@@ -4547,7 +4597,8 @@ mod tests {
             .expect("resolve daemon ledger from server cwd")
             .to_string_lossy()
             .into_owned();
-        let env = super::GenericLocalTaskManager::build_pane_env_vars();
+        let env = super::GenericLocalTaskManager::build_pane_env_vars()
+            .expect("build the prepared child environment");
         let actual = env
             .iter()
             .find_map(|(key, value)| (key == "AH_DAEMON_DB_PATH").then_some(value))
@@ -4558,6 +4609,91 @@ mod tests {
             actual,
             &expected,
             "child must not rediscover the ledger after entering a clone; log={}",
+            log.path.display()
+        );
+    }
+
+    /// A task window opened under the test harness gets the task manager's
+    /// own `HOME`, never the real user's: the window runs `ah agent start`,
+    /// which drops `AH_HOME`, so with the real `HOME` the daemon it starts
+    /// lands in the developer's state root and reads their configuration
+    /// (issue of 2026-11-20, resolved). Outside the harness the real home
+    /// still comes first, so agents launched from a sandboxed dashboard find
+    /// the user's credentials.
+    ///
+    /// The environment and the real-home resolver are injected closures, not
+    /// mocks: they are the inputs `pane_home_with` reads, and injecting them
+    /// avoids mutating this process's environment (shared by every test the
+    /// binary runs in parallel) and the passwd lookup, whose answer is the
+    /// developer's real home.
+    #[test]
+    fn task_window_home_is_the_harness_home_under_test_and_the_real_home_otherwise() {
+        use std::collections::HashMap;
+        use std::ffi::OsString;
+        let mut log = TestLog::new(
+            "task_window_home_is_the_harness_home_under_test_and_the_real_home_otherwise",
+        );
+        let env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, OsString> =
+                pairs.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        let real_home = || Some(PathBuf::from("/real/home"));
+
+        for marker in [
+            ("NEXTEST", "1"),
+            ("AH_TEST_HARNESS", "1"),
+            ("AH_TEST_SUITE_RUN_ID", "run-1"),
+        ] {
+            let home = super::pane_home_with(env(&[marker, ("HOME", "/scratch/home")]), real_home);
+            writeln!(log.file, "marker={marker:?} home={home:?}").expect("write log");
+            assert_eq!(
+                home,
+                Ok(Some("/scratch/home".to_string())),
+                "under {marker:?} the window must get the harness HOME; log={}",
+                log.path.display()
+            );
+        }
+
+        // Under the harness with no usable HOME the window is refused rather
+        // than handed the real home.
+        for home_value in [None, Some("")] {
+            let mut pairs = vec![("NEXTEST", "1")];
+            if let Some(value) = home_value {
+                pairs.push(("HOME", value));
+            }
+            let home = super::pane_home_with(env(&pairs), real_home);
+            writeln!(log.file, "harness HOME={home_value:?} result={home:?}").expect("write log");
+            let error = home.expect_err("no harness HOME must refuse the window");
+            assert!(
+                error.contains("HOME") && !error.contains("/real/home"),
+                "{error}; log={}",
+                log.path.display()
+            );
+        }
+
+        // Outside the harness: the real home first, `$HOME` as the fallback.
+        // An empty run id or a `0` marker is not the harness.
+        for pairs in [
+            vec![("HOME", "/scratch/home")],
+            vec![("HOME", "/scratch/home"), ("AH_TEST_SUITE_RUN_ID", "")],
+            vec![("HOME", "/scratch/home"), ("AH_TEST_HARNESS", "0")],
+        ] {
+            let home = super::pane_home_with(env(&pairs), real_home);
+            writeln!(log.file, "env={pairs:?} home={home:?}").expect("write log");
+            assert_eq!(
+                home,
+                Ok(Some("/real/home".to_string())),
+                "log={}",
+                log.path.display()
+            );
+        }
+        let home = super::pane_home_with(env(&[("HOME", "/scratch/home")]), || None);
+        writeln!(log.file, "no real home: home={home:?}").expect("write log");
+        assert_eq!(
+            home,
+            Ok(Some("/scratch/home".to_string())),
+            "log={}",
             log.path.display()
         );
     }

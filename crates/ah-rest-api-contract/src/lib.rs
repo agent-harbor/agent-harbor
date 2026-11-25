@@ -14,7 +14,9 @@ pub mod approvals;
 pub mod areq_ledger;
 pub mod bindings;
 pub mod budget_approval;
+pub mod capability_policy;
 pub mod channels;
+pub mod composer_autocomplete;
 pub mod compute_orders;
 pub mod connector_catalog;
 pub mod context_breakdown;
@@ -57,6 +59,7 @@ pub mod validation;
 pub mod workflow;
 pub mod workflow_graph;
 pub mod workflow_run;
+pub mod workspace_index;
 
 pub use account_limits::*;
 pub use account_picker::*;
@@ -71,6 +74,7 @@ pub use budget_approval::{
     BudgetDeltaError, BudgetRaisedAncestor, BudgetResumedSession, BudgetTopUpFlagError,
     BudgetTopUpMode, BudgetTopUpUnit, SpendApprovalErrorBody, SpendNextApprover, SpendTopUpGap,
 };
+pub use capability_policy::*;
 pub use channels::*;
 pub use compute_orders::*;
 pub use connector_catalog::*;
@@ -338,7 +342,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             AutocompleteWorkspaceTerm,
             AutocompletePath,
             AutocompleteCommand,
+            AutocompleteGhost,
             AutocompleteResponse,
+            composer_autocomplete::ComposerAutocompleteTrigger,
+            composer_autocomplete::ComposerMode,
+            composer_autocomplete::ComposerAutocompleteQuery,
+            composer_autocomplete::ComposerAutocompleteItemKind,
+            composer_autocomplete::ComposerAutocompleteItem,
+            composer_autocomplete::ComposerGhostText,
+            composer_autocomplete::ComposerAutocompleteResponse,
+            composer_autocomplete::PromptHistoryQuery,
+            composer_autocomplete::PromptHistoryItem,
+            composer_autocomplete::PromptHistoryResponse,
             Workspace,
             WorkspaceEnrollment,
             WorkspaceEnrollmentState,
@@ -375,6 +390,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ContractLlmPolicy,
             ContractContraction,
             ContractPathFocus,
+            ContractionChoice,
+            LaunchNamedStartingPoint,
             ExecutionContract,
             ExecutionContractRecord,
             PutBindingBudgetRequest,
@@ -576,6 +593,40 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CapabilityGrantList,
             CapabilityGrantQuery,
             RevokeCapabilityGrant,
+            // The capability policy (APR-AREQ7 to APR-AREQ11), under the
+            // `capability-policy.effects` server capability: the policy
+            // routes' bodies and answers, a session's effective policy, and
+            // the settlement record a request carries.
+            CapabilityPolicyUpdate,
+            CapabilityPolicyQuery,
+            PolicyUse,
+            PolicyChangeRecord,
+            PolicyEntryChange,
+            DecisionKind,
+            PolicySettlement,
+            PendingPolicy,
+            CapabilityClass,
+            Effect,
+            PolicyContext,
+            LimitField,
+            RegistryEntry,
+            EffectSetting,
+            PolicyEntry,
+            CapEntry,
+            Preset,
+            PresetDescription,
+            EffectSource,
+            ContextEffect,
+            OperationEffect,
+            EffectChange,
+            CapabilitySummary,
+            CapabilityListQuery,
+            SessionOperationEffect,
+            SessionEffectivePolicy,
+            PendingSettlement,
+            PendingSettlements,
+            SettlePendingRequests,
+            PolicyPreview,
             // Prepared compute orders (FBAL-AREQ9): what `POST /api/v1/compute-orders`
             // takes and both compute-order routes return; the order's own types
             // are reached through `ApprovalDocument.order`.

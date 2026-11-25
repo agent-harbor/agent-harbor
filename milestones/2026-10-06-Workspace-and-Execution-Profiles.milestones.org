@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: WA3 is in progress (2026-11-16, nixos-ci-bare-003): every deliverable is implemented and the server-preparation half is committed on =nsp-wa3-server= after review round 2: the executor wiring (=ah_rest_server::contract_preparation=, called from the dispatch after =reauthorize= and before provisioning, with the per-organization repository credential store =DirectoryCredentialSource=), the server materializes the snapshot the admitted contract recorded instead of re-resolving (decided 2026-11-14), reclaims the prepared directory with the session's workspace, binds a task's sessions to the task from their first durable row (a fail-open fixed 2026-11-14), and recognises a sub-session by its narrowed contract (rule A, decided 2026-11-15). The two real-ZFS tests passed on 2026-11-16 in the driver's checkout. Remaining: the parked-directory path-class test fails for the =ah sandbox= provider on Linux (=issues/2026-11-16-ah-sandbox-on-linux-does-not-enforce-the-path-classes-sandbox-path-classes-tests.org=, Sandbox Profiles track; the parked directory's hiding is met through the session sandbox) and is not yet run on macOS/Windows; the named follow-up deliverable of preparing sessions of a workspace that names =reprobuild= through its materializer (not built in WA2b; the sessions-refused behaviour and its test stay); product decisions on =issues/2026-11-14-a-task-launched-with-a-parent-session-skips-its-contracts-workspace-preparation.org= and =issues/2026-11-15-a-sub-session-of-a-prepared-task-works-in-the-tasks-request-path-not-its-parents-prepared-workspace.org=. WA5b waits for GW2, GW8, EP5 and EP11 to deliver their callers, which then admit through =ah_rest_server::admission= with pinned revisions (a trigger binding becomes a ledger binding like =schedule:<id>= and =conversation:<channel-id>=). WA6 needs WA1 and WA4 and can proceed in parallel. WA2b is completed (2026-11-17: the five reprobuild-pm commands verified in real =repro=; the Reprobuild adapter passes all twelve WA2 conformance checks unchanged on Linux (nixos-ci-bare-004, =plan-is-pure= included) and eleven on macOS, where the sandbox does not exist; it reports each repository's =track= as its repo fragment's =branch=; the server plans through the materializer a workspace names, and the production server's own sweep passed on Linux). WA3's contract preparation for a workspace that names =reprobuild= is a named follow-up deliverable owned by WA3's materializer, not part of WA2b. Open follow-ups recorded as issues: the channel store's update under concurrent writes (=issues/2026-10-16-a-channel-update-fails-with-busy-snapshot-under-concurrent-writes.org=), the ACP agent a cancelled session left running (issue =2026-10-17-a-cancelled-sessions-acp-agent-keeps-running=, fixed in =77196a6b3a=, retired: the ACP client retires its agent's process group when it is told to terminate) and the shared e2e harnesses whose =test-model= sessions =mock-agent= fails at startup (=issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org=). WA3f is in progress (2026-11-21, uncommitted): the shared entrypoint, images, launcher, devcontainer definitions and =ah health= are done and their tests pass; the devcontainer branch mutation check moved to WA3g and waits for WA3b (=ah branch create --exec= runs unbound, security-relevant). G6 v5 (approved by Zahary Karadjov, 2026-11-21) adds WA3f to WA3m at the end of the file: devcontainers always run the branch provider (WA3f), one selector for the execution environment with the three G6 findings (WA3g), the ahpool and UID 605 unification (WA3h), the P8 FSKit-activation investigation (WA3i), the Linux, Windows and macOS guest images (WA3j to WA3l), then the VM-guest arm of the selector, split per OS on 2026-11-23 (Zahary Karadjov) into WA3m.Linux, WA3m.Windows and WA3m.macOS, each of which waits for its own OS's republished images (Windows also for AH9.5, macOS for P8).
-  :last_updated: 2026-11-21
+  :next_steps: WA3 is in progress (2026-11-16, nixos-ci-bare-003): every deliverable is implemented and the server-preparation half is committed on =nsp-wa3-server= after review round 2: the executor wiring (=ah_rest_server::contract_preparation=, called from the dispatch after =reauthorize= and before provisioning, with the per-organization repository credential store =DirectoryCredentialSource=), the server materializes the snapshot the admitted contract recorded instead of re-resolving (decided 2026-11-14), reclaims the prepared directory with the session's workspace, binds a task's sessions to the task from their first durable row (a fail-open fixed 2026-11-14), and recognises a sub-session by its narrowed contract (rule A, decided 2026-11-15). The two real-ZFS tests passed on 2026-11-16 in the driver's checkout. Remaining: the parked-directory path-class test fails for the =ah sandbox= provider on Linux (=issues/2026-11-16-ah-sandbox-on-linux-does-not-enforce-the-path-classes-sandbox-path-classes-tests.org=, Sandbox Profiles track; the parked directory's hiding is met through the session sandbox) and is not yet run on macOS/Windows; the named follow-up deliverable of preparing sessions of a workspace that names =reprobuild= through its materializer (not built in WA2b; the sessions-refused behaviour and its test stay); product decisions on =issues/2026-11-14-a-task-launched-with-a-parent-session-skips-its-contracts-workspace-preparation.org= and =issues/2026-11-15-a-sub-session-of-a-prepared-task-works-in-the-tasks-request-path-not-its-parents-prepared-workspace.org=. WA5b waits for GW2, GW8, EP5 and EP11 to deliver their callers, which then admit through =ah_rest_server::admission= with pinned revisions (a trigger binding becomes a ledger binding like =schedule:<id>= and =conversation:<channel-id>=). WA6 needs WA1 and WA4 and can proceed in parallel. WA2b is completed (2026-11-17: the five reprobuild-pm commands verified in real =repro=; the Reprobuild adapter passes all twelve WA2 conformance checks unchanged on Linux (nixos-ci-bare-004, =plan-is-pure= included) and eleven on macOS, where the sandbox does not exist; it reports each repository's =track= as its repo fragment's =branch=; the server plans through the materializer a workspace names, and the production server's own sweep passed on Linux). WA3's contract preparation for a workspace that names =reprobuild= is a named follow-up deliverable owned by WA3's materializer, not part of WA2b. Open follow-ups recorded as issues: the channel store's update under concurrent writes (=issues/2026-10-16-a-channel-update-fails-with-busy-snapshot-under-concurrent-writes.org=), the ACP agent a cancelled session left running (issue =2026-10-17-a-cancelled-sessions-acp-agent-keeps-running=, fixed in =77196a6b3a=, retired: the ACP client retires its agent's process group when it is told to terminate) and the shared e2e harnesses whose =test-model= sessions =mock-agent= fails at startup (=issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org=). WA3f is in progress (2026-11-21, uncommitted): the shared entrypoint, images, launcher, devcontainer definitions and =ah health= are done and their tests pass; the devcontainer branch mutation check moved to WA3g and waits for WA3b (=ah branch create --exec= runs unbound, security-relevant). G6 v5 (approved by Zahary Karadjov, 2026-11-21) adds WA3f to WA3m at the end of the file: devcontainers always run the branch provider (WA3f), one selector for the execution environment with the three G6 findings (WA3g), the ahpool and UID 605 unification (WA3h), the P8 FSKit-activation investigation (WA3i), the Linux, Windows and macOS guest images (WA3j to WA3l), then the VM-guest arm of the selector, split per OS on 2026-11-23 (Zahary Karadjov) into WA3m.Linux, WA3m.Windows and WA3m.macOS, each of which waits for its own OS's republished images (Windows also for AH9.5, macOS for P8). WA3b v5 approved (Zahary Karadjov, 2026-11-25) and its spec text landed: session views compose the shared operations (ah snapshot create, ah branch create --from-snapshot, ah branch exec, ah branch delete) through one ah-core builder; branches form a tree of genesis with independent lifetimes (deleting a parent leaves its children, orphan-recorded; ZFS promotes the dependent clone, AgentHarborFS keeps orphan snapshots); the interpose daemon confines bound channels to their own subtree, with a scoped endpoint per hosted session (the four daemon security fixes landed 2026-11-23, d2c29f77c01); a nested ah branch exec reaches only the caller's subtree; Windows interpose mounts no WinFsp volume (spec corrected; code in WA3d). WA3d (Windows interpose without WinFsp, L1-L7, plus a required Windows CI lane and the three WinFsp defects) and WA3n (hosted sessions on every provider create branches) follow WA3b; the release that ships Windows ah depends on WA3b, WA3d and WA3n (0.7.0 REL-M1).
+  :last_updated: 2026-11-25
   :current_milestone: WA3 (in progress; the =ah sandbox= path-class gap on Linux, the macOS/Windows path-class runs two product decisions and the follow-up deliverable of preparing sessions of a =reprobuild= workspace through its materializer remain)
   :executive_summary: Enrolled workspace identity and sources, project materializers with tracked branches and confined fetches, execution profiles with intersected grants, immutable revisions and a pure preview; one admission path for every existing caller (conversation dispatch included) persists each launch's execution contract before dispatch, re-checks its grants at dispatch and enforces binding-level budgets.
   :END:
@@ -800,14 +800,19 @@
     - [ ] Supervisor FUSE probe; =execveat= on the core's descriptor (D5 item 2); static exec refused unless hybrid interception is armed; the remaining issues (=ld.so=/=dlopen=, =io_uring=, =/proc/self/fd= names, fortified =readlink=).
     - [ ] Verified on a macOS host and a Windows host.
     - [ ] CI runs the AgentHarborFS interpose suites on macOS and Windows: =agentharborfs-e2e-tests= and the =agentharborfs= =shared_fs_tests= are excluded from the PR unit shards (=RUST_TEST_UNIT_FILTER= in the Justfile excludes =package(agentharborfs-e2e-tests)=; =test-rust-unit-shard= runs =--lib= only, so =shared_fs_tests= under =tests/= never runs there). Windows CI's =test-rust-shard= runs both, but the mutation suite is Linux-only. Add a job on the =aarch64-darwin= runner pool that runs both, and macOS and Windows variants of the mutation suite (BSD =stat= and =touch= on macOS).
-    - [ ] The HostFs backstore keeps its content blobs apart from the path-mirrored upper, so a branch never lists =blobs= (issue above).
-    - [ ] A write through a new hard link to a baseline file is seen through its other name over the FUSE branch view too (issue above); then the mutation suite checks it through both names.
+    - [X] The HostFs backstore keeps its content blobs apart from the path-mirrored upper, so a branch never lists =blobs= (issue above): a core's root holds =upper/=, =blobs/= and =snapshots/= side by side (=storage::path_mirrored_upper=, =HostFsBackstore::in_store=), and every process that names the upper names =<root>/upper= (=AgentHarborFS-Backing-Storage-Lifecycle.md= § 7 "Layout", amended 2026-11-25).
+    - [X] A write through a new hard link to a baseline file is seen through its other name over the FUSE branch view too (issue above): the adapter never lets the kernel cache a hard-linked file's attributes, and invalidates a link source's entry; the mutation suite checks it through both names. The names still report different =st_ino= (=issues/2026-11-25-over-the-fuse-branch-view-the-names-of-a-hard-link-report-different-inode-numbers.org=).
 
 *** Verification
     - test_name: branch_mutations_never_reach_the_baseline
-      description: Edits, create (and a create under a missing directory, which fails), rm, mv, mkdir, rmdir, rm -r, links (a write through a new hard link to a baseline file in a subdirectory), chmod, utimes and exec in a branch, over interpose with no view and no sandbox (InMemory, HostFs, Persistent) and over the FUSE branch view; the baseline is unchanged byte for byte (kind, mode, content, modification time) and the branch shows every change.
+      description: Edits, create (and a create under a missing directory, which fails), rm, mv, mkdir, rmdir, rm -r, links (a write through a new hard link to a baseline file in a subdirectory, read back through both names after both were stat-ed, before the root is listed), chmod, utimes and exec in a branch, over interpose with no view and no sandbox (InMemory, HostFs, Persistent) and over the FUSE branch view; the baseline is unchanged byte for byte (kind, mode, content, modification time) and the branch shows every change and nothing else.
       file: crates/agentharborfs-e2e-tests/src/lib.rs
-      status: passing (Linux, 2026-11-21)
+      status: passing (Linux, 2026-11-25)
+      falsifying_mutation: Keeping the HostFs upper at the backstore root lists =blobs= (HostFs case); dropping the zero attribute TTL for hard-linked files prints the old line of =.git/description= (Persistent case).
+    - test_name: hostfs_core_backstore_keeps_the_upper_apart_from_blobs_and_snapshots
+      description: A HostFs core's backstore has its upper at =<root>/upper=, beside =blobs/= and =snapshots/=; a reflink snapshot of a blob materializes under =snapshots/=; nothing lands in the upper.
+      file: crates/agentharborfs-core/src/storage.rs
+      status: passing (Linux, 2026-11-25)
     - test_name: interpose_end_to_end_file_operations
       description: The interpose matrix (=interpose_end_to_end_*= in InMemory, HostFs and Persistent, and =remote_fs_*=) in its original backstore modes; formerly vacuous cases such as this one assert success.
       file: crates/agentharborfs-e2e-tests/src/lib.rs
@@ -820,52 +825,164 @@
       description: =agentharborfs-e2e-tests= and =shared_fs_tests= are excluded from the PR unit shards (=RUST_TEST_UNIT_FILTER=, =--lib=); they run in =just test-rust= / =test-rust-shard= (Windows CI) and on a macOS host by hand. The mutation suite is Linux-only (GNU coreutils); a macOS variant is pending.
       status: pending
 
-** WA3b: Branch trees, bound connections and interpose branches
+** WA3b: Session views compose the shared snapshot, branch and exec operations; branch trees and bound connections
    :PROPERTIES:
    :status: partially_completed
-   :depends_on: WA3e
+   :depends_on: WA3 WA3e
    :complexity: large
+   :requires: os.linux os.macos os.windows
+   :external_prereqs: 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M1 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M2 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M3 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M4
    :END:
 
-   Status: proposed; only the four daemon security fixes below have landed,
-   ahead of the operator's approval of the rest. The scope is drafted in
-   WA3b v5 for the operator (A1/A3 branch trees,
-   A2 confinement of bound connections, A6 Windows interpose without
-   WinFsp). Nothing in this entry is an approval of the v5 text.
+   Status (2026-11-25): the scope is approved (WA3b v5, Zahary Karadjov,
+   2026-11-25) and its spec text has landed (Spec Changes below). The four
+   daemon security fixes landed first (2026-11-23, =d2c29f77c01=); every
+   other deliverable is open. Implementation is test-first: each
+   deliverable's Verification entries are written and seen red before the
+   code. The release that ships Windows =ah= depends on this milestone, on
+   WA3d and on WA3n (=milestones/2026-11-23-Version-0.7.0-Release.milestones.org=,
+   REL-M1).
 
-   *Decisions so far.*
-   - Approved by Zahary Karadjov, 2026-11-20: T1(b), F2 (committed
-     =296034d40f1=), Q2, Q3, Q4, Q6, providers-by-platform (=296034d40f1=),
-     A4, A5, A7.
-   - Operator answers to WA3b v4, Zahary Karadjov, 2026-11-23 (directions,
-     not approvals of spec text):
-     - D1 revised: branches have a genesis parent recorded and shown like a
-       process's parent; their lifetimes are not nested. Deleting a parent
-       does not delete its children, and a child outlives its parent. Each
-       provider is worked out and tested for it.
-     - D4 revised: Windows interpose works without WinFsp (process hooks to
-       the local AgentHarborFS daemon, as on the other platforms). The
-       limitations that kept it out of production are fixed in this
-       campaign; WA3d becomes campaign work, its gaps closed rather than
-       filed. WinFsp stays the fully working Windows transport.
-     - D6: hosted sessions on every provider can create branches; a
-       milestone of this campaign, not an issue.
-     - D2, D3, D5 drew no objection; they are re-presented in v5.
-     - The four daemon security defects are fixed first, test-first.
-     - General rule: gaps found are fixed in this campaign, not only filed.
+   Follow-up to WA3, from
+   =issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org=.
+   WA3 gave session views a branch-creation path of their own: the
+   =CowProvider= trait, implemented once for ZFS through the snapshots
+   daemon (=crates/ah-session-view/src/provider.rs:41-88=, =provider/zfs.rs=)
+   and installed on Unix only
+   (=crates/ah-rest-server/src/named_starting_point_maintenance.rs:117-133=).
+   Every other path composes the separable operations instead
+   (=specs/CLI/snapshot.md:21-123=; =specs/Composable-Branch-Agent-Workflow.md:5-9=, =:196-203=):
+   - the CLI agent launcher (=crates/ah-cli/src/agent/start.rs:6221-6300=);
+   - the REST task executor (=crates/ah-rest-server/src/executor.rs:8543-8640=);
+   - the multiplexer launcher (=crates/ah-tui-multiplexer/src/session_launcher.rs:275=,
+     =crates/ah-core/src/local_task_manager.rs:1798-1873=).
+
+   This milestone makes session views compose the same operations:
+   - =ah snapshot create= captures the baseline;
+   - =ah branch create --from-snapshot= makes each instance;
+   - parking, verification and cache delivery run inside the branch through
+     =ah branch exec=;
+   - =ah branch delete= tears it down.
+
+   One builder in =ah-core= builds all of these command lines. Branches form
+   a tree of genesis: a branch made inside another is its child, the parent
+   is recorded once and never changes, and =ah branch list= shows the tree.
+   Lifetimes are independent: =ah branch delete= deletes that branch only,
+   and its children stay, keeping their recorded parent. Under AgentHarborFS
+   interpose, =ah branch exec= binds the preparation process, its children
+   inherit the binding, and the daemon confines a bound channel to its own
+   branch subtree. =ah-session-subset= (renamed from =ah-session-view=)
+   keeps only what is specific to subsets: the parking plan, the
+   verification rules, hidden paths and publication.
+
+   *Operator decisions (Zahary Karadjov, 2026-11-20).*
+   - The provider wiring is this milestone, and the release depends on it (Q5).
+   - On macOS, ZFS is used only by explicit opt-in. =auto= never selects it (Q2).
+   - The code follows the spec's tie order: ZFS, then Btrfs, then
+     AgentHarborFS, then Git (Q3;
+     [[file:../specs/CLI-FS-Snapshot-Provider-Selection.md][CLI FS Snapshot
+     Provider Selection]]:45).
+   - A root that no copy-on-write provider can serve takes the fallback and
+     reports why (Q6).
+   - Hosted sessions also hide AgentHarborFS's control plane, =snapshots/=
+     and every per-branch control endpoint (F2, committed =296034d40f1=).
+   - "Session view" becomes "session subset" in the specs, the crate and the
+     types, as a first, mechanical commit (T1(b)).
+   - Provider selection and branch creation belong to the shared branch
+     operation (2026-11-20, follow-up to Q4).
+   - F1, verbatim: "I think it's perfectly possible to wire multiple
+     processes to the same branch in the interpose mechanism. In fact, this
+     is arising all the time through the property that child processes must
+     run in the same branch as their parent process". Interpose subsets are
+     therefore prepared by processes bound to the branch.
+   - G1: file and fix all five gaps found in the review, test first. This
+     milestone fixes G1-1, G1-3 and G1-4. G1-2 goes to Complete-REST-API
+     (M21, drafted in v4, not yet in that plan) and G1-5 to the subset-launch
+     milestone (WA3c, drafted in v4, not yet in this plan).
+   - A4, A5 and A7 approved as drafted: a local =ah snapshot create=; the
+     =API.md= change for M21; =ah sandbox= =auto= reports the top-ranked
+     provider's failure.
+   - A1/A3, verbatim: "Branches can form a tree in general. A branch started
+     within another branch is perfectly valid".
+   - A2, verbatim: "A branch cannot change its own details, but it can create
+     new branches". The daemon enforces it on bound channels.
+   - A6, verbatim: "Windows interpose does not involve WinFSP. It should work
+     like the interpose mode on other platforms - the involved processes get
+     hooks which redirect all operations to a locally running AgentHarborFS
+     daemon."
+
+   *Operator answers to WA3b v4 (Zahary Karadjov, 2026-11-23).* Genesis
+   parentage, lifetimes not nested ("Process semantics are a good conceptual
+   model here"); Windows interpose without WinFsp fixed in this campaign
+   (WA3d); hosted sessions on every provider can create branches (WA3n); the
+   four daemon security defects fixed first, test-first; gaps found are fixed
+   in this campaign, not only filed.
+
+   *Operator approval of WA3b v5 (Zahary Karadjov, 2026-11-25,
+   bpp-answers-2026-11-25.md), verbatim:* "WA3b v5: approve all. D1
+   orphan-recorded (not re-parenting); D2, D3, D5 approved; D4: approve
+   L1-L7, WinFsp CI + fixes in this campaign: yes; WA3d blocks the release:
+   yes. D6: approve WA3n; WA3n blocks the release: yes."
+   - D1: the branch tree with genesis parentage and independent lifetimes.
+     A deleted parent's children keep =parent_branch_id= and are listed as
+     roots marked =parent <id> (deleted)= (orphan-recorded, not
+     re-parenting). Per provider: ZFS promotes the clone that depends on the
+     deleted branch's newest depended-on snapshot; Btrfs and Git record the
+     parent; AgentHarborFS keeps a snapshot a child was made from as an
+     orphan snapshot until its last dependent is deleted.
+   - D2: A2 as drafted in v4: a scoped daemon endpoint per hosted session,
+     scope by creator, and the interpose-only amendment of the F2 text.
+   - D3: the A6 corrections; a refused large-file forward fails closed on
+     every platform (on Windows WA3d removes the refusal itself).
+   - D4: WA3d, L1-L7, with the WinFsp CI lane and the three WinFsp defects.
+   - D5: a nested =ah branch exec= reaches only the caller's own subtree, for
+     every provider.
+   - D6: WA3n.
 
    *Landed ahead of approval (2026-11-23).* The four defects of
    =issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org=,
    fixed in =d2c29f77c01= with the minimum of A2 they need: a connection whose
    kernel-attested process is bound to a branch is confined to that branch's
-   scope (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Security
-   and Access Control, "Interpose daemon: connections from bound processes").
-   Not yet done, and part of A2 (D2): the scoped endpoint per hosted session
-   (a process that double-forks before it first connects is not bound),
-   =own_branch_immutable= (=close_session= is checked only by its token),
-   =daemon_scope_refused=, =branch.delete=, the handshake's uid and gid
-   (still taken as claimed, for permission identity), and Windows, where the
-   gate uses the handshake pid until WA3d.
+   scope (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Bound
+   control channels, its implementation-status paragraph). Not yet done, and
+   part of A2: the scoped endpoint per hosted session (a process that
+   double-forks before it first connects is not bound), =own_branch_immutable=
+   (=close_session= is checked only by its token), =daemon_scope_refused=
+   (a bound =snapshot.export= of an in-scope snapshot is still served),
+   =branch.delete=, the handshake's uid and gid (still taken as claimed, for
+   permission identity), and Windows, where the gate uses the handshake pid
+   until WA3d.
+
+   *Q4, settled by the shared operations.* The instance is the branch.
+   - Host-side bookkeeping addresses it at =ah branch create='s =exec_path=,
+     "the directory the provider created the working copy at"
+     (=specs/CLI/snapshot.md:116-120=).
+   - Steps inside it address it at =AH_BRANCH_PATH=, where =ah branch exec=
+     puts them:
+     - the source path in a Linux ZFS or Btrfs view;
+     - the branch directory on the AgentHarborFS kernel transports;
+     - the baseline's own path under interpose (=snapshot.md= "Branches
+       isolated by process interposition").
+   - Subsets promise original relative paths only
+     (=Workspace-Repositories.md= "Preparing a session view", step 2).
+
+   *Scope boundary.*
+   - Launch:
+     - Launch moves to WA3c (drafted in v4, not yet in this plan), which
+       replaces =launch_first_command= / =prepare_and_launch= (Linux-only,
+       =view.rs:237=, =:558=) with the shared launch composition.
+     - Until then they stay Linux-only, and they refuse an interposed
+       instance.
+     - NSP5 launches through WA3c.
+   - REST branch creation (G1-2) is Complete-REST-API M21.
+   - Windows interpose branches (a long-lived interpose daemon, no WinFsp)
+     are WA3d. Here, =ah branch create --fs-snapshots agentharborfs-interpose=
+     on Windows fails closed, and subset preparation takes the fallback,
+     until WA3d lands.
+   - Nested branches in hosted sessions are delivered here for interpose
+     only. On the kernel transports, ZFS and Btrfs they are WA3n; until it
+     lands a hosted session there cannot create branches (F2 hides their
+     control planes).
 
 *** Deliverables
     - [X] Tests first, red on =origin/agents= @ =9aa60129dbf= for the defect named (=crates/agentharborfs-daemon/tests/bound_connections.rs=).
@@ -874,7 +991,62 @@
     - [X] Defect 3: =branch.create= on a bound connection refuses an empty =from= and a snapshot outside its scope (=outside_branch_scope=) and a policy or prefix of its own (=branch_policy_inherited=); the child takes its parent's path policy and prefix. =snapshot.list=, =branch.list=, =snapshot.export= and =snapshot.info= are scoped as well.
     - [X] Defect 4: the Unix daemon takes the client's pid and parent from the kernel (=SO_PEERCRED=, =LOCAL_PEERPID=, =/proc/<pid>/stat=, =proc_pidinfo=) and refuses a peer the kernel does not name; the remote-mode daemon keeps the handshake's values.
     - [X] The macOS/Linux interpose provider snapshots the session's branch by id (=ah-fs-snapshots=, as its FUSE arm does).
-    - [ ] The rest of WA3b, once v5 is approved.
+    - [ ] Rename, first and purely mechanical. The workspace term "session view" becomes "session subset" in the specs, with the anchor =#full-workspace-starting-points-and-session-subsets=, a Glossary entry and the approved T1 heading and lead of "Preparing a session subset" (the WA3b v5 spec landing kept "session view" in the text it changed, so this commit renames it too). The crate =ah-session-view= becomes =ah-session-subset=. =SessionViewStore=, =PublishedSessionView=, =SessionViewRequest=, =SessionViewError= and =ViewRepository= become =SessionSubsetStore=, =PublishedSessionSubset=, =SessionSubsetRequest=, =SessionSubsetError= and =SubsetRepository=. =views_dir()= becomes =subsets_dir()=, with a one-time move of each preparer's =views/= directory. Milestone history, issue names and viewer-side uses (=ah session view=, =SessionView=) are not touched.
+    - [ ] One builder composes the decomposed operations (G1-3).
+      - =ah_core::branch_ops= provides builders and =--json= parsers for =ah snapshot create= / =delete=, =ah branch create= / =exec= / =delete=.
+      - The CLI launcher (=start.rs:6221-6300=), the executor (=executor.rs:8543-8640=), the multiplexer (=local_task_manager.rs:1798-1873=) and the subset store all use them.
+      - The callers' real choices become parameters. The multiplexer forwards =--from-snapshot=.
+    - [ ] =ah snapshot= has a local form (G1-4, A4). With no REST target, =create --workspace-path= captures through the shared selection (=provider_for_kind=, honouring =--fs-snapshots= and the =fs-snapshots= key). It records the snapshot, with the branch it was taken of, where =--from-snapshot= resolves it (=workspace.rs:1643=). =create --branch=, =list=, =show= and =delete= work locally on the same records. The REST forms are unchanged.
+    - [ ] =ah sandbox='s =auto= composes the shared selection (G1-1, A7). The =FsProviderArg::Auto= arm (=sandbox.rs:5084-5200=) is replaced by the shared resolution plus the existing explicit arm for the chosen kind, with no private cascade. A failure reports the probed providers' notes.
+    - [ ] macOS ZFS is opt-in only (Q2), and the tie order is ZFS, Btrfs, AgentHarborFS, Git (Q3), in =ah_fs_snapshots= (=probe_providers=, =crates/ah-fs-snapshots/src/lib.rs:165=; =select_best_provider_index=, =:219=) and in the comments that state the order (=workspace.rs:1887-1889=).
+    - [-] Branch trees with genesis parentage (A1/A3, D1). Done (2026-11-25, Linux): the parent and creating session recorded in =branch_workspaces= and =resource_branches= (migration =20261125000900_branch_parentage=); the AgentHarborFS core's =parent_branch= / =source_branch= (persisted) and orphan snapshots released with their last dependent; =branch_list= and the wire =BranchInfo= report the parent; =ah branch list= tree, subtree inside a branch, =parent <id> (deleted)= and =created by session <id>=, =--json= =parent_branch_id= / =parent_deleted= / =created_by_session=; D5 for =exec=, =enter= and =delete=; Btrfs reports a failed subvolume delete. Done (2026-11-25, slice 3, Linux): =created_within= in the persistent store with each branch and snapshot (the daemon's scope reads it from the core); =show='s =parent_branch_id=, =parent_deleted= and =children=; the genesis facts on the wire at version 2 of =branch.list= and =snapshot.list= (=parent_branch=; =source_branch= and =orphaned=), with the version-1 replies restored to their pre-WA3b layout so an older daemon and a newer =ah= interoperate (=AgentHarborFS-Control-Messages.md= § Versioning); the parent committed with the ledger obligation before allocation (=ResourceIntentStore::with_branch_parent=). Done (2026-11-25, slice 4, Linux, real pool on high-mem-server): the ZFS promote. Open: the parent of a =--from-snapshot= branch (needs the local snapshot records of G1-4, an open deliverable of this milestone); a branch created inside a Btrfs or AgentHarborFS FUSE branch does not hold the enclosing branch's content (=issues/2026-11-25-a-branch-created-inside-a-btrfs-or-agentharborfs-fuse-branch-does-not-hold-the-enclosing-branchs-content.org=); and the hosted-session reclaim, which HC1 settled as none: an orphan is closed through the cleanup obligation (Task-Resource-Management.md § 6, BO1, whose candidate computation is open in =issues/2026-11-25-cleanup-candidates-miss-catalog-only-and-orphaned-branches.org=).
+      - =ah branch create= records a parent: the enclosing branch (confirmed branch context) when run inside one without =--from-snapshot=, else the branch the snapshot was taken of, else none. The ledger obligation row (=resource_branches.parent_branch_id=) is committed with the obligation; =branch_workspaces.parent_branch_id= mirrors it. Neither column has a foreign key or =ON DELETE SET NULL= (that would erase genesis); "deleted" is read from the parent's tombstone.
+      - The AgentHarborFS core records =parent_branch= (genesis, persisted, =persist.rs:261-309=) and =created_within= on branches and =source_branch= and =created_within= on snapshots, in memory and in the persistent store (=AgentHarborFS-Persistence.md=). =branch_list= reports the parent even when the snapshot is implicit (=vfs.rs:7244-7265= hides it today).
+      - =ah branch list= prints a tree, =--json= gains =parent_branch_id= and =parent_deleted=, and inside a branch it lists that branch's subtree. A child whose parent was deleted is listed as a root marked =parent <id> (deleted)=. =show= adds =parent_branch_id= and =children=.
+      - =ah branch delete= deletes that branch only; its children stay and keep their parent. Per provider (WA3b v5 §1.2):
+        - Implemented (2026-11-25) as one daemon request, =PrepareZfsCloneTeardownExact { clone, exact policy }=, authorized like =DeleteZfsExact= on the clone being deleted: the daemon deletes the clone's own snapshots nothing depends on, promotes the AH clone that depends on the newest depended-on snapshot, and charges the deleted branch's origin to the promoted branch (=ah:branch=/=ah:lease-id= restamped, =ah:charged-from= recording the former owner, which the former owner's exact delete and absence check accept as gone). The teardown deletes an origin charged to it after its clone. No ledger locator is rewritten and no guid is tracked: each teardown resolves what it owns from the substrate, through the daemon (Task-Resource-Management.md, the leak-GC paragraph). Moved retained (=retained-snapshot=) snapshots of the deleted branch are not re-charged yet.
+        - ZFS: before destroying B, if any of B's snapshots has dependent clones, =zfs promote= the clone whose origin is B's newest depended-on snapshot, then destroy B and its remaining snapshots. The ledger addresses ZFS snapshots by =guid= (or rewrites the snapshot locator in the same transaction as the promote), and the moved snapshots are charged to the promoted child's obligation. New daemon request =Promote { clone }= with the identity checks of =Destroy= (=crates/ah-fs-snapshots-daemon/src/operations.rs:1702-1746=); =zfs.rs:1955-2031= and =:2405-2410= promote instead of refusing; =:2720-2770= no longer stops after a clone failure.
+        - Btrfs: record the parent; keep sibling placement; stop swallowing delete errors (=btrfs.rs:779=, =:788=).
+        - AgentHarborFS: the daemon serves =branch.delete= (today "unsupported request", =daemon.rs:6675-6680=); a snapshot of the deleted branch that a live branch was made from survives as an orphan snapshot until its last dependent is deleted (the implicit-snapshot rule, extended).
+        - Git: record the parent.
+      - Inside a branch, =ah branch exec=, =enter= and =delete= accept only that branch's subtree (=delete=: strict descendants), for every provider (D5).
+    - [ ] Interpose branches can be bound (F1, A1). "Branches isolated by process interposition" (=specs/CLI/snapshot.md=) is implemented on macOS and Linux.
+      - =ah branch exec= (and so =enter=, =create --exec= and the =[branch] post-create= hook) starts =CMD= with the shim, the daemon endpoint and the AgentHarborFS branch id. It runs =CMD= at the source path, and on macOS puts =sandbox-tools= first on =PATH= (reusing =discover_sandbox_tools_dir=, =sandbox.rs:2795=).
+      - The branch's working-copy record names its binding: interpose, the endpoint, and the AgentHarborFS branch id. It no longer infers interpose from =exec_path == source_path= (=rest_branch_cmd.rs:2233-2246=).
+      - The shim fails closed when the bind fails (=unix/mod.rs:2449-2455=).
+      - A bound process's start of an image the shim cannot load into fails with =EPERM=. =ah branch exec= exits =126= when =CMD= is such an image.
+      - =branch_from_snapshot= reconnects through the snapshot's recorded socket when the capturing process is gone (=agentharborfs.rs:2465=, =:2629-2632=).
+      - An interpose branch's daemon session is owned by the branch's ledger obligation, not by the creating process. It is closed by =ah branch delete=.
+      - A nested =ah sandbox= / =ah <agent>= inside a bound process keeps the binding for the processes it starts. A nested =ah branch exec= of a descendant moves the binding down.
+    - [-] The daemon confines bound channels (A2, D2): the rest of "Bound control channels" (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md=) on macOS and Linux. Daemon side done (2026-11-25, Linux verified, macOS not run): =branch.endpoint=, kernel uid/gid, kernel-ancestor binding, =own_branch_immutable=, =daemon_scope_refused=, =branch.delete=. Open: the launcher hand-off and the hidden paths (they need a hosted interpose launch, which no launcher makes yet), and =ah='s exit-1 mapping.
+      - =branch.endpoint= creates a scoped endpoint for an =enforced= session. Its launcher passes it to the shim as =AGENTHARBORFS_INTERPOSE_SOCKET=, and the session's hidden paths cover the unbound endpoint, every other scoped endpoint and the backstore root.
+      - The handshake's uid and gid no longer decide anything about scope.
+      - =own_branch_immutable= and =daemon_scope_refused= are enforced as the section's tables state (=snapshot.export= on a bound channel is refused), and =branch.delete= and =close_session= on a bound channel delete only a strict descendant of the caller's branch.
+      - =ah= maps each refusal to exit 1 with a diagnostic naming the error and the branch. Nothing is allocated.
+    - [ ] Windows interpose fails closed until WA3d (A6). =ah branch create --fs-snapshots agentharborfs-interpose= on Windows exits 1 with "AgentHarborFS interpose branches on Windows need a long-lived interpose daemon, which is not available yet", before allocating anything and without starting a WinFsp host. Subset preparation treats it as a fallback reason (Q6). =ah sandbox --fs-snapshots agentharborfs-interpose= is unchanged until WA3d.
+    - [ ] Baseline capture composes =ah snapshot create=. =publish_built_baseline= runs the local =ah snapshot create --workspace-path <root> --json= through the shared builder, and =BaselineRecord.provider= is the provider it reports.
+    - [ ] Fallback instead of failure (Q6).
+      - When the selection finds no copy-on-write provider for the root (only Git, or none), or capture fails, the baseline is recorded without an image. The reason carries the probed providers' notes (=probe_all_providers=), and every instance takes the closure-materialization fallback with that reason.
+      - Today's error goes (=view.rs:405-408=, =provider/zfs.rs:99-135=, =ah-named-starting-points/src/prepare.rs:793-794=).
+      - A baseline whose snapshot its provider no longer holds also takes the fallback.
+      - Interpose is a copy-on-write provider here, not a fallback reason, except on Windows until WA3d.
+    - [ ] Instance creation composes =ah branch create=. =prepare= mints the branch id, commits its obligation and records the instance =preparing= under that id, as the executor does (=executor.rs:8522-8541=). It then runs =ah branch create --json --branch-id <id> --from-snapshot <baseline> --working-copy cow-overlay --cwd <baseline root>= through the builder. An answer whose =provider= differs from =BaselineRecord.provider= is deleted and refused, with a diagnostic naming both.
+    - [ ] Preparation inside the branch composes =ah branch exec=.
+      - Parking, =HEAD= verification and (for named starting points) the cache delivery of =contraction.rs:658-690= move into one hidden helper, =ah agent workspace finish-subset --plan <file>=.
+      - The store runs =ah branch exec <id> -- ah agent workspace finish-subset …= for every provider. The helper reports =AH_BRANCH_PATH= and the parked set as JSON, and the store records them as =branch_path= and =parked=.
+      - Verification and the hidden-path computation use =branch_path=. The host keeps =root = exec_path= for bookkeeping.
+      - The three abort points and the instance lock are unchanged.
+    - [ ] Teardown composes =ah branch delete= and =ah snapshot delete=. Cleanup reclaims ended instances and crashed =preparing= ones through =ah branch delete <id>=, which discharges the obligation (=snapshot.md= "delete"). A branch a session made inside its instance is a separate obligation and is not reclaimed with the instance (D1). A retired baseline is released through =ah snapshot delete=. While an instance lives, =ah branch list= lists its branch.
+    - [ ] =ah-session-subset= has no provider code.
+      - =CowProvider=, =ClonedInstance=, =provider/zfs.rs= (=ZfsDaemonProvider=) and the =ah-fs-snapshots-daemon= dependency are removed.
+      - The store takes the operations through one trait. Its production implementation (in =ah-rest-server=) uses =ah_core::branch_ops=, and it compiles on every platform with no =cfg(unix)= gate.
+      - =named_starting_point_maintenance.rs='s =copy_on_write_provider= and its =cfg(not(unix))= arm go.
+    - [ ] Hosted (=enforced=) private paths come from =ah-fs-snapshots=, one function per provider kind. They replace =private_copy_paths= / =instance_private_paths=, and the session's own root stays reachable.
+      - ZFS: =.zfs/snapshot= and the clone's provider path.
+      - Btrfs: the snapshot subvolume directory.
+      - AgentHarborFS kernel transports (F2): =branches/= (with =<id>@<drive>= views); =snapshots/=; =.agentharborfs/=; every per-branch =.agentharborfs/control=, the session's own included (until WA3n exposes the session's own).
+      - AgentHarborFS interpose: the daemon's backstore root, its unbound endpoint and every scoped endpoint but the session's own (A2-c).
+    - [ ] Comments and docs that state the rejected design are reworded (=provider.rs:4-12=, =:21-25=; =lib.rs:12-13=; =named_starting_point_maintenance.rs:114-116=, =:126-129=). The Expected section of the Windows build issue is superseded. The session-views issue is retired when every per-provider e2e below passes.
 
 *** Verification
     - test_name: a2_bound_snapshot_captures_the_callers_branch
@@ -893,6 +1065,617 @@
       description: A bound process whose handshake claims the launcher's pid and init as its parent is still confined, and so is its child claiming init as its parent. Red before: the claimed pid made it the launcher.
       file: crates/agentharborfs-daemon/tests/bound_connections.rs
       status: passing (Linux, 2026-11-23); macOS not run
+    - test_name: a2_scope_comes_from_the_scoped_endpoint
+      description: A raw client on a scoped endpoint whose handshake claims the launcher's pid is scoped. A double-forked, reparented process on that endpoint is scoped. On the unbound endpoint, a client whose kernel-attested ancestor is bound is scoped whatever pid it claims.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-25); macOS not run
+    - test_name: a2_daemon_wide_operations_are_refused_on_a_bound_channel
+      description: =interpose.set=, =policy.set=, =backstore.status=, =snapshot.export= and =daemon_state.processes= fail with =daemon_scope_refused= on a bound channel and succeed on an unbound one.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-25); macOS not run
+    - test_name: a2_a_parent_may_delete_its_child_but_not_the_reverse
+      description: Bound in B, deleting child C succeeds, and C's own children stay with C as their recorded parent (D1). Bound in C, deleting B fails with =outside_branch_scope=; deleting C itself fails with =own_branch_immutable=.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-25), including D's recorded parent after C is deleted; macOS not run
+    - test_name: a2_permission_identity_comes_from_the_kernel
+      description: A client whose handshake claims another uid and gid creates a file owned by its kernel-attested uid and gid. Red before: the claimed uid decided permission (the create was refused in the session's own lower directory).
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-25); macOS not run
+    - test_name: e2e_a2_hosted_session_creates_a_child_branch
+      description: Linux interpose, =enforced=; macOS without FSKit. Inside the hosted session, =ah snapshot create= plus =ah branch create --from-snapshot=, and =ah branch create= with no snapshot, succeed. =ah branch list --json= inside shows the instance and the child with =parent_branch_id= = the instance. =ah branch exec <child> -- sh -c 'echo c > f'= writes =f= into the child only.
+      file: crates/ah-rest-server/tests/wa3b_hosted_bound_channels_e2e.rs
+      status: pending
+    - test_name: e2e_a2_hosted_session_cannot_modify_its_own_branch
+      description: =branch.delete= and =close_session= of its own branch fail with =own_branch_immutable=. =branch.create= with a =path_policy= fails with =branch_policy_inherited=. =ah branch delete <own>= exits 1. The instance is intact.
+      file: crates/ah-rest-server/tests/wa3b_hosted_bound_channels_e2e.rs
+      status: pending
+    - test_name: e2e_a2_hosted_session_cannot_reach_a_sibling
+      description: Naming the sibling instance's branch, a snapshot of it, or an id the daemon does not hold gives the same =outside_branch_scope= answer, through a real hosted launch with the scoped endpoint.
+      file: crates/ah-rest-server/tests/wa3b_hosted_bound_channels_e2e.rs
+      status: pending
+    - test_name: e2e_a2_hosted_kernel_transport_session_cannot_create_branches
+      description: Linux FUSE, =enforced=. Inside the session, =ah branch create= exits 1 and nothing is allocated (F2 hides the control plane). The negative control until WA3n replaces it with =e2e_hosted_session_creates_a_child_branch_fuse=.
+      file: crates/ah-rest-server/tests/wa3b_hosted_bound_channels_e2e.rs
+      status: pending
+    - test_name: wa3b_provider_probe_order_is_zfs_btrfs_agentharborfs_git
+      description: =probe_all_providers= returns kinds in the spec's order, and =select_best_provider_index= keeps the earlier provider on a tie. With Btrfs and AgentHarborFS both at 80, Btrfs wins.
+      file: crates/ah-fs-snapshots/src/lib.rs
+      status: pending
+      falsifying_mutation: Restoring AgentHarborFS as the first probe turns the test red.
+    - test_name: wa3b_macos_auto_never_selects_zfs
+      description: On macOS, =auto= inside a ZFS dataset does not select ZFS, and =provider_for_kind(Zfs)= still returns it.
+      file: crates/ah-fs-snapshots/src/lib.rs
+      status: pending
+    - test_name: wa3b_sandbox_auto_composes_the_shared_selection
+      description: For the same capability list, =ah sandbox='s =auto= prepares with the provider =resolve_workspace_prepare_fs_snapshots(Auto, …)= returns. A failure of that provider is reported with every probed provider's notes and is not replaced.
+      file: crates/ah-cli/src/sandbox.rs
+      status: pending
+      falsifying_mutation: Restoring the AgentHarborFS-first cascade turns the test red on a list where Btrfs outranks AgentHarborFS.
+    - test_name: wa3b_one_builder_composes_branch_create_for_every_caller
+      description: For the CLI launcher's, the executor's, the multiplexer's and the subset store's parameter sets, the argv and environment each caller runs equal =ah_core::branch_ops::BranchCreate='s. The parser refuses an output whose =branch_id= differs from the requested =--branch-id=.
+      file: crates/ah-core/src/branch_ops.rs
+      status: pending
+      falsifying_mutation: Dropping =--from-snapshot= from the multiplexer's parameters turns the test red.
+    - test_name: wa3b_snapshot_create_without_rest_target_captures_locally
+      description: With no REST target, =ah snapshot create --workspace-path X --json= on the Btrfs and ZFS test filesystems and on AgentHarborFS FUSE captures with the shared selection's provider. =ah branch create --from-snapshot <id>= branches it with that provider, and =ah snapshot delete <id>= releases it.
+      file: crates/ah-cli/tests/snapshot_local.rs
+      status: pending
+      negative_control: With =--remote-server= the request reaches the server unchanged.
+    - test_name: tree_nested_create_records_the_parent
+      description: Linux ZFS, Btrfs, AgentHarborFS FUSE and interpose; macOS interpose. Inside =ah branch exec B=, =ah branch create --json= makes a branch whose =parent_branch_id= is B, holding B's content at that moment. B's later writes do not reach it.
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: passing for Git (Linux, 2026-11-25; the branch holds B's committed content, which is what the git provider branches); the ZFS, Btrfs and AgentHarborFS shapes are not written yet; macOS not run
+    - test_name: tree_list_shows_children_under_their_parent
+      description: =ah branch list= indents a child under B, =--json= lists B before it with =parent_branch_id=, and inside B =list= shows only B's subtree.
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: passing (Linux, Git, 2026-11-25); macOS not run
+    - test_name: tree_deleting_a_parent_keeps_its_children_zfs
+      description: Linux ZFS (real pool). B; children C1 (from B@s1) and C2 (from B@s2, newer); grandchild D of C1. =ah branch delete B= exits 0; C1, C2, D keep their content and stay writable; =zfs list -o origin= shows C2 promoted and C1 now a clone of C2's snapshot; =list --json= shows C1 and C2 with =parent_branch_id= = B and =parent_deleted= true; then =delete C2= promotes C1 and succeeds; finally =delete C1=, =delete D= leave no =ah_*= dataset or snapshot. Red today: "has dependent clones".
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: passing (Linux, high-mem-server real pool, this checkout's snapshot daemon, =just test-branch-tree-host-fs=, 2026-11-25). Red before on the same host: "refusing cascade delete of <B's clone>@ah_snapshot_<C>: lifecycle is ephemeral-workspace, not retained-snapshot"
+      falsifying_mutation: Destroying B without the promote turns the test red ("has dependent clones").
+    - test_name: tree_deleting_a_parent_keeps_its_children_btrfs
+      description: Linux Btrfs (loop device). Same shape; children readable and writable after =delete B=; no nested subvolume; a failing =subvolume delete= is reported, not swallowed.
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: failing (Linux, high-mem-server loop device, 2026-11-25): the cell is written; the child made inside B does not hold B's content (=issues/2026-11-25-a-branch-created-inside-a-btrfs-or-agentharborfs-fuse-branch-does-not-hold-the-enclosing-branchs-content.org=). The "a failing subvolume delete is reported, not swallowed" clause passes as =cleanup_failure_tests::a_subvolume_the_daemon_cannot_delete_fails_the_cleanup= (=crates/ah-fs-snapshots/src/btrfs.rs=)
+    - test_name: tree_deleting_a_parent_keeps_its_children_agentharborfs
+      description: Linux FUSE and interpose, macOS interpose; Persistent and InMemory. Same shape inside one daemon; after =delete B=, B's snapshot that C was made from is listed as orphaned and =snapshot.delete= of it is =EBUSY= until C is deleted, then succeeds; the persistent store reclaims every blob once all are deleted (blob count back to the baseline's).
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: failing over FUSE (=tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse=, Linux, high-mem-server, 2026-11-25): the child made inside B does not hold B's content (same issue as the Btrfs cell); the orphan flag it then checks is on the wire (=ah agent fs snapshots --json= =orphaned=, version 2). The control plane has no =snapshot.delete= request, so the =EBUSY= clause is covered at the core only. Interpose: not writable until F1 (an interpose branch made by =ah branch create= does not outlive its creator). Core shape passes as =a_branch_keeps_its_genesis_parent_and_its_orphan_snapshot= (=crates/agentharborfs-core/src/tests/persistence.rs=)
+    - test_name: tree_deleting_a_parent_keeps_its_children_git
+      description: Linux, macOS. Same shape with worktrees; children's HEADs and files unchanged after =delete B=.
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: passing (Linux, 2026-11-25); macOS not run
+    - test_name: tree_parent_is_genesis
+      description: Linux AgentHarborFS. =parent_branch_id= of C is unchanged after B is deleted and after the daemon restarts (Persistent).
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: passing at the core (=a_branch_keeps_its_genesis_parent_and_its_orphan_snapshot=, Persistent, across a reopen; Linux, 2026-11-25); through the daemon by =a2_a_parent_may_delete_its_child_but_not_the_reverse=
+    - test_name: tree_show_reports_the_parent_and_the_children
+      description: Linux, Git. =ah branch show B --json= has =parent_branch_id= null and =children= = B's children (not its grandchild); a child's =show= names B; after =delete B= a child's =show= keeps =parent_branch_id= = B with =parent_deleted= true; the human form prints =parent: <id> (deleted)= and =children:=.
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: passing (Linux, 2026-11-25); macOS not run
+    - test_name: the_parent_is_on_the_obligation_before_allocation
+      description: The ledger obligation row of a branch made inside another names its parent when the allocation starts (=snapshot.md= "Parent"); a root names none. Red before: the parent was written after allocation. With =the_genesis_parent_is_committed_with_the_obligation= (=crates/ah-local-db/src/resource_intents.rs=): only the named branch gets the parent, a recorded parent is never replaced, and a branch nobody commits (Git, Btrfs) gets no ledger row.
+      file: crates/ah-cli/src/rest_branch_cmd.rs
+      status: passing (Linux, 2026-11-25)
+    - test_name: a2_scope_survives_a_daemon_restart
+      description: Persistent daemon. A process bound to B snapshots B and branches C; after a daemon restart a process bound to B again lists C and the snapshot, not a sibling, branches the snapshot and deletes C. Red before: =created_within= lived in the daemon's memory, so C was outside B's scope after the restart. Core half: =created_within_survives_a_reopen= (=crates/agentharborfs-core/src/tests/persistence.rs=).
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-25); macOS not run
+    - test_name: wa3b_lists_answer_at_the_version_asked
+      description: =branch.list= / =snapshot.list= at version 1 answer the original layout, at version 2 the genesis facts (C's parent B; each snapshot's source branch), an unknown version an error. After =delete B= both of B's snapshots are listed =orphaned=; the one C was made from goes with C, the other stays as an explicit snapshot. With =v1_branch_list_reply_keeps_the_pre_wa3b_layout= and its siblings (=crates/agentharborfs-proto/tests/wire_compat.rs=), which compare against the pre-WA3b SSZ layout byte for byte. Red before: the version-1 =BranchInfo= carried the new field, which an older daemon or client could not decode.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-25); macOS not run
+    - test_name: tree_delete_inside_a_branch_reaches_only_its_descendants
+      description: Linux, Git. Inside =ah branch exec B=, =ah branch delete= of B itself and of a sibling root exits 1 naming B; deleting B's child C succeeds (D5).
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: passing (Linux, 2026-11-25); macOS not run
+    - test_name: tree_deleting_a_branch_in_use_refuses_only_that_branch
+      description: Linux interpose. With a process bound to C, =delete B= succeeds and =delete C= exits 1 naming C.
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: pending
+    - test_name: tree_nested_exec_enters_only_the_subtree
+      description: Linux ZFS and interpose. Inside B, =ah branch exec C= runs. =ah branch exec <B's parent>= and =<B's sibling>= exit 1, naming B (D5).
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: pending
+    - test_name: tree_nested_exec_moves_the_binding_down
+      description: Linux and macOS interpose. Inside B, =ah branch exec C -- sh -c 'sh -c "echo x > g"'= writes =g= into C only. B, the baseline and the host do not see it.
+      file: crates/ah-cli/tests/branch_exec_interpose.rs
+      status: pending
+    - test_name: f1_interpose_branch_outlives_its_creator
+      description: macOS (no FSKit) and Linux. =ah branch create --fs-snapshots agentharborfs-interpose --json= exits. A later =ah branch exec <id> -- sh -c 'echo x > f'= and a third =ah branch exec <id> -- cat f= print =x=, and the source has no =f=.
+      file: crates/ah-cli/tests/branch_exec_interpose.rs
+      status: pending
+    - test_name: f1_branch_exec_binds_cmd_and_its_descendants
+      description: macOS (no FSKit) and Linux. A grandchild of =CMD= (=sh -c 'sh -c "mkdir d && echo y > d/g"'=) writes into the branch. Two concurrent =ah branch exec= of the same branch see each other's writes. The host source, and a branch made from the same snapshot, see neither.
+      file: crates/ah-cli/tests/branch_exec_interpose.rs
+      status: pending
+      negative_control: A plain process at the source path does not see =d=.
+    - test_name: f1_bound_tree_refuses_an_image_the_shim_cannot_load
+      description: macOS: a bound =sh= starting =/bin/echo= (SIP-protected) fails with =EPERM=, naming the image, and =ah branch exec <id> -- /usr/bin/true= exits 126. Linux: the same with a statically linked test binary. Nothing is written to the source.
+      file: crates/ah-cli/tests/branch_exec_interpose.rs
+      status: pending
+    - test_name: f1_shim_bind_failure_fails_closed
+      description: With =AGENTHARBORFS_BRANCH_ID= naming a branch the daemon does not hold, the shimmed process's =open(O_CREAT)= in the workspace fails with =EIO=, and no file appears in the source or in the default branch.
+      file: crates/agentharborfs-interpose-shim/tests/bind_failure.rs
+      status: pending
+      falsifying_mutation: Restoring "Don't fail the handshake if branch binding fails" turns the test red.
+    - test_name: f1_branch_exec_recognizes_a_store_backed_interpose_branch
+      description: A branch record with an interpose binding and =exec_path= ≠ =source_path= is launched bound at the source path, never as a plain process in =exec_path=.
+      file: crates/ah-cli/src/rest_branch_cmd.rs
+      status: pending
+    - test_name: f1_from_snapshot_of_an_interpose_snapshot_in_a_fresh_process
+      description: macOS (no FSKit) and Linux. A snapshot taken by one =ah= process is branched by =ah branch create --from-snapshot= in another, and the branch holds the snapshot's content.
+      file: crates/ah-cli/tests/branch_exec_interpose.rs
+      status: pending
+    - test_name: f1_post_create_hook_runs_bound
+      description: An interpose branch's =[branch] post-create= hook (=touch marker=) writes into the branch, not the source.
+      file: crates/ah-cli/tests/branch_exec_interpose.rs
+      status: pending
+    - test_name: f1_nested_sandbox_keeps_the_binding
+      description: =ah branch exec <id> -- ah sandbox --mode static -- sh -c 'echo z > n'= writes =n= into the branch, and the source has no =n=.
+      file: crates/ah-cli/tests/branch_exec_interpose.rs
+      status: pending
+    - test_name: f1_macos_auto_without_fskit_resolves_interpose
+      description: With FSKit reported unavailable, =auto= on macOS resolves AgentHarborFS to the interpose transport, and =ah branch create= records an interpose binding.
+      file: crates/ah-fs-snapshots/src/agentharborfs.rs
+      status: pending
+    - test_name: wa3b_windows_interpose_branch_create_fails_closed
+      description: Windows, until WA3d. =ah branch create --fs-snapshots agentharborfs-interpose= exits 1 naming the missing long-lived daemon. No ledger obligation, branch record or =agentharborfs-winfsp-host= process is left. A subset preparation that names interpose takes the fallback with that reason. WA3d replaces it with =e2e_windows_interpose_branch_outlives_its_creator=.
+      file: crates/ah-cli/tests/branch_exec_interpose.rs
+      status: pending
+      falsifying_mutation: Restoring the =prepare_windows_winfsp_workspace= call for interpose turns the test red.
+    - test_name: wa3b_subset_store_composes_the_operations
+      description: Through a recording implementation of the store's operations trait, =publish_built_baseline= asks for a snapshot of the root. =prepare= records =preparing= under the branch id before it asks for the branch, asks for a branch of that snapshot under that id, and then asks for =finish-subset= under =branch exec= of that id. =cleanup= asks for the branch's deletion, and retirement for the snapshot's. An answer naming another provider is deleted and refused.
+      file: crates/ah-session-subset/tests/wa3b_subset_composition.rs
+      status: pending
+      allowed_mocks: A recording operations implementation, justified in the file header. The real one spawns =ah=, and the per-provider e2e tests cover it.
+      falsifying_mutation: Parking in the host process instead of under =branch exec= turns the test red.
+    - test_name: wa3b_finish_subset_parks_verifies_and_delivers
+      description: =ah agent workspace finish-subset --plan= in a plain directory parks each excluded repository into =.ah-parked/=, refuses a =HEAD= mismatch, imports the plan's cache artifact into =.ah-cache=, and reports =AH_BRANCH_PATH= and the parked set.
+      file: crates/ah-cli/tests/finish_subset.rs
+      status: pending
+    - test_name: wa3b_a_root_no_cow_provider_serves_takes_the_fallback
+      description: Capture of a root no ZFS dataset, Btrfs subvolume or AgentHarborFS transport serves records the baseline without an image, with the probed providers' notes. A subset takes the fallback with that reason, and nothing fails with "is not on a mounted ZFS dataset". A baseline whose snapshot is gone also takes the fallback.
+      file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
+      status: pending
+      negative_control: On the ZFS test dataset the same steps take the clone path with provider =zfs=.
+    - test_name: e2e_wa3b_two_subsets_on_zfs_linux
+      description: =e2e_wa3_two_subsets_from_one_baseline= through the composed operations and the real =ah= binary on the ZFS test dataset. Asserts =Clone { provider: "zfs" }=. Each instance's branch appears in =ah branch list --json= while it lives and is gone after =end_session= plus =cleanup=. The baseline is unchanged, and the parking time is recorded. A missing dataset or daemon fails the case. It never skips.
+      file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
+      status: pending
+    - test_name: e2e_wa3b_two_subsets_on_btrfs_linux
+      description: The same scenario on the Btrfs test filesystem. Asserts =Clone { provider: "btrfs" }=.
+      file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
+      status: pending
+    - test_name: e2e_wa3b_two_subsets_on_agentharborfs_fuse_linux
+      description: The same scenario through AgentHarborFS FUSE. Asserts =Clone { provider: "agentharborfs" }=. Parking and the =.ah-cache= import land in the branch, the baseline is unchanged, and the parking time is recorded (a directory rename copies up its subtree, =AgentHarborFS.md:107=).
+      file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
+      status: pending
+    - test_name: e2e_wa3b_two_subsets_on_agentharborfs_interpose_linux
+      description: The same scenario with =fs-snapshots = agentharborfs-interpose=. Asserts =Clone { provider: "agentharborfs" }= with an interpose binding. A bound =ah branch exec= of each instance sees its own parking and =.ah-cache=. The other instance, the baseline seen by a plain process, and the host do not.
+      file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
+      status: pending
+    - test_name: e2e_wa3b_two_subsets_on_agentharborfs_interpose_macos_without_fskit
+      description: The interpose scenario on a macOS host where FSKit is unavailable, twice: once with =auto= (which resolves to interpose) and once with the provider named. Verification's =git= is =sandbox-tools=' and runs bound. Asserts as in the Linux interpose case.
+      file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
+      status: pending
+    - test_name: e2e_wa3b_two_subsets_on_agentharborfs_fskit_macos
+      description: The same scenario through AgentHarborFS FSKit (FUSE-T where FSKit is unavailable and interpose is not named). Asserts =Clone { provider: "agentharborfs" }= and a branch-directory =branch_path=.
+      file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
+      status: pending
+    - test_name: e2e_wa3b_two_subsets_on_agentharborfs_winfsp_windows
+      description: The same scenario through AgentHarborFS WinFsp, with the host binary located. =branch_path= is =<mount>\branches\<id>\<drive-relative baseline root>=. Parking and verification succeed there under =ah branch exec=.
+      file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
+      status: pending
+    - test_name: e2e_wa3b_a_crash_after_branch_creation_is_reclaimed
+      description: With the abort point =cloned=, preparation stops after =ah branch create= returned. The next =cleanup= deletes that branch through =ah branch delete=, and =ah branch list= no longer shows it.
+      file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
+      status: pending
+      negative_control: A published instance at the same point is kept.
+    - test_name: e2e_wa3b_hosted_agentharborfs_subset_reaches_no_other_copy
+      description: Linux, FUSE, =enforced= placement, through =launch_first_command=. The session reads and writes its own root. It cannot list or open another branch, =<id>@<drive>= views, =snapshots/=, =.agentharborfs/= or its own root's =.agentharborfs/control=.
+      file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
+      status: pending
+      negative_control: Under =focus= placement only the parking directory is hidden.
+    - test_name: wa3b_maintenance_captures_with_the_shared_selection
+      description: Replaces =the_unix_copy_on_write_provider_is_zfs_through_the_daemon=. Per platform, the provider that captures the worker's baselines over =roots/= is the one the shared selection picks under the deployment's =fs-snapshots= setting (=agentharborfs= on Windows when the WinFsp host is located; =zfs= on the Linux ZFS test dataset).
+      file: crates/ah-rest-server/src/named_starting_point_maintenance.rs
+      status: pending
+    - test_name: wa3b_agentharborfs_private_paths_cover_control_and_snapshots
+      description: For a kernel-transport root =<mount>/branches/<id>/<rel>=, the private paths are =<mount>/branches=, =<mount>/snapshots=, =<mount>/.agentharborfs= and =<mount>/branches/<id>/.agentharborfs/control=. For an interpose instance they are the daemon's backstore root, its unbound endpoint and every scoped endpoint but the instance's. ZFS and Btrfs give their snapshot directories. The session's own root is never among them.
+      file: crates/ah-fs-snapshots/src/lib.rs
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Workspace-Repositories.md, specs/FS-Snapshots/FS-Snapshots-Overview.md, specs/CLI-FS-Snapshot-Provider-Selection.md
+      sections: Providers by platform; the step-2 per-platform table; the fallback paragraph; What a narrowed selection guarantees, the hosted bullet (F2)
+      summary: The providers-by-platform matrix, the fallback rule, and for hosted sessions the AgentHarborFS private paths (snapshots/, .agentharborfs/ and every per-branch .agentharborfs/control, the session's own included).
+      commits: 296034d40f1
+      approval: approved 2026-11-20 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/AgentHarborFS/AgentHarborFS-Control-Messages.md
+      sections: Security and Access Control — Interpose daemon: connections from bound processes
+      summary: The part of A2 the four daemon security fixes enforce, landed with them on the operator's direction to fix the defects first.
+      commits: d2c29f77c01
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/CLI/snapshot.md
+      sections: ah branch create (synopsis; Lifecycle hooks; new Parent bullet); list; delete; ah branch exec (new paragraphs "Branches isolated by process interposition" and "Branches inside branches"; the refusal clause)
+      summary: (F1, A1, D1, D5.) Branches form a tree of genesis with recorded parents; list shows it; delete deletes that branch only, its children stay with their recorded parent and are listed as parent <id> (deleted); ZFS promotes the dependent clone and AgentHarborFS keeps orphan snapshots. ah branch exec binds CMD to an interpose branch served by a long-lived local daemon; descendants inherit the binding; binding fails closed; an unloadable image is refused; inside a branch, exec, enter and delete reach only that branch's subtree, and a binding only moves down.
+      commits: 055c60cc498
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Composable-Branch-Agent-Workflow.md
+      sections: ah branch exec, step 1
+      summary: (F1, A1.) An interpose branch is entered by binding CMD to it. Inside a branch, only that branch's subtree is accepted.
+      commits: 055c60cc498
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/AgentHarborFS/AgentHarborFS.md
+      sections: Interpose; Interpose Mode (Key Capabilities); Interpose Mode: Critical Requirements, item 2
+      summary: (F1, A1, A6.) Launcher binding and inheritance; no defaulted binding; unloadable images refused; bound processes may create child branches and bind their descendants downward only; a branch outlives its bound processes and its children outlive it; the daemon is local and long-lived on every platform and interpose mounts no volume; a declined forward fails that open.
+      commits: 055c60cc498
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/AgentHarborFS/AgentHarborFS-Control-Messages.md
+      sections: Security and Access Control — Bound control channels (replaces "Interpose daemon: connections from bound processes"); FD-forwarding / Interpose, fd.open on failure
+      summary: (A2, D2.) Bound channels, their scope by creator, how the server decides it (scoped endpoint, kernel-attested peer), the allowed operations, and the refusals with their five error names; branch.delete on a bound channel deletes only that branch. A declined fd.open fails that open.
+      commits: 055c60cc498
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/AgentHarborFS/Branch-Directory-Architecture.md
+      sections: Control Plane
+      summary: (A2-b.) A request through a branch's own control endpoint is bound to that branch's scope; the mount-root endpoint is unbound.
+      commits: 055c60cc498
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Workspace-Repositories.md
+      sections: Preparing a session view — step 2 (composition, interpose, Windows interpose, the session's branch tree), step 3 (parking cost on AgentHarborFS), the crash paragraph, Publication is a record; What a narrowed selection guarantees, the hosted bullet (interpose)
+      summary: (C1 revised for F1, A1/A3, D1 and A6; A2-c.) The instance is a root branch of a baseline captured with ah snapshot create, made by ah branch create --from-snapshot, prepared inside the branch through ah branch exec and removed with ah branch delete. A branch made inside it has a lifetime of its own. On Windows, naming interpose is a fallback reason until WA3d. Hosted sessions reach only their own subtree; under interpose only through the scoped endpoint (amends F2 for interpose only).
+      commits: 055c60cc498
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md, specs/AgentHarborFS/AgentHarborFS-Persistence.md, specs/AgentHarborFS/AgentHarborFS-Core.md, specs/Task-Resource-Management.md
+      sections: Branch Identification; the metadata list and Reclaiming space; BranchInfo; Ownership is a tree
+      summary: (A1, D1.) Snapshots record their source branch, branches their genesis parent branch, both their creating scope; deleting a branch deletes that branch only and leaves orphan snapshots its children depend on; a child branch is a separate obligation, not reclaimed with its parent.
+      commits: 055c60cc498
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md, specs/AgentHarborFS/AgentHarborFS-Core.md, specs/AgentHarborFS/AgentHarborFS-Core-Testing.md, specs/AgentHarborFS/AgentHarborFS.md, specs/AgentHarborFS/AgentHarborFS-Control-Messages.md
+      sections: § 1.1; § 1.2 refusals; § 2.1 drive-letter aliases; § 5.1; § 5.8 (device map, defaults, T8); § 10.2; High-level flow step 2; § 21 metrics; Interpose / FD forwarding control-plane; T8
+      summary: (A6, D3.) The Windows interpose transport mounts no WinFsp volume and installs no device map; its one line of defence is hook coverage; T8 declines fail closed on every platform. Each section carries an implementation-status line until WA3d, which also removes the T8 decline on Windows.
+      commits: 055c60cc498
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Workspace-Repositories.md
+      sections: Preparing a session view — step 2 (the session's branch tree)
+      summary: (HC1, bpp-answers-2026-11-25.md Part 5.) A branch a session creates records the session and its parent; after the instance is gone it is listed as `parent <id> (deleted)` and is a cleanup obligation of its own (Task-Resource-Management.md § 1, § 6), closed by the user or a managing agent acting on the level-triggered cleanup candidates, never reclaimed with the session; a session running in it is supervised like any other (Agent-Session-Supervision.md SS-2, SS-6, § 4). No automatic reclaim and no cascade.
+      commits: this slice (WA3b D1)
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Task-Resource-Management.md
+      sections: § 6, Cleanup candidates as level-triggered inbox notifications
+      summary: (BO1, bpp-answers-2026-11-25.md Part 7.) Every live branch, ledger or catalog-only, is an abandoned-branch candidate on the same threshold; a candidate names its creating session and genesis parent, marked (deleted); an orphan is idle from the later of its own activity and its creating session's end; parentage never makes a branch reclaimable. Not yet implemented: issues/2026-11-25-cleanup-candidates-miss-catalog-only-and-orphaned-branches.org (owner: the Task-Resource-Management plan).
+      commits: this slice (WA3b D1)
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/AgentHarborFS/AgentHarborFS-Control-Messages.md, specs/Schemas/agentharborfs-control.response.logical.json
+      sections: Versioning (new paragraphs); Operations (snapshot.list, branch.list); Bound control channels (created_within kept with the object; implementation status)
+      summary: (Wire compatibility.) A field added to an SSZ container is not additive; it goes into a new container served only at a new request version, as a reply variant appended to the union. branch.list and snapshot.list gain version "2" with the genesis facts (parent_branch; source_branch, orphaned); version 1 keeps its layout; other versions are refused; a client asks at 2 and treats a version-1 answer as "genesis facts unknown". Applies the existing Versioning rule; no new decision.
+      commits: this slice (WA3b slice 3)
+      approval: amendment by the implementing agent, applying the approved Versioning rule; reported to the operator 2026-11-25
+    - spec: specs/CLI/snapshot.md, specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md, specs/AgentHarborFS/AgentHarborFS-Persistence.md
+      sections: ah branch create, "Parent"; delete; Branch Identification; Reclaiming space
+      summary: The parent is committed with a ledger obligation (ZFS, AgentHarborFS) before allocation, and with the working-copy record for a token-reclaimed branch (Git, Btrfs), which gets no ledger row. A snapshot of a deleted branch that no live branch was made from stays as an explicit snapshot (listed as an orphan) until snapshot.delete; only a snapshot with dependents is released with its last one. created_within is persisted with the object.
+      commits: this slice (WA3b slice 3)
+      approval: amendment by the implementing agent (states existing behaviour the spec was silent on, and the provider split the existing sentence left implicit); reported to the operator 2026-11-25
+    - spec: specs/Task-Resource-Management.md
+      sections: the leak-GC paragraph (new paragraph after it)
+      summary: How a ZFS promote that keeps a deleted branch's children charges the deleted branch's origin snapshot to the promoted branch (ah:branch, ah:lease-id restamped; ah:charged-from records the former owner, whose exact delete and absence check treat it as gone), and that the daemon first deletes the deleted branch's own undepended snapshots so none is moved.
+      commits: this slice (WA3b slice 4)
+      approval: amendment by the implementing agent (states the mechanism of the approved D1 promote); reported to the operator 2026-11-25
+    - spec: specs/Workspace-Repositories.md, specs/Named-Starting-Points.md, specs/Session-Starting-Points.md, specs/Credentials-Management.md, specs/Manager-Agent.md, specs/Workspaces.md, specs/Glossary.md
+      sections: every workspace-sense "session view"; the section anchor; the T1 heading and lead of "Preparing a session subset"; a new Glossary entry
+      summary: "Session view" (the narrowed workspace) becomes "session subset", which distinguishes it from the session viewer and the REST SessionView (T1(b)). Lands with the crate rename, as the first deliverable.
+      commits: not yet committed
+      approval: approved 2026-11-20 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/CLI/snapshot.md
+      sections: ah snapshot (routing paragraph; --fs-snapshots on create)
+      summary: (G1-4, A4.) ah snapshot routes local-vs-remote as ah branch does. Locally, create captures through the shared selection and records the snapshot, with the branch it was taken of, where --from-snapshot resolves it. list, show and delete address the same records. Written with the code.
+      commits: not yet committed
+      approval: approved 2026-11-20 by Zahary Karadjov (relayed by voice-mgr)
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/rest_branch_cmd.rs= (=RestBranchCreate::run_local=, =unenterable_reason=, =reclaim_local_branch=, the =ah branch exec= launcher); =crates/ah-cli/src/branch_context.rs= (=inherited_branch_view=, =claim_presence=).
+    - =crates/ah-local-db/migrations/= (=branch_workspaces=, =resource_branches=: the new =parent_branch_id= columns).
+    - =crates/ah-cli/src/agent/workspace.rs= (=prepare_inner=, =--from-snapshot= at =:993-1060=, =resolve_starting_point_record=, =detect_best_cow_provider=).
+    - =crates/ah-fs-snapshots/src/agentharborfs.rs= (=branch_from_snapshot=, =prepare_agentharborfs_workspace=, the interpose harness, =set_interpose_roots_env=, =prepare_windows_interpose_workspace=); =crates/ah-fs-snapshots/src/zfs.rs= and =btrfs.rs= (delete); =crates/ah-fs-snapshots-daemon/src/operations.rs= (=Destroy=, the new =Promote=).
+    - =crates/agentharborfs-interpose-shim/src/unix/mod.rs= (=attempt_handshake=, exec hooks); =crates/agentharborfs-core/src/vfs.rs= (=register_process_with_groups=, =find_inherited_branch=, =bind_process_to_branch_for_interpose_with_pid=, =snapshot_create_inner=, =branch_delete=, =branch_list=); =crates/agentharborfs-core/src/persist.rs= (branch records, blob reference counts); =crates/agentharborfs-daemon/src/daemon.rs= (the request dispatch; =handle_client_connection_with_options=).
+    - =crates/ah-cli/src/sandbox.rs= (=prepare_workspace_with_fallback_owned=, the interpose env and preload, =sandbox-tools=).
+    - =crates/ah-rest-server/src/executor.rs= (=provision_workspace=); =crates/ah-core/src/local_task_manager.rs= (=prepare_workspace_inner=); =crates/ah-cli/src/agent/start.rs= (=prepare_isolated_workspace=); =crates/ah-cli/src/snapshot_cmd.rs=.
+    - =crates/ah-session-view/src/view.rs= (=publish_built_baseline=, =prepare=, =verify_heads=, =hidden_paths=, =cleanup=); =crates/ah-named-starting-points/src/contraction.rs= (=deliver=).
+    - =specs/CLI/snapshot.md= § "ah branch", "ah branch exec"; =specs/AgentHarborFS/AgentHarborFS.md= § Interpose; =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Bound control channels; =specs/AgentHarborFS/Branch-Directory-Architecture.md= § Control Plane.
+
+** WA3d: Windows interpose without WinFsp, on a long-lived per-user daemon
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3b WA3e
+   :complexity: large
+   :requires: os.windows
+   :END:
+
+   Campaign work, and a dependency of the release that ships Windows =ah=
+   (=milestones/2026-11-23-Version-0.7.0-Release.milestones.org=, REL-M1).
+   Approved by Zahary Karadjov, 2026-11-25 (WA3b v5, D4, relayed by
+   voice-mgr): "D4: approve L1-L7, WinFsp CI + fixes in this campaign: yes;
+   WA3d blocks the release: yes."
+
+   *Operator (A6, Zahary Karadjov, 2026-11-20), verbatim:* "Windows interpose
+   does not involve WinFSP. It should work like the interpose mode on other
+   platforms - the involved processes get hooks which redirect all operations
+   to a locally running AgentHarborFS daemon." And (2026-11-23): "WinFsp
+   should already be fully developed and working. I vaguely remember that
+   there were some limitations in the interpose mode on Windows which was
+   precluding production usage. All gaps should be addressed as part of this
+   campaign, not filed as issues."
+
+   - *Today* (verified at =9aa60129dbf=; =LSW= is
+     =specs/Sandboxing/Local-Sandboxing-on-Windows.md=, =shim/= is
+     =crates/agentharborfs-interpose-shim/src/windows/=). By default a
+     Windows interpose session mounts a WinFsp volume, as the § 5.8
+     device-map target and the T8 per-file fallback
+     (=crates/ah-fs-snapshots/src/agentharborfs.rs:4214-4262=,
+     =crates/ah-cli/src/sandbox.rs:3507-3567=, =shim/kbp_fallback.rs=); the
+     daemon belongs to one =ah sandbox= launch; the Windows shim never binds a
+     branch; and WA3b makes a named Windows interpose branch fail closed. The
+     amended specs state the target and carry implementation-status lines
+     until this milestone lands (WA3b, D3).
+   - *Goal.* Windows interpose works as on Linux and macOS: hooks, a local
+     long-lived daemon, branches bound by =ah branch exec=, the A2 rules, no
+     mount. WinFsp stays the fully working Windows transport, and this
+     milestone proves it on CI.
+   - *Out of scope.* Nothing is filed instead of fixed.
+
+   The limitations and the fix for each (WA3b v5 §2.1):
+   - *L1, the Cygwin =fork()= hole.* The resume hook is dead code: Cygwin
+     starts the fork child without =CREATE_SUSPENDED= (flags =0x428=) and no
+     resume call fires (=shim/resume_hook.rs:70-74=, =:693-709=;
+     =touch_resume_hook_module= is empty, =:691=, called only from
+     =shim/mod.rs:304=; =try_force_inject_pid=, =:610=, has no caller). Fix:
+     delete the resume-hook scaffolding; first establish on the Windows host
+     why the shim's =CreateProcess*= hook does not already inject the fork
+     child (Cygwin's =fork= creates the child through =CreateProcessW=); then
+     hook the fork in the parent and inject into the child before its first
+     user instruction (=DetourCreateProcessWithDllEx=, or
+     =CreateRemoteThread=+=LoadLibraryW= while the parent still holds the
+     child in Cygwin's fork synchronisation). Where injection cannot be
+     confirmed (the child does not answer the shim's readiness event), the
+     parent's hook terminates the child and fails the =fork= with =EAGAIN=:
+     never an unhooked child.
+   - *L2, executables built in the branch.* Mostly works: the
+     =CreateProcess*= hooks copy a branch-built =.exe= to
+     =%TEMP%\agentharborfs-interpose-exec-<pid>\= and run the copy
+     (=shim/process_hooks.rs:1078-1131=). Gaps: only =.exe= and extensionless
+     PE (=:939-964=); sibling DLLs are not copied; a full copy per launch;
+     =CreateProcessAsUserW/A= pass through uninjected (=:2100-2112=); the
+     =LSW= census row is stale. Fix: a per-branch, content-addressed exec
+     cache (reflink or block clone where the volume has it); copy the sibling
+     DLLs the image's import table names from the same branch directory, and
+     resolve later =LoadLibrary= of branch DLLs the same way; hook
+     =CreateProcessAsUser*= like =CreateProcessW=; correct the census row.
+   - *L3, the large-file fallback to WinFsp (T8).* Over
+     =interpose-max-copy-bytes= (64 MiB) the daemon answers
+     =FORWARDING_UNAVAILABLE= and =kbp_fallback.rs= opens through the
+     device map; the net's WinFsp branch is a different core from the
+     session's daemon (=sandbox.rs:8456-8468= vs =agentharborfs.rs:4224-4231=).
+     Fix: a read-only open of a lower-only file forwards a read-only handle to
+     the lower file (no copy); an open that may write copies up in the daemon
+     with block clone (ReFS / Dev Drive =FSCTL_DUPLICATE_EXTENTS_TO_FILE=) or
+     a streamed copy, with no size limit. =interpose-max-copy-bytes= is
+     retired on Windows; =kbp_fallback.rs= is deleted.
+   - *L4, the long-lived daemon.* Today =ah sandbox= spawns a daemon per
+     session and kills it on exit, finds it only under =target/= or =PATH=,
+     Windows runs no =ah-fs-snapshots-daemon=, interpose backstores are
+     path-keyed, and packaging ships neither =agentharborfs-daemon.exe= nor
+     =agentharborfs_interpose_shim.dll= (=electron-builder.yml:414-431=). Fix:
+     one =agentharborfs-daemon= per user, started by the per-user =ah= service
+     (the registration
+     =issues/2026-11-21-nothing-registers-the-per-user-startup-service-when-agent-harbor-is-installed-on-windows.org=
+     adds), on a stable pipe =\\.\pipe\agentharborfs-<user SID>= whose DACL
+     admits only that SID; a Persistent (content-addressed) backstore, as on
+     Linux; per-branch policy through =branch.create='s =path_policy_json=.
+     The installer ships both binaries.
+   - *L5, the default WinFsp safety net.* After L1-L3 are green: delete the
+     net, the interpose arm of the device map, =safety_net_subst= and the KBP
+     fallback, and correct the code comments that describe them (WA3b v4
+     §3.2, C1-C6, and the shim's "safety net off" wording). Re-scope the 28
+     =e2e_windows_sandbox_interpose_*= tests to the net-free path.
+   - *L6, binding and A2 on Windows.* The shim binds from
+     =AGENTHARBORFS_BRANCH_ID= and fails closed on a failed bind; the daemon
+     takes the pid from =GetNamedPipeClientProcessId= at the handshake and the
+     parent from =NtQueryInformationProcess= (=InheritedFromUniqueProcessId=,
+     checked against the parent's creation time against pid reuse); scoped
+     endpoints are per-branch pipes with per-branch DACLs (D2).
+   - *L7, the rest.* Build and ship the x86 shim so 32-bit children are
+     confined; the broker residuals stay refusals; fix the ReFS file id in
+     the core
+     (=issues/2026-10-06-on-refs-a-workspace-objects-128-bit-file-id-is-not-the-hosts.org=,
+     it affects WinFsp too); amend the "measurement instrument" stance
+     (=LSW:54-56=, =AgentHarborFS.md=,
+     =milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org:12-30=)
+     once L1-L6 pass.
+
+   *Is WinFsp fully working? Not confirmed (WA3b v5 §2.2).* It is the
+   designated, packaged transport with a 96-test e2e suite, but no CI run
+   shows those tests passing: the only lane, =test-rust-windows=
+   (=.github/workflows/ci.yml:2045=), is =continue-on-error: true= and in no
+   =needs:=; =issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org=
+   found no Windows shard reached its tests in 213 jobs; without a mount the
+   e2e tests print =[skip]= and pass (=sandbox_workspace_agentharborfs_windows.rs:954=,
+   =:971-977=). Three WinFsp defects are open: an installed =ah= cannot find
+   the WinFsp host
+   (=issues/2026-11-08-ah-branch-create-agentharborfs-on-windows-cannot-find-the-winfsp-host-binary-because-it-is-searched-only-under-the-branched-repos-target-dir.org=;
+   the search fix landed in Branch-Trial M4, =2b5b09de184=, unverified on a
+   Windows host), nothing registers the per-user service (issue above), and
+   the ReFS file id (L7).
+
+*** Deliverables
+    - [ ] Tests first: every test in Verification is written and seen red on the self-hosted Windows runner (or, for L5's re-scoped tests, seen to need WinFsp) before its fix.
+    - [ ] A required Windows CI lane. =test-rust-windows= (or its successor) runs the WinFsp e2e suite and the interpose suite on the self-hosted Windows runner, is not =continue-on-error=, is in the =needs:= of the required gate, and reaches its test step (closes =issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org=). In that lane a WinFsp e2e test that finds no mount fails instead of printing =[skip]=, and the interpose cases run with WinFsp uninstalled or unreachable.
+    - [ ] The three WinFsp defects are fixed: an installed =ah= finds the WinFsp host (verified on a Windows host, closing Branch-Trial M4's open verification); the installer registers the per-user startup service; the ReFS file id is the host's (L7).
+    - [ ] L1: the resume-hook scaffolding is deleted; a Cygwin fork child is injected from the parent's =CreateProcess*= hook, or killed with the =fork= failing =EAGAIN=.
+    - [ ] L2: the per-branch content-addressed exec cache, sibling DLLs and later =LoadLibrary= of branch DLLs, =CreateProcessAsUser*= hooked, the =LSW= census row corrected.
+    - [ ] L3: read-only opens of lower-only files forward the lower handle; writes copy up in the daemon with no size limit; =interpose-max-copy-bytes= retired on Windows; =kbp_fallback.rs= deleted.
+    - [ ] L4: one per-user daemon started by the per-user =ah= service on =\\.\pipe\agentharborfs-<user SID>= (DACL: that SID only), Persistent backstore, per-branch policy; =ah branch create --fs-snapshots agentharborfs-interpose= creates a branch there owned by its ledger obligation, =ah branch delete= deletes it, =ah branch exec= binds =CMD= through the Detours launcher, =ah sandbox= with an interpose branch uses the daemon instead of spawning one; the installer ships =agentharborfs-daemon.exe= and =agentharborfs_interpose_shim.dll=.
+    - [ ] L6: the Windows shim binds and fails closed; kernel-attested pid and parent; per-branch scoped pipes; the A2 rules hold on Windows.
+    - [ ] L7: the x86 shim built and shipped; the stance text amended once L1-L6 pass.
+    - [ ] L5, last: the safety net, the interpose device-map arm, =windows_interpose_safety_net_enabled=, =InterposeConfig::safety_net_subst= and =kbp_fallback= removed, with their comments; the 28 interpose e2e tests re-scoped to the net-free path; WA3b's =wa3b_windows_interpose_branch_create_fails_closed= replaced.
+    - [ ] The spec changes below land with the code; the implementation-status lines the A6 corrections added are removed.
+
+*** Verification
+    - test_name: e2e_windows_interpose_cygwin_fork_without_exec_stays_in_the_branch
+      description: L1. MSYS2 =bash -c '( echo x > f )'= with no exec in the subshell; =f= lands in the branch and the source is unchanged; a fork child the parent cannot inject is killed and the =fork= fails with =EAGAIN=. WinFsp absent.
+      file: crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs
+      status: pending
+    - test_name: e2e_windows_interpose_runs_a_branch_built_exe_with_its_dll
+      description: L2. Build =a.exe= and =b.dll= in the branch with the toolchain in the image; =a.exe= runs and loads =b.dll=; the source has neither. WinFsp absent.
+      file: crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs
+      status: pending
+    - test_name: e2e_windows_interpose_create_process_as_user_is_injected
+      description: L2. A child started with =CreateProcessAsUserW= is injected and its writes land in the branch. WinFsp absent.
+      file: crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs
+      status: pending
+    - test_name: e2e_windows_interpose_opens_a_large_lower_file_without_winfsp
+      description: L3. A 200 MiB lower file is read, then appended to; the source is unchanged; no =agentharborfs-winfsp-host= runs. Replaces =e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount=.
+      file: crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs
+      status: pending
+    - test_name: e2e_windows_interpose_branch_outlives_its_creator
+      description: L4. Two =ah branch exec= runs share the branch after =ah branch create= exits (=cmd /c echo x > f=, then =type f=); the host workspace has no =f=. WinFsp absent.
+      file: crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs
+      status: pending
+    - test_name: e2e_windows_interpose_two_branches_in_one_daemon_are_isolated
+      description: L4. Two branches in the per-user daemon each see only their own writes; the pipe refuses another user's token.
+      file: crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs
+      status: pending
+    - test_name: e2e_windows_interpose_suite_passes_without_winfsp
+      description: L5. Every interpose case of =crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs= passes with WinFsp uninstalled, and no interpose session starts =agentharborfs-winfsp-host= or installs a device map.
+      file: crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs
+      status: pending
+    - test_name: bound_connections Windows twins
+      description: L6. The four =bound_connections= tests of WA3b, and =a2_scope_comes_from_the_scoped_endpoint=, pass against the Windows daemon over named pipes, with the pid and parent taken from the kernel.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: pending
+    - test_name: f1_shim_bind_failure_fails_closed (Windows)
+      description: L6. With =AGENTHARBORFS_BRANCH_ID= naming a branch the daemon does not hold, the shimmed process's create in the workspace fails and no file appears in the source or the default branch.
+      file: crates/agentharborfs-interpose-shim/tests/bind_failure.rs
+      status: pending
+    - test_name: e2e_windows_interpose_x86_child_is_confined
+      description: L7. =SysWOW64\cmd.exe /c "echo x> leak32.txt"= run from the sandboxed shell writes into the branch, not the host workspace. Replaces the refusal pinned by =e2e_windows_sandbox_interpose_wow64_child_is_refused_not_leaked=.
+      file: crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs
+      status: pending
+    - test_name: refs_file_id_is_the_hosts
+      description: L7. On ReFS, the 128-bit file id a workspace object reports through both transports is the host's.
+      file: crates/agentharborfs-core/src/vfs.rs
+      status: pending
+    - test_name: winfsp_e2e_fails_without_a_mount_in_the_required_lane
+      description: In the required Windows lane, a WinFsp e2e test that finds no mount fails rather than printing =[skip]=; the full WinFsp e2e suite passes there on the self-hosted Windows runner.
+      file: crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs
+      status: pending
+    - test_name: installed_ah_branch_create_finds_the_winfsp_host
+      description: On a Windows host with the installed package (no source tree), =ah branch create --fs-snapshots agentharborfs= from a repository finds =agentharborfs-winfsp-host.exe= beside =ah.exe= and creates the branch.
+      file: crates/ah-fs-snapshots/src/winfsp_host.rs
+      status: pending
+    - test_name: windows_installer_registers_the_per_user_service
+      description: After an install, the per-user =ah= startup service is registered and starts the per-user =agentharborfs-daemon= at logon.
+      file: crates/ah-sandbox-windows-e2e-tests/tests/per_user_service.rs
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md, specs/AgentHarborFS/AgentHarborFS.md
+      sections: § 1.1 (interpose transport and its stance), § 5.8, § 10.3; Interpose; KBP vs Interpose
+      summary: The Windows interpose daemon is per user and long-lived on a SID-scoped pipe; branches made by ah branch create live in it; every launch bound to a branch uses it; Cygwin fork children are injected or refused; T8 has no decline on Windows; the x86 shim confines 32-bit children; the "measurement instrument" stance is amended once L1-L6 pass. The implementation-status lines of the A6 corrections are removed. The design is approved (L1-L7); the text is written with the code.
+      commits: not yet committed
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+
+*** Modules to Study & Entry Points
+    - =crates/agentharborfs-interpose-shim/src/windows/= (=resume_hook.rs=, =process_hooks.rs=, =process_arch.rs=, =kbp_fallback.rs=, =mod.rs=).
+    - =crates/agentharborfs-daemon/src/daemon.rs= (named pipe, =windows_fd_open=); =crates/agentharborfs-core/src/vfs.rs= and =config.rs= (=interpose-max-copy-bytes=, =safety_net_subst=).
+    - =crates/ah-fs-snapshots/src/agentharborfs.rs= (=prepare_windows_interpose_workspace=, =windows_interpose_safety_net_enabled=); =crates/ah-cli/src/sandbox.rs= (the device map, the per-session daemon).
+    - =electron-builder.yml= (shipped binaries); =.github/workflows/ci.yml= (=test-rust-windows=).
+
+** WA3n: Hosted sessions on every provider can create branches
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3b
+   :complexity: large
+   :requires: os.linux os.macos os.windows
+   :END:
+
+   Campaign work, and a dependency of the release that ships Windows =ah=
+   (=milestones/2026-11-23-Version-0.7.0-Release.milestones.org=, REL-M1).
+   Approved by Zahary Karadjov, 2026-11-25 (WA3b v5, D6, relayed by
+   voice-mgr): "D6: approve WA3n; WA3n blocks the release: yes." The
+   operator's direction of 2026-11-23: hosted sessions on every provider can
+   create branches; a milestone of this campaign, not an issue.
+
+   Today F2 (approved, =296034d40f1=) hides every control plane from a hosted
+   session on FUSE, FSKit, WinFsp, ZFS and Btrfs, so =ah branch create=
+   inside fails closed. WA3b lifts that for interpose only, through a scoped
+   daemon endpoint. WA3n lifts it for the other providers without reopening
+   the baseline:
+   - *AgentHarborFS kernel transports (FUSE, FSKit, WinFsp).* Serve the
+     per-branch control endpoint =/branches/<B>/.agentharborfs/control=
+     (=specs/AgentHarborFS/Branch-Directory-Architecture.md= § Control Plane;
+     the FUSE host serves only the mount root today,
+     =crates/agentharborfs-fuse-host/src/adapter.rs:678-679=) as a *bound*
+     channel with B's A2 scope; the session's sandbox exposes only its own
+     branch's endpoint (amends F2 the way WA3b's A2-c does for interpose). A
+     child's directory is made reachable inside the session by a per-session
+     =branches/= directory the sandbox exposes and the host populates with
+     only the session's descendants.
+   - *ZFS and Btrfs.* The privileged =ah-fs-snapshots-daemon= gets a scoped
+     endpoint per hosted session (a socket bind-mounted into the session,
+     peer checked with =SO_PEERCRED= / =LOCAL_PEERPID=), confined to the
+     instance's dataset or subvolume and its descendants; a child clone or
+     subvolume is mounted into the session's mount namespace (Linux: a
+     shared-propagation =branches/= mount point prepared at launch; macOS
+     ZFS: under the session's visible root).
+   - *=ah=* inside a hosted session talks only to those scoped endpoints and
+     records the parent (D1) in the operator's ledger through the daemon, not
+     directly.
+   - WA3d is not needed for WinFsp's Windows host parts: WinFsp is already the
+     Windows transport.
+
+*** Deliverables
+    - [ ] Tests first: the five =e2e_hosted_session_creates_a_child_branch_*= tests are written and seen red (=ah branch create= fails closed inside the session today).
+    - [ ] The spec amendments below are drafted and approved before the code: the F2 hosted bullet of =specs/Workspace-Repositories.md= for the kernel transports, ZFS and Btrfs (the session reaches only its own branch's endpoint, or its scoped snapshots-daemon endpoint, and a =branches/= directory of its own descendants), and the scoped endpoint of =ah-fs-snapshots-daemon=.
+    - [ ] The FUSE, FSKit and WinFsp hosts serve =/branches/<B>/.agentharborfs/control= as a bound channel with B's A2 scope; the per-session =branches/= directory shows only the session's descendants.
+    - [ ] =ah-fs-snapshots-daemon= serves a scoped endpoint per hosted session, peer-checked by the kernel, confined to the instance's dataset or subvolume and its descendants; child clones and subvolumes are mounted into the session (Linux shared-propagation =branches/=; macOS ZFS under the visible root).
+    - [ ] =ah= in a hosted session uses only the scoped endpoints, and the parent is recorded in the operator's ledger through the daemon.
+    - [ ] The F2 negative checks rerun from inside the child pass on every provider; WA3b's =e2e_a2_hosted_kernel_transport_session_cannot_create_branches= is replaced by the FUSE case below.
+
+*** Verification
+    - test_name: e2e_hosted_session_creates_a_child_branch_fuse
+      description: Linux FUSE, =enforced=. Inside the hosted session, =ah branch create= and =ah branch exec <child> -- sh -c 'echo c > f'= succeed; =f= is in the child only; the operator's =ah branch list= shows the child under the instance; the baseline, the parked repositories and a sibling instance stay unreachable (the F2 negative checks rerun from inside the child).
+      file: crates/ah-rest-server/tests/wa3n_hosted_branching_e2e.rs
+      status: pending
+    - test_name: e2e_hosted_session_creates_a_child_branch_fskit
+      description: macOS FSKit, =enforced=. As the FUSE case.
+      file: crates/ah-rest-server/tests/wa3n_hosted_branching_e2e.rs
+      status: pending
+    - test_name: e2e_hosted_session_creates_a_child_branch_winfsp
+      description: Windows WinFsp, =enforced=. As the FUSE case.
+      file: crates/ah-rest-server/tests/wa3n_hosted_branching_e2e.rs
+      status: pending
+    - test_name: e2e_hosted_session_creates_a_child_branch_zfs
+      description: Linux ZFS (real pool), =enforced=. As the FUSE case; the child clone is mounted into the session's mount namespace, and the scoped snapshots-daemon endpoint refuses the baseline dataset and a sibling instance's.
+      file: crates/ah-rest-server/tests/wa3n_hosted_branching_e2e.rs
+      status: pending
+    - test_name: e2e_hosted_session_creates_a_child_branch_btrfs
+      description: Linux Btrfs (loop device), =enforced=. As the ZFS case, with subvolumes.
+      file: crates/ah-rest-server/tests/wa3n_hosted_branching_e2e.rs
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Workspace-Repositories.md, specs/AgentHarborFS/Branch-Directory-Architecture.md, specs/FS-Snapshots/FS-Snapshots-Overview.md
+      sections: What a narrowed selection guarantees, the hosted bullet; Control Plane; the snapshots daemon's scoped endpoint
+      summary: Amends the approved F2 text for the kernel transports, ZFS and Btrfs as this milestone describes: a hosted session reaches only its own branch's bound control endpoint (or its scoped snapshots-daemon endpoint) and a branches/ directory of its own descendants. The design is approved (D6); the text is drafted for review before the code.
+      commits: not yet committed
+      approval: pending
+
+*** Modules to Study & Entry Points
+    - =crates/agentharborfs-fuse-host/src/adapter.rs= (the control endpoint); the FSKit and WinFsp hosts' control handlers.
+    - =crates/ah-fs-snapshots-daemon/src/operations.rs= (request identity checks); =crates/ah-fs-snapshots/src/lib.rs= (hosted private paths).
+    - =specs/AgentHarborFS/Branch-Directory-Architecture.md= § Control Plane; =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Bound control channels.
 
 ** WA4: Shared execution-profile schema and revisions
    :PROPERTIES:

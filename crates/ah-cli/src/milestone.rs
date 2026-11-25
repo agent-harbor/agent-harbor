@@ -807,6 +807,79 @@ pub fn set_milestone_status_on_disk(
     Ok(())
 }
 
+/// Surgically set a milestone's `:<key>:` property to `value` in the
+/// milestone file on disk, on the page that holds the milestone, as
+/// [`set_milestone_status_on_disk`] sets `:status:`. A property the
+/// milestone does not have yet is added at the end of its drawer.
+pub fn set_milestone_property_on_disk(
+    path: &Path,
+    milestone_id: &str,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<()> {
+    let detail_page = resolve_milestone_detail_page(path, milestone_id)?;
+    let content = std::fs::read_to_string(&detail_page)?;
+    let Some(updated) = set_property_in_content(&content, milestone_id, key, value) else {
+        anyhow::bail!(
+            "milestone {milestone_id} in {} has no property drawer to record :{key}: in",
+            detail_page.display()
+        );
+    };
+    std::fs::write(&detail_page, updated)?;
+    Ok(())
+}
+
+/// `content` with milestone `milestone_id`'s `:<key>:` set to `value`: the
+/// first such line of its block rewritten, else a line added before its
+/// drawer's `:END:`, indented as the drawer is. `None` when the milestone
+/// has no drawer.
+fn set_property_in_content(
+    content: &str,
+    milestone_id: &str,
+    key: &str,
+    value: &str,
+) -> Option<String> {
+    let prefix = format!(":{key}:");
+    let mut out = String::with_capacity(content.len() + prefix.len() + value.len() + 8);
+    let mut lines = content.lines().peekable();
+    let mut done = false;
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        out.push('\n');
+        if done || !heading_matches_milestone(line, milestone_id) {
+            continue;
+        }
+        // The milestone's block: its lines up to the next heading.
+        let mut block = Vec::new();
+        while let Some(&peek) = lines.peek() {
+            if peek.trim_start().starts_with('*') {
+                break;
+            }
+            block.push(peek);
+            lines.next();
+        }
+        let replace_at = block.iter().position(|line| line.trim_start().starts_with(&prefix));
+        let end_at = block.iter().position(|line| line.trim() == ":END:");
+        for (index, line) in block.iter().enumerate() {
+            let leading: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            if Some(index) == replace_at {
+                out.push_str(&format!("{leading}{prefix} {value}\n"));
+                continue;
+            }
+            if replace_at.is_none() && Some(index) == end_at {
+                out.push_str(&format!("{leading}{prefix} {value}\n"));
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        done = replace_at.is_some() || end_at.is_some();
+        if !done {
+            return None;
+        }
+    }
+    done.then_some(out)
+}
+
 fn resolve_milestone_detail_page(path: &Path, milestone_id: &str) -> anyhow::Result<PathBuf> {
     if path.is_dir() {
         return resolve_split_directory_detail_page(path, milestone_id);
@@ -2624,6 +2697,31 @@ mod tests {
         let m2 = milestones.iter().find(|m| m.id == "M2").unwrap();
         assert_eq!(m1.complexity, "large");
         assert_eq!(m2.complexity, "", "absent :complexity: yields empty string");
+    }
+
+    /// `ah review milestone` records `:review:` in the reviewed milestone's
+    /// drawer only: added before `:END:` the first time, rewritten after.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn set_property_in_content_adds_then_rewrites_review_in_one_milestone() {
+        let content = "* Milestones\n** M1: One\n   :PROPERTIES:\n   :status: completed\n   :END:\n** M2: Two\n   :PROPERTIES:\n   :status: planned\n   :END:\n";
+        let added = set_property_in_content(content, "M1", "review", "passed 2026-11-24 by r")
+            .expect("M1 has a drawer");
+        assert_eq!(
+            added,
+            "* Milestones\n** M1: One\n   :PROPERTIES:\n   :status: completed\n   :review: passed 2026-11-24 by r\n   :END:\n** M2: Two\n   :PROPERTIES:\n   :status: planned\n   :END:\n"
+        );
+        let rewritten = set_property_in_content(&added, "M1", "review", "passed 2026-11-25 by s")
+            .expect("M1 has a drawer");
+        assert_eq!(
+            rewritten,
+            added.replace("2026-11-24 by r", "2026-11-25 by s")
+        );
+        assert!(
+            set_property_in_content("** M3: Bare\nText.\n", "M3", "review", "x").is_none(),
+            "a milestone without a drawer is refused"
+        );
+        assert!(set_property_in_content(content, "M9", "review", "x").is_none());
     }
 
     #[test]

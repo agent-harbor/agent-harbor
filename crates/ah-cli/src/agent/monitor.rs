@@ -65,8 +65,18 @@
 //! When its launch handed it a monitor endpoint for exactly its session, it
 //! reads the session's lifecycle and events through that endpoint
 //! (`DrainOp::Read`), which reads them on the trusted side in the same order
-//! the database route does — the lifecycle first — and falls back to the
-//! database only when nothing listens there.
+//! the database route does — the lifecycle first — and falls back only when
+//! nothing listens there.
+//!
+//! Outside an agent's sandbox the fallback is the database. Inside one
+//! (`AH_AGENT_SANDBOX=1`) the monitor never opens the daemon database, which
+//! may be encrypted under a key a sandbox never holds
+//! (`specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon key",
+//! item 9): its own session's monitor falls back to the daemon's
+//! session-queue route (`POST /api/v1/session-queue/monitor` on the session
+//! listener, with the session's capability token), which answers the same
+//! requests, and records its presence and deliveries there too. With neither
+//! route, or for another session's queue, it refuses.
 //!
 //! ## Tenancy
 //!
@@ -86,6 +96,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ah_notification_routing::session_reader::{DaemonQueueReader, DrainRoute, exchange_route};
 use ah_notification_routing::{
     AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, EventId, MONITOR_PRESENCE_HEARTBEAT,
     MonitorPresence, NO_EVENT_SEEN, ResolvedAgentSession, SessionLifecycle,
@@ -205,13 +216,58 @@ impl AgentMonitorArgs {
         );
 
         let own_endpoint = own_monitor_read_endpoint(&session_id, |name| std::env::var(name).ok());
+        // A process in an agent's sandbox never opens the daemon database: it
+        // holds no daemon key, and the file may be encrypted under it (SDS3,
+        // `specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon
+        // key", item 9). It reads through its launch's endpoint, else through
+        // the daemon's session-queue route, else not at all.
+        let sandboxed = ah_local_db::daemon_db_key::process_runs_in_agent_sandbox();
+        let fallback = (!sandboxed).then_some(database.as_path());
         if let Some(socket) = own_endpoint.as_deref() {
             if let Some(streamed) = self
-                .run_through_endpoint(socket, &session_id, &authenticated_org, &database)
+                .run_through_endpoint(
+                    &DrainRoute::Socket(socket.to_path_buf()),
+                    &session_id,
+                    &authenticated_org,
+                    fallback,
+                )
                 .await
             {
                 return streamed;
             }
+        }
+        if sandboxed {
+            let own = enclosing_session_from(|name| std::env::var(name).ok())
+                .is_some_and(|enclosing| enclosing == session_id);
+            let daemon = own
+                .then(|| crate::notification_drain::daemon_queue_route(DaemonQueueReader::Monitor))
+                .flatten();
+            if let Some(route) = daemon {
+                if let Some(streamed) = self
+                    .run_through_endpoint(
+                        &DrainRoute::Daemon(route),
+                        &session_id,
+                        &authenticated_org,
+                        None,
+                    )
+                    .await
+                {
+                    return streamed;
+                }
+            }
+            let reader = if own {
+                MonitorReader::Own {
+                    endpoint: own_endpoint.as_deref(),
+                }
+            } else {
+                MonitorReader::OtherSession
+            };
+            // A sandbox that hides the file says so: the refusal names how,
+            // as it always has. Either way the file is not opened.
+            return Err(match database_hidden_here(&database) {
+                Some(hidden) => refusal_for_hidden_database(&session_id, &database, hidden, reader),
+                None => refusal_in_sandbox(&session_id, reader),
+            });
         }
 
         if let Some(hidden) = database_hidden_here(&database) {
@@ -246,7 +302,7 @@ impl AgentMonitorArgs {
 
         let since = match (self.since, presence.as_ref()) {
             (Some(since), _) => since,
-            (None, Some(presence)) => own_monitor_start(&queue, presence, &target).await,
+            (None, Some(presence)) => own_monitor_start(Some(&queue), presence, &target).await,
             (None, None) => NO_EVENT_SEEN,
         };
         let mut stdout = std::io::stdout().lock();
@@ -266,24 +322,24 @@ impl AgentMonitorArgs {
         streamed
     }
 
-    /// Stream the session's queue through the monitor endpoint its launch
-    /// bound outside the sandbox (module docs, "Reading through the
-    /// endpoint"). `None` when nothing listens there, so the database route
-    /// may be tried; otherwise the stream's outcome.
+    /// Stream the session's queue through `route`: the monitor endpoint its
+    /// launch bound outside the sandbox, or the daemon's session-queue route
+    /// (module docs, "Reading through the endpoint"). `None` when nothing
+    /// listens there, so another route may be tried; otherwise the stream's
+    /// outcome. `database` is the file the presence and the note position
+    /// fall back to, `None` inside an agent's sandbox, which never opens it.
     async fn run_through_endpoint(
         &self,
-        socket: &Path,
+        route: &DrainRoute,
         session_id: &str,
         authenticated_org: &str,
-        database: &Path,
+        database: Option<&Path>,
     ) -> Option<Result<()>> {
-        use ah_notification_routing::drain_endpoint::{
-            DrainClientError, DrainOp, DrainRequest, exchange,
-        };
+        use ah_notification_routing::drain_endpoint::{DrainClientError, DrainOp, DrainRequest};
         // A first read tells a live endpoint from a dead one before anything
         // is recorded through it.
-        match exchange(
-            socket,
+        match exchange_route(
+            route,
             &DrainRequest::monitor(DrainOp::Read, Some(NO_EVENT_SEEN)),
         )
         .await
@@ -293,7 +349,7 @@ impl AgentMonitorArgs {
                     component = "ah-cli",
                     operation = "agent_monitor",
                     session_id = %session_id,
-                    "the monitor endpoint is unreachable; reading the database: {error}"
+                    "the monitor endpoint is unreachable; trying another route: {error}"
                 );
                 return None;
             }
@@ -308,8 +364,8 @@ impl AgentMonitorArgs {
             component = "ah-cli",
             operation = "agent_monitor",
             session_id = %session_id,
-            socket = %socket.display(),
-            "reading the session's queue through the monitor endpoint its launch bound"
+            route = %route.describe(),
+            "reading the session's queue through its monitor route"
         );
         // The endpoint scopes the session, its organization and its database
         // on the trusted side; the target here only names them for the
@@ -320,28 +376,57 @@ impl AgentMonitorArgs {
             status: "unknown".to_string(),
             lifecycle: SessionLifecycle::Live,
         };
-        // Opened lazily: a sandbox hides the database, and the presence's and
-        // the note position's database fallbacks then fail (logged) without
-        // the stream depending on them.
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_lazy_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(database)
-                .create_if_missing(false)
-                .busy_timeout(Duration::from_secs(5)),
+        // Opened lazily, and only outside an agent's sandbox: there the
+        // presence's and the note position's database fallbacks may run. A
+        // sandbox that hides the file makes them fail (logged) without the
+        // stream depending on them. The pool is keyed with the daemon key when
+        // the file is encrypted (SDS3, `ah_local_db::daemon_db_key`); a file
+        // with no key to be had stays unkeyed, and those fallbacks fail the
+        // same way.
+        let fallback = match database {
+            Some(database) => {
+                let options = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(database)
+                    .create_if_missing(false)
+                    .busy_timeout(Duration::from_secs(5));
+                let options = match ah_local_db::daemon_db_key::keyed_sqlite_connect_options(
+                    database,
+                    options.clone(),
+                )
+                .await
+                {
+                    Ok(keyed) => keyed,
+                    Err(error) => {
+                        debug!(%error, "the monitor's database fallbacks open without the daemon key");
+                        options
+                    }
+                };
+                let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect_lazy_with(options);
+                Some((database, pool))
+            }
+            None => None,
+        };
+        let queue = fallback
+            .as_ref()
+            .map(|(_, pool)| AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new()));
+        let presence = own_reader_presence_through(
+            &target,
+            fallback.as_ref().map(|(database, pool)| (*database, pool.clone())),
+            Some(route.clone()),
+            |name| std::env::var(name).ok(),
         );
-        let queue = AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new());
-        let presence =
-            own_reader_presence(&target, database, pool, |name| std::env::var(name).ok());
         let since = match (self.since, presence.as_ref()) {
             (Some(since), _) => since,
-            (None, Some(presence)) => own_monitor_start(&queue, presence, &target).await,
+            (None, Some(presence)) => own_monitor_start(queue.as_ref(), presence, &target).await,
             (None, None) => NO_EVENT_SEEN,
         };
         let mut stdout = std::io::stdout().lock();
         let streamed = stream_from(
             &QueueSource::Endpoint {
-                socket,
-                queue: &queue,
+                route,
+                queue: queue.as_ref(),
             },
             &target,
             since,
@@ -393,7 +478,43 @@ pub(crate) fn own_reader_presence(
     variable: impl Fn(&str) -> Option<String>,
 ) -> Option<OwnReaderPresence> {
     use crate::notification_drain::{DrainReader, inherited_endpoint_for};
+    let socket = inherited_endpoint_for(DrainReader::Monitor, &target.session_id, &variable);
+    if let Some(socket) = &socket {
+        if enclosing_session_from(&variable).is_some_and(|enclosing| enclosing == target.session_id)
+        {
+            info!(
+                component = "ah-cli",
+                operation = "agent_monitor",
+                session_id = %target.session_id,
+                socket = %socket.display(),
+                "recording this monitor's presence through the endpoint its launch bound"
+            );
+        }
+    }
+    own_reader_presence_through(
+        target,
+        Some((database, pool)),
+        socket.map(DrainRoute::Socket),
+        variable,
+    )
+}
+
+/// The presence record of the monitor streaming `target`, when it is that
+/// session's own (module docs, "Presence"): recorded through `route` when
+/// there is one, with the database behind `fallback` as the fallback for an
+/// unreachable route; with no `fallback` (inside an agent's sandbox, which
+/// never opens the database) only through `route`, and with neither, not at
+/// all.
+pub(crate) fn own_reader_presence_through(
+    target: &ResolvedAgentSession,
+    fallback: Option<(&Path, sqlx::SqlitePool)>,
+    route: Option<DrainRoute>,
+    variable: impl Fn(&str) -> Option<String>,
+) -> Option<OwnReaderPresence> {
     enclosing_session_from(&variable).filter(|enclosing| *enclosing == target.session_id)?;
+    let Some((database, pool)) = fallback else {
+        return route.map(|route| OwnReaderPresence::route_only(route, target));
+    };
     // The heartbeat runs every few seconds for the life of the session, so it
     // is the steadiest writer of the file a monitor can be: it goes to the daemon
     // that owns the file (`specs/Agent-Notification-Channel.md` § "The daemon is
@@ -404,21 +525,10 @@ pub(crate) fn own_reader_presence(
     );
     let presence =
         OwnReaderPresence::new(MonitorPresence::new(pool).with_forwarder(forwarder), target);
-    Some(
-        match inherited_endpoint_for(DrainReader::Monitor, &target.session_id, &variable) {
-            Some(socket) => {
-                info!(
-                    component = "ah-cli",
-                    operation = "agent_monitor",
-                    session_id = %target.session_id,
-                    socket = %socket.display(),
-                    "recording this monitor's presence through the endpoint its launch bound"
-                );
-                presence.through_endpoint(socket)
-            }
-            None => presence,
-        },
-    )
+    Some(match route {
+        Some(route) => presence.through_route(route),
+        None => presence,
+    })
 }
 
 /// The monitor endpoint to read `session_id`'s queue through: the one the
@@ -516,6 +626,40 @@ pub(crate) fn refusal_for_hidden_database(
     }
 }
 
+/// The error `ah agent monitor` answers with inside an agent's sandbox when
+/// no route serves the session: its launch's monitor endpoint did not answer
+/// (or none was handed) and the daemon's session-queue route is not
+/// available. A process in an agent's sandbox never opens the daemon
+/// database, whether or not the sandbox hides it: it holds no daemon key
+/// (`specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon key",
+/// item 9).
+pub(crate) fn refusal_in_sandbox(session_id: &str, reader: MonitorReader<'_>) -> anyhow::Error {
+    use ah_rest_server::data_auth::{SESSION_TOKEN_ENV, SESSION_URL_ENV};
+    match reader {
+        MonitorReader::Own { endpoint } => anyhow::anyhow!(
+            "cannot read session `{session_id}`'s notification queue from inside the agent's \
+             sandbox: {} and the daemon's session-queue route is not reachable (it needs the \
+             session's {SESSION_TOKEN_ENV} and {SESSION_URL_ENV}, and the daemon answering \
+             there). A sandboxed monitor never opens the daemon database itself",
+            match endpoint {
+                Some(endpoint) => format!(
+                    "nothing listens on the monitor endpoint its launch handed it ({})",
+                    endpoint.display()
+                ),
+                None => "its launch handed it no monitor endpoint".to_string(),
+            },
+        ),
+        MonitorReader::OtherSession => anyhow::anyhow!(
+            "cannot follow session `{session_id}` from inside the agent's sandbox: a monitor \
+             there reads only its own session's queue, through its launch's monitor endpoint \
+             or the daemon's session-queue route, and never opens the daemon database. The \
+             sessions this agent launched publish their progress (session.finished, \
+             session.slow, issue.confirmed) to this agent's own queue: stream it with `ah \
+             agent monitor` and no --session, or follow the session from outside the sandbox"
+        ),
+    }
+}
+
 /// Whose queue a refused monitor was reading ([`refusal_for_hidden_database`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum MonitorReader<'a> {
@@ -555,15 +699,15 @@ fn enclosing_session_from(variable: impl Fn(&str) -> Option<String>) -> Option<S
 /// position readable; a database the monitor cannot read at all starts it at
 /// the beginning, as a monitor always did.
 pub(crate) async fn own_monitor_start(
-    queue: &AgentEventQueue,
+    queue: Option<&AgentEventQueue>,
     presence: &OwnReaderPresence,
     target: &ResolvedAgentSession,
 ) -> EventId {
-    let position = match presence.record_delivery(NO_EVENT_SEEN).await {
-        DeliveryRecord::Recorded { note_position } => Ok(note_position),
+    let position = match (presence.record_delivery(NO_EVENT_SEEN).await, queue) {
+        (DeliveryRecord::Recorded { note_position }, _) => Ok(note_position),
         // Nothing is written on this answer, so the note's position read on
         // its own is enough to start from; every later write is recorded.
-        DeliveryRecord::Unconfirmed | DeliveryRecord::Unrecordable => {
+        (DeliveryRecord::Unconfirmed | DeliveryRecord::Unrecordable, Some(queue)) => {
             queue
                 .furthest_position(
                     &target.org_id,
@@ -572,6 +716,10 @@ pub(crate) async fn own_monitor_start(
                 )
                 .await
         }
+        // No database to read it from (inside an agent's sandbox): start at
+        // the beginning, as a monitor always did; every write is recorded
+        // before it is made.
+        (DeliveryRecord::Unconfirmed | DeliveryRecord::Unrecordable, None) => Ok(NO_EVENT_SEEN),
     };
     match position {
         Ok(position) => {
@@ -610,8 +758,10 @@ pub(crate) async fn own_monitor_start(
 /// was recorded), as for the notification hook, so an endpoint fault is never
 /// masked by a second route.
 pub struct OwnReaderPresence {
-    presence: MonitorPresence,
-    endpoint: Option<PathBuf>,
+    /// The database route, `None` inside an agent's sandbox.
+    presence: Option<MonitorPresence>,
+    /// The launch's endpoint or the daemon's route.
+    endpoint: Option<DrainRoute>,
     org_id: String,
     session_id: String,
     warned: std::sync::atomic::AtomicBool,
@@ -677,7 +827,7 @@ impl OwnReaderPresence {
     /// `presence`.
     pub fn new(presence: MonitorPresence, target: &ResolvedAgentSession) -> Self {
         Self {
-            presence,
+            presence: Some(presence),
             endpoint: None,
             org_id: target.org_id.clone(),
             session_id: target.session_id.clone(),
@@ -689,9 +839,30 @@ impl OwnReaderPresence {
     /// `socket` (the database behind [`Self::new`]'s `presence` stays the
     /// fallback for an unreachable endpoint).
     #[must_use]
-    pub fn through_endpoint(mut self, socket: PathBuf) -> Self {
-        self.endpoint = Some(socket);
+    pub fn through_endpoint(self, socket: PathBuf) -> Self {
+        self.through_route(DrainRoute::Socket(socket))
+    }
+
+    /// The same presence, recorded through `route` (the database stays the
+    /// fallback for an unreachable route, when there is one).
+    #[must_use]
+    pub fn through_route(mut self, route: DrainRoute) -> Self {
+        self.endpoint = Some(route);
         self
+    }
+
+    /// Presence for the monitor streaming `target`, recorded only through
+    /// `route`: inside an agent's sandbox, which never opens the database, so
+    /// a record the route does not take is not made.
+    #[must_use]
+    pub fn route_only(route: DrainRoute, target: &ResolvedAgentSession) -> Self {
+        Self {
+            presence: None,
+            endpoint: Some(route),
+            org_id: target.org_id.clone(),
+            session_id: target.session_id.clone(),
+            warned: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     /// Send one presence request to the endpoint, if there is one.
@@ -700,10 +871,10 @@ impl OwnReaderPresence {
         op: ah_notification_routing::drain_endpoint::DrainOp,
         through: Option<EventId>,
     ) -> Option<EndpointAnswer> {
-        use ah_notification_routing::drain_endpoint::{DrainClientError, DrainRequest, exchange};
-        let socket = self.endpoint.as_ref()?;
+        use ah_notification_routing::drain_endpoint::{DrainClientError, DrainRequest};
+        let route = self.endpoint.as_ref()?;
         Some(
-            match exchange(socket, &DrainRequest::monitor(op, through)).await {
+            match exchange_route(route, &DrainRequest::monitor(op, through)).await {
                 Ok(response) => EndpointAnswer::Answered(response),
                 Err(error @ DrainClientError::Unreachable { .. }) => {
                     debug!(
@@ -737,8 +908,11 @@ impl OwnReaderPresence {
             }
             Some(EndpointAnswer::Unreachable) | None => {}
         }
-        if let Err(error) = self
-            .presence
+        let Some(presence) = &self.presence else {
+            self.warn_once(&"no route takes this monitor's heartbeat");
+            return;
+        };
+        if let Err(error) = presence
             .heartbeat(&self.org_id, &self.session_id, position, chrono::Utc::now())
             .await
         {
@@ -766,8 +940,13 @@ impl OwnReaderPresence {
             Some(EndpointAnswer::Failed) => return DeliveryRecord::Unconfirmed,
             Some(EndpointAnswer::Unreachable) | None => {}
         }
-        match self
-            .presence
+        let Some(presence) = &self.presence else {
+            // Inside an agent's sandbox the route is the only way to record:
+            // nothing is written on this answer, and the monitor asks again.
+            self.warn_once(&"no route takes this monitor's delivery record");
+            return DeliveryRecord::Unconfirmed;
+        };
+        match presence
             .record_delivery_above(
                 &self.org_id,
                 &self.session_id,
@@ -828,7 +1007,10 @@ impl OwnReaderPresence {
             }
             Some(EndpointAnswer::Unreachable) | None => {}
         }
-        if let Err(error) = self.presence.withdraw(&self.org_id, &self.session_id).await {
+        let Some(presence) = &self.presence else {
+            return;
+        };
+        if let Err(error) = presence.withdraw(&self.org_id, &self.session_id).await {
             debug!(
                 component = "ah-cli",
                 operation = "agent_monitor",
@@ -957,6 +1139,11 @@ pub(crate) async fn open_session_pool(database: &Path) -> Result<sqlx::SqlitePoo
         .filename(database)
         .create_if_missing(false)
         .busy_timeout(Duration::from_secs(5));
+    // Keyed with the daemon key when the file is encrypted (SDS3); an
+    // encrypted file this process has no key for is refused here, naming it.
+    let options = ah_local_db::daemon_db_key::keyed_sqlite_connect_options(database, options)
+        .await
+        .with_context(|| format!("could not open {}", database.display()))?;
     sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(2)
         .connect_with(options)
@@ -1099,12 +1286,14 @@ enum QueueSource<'a> {
         queue: &'a AgentEventQueue,
         records: &'a dyn AgentSessionRecords,
     },
-    /// The monitor endpoint the launch bound outside the sandbox, which reads
-    /// the database on the trusted side (`DrainOp::Read`). `queue` is the
-    /// (hidden, lazily opened) database, for the note position's fallback.
+    /// The monitor endpoint the launch bound outside the sandbox, or the
+    /// daemon's session-queue route, which reads the database on the trusted
+    /// side (`DrainOp::Read`). `queue` is the (hidden, lazily opened)
+    /// database, for the note position's fallback; `None` inside an agent's
+    /// sandbox, which never opens it.
     Endpoint {
-        socket: &'a Path,
-        queue: &'a AgentEventQueue,
+        route: &'a DrainRoute,
+        queue: Option<&'a AgentEventQueue>,
     },
 }
 
@@ -1117,9 +1306,10 @@ struct Poll {
 }
 
 impl QueueSource<'_> {
-    fn queue(&self) -> &AgentEventQueue {
+    fn queue(&self) -> Option<&AgentEventQueue> {
         match self {
-            Self::Database { queue, .. } | Self::Endpoint { queue, .. } => queue,
+            Self::Database { queue, .. } => Some(queue),
+            Self::Endpoint { queue, .. } => *queue,
         }
     }
 
@@ -1156,11 +1346,11 @@ impl QueueSource<'_> {
                     remaining: 0,
                 })
             }
-            Self::Endpoint { socket, .. } => {
+            Self::Endpoint { route, .. } => {
                 use ah_notification_routing::drain_endpoint::{
-                    DrainOp, DrainRequest, DrainResponse, exchange,
+                    DrainOp, DrainRequest, DrainResponse,
                 };
-                match exchange(socket, &DrainRequest::monitor(DrainOp::Read, Some(cursor)))
+                match exchange_route(route, &DrainRequest::monitor(DrainOp::Read, Some(cursor)))
                     .await
                     .context("could not read the session's queue through its monitor endpoint")?
                 {
@@ -1397,14 +1587,17 @@ async fn stream_from<W: Write>(
                 // No route can ever record here, and such a session gets no
                 // note: the note's position is still readable, if not
                 // atomically.
-                DeliveryRecord::Unrecordable => queue
-                    .furthest_position(
-                        &target.org_id,
-                        &target.session_id,
-                        &ah_domain_types::tui_inject::AGENT_INJECTING_READERS,
-                    )
-                    .await
-                    .unwrap_or(NO_EVENT_SEEN),
+                DeliveryRecord::Unrecordable => match queue {
+                    Some(queue) => queue
+                        .furthest_position(
+                            &target.org_id,
+                            &target.session_id,
+                            &ah_domain_types::tui_inject::AGENT_INJECTING_READERS,
+                        )
+                        .await
+                        .unwrap_or(NO_EVENT_SEEN),
+                    None => NO_EVENT_SEEN,
+                },
             };
             last_heartbeat = Some(std::time::Instant::now());
         }
@@ -2056,7 +2249,7 @@ mod tests {
                             .through_endpoint(socket.clone()),
                         )
                     };
-                    let since = own_monitor_start(&queue, &presence, &target).await;
+                    let since = own_monitor_start(Some(&queue), &presence, &target).await;
                     let polls = 1 + jitter.next(25) as usize;
                     let mut lifecycles = vec![SessionLifecycle::Live; polls];
                     lifecycles.push(SessionLifecycle::Ended);
@@ -2823,7 +3016,7 @@ mod tests {
                     status: "running".to_string(),
                     lifecycle: SessionLifecycle::Live,
                 };
-                let since = own_monitor_start(&queue, &presence, &target).await;
+                let since = own_monitor_start(Some(&queue), &presence, &target).await;
                 let records = ScriptedRecords::new(ORG, session, &[SessionLifecycle::Ended]);
                 let mut out = Vec::new();
                 stream_events_with_presence(
@@ -3011,12 +3204,15 @@ mod tests {
             ]),
         )
         .expect("the session's own monitor records its presence");
-        assert_eq!(handed.endpoint, Some(PathBuf::from(&socket)));
+        assert_eq!(
+            handed.endpoint,
+            Some(DrainRoute::Socket(PathBuf::from(&socket)))
+        );
         // The database fallback of the heartbeat goes to the daemon too: a
         // monitor that dropped the forwarder would write the file itself every
         // five seconds for the life of the session.
         assert!(
-            handed.presence.has_forwarder(),
+            handed.presence.as_ref().is_some_and(MonitorPresence::has_forwarder),
             "the monitor's presence must be built with the daemon forwarder"
         );
         let elsewhere = own_reader_presence(

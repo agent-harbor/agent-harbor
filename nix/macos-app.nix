@@ -156,6 +156,10 @@ let
   # (AgentHarborSourceRevision) so a fleet host can tell which pinned
   # revision its app was built from.
   sourceRevision = inputs.self.rev or inputs.self.dirtyRev or "unknown";
+  # The packaged package.json carries the revision only for a clean commit
+  # (`inputs.self.rev`); a dirty or unknown tree is a development build, which
+  # reports `unknown` (specs/Packaging.md § "Version and revision stamp").
+  sourceRevisionStamp = inputs.self.rev or null;
 
   # ---- Electron main/preload/renderer bundles (platform-independent JS) ----
   electronAppDist = pkgs.stdenv.mkDerivation {
@@ -168,10 +172,10 @@ let
       pkgs.python3
     ];
     # No source revision goes into this derivation, so it is rebuilt only when
-    # its sources change: electron-app/src/main/build-info.ts (the stamp
-    # `yarn generate-build-info` writes) is not imported by the main process
-    # today, so stamping it would only defeat caching. The revision is recorded
-    # in the final bundle's Info.plist instead.
+    # its sources change. The revision is stamped into the final bundle
+    # instead: Info.plist's AgentHarborSourceRevision, and agentHarbor.revision
+    # in Contents/Resources/app/package.json, which the main process reports
+    # (specs/Packaging.md § "Version and revision stamp").
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
@@ -405,6 +409,7 @@ let
             --url-scheme ${builderConfig.protocolName}=${builderConfig.protocolScheme} \
             --info ${lib.escapeShellArg "NSSystemExtensionUsageDescription=${builderConfig.systemExtensionUsage}"} \
             --info AgentHarborSourceRevision=${sourceRevision} \
+            ${lib.optionalString (sourceRevisionStamp != null) "--source-revision ${sourceRevision}"} \
             --same-build-cli ${sameBuildCliExecutable} \
             --app-dir ${electronAppDist} \
             --resource ${cliPortable}/cli=cli \

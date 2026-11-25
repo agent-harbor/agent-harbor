@@ -390,6 +390,10 @@ mod identifier_encoding_tests {
 pub struct BranchInfo {
     pub id: BranchId,
     pub parent: Option<SnapshotId>,
+    /// The branch's genesis parent (`AgentHarborFS-Core.md` § Branching and
+    /// Branch Directory Model): the branch its snapshot was taken of. It may
+    /// no longer exist.
+    pub parent_branch: Option<BranchId>,
     pub name: Option<String>,
     /// The materialization mode used when this branch was created.
     /// See [AgentHarborFS.md §Overlay Materialization Modes] for semantics.
@@ -397,6 +401,18 @@ pub struct BranchInfo {
     /// Whether this branch is "sealed" from lower layer visibility.
     /// When true (Eager mode), files not in the upper layer are NOT visible.
     pub sealed_from_lower: bool,
+}
+
+/// A listed snapshot and its genesis facts ([`crate::FsCore::snapshot_records`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotRecord {
+    pub id: SnapshotId,
+    pub name: Option<String>,
+    /// The branch the snapshot was taken of; `None` for the lower layer.
+    pub source_branch: Option<BranchId>,
+    /// The source branch was deleted; the snapshot remains only while a
+    /// branch made from it lives.
+    pub orphaned: bool,
 }
 
 /// Snapshot byte-cost figures (Milestone 3 — AgentHarborFS-FUSE per-snapshot

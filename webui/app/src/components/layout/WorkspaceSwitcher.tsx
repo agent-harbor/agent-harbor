@@ -170,7 +170,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
 
   const Chevron = () => (
     <svg
-      class={`${props.compact ? 'h-3 w-3' : 'h-4 w-4'} flex-none transition-transform duration-200 ${isOpen() ? 'rotate-180' : ''}`}
+      class={`${props.compact ? 'h-3 w-3' : 'h-4 w-4'} flex-none transition-transform duration-base ${isOpen() ? 'rotate-180' : ''}`}
       fill="none"
       viewBox="0 0 24 24"
       stroke="currentColor"

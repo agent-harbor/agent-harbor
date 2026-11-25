@@ -215,6 +215,14 @@ impl RestHarness {
         ));
         let executor_router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
         let ui_auth: Arc<crate::data_auth::UiAuth> = Arc::default();
+        // The capability registry: the step capabilities and the connector
+        // capabilities, with the tiers the served connectors give them
+        // (Department-SaaS-Connectors.md § "The connector entries of the
+        // registry"). A failure stops the server rather than leaving it with
+        // the step capabilities alone.
+        let capability_registry = crate::handlers::connector_catalog::load_capability_registry()
+            .await
+            .expect("the capability registry");
 
         let db = match database {
             Some(database) => database,
@@ -435,7 +443,7 @@ impl RestHarness {
             ),
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -450,6 +458,7 @@ impl RestHarness {
             grantee_resolver: std::sync::Arc::new(
                 crate::grantee_resolver::StubGranteeResolver::owner(),
             ),
+            capability_registry: std::sync::Arc::new(capability_registry),
             suggestion_notifier: None,
             share_meter: None,
             grantee_sso_gate: None,
