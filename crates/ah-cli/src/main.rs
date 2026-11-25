@@ -341,6 +341,19 @@ fn main() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "Error: {error}");
             std::process::exit(ah_cli::agent_manager_cmd::ManagerOnlyRefused::EXIT_STATUS);
         }
+        // `ah cloud` prints its error in the command's output form (JSON on
+        // stdout under `--json`) and exits with the code of the spec's table
+        // (specs/3rd-Party-Agents/Claude-Code-Web.md § Commands).
+        if let Some(failed) = error.downcast_ref::<ah_cli::cloud::commands::CloudCommandFailed>() {
+            use std::io::Write as _;
+            if failed.json {
+                let _ = writeln!(std::io::stdout(), "{}", failed.to_json());
+                let _ = std::io::stdout().flush();
+            } else {
+                let _ = writeln!(std::io::stderr(), "Error: {failed}");
+            }
+            std::process::exit(failed.exit_status());
+        }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
@@ -1375,6 +1388,13 @@ async fn run() -> Result<()> {
             ah_cli::inbox_cmd::handle_inbox_command(subcommand, &config_result.config, cli.json)
                 .await
         }
+        Some(Commands::Cloud { subcommand }) => ah_cli::cloud::commands::handle_cloud_command(
+            subcommand,
+            &config_result.config,
+            cli.json,
+        )
+        .await
+        .map_err(anyhow::Error::new),
         Some(Commands::Proposals { subcommand }) => {
             ah_cli::proposals_cmd::handle_proposals_command(
                 subcommand,
