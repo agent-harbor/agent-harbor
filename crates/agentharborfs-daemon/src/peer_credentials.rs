@@ -13,6 +13,11 @@
 //! - the peer pid of the Unix socket: `SO_PEERCRED` on Linux
 //!   (<https://man7.org/linux/man-pages/man7/unix.7.html>), `LOCAL_PEERPID` on
 //!   macOS (`<sys/un.h>`);
+//! - the peer's effective uid and gid, which decide permissions and the
+//!   owner of what it creates: `SO_PEERCRED` on Linux, `getpeereid(3)` on
+//!   macOS (<https://man.freebsd.org/cgi/man.cgi?query=getpeereid>). The
+//!   handshake's uid and gid are not used; a client claiming another
+//!   identity would otherwise reach files its own could not;
 //! - the parent of a pid: field 4 of `/proc/<pid>/stat` on Linux
 //!   (<https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>),
 //!   `proc_pidinfo(PROC_PIDTBSDINFO).pbi_ppid` on macOS.
@@ -33,6 +38,10 @@ pub struct PeerProcess {
     pub pid: u32,
     /// The peer's parent process id.
     pub ppid: u32,
+    /// The peer's effective user id when it connected.
+    pub uid: u32,
+    /// The peer's effective group id when it connected.
+    pub gid: u32,
 }
 
 /// The process at the other end of the Unix socket `stream`, as the kernel
@@ -43,7 +52,7 @@ pub struct PeerProcess {
 /// must refuse such a connection: serving it under a claimed identity is the
 /// defect this module exists to close.
 pub fn peer_process(stream: &impl AsRawFd) -> io::Result<PeerProcess> {
-    let pid = peer_pid(stream.as_raw_fd())?;
+    let PeerIds { pid, uid, gid } = peer_ids(stream.as_raw_fd())?;
     if pid == 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -51,11 +60,23 @@ pub fn peer_process(stream: &impl AsRawFd) -> io::Result<PeerProcess> {
         ));
     }
     let ppid = parent_pid(pid)?;
-    Ok(PeerProcess { pid, ppid })
+    Ok(PeerProcess {
+        pid,
+        ppid,
+        uid,
+        gid,
+    })
+}
+
+/// What one query of the socket's peer credentials reports.
+struct PeerIds {
+    pid: u32,
+    uid: u32,
+    gid: u32,
 }
 
 #[cfg(target_os = "linux")]
-fn peer_pid(fd: std::os::fd::RawFd) -> io::Result<u32> {
+fn peer_ids(fd: std::os::fd::RawFd) -> io::Result<PeerIds> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -75,11 +96,15 @@ fn peer_pid(fd: std::os::fd::RawFd) -> io::Result<u32> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(cred.pid as u32)
+    Ok(PeerIds {
+        pid: cred.pid as u32,
+        uid: cred.uid,
+        gid: cred.gid,
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn peer_pid(fd: std::os::fd::RawFd) -> io::Result<u32> {
+fn peer_ids(fd: std::os::fd::RawFd) -> io::Result<PeerIds> {
     let mut pid: libc::pid_t = 0;
     let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
     // SAFETY: `pid` and `len` are valid for writes of the sizes passed.
@@ -95,11 +120,21 @@ fn peer_pid(fd: std::os::fd::RawFd) -> io::Result<u32> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(pid as u32)
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: `uid` and `gid` are valid for writes.
+    if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PeerIds {
+        pid: pid as u32,
+        uid,
+        gid,
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn peer_pid(_fd: std::os::fd::RawFd) -> io::Result<u32> {
+fn peer_ids(_fd: std::os::fd::RawFd) -> io::Result<PeerIds> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "no kernel peer credentials on this platform",
@@ -180,6 +215,39 @@ pub fn is_self_or_descendant(pid: u32, ancestor: u32) -> bool {
     false
 }
 
+/// The kernel-attested ancestors of `pid`, nearest first, up to (not
+/// including) init. Stops early at a process whose parent cannot be read.
+///
+/// The daemon binds a process it has not seen to its nearest bound
+/// ancestor's branch (`specs/CLI/snapshot.md`, "Branches isolated by process
+/// interposition"), also when a process between them never connected, so
+/// it walks these links rather than only the parents of processes that
+/// registered.
+pub fn ancestors(pid: u32) -> Vec<u32> {
+    // Bounded: a pid chain is short, and a racing exit must not loop.
+    const MAX_DEPTH: usize = 4096;
+    let mut out = Vec::new();
+    let mut current = pid;
+    for _ in 0..MAX_DEPTH {
+        match parent_pid(current) {
+            Ok(parent) if parent > 1 && parent != current => {
+                out.push(parent);
+                current = parent;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Whether the process `pid` is alive (it exists and is not a zombie
+/// waiting to be reaped, as far as `kill(pid, 0)` can tell).
+pub fn process_is_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,8 +265,20 @@ mod tests {
         let (a, _b) = UnixStream::pair().unwrap();
         let peer = peer_process(&a).unwrap();
         assert_eq!(peer.pid, std::process::id());
-        // SAFETY: getppid has no preconditions.
+        // SAFETY: getppid, geteuid and getegid have no preconditions.
         assert_eq!(peer.ppid, unsafe { libc::getppid() } as u32);
+        assert_eq!(peer.uid, unsafe { libc::geteuid() });
+        assert_eq!(peer.gid, unsafe { libc::getegid() });
+    }
+
+    #[test]
+    fn the_ancestors_of_a_child_start_with_this_process() {
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let chain = ancestors(child.id());
+        assert_eq!(chain.first(), Some(&std::process::id()));
+        // Only the child this test started.
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

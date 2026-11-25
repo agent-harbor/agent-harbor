@@ -40,15 +40,32 @@
 #![cfg(unix)]
 
 use ah_process_output::ReliableOutput;
+use std::ffi::OsString;
 use std::io::Write as _;
+#[cfg(not(target_os = "macos"))]
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Output;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "macos"))]
 use ah_activation_store::{ActivationStore, VersionId};
 use ah_cli::daemon::{DaemonPidFile, read_pid_file_opt};
 use anyhow::{Context, Result, bail};
+
+#[cfg(target_os = "macos")]
+#[path = "common/in_place_handover.rs"]
+mod in_place_handover;
+
+/// How long a daemon start or an in-place exec may take on a loaded macOS host
+/// before a test of the in-place hand-over gives up: a daemon start there can
+/// take two minutes (issue
+/// `2026-11-23-daemon-startup-takes-minutes-on-a-loaded-macos-host-and-daemon-tests-time-out`).
+/// Only a bound: every wait ends as soon as what it waits for holds.
+#[cfg(target_os = "macos")]
+const IN_PLACE_BOUND: Duration = Duration::from_secs(300);
 
 /// Per-test isolated environment plus its log.
 struct Env {
@@ -104,7 +121,13 @@ impl Env {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.ah_bin);
+        self.command_for(&self.ah_bin)
+    }
+
+    /// [`Self::command`] running `program` (an app bundle's daemon binary, or
+    /// this build's `ah`).
+    fn command_for(&self, program: &Path) -> Command {
+        let mut cmd = Command::new(program);
         cmd.env("HOME", self.root.join("home"))
             .env("AH_HOME", self.root.join("ah-home"))
             .env("XDG_STATE_HOME", self.root.join("xdg-state"))
@@ -158,6 +181,7 @@ impl Env {
 /// A daemon process this test started directly.
 struct Daemon {
     child: Child,
+    #[cfg(not(target_os = "macos"))]
     label: String,
 }
 
@@ -206,7 +230,18 @@ fn spawn_daemon_stamped(
     label: &str,
     extra_env: &[(&str, &str)],
 ) -> Result<Daemon> {
-    let mut cmd = env.command();
+    spawn_daemon_running(env, &env.ah_bin, stamp, label, extra_env)
+}
+
+/// [`spawn_daemon_stamped`], running `program`.
+fn spawn_daemon_running(
+    env: &Env,
+    program: &Path,
+    stamp: Option<&str>,
+    label: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<Daemon> {
+    let mut cmd = env.command_for(program);
     match stamp {
         Some(stamp) => cmd.env("AH_DAEMON_PAYLOAD_VERSION", stamp),
         None => cmd.env_remove("AH_DAEMON_PAYLOAD_VERSION"),
@@ -243,6 +278,7 @@ fn spawn_daemon_stamped(
     let child = cmd.spawn().context("spawning ah server start")?;
     Ok(Daemon {
         child,
+        #[cfg(not(target_os = "macos"))]
         label: label.to_string(),
     })
 }
@@ -270,6 +306,7 @@ fn wait_for_pid_file(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn stage_payload(store: &ActivationStore, version: &VersionId, ah_bin: &Path) -> Result<PathBuf> {
     let staged = store.stage_version(version.clone())?;
     std::fs::create_dir_all(staged.path().join("bin"))?;
@@ -282,6 +319,7 @@ fn stage_payload(store: &ActivationStore, version: &VersionId, ah_bin: &Path) ->
     Ok(staged.commit()?)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn run_activation(
     env: &mut Env,
     root: &Path,
@@ -289,8 +327,7 @@ fn run_activation(
     extra_env: &[(&str, &str)],
     label: &str,
 ) -> Result<(Output, Duration)> {
-    let mut cmd = env.command();
-    cmd.args([
+    let mut args: Vec<OsString> = [
         "server",
         "activate-installed-version",
         "--storage-mode",
@@ -299,17 +336,32 @@ fn run_activation(
         version.as_str(),
         "--runtime-channel",
         "test",
-    ])
-    .arg("--installed-version-dir")
-    .arg(root)
-    .arg("--activation-store")
-    .arg(&env.activation_store)
-    .arg("--pid-file")
-    .arg(&env.pid_file)
-    .arg("--control-sock")
-    .arg(&env.control_sock)
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    for (flag, value) in [
+        ("--installed-version-dir", root),
+        ("--activation-store", env.activation_store.as_path()),
+        ("--pid-file", env.pid_file.as_path()),
+        ("--control-sock", env.control_sock.as_path()),
+    ] {
+        args.push(flag.into());
+        args.push(value.as_os_str().to_os_string());
+    }
+    run_activation_with(env, args, extra_env, label)
+}
+
+/// Run `ah` with `args` (an activation), with `extra_env`, recording its output
+/// under `label` and how long it took.
+fn run_activation_with(
+    env: &mut Env,
+    args: Vec<OsString>,
+    extra_env: &[(&str, &str)],
+    label: &str,
+) -> Result<(Output, Duration)> {
+    let mut cmd = env.command();
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
@@ -336,6 +388,7 @@ fn pid_running(pid: u32) -> bool {
     ah_server::pidfile::is_pid_alive(pid) && !ah_server::pidfile::is_zombie(pid)
 }
 
+#[cfg(not(target_os = "macos"))]
 /// After any hand-over: either a running daemon owns the PID file and no
 /// other daemon of this test is running, or no daemon is running at all.
 /// Never a running daemon without a PID file.
@@ -395,6 +448,7 @@ fn stop_successor(env: &Env, successor_pid: u32) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 struct Scenario {
     env: Env,
     store: ActivationStore,
@@ -406,6 +460,7 @@ struct Scenario {
     pid_n: DaemonPidFile,
 }
 
+#[cfg(not(target_os = "macos"))]
 /// A live daemon "N" with the given extra environment, an activation store
 /// whose current version is N, and a staged N+1 that runs this build.
 fn start_scenario(test_name: &str, predecessor_env: &[(&str, &str)]) -> Result<Scenario> {
@@ -456,6 +511,7 @@ fn assert_publishes_this_builds_identity(env: &Env, pid_file: &DaemonPidFile) {
     );
 }
 
+#[cfg(not(target_os = "macos"))]
 /// Common checks for a hand-over that must succeed.
 fn assert_handover_succeeded(s: &mut Scenario, output: &Output) -> Result<DaemonPidFile> {
     assert!(
@@ -483,6 +539,9 @@ fn assert_handover_succeeded(s: &mut Scenario, output: &Output) -> Result<Daemon
 /// already asked the predecessor to drain; the hand-over completes once the
 /// predecessor lets go. The predecessor has no shutdown watchdog here, as in
 /// the 84e80e76d build the fleet manager was replacing.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn handover_completes_when_the_predecessor_drains_longer_than_the_prepare_budget() -> Result<()> {
@@ -552,6 +611,9 @@ fn unstamped_daemon_publishes_its_executable_identity() -> Result<()> {
 /// that wrapper, not of the binary it runs (`.ah-wrapped`), and not of the
 /// `AH_BIN` the coordinator inherited from an older shell (here the N
 /// generation's binary).
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn successor_behind_a_wrapper_publishes_the_identity_its_clients_compute() -> Result<()> {
@@ -614,6 +676,9 @@ fn successor_behind_a_wrapper_publishes_the_identity_its_clients_compute() -> Re
 /// A predecessor that never finishes draining (no watchdog, stalled before it
 /// releases its PID file) is forced out at the successor's drain deadline, and
 /// the hand-over completes instead of leaving a half-shut-down daemon.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn handover_forces_out_a_predecessor_that_never_finishes_draining() -> Result<()> {
@@ -654,6 +719,9 @@ fn handover_forces_out_a_predecessor_that_never_finishes_draining() -> Result<()
 /// stuck). The successor takes over without waiting for the exit, and the
 /// lingering process is forced out at the drain deadline, so no daemon is left
 /// running without a PID file.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn handover_takes_over_from_a_predecessor_lingering_after_releasing_its_pid_file() -> Result<()> {
@@ -689,6 +757,9 @@ fn handover_takes_over_from_a_predecessor_lingering_after_releasing_its_pid_file
 /// A successor too slow to prepare is abandoned before commit: the
 /// predecessor is never signalled and keeps serving with its PID file and
 /// sockets intact, and the activation pointer stays on N.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn slow_successor_prepare_rolls_back_with_the_predecessor_untouched() -> Result<()> {
@@ -778,6 +849,9 @@ fn slow_successor_prepare_rolls_back_with_the_predecessor_untouched() -> Result<
 /// so the coordinator, polling the record, published N+1 while N went on
 /// serving and reported that N "was told to drain". The fault holds the
 /// window open for a second so that it is observed deterministically.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn failed_drain_signal_leaves_the_predecessor_serving_and_the_pointer_unchanged() -> Result<()> {
@@ -944,6 +1018,7 @@ fn sigterm_drain_is_bounded_by_the_shutdown_watchdog() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 /// What a successor that opened the shared daemon database would change in
 /// it: the applied migrations (`ah_schema_migrations`, written when the open
 /// migrates), the replica registry (`server_nodes`, keyed by node id, which
@@ -990,6 +1065,9 @@ fn database_fingerprint(env: &Env) -> Result<Vec<String>> {
 /// migrates it, and a migration the successor's build adds is one the
 /// predecessor's build refuses on its next start, so the successor must not
 /// open it (nor publish the salvage extension through it) before commit.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn rolled_back_handover_leaves_the_shared_database_untouched() -> Result<()> {
@@ -1144,6 +1222,9 @@ fn wait_for_session_events(
 /// session's end. (Sessions the daemon itself spawns through its REST executor
 /// are bound to the daemon's lifetime by design and end with any daemon exit,
 /// graceful or not; see the issue file.)
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn session_runner_survives_the_predecessors_force_termination_and_reconnects() -> Result<()> {
@@ -1223,6 +1304,9 @@ fn session_runner_survives_the_predecessors_force_termination_and_reconnects() -
 /// "no daemon is running" — and the activation pointer must already name N+1
 /// (published at commit), so when the successor finishes, the running daemon
 /// and the pointer agree.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn committed_successor_still_starting_at_the_backstop_is_reported_and_owns_the_activation()
@@ -1330,6 +1414,9 @@ fn committed_successor_still_starting_at_the_backstop_is_reported_and_owns_the_a
 /// reported the hand-over as undecided with the pointer still on N while N
 /// had exited and N+1 was taking over — the running daemon and the pointer
 /// naming different versions, which c3a569ec1 had ruled out.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn unrecorded_commit_is_proven_by_the_predecessor_letting_go() -> Result<()> {
@@ -1426,6 +1513,7 @@ fn unrecorded_commit_is_proven_by_the_predecessor_letting_go() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 /// The pid of the successor named in an activation report.
 fn successor_pid_from(stderr: &str) -> Option<u32> {
     let rest = stderr.split("successor daemon pid ").nth(1)?;
@@ -1445,9 +1533,16 @@ fn fake_substrate_bin(dir: &Path, latency_s: &str) -> Result<(PathBuf, PathBuf)>
     let dir = dir.to_path_buf();
     std::fs::create_dir_all(&dir)?;
     let log = dir.join("fake-zfs-calls.log");
+    // The wall-clock time of each call, in seconds with a fraction: GNU
+    // `date` has `%N`; macOS's does not, and its Perl has `Time::HiRes`.
+    let now = if cfg!(target_os = "macos") {
+        "/usr/bin/perl -MTime::HiRes=time -e 'printf \"%.6f\", time'"
+    } else {
+        "date +%s.%N"
+    };
     let zfs = format!(
         r#"#!/bin/sh
-echo "$(date +%s.%N) $*" >> '{log}'
+echo "$({now}) $*" >> '{log}'
 sleep {latency_s}
 case "$1" in
   list)
@@ -1522,6 +1617,9 @@ fn seed_ledger(env: &Env, count: usize) -> Result<Vec<String>> {
 /// defect), every probe of a ledger target precedes the takeover and none
 /// follows it, however slow the host is. The time bound stays generous so a
 /// loaded host does not fail the fixed build.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn successor_publishes_its_pid_file_without_waiting_for_ledger_reconciliation() -> Result<()> {
@@ -1667,5 +1765,323 @@ fn successor_inherits_the_predecessors_path() -> Result<()> {
         successor.version,
         s.env.hint()
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The same guarantees through the in-place hand-over (macOS)
+// ---------------------------------------------------------------------------
+//
+// On macOS an activation hands the daemon over by exec in place
+// (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)", operator
+// decision 2026-11-20): the daemon drains, keeps its listening sockets and PID
+// file, and execs the new build under its own pid. The daemon of these tests
+// runs from an app bundle's daemon binary, which the test updates in place
+// before the public activation (`common/in_place_handover.rs`).
+
+/// A live daemon "N" running from an app bundle's daemon binary under this
+/// test's root, with the given extra environment.
+#[cfg(target_os = "macos")]
+fn start_in_place_scenario(
+    test_name: &str,
+    daemon_env: &[(&str, &str)],
+) -> Result<(Env, Daemon, DaemonPidFile)> {
+    let mut env = Env::new(test_name)?;
+    env.log(format!("test {test_name}; daemon env {daemon_env:?}"));
+    let bundle_bin = in_place_handover::bundle_daemon_bin(&env.root);
+    in_place_handover::update_bundle_in_place(&bundle_bin);
+    in_place_handover::warm(&bundle_bin);
+    in_place_handover::warm(&env.ah_bin);
+    // A loaded host can take minutes to start the new image; the hand-over
+    // must not fall back for that (the default is the daemon discovery
+    // timeout, 120 s).
+    let mut daemon_env = daemon_env.to_vec();
+    daemon_env.push(("AH_DAEMON_EXEC_READY_TIMEOUT_SECS", "600"));
+    let mut daemon = spawn_daemon_running(&env, &bundle_bin, Some("N"), "N", &daemon_env)?;
+    let pid = daemon.pid();
+    let pid_n = wait_for_pid_file(&env, IN_PLACE_BOUND, |pf| {
+        pf.pid == pid && pf.version == "N"
+    })?;
+    assert!(daemon.running(), "{}", env.hint());
+    env.log(format!("daemon N serving as pid {pid}"));
+    Ok((env, daemon, pid_n))
+}
+
+/// Update the bundle's daemon binary in place and run the public macOS
+/// activation of it, which asks the daemon to exec it in place.
+#[cfg(target_os = "macos")]
+fn hand_over_in_place(env: &mut Env, label: &str) -> Result<(Output, Duration)> {
+    let bundle_bin = in_place_handover::bundle_daemon_bin(&env.root);
+    in_place_handover::update_bundle_in_place(&bundle_bin);
+    in_place_handover::warm(&bundle_bin);
+    let args = in_place_handover::bundle_activation_args(
+        &bundle_bin,
+        &env.activation_store,
+        &env.pid_file,
+    );
+    run_activation_with(env, args, &[], label)
+}
+
+/// Whether the runner of `session_id` logged that its control link to the task
+/// manager was re-established (`ah_tui::recorder_control_link`: a link that is
+/// lost reconnects), in this test's shared log.
+#[cfg(target_os = "macos")]
+fn recorder_link_reestablished(env: &Env, session_id: &str) -> bool {
+    std::fs::read_to_string(&env.daemon_log)
+        .unwrap_or_default()
+        .lines()
+        .any(|line| {
+            line.contains("recorder control link re-established") && line.contains(session_id)
+        })
+}
+
+/// After an in-place hand-over: the PID file the new image republished names
+/// the daemon's pid, which still runs, and the bundle's (new) binary as its
+/// identity; no other process took the daemon's place.
+#[cfg(target_os = "macos")]
+fn assert_handed_over_in_place(
+    env: &Env,
+    daemon: &mut Daemon,
+    before: &DaemonPidFile,
+    output: &Output,
+) -> Result<DaemonPidFile> {
+    assert!(
+        output.status.success(),
+        "activation failed: {}; {}",
+        tail(&String::from_utf8_lossy(&output.stderr), 2000),
+        env.hint()
+    );
+    let bundle_bin = in_place_handover::bundle_daemon_bin(&env.root);
+    let after = wait_for_pid_file(env, IN_PLACE_BOUND, |pf| {
+        in_place_handover::republished_by_the_bundle_image(pf, before, &bundle_bin)
+    })?;
+    assert!(
+        daemon.running() && pid_running(after.pid),
+        "the daemon process (the job) still runs after the exec; {}",
+        env.hint()
+    );
+    assert_eq!(
+        ah_server::exec_handover::read_exec_record(&env.pid_file).map(|record| record.stage),
+        Some(ah_server::exec_handover::ExecStage::Serving),
+        "{}",
+        env.hint()
+    );
+    Ok(after)
+}
+
+/// `session_runner_survives_the_predecessors_force_termination_and_reconnects`
+/// through the in-place hand-over: a live recorded session keeps running
+/// while its daemon execs the new build (no process ends; the runner is not
+/// the daemon's child), and its recorder reconnects to the new image, which
+/// records the session's end.
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::serial(daemon_hot_upgrade_handover)]
+fn session_runner_survives_the_in_place_handover_and_reconnects() -> Result<()> {
+    let session_id = "ip-survivor";
+    let (mut env, mut daemon, pid_n) = start_in_place_scenario(
+        "session_runner_survives_the_in_place_handover_and_reconnects",
+        &[],
+    )?;
+    let mut runner = Runner::spawn(&env, session_id)?;
+    let before = wait_for_session_events(&env, session_id, 1, IN_PLACE_BOUND)?;
+    env.log(format!("events before the hand-over: {before:?}"));
+    assert!(runner.running(), "runner exited early; {}", env.hint());
+
+    let (output, _) = hand_over_in_place(&mut env, "activation")?;
+    let after_pf = assert_handed_over_in_place(&env, &mut daemon, &pid_n, &output)?;
+    env.log(format!("the new image serves: {after_pf:?}"));
+    // Well past the recorder's 250 ms parent-lifetime poll, as the
+    // overlapping counterpart waits: an observation window, not a wait for
+    // readiness.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        runner.running(),
+        "the session runner died with the in-place hand-over; {}",
+        env.hint()
+    );
+
+    std::fs::write(&runner.stop_file, b"stop")?;
+    let deadline = Instant::now() + IN_PLACE_BOUND;
+    let exit = loop {
+        if let Some(st) = runner.child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            bail!("runner did not exit after its stop file; {}", env.hint());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(exit.success(), "runner exited with {exit}; {}", env.hint());
+    // The terminal event is produced after the exec, so it can only have been
+    // recorded by the new image the recorder reconnected to.
+    let after = wait_for_session_events(&env, session_id, before.len() + 1, IN_PLACE_BOUND)?;
+    env.log(format!("events after the hand-over: {after:?}"));
+    // The runner's connection ended at the exec and was made again to the new
+    // image (the spec's answer: accepted connections end at the exec), and
+    // nothing of the session was lost: exactly its start and its end.
+    assert!(
+        recorder_link_reestablished(&env, session_id),
+        "the runner's control link was not re-established to the exec'd image; {}",
+        env.hint()
+    );
+    // Every event but the recorder's monitoring capability profile (an
+    // `Orchestration` event of kind `monitoring_capabilities` it records at
+    // the start) is a status, and the statuses are exactly start and end.
+    let statuses: Vec<_> = after
+        .iter()
+        .filter(|event| {
+            !matches!(event, ah_rest_api_contract::SessionEvent::Orchestration(o)
+                if o.kind
+                    == ah_rest_api_contract::llm_traffic_sources::KIND_MONITORING_CAPABILITIES
+                        .as_bytes())
+        })
+        .map(|event| match event {
+            ah_rest_api_contract::SessionEvent::Status(status) => Some(status.status.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![
+            Some(ah_rest_api_contract::SessionStatus::Running),
+            Some(ah_rest_api_contract::SessionStatus::Completed)
+        ],
+        "the session's events across the exec are exactly its start and its end: {after:?}; {}",
+        env.hint()
+    );
+    let named = read_pid_file_opt(&env.pid_file)?
+        .with_context(|| format!("no PID file after the hand-over; {}", env.hint()))?;
+    assert_eq!(named.pid, daemon.pid(), "{}", env.hint());
+    assert!(daemon.running(), "{}", env.hint());
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&env.root);
+    Ok(())
+}
+
+/// `successor_publishes_its_pid_file_without_waiting_for_ledger_reconciliation`
+/// through the in-place hand-over (issue
+/// `2026-10-29-hot-upgrade-successor-stuck-starting`, defect B): the image
+/// exec'd in place republishes its PID file, and records the hand-over
+/// `serving`, without waiting for the resource reconciler's per-row work, which
+/// still happens, after it.
+///
+/// The exec carries the daemon's environment into the new image, so the
+/// reconciler and the fake substrate are the daemon's from its start (with an
+/// empty ledger; its startup passes finish before the ledger is seeded). With
+/// 120 ledger rows on a substrate answering in 2 s, the startup passes alone
+/// take about 16 minutes (four probes per row); the hand-over must finish well
+/// before that (the bound is 400 s, sized for a loaded macOS host where a
+/// daemon start alone can take two minutes, as the overlapping test sizes 40 s
+/// against 50 s on Linux), and a ledger target must be probed after it. The
+/// second check is the load-independent one: with the passes awaited before
+/// the PID file (the defect), every probe of a ledger target precedes the
+/// hand-over's end and none follows it.
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::serial(daemon_hot_upgrade_handover)]
+fn in_place_image_publishes_its_pid_file_without_waiting_for_ledger_reconciliation() -> Result<()> {
+    const ROWS: usize = 120;
+    const LATENCY_S: &str = "2";
+    const BOUND: Duration = Duration::from_secs(400);
+    let test_name =
+        "in_place_image_publishes_its_pid_file_without_waiting_for_ledger_reconciliation";
+    let fake_dir = std::env::temp_dir().join(format!(
+        "ahho-fake-substrate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let (_fake_bin, zfs_log) = fake_substrate_bin(&fake_dir, LATENCY_S)?;
+    let path = format!(
+        "{}:{}",
+        fake_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    // The socket of no privileged snapshots daemon, under a short path.
+    let snapshots_socket = PathBuf::from("/tmp").join(format!(
+        "ahho-nosnap-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            % 1_000_000_000
+    ));
+    let snapshots_socket = snapshots_socket.to_str().context("socket path")?.to_string();
+    // The daemon runs the reconciler against the fake substrate only: its own
+    // deployment id, pool and privileged-daemon socket.
+    let (mut env, mut daemon, pid_n) = start_in_place_scenario(
+        test_name,
+        &[
+            ("PATH", path.as_str()),
+            ("AH_FS_RECONCILE_ENABLED", "1"),
+            ("AH_ZFS_BASE_DATASET", "fxpool/ws"),
+            ("AH_DEPLOYMENT_ID", "ahho-fixture"),
+            ("AH_FS_SNAPSHOTS_DAEMON_SOCKET", snapshots_socket.as_str()),
+        ],
+    )?;
+    // The first image's startup passes, over the empty ledger, are done
+    // before the ledger is seeded: the probes of ledger targets are all the
+    // new image's.
+    let deadline = Instant::now() + IN_PLACE_BOUND;
+    while !std::fs::read_to_string(&env.daemon_log)
+        .unwrap_or_default()
+        .contains("cleanup-candidate publish complete")
+    {
+        if Instant::now() >= deadline {
+            bail!(
+                "the first image's reconciler startup passes did not finish; {}",
+                env.hint()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let targets = seed_ledger(&env, ROWS)?;
+    let (output, elapsed) = hand_over_in_place(&mut env, "activation")?;
+    let took_over_at = std::time::SystemTime::now();
+    assert_handed_over_in_place(&env, &mut daemon, &pid_n, &output)?;
+    assert!(
+        elapsed < BOUND,
+        "the hand-over took {elapsed:?}: the new image's PID file waited for per-row reconciliation; {}",
+        env.hint()
+    );
+    // The reconciler still does its work, in the background, after the PID
+    // file: a ledger target is probed after the hand-over.
+    let took_over_secs = took_over_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or_default();
+    let deadline = Instant::now() + IN_PLACE_BOUND;
+    loop {
+        let calls = std::fs::read_to_string(&zfs_log).unwrap_or_default();
+        let probed_after = calls.lines().any(|line| {
+            let mut fields = line.splitn(2, ' ');
+            let at = fields.next().and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+            let args = fields.next().unwrap_or("");
+            at > took_over_secs && targets.iter().any(|t| args.contains(t.as_str()))
+        });
+        if probed_after {
+            break;
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "the resource reconciler never probed a ledger target after the hand-over ({} calls logged in {}); {}",
+                calls.lines().count(),
+                zfs_log.display(),
+                env.hint()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let named = read_pid_file_opt(&env.pid_file)?
+        .with_context(|| format!("no PID file after the hand-over; {}", env.hint()))?;
+    assert_eq!(named.pid, daemon.pid(), "{}", env.hint());
+    assert!(daemon.running(), "{}", env.hint());
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&fake_dir);
+    let _ = std::fs::remove_dir_all(&env.root);
     Ok(())
 }

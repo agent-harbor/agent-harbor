@@ -126,6 +126,196 @@ tail), `/agentharborfs/branches/{id}/status`,
 and any future endpoint whose data can be produced only by the live
 workspace.
 
+#### Hot-path performance architecture
+
+The hub's common operations are those of a chat server: it receives events on
+topics (sessions), fans them out to a changing set of subscribers, and gives
+late joiners the history they missed. This section holds the requirement that
+those operations are fast, the architecture that follows from it, and the
+targets they are measured against. The audit and the plan are in
+[`milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`](../../milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org).
+
+##### HPA-AREQ1: The hub's hot paths have superb performance, from in-memory state for active sessions `[status:approved]`
+
+Operator requirement (2026-11-24), verbatim: "I've tried to interact with the hub
+as currently deployed on macbook-2012 and it feels very sluggish. I think we
+should do a general audit of the algorithms being involved on the common paths
+of receiving session data, loading a session, following a session, etc, listing
+running sessions, etc. These are the operations of the hub that must work with
+superb performance. In the end of the day, the hub is just a glorified chat
+server IMO. It receives events associated with certain topics and it fans them
+out to a changing set of subscribers to these topics. All of these hot paths
+should work with in-memory representations for sessions that are still active.
+This is because the number of active sessions is naturally bounded by the LLM
+costs. Techniques for making chat servers fast should translate directly to the
+hub's performance architecture. Chat servers also need to deliver history to
+late joiners, so even our persistent AHR files and database designs can be
+evaluated against the design of proven efficient chat server designs."
+
+Stated as an outcome: the hot paths are
+
+1. **ingest**: a recording append (`POST /sessions/{id}/recording/append`, the
+   QUIC recording ingest) and the other pushes of session data;
+2. **load**: a late joiner's history of a session (`GET /sessions/{id}`,
+   `/sessions/{id}/events/history`, `/sessions/{id}/recording/{history,seek,moments,keyframes}`,
+   `/sessions/{id}/timeline`);
+3. **follow**: the live fan-out of a session's events to its subscribers
+   (`/sessions/{id}/events` SSE, `/sessions/{id}/watch`, `/s/{session_id}`);
+4. **list**: the running sessions, and the session list and inbox the WebUI and
+   the CLI poll (`GET /sessions`, `GET /inbox`, `/session-lifecycle/events`);
+5. **daemon streams**: the hub's work for the daemons' and executors' long-lived
+   streams (`/daemon-channel`, presence, routing, fleet inbox and claims).
+
+Each of them works from an in-memory representation of the sessions that are
+still active, and none of them costs more as the hub's history grows. The cost
+of a hot-path request grows only with what it returns (the events delivered, the
+rows listed). The hub's total work at a steady workload is proportional to the
+data it receives and delivers, not to the number of requests that poll it, the
+size of its databases or the length of a recording. Measured against the
+targets of HPA-AREQ2, on the reference workload, by the load harness of
+HPA-AREQ3.
+
+##### The architecture that follows from it
+
+These are the chat-server designs HPA-AREQ1 asks the hub to be evaluated
+against. Each names the rule a hot-path change is reviewed against.
+
+- **A topic per active session, held in memory.** An active session has one
+  in-memory entry in a sharded map (no registry-wide lock), created on its
+  first event and evicted a bounded time after it ends. The entry holds the
+  session's live metadata (status, title, activity state, counters), its
+  broadcast channel, its ring buffer of recent events, its recording writer, and
+  the byte offset of its last durable event. The roster of active sessions
+  (what `GET /sessions?status=running` and the inbox read) is these entries; it
+  is answered without a database query.
+- **Fan-out per topic, serialized once.** An accepted event is encoded once (the
+  SSE frame bytes, shared as `Bytes`) and published to the session's own
+  broadcast channel. A subscriber never takes a lock shared with another
+  session or with the ingest path, and the publisher never waits for a
+  subscriber.
+- **Slow consumers are dropped, not waited for.** Every subscriber has a bounded
+  queue. A subscriber that falls behind by more than the ring buffer holds is
+  told so (a `lagged` event with the sequence number it has reached) and
+  resumes from history; it never makes the publisher or another subscriber
+  wait, and the hub never buffers more than the bound for it.
+- **Late joiners: a ring buffer for the recent past, the log plus an index for
+  the rest.** A subscriber names the last sequence number it holds (SSE
+  `Last-Event-ID`). Events still in the session's ring buffer are delivered from
+  memory. Older history is read from the append-only recording through a
+  sequence-to-offset index (the AHR block index, or one kept beside it), so a
+  page of history costs the page, never a decode from the start of the
+  recording. The handover from history to live has no gap and no duplicate: the
+  subscriber is registered on the channel before the history read starts, and
+  events are de-duplicated by sequence number.
+- **Write batching and group commit.** Appends are acknowledged after they are
+  in the session's writer and the write-ahead order is fixed. Durable writes
+  (file `fsync`, database commits of derived state such as summaries and the
+  session index) are batched per writer on a short timer or size threshold, not
+  made once per append and never inside a request's critical section.
+  Derived state is maintained incrementally from the event stream, never by
+  re-reading the recording. The hub's SQLite keeps `synchronous=FULL`: the
+  operator's decision (2026-11-24), verbatim: "Let's try batching first and
+  reassess". `synchronous=NORMAL` is reconsidered only with measurements taken
+  after batching.
+- **The async workers never block.** No hot-path handler does file I/O,
+  compression or decompression, SQLite or SQLCipher work, hashing, or any lock
+  that is held across such work, on a Tokio worker. Such work runs on a bounded
+  blocking pool or a dedicated task per writer, behind a queue whose depth is
+  bounded (backpressure answers `503` with `Retry-After`, never by stalling
+  the accept loop). A synchronous lock is never held across `.await` or
+  across blocking work.
+- **The persistent format serves the hot paths.** Appending to an AHR recording
+  costs the appended bytes: the open block's state is kept in memory by the
+  active session's writer, so the tail is recovered (decompressed) at most once
+  per writer, off the async workers. Brotli level and block size are chosen so
+  that compressing a block costs a bounded time on the reference hardware and a
+  history page decodes at most one block more than it returns.
+- **History queries are indexed, paginated, and kept off the hot paths.** The
+  session list, search and inbox read history through indexes and keyset
+  pagination with a bounded page size. No hot path scans a table whose size
+  grows with history, and no polled endpoint reads a recording file.
+- **Push, not poll.** The WebUI and the CLI learn of changes to the session list
+  and the inbox from an event stream (the session-lifecycle feed and the
+  inbox stream), and fall back to polling only at a rate that costs the hub a
+  bounded amount at the reference workload.
+- **Every request and job is timed.** The hub logs each request's route,
+  status and duration, and each background job's name and duration, at a
+  level that is on by default for requests slower than their target, and it
+  exports per-route latency histograms
+  ([Fleet-Observability.md](../Fleet-Observability.md)).
+
+##### HPA-AREQ2: Measurable targets for the hot paths `[status:approved]`
+
+Approved by the operator on 2026-11-24 as proposed (relayed by
+agent-upgrades). Targets are measured on the **reference hardware** (a 4-core 2012-class x86-64 laptop, 16 GB RAM, SATA SSD, as
+macbook-2012, sharing the host with an LLM proxy) under the **reference
+workload**, shaped after macbook-2012's production on 2026-11-24:
+
+| Reference workload                 | Value                                                                                      | Production reading (2026-11-24)                 |
+| ---------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------- |
+| Active sessions `N`                | 100 (recordings written to in the last hour)                                               | 98                                              |
+| Sessions appending at once         | 20, each 1–16 KB/s, bursts to 256 KB/s; aggregate 50 KB/s                                  | 13, 37 KB/s aggregate, 15.7 KB/s max            |
+| Recording sizes of active sessions | p50 1 MB, p90 6 MB, one of 600 MB                                                          | p50 0.6 MB, p90 5.5 MB, max 562 MB              |
+| Historical sessions `H`            | 20,000 recordings, 45 GB; databases of 40 GB each                                          | 18,750 recordings, 43.9 GB; 41.9 GB and 40.0 GB |
+| Subscribers `M`                    | 50 live followers (WebUI and CLI), 10 late joiners a minute                                | (no per-route data: the hub logs no requests)   |
+| Long-lived connections             | 350 (daemons, executors, followers)                                                        | 322 established                                 |
+| Pollers                            | 20 WebUI clients and 30 CLIs polling the session list and inbox at their default intervals | (no per-route data)                             |
+
+| Target                                                                              | p50     | p99      | Notes                                                                                |
+| ----------------------------------------------------------------------------------- | ------- | -------- | ------------------------------------------------------------------------------------ |
+| **Append**: `recording/append` of ≤ 64 KB, request received → `2xx` sent            | ≤ 2 ms  | ≤ 10 ms  | p99.9 ≤ 50 ms, including the first append after a hub restart's recovery is ≤ 250 ms |
+| **Fan-out**: append accepted → frame written to every live subscriber's socket      | ≤ 5 ms  | ≤ 20 ms  | at `M` = 50 on one session, and spread over `N`                                      |
+| **Follow, first event**: subscribe (SSE request received) → first event written     | ≤ 10 ms | ≤ 50 ms  | independent of the recording's size, up to the 600 MB one                            |
+| **Load, recent**: a late joiner's last 500 events (or the ring buffer)              | ≤ 20 ms | ≤ 100 ms | independent of the recording's size                                                  |
+| **Load, older history**: a page of 500 events at any offset                         | ≤ 50 ms | ≤ 200 ms | independent of the offset and the recording's size                                   |
+| **List running**: `GET /sessions` for the running sessions                          | ≤ 5 ms  | ≤ 20 ms  | independent of `H`                                                                   |
+| **List history page**: `GET /sessions` page of 50, any filter the WebUI uses        | ≤ 20 ms | ≤ 100 ms | independent of `H` up to 10× the reference                                           |
+| **Inbox**: `GET /inbox`                                                             | ≤ 10 ms | ≤ 50 ms  |                                                                                      |
+| **Daemon stream message** (heartbeat, presence, channel answer), received → applied | ≤ 2 ms  | ≤ 10 ms  |                                                                                      |
+
+And the whole-hub targets, at the reference workload, sustained for an hour:
+
+| Whole-hub target                                                                | Value                                  | Production reading (2026-11-24)                                                                        |
+| ------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| CPU                                                                             | ≤ 0.5 core average                     | 3.3 cores average over the hub's first hour (5 Tokio workers at 31–50 %, 12 SQLite threads at 10–17 %) |
+| Bytes read (syscalls) per byte ingested                                         | ≤ 10                                   | ≈ 1,400 (189 GB read, ≈ 0.13 GB ingested, in 63 minutes)                                               |
+| Longest time a Tokio worker is busy without yielding                            | ≤ 10 ms (p99.9), never ≥ 100 ms        | stalls of seconds to minutes (2026-11-23/24 captures)                                                  |
+| Listen-queue overflow                                                           | never                                  | Recv-Q 129/128 during stalls                                                                           |
+| Resident memory                                                                 | ≤ 1.5 GB steady, no swing above 512 MB | 2–6 GB, 4.9 GB at the reading                                                                          |
+| Any hot-path p99 during a background job (compaction, migration, GC, summaries) | within its target                      | outages (SDS3, 2026-11-19 to 11-23)                                                                    |
+
+The per-path latencies are what a chat server on this hardware reaches with
+in-memory topics. The whole-hub targets are what makes them hold under load.
+The production readings show the hub misses each by one to three orders of
+magnitude today.
+
+##### HPA-AREQ3: A load harness measures the targets, before and after each change `☐ Proposed 2026-11-24`
+
+A load harness (`bench/hub-hot-paths/`) starts a local hub, seeds it with a
+history of the reference shape (scaled by a factor, 1.0 being the reference),
+and replays the reference workload: `N` sessions appending AHR frames at
+production-shaped rates, `M` SSE followers, late joiners, and the WebUI's and
+the CLI's polls at their default intervals. It reports p50, p99 and p99.9 per
+target of HPA-AREQ2, the hub's CPU, bytes read and RSS, and the longest Tokio
+worker busy period, as JSON and as a table. A request is measured by its
+start; one still open when the run's drain ends counts as incomplete. The full
+run is made on reference-class hardware before a change to a hot path lands.
+
+A scaled-down run (factor 0.05) is part of CI, gated against the stored
+baseline of the CI host. A path regresses when its p99 rises more than 25 %
+over the baseline's, or when the requests it leaves incomplete per run rise by
+more than max(1, 10 %) over the baseline's (both counts jitter between runs). Incomplete requests are a property of today's hub (the
+pathology this work tracks), so a first baseline is stored with them. A run in
+which a path's error rate is over 1 % is never stored: that is a broken harness
+or setup. An improvement (fewer incomplete requests, a lower p99) never fails
+and is reported as one. The baseline follows an improvement only through a
+manual re-baselining (`workflow_dispatch` with `update_baseline`), never
+automatically, so a lucky run never becomes the reference. Until this
+requirement is approved the gate runs report-only: it stores the baseline and
+publishes the table (step summary and artifact) and a `REGRESSION` line, but
+does not fail the build. The repository variable `HUB_PERF_GATE=enforce` makes
+it blocking.
+
 #### The enrollment channel (server ⇄ executor)
 
 The bidirectional channel between server and executor is **the
@@ -2861,6 +3051,63 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   `?settled_by=`. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
+#### Capability policy (APR-AREQ7 to APR-AREQ11)
+
+Server capability: `capability-policy.effects` (HCC-AREQ2). All additive
+(HCC-AREQ3). Behaviour:
+[Interactive-Login-Requests.md](../Interactive-Login-Requests.md) APR-AREQ7 to
+APR-AREQ11.
+
+- `GET /api/v1/capability-policy[?workspace=<ws_ULID>]`: the organization's
+  policy and the workspace's, in that order; each has `revision` and, for a
+  workspace, `preset` and `effects` (`cap` for the organization). A workspace
+  with no policy of its own is answered the tenant default, marked
+  `inherited`. A person's only (`403` for an agent credential).
+- `PUT /api/v1/capability-policy/{scope}[?workspace=]`: sets the fields the
+  body names (`ceiling`, `defaults`, `profiles`, `templates`, `preset`,
+  `effects`, `cap`) and keeps every other; an empty list clears that field.
+  `If-Match` names the revision the change is based on; a stale one is `409`
+  and nothing changes. A workspace's first write starts from the tenant default
+  it used, at that default's revision. Needs the person credential and
+  `org.change` in that workspace's org configuration; making a `spend` or
+  `binding` capability `unattended` also needs the APR-AREQ6 confirmation.
+  `400` for an unknown key, limits no matched capability can take, limits on a
+  read or local capability, or a `spend` capability left `unattended` without
+  a per-step and a period cap (the message names the capability and the key).
+- `PATCH /api/v1/capability-policy/{scope}[?workspace=]`: a JSON merge patch
+  (`application/merge-patch+json`, RFC 7396), in which `null` removes an entry;
+  otherwise as `PUT`.
+- `POST /api/v1/capability-policy/{scope}/preview[?workspace=]`: a merge patch
+  checked as a write is and not written: `{ change, confirmation, uncapped }`,
+  the change as it would be audited (every effective change per capability,
+  tier and context), `os` or `passkey` when saving needs the person's
+  confirmation, and the unattended entries with no limits.
+- `GET /api/v1/capability-policy/presets`: the six presets and their entries.
+- `GET /api/v1/capabilities[?workspace=<ws_ULID>|default][&family=][&class=]`:
+  the registry (name, family, class, bundle, refines, default cancel window,
+  limit fields, tiers); with `workspace`, each operation's effect per context
+  and its source.
+- `GET /api/v1/sessions/{id}/capability-policy`: the session's effective
+  policy (each operation's effect in the `session` context, its source and the
+  revision; a `deny` spec of the session shows as `sessionDeny`), to the
+  session's own agent credential (an SDK token of its task, or minted for that
+  session) or a person. No budget, no other session's grant, no audit entry.
+- `GET|POST /api/v1/capability-policy/workspace/pending-settlements[?workspace=]`:
+  the pending requests the policy in force would settle, and whether the
+  caller may approve each; `POST { "requestIds": [...] }` approves only the
+  selected ones, each as the caller's own approval (`decision.kind = person`),
+  with the category, spend envelope and per-request person confirmation an
+  approval by hand needs. The WebUI's "settle the N pending requests" after a
+  loosening. Both, and the preview, refuse an agent credential.
+
+A step the policy denies is refused before any request exists: `403` with
+problem type `capability-denied`, naming the capability and the key. An
+approval request records who settled it (`decision.kind`: `person`, `grant`,
+`policy`; a policy settlement adds `subject = policy:<id>@<revision>` and
+`policy = { scope, workspace, revision, key, context, effect }`), serves
+`settledBy` and, during a policy settlement's cancel window, `pendingPolicy`
+(`runsAt`; `withdraw` cancels it, noted "cancelled in the cancel window").
+
 #### Send Prompt to Existing Session
 
 - `POST /api/v1/sessions/{id}/prompt`
@@ -3436,6 +3683,7 @@ them identically:
   - `fileContent`: `{"id", "kind": "fileContent", "sessionId", "path", "query": {"snapshotId"?}}` — one file's raw content, as `GET /api/v1/sessions/{id}/files/content/{path}` (with no `Range`) would serve it there.
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
   - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
+  - ☐ `fileAction`: `{"id", "kind": "fileAction", "sessionId", "idempotencyKey", "request": <the body of POST /api/v1/sessions/{id}/file-actions>}` — a UI action on the session's workspace, applied by the origin as that route specifies ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)), answered `{"status", "body"}` with the route's answer. Only for a session the origin uploads to this server, as for `prompt`.
   - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server. The daemon opens one such stream per server, and reopens a stream that ends soon after it opened only after a backoff (Auto-Daemonization.md § Daemon as local proxy, item 6).
@@ -4272,6 +4520,48 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
   Non-2xx only for requests that never reach a question: `400` for a malformed body, `401`/`403`,
   `404` for an unknown session.
 
+<a id="ui-actions-on-session-files"></a>
+
+##### UI actions on a session's files
+
+☐ Specified (2026-11-25), not built. Requirements, routing and the holder's
+algorithm: [UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)
+(UIA-AREQ1 – UIA-AREQ12).
+
+- `POST /api/v1/sessions/{sessionId}/file-actions`
+
+  Apply one UI action (`feature.set`, `areq.approve`, `areq.reject`,
+  `areq.reword`) to one file of the session's workspace, through the process
+  that holds the session (the server itself, an enrolled executor's daemon
+  as `WorkspaceOp::FileAction`, or a direct session's origin as the
+  reverse-stream request `fileAction`). `Idempotency-Key` is required.
+
+  ```json
+  {
+    "path": "specs/Whiteboard/features/export-formats.org",
+    "baseVersion": "sha256:9f2c…",
+    "action": {
+      "kind": "feature.set",
+      "featureId": "export-formats",
+      "field": "priority",
+      "from": "P7",
+      "to": "P5"
+    }
+  }
+  ```
+
+  `200` `{ "actionId", "state": "applied", "path", "version", "rebased", "noop", "also", "indexStale", "agent": { "notification", "monitorAttached" } }`.
+  Problem+JSON refusals with a `code`, nothing changed: `409 base_mismatch`
+  (`current: { version, value }`), `409 target_missing`, `410 workspace_gone`,
+  `422 action_invalid` / `idempotency_key_reused`, `503 executor_unreachable`
+  (`via`, `retryAfterSeconds`; nothing is queued), `503 file_busy`
+  (`Retry-After`), `504 executor_no_answer` (outcome unknown; retry with the
+  same key). `403` for an agent credential, `404 session_not_found`.
+
+- `GET /api/v1/sessions/{sessionId}/file-actions/{actionId}` → the action's
+  record, its `state` now (`applied`, or `overwritten` with `overwrittenBy`
+  when a later write undid it), kept 24 h.
+
 #### Milestone Progress
 
 Endpoints for tracking task progress through milestones parsed from `.milestones.org` files. The response is grouped by milestone file because a workspace can contain more than one plan.
@@ -4725,6 +5015,59 @@ are updated.
   - Fields that have never been set are omitted from the response.
   - `open_ide_preference`, when set, is one of `vscode`, `cursor`, or `windsurf`
     and is consumed by the client-side `agent-harbor://task/...` Open IDE flow.
+  - `theme`, when set, is the user's WebUI theme, the personal setting
+    `ui.theme` as an account preference
+    ([Themes.md THM-8](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)):
+    `system` or a theme id of
+    [Themes.md THM-1](../Design-System/Themes.md#thm-1-the-themes)
+    (`dark`, `light`, `nocturne`, `fjord`, ...). The server stores it as an
+    opaque string (`ah_rest_api_contract::UserPreferences.theme`); clients
+    validate it, treat an id they do not know (one a newer release added) as
+    unset, and never overwrite it except with the user's own new choice.
+    Every surface of the account (the WebUI on any hub, the Desktop App's
+    main window and its onboarding wizard) reads it when it starts and
+    writes `{ "theme": ... }` alone on every choice. A client that gets
+    `401`, `403`, `404`, `405` or `501` here treats the theme as local only
+    (no error is shown). ☐ Planned: the server refuses (`400`) a `theme`
+    that is not 1–64 characters of `[a-z0-9-]`.
+  - ☐ `motion` (planned; operator, 2026-11-25; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
+    when set, is the user's `ui.motion` setting as an account preference:
+    `system` (follow the device's `prefers-reduced-motion`), `on` or `off`.
+    It is a field of `ah_rest_api_contract::UserPreferences`
+    (`motion: Option<String>`, merged like `theme` in `merge_preferences`)
+    and is synced by clients exactly as `theme` is. Until it is added, a
+    hub drops it from a `PUT` and never returns it, and clients keep the
+    setting on the device. The account mirror below covers it too.
+  - ☐ `motion_speed` (planned; operator, 2026-11-25: "We can also have a
+    knob for animation speed I guess"; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
+    when set, is the user's `ui.motionSpeed` setting as an account
+    preference: `slow` (×1.5), `normal` (×1) or `fast` (×0.6), the factor
+    every motion duration is multiplied by while motion is on. It is a
+    field of `ah_rest_api_contract::UserPreferences`
+    (`motion_speed: Option<String>`, merged like `theme`) and is synced by
+    clients exactly as `theme` is; until it is added, clients keep it on
+    the device. The account mirror below covers it too.
+  - ☐ **Account mirror of `theme`** (planned; Themes.md THM-8a). On a local
+    single-user server the document above belongs to the machine, so a
+    theme chosen there would not reach the user's other machines or the
+    hosted app. When the local server holds a platform session (`ah login`,
+    the onboarding wizard's Connect Account step), it mirrors the `theme`
+    field (and `motion` and `motion_speed` once they exist; only those fields) with the signed-in account's preferences on the
+    platform hub (`GET`/`PUT {platform}/api/v1/user/preferences` with the
+    session's credential):
+    - `GET` answers with the account's `theme` when the platform answers
+      within 2 s, writing it into the local file; otherwise with the local
+      file's value. The other fields always come from the local file.
+    - `PUT` with `theme` writes the local file first and answers from it,
+      then forwards `{ "theme": ... }` to the platform; a forward that fails
+      is retried on the next `GET` that reaches the platform (a
+      `theme_unsynced` flag in the local file marks it, and while it is set
+      the local value is pushed instead of pulled).
+    - On sign-in the account's value, when it has one, replaces the local
+      one; when the account has none and the local file has one, the local
+      one is pushed (Themes.md THM-8e).
+    - Without a platform session nothing changes: the local file is the
+      only store.
   - `show_real_cost` (boolean; approved by the operator on 2026-11-14;
     `ah_rest_api_contract::UserPreferences.show_real_cost`, merged like the other
     fields), when unset `true`, is the WebUI's **Show real cost** choice: the
@@ -5486,6 +5829,18 @@ request to `latest`
 ☐ TODO (ux-ledger): the in-place card edit replaces the proposal-record path,
 which the operator struck on 2026-11-19.
 
+☐ UI actions (2026-11-25, [UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)
+UIA-AREQ12): approve, reject and reword take `expect: { stage, title, text }` (the
+card as the operator read it) and an `Idempotency-Key`. When a live session's
+workspace holds the card, the edit is applied there by the session's executor
+(the answer adds `appliedIn: { sessionId, path, version }` and
+`approval.landing.via: "session"`), and refusals are those of
+`POST /api/v1/sessions/{id}/file-actions`: `409 base_mismatch` with
+`current.areq` (the `AreqEntry` now), `503 executor_unreachable` (nothing is
+recorded or queued, and the landing path is not used in its place),
+`504 executor_no_answer`. With no live session holding it, the landing path
+below stands. The approval is recorded once the edit is applied or prepared.
+
 ###### `POST /api/v1/areqs/{key}/approve`
 
 Body (optional): `{ "title"?: string, "text"?: string }`: approve as reworded,
@@ -5535,7 +5890,7 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "lastTurn": { "seq": 4, "author": "manager", "preview": "First 200 chars...", "at": "..." },
   "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
   "summary": null,                      // written on expiry (FM-AREQ48), Markdown
-  "currentSessionId": null              // the live fork serving the current turn (null until delivery lands)
+  "currentSessionId": "s_01JD...",      // the session that answered the latest Manager turn, which takes the next message within conversation-stickiness-secs; null before one
 }
 ```
 
@@ -5913,7 +6268,7 @@ Endpoints for TaskDetails page file browsing and diff viewing:
   }
   ```
 
-- `GET /api/v1/sessions/{id}/files/content/{filePath}` → Get raw file content from the selected/head snapshot. Supports byte `Range` requests and returns `206 Partial Content` with `Content-Range` for satisfiable ranges, `416 Range Not Satisfiable` with `Content-Range: bytes */<size>` for unsatisfiable ranges, and `Accept-Ranges: bytes`. The response body is raw bytes, not JSON.
+- `GET /api/v1/sessions/{id}/files/content/{filePath}` → Get raw file content from the selected/head snapshot. ☐ It answers `ETag: "sha256:<hex>"`, the whole file's version, which a UI action carries as its `baseVersion` ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)). Supports byte `Range` requests and returns `206 Partial Content` with `Content-Range` for satisfiable ranges, `416 Range Not Satisfiable` with `Content-Range: bytes */<size>` for unsatisfiable ranges, and `Accept-Ranges: bytes`. The response body is raw bytes, not JSON.
 
 - `GET /api/v1/sessions/{id}/diff/{filePath}?context=3` → Get a per-file diff chunk using the M9 snapshot diff service.
 
@@ -6741,18 +7096,19 @@ Accepted event types (minimum set):
   4. Substring matches in full path
   5. Fuzzy character sequence matches (lowest score)
 
-  Status (audited 2026-11-24 against `crates/ah-rest-server/src/services.rs`
-  `RepositoryService::autocomplete`): `files` lists the VCS-tracked files
-  ranked by fixed tiers (exact, prefix, basename prefix, basename substring,
-  path substring, in-order fuzzy), not Nucleo and with no basename bonus, and
-  ignores `include_hidden`; `workflows` reads only `*.yaml`/`*.yml` under
-  `.agents/workflows/` (the workflow runtime's script and `.txt` workflows are
-  missed); `workspace-terms` returns no `context` and no ghost parts; `paths`
-  answers `404` for a directory outside the repository root and for `~`;
-  `commands` has no shell builtins and no descriptions. `types` is matched by
-  substring. This route stays for repository browsing; composers use
-  [Composer Autocomplete](#composer-autocomplete), which supersedes it for
-  prompt completion and whose ranking each type here must share.
+  Status (2026-11-25, branch `ux-gaps`): built as described, with the
+  composers' shared matcher (`crates/ah-composer-complete`, also the TUI
+  dashboard's): `files` lists the tracked files and their directories,
+  ranked by the Nucleo fuzzy match with the basename bonus, and
+  `include_hidden: false` leaves out every path with a dot segment;
+  `workflows` lists every workflow file of `.agents/workflows/` (scripts,
+  `.txt`, `.yaml`/`.yml`) with its description; `workspace-terms` carries
+  `context: "workspace term"` and the response's `workspaceTermsGhost`
+  (`{shared, shortest}`); `commands` adds the shell builtins, each with its
+  description; on a single-user server `paths` completes any directory and
+  `~` (a shared server keeps the repository-root rule). `types` is still
+  matched by substring. This route stays for repository browsing; composers
+  use [Composer Autocomplete](#composer-autocomplete).
 
   Results within each category are sorted by `relevanceScore` in descending order. This endpoint is optimized for low latency (target: sub-50ms response time) to support real-time autocomplete.
 
@@ -6764,7 +7120,7 @@ Accepted event types (minimum set):
 
 #### Composer Autocomplete
 
-☐ Proposed (operator, 2026-11-24: "It's quite possible that the auto-complete
+Built (2026-11-25, branch `ux-gaps`; operator, 2026-11-24: "It's quite possible that the auto-complete
 is more developed in the TUI dashboard. Most of its logic shuold exists in the
 server. The REST API related to it must be feature complete"). The completion
 of every prompt composer (the WebUI's, the TUI's in remote mode, the editor
@@ -6888,14 +7244,24 @@ needle, tokenStart: Option<u32>, tokenEnd: Option<u32>, mode, items,
 ghost: Option<ComposerGhostText>, indexing: bool }`. The TypeScript mirror
   is `js-libs/rest-client/src/types.ts` (`ComposerAutocomplete*`).
 
-- Status: not served yet. Until it is, the WebUI asks
-  [Repository Autocomplete](#repository-autocomplete) for the context's
-  repository (WAC-AREQ6), which cannot offer a session's workspace, the
-  agent's commands or the ghost parts.
+- Status: served (`crates/ah-rest-server/src/handlers/composer.rs`, tests
+  `crates/ah-rest-server/tests/composer_autocomplete.rs`). Where it departs
+  from the text above:
+  - `branch` is accepted, and the files are those of the repository's
+    current checkout;
+  - `workspace_id` completes against the repository of the caller's newest
+    session that names one of the scope's repositories, else the newest
+    registered repository (no workspace-to-repository mapping exists yet);
+  - the file index is built on request and kept 5 s, so `indexing` is
+    `false` for files; for terms it says whether the term index is still
+    being built;
+  - the agent's commands come from a table of each harness's slash commands
+    (`ah-composer-complete` `agent_commands`; Claude Code, Codex, Gemini and
+    Qwen, OpenCode, Copilot), not from the agent itself.
 
 #### Prompt History
 
-☐ Proposed (operator, 2026-11-24, as above). The operator's earlier prompts
+Built (2026-11-25, branch `ux-gaps`; operator, 2026-11-24, as above). The operator's earlier prompts
 where a composer sends, for ↑ in an empty composer (Task-Entry-TUI-PRD §3.1
 `keys:history-prev`; WebUI-PRD WAC-AREQ4).
 
@@ -6910,7 +7276,11 @@ where a composer sends, for ↑ in an empty composer (Task-Entry-TUI-PRD §3.1
 - Contract types: `PromptHistoryQuery { mode?, repositoryId?, sessionId?,
 workspaceId?, limit? }`, `PromptHistoryItem { text, at, sessionId? }`,
   `PromptHistoryResponse { items }`.
-- Status: not served yet; without it ↑ moves the caret only.
+- Status: served (`handlers/composer.rs` `prompt_history`). A session's
+  messages are its `user_input` events of type `text` (the caller's, when
+  the event names a user); "the caller's" task prompts are the sessions
+  whose task the caller created, and every session on a single-user server,
+  which records no user. A `workspace_id` does not narrow the list yet.
 
 #### Starting Points
 
@@ -7126,8 +7496,8 @@ fail closed with a server error; they are never projected as empty-agent drafts.
   - `GET /api/v1/repositories/{id}/branches` → List branches for a specific repository. Returns branch information including names, default branch status, and last commit info.
   - `GET /api/v1/repositories/{id}/files` → List files tracked by VCS for a specific repository. Returns file paths and metadata.
   - `GET /api/v1/repositories/{id}/autocomplete?q=<query>&types=<types>&limit=<n>` → Autocomplete for files, workflows, workspace terms, absolute paths, and shell commands of one repository.
-  - `GET /api/v1/autocomplete?trigger=&needle=&mode=&repository_id=|session_id=|workspace_id=` → The composers' completion by mode ([Composer Autocomplete](#composer-autocomplete), proposed).
-  - `GET /api/v1/prompt-history` → The caller's earlier prompts where a composer sends ([Prompt History](#prompt-history), proposed).
+  - `GET /api/v1/autocomplete?trigger=&needle=&mode=&repository_id=|session_id=|workspace_id=` → The composers' completion by mode ([Composer Autocomplete](#composer-autocomplete)).
+  - `GET /api/v1/prompt-history` → The caller's earlier prompts where a composer sends ([Prompt History](#prompt-history)).
   - `GET /api/v1/workspaces` → The workspace catalog of the caller's team (see [Workspaces](#workspaces)).
   - `GET /api/v1/workspaces/{id}` → One catalog workspace with its enrollment.
 
@@ -8118,10 +8488,12 @@ SHA-256 of a token; its value appears once, in the issue response.
   again; its revoked tokens stay revoked.
 - `POST /api/v1/llm-proxy/service-tokens` (owner/operator) → `201`
   `IssuedLlmProxyToken`. Body `{ "name": "...", "expires_in_seconds"?: ...,
-"scopes"?: ["account-limits:write", "llm-usage:write"] }` (no expiry and no scope by default;
+"scopes"?: ["account-limits:write", "account-limits:read", "llm-usage:write"] }` (no expiry and no scope by default;
   an unknown scope is `400`). `account-limits:write` lets the proxy post its
   limit observations to `POST /api/v1/account-limits/observations:batch`
-  (Account Limits Dashboard AL15; used from AL17). `llm-usage:write` lets it post the
+  (Account Limits Dashboard AL15; used from AL17). `account-limits:read` lets it read
+  `GET /api/v1/account-limits/{account_id}/history` and no other route (the unspent-limits-loss
+  exporter, Loss Metrics LSM2b). `llm-usage:write` lets it post the
   usage records of the requests it serves to `POST /api/v1/llm-proxy/usage`
   (LRC-AREQ1), and poll for and answer the context-breakdown asks of the
   sessions it serves (LRC-AREQ4, below). Token listings carry the

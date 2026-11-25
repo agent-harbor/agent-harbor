@@ -1,0 +1,38 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-claude-cloud"
+description = "Client for the Claude Code for web cloud-session API (list, get, events, send) and the cloud-session state mapping"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# specs/3rd-Party-Agents/Claude-Code-Web.md § Design: API client, states,
+# registry, `list` / `status` / `log` / `send` (CLD-M2). The crate is a
+# library: errors are typed (`CloudError`), never a process exit, and it never
+# refreshes a login (CLD-AREQ6, CLD-AREQ13).
+
+[dependencies]
+# `created_at` / `last_event_at` are RFC 3339 strings; the registry stores ms.
+chrono = { workspace = true }
+# The default config dir is `~/.claude`.
+dirs = { workspace = true }
+# The cloud-session HTTPS calls (rustls, as every other API client here).
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# The base URL and its override check.
+url = { workspace = true }
+# The fresh v4 `uuid` of every sent user message.
+uuid = { workspace = true }
+
+[dev-dependencies]
+# The fixture server of the client tests (`tests/common/mod.rs`), the same
+# axum line `ah-cred-test-server` uses.
+axum = { version = "0.7", features = ["tokio"] }
+tempfile = { workspace = true }
+tokio = { workspace = true }

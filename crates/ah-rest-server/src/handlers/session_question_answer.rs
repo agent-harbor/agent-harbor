@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 
 use crate::ServerResult;
 use crate::error::ServerError;
-use crate::handlers::sessions::require_tenant_session;
+use crate::handlers::sessions::require_tenant_session_row;
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::state::AppState;
 
@@ -129,7 +129,7 @@ pub async fn respond_to_session_question(
     Path((session_id, request_id)): Path<(String, String)>,
     Json(request): Json<RespondToFeedbackRequest>,
 ) -> ServerResult<Json<Value>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
 
     // A feedback request of this session: the task-scoped route's answer.
     if let Ok(fid) = request_id.parse::<i64>() {

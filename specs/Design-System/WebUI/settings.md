@@ -1,4 +1,4 @@
-<!-- cspell:words channelsettings executorsummary extrasdefaulteditors scroller voicepanel -->
+<!-- cspell:words channelsettings executorsummary extrasdefaulteditors scroller voicepanel configuraton -->
 
 # Settings, account limits and the shared secondary-page controls (SET)
 
@@ -253,8 +253,8 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
   900 px all eight fit or scroll without wrapping (they need ~900 px at 16 px
   padding: use 12 px padding or a scroller). The selected tab is also in the
   URL (`?tab=voice`) so a deep link and the story `initialTab` agree (audit).
-- **SET-51 General.** Rows: Theme, Default IDE (VS Code / Cursor /
-  Windsurf), Activity Lines (number 1–10). Each row per SET-5, each control
+- **SET-51 General.** Rows: Theme, Motion, Motion speed, Default IDE (VS
+  Code / Cursor / Windsurf), Activity Lines (number 1–10). Each row per SET-5, each control
   per SET-10–SET-16, each with a save model (SET-22).
   - **Theme** is a full-width card: the label "Theme", a one-line
     description, and below them the same theme list as the hamburger menu's
@@ -280,7 +280,14 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     arrow key moves to the previous or next card (wrapping) and chooses it,
     Home/End the first and last, Space or a click chooses the focused card.
   - A choice applies the theme at once to the whole page and saves the
-    personal setting `ui.theme` (auto-save, SET-22). The menu and the page
+    personal setting `ui.theme` (auto-save, SET-22), which is an account
+    preference ([Themes.md THM-8](../Themes.md#thm-8-the-theme-is-an-account-preference)):
+    it is written to the account's `theme` (`PUT /api/v1/user/preferences`)
+    and every other surface of the account shows it. No saved/failed
+    feedback is shown for that write (THM-8f): the theme on screen is the
+    confirmation, and a write that could not reach the hub is sent again by
+    the next sync. The same grid is
+    the theme step of first-run onboarding (THM-9). The menu and the page
     share one state (`useTheme`), so a theme chosen here is the checked item
     of the menu's submenu and the "Theme" row's trailing name, and the other
     way round. There is no native select for the theme. Coordinator,
@@ -289,6 +296,20 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     ThemePreview items (as a radio group laid out for a page, e.g. a grid of
     preview cards), sharing the VM/state with the menu so a choice in one
     shows in the other. Delete the native select."
+  - **Motion** and **Motion speed** (the operator, 2026-11-25: "The use of
+    animations should be controlled by a configuraton value everywhere";
+    "We can also have a knob for animation speed I guess") are SET-5 rows
+    under Theme, each a shared `.segmented` control that is a
+    `role="radiogroup"` of `radio`s: Motion is System / On / Off, the
+    personal setting `ui.motion` (System, the default, follows the OS's
+    reduced-motion preference); Motion speed is Slow / Normal / Fast
+    (×1.5 / ×1 / ×0.6, the default Normal), `ui.motionSpeed`, each segment's
+    tooltip its factor. A choice applies at once (the root's `data-motion`
+    and `--motion-scale`) and is saved (auto-save, SET-22); both are `ui.*`
+    settings like `ui.theme`, in the same store. While motion is off the
+    speed segments are disabled (`aria-disabled`, the segmented control's
+    disabled look) and a click changes nothing: the speed has no effect then.
+    What the settings do is [Design-System.md → Motion](../Design-System.md#motion).
 - **SET-51a Activity feed (☐ planned, not built yet).** The personal GUI
   style settings of
   [Executive-Turn-Summary.md](../../Executive-Turn-Summary.md) ETS-AREQ14..16

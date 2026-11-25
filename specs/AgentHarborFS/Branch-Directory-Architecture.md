@@ -90,6 +90,11 @@ The control plane is accessible at `/.agentharborfs/control` from the mount root
 
 This ensures control operations remain accessible from within isolation.
 
+A request through `/branches/<branch-id>/.agentharborfs/control` is a
+**bound** request with that branch's scope; the mount-root endpoint is
+unbound. See
+[AgentHarborFS-Control-Messages.md § Bound control channels](AgentHarborFS-Control-Messages.md#bound-control-channels).
+
 #### Aliases
 
 Human-friendly branch names are supported via symlinks in `/.agentharborfs/aliases/`:

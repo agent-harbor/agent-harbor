@@ -3241,6 +3241,7 @@ fn question_agent_for(
         // (approval gates only), so they resolve to None here.
         AgentSoftware::Qwen => QuestionAgent::Qwen,
         AgentSoftware::AntiGravity => QuestionAgent::AntiGravity,
+        AgentSoftware::MinimaxCode => QuestionAgent::MinimaxCode,
         _ => return None,
     })
 }

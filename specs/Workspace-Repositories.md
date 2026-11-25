@@ -734,16 +734,26 @@ or scanning the repositories it does not use.
 
 1. Prepare a full workspace baseline under its own preparation principal, and
    keep it immutable.
-2. Create the session instance as a copy-on-write clone or snapshot of the
-   baseline, so warm build artifacts of every repository are present at
-   their original relative paths. The instance comes from the provider that
-   captured the baseline, and only from that provider. The provider is
-   selected for the host and the baseline's root by the same selection
-   every other workspace preparation uses
+2. Create the session instance as a **branch** of the baseline, so warm build
+   artifacts of every repository are present at their original relative paths.
+   The baseline is captured with
+   [`ah snapshot create`](CLI/snapshot.md#ah-snapshot). It uses the provider
+   that the shared selection picks for the host and the baseline's root
    ([CLI FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md),
    `ah_fs_snapshots::provider_for_kind`), honouring the deployment's
-   `fs-snapshots` setting. Session views do not have a selection of their
-   own. The provider is one of:
+   `fs-snapshots` setting. The instance is made by the branch-creation
+   operation every launch path composes,
+   [`ah branch create --from-snapshot`](CLI/snapshot.md#ah-branch)
+   ([Composable Branch + Agent Workflow](Composable-Branch-Agent-Workflow.md)).
+   That operation branches with the provider that captured the snapshot, and
+   only that provider. The instance is a root branch: the baseline snapshot
+   is of a directory, not of a branch. It is removed with `ah branch delete`.
+   Every later step that reads or writes the instance runs **inside the
+   branch**, through [`ah branch exec`](CLI/snapshot.md#ah-branch-exec):
+   parking (step 3), verification (step 5) and the cache delivery a named
+   starting point adds. Each step therefore sees the branch where every
+   command launched in it does. Session views have no provider selection,
+   provider code or launcher of their own. The provider is one of:
 
    | Platform | Copy-on-write providers for session views                                                                              |
    | -------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -751,17 +761,42 @@ or scanning the repositories it does not use.
    | macOS    | AgentHarborFS branch (FSKit, FUSE-T fallback); ZFS clone is experimental and hidden: used only when explicitly enabled |
    | Windows  | AgentHarborFS branch (WinFsp)                                                                                          |
 
-   AgentHarborFS's interpose mode is experimental on all three platforms.
-   It is used only when the deployment names it
-   (`fs-snapshots = agentharborfs-interpose`); `auto` never selects it for
-   a session view.
-   [FS Snapshots Overview](FS-Snapshots/FS-Snapshots-Overview.md#providers-by-platform)
-   gives the full matrix.
+   AgentHarborFS's interpose mode is experimental on all three platforms. It
+   is used when the deployment names it
+   (`fs-snapshots = agentharborfs-interpose`), and on macOS as the transport
+   when FSKit is unavailable
+   ([FS Snapshots Overview](FS-Snapshots/FS-Snapshots-Overview.md#providers-by-platform)).
+   An interpose branch is visible only to the processes bound to it.
+   `ah branch exec` binds the processes it starts, and their descendants
+   inherit the binding
+   ([snapshot.md § Branches isolated by process interposition](CLI/snapshot.md#branches-isolated-by-process-interposition)).
+   An interpose branch therefore serves a session view as any other branch
+   does. On Windows an interpose branch needs the long-lived interpose daemon
+   other platforms have. Until Windows has one, naming interpose there is a
+   reason to fall back (see the fallback paragraph below), not a WinFsp
+   branch.
+
+   The instance is the root of the session's own branch tree. A process in
+   the session may create branches. Each one is a child of the branch it was
+   created in, with a lifetime of its own: deleting the instance does not
+   delete it
+   ([snapshot.md § Branches inside branches](CLI/snapshot.md#branches-inside-branches)).
+   It sees what its parent saw at the same paths, including the parking
+   directory. The session's sandbox, and so its hidden paths, cover every
+   process in the tree. Under hosted placement the session reaches only its
+   own subtree: no branch or snapshot operation reaches the baseline, a
+   sibling instance or anything above the instance
+   ([AgentHarborFS Control Messages § Bound control channels](AgentHarborFS/AgentHarborFS-Control-Messages.md#bound-control-channels)).
 
 3. Rename each repository outside the selection and its dependency closure into
    the instance's **parking directory**, `<session-root>/.ah-parked/<repo-id>`.
    The parking directory is on the same filesystem, so each move is one `rename(2)`
    regardless of repository size.
+   On ZFS and Btrfs a move is one `rename(2)` of metadata. On AgentHarborFS a
+   renamed directory takes its lower-layer contents with it, copied up into the
+   branch first: a clone where the backstore can make one, bytes otherwise
+   ([AgentHarborFS.md](AgentHarborFS/AgentHarborFS.md) § "Copy-up Triggers & Whiteouts", Renames).
+   The session reports the parking time it took.
 4. Add the parking directory to the session sandbox's `hidden_paths`
    ([Sandbox Spec](Sandboxing/Sandbox-Spec.md) `FilesystemPolicy`), which covers it
    with an empty mount on Linux and denies it on macOS and Windows. On Linux the
@@ -807,13 +842,13 @@ is recorded (`SessionViewError::EnforcedPathIsolation`), and the session records
 `selection_isolation = "focus"`.
 
 No move journal is kept. The instance is private and disposable: a crash before
-publication discards the instance and re-clones it from the baseline, which is
-cheap by construction. Cleanup respects active references. Never move files in a
+publication deletes the instance's branch (`ah branch delete`) and branches the
+baseline again, which is cheap by construction. Cleanup respects active references. Never move files in a
 developer's live checkout or mutate a shared baseline.
 
 Publication is a record, not a path (`crates/ah-session-view`). Each instance is
-recorded as `preparing`, with the handle its clone will have, before the clone
-exists; it is rewritten as `published` (atomically) only after parking and
+recorded as `preparing`, with the id of the branch it will be, whose cleanup
+obligation is committed before the branch is created; it is rewritten as `published` (atomically) only after parking and
 verification, and as `ended` at teardown. A preparation holds an exclusive lock on
 its instance while it runs, so cleanup discards exactly the ended instances and the
 `preparing` ones whose lock is free (a crashed preparation). A baseline is released
@@ -947,8 +982,19 @@ hidden, so the parking directory is not the only place excluded code exists:
   own branch directory included
   ([Branch Directory Architecture](AgentHarborFS/Branch-Directory-Architecture.md),
   "Control Plane"), and the clones-cache directory of every excluded
-  repository. A reachable AgentHarborFS control plane could branch the
-  baseline, so it is hidden like the baseline itself. The executor's clones cache is per tenant, so even a readable cache
+  repository. A reachable unscoped AgentHarborFS control plane could branch the
+  baseline, so it is hidden like the baseline itself. Under interpose the
+  session must reach its daemon, because every file operation goes there. It
+  reaches only the scoped endpoint its launcher was given for the instance's
+  branch. The daemon's unbound endpoint, every other scoped endpoint and the
+  daemon's backstore root are hidden. On the scoped endpoint the daemon
+  confines the session to its own branch subtree
+  ([AgentHarborFS Control Messages § Bound control channels](AgentHarborFS/AgentHarborFS-Control-Messages.md#bound-control-channels)).
+  The session may create branches inside its instance. No branch or snapshot
+  operation reaches the baseline, a sibling instance or anything above its
+  own branch. (Amends the F2 text for interpose only; approved by Zahary
+  Karadjov, 2026-11-25, WA3b v5 D2. Hosted sessions on the kernel transports,
+  ZFS and Btrfs create branches once WA3n lands; until then they cannot.) The executor's clones cache is per tenant, so even a readable cache
   never spans tenants. Full baseline preparation does not authorize a narrower
   session to read every repository. This needs a sandbox backend whose path-class
   cell in the [Sandbox Spec](Sandboxing/Sandbox-Spec.md) capability matrix is

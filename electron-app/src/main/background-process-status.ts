@@ -26,7 +26,7 @@ import type { MessageBoxOptions } from 'electron';
 import { closeSync, fstatSync, mkdirSync, openSync, renameSync, statSync } from 'fs';
 import { mkdir, open, readFile, rename, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
-import { longVersionString } from './build-info';
+import { appVersionString } from './app-version';
 import { REPORT_ISSUE_URL } from './external-links';
 import {
   focusAppWindow,
@@ -139,7 +139,7 @@ export interface BackgroundProcessStatusDependencies {
 
 export interface BackgroundProcessStatusOptions {
   userDataDir: string;
-  /** `longVersionString` (`build-info.ts`), e.g. `0.6.16 (1a2b3c4d)`. */
+  /** `appVersionString` (`app-version.ts`), e.g. `0.7.0 (1a2b3c4d5e6f)`. */
   appVersion: string;
   /** Selects `{icon}` in the notification text. */
   platform: NodeJS.Platform;
@@ -621,7 +621,7 @@ export function createBackgroundProcessStatus(
   if (!(options.isPackaged ?? app.isPackaged)) return null;
   const status = new BackgroundProcessStatus({
     userDataDir: options.userDataDir ?? app.getPath('userData'),
-    appVersion: options.appVersion ?? longVersionString,
+    appVersion: options.appVersion ?? appVersionString(app.getVersion(), app.getAppPath()),
     platform: options.platform ?? process.platform,
     dependencies: options.dependencies,
   });

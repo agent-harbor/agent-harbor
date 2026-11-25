@@ -327,7 +327,10 @@ impl ZfsRetainedSnapshotPlan {
         &self.snapshot_name
     }
 
-    fn intent_plan(&self) -> ResourceIntentPlan {
+    /// The resource intent committed before the snapshot is allocated (R1).
+    /// Public for the sandboxed path, which commits it through the daemon
+    /// (`ah_snapshot_service::session_intents`).
+    pub fn intent_plan(&self) -> ResourceIntentPlan {
         ResourceIntentPlan {
             branch_id: self.branch_id().to_string(),
             provider: LedgerProvider::Zfs,
@@ -849,7 +852,13 @@ impl ZfsProvider {
         Ok(true)
     }
 
-    fn allocate_retained_snapshot_plan(
+    /// Create or adopt the planned retained snapshot through the ZFS daemon.
+    ///
+    /// Only after the plan's intent is durable: in-process that is
+    /// [`Self::allocate_retained_snapshot_after_intent`]; inside an agent's
+    /// sandbox the intent is committed through the Agent Harbor daemon first
+    /// (`ah_snapshot_service::session_intents`), which is why this is public.
+    pub fn allocate_retained_snapshot_plan(
         &self,
         plan: &ZfsRetainedSnapshotPlan,
     ) -> Result<SnapshotRef> {
@@ -998,15 +1007,23 @@ impl ZfsProvider {
             .ok_or_else(|| anyhow::anyhow!("retained ZFS intent vanished after cleanup"))
     }
 
+    /// Refuse a `SnapshotRef` that is not a retained ZFS snapshot's: another
+    /// provider, or conflicting client lifecycle metadata. The check
+    /// [`Self::delete_retained_snapshot_after_intent`] makes before it reads
+    /// the intent; public for the sandboxed path.
+    pub fn check_retained_snapshot_ref(snapshot: &SnapshotRef) -> anyhow::Result<()> {
+        if snapshot.provider != SnapshotProviderKind::Zfs {
+            anyhow::bail!("retained ZFS cleanup received a non-ZFS SnapshotRef");
+        }
+        validate_zfs_snapshot_client_lifecycle(snapshot).map_err(anyhow::Error::from)
+    }
+
     async fn resolve_retained_snapshot_intent(
         &self,
         store: &ResourceIntentStore,
         snapshot: &SnapshotRef,
     ) -> anyhow::Result<ResourceIntent> {
-        if snapshot.provider != SnapshotProviderKind::Zfs {
-            anyhow::bail!("retained ZFS cleanup received a non-ZFS SnapshotRef");
-        }
-        validate_zfs_snapshot_client_lifecycle(snapshot).map_err(anyhow::Error::from)?;
+        Self::check_retained_snapshot_ref(snapshot)?;
         let branch_id = snapshot
             .meta
             .get("resource_branch_id")
@@ -2075,7 +2092,10 @@ impl ZfsProvider {
         Ok(false)
     }
 
-    fn cleanup_retained_snapshot_exact(
+    /// Delete exactly the retained snapshot `target` of `branch_id` and lease
+    /// `lease_id`. Only between the intent's `terminating` and `terminated`
+    /// (public for the sandboxed path, `ah_snapshot_service::session_intents`).
+    pub fn cleanup_retained_snapshot_exact(
         &self,
         target: &str,
         branch_id: &str,
@@ -2092,7 +2112,9 @@ impl ZfsProvider {
         .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))
     }
 
-    fn confirm_retained_snapshot_absent_exact(
+    /// Confirm the retained snapshot `target` absent, before its intent is
+    /// closed (public for the sandboxed path).
+    pub fn confirm_retained_snapshot_absent_exact(
         &self,
         target: &str,
         branch_id: &str,

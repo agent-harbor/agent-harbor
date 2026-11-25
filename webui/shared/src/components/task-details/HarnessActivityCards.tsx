@@ -181,7 +181,7 @@ export function DelegationActivityCard(props: DelegationActivityCardProps): JSX.
         {/* Progress bar */}
         <div class="h-1 w-full rounded-full bg-surface-hover overflow-hidden">
           <div
-            class="h-full rounded-full bg-[var(--lane-9)] transition-all duration-300"
+            class="h-full rounded-full bg-[var(--lane-9)] transition-all duration-slow"
             style={{
               width:
                 props.totalSubAgents > 0

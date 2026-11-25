@@ -1,0 +1,47 @@
+#+TITLE: Over the FUSE branch view, the names of a hard link report different inode numbers
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =wa3e-blobs-hardlink= (on =origin/agents= =a5de92d15fb=), Linux, local debug build
+  :area: =crates/agentharborfs-core/src/path_classify.rs= (=generate_inode=); =crates/agentharborfs-fuse-host/src/adapter.rs= (the path-keyed =inodes= / =paths= maps)
+  :severity: low (content and attributes agree since the WA3e fix; tools that identify a file by =st_dev=/=st_ino=, such as =cp -a=, =tar=, =rsync -H= and =du=, treat the names as different files)
+  :END:
+
+* Observed
+
+  A persistent store served over the FUSE branch view (the =Persistent=
+  case of =agentharborfs-e2e-tests= =run_branch_session=), in a Git work
+  tree:
+
+  #+begin_example
+  $ ln .git/description desc-link
+  $ stat -c '%i %h %n' .git/description desc-link
+  17179189216654923763 2 .git/description
+  4288720327327065291 2 desc-link
+  #+end_example
+
+* Expected
+
+  Both names of a hard link name one file, with one inode number
+  (<https://man7.org/linux/man-pages/man2/link.2.html>; =stat(2)=,
+  =st_ino=). The core holds one node for both
+  (=AgentHarborFS-Persistence.md= § Copy-on-write model, "A hard link is
+  one object named by several entries"); interpose reports one number.
+
+* Evidence
+
+  A temporary probe test in =agentharborfs-e2e-tests= run during the WA3e
+  hard-link fix (=issues/2026-11-21-over-the-fuse-branch-view-a-write-through-a-new-hard-link-to-a-baseline-file-is-not-seen-through-its-other-name.org=).
+
+* Cause (from reading the code)
+
+  =generate_inode(branch, path, node)= mixes the path's hash into every
+  branch inode, so that the adapter's =inode -> path= map, which holds one
+  path per inode, does not collapse across =rename= (its doc comment). Two
+  names give two inodes. Sharing one inode per node needs the adapter to
+  keep every name of an inode, and pick a live one when a name goes away.
+
+* Related
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3e

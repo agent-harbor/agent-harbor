@@ -966,6 +966,56 @@
       (clippy of the whole workspace) takes tens of minutes, so a push can lose the
       race: merge and push again at once.
 
+*** Hand-off (written 2026-11-25 by fleet session lu-m5, high-mem-server, launched by agent-upgrades)
+    - Nothing of this session has landed yet. The work is on the local branch
+      =lu-m5= in the worktree =~/ah/lu-m5-wt= on high-mem-server (a worktree of
+      =~/ah/dev/agent-harbor=, cut from =agents= b69068b3d2), uncommitted,
+      *not built and not tested*: the host's =~/.heavy-build.lock= queue held
+      every run for hours (2026-11-24/25). The test unit =lu-m5-tests.service=
+      (=systemd-run --user=, =flock= on the lock, =CARGO_TARGET_DIR=~/ah/lu-target=)
+      runs the green checks, the codex lab tests and three fix-disabled red runs
+      in one hold; its script restores every file it disables. Its log is in the
+      session's scratchpad; rerun it from the script copy if the session is gone.
+    - Step 1, the passthrough recorder's process tree (Linux), written:
+      =ProcessTreeObserver::for_agent= (the agent's own descendants; outermost
+      relays and in-place commands are tool executions, nothing is background:
+      the recorder is no subreaper), =process_start= (the root is pinned by pid
+      and start time), =TreeFeed::AgentTree=, =activity_tree::spawn_passthrough_feed=,
+      the call in =execute_with_passthrough_api=. Tests: the hand-written
+      =under_the_agent_…= and the real-reader =the_real_reader_rooted_at_an_agent_…=
+      (=tests/process_tree.rs=), =the_passthrough_tree_feeds_tool_executions_not_background=,
+      =the_passthrough_feed_needs_a_local_agent= and the end-to-end
+      =a_passthrough_agents_command_reaches_the_record= (=activity_tree.rs=).
+      macOS stays open, pending a Mac lane (the lead asked agent-upgrades).
+    - Step 2, the relay check, written: =LabScreenDriver::relay_check= binds
+      =ah_agents::RelayTakeover= (the smaller option; no supervisor) and preloads
+      the shim, both found beside the mock binary; =run_relay_turn= holds a
+      scripted shell call until the driver has read the agent's tree;
+      =PrivateTmux::pane_pid=. Codex only (=RELAY_LAB_AGENTS=); the others stay
+      unavailable with the reason. Lab tests: =codex_runs_its_tool_call_under_the_relay=,
+      =the_probe_passes_the_real_codex= (=probe_lab_agents.rs=; codex removed
+      from the "unavailable" list).
+    - Measured by hand (2026-11-24, codex 0.167.1, no takeover server): codex's
+      app-server runs the tool's =sh -c= through the shim, run in place
+      (=AH_COMMAND_RELAY_IN_PLACE=1=). lu-m5e's 0.165.0 "no relay" reading is
+      kept beside it in =specs/evidence/live-upgrades-lu-m5/relay-check.md= (in
+      the worktree); the 0.165.0 re-run could not be made (the public release
+      binary starts no app-server). Found: codex's "background terminal" reads as
+      a tool execution after its turn ends.
+    - Spec amendments in the worktree, both proposed, awaiting approval
+      (Live-Upgrades.md § Generic signals): the passthrough recorder lists the
+      agent's own tree (replaces "has no tree to read"); a command moved to the
+      background after the turn ends is background work, not a tool execution.
+      Issue (in the worktree): =2026-11-24-a-codex-background-terminal-reads-as-a-tool-execution=.
+    - Not started: steps 3 (dialogs), 4 (codex's footer edge), 5 (LLM-stream turn
+      state), 6 (=started=, agent report, open review findings). amp stays
+      blocked on the mock's thread wire (issue 2026-11-08).
+    - Lab notes: the dev shell's target dir is =~/.cache/ah/cargo-target/<hash>=,
+      not =<workspace>/target=, and honours a preset =CARGO_TARGET_DIR=; the Bash
+      tool's shell is zsh, which does not word-split =$PIDS=; run lock-holding
+      work as a =systemd-run --user= unit under =flock=, never by stopping
+      processes; the standalone codex 0.165.0 release refuses its app-server.
+
 ** LU-M6: Agent upgrade policies, version transitions and the restart binary rule
    :PROPERTIES:
    :status: in_progress

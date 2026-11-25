@@ -32,6 +32,29 @@ GLOBAL OPTIONS
   --compact                     Use dense human output (affects list/encrypt-status).
 ```
 
+### Secret prompts
+
+Serves: CRED-AREQ11
+([Credential-Automation.md § Secret prompts](../Credential-Automation.md#secret-prompts)).
+
+Every `ah` prompt that reads a passphrase, password, key, token or other secret (the vault
+passphrase of the [VAULT UNLOCK ORDER](#ah-credentials-unlock--lock), the passphrases of
+[`passphrase change`](#ah-credentials-passphrase-change), `--passphrase` of an encrypted account,
+`add --service`'s secret, `add amp`'s API key, `2fa add-totp`'s seed, a secret that
+`login --password-stdin` or `enroll --totp-key-stdin` reads when stdin is a terminal, and any
+other) behaves the same way:
+
+- **stdin is a terminal:** the prompt is written to stderr, echo is off while the answer is typed,
+  and the terminal's previous echo setting is restored when the read ends, whether by Enter,
+  end-of-input, an error or Ctrl-C. The answer is never written to stdout or stderr; a newline is
+  written to stderr after it so the next output starts on its own line.
+- **stdin is not a terminal:** one line is read from stdin and its line terminator (`\n` or
+  `\r\n`) removed, with nothing else trimmed; nothing is turned off. Piped and scripted input
+  keeps working.
+
+An empty answer is an error of the command that asked ("no vault passphrase provided" for the
+vault passphrase). Prompts that do not read a secret (a yes/no confirmation) keep their echo.
+
 ### ah credentials mint
 
 ```text
@@ -55,7 +78,8 @@ DESCRIPTION
 OPTIONS
   --provider <PROVIDER>         Provider to mint for: `claude`, `codex`, or `gemini` (default: claude).
   --account <NAME>              Account name/label to store the credential under (default: default).
-  --vault-passphrase <P>        Vault passphrase (flag -> AH_VAULT_PASSPHRASE -> prompt on a terminal).
+  --vault-passphrase <P>        Vault passphrase (the VAULT UNLOCK ORDER of `unlock`; the prompt, without
+                                echo, only on a terminal).
   --claude-bin <PATH>           Path to the Claude Code binary (default: claude).
   --from-stdin, --token-stdin   Read an already-minted credential from stdin instead of running login.
   --from-file <PATH>            Read an already-minted credential from a file or agent home directory.
@@ -1447,23 +1471,164 @@ VAULT UNLOCK ORDER
   `mint`/`add`/`import`, launching agents with vault-backed Extras, and the
   daemon's background sync) unlocks it the same way:
 
-  1. `--passphrase` / `--vault-passphrase`, else a non-empty AH_VAULT_PASSPHRASE.
-     A wrong passphrase is an error; the keystore is not tried instead.
-  2. The OS keystore, when `os-keychain` is enrolled and the preferred method is
+  1. `--passphrase` / `--vault-passphrase`, else a non-empty AH_VAULT_PASSPHRASE,
+     else the file AH_VAULT_PASSPHRASE_FILE names (its trailing line terminators
+     removed; a missing, unreadable or empty file supplies nothing and the order
+     goes on). A passphrase from this step that does not open the vault is an
+     error; no later step is tried.
+  2. The systemd credential `agent-harbor.vault-passphrase` in
+     $CREDENTIALS_DIRECTORY, when that variable is set (Vault-Account-Registry.md,
+     Q75). One that is a symlink, readable by group or others, another user's,
+     empty or wrong is an error.
+  3. The default passphrase file `~/.local/share/agent-harbor/vault-passphrase`,
+     only when AH_HOME is unset (CRED-AREQ13: it belongs to the store at the
+     default location). One that does not open the vault is skipped silently.
+  4. The OS keystore, when `os-keychain` is enrolled and the preferred method is
      not `password` (`unlock-method set password` keeps the enrollment but turns
      this step off). No prompt.
-  3. An interactive passphrase prompt. Without a passphrase on stdin the command
-     fails with "no vault passphrase provided". Commands that can proceed
+  5. An interactive passphrase prompt, without echo on a terminal
+     ([Secret prompts](#secret-prompts)). Without a passphrase on stdin the
+     command fails with "no vault passphrase provided". Commands that can proceed
      with a locked vault (push-only sync, sealing after a store) prompt only on
-     a terminal, and the daemon never prompts.
+     a terminal; `--dry-run` and `--status` of `sync`/`push`/`pull` and the
+     daemon never prompt.
 
   If the keystore step fails (entry missing, access denied), the command falls
-  back to step 3 and, when that fails too, reports both causes.
+  back to step 5 and, when that fails too, reports both causes.
 
   Commands that create a new way to decrypt the vault or re-wrap the UMK (`init`,
   `unlock-method set|rotate`, `recovery export|rotate|org-escrow-enable`,
   `device revoke`) and the passphrase-encrypted 2FA factor store (`2fa add-*`)
-  always require the passphrase.
+  always require the passphrase itself: `--passphrase`, AH_VAULT_PASSPHRASE,
+  the AH_VAULT_PASSPHRASE_FILE file, else the prompt (steps 2-4 are not used).
+  `passphrase change` takes the current passphrase by steps 1-3 and 5
+  ([below](#ah-credentials-passphrase-change)).
+```
+
+### ah credentials passphrase change
+
+Serves: CRED-AREQ12, CRED-AREQ11
+([Credential-Automation.md § Changing the passphrase](../Credential-Automation.md#changing-the-passphrase)).
+
+```text
+ah credentials passphrase change [--passphrase <CURRENT>]
+                                 [--new-passphrase-file <PATH> | --new-passphrase-stdin] [--json]
+
+DESCRIPTION
+  Change the passphrase that protects this device's copy of the vault, on the credential
+  store `ah` resolves (`credentials.storage-path`, AH_HOME/credentials, or the default
+  location). Everything on the store the current passphrase protects is re-wrapped under the
+  new one: the vault key (`vault/umk.json`), this device's keys (`vault/this-device.json`),
+  the 2FA factors (`keys/<account>/two-factor/*.enc`) and the registry credentials encrypted
+  at rest under the current passphrase (`keys/**/*.enc`). The vault key itself, the sealed
+  objects, the vault's identity, the other unlock methods (os-keychain, tpm, passkey), the
+  recovery kit and the server are not changed, and nothing is uploaded.
+
+  The change is this device's only. Every other device of the vault, and any copy of this
+  store's `vault/umk.json` on another host, keeps its own passphrase and keeps working with
+  it; run the command on each device whose passphrase should change. A passphrase file that
+  several devices read (AH_VAULT_PASSPHRASE_FILE, the default file) opens only the devices
+  whose passphrase it holds, so replace it together with the devices that use it.
+
+  The command never writes a passphrase source. When the current passphrase came from
+  AH_VAULT_PASSPHRASE, the AH_VAULT_PASSPHRASE_FILE file, the systemd credential or the
+  default file, it warns that this source still holds the old passphrase, which no longer
+  opens the store (`stale_source` in the JSON).
+
+THE CURRENT PASSPHRASE
+  Steps 1, 2, 3 and 5 of the VAULT UNLOCK ORDER (`--passphrase`, AH_VAULT_PASSPHRASE, the
+  AH_VAULT_PASSPHRASE_FILE file, the systemd credential, the default file when AH_HOME is
+  unset, then the prompt `Vault passphrase: `). The OS keystore is not used: it supplies no
+  passphrase. As in the order, a passphrase from steps 1-2 that does not open the store is
+  an error (`wrong_current_passphrase`), not a reason to prompt; to type the current
+  passphrase while the environment names a file that holds another (for example the new
+  one), run the command with that variable unset. The current passphrase is checked before
+  the new one is asked for.
+
+THE NEW PASSPHRASE
+  Never a command-line argument and never an environment variable.
+  - Default, stdin a terminal: the prompt `New vault passphrase: ` and then
+    `Repeat the new vault passphrase: `, both without echo (Secret prompts). The two answers
+    must be equal.
+  - `--new-passphrase-file <PATH>`: the file's contents with the trailing line terminators
+    removed, as AH_VAULT_PASSPHRASE_FILE is read. For unattended use (a deployment's secret).
+  - `--new-passphrase-stdin`: the first line of stdin, its line terminator removed. Refused
+    when stdin is a terminal (use the prompt), and when the current passphrase would also come
+    from stdin (supply it by step 1-3).
+  The new passphrase must be non-empty valid UTF-8; nothing else is trimmed or required. One
+  equal to the current passphrase changes nothing (`unchanged`, exit 0).
+
+ATOMICITY
+  The change takes effect entirely or not at all (Credential-Automation.md § Changing the
+  passphrase). Every refusal below happens before anything is written. A failure before the
+  change commits is rolled back before the command exits (`passphrase_change_failed`); one
+  after it, while the old wrappings are removed, is a warning, the status is `changed`, and the
+  next `ah` command that reads the store removes them. An interruption (the process killed, the
+  host losing power) before the change commits leaves the store opening with the current
+  passphrase only, and one after it with the new passphrase only: the next `ah` command that
+  reads the store finishes the recovery. A concurrent `passphrase change` on the same store is
+  refused (`passphrase_change_in_progress`). Restart a running daemon after the change: it
+  still holds the old passphrase.
+
+OPTIONS
+  --passphrase <CURRENT>        The current passphrase (step 1 of the VAULT UNLOCK ORDER).
+  --new-passphrase-file <PATH>  Read the new passphrase from this file.
+  --new-passphrase-stdin        Read the new passphrase from the first line of stdin.
+  --json                        Print the report as JSON (also accepted before the subcommand).
+
+OUTPUT
+  Text: one line saying the passphrase was changed (or is unchanged), the counts of what was
+  re-wrapped, each item left under another passphrase, the stale source if any, and the
+  number of other devices of the vault, which keep their passphrases. Prompts and warnings go
+  to stderr. No passphrase, key or file content is ever printed.
+
+  --json (stdout):
+    {
+      "status": "changed" | "unchanged",
+      "store": "<credentials directory>",
+      "current_source": "flag" | "AH_VAULT_PASSPHRASE" | "AH_VAULT_PASSPHRASE_FILE"
+                        | "systemd-credential" | "default-file" | "prompt" | "stdin",
+      "new_source": "prompt" | "file" | "stdin",
+      "rewrapped": { "vault_key": true, "device_keys": <bool>, "factors": <n>,
+                     "encrypted_credentials": <n> },
+      "left_unchanged": [ { "path": "<path relative to the store>",
+                            "reason": "other_passphrase" } ],
+      "stale_source": null | "AH_VAULT_PASSPHRASE" | "AH_VAULT_PASSPHRASE_FILE"
+                      | "systemd-credential" | "default-file",
+      "other_devices": <n>
+    }
+  `unchanged` reports zero counts. `device_keys` is false on a host that holds only a copy of
+  a vault (no `vault/this-device.json`). `left_unchanged` lists the `.enc` files the current
+  passphrase does not open; they stay as they were.
+
+ERRORS (exit 1; the message starts with the code; nothing was changed)
+  vault_not_initialized            No `vault/umk.json` on this store.
+  enrollment_pending               A device enrollment is posted and unanswered
+                                   (`vault/pending-enrollment.json`); finish the
+                                   enrollment (`device enroll`) first.
+  passphrase_change_in_progress    Another `passphrase change` holds the store's lock.
+  no_vault_passphrase_provided     No current passphrase: no source supplied one and stdin
+                                   gave an empty line or end-of-input.
+  wrong_current_passphrase         The current passphrase does not open the store.
+  new_passphrase_required          No terminal, and neither --new-passphrase-file nor
+                                   --new-passphrase-stdin.
+  new_passphrase_mismatch          The two answers at the prompt differ.
+  empty_new_passphrase             The new passphrase is empty (an empty file, an empty line,
+                                   end-of-input, an empty answer at the prompt).
+  new_passphrase_unreadable        The --new-passphrase-file file cannot be read, or is not
+                                   UTF-8; the message names the path and the error kind,
+                                   never the contents.
+  new_passphrase_stdin_is_terminal --new-passphrase-stdin with a terminal on stdin.
+  stdin_needed_twice               --new-passphrase-stdin while the current passphrase would
+                                   also be read from stdin.
+  passphrase_change_failed         Writing failed (the message names the file and the
+                                   error); the change was rolled back and the current
+                                   passphrase still opens the store.
+
+EXIT STATUS
+  0  changed, or unchanged
+  1  one of the errors above; the store opens with the current passphrase only
+  2  usage error (an unknown option, both --new-passphrase-file and --new-passphrase-stdin)
 ```
 
 ### ah credentials recovery
@@ -1632,7 +1797,8 @@ DESCRIPTION
   handed over or adopted, only their objects (and their handover objects) are uploaded, and
   browser profiles and factors are left alone. A value that names no account fails the command
   before anything changes. `--dry-run` and `--status` apply the same limit to what they show
-  as pushed or withheld (they do not preview adoption); the pull direction is unchanged.
+  in the push direction, as pushed, withheld or in conflict (they do not preview adoption); the
+  pull direction is unchanged.
 
 OPTIONS
   --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
@@ -1640,7 +1806,7 @@ OPTIONS
   --pull                       Pull remote changes to local (`sync` only)
   --status                     Show local vs remote object versions without transferring (`sync` only)
   --dry-run                    Preview sync/push/pull actions without mutating state
-  --passphrase <P>             Passphrase for vault unlock (flag -> AH_VAULT_PASSPHRASE -> OS keystore -> prompt)
+  --passphrase <P>             Passphrase for vault unlock (the VAULT UNLOCK ORDER of `unlock`)
   --include-rotating           Hand rotating OAuth logins over to the LLM proxy host; refused (never sealed for every device) without one; on the proxy's own store, adopt them in place (`sync`, `push`)
   --account <ACCOUNT>          Limit the push direction to this account (`<agent>:<name>` or `<name>`); repeatable (`sync`, `push`)
 ```
@@ -1933,12 +2099,18 @@ DESCRIPTION
 
 ### Operational Notes
 
-- Passphrases may be supplied via `--passphrase` or will be prompted from stdin.
+- Passphrases may be supplied via `--passphrase` or will be prompted from stdin, without echo on a terminal ([Secret prompts](#secret-prompts)).
 - Storage precedence: `credentials.storage-path` > `AH_HOME/credentials` > platform config dir; owner-only permissions enforced where supported.
 - Temp acquisition directories are cleaned automatically; stale temp dirs older than 24h are pruned opportunistically.
 
 ## Planned Changes
 
+- ☐ **Vault passphrase handling (CRED-AREQ11, CRED-AREQ12):** the no-echo
+  [Secret prompts](#secret-prompts) and
+  [ah credentials passphrase change](#ah-credentials-passphrase-change) are specified and not yet
+  implemented; today every prompt echoes what is typed and there is no passphrase-change command
+  ([`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org),
+  VP1 and VP2).
 - ☐ **Safari in `ah credentials scan --browsers`:** parse `Cookies.binarycookies` (needs Full
   Disk Access) so Safari profiles appear in the scan; implemented today: Chromium family and
   Firefox family ([ah credentials scan](#ah-credentials-scan)).

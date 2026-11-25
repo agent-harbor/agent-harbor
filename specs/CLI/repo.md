@@ -740,6 +740,9 @@ loader cannot find) and `automation-host.sway-missing` (Linux; neither
 `WAYLAND_DISPLAY` nor `DISPLAY` is set and neither `sway` nor the `weston`
 fallback is on `PATH`). A command that needs the host fails with the same text.
 
+<!-- M2P-A2 (the `automation-host` check and its three issue ids):
+Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+
 **Daemon resource pressure (`daemon.fd-pressure`, `daemon.udp-sockets`,
 `daemon.host-udp-pressure`).** The `daemon` check also reports whether the
 daemon is leaking descriptors, so a fleet check-in sees a leak days before it
@@ -830,7 +833,7 @@ the daemon, not the CLI, performs desktop input and capture, and the user grants
 
 - **The grant state is the daemon's.** The `desktop` check sends
   `DesktopGrants` to the daemon and reports the daemon's snapshot
-  (`accessibility`, `screen-recording`, `holder`, `eligible`). The CLI process
+  (`accessibility`, `screen-recording`, `holder`). The CLI process
   never calls `AXIsProcessTrustedWithOptions` or `CGPreflightScreenCaptureAccess`
   for this purpose, so the answer is the same from any terminal, from tmux and
   from a script.

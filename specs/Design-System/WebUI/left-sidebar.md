@@ -271,8 +271,9 @@ Top workflows:
 - **LSB-27** **Notice** (an action's result, dismissible): the dismiss
   control is a ≥ 24 × 24 px icon button with an accessible name (today a
   bare `×` in `px-1`).
-- **LSB-28** **Fixture banner** ("Fixture data …"): ≥ 11 px, warning tone at
-  ≥ 4.5:1, at the bottom of the list (stories and demos only).
+- **LSB-28** **No fixture banner.** The tree shows no "Fixture data …" line:
+  production can no longer show fixture data, so the banner and its `mocked`
+  service are removed (operator decision, 2026-11-25; HOME-27).
 
 ### 2.5 Width, reflow, maximize (WHOME-AREQ3)
 

@@ -1040,6 +1040,10 @@ pickers in the TUI and WebUI, and "your checkout is behind" indicators read
 the model instead of running `ls-remote`. Each moves when its own milestone
 touches it.
 
+☐ Planned: [VCS activity metrics](VCS-Activity-Metrics.md) (proposed, VAM-M1)
+count every author's commits and lines from the mirrors' branches, as a
+consumer started beside the badge detector.
+
 ## Privacy
 
 `Serves: RSF-AREQ5`
@@ -1119,3 +1123,4 @@ configured as Reprobuild's spec describes, and need no Reprobuild install.
 - [Local-Mode.md](Local-Mode.md) — the daemon's subsystems.
 - [Auto-Daemonization.md](Auto-Daemonization.md) — the daemon's environment and idle shutdown.
 - [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md) — the multi-tenant mode's credential and network rules.
+- [VCS-Activity-Metrics.md](VCS-Activity-Metrics.md) — a planned consumer: per-author commit and line metrics.
