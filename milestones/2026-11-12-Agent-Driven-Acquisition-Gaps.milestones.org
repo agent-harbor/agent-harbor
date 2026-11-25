@@ -1224,6 +1224,93 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   Specs: Browser-Command.md § Consoles,
   specs/CLI/browser.md. The live console sign-in is pending the operator;
   AQ6 stays partially completed.
+- Status (2026-11-25, the operator's hosting-console sign-in on m3): two
+  defects stopped it; both fixed, the console sign-in and the live suite
+  over the console are still pending, so AQ6 stays partially completed
+  (in progress).
+  (1) The sign-in run from the daemon's own build was refused its UI
+  credential ("the peer is not an Agent Harbor binary signed like the
+  daemon: this unsigned build accepts only its own executable, not ...")
+  and fell back to the loopback view. An unsigned daemon identified its
+  build by executable path, and that build was two byte-identical files
+  in its target directory (=debug/ah= and =debug/deps/ah-<hash>=, same
+  cdhash, hard link split by a copy). The rule now compares the cdhash of
+  the peer's running code with the daemon's own (each read after
+  =SecCodeCheckValidity=), so a different build, or one rebuilt in place,
+  is still refused. Test:
+  =crates/ah-server/tests/ui_credential_same_build_peer.rs= (the same
+  test binary through its own path, a symlink, a hard link, the
+  =/System/Volumes/Data= spelling and a byte-identical copy gets a
+  connection-bound GUI token from the real control-socket loop;
+  =/usr/bin/nc= is refused), and the updated unit test
+  =the_unsigned_daemon_decision_combines_both_rules=. Revert check: the
+  old path rule behind a temporary switch fails the test (the copy is
+  refused; the three spellings of one file still pass, so spelling was
+  not the cause); file restored, =cmp= identical. Issue:
+  =issues/2026-11-25-an-unsigned-daemon-refuses-its-own-build-run-from-another-path.org=;
+  spec: Sensitive-Data-Sources.md § "Daemon authentication as
+  implemented (SDS5)".
+  (2) In the remote view a long password could not be pasted and hand
+  typing failed. The control page cancelled Cmd/Ctrl+V's key down, which
+  cancels the browser's paste, and sent the page a bare =V=; typed
+  characters reached the page only as inserted text (no key events), and
+  Option/AltGr characters were dropped. The page now lets the paste
+  shortcut through and listens for =paste= on the document (the text goes
+  in through =Input.insertText=, in chunks); a typed character is replayed
+  as a key down with its text and a key up (=Input.dispatchKeyEvent=);
+  other keys carry their modifiers; input is applied in arrival order.
+  A password manager cannot fill a canvas view (inherent): copy and paste
+  is the route. Test:
+  =electron-app/src/main/__tests__/remote-view-input.test.ts= (real
+  control page and a real fixture page in Chromium, field in the page and
+  in a cross-site iframe: a 160-character dummy password with every ASCII
+  symbol pasted with a real Cmd/Ctrl+V equals the field's value exactly;
+  a typed symbol-rich string equals it and each key went down in order;
+  Backspace, Alt and Ctrl+Alt characters). Revert checks: the old key and
+  paste handlers (all 4 fail) and the old Alt rule alone (the 2 typing
+  tests fail); file restored, =cmp= identical. Issue:
+  =issues/2026-11-25-the-remote-view-drops-pasted-and-typed-text.org=;
+  spec: Browser-Automation/README.md (the remote view). Runs on the
+  final tree (m3): the new Rust test 3 of 3 and the ah-ipc unit test 3 of
+  3; =just test-rust-package ah-ipc= 24 of 24; =just test-rust-package
+  ah-server= 413 of 415, the two failures stack overflows already filed
+  as failing at origin/agents
+  (=issues/2026-11-23-federated-session-sync-and-session-routing-tests-fail-on-macos-at-origin-agents.org=,
+  =issues/2026-11-25-the-badge-periodic-detection-test-overflows-a-tokio-worker-stack-on-macos.org=);
+  =cargo clippy -p ah-ipc -p ah-server --all-targets -- -D warnings=
+  clean; the Electron remote-view test files 13 of 13, three times; prek
+  on every changed file passes except the clippy hook, which stops on
+  the untouched =ah-hub-loadgen=
+  (=issues/2026-11-25-ah-hub-loadgen-fails-clippy-on-macos-with-an-unused-import-in-its-linux-only-test-module.org=).
+  Both fixes need a rebuilt =ah= and Electron host on m3 before the
+  operator retries.
+  Independent review (2026-11-25), on the tree merged with origin/agents
+  db3469c42d: the =ah-hub-loadgen= test module is gated to Linux (its
+  own commit; issue fixed), and so are the Linux-only import and constant
+  of =ah-cli='s snapshot-daemon health check, which the merge brought in
+  and which failed the same clippy hook on macOS (its own commit;
+  =issues/2026-11-25-ah-cli-fails-clippy-on-macos-with-linux-only-items-of-the-snapshot-daemon-health-check.org=). The pasted-text chunking had no test (a
+  160-character paste never reaches the 4096-unit limit): a fifth
+  remote-view case pastes 6000 code points with emoji and asserts the
+  value, several =Input.insertText= pieces, none over 4096 units and no
+  split surrogate pair (fails with 4096-code-point pieces); the chunk
+  size is now derived from =MAX_TEXT_INPUT=. The ignored child cell of
+  the Rust test returns instead of panicking when run without its
+  parent. Runs: the new Rust test 3 of 3; =just test-rust-package-focused
+  ah-ipc codesign= 13 of 13, three times; revert check repeated (the
+  path rule refuses the copy, test fails; file restored); =just
+  test-rust-package ah-ipc= 24 of 24; =just test-rust-package ah-server=
+  411 of 415: the two filed overflows above,
+  =test_server_connection_pool_maintains_single_persistent_connection=
+  (passed when rerun alone, flaky) and
+  =a_session_awaiting_its_live_recorder_reads_reconnecting= (stack
+  overflow, also on a clean origin/agents db3469c42d; filed as
+  =issues/2026-11-25-the-daemon-restart-adoption-reconnecting-test-overflows-a-tokio-worker-stack-on-macos.org=);
+  the Electron remote-view files 14 of 14, three times; Electron
+  type-check clean; =cargo clippy -p ah-ipc -p ah-server -p
+  ah-hub-loadgen --all-targets -- -D warnings= and the same for =ah-cli=
+  clean; prek on every changed file passes, clippy hook included; every
+  commit's hooks ran in full.
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:

@@ -1,0 +1,37 @@
+#+TITLE: The daemon-restart-adoption "reads reconnecting" test of ah-server overflows a tokio worker's stack on macOS at origin/agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: an Apple Silicon macOS host, debug build, clean worktree of origin/agents db3469c42d, `just test-rust-package ah-server a_session_awaiting_its_live_recorder_reads_reconnecting`
+  :area: crates/ah-server/tests/daemon_restart_adoption.rs (=a_session_awaiting_its_live_recorder_reads_reconnecting=, a =multi_thread= tokio test, last changed by 6e79ea722d); the server futures it runs on a tokio worker
+  :END:
+
+* Observed
+
+  Found while reviewing the AQ6 fixes (Agent-Driven Acquisition Gaps), whose
+  merged tree failed the same way. On a clean worktree of =origin/agents=
+  db3469c42d, run alone, exit 100:
+
+  #+begin_example
+  SIGABRT (1/1) ah-server::daemon_restart_adoption a_session_awaiting_its_live_recorder_reads_reconnecting
+  thread 'a_session_awaiting_its_live_recorder_reads_reconnecting' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  #+end_example
+
+  It failed on every run: twice on the AQ6 tree (once in the =ah-server=
+  package run, once alone) and once on the clean worktree.
+
+* Expected
+
+  The test completes in a debug build. It is the same class of failure as
+  the badge periodic-detection test: a server future too large for a
+  2 MiB worker stack in a debug build, fixed elsewhere by boxing the
+  futures the server builds on a worker (=2d0402799=).
+
+* Related
+
+  - =issues/2026-11-25-the-badge-periodic-detection-test-overflows-a-tokio-worker-stack-on-macos.org=
+  - =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=
+  - =issues/2026-11-23-federated-session-sync-and-session-routing-tests-fail-on-macos-at-origin-agents.org=
