@@ -37,7 +37,15 @@
       "required": ["id"],
       "properties": {
         "id": { "type": "string" },
-        "name": { "type": "string" }
+        "name": { "type": "string" },
+        "source_branch": {
+          "type": "string",
+          "description": "snapshot.list version 2: the branch the snapshot was taken of; empty for the lower layer"
+        },
+        "orphaned": {
+          "type": "boolean",
+          "description": "snapshot.list version 2: the source branch was deleted"
+        }
       },
       "additionalProperties": false
     },
@@ -47,7 +55,11 @@
       "properties": {
         "id": { "type": "string" },
         "name": { "type": "string" },
-        "parent": { "type": "string" }
+        "parent": { "type": "string" },
+        "parent_branch": {
+          "type": "string",
+          "description": "branch.list version 2: the genesis parent branch, which may be deleted; empty for a root"
+        }
       },
       "additionalProperties": false
     },
