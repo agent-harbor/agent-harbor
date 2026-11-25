@@ -105,6 +105,9 @@ Ownership is a tree: `branch → {session, …} → {resource, …}`. Deleting a
 means reaping the transitive closure of its resources, **children before
 parents** (e.g. a clone dataset before the snapshot it depends on; a mount
 before its backing device).
+A branch made inside another records it as its parent
+([snapshot.md § ah branch create, Parent](CLI/snapshot.md#ah-branch)), but it
+is a separate obligation: deleting the parent does not reclaim it.
 
 ### Processes a session leaves behind
 
