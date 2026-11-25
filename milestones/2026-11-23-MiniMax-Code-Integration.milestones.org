@@ -304,17 +304,17 @@
 
 ** M12: Native TUI Harness and Question-Automation Matrix
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M8, M9
    :END:
 
    Satisfy the capability-model obligations (spec § Agent-Question Automation).
 
 *** Deliverables
-    - [ ] =QuestionAgent::MinimaxCode= and its version-scoped descriptor (=ask_user=, max 4 questions)
-    - [ ] =recognize_minimax_code= + golden screens (screen-size-adaptive)
-    - [ ] Mode entries in =resolve_mode_entry=
-    - [ ] =matrix_native_tui.rs= row answered via the human and Manager paths
+    - [X] =QuestionAgent::MinimaxCode= and its version-scoped descriptor (=ask_user= 0.7.6: single/multi/free-form, max 4 steps, option descriptions, answer as tool result, native transport; =agent-requests/minimax-code/0.7.6/tools.json=)
+    - [X] =recognize_minimax_code= + golden screens (real 80x24 captures; the card layout was also captured at 120x40)
+    - [X] Mode entries in =resolve_mode_entry= (Plan Mode: =/plan on=, measured; default and Plan descriptors in =modes.rs=)
+    - [ ] =matrix_native_tui.rs= row answered via the human and Manager paths (needs native-TUI harness support for =mcode=: =supports_native_tui=, command builder, session discovery)
 
 *** Verification
     - =test_capability_registry_matches_captured_fixtures_full_supported_set= and =test_native_tui_recognizer_per_supported_agent= include minimax-code

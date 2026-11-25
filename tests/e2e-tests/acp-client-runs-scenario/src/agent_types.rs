@@ -309,9 +309,10 @@ impl AgentType {
             AgentType::OpenCode => Some((QuestionAgent::OpenCode, "1.14.35")),
             AgentType::Goose => Some((QuestionAgent::Goose, "unknown")),
             AgentType::Grok => Some((QuestionAgent::Grok, "unknown")),
-            // MiniMax Code joins the question-capability registry with its
-            // campaign's M12 (`QuestionAgent::MinimaxCode`, `ask_user`).
-            AgentType::MinimaxCode => None,
+            // MiniMax Code 0.7.6 declares `ask_user`, surfaced natively only:
+            // the ACP answer path is unmeasured (campaign M20), so an ACP cell
+            // classifies as transport-unsupported rather than being scripted.
+            AgentType::MinimaxCode => Some((QuestionAgent::MinimaxCode, "0.7.6")),
             // Gemini's `ask_user` capability is version-independent (VersionScope::Any);
             // the concrete native version is threaded to the proxy separately.
             AgentType::Gemini => Some((QuestionAgent::Gemini, "0.40.1")),

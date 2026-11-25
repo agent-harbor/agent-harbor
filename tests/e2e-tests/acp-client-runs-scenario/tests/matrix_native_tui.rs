@@ -2179,9 +2179,10 @@ fn native_tui_question_verdict(
         // earlier `NoNativeTuiSurface` verdict was unverified and wrong). It is a
         // StructuredChoice exercised by `e2e_native_tui_question_real_agent_grok`.
         AgentType::Grok => Some((StructuredChoice, QuestionAgent::Grok)),
-        // MiniMax Code joins the native-TUI question matrix with its
-        // campaign's M12 (`QuestionAgent::MinimaxCode`, `ask_user` rendered as
-        // a questionnaire card); until then it has no registry axis here.
+        // MiniMax Code renders `ask_user` as a structured `Ask` card
+        // (`recognize_minimax_code`), but the native-TUI harness cannot launch
+        // `mcode` yet (`AgentType::supports_native_tui` is false), so it has no
+        // row in this matrix until that harness support lands (campaign M12).
         AgentType::MinimaxCode => None,
         // Goose via a schema-form elicitation.
         AgentType::Goose => Some((NoNativeTuiSurface, QuestionAgent::Goose)),
