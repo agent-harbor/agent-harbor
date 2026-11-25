@@ -602,6 +602,7 @@ mod tests {
             sub_session_supervisor: None,
             execution_profile: None,
             allowed_tools: None,
+            sandbox_ro_paths: Vec::new(),
         }
     }
 
