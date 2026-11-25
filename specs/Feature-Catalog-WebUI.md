@@ -14,9 +14,11 @@ last_updated: 2026-04-24
 > (SSR-AREQ9..SSR-AREQ13): a session's catalog opens in the right sidebar's
 > Specs tab with List, Graph and Milestones views and one detail, the
 > session's changes marked. That spec governs where it differs from the
-> sections below; it amends three of them: priority changes are **staged**
-> and sent to the Manager as one turn rather than written immediately
-> (§ Inline Priority Control), the detail is inline when narrow and a column
+> sections below; it amends three of them: priority changes are written at
+> once as UI actions routed to the session's executor, with conflicts shown
+> on the row ([UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md);
+> amended 2026-11-25, replacing the staging of 2026-11-24; § Inline Priority
+> Control), the detail is inline when narrow and a column
 > when wide rather than behind a draggable divider (§ Detail Sidebar), and
 > the graph is a layered DAG with an upstream/downstream trace (§ WebUI
 > Integration).
@@ -41,7 +43,7 @@ The precision setting is stored per project and can be toggled in the feature ca
 
 ## Inline Priority Control
 
-Priorities are adjusted by **click-and-drag** on the priority badge: click and drag up to increase priority (lower number), drag down to decrease priority (higher number), like numeric value scrubbing in Figma. The cursor changes to a grab hand. A highlight ring shows the preview value during drag. The change is persisted immediately with no confirmation dialog.
+Priorities are adjusted by **click-and-drag** on the priority badge: click and drag up to increase priority (lower number), drag down to decrease priority (higher number), like numeric value scrubbing in Figma. The cursor changes to a grab hand. A highlight ring shows the preview value during drag. The change is persisted immediately with no confirmation dialog, as a UI action applied by the session's executor with optimistic concurrency ([UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md)): a concurrent change by the agent shows as a conflict on the row, never as a silent overwrite.
 
 Alternatively, clicking the badge without dragging opens a compact inline selector:
 

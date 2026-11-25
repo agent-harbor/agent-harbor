@@ -25,7 +25,6 @@ const coveredFiles = [
   'electron-app/src/main/__tests__/config.test.ts',
   'electron-app/tests/basic.spec.ts',
   'electron-app/scripts/capture-screenshots.ts',
-  'electron-app/scripts/generate-build-info.mjs',
   'electron-app/build-resources/afterPack.cjs',
   'electron-app/playwright.config.ts',
 ];

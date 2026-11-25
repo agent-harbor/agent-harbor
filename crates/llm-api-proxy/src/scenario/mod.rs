@@ -3241,6 +3241,8 @@ fn question_agent_for(
         // (approval gates only), so they resolve to None here.
         AgentSoftware::Qwen => QuestionAgent::Qwen,
         AgentSoftware::AntiGravity => QuestionAgent::AntiGravity,
+        // ZCode's genuine AskUserQuestion (Claude Code's schema).
+        AgentSoftware::Zcode => QuestionAgent::Zcode,
         AgentSoftware::MinimaxCode => QuestionAgent::MinimaxCode,
         _ => return None,
     })
@@ -15238,6 +15240,79 @@ timeline: []
             scenario_session_key("test-key-main_agent", Some("main_agent")),
             scenario_session_key("test-key-main_agent", Some("sub_agent")),
             "main and sub-agent playback cursors must not share one API-key session"
+        );
+    }
+
+    /// ZCode campaign M12: a scenario `agentQuestion` is scripted, over the
+    /// native transport, into ZCode's genuine `AskUserQuestion` call with
+    /// Claude Code's input shape. Before ZCode had a question agent here the
+    /// proxy dropped the question and played the post-answer step instead, so
+    /// the real TUI never asked.
+    #[test]
+    fn question_tool_use_for_zcode_scripts_ask_user_question() {
+        use ah_scenario_format::{AgentQuestionData, AnsweredBy, ExpectedAnswer, QuestionKind};
+        use ah_scenario_format::{QuestionOption, QuestionSpec};
+
+        let event = AgentQuestionData {
+            answered_by: AnsweredBy::default(),
+            timeout_ms: None,
+            questions: vec![QuestionSpec {
+                id: Some("auth_method".into()),
+                prompt: "Which auth method?".into(),
+                header: Some("Auth".into()),
+                kind: QuestionKind::SingleChoice,
+                placeholder: None,
+                options: Some(vec![
+                    QuestionOption {
+                        id: Some("jwt".into()),
+                        label: "JWT".into(),
+                        description: Some("Stateless".into()),
+                        preview: None,
+                        recommended: Some(true),
+                    },
+                    QuestionOption {
+                        id: Some("session".into()),
+                        label: "Sessions".into(),
+                        description: Some("Server-side".into()),
+                        preview: None,
+                        recommended: None,
+                    },
+                ]),
+                expected_answer: ExpectedAnswer {
+                    option_ids: Some(vec!["jwt".into()]),
+                    ..Default::default()
+                },
+            }],
+        };
+        let tool_use = question_tool_use_for(
+            tool_profiles::AgentSoftware::Zcode,
+            Some("0.18.0"),
+            ah_scenario_format::agent_question::AgentMode::Default,
+            ah_scenario_format::agent_question::QuestionTransport::Native,
+            &event,
+        )
+        .expect("ZCode scripts AskUserQuestion natively");
+        assert_eq!(tool_use.tool_name, "AskUserQuestion");
+        let questions = tool_use.args.get("questions").expect("a questions argument");
+        let first = &questions[0];
+        assert_eq!(
+            first["question"],
+            serde_yaml::Value::from("Which auth method?")
+        );
+        assert_eq!(
+            first["options"][0]["label"],
+            serde_yaml::Value::from("JWT (Recommended)")
+        );
+        // ZCode has no ACP: the same question is not scripted over it.
+        assert!(
+            question_tool_use_for(
+                tool_profiles::AgentSoftware::Zcode,
+                Some("0.18.0"),
+                ah_scenario_format::agent_question::AgentMode::Default,
+                ah_scenario_format::agent_question::QuestionTransport::Acp,
+                &event,
+            )
+            .is_none()
         );
     }
 

@@ -49,7 +49,10 @@ export interface ModelCatalog {
 export interface ModelSpend {
   /** The model's id (named through `modelLabel`, the id in the tooltip). */
   model: string;
-  /** The model's total, as the cost popup words money (`$0.41`). */
+  /**
+   * The model's total, as the cost popup words money (`$0.41`): an API-rate
+   * equivalent, which the table's heading labels (WUI-AREQ1).
+   */
   total: string;
   /** Who used it: the main session and each sub-agent, with their share. */
   parts: { who: string; subAgent: boolean; cost: string }[];

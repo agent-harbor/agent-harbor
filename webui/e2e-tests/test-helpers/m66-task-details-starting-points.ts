@@ -99,6 +99,24 @@ export const taskSessionsResponse = {
   ],
 };
 
+/** `GET /api/v1/sessions/{id}/changes` (`BranchChanges`) for a session with no recorded changes. */
+export const sessionChangesResponse = {
+  repo: '',
+  branch: '',
+  sessionId: leafSessionId,
+  stage: 'working',
+  record: {
+    areq_changes: [],
+    wide_blast_radius: [],
+    spec_files: [],
+    test_files: [],
+    implementation_files: [],
+    other_files: [],
+  },
+  byMilestone: [],
+  byCommit: [],
+};
+
 export const sessionDetailsResponse = {
   id: leafSession.id,
   status: leafSession.status,
@@ -336,6 +354,17 @@ export async function seedM66StartingPointMockResponses(context: TestContext): P
     method: 'GET',
     urlPattern: `/api/v1/sessions/${leafSessionId}/sudo-approvals`,
     response: { status: 200, headers: jsonHeaders, body: { items: [] } },
+  });
+  // The task page's changes sidebar reads the focused session's changes
+  // (`GET /api/v1/sessions/{id}/changes`). The mock server matches an
+  // expectation by substring, first registered first, so without this entry the
+  // session-details expectation below answered that read with the session
+  // object, which has no `byCommit`, and the page failed to render. The session
+  // has no recorded changes: an empty record, ungrouped.
+  await context.expectRequest({
+    method: 'GET',
+    urlPattern: `/api/v1/sessions/${leafSessionId}/changes`,
+    response: { status: 200, headers: jsonHeaders, body: sessionChangesResponse },
   });
   await context.expectRequest({
     method: 'GET',

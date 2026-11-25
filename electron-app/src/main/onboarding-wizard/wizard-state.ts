@@ -20,6 +20,7 @@ import { nextStepIn, planWizardSteps, previousStepIn, stepNumberIn } from './ste
 export type WizardStep =
   | 'welcome'
   | 'connect-account'
+  | 'theme'
   | 'run-modes'
   | 'system-setup'
   | 'fskit-activation'
@@ -73,6 +74,15 @@ export interface WizardState {
   syncedAgents: string[];
   /** AI services with a session in a materialized browser profile. */
   syncedServices: string[];
+
+  // Theme step (User-Onboarding.md § Step 3: Theme; Themes.md THM-9).
+  /** The theme chosen in this run (`system` or a theme id), once chosen. */
+  themeSetting?: string;
+  /**
+   * The account's `theme` as the hub reported it when the state was last
+   * read (`GET /api/v1/user/preferences`); absent when unset or unknown.
+   */
+  accountTheme?: string;
 
   // Fleet-Connect M6 — run-modes step.
   autostartEnabled: boolean;
@@ -243,6 +253,7 @@ export class WizardStateManager {
   async initialize(
     status: OnboardingStatus,
     browserProfiles: BrowserProfileBody[] = [],
+    accountTheme?: string,
   ): Promise<WizardState> {
     const platform = status.platform;
     let existingState = this.getState();
@@ -271,6 +282,7 @@ export class WizardStateManager {
             signInSkipped: existingState.signInSkipped,
           }
         : null,
+      accountTheme,
     );
     const vaultSync = status.platformConnection?.vaultSync;
 
@@ -307,6 +319,8 @@ export class WizardStateManager {
         false,
       autostartAvailable: status.modes?.autostart.available ?? false,
       acceptRemoteTasksAvailable: status.modes?.acceptRemoteTasks.available ?? false,
+      ...(existingState?.themeSetting ? { themeSetting: existingState.themeSetting } : {}),
+      ...(accountTheme ? { accountTheme } : {}),
       platform,
       lastCheckTime: new Date().toISOString(),
     };

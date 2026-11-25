@@ -1,0 +1,1684 @@
+{
+  "samples": [
+    {
+      "at": "2026-11-24T10:30:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2245.226,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:30:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2463.962,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:30:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2419.978,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:30:46Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2562.222,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:31:01Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2687.458,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:31:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2381.509,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:31:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2328.295,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:31:46Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2549.92,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:32:01Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2486.873,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:32:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2391.66,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:32:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2521.77,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:32:46Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2814.961,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:33:01Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2879.731,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:33:16Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2946.217,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:33:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2805.242,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:33:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2733.679,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:34:01Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2257.427,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:34:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2110.161,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:34:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2178.997,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:34:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2307.733,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:35:01Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2378.228,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:35:16Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2467.312,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:35:31Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2694.326,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:35:46Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2722.611,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:36:01Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2698.656,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:36:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 3458.369,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:36:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4004.162,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:36:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4000.823,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:37:01Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4401.993,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:37:16Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4586.955,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:37:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4190.485,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:37:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3666.021,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:38:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3642.687,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:38:16Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3071.153,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T10:38:31Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2899.596,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:38:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3078.051,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:39:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2814.502,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:39:16Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2330.462,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:39:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2308.009,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:39:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2331.084,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:40:01Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2611.602,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:40:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2390.067,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:40:31Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2230.885,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:40:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2201.295,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:41:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2486.039,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:41:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2439.621,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:41:31Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2253.196,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:41:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2184.378,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:42:01Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2388.592,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:42:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2392.139,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:42:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2434.615,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:42:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2577.209,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:43:01Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2701.835,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:43:16Z",
+      "activeAgents": 11,
+      "tokensPerSec": 3088.47,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:43:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2941.885,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:43:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2803.778,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:44:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2696.559,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:44:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2705.727,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:44:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2787.153,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:44:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2866.211,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:45:01Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2984.709,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:45:16Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4545.741,
+      "targetTokensPerSec": 3900,
+      "waiting": 0
+    },
+    {
+      "at": "2026-11-24T10:45:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4602.034,
+      "targetTokensPerSec": 3900,
+      "waiting": 0
+    },
+    {
+      "at": "2026-11-24T10:45:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 4170.893,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:46:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3979.886,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:46:16Z",
+      "activeAgents": 9,
+      "tokensPerSec": 4114.346,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:46:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3980.721,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:46:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3445.449,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:47:01Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3293.416,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:47:16Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3662.899,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:47:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3726.237,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:47:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3595.952,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:48:01Z",
+      "activeAgents": 12,
+      "tokensPerSec": 4763.476,
+      "targetTokensPerSec": 3900,
+      "waiting": 0
+    },
+    {
+      "at": "2026-11-24T10:48:16Z",
+      "activeAgents": 12,
+      "tokensPerSec": 5319.291,
+      "targetTokensPerSec": 3900,
+      "waiting": 0
+    },
+    {
+      "at": "2026-11-24T10:48:31Z",
+      "activeAgents": 12,
+      "tokensPerSec": 5446.76,
+      "targetTokensPerSec": 3900,
+      "waiting": 0
+    },
+    {
+      "at": "2026-11-24T10:48:46Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4798.815,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:49:01Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4760.946,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:49:16Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4695.613,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:49:31Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4802.996,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:49:46Z",
+      "activeAgents": 12,
+      "tokensPerSec": 5146.302,
+      "targetTokensPerSec": 3900,
+      "waiting": 0
+    },
+    {
+      "at": "2026-11-24T10:50:01Z",
+      "activeAgents": 11,
+      "tokensPerSec": 5082.457,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:50:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4526.617,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:50:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4432.186,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:50:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3398.954,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:51:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2270.279,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:51:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2209.078,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:51:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2175.045,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:51:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2465.752,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:52:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2608.538,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:52:16Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2529.393,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:52:31Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2325.165,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:52:46Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2903.137,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T10:53:01Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3146.192,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T10:53:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3289.016,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:53:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3677.968,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:53:46Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3148.738,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:54:01Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2955.434,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:54:16Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2973.277,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:54:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 3933.755,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:54:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4319.073,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:55:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 4417.77,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:55:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 3548.933,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:55:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2986.062,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:55:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 3011.356,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:56:01Z",
+      "activeAgents": 11,
+      "tokensPerSec": 3174.466,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:56:16Z",
+      "activeAgents": 11,
+      "tokensPerSec": 3247.182,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:56:31Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2455.31,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:56:46Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2038.385,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:57:01Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3049.144,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:57:16Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3179.415,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T10:57:31Z",
+      "activeAgents": 6,
+      "tokensPerSec": 2735.803,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T10:57:46Z",
+      "activeAgents": 6,
+      "tokensPerSec": 2653.784,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T10:58:01Z",
+      "activeAgents": 5,
+      "tokensPerSec": 2455.87,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T10:58:16Z",
+      "activeAgents": 6,
+      "tokensPerSec": 2444.819,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T10:58:31Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3187.937,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:58:46Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2277.882,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:59:01Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2011.089,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:59:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2528.409,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T10:59:31Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2292.073,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T10:59:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2165.794,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:00:01Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2272.54,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:00:16Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2324.256,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:00:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4058.879,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:00:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4371.373,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:01:01Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4327.623,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:01:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4070.935,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:01:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4189.602,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:01:46Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4402.522,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:02:01Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4546.592,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:02:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4230.449,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:02:31Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4533.952,
+      "targetTokensPerSec": 3900,
+      "waiting": 0
+    },
+    {
+      "at": "2026-11-24T11:02:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4149.275,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:03:01Z",
+      "activeAgents": 10,
+      "tokensPerSec": 3963.017,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:03:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 3903.893,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:03:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4030.937,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:03:46Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4631.58,
+      "targetTokensPerSec": 3900,
+      "waiting": 0
+    },
+    {
+      "at": "2026-11-24T11:04:01Z",
+      "activeAgents": 12,
+      "tokensPerSec": 4902.525,
+      "targetTokensPerSec": 3900,
+      "waiting": 0
+    },
+    {
+      "at": "2026-11-24T11:04:16Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4828.849,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:04:31Z",
+      "activeAgents": 11,
+      "tokensPerSec": 5004.95,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:04:46Z",
+      "activeAgents": 11,
+      "tokensPerSec": 5177.3,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:05:01Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4918.069,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:05:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4627.755,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:05:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 4602.151,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:05:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 4252.106,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:06:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 4196.041,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:06:16Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4667.313,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:06:31Z",
+      "activeAgents": 11,
+      "tokensPerSec": 4609.976,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:06:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 4451.86,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:07:01Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3282.459,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:07:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3095.381,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:07:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3401.225,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:07:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 3967.004,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:08:01Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3622.838,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:08:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2904.114,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:08:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2266.208,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:08:46Z",
+      "activeAgents": 10,
+      "tokensPerSec": 3905.157,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:09:01Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4177.996,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:09:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3598.004,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:09:31Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3393.056,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:09:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3431.655,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:10:01Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2328.507,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:10:16Z",
+      "activeAgents": 9,
+      "tokensPerSec": 1986.845,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:10:31Z",
+      "activeAgents": 5,
+      "tokensPerSec": 1798.966,
+      "targetTokensPerSec": 3900,
+      "waiting": 6
+    },
+    {
+      "at": "2026-11-24T11:10:46Z",
+      "activeAgents": 5,
+      "tokensPerSec": 1815.231,
+      "targetTokensPerSec": 3900,
+      "waiting": 6
+    },
+    {
+      "at": "2026-11-24T11:11:01Z",
+      "activeAgents": 6,
+      "tokensPerSec": 1692.852,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:11:16Z",
+      "activeAgents": 6,
+      "tokensPerSec": 1762.028,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:11:31Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2021.233,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:11:46Z",
+      "activeAgents": 6,
+      "tokensPerSec": 1928.767,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:12:01Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2061.744,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:12:16Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3196.778,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:12:31Z",
+      "activeAgents": 6,
+      "tokensPerSec": 3198.869,
+      "targetTokensPerSec": 3900,
+      "waiting": 6
+    },
+    {
+      "at": "2026-11-24T11:12:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3200.294,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:13:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 4123.796,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:13:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3854.378,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:13:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3971.46,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:13:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 4308.11,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:14:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 4220.296,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:14:16Z",
+      "activeAgents": 9,
+      "tokensPerSec": 3100.77,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:14:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2712.396,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:14:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2603.873,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:15:01Z",
+      "activeAgents": 11,
+      "tokensPerSec": 3157.568,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:15:16Z",
+      "activeAgents": 12,
+      "tokensPerSec": 3142.728,
+      "targetTokensPerSec": 3900,
+      "waiting": 0
+    },
+    {
+      "at": "2026-11-24T11:15:31Z",
+      "activeAgents": 10,
+      "tokensPerSec": 3097.151,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:15:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2663.658,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:16:01Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2544.799,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:16:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2267.152,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:16:31Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2070.608,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:16:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2235.17,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:17:01Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2169.21,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:17:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2131.865,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:17:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2387.52,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:17:46Z",
+      "activeAgents": 11,
+      "tokensPerSec": 2899.082,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:18:01Z",
+      "activeAgents": 10,
+      "tokensPerSec": 2794.06,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:18:16Z",
+      "activeAgents": 10,
+      "tokensPerSec": 4367.744,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:18:31Z",
+      "activeAgents": 9,
+      "tokensPerSec": 4261.148,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:18:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3741.467,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:19:01Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3188.352,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:19:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3364.632,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:19:31Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3416.583,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:19:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3559.177,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:20:01Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3549.097,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:20:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3530.707,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:20:31Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3550.348,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:20:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 3571.035,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:21:01Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3474.983,
+      "targetTokensPerSec": 3900,
+      "waiting": 3
+    },
+    {
+      "at": "2026-11-24T11:21:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2525.626,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:21:31Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2398.215,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:21:46Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2167.138,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:22:01Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2135.767,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:22:16Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2143.917,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:22:31Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2161.134,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:22:46Z",
+      "activeAgents": 9,
+      "tokensPerSec": 2378.274,
+      "targetTokensPerSec": 3900,
+      "waiting": 0
+    },
+    {
+      "at": "2026-11-24T11:23:01Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2546.76,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:23:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2378.82,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:23:31Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2394.751,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:23:46Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2473.667,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:24:01Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2376.42,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:24:16Z",
+      "activeAgents": 8,
+      "tokensPerSec": 2308.98,
+      "targetTokensPerSec": 3900,
+      "waiting": 1
+    },
+    {
+      "at": "2026-11-24T11:24:31Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2048.212,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:24:46Z",
+      "activeAgents": 7,
+      "tokensPerSec": 1950.692,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:25:01Z",
+      "activeAgents": 7,
+      "tokensPerSec": 1954.242,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:25:16Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2689.436,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:25:31Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3077.685,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:25:46Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3004.274,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:26:01Z",
+      "activeAgents": 7,
+      "tokensPerSec": 3119.884,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:26:16Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2290.286,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:26:31Z",
+      "activeAgents": 7,
+      "tokensPerSec": 2018.18,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:26:46Z",
+      "activeAgents": 7,
+      "tokensPerSec": 1957.334,
+      "targetTokensPerSec": 3900,
+      "waiting": 2
+    },
+    {
+      "at": "2026-11-24T11:27:01Z",
+      "activeAgents": 5,
+      "tokensPerSec": 1639.532,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:27:16Z",
+      "activeAgents": 4,
+      "tokensPerSec": 1335.881,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:27:31Z",
+      "activeAgents": 5,
+      "tokensPerSec": 1359.347,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:27:46Z",
+      "activeAgents": 4,
+      "tokensPerSec": 1347.492,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:28:01Z",
+      "activeAgents": 5,
+      "tokensPerSec": 1560.854,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    },
+    {
+      "at": "2026-11-24T11:28:16Z",
+      "activeAgents": 4,
+      "tokensPerSec": 1442.38,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:28:31Z",
+      "activeAgents": 4,
+      "tokensPerSec": 1350.043,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:28:46Z",
+      "activeAgents": 4,
+      "tokensPerSec": 1251.119,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:29:01Z",
+      "activeAgents": 3,
+      "tokensPerSec": 1089.603,
+      "targetTokensPerSec": 3900,
+      "waiting": 6
+    },
+    {
+      "at": "2026-11-24T11:29:16Z",
+      "activeAgents": 4,
+      "tokensPerSec": 1338.55,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:29:31Z",
+      "activeAgents": 4,
+      "tokensPerSec": 1369.273,
+      "targetTokensPerSec": 3900,
+      "waiting": 5
+    },
+    {
+      "at": "2026-11-24T11:29:46Z",
+      "activeAgents": 5,
+      "tokensPerSec": 1523.523,
+      "targetTokensPerSec": 3900,
+      "waiting": 4
+    }
+  ]
+}

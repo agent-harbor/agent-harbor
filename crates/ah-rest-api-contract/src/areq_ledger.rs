@@ -528,6 +528,12 @@ pub struct Campaign {
     pub state: CampaignState,
     pub milestones_completed: u64,
     pub milestones_total: u64,
+    /// The plan's ticked deliverable checkboxes, and all of them; absent for
+    /// a plan with none (the WebUI then counts milestones).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverables_completed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverables_total: Option<u64>,
     /// The plan's `:current_milestone:`, else its first milestone not completed.
     pub current_milestone: Option<String>,
     /// The plan's `:manager:` (the campaign manager's alias).

@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The in-memory topic of an active session (Hub Hot-Path Performance,
 //! HHP-M4; `specs/REST-Service/API.md` § Hot-path performance architecture).
 //!
@@ -31,9 +34,10 @@
 //! | Entering a topic             | whoever first sees the session active: its first appended event (ingest, HHP-M5) or its creation/registration (roster, HHP-M3) | [`ActiveSessions::get_or_enter`] only, never an insert of one's own, so a topic exists once; `next_seq` is [`SEQ_UNKNOWN`] when the stored event count is not at hand (never a guess such as 1) |
 //! | Evicting a topic             | the fan-out (HHP-M4): a periodic task      | [`ActiveSessions::evict_ended`]; [`ActiveSessions::remove`] only when the session is deleted |
 //! | Metadata                     | the store's session update path (HHP-M3)   | [`ActiveSession::set_session`] / [`ActiveSession::update_meta`]                            |
-//! | Publishing events            | the store's one append path (HHP-M4), which ingest calls | [`ActiveSession::sequence_from`] (once, from the durable log) then [`ActiveSession::publish`]; one publisher order per session, nothing else publishes |
+//! | Publishing events            | the store's one append path (HHP-M4), which ingest calls | [`ActiveSession::publish_as`] with the store's per-session sequence number (it sequences an unsequenced topic; a disagreement renumbers it and is an error), or [`ActiveSession::sequence_from`] once then [`ActiveSession::publish`]; one publisher order per session (the store's per-session append lock), nothing else publishes |
 //! | Subscribing                  | followers: SSE, watch cards (HHP-M4)       | [`ActiveSession::subscribe`], [`ActiveSession::watch_meta`]                                |
 //! | Writer slot, durable offset  | ingest (HHP-M5)                            | [`ActiveSession::set_writer`], [`ActiveSession::advance_durable_offset`]                   |
+//! | Ingest slot                  | ingest (HHP-M5): its contents and their invalidation | [`ActiveSession::ingest`] ([`crate::ingest_facts`]): the routes that change a fact (generation, direct origin, finalize, truncation) invalidate it, which bumps its version |
 //!
 //! # Locks: what may be held across what
 //!
@@ -63,6 +67,11 @@
 //!   writer's dedicated thread), never on a Tokio worker, because it is held
 //!   across file I/O and `fsync`. A closed writer is dropped (it syncs) after
 //!   every lock is released.
+//! - The ingest slot's mutex ([`ActiveSession::ingest`],
+//!   [`crate::ingest_facts::IngestSlot`]): a leaf lock held only to copy or
+//!   replace the facts; never across `.await` or I/O, and never taken while
+//!   the fan-out mutex is held. Every invalidation bumps its version, which
+//!   an append re-checks under the session's events lock before it writes.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -98,9 +107,19 @@ static LAGGED_SUBSCRIPTIONS: AtomicU64 = AtomicU64::new(0);
 /// encode-once check of HHP-M4).
 static FRAME_ENCODINGS: AtomicU64 = AtomicU64::new(0);
 
+/// Topics renumbered by [`ActiveSession::publish_as`] because the store's
+/// sequence number disagreed with the topic's, over the process' life.
+static TOPIC_RENUMBERS: AtomicU64 = AtomicU64::new(0);
+
 /// How many times a subscription has reported [`Delivery::Lagged`].
 pub fn lagged_subscriptions_total() -> u64 {
     LAGGED_SUBSCRIPTIONS.load(Ordering::Relaxed)
+}
+
+/// How many times [`ActiveSession::publish_as`] renumbered a topic (always a
+/// bug in whoever sequenced it; each is also logged as an error).
+pub fn topic_renumbers_total() -> u64 {
+    TOPIC_RENUMBERS.load(Ordering::Relaxed)
 }
 
 /// How many SSE frames have been encoded, across all topics.
@@ -148,6 +167,8 @@ impl Default for ActiveSessionConfig {
 #[derive(Debug)]
 pub struct EncodedEvent {
     seq: EventSeq,
+    /// The topic's numbering this `seq` belongs to ([`Fanout::epoch`]).
+    epoch: u64,
     event: SessionEvent,
     size_hint: usize,
     /// The encoded SSE `data` payload per redaction policy; a handful of
@@ -156,8 +177,14 @@ pub struct EncodedEvent {
 }
 
 impl EncodedEvent {
-    fn new(seq: EventSeq, event: SessionEvent, size_hint: usize) -> Self {
-        Self { seq, event, size_hint, frames: Mutex::new(Vec::new()) }
+    fn new(seq: EventSeq, epoch: u64, event: SessionEvent, size_hint: usize) -> Self {
+        Self {
+            seq,
+            epoch,
+            event,
+            size_hint,
+            frames: Mutex::new(Vec::new()),
+        }
     }
 
     pub fn seq(&self) -> EventSeq {
@@ -218,7 +245,12 @@ pub struct ActiveSessionMeta {
 impl ActiveSessionMeta {
     pub fn new(session: Session) -> Self {
         let ended = session.status.is_terminal().then(Instant::now);
-        Self { session: Arc::new(session), last_event_at: None, events_published: 0, ended }
+        Self {
+            session: Arc::new(session),
+            last_event_at: None,
+            events_published: 0,
+            ended,
+        }
     }
 }
 
@@ -261,6 +293,10 @@ pub struct Subscription {
     /// the client to resync.
     pub cursor_ahead: bool,
     rx: broadcast::Receiver<Arc<EncodedEvent>>,
+    /// The topic's numbering when the subscription was taken: an event of
+    /// another ([`ActiveSession::publish_as`] renumbered the topic) is
+    /// reported as [`Delivery::Lagged`], since its `seq` is not comparable.
+    epoch: u64,
     /// The last sequence number handed to the subscriber (from the backlog,
     /// or the cursor it named); later deliveries at or below it are dropped.
     last: Option<EventSeq>,
@@ -272,6 +308,14 @@ impl Subscription {
         loop {
             match self.rx.recv().await {
                 Ok(event) => {
+                    if event.epoch != self.epoch {
+                        // Renumbered: the cursor means nothing on this
+                        // channel any more. Later events of the new
+                        // numbering are compared with each other.
+                        self.epoch = event.epoch;
+                        LAGGED_SUBSCRIPTIONS.fetch_add(1, Ordering::Relaxed);
+                        return Some(Delivery::Lagged { after: self.last });
+                    }
                     if self.last.is_some_and(|last| event.seq <= last) {
                         continue;
                     }
@@ -308,8 +352,44 @@ struct Fanout {
     /// The sequence number the next published event gets;
     /// [`SEQ_UNKNOWN`] while the topic is unsequenced.
     next_seq: EventSeq,
+    /// Bumped each time [`ActiveSession::publish_as`] renumbers the topic.
+    epoch: u64,
     ring: VecDeque<Arc<EncodedEvent>>,
     ring_bytes: usize,
+}
+
+impl Fanout {
+    /// Number `event` with `next_seq`, push it to the ring within its bounds
+    /// and broadcast it. Called with the topic's lock held, so a concurrent
+    /// `subscribe` sees the event either in its ring snapshot or on its
+    /// channel, never both and never neither.
+    fn push(
+        &mut self,
+        config: &ActiveSessionConfig,
+        tx: &broadcast::Sender<Arc<EncodedEvent>>,
+        event: SessionEvent,
+        size_hint: usize,
+    ) -> Arc<EncodedEvent> {
+        let encoded = Arc::new(EncodedEvent::new(
+            self.next_seq,
+            self.epoch,
+            event,
+            size_hint,
+        ));
+        self.next_seq += 1;
+        self.ring_bytes += size_hint;
+        self.ring.push_back(Arc::clone(&encoded));
+        while self.ring.len() > 1
+            && (self.ring.len() > config.ring_max_events || self.ring_bytes > config.ring_max_bytes)
+        {
+            if let Some(old) = self.ring.pop_front() {
+                self.ring_bytes -= old.size_hint;
+            }
+        }
+        // `send` does not block; an error only means there is no subscriber.
+        let _ = tx.send(Arc::clone(&encoded));
+        encoded
+    }
 }
 
 /// The in-memory topic of one active session. See the module documentation.
@@ -326,6 +406,9 @@ pub struct ActiveSession {
     /// the blocking pool (`spawn_blocking`, or a writer's dedicated thread),
     /// never on a Tokio worker: it is held across file I/O and `fsync`.
     writer: Mutex<Option<ActiveSessionWriter>>,
+    /// What a recording append needs to know about the session (HHP-M5,
+    /// owned by ingest: [`crate::ingest_facts`]).
+    ingest: crate::ingest_facts::IngestSlot,
 }
 
 impl std::fmt::Debug for ActiveSession {
@@ -350,10 +433,16 @@ impl ActiveSession {
             id,
             config,
             meta,
-            fanout: Mutex::new(Fanout { next_seq, ring: VecDeque::new(), ring_bytes: 0 }),
+            fanout: Mutex::new(Fanout {
+                next_seq,
+                epoch: 0,
+                ring: VecDeque::new(),
+                ring_bytes: 0,
+            }),
             tx,
             durable_offset: AtomicU64::new(0),
             writer: Mutex::new(None),
+            ingest: crate::ingest_facts::IngestSlot::default(),
         }
     }
 
@@ -412,31 +501,75 @@ impl ActiveSession {
                 );
                 fanout.next_seq = 1;
             }
-            let encoded = Arc::new(EncodedEvent::new(fanout.next_seq, event, size_hint));
-            fanout.next_seq += 1;
-            fanout.ring_bytes += size_hint;
-            fanout.ring.push_back(Arc::clone(&encoded));
-            while fanout.ring.len() > 1
-                && (fanout.ring.len() > self.config.ring_max_events
-                    || fanout.ring_bytes > self.config.ring_max_bytes)
-            {
-                if let Some(old) = fanout.ring.pop_front() {
-                    fanout.ring_bytes -= old.size_hint;
-                }
-            }
-            // Under the topic's lock, so a concurrent `subscribe` sees this
-            // event either in its ring snapshot or on its channel, never both
-            // and never neither. `send` does not block; an error only means
-            // there is no subscriber.
-            let _ = self.tx.send(Arc::clone(&encoded));
-            encoded
+            fanout.push(&self.config, &self.tx, event, size_hint)
         };
+        self.published();
+        encoded
+    }
+
+    /// [`ActiveSession::publish`] for a publisher that knows the event's
+    /// sequence number: the store's append path, which numbers a session's
+    /// events itself (its per-session `seq`, the position the history read
+    /// serves the event at). An unsequenced topic is sequenced from `seq`.
+    ///
+    /// Publishing again an event the ring holds at `seq` returns it and
+    /// changes nothing (a retried delivery projection).
+    ///
+    /// A sequenced topic whose next number is not `seq` was sequenced wrongly
+    /// (or missed events): its numbering would disagree with history's, so a
+    /// reconnect would get duplicates or a gap. It is renumbered instead:
+    /// the ring is emptied (its numbers are wrong), numbering continues at
+    /// `seq`, and every existing subscriber is told it lagged and resumes
+    /// from history. Logged as an error and counted
+    /// ([`topic_renumbers_total`]).
+    pub fn publish_as(
+        &self,
+        seq: EventSeq,
+        event: SessionEvent,
+        size_hint: usize,
+    ) -> Arc<EncodedEvent> {
+        let seq = seq.max(1);
+        let encoded = {
+            let mut fanout = lock(&self.fanout);
+            if fanout.next_seq == SEQ_UNKNOWN {
+                fanout.next_seq = seq;
+            } else if let Some(published) = fanout
+                .ring
+                .iter()
+                .rev()
+                .find(|e| e.seq == seq)
+                .filter(|e| e.event == event)
+                .map(Arc::clone)
+            {
+                // A retried publish of an event the topic already has (a
+                // delivery projection re-run after a later step failed).
+                return published;
+            } else if fanout.next_seq != seq {
+                TOPIC_RENUMBERS.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(
+                    session_id = %self.id,
+                    topic_next_seq = fanout.next_seq,
+                    store_seq = seq,
+                    "active session numbering disagreed with the store's; renumbered"
+                );
+                fanout.next_seq = seq;
+                fanout.epoch += 1;
+                fanout.ring.clear();
+                fanout.ring_bytes = 0;
+            }
+            fanout.push(&self.config, &self.tx, event, size_hint)
+        };
+        self.published();
+        encoded
+    }
+
+    /// Record a publish in the metadata (outside the topic's lock).
+    fn published(&self) {
         self.meta.send_modify(|current| {
             let meta = Arc::make_mut(current);
             meta.last_event_at = Some(Utc::now());
             meta.events_published += 1;
         });
-        encoded
     }
 
     /// Subscribe from the cursor `after` (the last sequence number the
@@ -453,10 +586,14 @@ impl ActiveSession {
             // the history read also returns are dropped by sequence number
             // once the subscriber marks what it read.
             return Subscription {
-                history: Some(HistoryGap { after, before: None }),
+                history: Some(HistoryGap {
+                    after,
+                    before: None,
+                }),
                 backlog: Vec::new(),
                 cursor_ahead: false,
                 rx,
+                epoch: fanout.epoch,
                 last: after,
             };
         }
@@ -464,13 +601,19 @@ impl ActiveSession {
         // subscription drop every live event up to it: clamp it, and say so.
         let latest = fanout.next_seq - 1;
         let cursor_ahead = after.is_some_and(|a| a > latest);
-        let after = if cursor_ahead { Some(latest).filter(|&s| s > 0) } else { after };
+        let after = if cursor_ahead {
+            Some(latest).filter(|&s| s > 0)
+        } else {
+            after
+        };
         // The oldest sequence number still in memory: the ring's first, or
         // (empty ring) the next one to be published.
         let oldest_in_memory = fanout.ring.front().map_or(fanout.next_seq, |e| e.seq);
         let wants_from = after.map_or(1, |a| a + 1);
-        let history = (wants_from < oldest_in_memory)
-            .then_some(HistoryGap { after, before: Some(oldest_in_memory) });
+        let history = (wants_from < oldest_in_memory).then_some(HistoryGap {
+            after,
+            before: Some(oldest_in_memory),
+        });
         let backlog: Vec<_> = fanout
             .ring
             .iter()
@@ -485,7 +628,14 @@ impl ActiveSession {
                 None => after,
             }
         });
-        Subscription { history, backlog, cursor_ahead, rx, last }
+        Subscription {
+            history,
+            backlog,
+            cursor_ahead,
+            rx,
+            epoch: fanout.epoch,
+            last,
+        }
     }
 
     /// Set the next sequence number of an unsequenced topic (from the
@@ -535,15 +685,20 @@ impl ActiveSession {
 
     /// Attach (or with `None`, detach) the recording writer; returns the
     /// previous one, which the caller closes outside any lock.
+    /// The session's ingest slot: the facts a recording append reads from
+    /// memory, owned by ingest ([`crate::ingest_facts`]).
+    pub fn ingest(&self) -> &crate::ingest_facts::IngestSlot {
+        &self.ingest
+    }
+
     pub fn set_writer(&self, writer: Option<ActiveSessionWriter>) -> Option<ActiveSessionWriter> {
         std::mem::replace(&mut *lock(&self.writer), writer)
     }
 
     fn expired(&self, now: Instant) -> bool {
-        self.meta
-            .borrow()
-            .ended
-            .is_some_and(|ended| now.saturating_duration_since(ended) >= self.config.linger_after_end)
+        self.meta.borrow().ended.is_some_and(|ended| {
+            now.saturating_duration_since(ended) >= self.config.linger_after_end
+        })
     }
 }
 
@@ -557,7 +712,10 @@ pub struct ActiveSessions {
 
 impl ActiveSessions {
     pub fn new(config: ActiveSessionConfig) -> Self {
-        Self { topics: DashMap::new(), config }
+        Self {
+            topics: DashMap::new(),
+            config,
+        }
     }
 
     pub fn config(&self) -> ActiveSessionConfig {

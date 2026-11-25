@@ -105,6 +105,33 @@ describe('the activity feed renders the presentation rows in a GUI style', () =>
     await waitFor(() =>
       expect(group.querySelectorAll('.af-members [data-feed-row]')).toHaveLength(3),
     );
+    // FST-B-39a: a group of N ≥ 2 opens to its N rows, each still one line.
+    expect(group.querySelectorAll('.af-members [data-feed-row] .af-out')).toHaveLength(0);
+  });
+
+  it('Compact: a group of ONE call opens straight to its content, not to a row of one (FST-B-39a)', async () => {
+    const { container } = feed(session(), 1);
+    await waitFor(() =>
+      expect(container.querySelector('[data-group-kinds="command"]')).toBeTruthy(),
+    );
+    const group = container.querySelector<HTMLElement>('[data-group-kinds="command"]')!;
+    // The title ladder is unchanged: the group's line names the call.
+    expect(group.querySelector('[data-group-title]')?.getAttribute('title')).toMatch(/cargo test/);
+    expect(group.querySelector('.af-out')).toBeNull();
+    fireEvent.click(group.querySelector<HTMLElement>('[data-af-disclosure]')!);
+    // One step: the call's whole output, under the group's own line.
+    await waitFor(() => expect(group.querySelector('.af-out')).toBeTruthy());
+    expect(group.querySelector('.af-out')!.textContent).toContain('test 29 ... ok');
+    expect(group.querySelector('.af-members')).toBeNull();
+    expect(group.querySelectorAll('[data-feed-row]')).toHaveLength(0);
+    expect(group.querySelectorAll('.af-line')).toHaveLength(1);
+    // Its "less" closes the group itself.
+    const less = [...group.querySelectorAll<HTMLElement>('.af-more')].find(
+      button => button.textContent === 'less',
+    )!;
+    fireEvent.click(less);
+    await waitFor(() => expect(group.querySelector('.af-out')).toBeNull());
+    expect(group.getAttribute('data-af-level')).toBe('0');
   });
 
   it('Detailed: a long output is shortened with "… +N lines", which opens it', async () => {
@@ -140,6 +167,42 @@ describe('the activity feed renders the presentation rows in a GUI style', () =>
     expect(executive.container.querySelector('[data-executive]')?.textContent).toMatch(
       /read 3 files/i,
     );
+  });
+});
+
+describe('tdp_areq7 fork points in Executive', () => {
+  afterEach(() => cleanup());
+
+  it('an expanded turn has no fork points between its inner events: only between top-level rows', async () => {
+    const { container } = render(() => (
+      <div style={{ height: '600px' }}>
+        <ActivityFeed
+          sessionId="s-1"
+          sessionStatus="completed"
+          initialEvents={session()}
+          initialEventsOwnerSessionId="s-1"
+          subscribeToSessionEvents={() => () => {}}
+          verbosity={0}
+          onBranch={() => {}}
+        />
+      </div>
+    ));
+    const expand = await waitFor(() => {
+      const button = container.querySelector<HTMLButtonElement>('[data-executive-expand]');
+      expect(button).toBeTruthy();
+      return button!;
+    });
+    fireEvent.click(expand);
+    const entries = await waitFor(() => {
+      const list = container.querySelector<HTMLElement>('.af-exec-entries');
+      expect(list?.querySelectorAll('[data-feed-row]').length).toBeGreaterThan(1);
+      return list!;
+    });
+    expect(entries.querySelectorAll('[data-testid="branch-insertion-point"]')).toHaveLength(0);
+    // The top-level rows still offer theirs.
+    expect(
+      container.querySelectorAll('[data-testid="branch-insertion-point"]').length,
+    ).toBeGreaterThan(0);
   });
 });
 

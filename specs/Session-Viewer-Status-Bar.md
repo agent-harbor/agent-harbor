@@ -1027,6 +1027,18 @@ Title `Session cost`, 56 columns wide.
   the configured window, the sparkline, then the breakdowns by model, role,
   token kind (API-equivalent) and account in the shown figure, and notes for
   unpriced, partial or estimated figures.
+- **The WebUI's cost popup (2026-11-25, [WUI-AREQ1](WebUI-PRD.md#wui-areq1)).**
+  The real figure is the subscription-equivalent one: its name's tooltip says
+  so, and its basis adds `subscription: share of the plan price (N requests)`
+  for the requests served on a plan with a plan-cost estimate. The
+  API-equivalent figure's name and rate row carry the tooltip "API-rate
+  equivalent: what the same tokens would cost at the provider's API list
+  prices. Not what a subscription pays." Below the figures a **Saved vs API
+  rates** row gives the API-equivalent figure minus the real one (`~` when
+  the real one is), **Cost more than API rates** when that is negative, and
+  no row when the two are equal. With **Show real cost** unchecked, every
+  breakdown heading reads `(API-equivalent)`, so no API-rate figure is
+  unlabelled.
 - The choice is written to the user configuration file through the
   configuration writer, keeping the file's other keys and comments; a viewer
   whose settings did not come from configuration keeps it for its life.

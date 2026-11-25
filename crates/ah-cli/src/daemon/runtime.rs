@@ -1126,6 +1126,49 @@ async fn key_daemon_database() -> Result<()> {
         return Ok(());
     }
     let path = opened_daemon_database();
+    // Once per file per process: the fleet hub's access point keys before it
+    // opens the file for its fleet service, and the unified server it then
+    // runs reaches this again (`key_daemon_database_before_opening`).
+    let once = {
+        let mut keyed = KEYED_DATABASES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match keyed.iter().find(|(keyed, _)| *keyed == path) {
+            Some((_, once)) => std::sync::Arc::clone(once),
+            None => {
+                let once = std::sync::Arc::new(tokio::sync::OnceCell::new());
+                keyed.push((path.clone(), std::sync::Arc::clone(&once)));
+                once
+            }
+        }
+    };
+    once.get_or_init(|| async {
+        key_daemon_database_at(path).await.map_err(|error| format!("{error:#}"))
+    })
+    .await
+    .clone()
+    .map_err(anyhow::Error::msg)
+}
+
+/// The databases this process has keyed (or tried to), each with the
+/// outcome of its one keying ([`key_daemon_database`]).
+type KeyedDatabases = Vec<(
+    std::path::PathBuf,
+    std::sync::Arc<tokio::sync::OnceCell<Result<(), String>>>,
+)>;
+static KEYED_DATABASES: std::sync::Mutex<KeyedDatabases> = std::sync::Mutex::new(Vec::new());
+
+/// SDS3 item 11 (`specs/Encrypted-Chat-History-Database.md` § "Who loads the
+/// daemon key"): key `daemon.sqlite` before a caller outside the unified
+/// server opens it. The fleet hub's access point (`ah server start
+/// --fleet-listen --db-path`) opens the file for its fleet service before it
+/// runs the unified server; opened first, that pool would be "another
+/// process's" to the conversion, which would then never run. The unified
+/// server's own keying is the same call and does nothing a second time.
+pub(crate) async fn key_daemon_database_before_opening() -> Result<()> {
+    key_daemon_database().await
+}
+
+/// [`key_daemon_database`]'s one keying of `path`.
+async fn key_daemon_database_at(path: std::path::PathBuf) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the directory of {}", path.display()))?;

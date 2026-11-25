@@ -246,7 +246,12 @@ let
   # Hourly online snapshot of the SQLite database: `VACUUM INTO` writes a
   # transactionally consistent copy while the hub keeps writing (WAL readers do
   # not block writers; https://www.sqlite.org/lang_vacuum.html#vacuuminto), and
-  # zstd compresses it. The newest `keep` snapshots survive.
+  # zstd compresses it. The newest `keep` snapshots survive. The copy is made by
+  # `ah server backup-database`, which loads the daemon key the way the hub
+  # does, so an encrypted `daemon.sqlite` is copied encrypted under the same
+  # key (`sqlite3` has no key and cannot read it;
+  # specs/Encrypted-Chat-History-Database.md, "Who loads the daemon key",
+  # item 11).
   sqliteBackupScript = pkgs.writeShellScript "ah-hub-sqlite-backup" ''
     set -euo pipefail
     umask 0077
@@ -256,7 +261,7 @@ let
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     work="$(mktemp -d "$dest/.snapshot.XXXXXX")"
     trap 'rm -rf "$work"' EXIT
-    ${pkgs.sqlite}/bin/sqlite3 -cmd '.timeout 30000' "$src" "VACUUM INTO '$work/daemon.sqlite'"
+    ${cfg.package}/bin/ah server backup-database --db-path "$src" --output "$work/daemon.sqlite"
     ${pkgs.zstd}/bin/zstd --quiet --force -o "$work/daemon.sqlite.zst" "$work/daemon.sqlite"
     mv "$work/daemon.sqlite.zst" "$dest/daemon-$stamp.sqlite.zst"
     # Prune: keep the newest ${toString cfg.database.sqlite.backup.keep}.
@@ -1554,6 +1559,15 @@ in
       }
       # Nothing to snapshot before the hub has created its database.
       // gateConditions [ dbPath ] [ "db-sqlite" ];
+      # The hub's own environment for the parts the daemon key's loader reads:
+      # `AH_HOME` and `HOME` select the host configuration and the key's
+      # storage, and the key file sits beside the database, in `dbDir`, which
+      # the unit reads.
+      environment = {
+        AH_HOME = cfg.stateDir;
+        HOME = cfg.stateDir;
+      }
+      // lib.optionalAttrs volume { AH_DAEMON_DB_PATH = dbPath; };
       serviceConfig = {
         Type = "oneshot";
         User = cfg.user;

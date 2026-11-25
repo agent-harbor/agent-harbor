@@ -28,12 +28,13 @@ use super::proxy_trust::CaCheck;
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// The registry's check ids, in the order the registry runs them.
-pub const CHECK_IDS: [&str; 5] = [
+pub const CHECK_IDS: [&str; 6] = [
     "desktop",
     "daemon",
     "proxy-trust",
     "inbox",
     "automation-host",
+    "snapshot-daemon",
 ];
 
 /// The outcome of one check as a whole.
@@ -44,7 +45,8 @@ pub enum CheckStatus {
     Ok,
     /// At least one finding.
     Warning,
-    /// The check could not do its work.
+    /// The check could not do its work, or what it checks has failed (an
+    /// overdue snapshot-daemon replacement).
     Failed,
     /// This platform has nothing to check.
     NotApplicable,
@@ -168,6 +170,7 @@ pub fn registry() -> Vec<Box<dyn HealthCheck>> {
         Box::new(super::proxy_check::ProxyTrustCheck),
         Box::new(super::inbox_check::InboxCheck),
         Box::new(super::automation_host_check::AutomationHostCheck),
+        Box::new(super::snapshot_daemon_check::SnapshotDaemonCheck),
     ]
 }
 
