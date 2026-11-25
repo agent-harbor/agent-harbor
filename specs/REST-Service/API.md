@@ -6040,8 +6040,8 @@ planned campaign or a live session. `200`:
           "state": "running",
           "milestonesCompleted": 7,
           "milestonesTotal": 19,
-          "deliverablesCompleted": 61,          // proposed (2026-11-24), not sent yet: checked
-          "deliverablesTotal": 118,             //   and all deliverable checkboxes of the plan
+          "deliverablesCompleted": 61,          // ticked and all deliverable checkboxes of the
+          "deliverablesTotal": 118,             //   plan; absent for a plan with none
           "currentMilestone": "FM1",            // :current_milestone:, else the first not completed
           "manager": "@fm-mgr",                 // the plan's :manager:, or null
           "sessionIds": []                      // sessions working on its milestones
@@ -6052,12 +6052,15 @@ planned campaign or a live session. `200`:
 }
 ```
 
-`deliverablesCompleted` and `deliverablesTotal` are ☐ proposed (operator,
-2026-11-24: "We can count the deliverables for the circles"): the sidebar's
-pies count deliverables
+`deliverablesCompleted` and `deliverablesTotal` (operator, 2026-11-24: "We can
+count the deliverables for the circles") count the checkboxes of the plan's
+milestones' `*** Deliverables` sections: `- [x]` (or `- [X]`) is done, `- [ ]`
+and `- [-]` are not, and boxes elsewhere in a milestone do not count. The
+sidebar's pies count them
 ([WebUI-PRD.md → WHOME-AREQ8](../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)).
-The server does not send them yet; while a campaign lacks them the WebUI counts
-its milestones.
+Both are absent for a plan with no deliverable checkbox, and from older
+servers; the WebUI then counts its milestones. Built (`ah-areq-ledger`
+`milestones.rs`, `active_branches.rs`).
 
 Sessions under a campaign beyond `sessionIds` come from `GET /api/v1/sessions` as
 ux-home planned; every live session goes under its branch (no "Other sessions" group).
