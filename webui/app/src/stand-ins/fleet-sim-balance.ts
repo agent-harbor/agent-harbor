@@ -11,9 +11,16 @@
  * perishable surplus.
  *
  * - **Compute**: each online machine hosts `(ideal − base load) / session
- *   cost` sessions at the ideal CPU; the fleet's compute is their sum.
+ *   cost` sessions at the ideal CPU; the fleet's compute is their sum, at
+ *   most 1.3 × the scenario's concurrency cap (the fleet never runs more
+ *   sessions than its cap, so room beyond it is not capacity it can use).
  * - **Inference**: about six sessions per usable account (not at a limit,
- *   signed in).
+ *   signed in), at most 1.5 × the cap.
+ *
+ * The hours before the simulation recorded follow the scenario's typical
+ * supplies, derived the same way from its own cap, machines and accounts
+ * (all online and usable), so the away hours' unused capacity fits the
+ * fleet on screen.
  * - **Backlog**: the work there is: sessions running or waiting, plus ready
  *   work.
  * - **Operator**: the sessions the operator keeps supplied at their pace:
@@ -27,6 +34,7 @@ import type { AccountsSummary } from '@agent-harbor/webui-shared/lib/fleet-summa
 import type { CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 import {
   RANGE_MS,
+  fmtDuration,
   type ActivitySample,
   type BalanceHistory,
   type BalanceSample,
@@ -37,9 +45,16 @@ import {
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
-import type { SimScenario, SimState } from './fleet-sim';
+import { simFleetShape, type SimScenario, type SimState } from './fleet-sim';
 
 const SESSIONS_PER_ACCOUNT = 6;
+/** Compute and inference beyond these multiples of the concurrency cap are room the fleet cannot use. */
+const COMPUTE_CAP_FACTOR = 1.3;
+const INFERENCE_CAP_FACTOR = 1.5;
+
+/** The sessions a machine hosts at the ideal CPU. */
+const machineSessions = (cores: number, sessionCost: number) =>
+  Math.max(0, CPU_TARGET - 0.08) / (sessionCost * (16 / cores));
 const TARGET_RESPONSE_S = 900;
 const ORDER: Factor[] = ['operator', 'inference', 'compute', 'backlog'];
 
@@ -52,8 +67,9 @@ export function simSupplies(s: SimState): Supplies {
   let compute = 0;
   for (const e of s.executors) {
     if (!e.online) continue;
-    compute += Math.max(0, CPU_TARGET - 0.08) / (s.sessionCost * (16 / e.cores));
+    compute += machineSessions(e.cores, s.sessionCost);
   }
+  compute = Math.min(compute, s.cap * COMPUTE_CAP_FACTOR);
   const usable = s.accounts.filter(a => a.limitedUntil <= s.t && !a.signedOut).length;
   const median = s.medianAnswerSeconds ?? 300;
   let operator = s.away
@@ -69,7 +85,7 @@ export function simSupplies(s: SimState): Supplies {
     );
   return {
     compute: round1(compute),
-    inference: usable * SESSIONS_PER_ACCOUNT,
+    inference: Math.min(usable * SESSIONS_PER_ACCOUNT, s.cap * INFERENCE_CAP_FACTOR),
     backlog: s.working + s.waiting + s.ready,
     operator: round1(operator),
   };
@@ -87,16 +103,33 @@ export function stateOf(sup: Supplies): { state: string; throughput: number; nex
   return { state: binding.join('+'), throughput, next };
 }
 
-/** The scenario's typical supplies, for the hours before the simulation recorded. */
-const TYPICAL: Record<SimScenario, Supplies> = {
-  calm: { compute: 27, inference: 30, backlog: 8, operator: 36 },
-  busy: { compute: 27, inference: 22, backlog: 26, operator: 30 },
-  overloaded: { compute: 15, inference: 34, backlog: 40, operator: 34 },
-  away: { compute: 27, inference: 30, backlog: 22, operator: 3 },
-  limit: { compute: 30, inference: 36, backlog: 30, operator: 14 },
-  'remedies-left': { compute: 30, inference: 36, backlog: 30, operator: 14 },
-  capped: { compute: 27, inference: 12, backlog: 26, operator: 30 },
+/** The operator's typical supply per scenario (their pace, not the fleet's size); 3 at night. */
+const TYPICAL_OPERATOR: Record<SimScenario, number> = {
+  calm: 36,
+  busy: 30,
+  overloaded: 34,
+  away: 3,
+  limit: 14,
+  'remedies-left': 14,
+  capped: 30,
 };
+
+/**
+ * The scenario's typical supplies, for the hours before the simulation
+ * recorded: derived from its own cap, machines and accounts like the live
+ * supplies (every machine online, every account usable), and its ready work
+ * on top of the sessions a cap-bound fleet keeps running.
+ */
+function typical(scenario: SimScenario): Supplies {
+  const f = simFleetShape(scenario);
+  const machines = f.machines.reduce((n, m) => n + machineSessions(m.cores, f.sessionCost), 0);
+  return {
+    compute: round1(Math.min(machines, f.cap * COMPUTE_CAP_FACTOR)),
+    inference: Math.min(f.accounts * SESSIONS_PER_ACCOUNT, f.cap * INFERENCE_CAP_FACTOR),
+    backlog: Math.round(f.cap * 0.8 + f.readyBase),
+    operator: TYPICAL_OPERATOR[scenario],
+  };
+}
 
 function drift(t: number, seed: number): number {
   const h = t / 3_600_000;
@@ -109,7 +142,7 @@ function drift(t: number, seed: number): number {
 
 /** A past sample of the scenario: its typical supplies with a daily rhythm (the operator away at night). */
 export function syntheticSample(scenario: SimScenario, t: number): BalanceSample {
-  const base = TYPICAL[scenario];
+  const base = typical(scenario);
   const hour = new Date(t).getUTCHours();
   const night = hour < 7 || hour >= 22;
   // At its end state (`limit`) the manager runs away-hours work: the nights
@@ -320,7 +353,17 @@ export function simHistory(
   return { from, to: now, step_seconds: step / 1000, pool: 'any', samples, waste: [] };
 }
 
-/** The remedies offered for what binds now, the perishable surplus first. */
+/**
+ * The remedies offered for what binds now, ranked as Remedies.md § Ranking
+ * and Away-Hours.md § Ranking say: while the operator binds, the remedies
+ * that need none of the operator's time first (delegation, the other
+ * capacities' remedies, a `release.*` of perishable surplus), then the
+ * away-hours remedy (a few minutes of conversation), then those that need
+ * the operator's time (answering, the interview). While another capacity
+ * binds, its remedies, the release, then the away-hours remedy. The top
+ * three are offered. (At `remedies-left` the dialog lists the away-hours
+ * remedy first, operator-numbers.ts `remediesLeft`.)
+ */
 export function simRemedies(
   b: BalanceSnapshot,
   s: SimState,
@@ -347,7 +390,6 @@ export function simRemedies(
         href: '/',
       }
     : null;
-  if (awayRemedy && pool.state.includes('operator')) out.push(awayRemedy);
   // The summary is "<outcome> by <doing what>" (Remedies.md § The summary line).
   const r = (
     id: string,
@@ -419,7 +461,7 @@ export function simRemedies(
           'rem_rent',
           'compute',
           'compute.rent_managed',
-          'Get more throughput by renting a managed executor (16 cores) for 4 h',
+          'Get more throughput by renting a managed machine (16 cores) for 4h',
           '/portal/executors',
         ),
       );
@@ -460,10 +502,17 @@ export function simRemedies(
         'rem_stop',
         'release',
         'release.stop_rented',
-        `Stop paying for idle capacity by stopping ${idle.executor}, idle ${idle.idle_hours} h`,
+        `Stop paying for idle capacity by stopping ${idle.executor}, idle ${fmtDuration(idle.idle_hours * 3600)}`,
         '/portal/executors',
       ),
     );
-  if (awayRemedy && !pool.state.includes('operator')) out.push(awayRemedy);
-  return out.slice(0, 3);
+  // Those that need the operator's time rank after the away-hours remedy.
+  const needsOperator = (x: RemedySummary) =>
+    x.action === 'backlog.unblock' || x.action === 'operator.interview';
+  const ranked = [
+    ...out.filter(x => !needsOperator(x)),
+    ...(awayRemedy ? [awayRemedy] : []),
+    ...out.filter(needsOperator),
+  ];
+  return ranked.slice(0, 3);
 }

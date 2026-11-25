@@ -4,7 +4,7 @@
  *
  * Sparkline -- a word-sized time series (specs/Fleet-Balance/Fleet-Summary.md
  * § Charts): one 1.5 px line (or a step line for counts) in the current text
- * colour, an optional faint area under it, an optional thin solid reference line, further series on the same scale
+ * colour, an optional faint area under it, an optional thin reference line (solid for an ideal, dashed for a target), further series on the same scale
  * (a target), and a 3 px dot on the latest sample. Gaps (`null` samples) break
  * the line. It stretches to its box (`preserveAspectRatio="none"` with
  * non-scaling strokes), so the caller sizes it with classes.
@@ -38,6 +38,11 @@ export interface SparklineProps {
    * two thirds of the height and a rate above or below it reads at a glance.
    */
   reference?: number | null;
+  /**
+   * Draw the reference dashed: a target (the burn's), as against an ideal
+   * (the CPU's 75 %), which stays solid, so the two rules never look alike.
+   */
+  referenceDashed?: boolean;
   /**
    * Further series drawn on the same scale (the waiting sessions beside the
    * working ones), each in its own colour class; dashed when `dashed`.
@@ -169,6 +174,7 @@ export function Sparkline(props: SparklineProps): JSX.Element {
           stroke="var(--text-secondary)"
           stroke-opacity="0.75"
           stroke-width="1"
+          stroke-dasharray={props.referenceDashed ? '3 2' : undefined}
           vector-effect="non-scaling-stroke"
           data-testid={props.testId ? `${props.testId}-reference` : undefined}
         />

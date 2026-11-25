@@ -412,22 +412,37 @@ test.describe('Complete REST M10 Session Forking', () => {
     try {
       await page.goto(`/tasks/${taskId}`, { waitUntil: 'domcontentloaded' });
       await page.getByTestId('task-details').waitFor({ state: 'visible' });
-      await expect(page.getByTestId('activity-timeline')).toBeVisible();
-      await expect(page.getByText('parent-only.txt').first()).toBeVisible();
 
       // Gate interaction on Solid client hydration. The activity feed (including
       // parent-only.txt and the branch-insertion-point) is emitted by SSR from
-      // recent_events, so the visibility checks above are satisfied immediately
-      // on domcontentloaded — before app.tsx's onMount attaches the
-      // BranchInsertionPoint onClick handler. Under full-suite load the SSR dev
-      // server lags hydration; clicking the branch button before the handler is
-      // wired is a silent click miss (the :active state fires but onBranch never
-      // runs), so the card never moves to the fork point. Waiting for the
-      // body[data-hydrated] gate app.tsx flips in onMount makes the click land
-      // deterministically (mirrors gotoWithMockData in test-helpers/mock-server).
+      // recent_events, before app.tsx's onMount attaches the click handlers
+      // (the view switch's, BranchInsertionPoint's). Under full-suite load the
+      // SSR dev server lags hydration; a click before the handler is wired is
+      // a silent miss (the :active state fires but the handler never runs).
+      // Waiting for the body[data-hydrated] gate app.tsx flips in onMount makes
+      // the clicks land deterministically (mirrors gotoWithMockData in
+      // test-helpers/mock-server).
       await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true', {
         timeout: 15000,
       });
+
+      // A coding session opens on its native terminal (specs/WebUI-PRD.md,
+      // "View switch"); the fork points and the inline fork card are in the
+      // GUI's activity feed, so the viewer chooses GUI.
+      await page.locator('[data-testid="center-view-tab-activity"]:visible').click();
+      await expect(page.getByTestId('activity-timeline')).toBeVisible();
+      // The default GUI style, Compact, coalesces a run of tool work into one
+      // row, and fork points are only between top-level rows
+      // (WebUI-Task-Details-Page.md, "Where fork points are"). Detailed shows
+      // each file edit on its own row, so the second iteration has a fork
+      // point after it.
+      await page.locator('[data-testid="activity-verbosity"]:visible').click();
+      await page.locator('[data-gui-style-item="detailed"]').click();
+      await expect(page.getByTestId('activity-timeline')).toHaveAttribute(
+        'data-gui-style',
+        'detailed',
+      );
+      await expect(page.getByText('parent-only.txt').first()).toBeVisible();
 
       const branchPoint = page.locator('[data-testid="branch-insertion-point"][data-position="2"]');
       await expect(branchPoint).toBeAttached();

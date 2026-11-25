@@ -198,17 +198,20 @@ export interface GitActivity {
   }>;
 }
 
-/** Compact duration for the strip: 45s, 4m, 1h12, 3d. */
+/**
+ * The fleet summary's one duration format, the app's compact one
+ * (account-limits' `formatCompactDuration`): 45s, 4m, 2h, 1h58m, 55h35m.
+ * Hours are not folded into days: a sum of active time is not a calendar
+ * span.
+ */
 export function fmtDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '–';
   if (seconds < 60) return `${Math.round(seconds)}s`;
-  if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
-  if (seconds < 86_400) {
-    const h = Math.floor(seconds / 3600);
-    const m = Math.round((seconds % 3600) / 60);
-    return m > 0 && h < 10 ? `${h}h${String(m).padStart(2, '0')}` : `${h}h`;
-  }
-  return `${Math.round(seconds / 86_400)}d`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return m > 0 ? `${h}h${String(m).padStart(2, '0')}m` : `${h}h`;
 }
 
 /** The three resources of the balance (Balance-Model.md). */

@@ -188,12 +188,12 @@ describe('the dialog', () => {
     );
     expect(within(dialog).getByTestId('fleet-factor-backlog').textContent).toContain('Ready work');
     expect(within(dialog).getByTestId('fleet-perishable').textContent).toContain(
-      'session-hours of team-pool-b quota reset unused in 21 h',
+      'session-hours of team-pool-b quota reset unused in 21h',
     );
     fireEvent.click(within(dialog).getByTestId('fleet-node-changes'));
     await within(dialog).findByTestId('fleet-changes');
     expect(within(dialog).getByTestId('fleet-dialog-header').textContent).toMatch(
-      /active on 5 machines/,
+      /working on 5 machines/,
     );
   });
 
@@ -226,7 +226,7 @@ describe('the dialog', () => {
     expect(summary.textContent).toContain('the last 7 days');
     await waitFor(() =>
       expect(screen.getByTestId('fleet-summary-without-you').textContent).toMatch(
-        /Resolved without you\d+ \(\d+%\)/,
+        /Resolved without you[\d.]+k?\d+% of answers/,
       ),
     );
     expect(screen.queryByTestId('fleet-operator-activity')).toBeNull();
@@ -339,6 +339,54 @@ describe('the dialog', () => {
     expect(screen.getByTestId('fleet-machine-multiples')).toBeTruthy();
   });
 
+  it('handles Escape at the dialog level: the deepest node first, the dialog when nothing is open', async () => {
+    const { vm, strip } = mount('onTarget');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    fireEvent.click(strip());
+    await screen.findByTestId('fleet-dialog');
+    // A deep link: the focus is not inside any area.
+    vm.openPath(['commits', 'repo:agent-harbor']);
+    await screen.findByTestId('fleet-repo-agent-harbor-languages');
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(screen.getByTestId('fleet-dialog').dataset['path']).toBe('commits');
+    // The area's × closes it and gives the focus to its button; Escape then closes the dialog.
+    fireEvent.click(screen.getByTestId('fleet-area-close-commits'));
+    expect(screen.getByTestId('fleet-dialog').dataset['path']).toBe('');
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId('fleet-node-commits')),
+    );
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(screen.queryByTestId('fleet-dialog')).toBeNull();
+  });
+
+  it('shows open nodes as open, and the root rows as one surface with a live summary', async () => {
+    const { strip } = mount('onTarget');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    fireEvent.click(strip());
+    await screen.findByTestId('fleet-dialog');
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-root-summary-capacity').textContent).toMatch(
+        /^Ready work binds · /,
+      ),
+    );
+    expect(screen.getByTestId('fleet-root-summary-changes').textContent).not.toBe('');
+    // Every node shows a chevron that turns when it opens.
+    const commits = screen.getByTestId('fleet-node-commits');
+    expect(commits.querySelector('[data-chevron]')?.getAttribute('data-chevron')).toBe('closed');
+    fireEvent.click(screen.getByTestId('fleet-node-capacity'));
+    const row = screen.getByTestId('fleet-node-capacity');
+    expect(row.getAttribute('aria-expanded')).toBe('true');
+    expect(row.querySelector('[data-chevron]')?.getAttribute('data-chevron')).toBe('open');
+    // The row is the area's header: no second title, no second ×.
+    expect(screen.queryByTestId('fleet-area-close-capacity')).toBeNull();
+    fireEvent.click(screen.getByTestId('fleet-factor-compute'));
+    const factor = screen.getByTestId('fleet-factor-compute');
+    expect(factor.getAttribute('aria-expanded')).toBe('true');
+    expect(factor.className).toContain('bg-surface-hover');
+    // A remedy goes somewhere: an arrow, not a node's chevron.
+    expect(screen.getAllByTestId('fleet-remedy')[0]!.querySelector('[data-chevron]')).toBeNull();
+  });
+
   it('opens with the clicked tile in focus: its indicator in detail', async () => {
     const { strip } = mount('onTarget');
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
@@ -348,9 +396,13 @@ describe('the dialog', () => {
     fireEvent.click(tile('cpu'));
     const cpu = await screen.findByTestId('fleet-indicator-cpu');
     expect(cpu.hasAttribute('data-focused')).toBe(true);
+    expect(cpu.dataset['state']).toBe('came-from');
     expect(screen.getByTestId('fleet-indicator-sessions').hasAttribute('data-focused')).toBe(false);
-    // A capacity row still opens its drill-down.
+    // Its Details takes the focus, so Enter opens it.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('fleet-node-cpu')));
+    // A capacity row still opens its drill-down; "came from" clears when another node opens.
     fireEvent.click(screen.getByTestId('fleet-node-capacity'));
+    expect(cpu.hasAttribute('data-focused')).toBe(false);
     fireEvent.click(screen.getByTestId('fleet-factor-compute'));
     await screen.findByTestId('fleet-chart-compute-supply');
     fireEvent.click(screen.getByTestId('fleet-area-close-factor:compute'));
