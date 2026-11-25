@@ -95,8 +95,10 @@ pub struct Args {
     #[arg(long, default_value_t = 20)]
     pub webui_clients: usize,
 
-    /// Watch cards each WebUI client keeps open.
-    #[arg(long, default_value_t = 8)]
+    /// Watch cards each WebUI client keeps open. Without --authorization every
+    /// client shares one credential, and the hub allows 64 watch streams per
+    /// credential and 8 per session, so the default keeps 20 clients at 60.
+    #[arg(long, default_value_t = 3)]
     pub watch_cards: usize,
 
     /// CLI/TUI pollers (inbox and the running list).
