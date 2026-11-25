@@ -1830,7 +1830,9 @@ Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md, IS-M6 Q3: "D1: approve,
 from bpp-is-m6-q3-deadline-question.md. Amended with the implementation
 (2026-11-25): how `upgrade` tells "replaced" from "deferred" (the PID file's
 inode; the last two sentences of the "Upgrade request" rule) and that a
-starting image removes an earlier image's state file. -->
+starting image removes an earlier image's state file. These implementation
+amendments (QA1-QA4) were Approved by Zahary Karadjov, 2026-11-25
+(bpp-answers-2026-11-25.md Part 13). -->
 
 OpenRC has no socket activation. `supervise-daemon` starts the daemon, the
 daemon binds the socket itself, and once it exits nothing accepts
