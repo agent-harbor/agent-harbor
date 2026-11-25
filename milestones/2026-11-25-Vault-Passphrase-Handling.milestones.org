@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :manager: @fleet-proxy
-  :next_steps: The manager reviews VP0's spec commit dc8d8c5ebf (on agents) and the decisions listed in its Implementation Details, and records the operator's approvals in VP0's Spec Changes; then VP0 is completed and VP1 and VP3 can start
+  :next_steps: VP1 (no-echo secret prompts, CRED-AREQ11), then VP2, VP3, VP4
   :last_updated: 2026-11-25
-  :current_milestone: VP0
+  :current_milestone: VP1
   :executive_summary: Passphrase prompts stop echoing; a command changes the vault passphrase; the remote LLM proxy's store gets the passphrase from an infra secret; adding back a removed account seals it like any other.
   :END:
 
@@ -84,7 +84,7 @@
 
 ** VP0: The decisions are requirements in the specs
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on:
    :complexity: small
    :END:
@@ -127,28 +127,28 @@
     - spec: specs/Credential-Automation.md
       sections: Overview; Implementation Status; Authoritative Requirements (CRED-AREQ11, CRED-AREQ12, CRED-AREQ13); The Vault Passphrase on a Device
       summary: Adds CRED-AREQ11 (no echo of a secret typed at a prompt), CRED-AREQ12 (a per-device vault passphrase change, all or nothing) and CRED-AREQ13 (a service account's store gets its passphrase from AH_VAULT_PASSPHRASE_FILE; the default file is never read under AH_HOME), and the design that serves them: the shared prompt, the items re-wrapped, the staged change with its two-state journal (rolled back before the commit, finished after it), other devices.
-      commits: dc8d8c5ebf
-      approval: pending
+      commits: a939cf184f
+      approval: approved 2026-11-25 by the fleet-proxy manager (relayed by fleet-proxy)
     - spec: specs/CLI/credentials.md
       sections: Secret prompts; ah credentials mint; ah credentials unlock / lock (VAULT UNLOCK ORDER); ah credentials passphrase change; ah credentials sync / push / pull; Operational Notes; Planned Changes
       summary: Specifies the no-echo prompt and the new command ah credentials passphrase change (sources of the current and new passphrase, atomicity, JSON, errors, exit codes); the VAULT UNLOCK ORDER now lists the steps the code already takes (AH_VAULT_PASSPHRASE_FILE, the systemd credential, the default file only without AH_HOME); push --dry-run --account limits the conflicts it shows too.
-      commits: dc8d8c5ebf
-      approval: pending
+      commits: a939cf184f
+      approval: approved 2026-11-25 by the fleet-proxy manager (relayed by fleet-proxy)
     - spec: specs/Credential-Minting-and-Sync.md
       sections: Deleting an account across devices
       summary: The mint, add or import that re-adds a name removed while the vault was locked drops its pending removal at once, locked vault or not.
-      commits: dc8d8c5ebf
-      approval: pending
+      commits: a939cf184f
+      approval: approved 2026-11-25 by the fleet-proxy manager (relayed by fleet-proxy)
     - spec: specs/Remote-LLM-Proxy-Held-Login-Custody.md
       sections: The proxy host's vault device; The store's passphrase
       summary: The proxy's store has a random passphrase of its own, handed over by the deployment as a file named by AH_VAULT_PASSPHRASE_FILE, with one operator command that runs ah credentials against the store; how the store is moved onto it with passphrase change.
-      commits: dc8d8c5ebf
-      approval: pending
+      commits: a939cf184f
+      approval: approved 2026-11-25 by the fleet-proxy manager (relayed by fleet-proxy)
     - spec: specs/Platform-Login-and-Credential-Sync.md
       sections: Unlock Paths
       summary: One sentence and a link: each device changes its own passphrase without rotating the UMK (CRED-AREQ12).
-      commits: dc8d8c5ebf
-      approval: pending
+      commits: a939cf184f
+      approval: approved 2026-11-25 by the fleet-proxy manager (relayed by fleet-proxy)
 
 *** Implementation Details
     Decisions VP0 took where the plan left the spec open, for the manager's review:
