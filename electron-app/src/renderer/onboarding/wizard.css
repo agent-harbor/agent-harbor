@@ -1,0 +1,261 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The onboarding wizard on the WebUI's design tokens (specs/User-Onboarding.md
+ * § Step 3: Theme; specs/Design-System/Themes.md THM-9): the WebUI's
+ * stylesheet (every theme's tokens, Tailwind, the .btn/.input/.chip classes the
+ * theme step's previews use), then the wizard's own layout, every colour a
+ * token, so the theme the user picks in the Theme step re-draws the whole
+ * window at once.
+ *
+ * The wizard's rules are unlayered, so they win over Tailwind's layers: each
+ * one names a wizard class, never a bare element the WebUI's components also
+ * use (the theme cards are buttons, the previews' button is `span.btn`).
+ */
+
+@import '../../../../webui/app/src/app.css';
+/* The WebUI components the wizard renders (the Theme step). */
+@source '../../../../webui/app/src/components/onboarding';
+@source '../../../../webui/app/src/components/common/ThemeList.tsx';
+@source '../../../../webui/app/src/components/common/ThemePreview.tsx';
+
+body {
+  font-family:
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    sans-serif;
+  overflow: hidden;
+}
+
+#root {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 30px;
+}
+
+.wizard-container {
+  background: var(--surface-section);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+  box-shadow: 0 10px 40px rgb(0 0 0 / 0.25);
+  width: 90%;
+  max-width: 600px;
+  min-height: 400px;
+  max-height: calc(100vh - 60px);
+  overflow-y: auto;
+  padding: 40px;
+  display: flex;
+  flex-direction: column;
+}
+
+.wizard-header {
+  margin-bottom: 30px;
+}
+
+.wizard-title {
+  font-size: 24px;
+  font-weight: 600;
+  color: var(--text-heading);
+  margin-bottom: 8px;
+}
+
+.wizard-progress {
+  font-size: 14px;
+  color: var(--text-muted);
+}
+
+.wizard-content {
+  flex: 1;
+  margin-bottom: 30px;
+}
+
+.screen > h1,
+.screen > h2 {
+  font-size: 20px;
+  font-weight: 600;
+  margin-bottom: 16px;
+  color: var(--text-heading);
+}
+
+.screen-note {
+  font-size: 14px;
+  color: var(--text-secondary);
+  margin: 8px 0;
+}
+
+.screen-error {
+  color: var(--status-error-text);
+  margin: 8px 0;
+}
+
+.wizard-footer,
+.screen-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 24px;
+}
+
+/* The wizard's buttons: every button of a wizard screen but the theme cards. */
+.wizard-container button:not([data-theme-choice]) {
+  padding: 12px 24px;
+  border-radius: 6px;
+  border: 1px solid var(--border-interactive);
+  background: var(--surface-hover);
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.2s;
+}
+
+.wizard-container button:not([data-theme-choice]):disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.wizard-container button.btn-primary {
+  background: var(--action-primary);
+  border-color: var(--action-primary);
+  color: var(--action-primary-text);
+}
+
+.wizard-container button.btn-primary:hover:not(:disabled) {
+  background: var(--action-primary-hover);
+}
+
+.wizard-container button.btn-secondary:hover:not(:disabled) {
+  background: var(--surface-elevated);
+}
+
+.checkbox-list {
+  list-style: none;
+  padding: 0;
+}
+
+.checkbox-item {
+  padding: 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.checkbox-item input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+  cursor: pointer;
+}
+
+.checkbox-item:has(input:disabled) {
+  opacity: 0.5;
+  background: var(--surface-hover);
+}
+
+.agent-name {
+  flex: 1;
+  font-weight: 500;
+}
+
+.agent-status {
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 4px;
+}
+
+.status-authenticated,
+.status-synced {
+  background: color-mix(in oklab, var(--status-success) 16%, transparent);
+  color: var(--status-success-text);
+}
+
+.status-not-authenticated {
+  background: color-mix(in oklab, var(--status-error) 16%, transparent);
+  color: var(--status-error-text);
+}
+
+.status-not-installed {
+  background: var(--surface-hover);
+  color: var(--text-secondary);
+}
+
+.loading {
+  text-align: center;
+  padding: 40px;
+  color: var(--text-muted);
+}
+
+.error {
+  background: color-mix(in oklab, var(--status-error) 16%, transparent);
+  color: var(--status-error-text);
+  padding: 12px;
+  border-radius: 6px;
+  margin-bottom: 16px;
+}
+
+.success-icon {
+  font-size: 64px;
+  text-align: center;
+  margin-bottom: 20px;
+}
+
+.welcome-content,
+.completion-content {
+  text-align: center;
+}
+
+.welcome-content h2,
+.completion-content h2 {
+  font-size: 28px;
+  font-weight: 600;
+  margin-bottom: 16px;
+  color: var(--text-heading);
+}
+
+.welcome-content p,
+.completion-content p {
+  font-size: 16px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+  margin-bottom: 12px;
+}
+
+.welcome-content ul {
+  text-align: left;
+  margin: 20px auto;
+  max-width: 400px;
+  list-style: none;
+  padding: 0;
+}
+
+.welcome-content li {
+  padding: 8px 0;
+  padding-left: 24px;
+  position: relative;
+}
+
+.welcome-content li::before {
+  content: '•';
+  position: absolute;
+  left: 8px;
+  color: var(--brand-primary);
+  font-weight: bold;
+}
+
+.mode-copyable,
+.device-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  padding: 8px 12px;
+}

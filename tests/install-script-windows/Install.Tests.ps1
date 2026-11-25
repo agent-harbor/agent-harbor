@@ -628,11 +628,12 @@ Describe 'Existing installation and the rerun prompt' {
         Should -Invoke Invoke-AhMsiexec -Times 0
     }
     It 'refuses a per-machine installation (<Label>)' -ForEach @(
-        @{ Label = 'the NSIS installer'; P = [pscustomobject]@{ DisplayName = 'Agent Harbor 0.6.17'; DisplayVersion = '0.6.17'; Scope = 'Machine'; WindowsInstaller = $false; InstallLocation = 'C:\Program Files\Agent Harbor' } }
-        @{ Label = 'an MSI an administrator pushed'; P = [pscustomobject]@{ DisplayName = 'Agent Harbor'; DisplayVersion = '0.6.17'; Scope = 'Machine'; WindowsInstaller = $true; InstallLocation = 'C:\Program Files\Agent Harbor' } }
+        @{ Label = 'the legacy NSIS installer'; How = 'for all users, by the Agent Harbor Setup (NSIS) installer of an earlier release'; P = [pscustomobject]@{ DisplayName = 'Agent Harbor 0.6.17'; DisplayVersion = '0.6.17'; Scope = 'Machine'; WindowsInstaller = $false; InstallLocation = 'C:\Program Files\Agent Harbor' } }
+        @{ Label = 'an MSI installed for all users'; How = 'by an MSI installed for all users'; P = [pscustomobject]@{ DisplayName = 'Agent Harbor'; DisplayVersion = '0.6.17'; Scope = 'Machine'; WindowsInstaller = $true; InstallLocation = 'C:\Program Files\Agent Harbor' } }
     ) {
         $script:Products = @($P)
         Invoke-Install -Arguments @('-Yes') | Should -Be 1
+        Get-OutText | Should -Match ([regex]::Escape("Agent Harbor 0.6.17 is installed $How."))
         Get-OutText | Should -Match 'Settings'
         Get-OutText | Should -Match 'Nothing was installed\.'
         Should -Invoke Invoke-AhMsiexec -Times 0

@@ -26,7 +26,6 @@ afterEach(() => cleanup());
 function setup(
   opts: {
     conversationId?: string;
-    mocked?: string[];
     api?: Partial<HomeApi>;
     changes?: HomeServices['changes'];
     notice?: string;
@@ -37,7 +36,6 @@ function setup(
   const [conversationId, setConversationId] = createSignal(opts.conversationId);
   const services: HomeServices = {
     api,
-    mocked: () => opts.mocked ?? [],
     navigate,
     pollMs: 0,
     sidebar: createStandInWorkspaceSidebarServices({ tree: api, navigate }),
@@ -391,11 +389,6 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     setup();
     await screen.findByTestId('left-sidebar');
     expect(screen.getByRole('complementary', { name: 'Changes' })).toBeTruthy();
-  });
-
-  it('says which data is a fixture', async () => {
-    setup({ mocked: ['conversations'] });
-    expect((await screen.findByTestId('home-mock-badge')).textContent).toContain('conversations');
   });
 });
 

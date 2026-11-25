@@ -814,7 +814,7 @@ mod tests {
         toml::from_str(&format!(
             "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"x\"\n\
              categories = [\"saas-connector\"]\n[connector_policy]\ndepartment = \"finance\"\n\
-             allowed_egress_hosts = [\"api.example\"]\nread_only_tools = [\"t.list\"]\n\
+             allowed_egress_hosts = [\"api.example\"]\nread_only_tools = [{{ tool = \"t.list\", capability = \"ledger.read\" }}]\n\
              forbidden_tools = [\"*\"]\nshield_patterns = [{}]\n",
             list.join(", ")
         ))

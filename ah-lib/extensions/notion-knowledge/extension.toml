@@ -54,10 +54,10 @@ department = "ops"
 allowed_egress_hosts = ["api.notion.com"]
 shield_patterns = ["crm_contact_pii"]
 read_only_tools = [
-  "notion.search",
-  "notion.pages.get",
-  "notion.pages.markdown",
-  "notion.databases.query",
+  { tool = "notion.search", capability = "knowledge.read" },
+  { tool = "notion.pages.get", capability = "knowledge.read" },
+  { tool = "notion.pages.markdown", capability = "knowledge.read" },
+  { tool = "notion.databases.query", capability = "knowledge.read" },
 ]
 forbidden_tools = ["notion.pages.archive", "notion.blocks.delete"]
 

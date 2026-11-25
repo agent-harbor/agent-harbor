@@ -1109,12 +1109,6 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               </Show>
             </Show>
           </section>
-
-          <Show when={vm.mocked().length > 0}>
-            <p class="px-4 pt-4 text-[10px] text-status-waiting-text" data-testid="sidebar-mocked">
-              Fixture data (the server has no route yet): {vm.mocked().join(', ')}
-            </p>
-          </Show>
         </div>
 
         <TaskProgressViewer

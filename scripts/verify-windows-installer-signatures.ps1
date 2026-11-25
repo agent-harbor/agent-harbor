@@ -5,8 +5,8 @@
 # Valid, timestamped Authenticode signature, or the release job fails
 # (specs/Packaging.md, Windows Packaging, Code Signing; IS-M11). Checks the
 # top-level installers in a directory (electron-builder's "Agent Harbor
-# <ver>.msi", "Agent Harbor <ver> arm64.msi" and "Agent Harbor Setup <ver>.exe")
-# and writes signed=true to $GITHUB_OUTPUT when all pass.
+# <ver>.msi" and "Agent Harbor <ver> arm64.msi"; the MSI is the only Windows
+# installer) and writes signed=true to $GITHUB_OUTPUT when all pass.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-windows-installer-signatures.ps1 -Directory dist
 #
@@ -24,8 +24,8 @@ function Get-AhInstallerSignature {
 # timestamped, or a line when there is no installer at all.
 function Test-AhInstallerSignatures {
     param([string] $Directory)
-    $installers = @(Get-ChildItem -LiteralPath $Directory -File | Where-Object { $_.Name -match '^Agent Harbor .*\.(msi|exe)$' })
-    if ($installers.Count -eq 0) { return @("no installer (Agent Harbor *.msi or *.exe) in $Directory") }
+    $installers = @(Get-ChildItem -LiteralPath $Directory -File | Where-Object { $_.Name -match '^Agent Harbor .*\.msi$' })
+    if ($installers.Count -eq 0) { return @("no installer (Agent Harbor *.msi) in $Directory") }
     $problems = @()
     foreach ($f in $installers) {
         $sig = Get-AhInstallerSignature -Path $f.FullName

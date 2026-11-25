@@ -14,6 +14,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { WizardStateManager, type BrowserProfileBody } from './wizard-state';
 import { WizardApiClient } from './wizard-api-client';
+import { knownAccountTheme } from './step-plan';
 
 // ES module equivalent of __dirname
 const __filename = fileURLToPath(import.meta.url);
@@ -92,7 +93,11 @@ export async function showWizard(): Promise<void> {
   }
 
   // Initialize wizard state
-  await stateManager.initialize(status, await browserProfilesOrNone());
+  await stateManager.initialize(
+    status,
+    await browserProfilesOrNone(),
+    await apiClient.getAccountTheme(),
+  );
 
   // Create and show window
   await createWizardWindow();
@@ -129,7 +134,11 @@ export function setupWizardIpcHandlers(): void {
     try {
       const status = await apiClient.getStatus();
       const browserProfiles = await browserProfilesOrNone();
-      const state = await stateManager.initialize(status, browserProfiles);
+      const state = await stateManager.initialize(
+        status,
+        browserProfiles,
+        await apiClient.getAccountTheme(),
+      );
       return { success: true, state, status, browserProfiles };
     } catch (error) {
       console.error('[wizard] Failed to get state:', error);
@@ -188,6 +197,28 @@ export function setupWizardIpcHandlers(): void {
       acceptRemoteTasksAvailable: modes.acceptRemoteTasks.available,
     });
     return modes;
+  });
+
+  // The Theme step's choice (User-Onboarding.md § Step 3: Theme): kept in the
+  // run's state, so the wizard stays drawn in it, and written to the account
+  // best-effort (Themes.md THM-8f: a failure never holds the wizard).
+  ipcMain.handle('wizard:set-theme', async (_event, theme: string) => {
+    try {
+      if (!knownAccountTheme(theme)) {
+        return { success: false, error: `Unknown theme: ${String(theme)}` };
+      }
+      stateManager.updateState({ themeSetting: theme });
+      const saved = await apiClient.setAccountTheme(theme);
+      if (saved) stateManager.updateState({ accountTheme: theme });
+      else console.warn('[wizard] The theme was not written to the account; it stays local');
+      return { success: true, savedToAccount: saved, state: stateManager.getState() };
+    } catch (error) {
+      console.error('[wizard] Failed to save the theme:', error);
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      };
+    }
   });
 
   // Navigate to next step

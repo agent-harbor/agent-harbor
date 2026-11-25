@@ -4,12 +4,14 @@
  *
  * The Specs tab's Feature Catalog renderer (specs/Specialized-Spec-Renderers.md
  * § Feature catalog): the shared FeatureCatalog (the one implementation) over
- * a loaded catalog document, with the operator's staged priorities, the
- * precision setting kept per catalog, and the staged edits sent to the
- * Manager as one turn.
+ * a loaded catalog document. Priorities and statuses are written when set,
+ * as UI actions through the action service, each with its state on its row
+ * (SSR-AREQ10, specs/UI-Actions-On-Session-Files.md); comments are staged and
+ * sent to the Manager as one turn (SSR-AREQ16); the precision setting is kept
+ * per catalog.
  */
 
-import { createMemo, createSignal, type JSX } from 'solid-js';
+import { createEffect, createMemo, createSignal, on, type JSX } from 'solid-js';
 import {
   FeatureCatalog,
   type FeatureCatalogView,
@@ -17,10 +19,10 @@ import {
 import {
   catalogReviewMessage,
   type FeatureComment,
-  type FeaturePriority,
   type PriorityPrecision,
 } from '@agent-harbor/webui-shared/viewmodel/feature-catalog-vm';
 
+import { createCatalogEditor } from './catalog-edits';
 import { catalogInput } from './catalog-source';
 import type { SpecRenderContext } from './registry';
 import { SpecProse } from './SpecProse';
@@ -57,16 +59,29 @@ export function FeatureCatalogRenderer(props: { ctx: SpecRenderContext }): JSX.E
     (props.ctx.initial?.['precision'] as PriorityPrecision | undefined) ??
       storedPrecision(input().dir),
   );
-  const [staged, setStaged] = createSignal<Record<string, FeaturePriority>>({});
-  const stage = (id: string, p: FeaturePriority) =>
-    setStaged(prev => {
-      const written = input().features.find(f => f.id === id)?.priority;
-      // Staging the written value back un-stages it.
-      return Object.fromEntries(
-        Object.entries({ ...prev, [id]: p }).filter(([k, v]) => k !== id || v !== written),
-      );
-    });
-  // Comments are staged with the priorities and go in the same turn (SSR-AREQ16).
+  // Priorities and statuses are UI actions, written when set (SSR-AREQ10).
+  const actions = props.ctx.actions;
+  const sessionId = props.ctx.sessionId;
+  const editor =
+    actions && sessionId
+      ? createCatalogEditor({
+          actions,
+          sessionId,
+          features: () => input().features,
+          fileOf: () => input().fileOf,
+          textOf: path => props.ctx.loaded.files.find(f => f.path === path)?.head,
+        })
+      : undefined;
+  if (editor) {
+    createEffect(
+      on(
+        () => input().features,
+        f => editor.reconcile(f),
+        { defer: true },
+      ),
+    );
+  }
+  // Comments are staged and go to the Manager as one turn (SSR-AREQ16, UIA-AREQ9).
   const [comments, setComments] = createSignal<FeatureComment[]>(
     props.ctx.initial?.['comment']
       ? [
@@ -95,27 +110,29 @@ export function FeatureCatalogRenderer(props: { ctx: SpecRenderContext }): JSX.E
         setPrecision(p);
         storePrecision(input().dir, p);
       }}
-      staged={staged()}
-      onStage={stage}
+      {...(editor
+        ? {
+            edits: editor.edits(),
+            onSetField: editor.set,
+            onRetryEdit: editor.retry,
+            onReapplyEdit: editor.reapply,
+            onDismissEdit: editor.dismiss,
+          }
+        : {})}
       comments={comments()}
       onAddComment={c => setComments(prev => [...prev, { ...c, id: `c${nextComment++}` }])}
       onRemoveComment={id => setComments(prev => prev.filter(c => c.id !== id))}
-      onDiscardStaged={() => {
-        setStaged({});
-        setComments([]);
-      }}
+      onDiscardComments={() => setComments([])}
       {...(onSend
         ? {
-            onSendStaged: async () => {
+            onSendComments: async () => {
               const text = catalogReviewMessage({
                 catalogDir: input().dir,
                 features: input().features,
-                staged: staged(),
                 comments: comments(),
               });
               if (!text) return;
               await onSend(text);
-              setStaged({});
               setComments([]);
             },
           }

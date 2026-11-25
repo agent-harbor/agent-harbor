@@ -1,7 +1,7 @@
 ---
 title: Credential Minting & Sync (authenticated-browser → vault → remote server)
 status: Draft
-last_updated: 2026-10-22
+last_updated: 2026-11-25
 related:
   - Credential-Automation.md
   - Hard-Credential-Enrollment-and-Transfer.md
@@ -528,8 +528,12 @@ device (or the same one) would write the account back. So `ah credentials remove
 - **A locked vault.** If the vault cannot be unlocked without a prompt, the
   removal is written to `pending-removals.json` in the credentials directory
   (registry metadata and the removal time, no credential) and sealed by the next
-  unlocked `push`, `sync` or background pass; a name re-added in the meantime
-  drops the pending entry.
+  unlocked `push`, `sync` or background pass. A name re-added in the meantime
+  drops the pending entry: the `mint`, `add` or `import` that stores the name
+  under the same agent removes its entry from `pending-removals.json` as it
+  stores the account, whether or not the vault is unlocked, so no later pass can
+  seal a tombstone over the re-added account (an unlocked pass also skips an
+  entry whose account was created after the removal).
 - **Applying one.** A pull (and the daemon's background pass) that installs a
   deletion tombstone removes the local registry entry and its key files and
   reports the credential `removed`. The local entry is kept instead when it is

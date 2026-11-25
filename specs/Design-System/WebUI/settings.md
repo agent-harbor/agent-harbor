@@ -280,7 +280,14 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     arrow key moves to the previous or next card (wrapping) and chooses it,
     Home/End the first and last, Space or a click chooses the focused card.
   - A choice applies the theme at once to the whole page and saves the
-    personal setting `ui.theme` (auto-save, SET-22). The menu and the page
+    personal setting `ui.theme` (auto-save, SET-22), which is an account
+    preference ([Themes.md THM-8](../Themes.md#thm-8-the-theme-is-an-account-preference)):
+    it is written to the account's `theme` (`PUT /api/v1/user/preferences`)
+    and every other surface of the account shows it. No saved/failed
+    feedback is shown for that write (THM-8f): the theme on screen is the
+    confirmation, and a write that could not reach the hub is sent again by
+    the next sync. The same grid is
+    the theme step of first-run onboarding (THM-9). The menu and the page
     share one state (`useTheme`), so a theme chosen here is the checked item
     of the menu's submenu and the "Theme" row's trailing name, and the other
     way round. There is no native select for the theme. Coordinator,

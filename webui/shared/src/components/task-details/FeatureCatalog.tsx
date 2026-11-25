@@ -12,8 +12,10 @@
  * mapping, with its ordering problems) — and one detail panel: inline under
  * the selected row when narrow, a column beside the view when wide. What the
  * session changed is marked on every row and node and itemised in the
- * detail; "Changes only" narrows to it. Priorities are staged (badge drag,
- * arrow keys or the picker) and sent to the Manager as one turn.
+ * detail; "Changes only" narrows to it. A priority (badge drag, arrow keys or
+ * the picker) and a status (the detail's menu) are written when set, as UI
+ * actions, each with its state on its row (specs/UI-Actions-On-Session-Files.md
+ * UIA-AREQ10); comments are staged and sent to the Manager as one turn.
  */
 
 import {
@@ -48,8 +50,12 @@ import {
   stepPriority,
   summarizeChanges,
   upstreamOf,
-  withStagedPriorities,
+  featureEditKey,
+  withFieldEdits,
+  FEATURE_STATUSES,
   type CatalogProblem,
+  type FeatureEditField,
+  type FeatureFieldEdit,
   type FeatureChange,
   type FeatureComment,
   type FeatureEntry,
@@ -75,17 +81,27 @@ export interface FeatureCatalogProps {
   filter?: string;
   precision?: PriorityPrecision;
   onPrecisionChange?: (precision: PriorityPrecision) => void;
-  /** Staged priorities (not yet sent). Absent with `onStage`: priorities are read-only. */
-  staged?: Readonly<Record<string, FeaturePriority>>;
-  onStage?: (featureId: string, priority: FeaturePriority) => void;
-  onDiscardStaged?: () => void;
-  /** The operator's staged comments (SSR-AREQ16); they go in the same turn as the priorities. */
+  /**
+   * The operator's edits by `featureEditKey`, with their states (UIA-AREQ10):
+   * saving, saved, conflict, not saved, refused.
+   */
+  edits?: Readonly<Record<string, FeatureFieldEdit>>;
+  /** Writes a field (a UI action). Absent: priorities and statuses are read-only. */
+  onSetField?: (featureId: string, field: FeatureEditField, value: string) => void;
+  /** A not-saved edit's Retry (the same intent). */
+  onRetryEdit?: (featureId: string, field: FeatureEditField) => void;
+  /** A conflict's Re-apply (the operator's value over the file's). */
+  onReapplyEdit?: (featureId: string, field: FeatureEditField) => void;
+  /** A conflict's Keep, a not-saved or refused edit's Dismiss. */
+  onDismissEdit?: (featureId: string, field: FeatureEditField) => void;
+  /** The operator's staged comments (SSR-AREQ16), sent to the Manager as one turn. */
   comments?: readonly FeatureComment[];
   /** Stages a comment; absent: no comment affordance. */
   onAddComment?: (comment: Omit<FeatureComment, 'id'>) => void;
   onRemoveComment?: (id: string) => void;
-  /** Sends the staged edits (to the Manager); the bar shows while it runs. */
-  onSendStaged?: () => Promise<void> | void;
+  onDiscardComments?: () => void;
+  /** Sends the staged comments (to the Manager); the bar shows while it runs. */
+  onSendComments?: () => Promise<void> | void;
   /** Where sending lands ("in this conversation"). */
   sendDestination?: string;
   /** Renders an org section (technical description, related specs, notes). */
@@ -175,9 +191,10 @@ function changeChip(change: FeatureChange | undefined): { text: string; cls: str
 
 function PriorityBadge(props: {
   feature: FeatureEntry;
-  /** The priority shown (staged or as written). */
+  /** The priority shown (under its edit, or as written). */
   value: FeaturePriority;
-  staged: boolean;
+  /** The value is an edit in flight or in question (a ring). */
+  marked: boolean;
   precision: PriorityPrecision;
   editable: boolean;
   onChange: (p: FeaturePriority) => void;
@@ -189,7 +206,11 @@ function PriorityBadge(props: {
 
   const shown = () => preview() ?? props.value;
   const label = () =>
-    `Priority ${shown()} (${PRIORITY_BAND_LABEL[shown()]})${props.staged ? `, staged; written ${props.feature.priority}` : ''}`;
+    `Priority ${shown()} (${PRIORITY_BAND_LABEL[shown()]})${
+      props.marked && shown() !== props.feature.priority
+        ? `; the file says ${props.feature.priority}`
+        : ''
+    }`;
 
   const onPointerDown = (e: PointerEvent) => {
     if (!props.editable || (e.button ?? 0) !== 0) return;
@@ -237,7 +258,7 @@ function PriorityBadge(props: {
         type="button"
         class={`chip ${priorityTone(shown())} w-10 justify-center tabular-nums ${
           props.editable ? 'cursor-ns-resize touch-none' : 'cursor-default'
-        } ${props.staged || preview() ? 'ring-2 ring-brand-primary/70' : ''}`}
+        } ${props.marked || preview() ? 'ring-2 ring-brand-primary/70' : ''}`}
         aria-label={label()}
         title={props.editable ? `${label()}. Drag up or down, or use the arrow keys` : label()}
         aria-haspopup={props.editable ? 'listbox' : undefined}
@@ -312,8 +333,14 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
     props.onPrecisionChange?.(p);
   };
   const wide = () => props.wide ?? measuredWide();
-  const editable = () => props.onStage !== undefined;
-  const staged = () => props.staged ?? {};
+  const editable = () => props.onSetField !== undefined;
+  const edits = () => props.edits ?? {};
+  const editOf = (id: string, field: FeatureEditField) => edits()[featureEditKey(id, field)];
+  const editHandlers = (id: string) => ({
+    onRetry: (field: FeatureEditField) => props.onRetryEdit?.(id, field),
+    onReapply: (field: FeatureEditField) => props.onReapplyEdit?.(id, field),
+    onDismiss: (field: FeatureEditField) => props.onDismissEdit?.(id, field),
+  });
   const changes = () => props.changes ?? new Map<string, FeatureChange>();
 
   onMount(() => {
@@ -326,8 +353,8 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
     onCleanup(() => ro.disconnect());
   });
 
-  /** The features as shown: staged priorities applied. */
-  const live = createMemo(() => withStagedPriorities(props.features, staged()));
+  /** The features as shown: each field under its edit. */
+  const live = createMemo(() => withFieldEdits(props.features, edits()));
   const byId = createMemo(() => new Map(live().map(f => [f.id, f])));
   const removed = createMemo(() =>
     [...changes().entries()]
@@ -339,27 +366,35 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
     featureMatches(f, props.filter ?? '') && (!changesOnly() || changes().has(f.id));
 
   // The list's order is frozen between sorts (Feature-Catalog-WebUI.md § Sorting
-  // Behavior): a staged priority does not move its row until "Sort now".
+  // Behavior): an edited priority does not move its row until "Sort now".
   const sortedGroups = () =>
     priorityGroups(live(), precision()).map(g => ({
       band: g.band,
       ids: g.features.map(f => f.id),
     }));
   const [frozen, setFrozen] = createSignal(sortedGroups());
-  const [sortedStaged, setSortedStaged] = createSignal(JSON.stringify(staged()));
+  const priorities = () =>
+    live()
+      .map(f => `${f.id}:${f.priority}`)
+      .join(' ');
+  const [sortedPriorities, setSortedPriorities] = createSignal(priorities());
   const sortNow = () => {
     setFrozen(sortedGroups());
-    setSortedStaged(JSON.stringify(staged()));
+    setSortedPriorities(priorities());
   };
-  // A new catalog (the poll read new files) or a new precision re-sorts.
+  // A new catalog (the poll read new files) or a new precision re-sorts. By
+  // identity: a spread prop's getter can notify with the same features (an
+  // edit's state changing), which must not re-sort.
+  const features = createMemo(() => props.features);
+  const precisionNow = createMemo(precision);
   createEffect(
     on(
-      () => [props.features, precision()] as const,
+      () => [features(), precisionNow()] as const,
       () => sortNow(),
       { defer: true },
     ),
   );
-  const needsSort = () => JSON.stringify(staged()) !== sortedStaged();
+  const needsSort = () => priorities() !== sortedPriorities();
   const listGroups = createMemo(() => {
     const known = new Set(frozen().flatMap(g => g.ids));
     const groups = frozen().map(g => ({
@@ -415,7 +450,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
           <CommentComposer
             quote={target().quote}
             whole={`the whole feature “${byId().get(featureId)?.name ?? featureId}”`}
-            destination="sent with your other changes"
+            destination="sent with your other comments"
             value={draft()}
             onInput={setDraft}
             sending={false}
@@ -430,10 +465,6 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
     </Show>
   );
   const commenting = () => props.onAddComment !== undefined;
-  const stagedCount = () =>
-    Object.entries(staged()).filter(
-      ([id, p]) => props.features.find(f => f.id === id)?.priority !== p,
-    ).length;
 
   const selected = () => {
     const id = selectedId();
@@ -448,11 +479,11 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
   });
 
   async function send() {
-    if (!props.onSendStaged) return;
+    if (!props.onSendComments) return;
     setSending(true);
     setSendError(undefined);
     try {
-      await props.onSendStaged();
+      await props.onSendComments();
     } catch (e) {
       setSendError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -464,11 +495,9 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
     <FeatureRow
       feature={f}
       change={changes().get(f.id)}
-      staged={
-        staged()[f.id] !== undefined &&
-        staged()[f.id] !== props.features.find(x => x.id === f.id)?.priority
-      }
-      written={props.features.find(x => x.id === f.id)?.priority ?? f.priority}
+      priorityEdit={editOf(f.id, 'priority')}
+      statusEdit={editOf(f.id, 'status')}
+      {...editHandlers(f.id)}
       selected={selectedId() === f.id}
       related={relation().up.has(f.id) ? 'up' : relation().down.has(f.id) ? 'down' : undefined}
       inversion={inversions().get(f.id)}
@@ -476,7 +505,7 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
       unblocks={dependentsOf(live(), f.id).length}
       precision={precision()}
       editable={editable()}
-      onStage={p => props.onStage?.(f.id, p)}
+      onSetPriority={p => props.onSetField?.(f.id, 'priority', p)}
       onSelect={() => select(f.id)}
       comments={commentsOf(f.id).length}
       {...(commenting()
@@ -495,15 +524,13 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
           feature={f()}
           all={live()}
           change={changes().get(f().id)}
-          staged={
-            staged()[f().id] !== undefined &&
-            staged()[f().id] !== props.features.find(x => x.id === f().id)?.priority
-          }
-          written={props.features.find(x => x.id === f().id)?.priority ?? f().priority}
+          priorityEdit={editOf(f().id, 'priority')}
+          statusEdit={editOf(f().id, 'status')}
+          {...editHandlers(f().id)}
           inversion={inversions().get(f().id)}
           precision={precision()}
           editable={editable() && changes().get(f().id)?.kind !== 'removed'}
-          onStage={p => props.onStage?.(f().id, p)}
+          onSetField={(field, value) => props.onSetField?.(f().id, field, value)}
           onSelect={id => setSelectedId(id)}
           onClose={() => setSelectedId(null)}
           comments={commentsOf(f().id)}
@@ -755,22 +782,14 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
         </Show>
       </div>
 
-      {/* The staged edits: one turn to the Manager, never a write behind the agent. */}
-      <Show when={stagedCount() + commentCount() > 0}>
+      {/* The staged comments: one turn to the Manager (priorities are written when set). */}
+      <Show when={commentCount() > 0}>
         <div
           class="popup-surface sticky bottom-0 z-20 flex flex-wrap items-center gap-2 px-3 py-2"
           data-testid="feature-catalog-staged"
         >
           <span class="min-w-0 flex-1 text-xs text-primary">
-            {[
-              stagedCount()
-                ? `${stagedCount()} priority change${stagedCount() === 1 ? '' : 's'}`
-                : '',
-              commentCount() ? `${commentCount()} comment${commentCount() === 1 ? '' : 's'}` : '',
-            ]
-              .filter(Boolean)
-              .join(' · ')}{' '}
-            not sent
+            {`${commentCount()} comment${commentCount() === 1 ? '' : 's'}`} not sent
             <Show when={props.sendDestination}>
               <span class="text-muted"> · goes to the Manager {props.sendDestination}</span>
             </Show>
@@ -782,11 +801,11 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
             type="button"
             class="btn btn-ghost btn-sm"
             data-testid="feature-catalog-discard"
-            onClick={() => props.onDiscardStaged?.()}
+            onClick={() => props.onDiscardComments?.()}
           >
             Discard
           </button>
-          <Show when={props.onSendStaged}>
+          <Show when={props.onSendComments}>
             <button
               type="button"
               class="btn btn-primary btn-sm"
@@ -862,14 +881,112 @@ function ProblemsBanner(props: {
 }
 
 // =============================================================================
+// The edits' states (UIA-AREQ10)
+// =============================================================================
+
+/** A ring on the control while its edit is in flight or in question. */
+function marked(edit: FeatureFieldEdit | undefined): boolean {
+  return !!edit && edit.state !== 'saved';
+}
+
+function valueLabel(field: FeatureEditField, value: string | null | undefined): string {
+  if (!value) return 'none';
+  return field === 'status'
+    ? (STATUS_LABEL[value as FeatureEntry['status']] ?? value).toLowerCase()
+    : value;
+}
+
+/**
+ * One line per edit of a feature: saving, saved, a conflict with the file's
+ * value and Re-apply / Keep, not saved with Retry / Dismiss, or refused.
+ */
+function EditNotes(props: {
+  id: string;
+  edits: readonly (FeatureFieldEdit | undefined)[];
+  onRetry: (field: FeatureEditField) => void;
+  onReapply: (field: FeatureEditField) => void;
+  onDismiss: (field: FeatureEditField) => void;
+}): JSX.Element {
+  const shown = () => props.edits.filter((e): e is FeatureFieldEdit => !!e);
+  const action = (label: string, testId: string, run: () => void) => (
+    <button
+      type="button"
+      class="rounded px-1 font-medium text-brand underline-offset-2 hover:underline focus-visible:underline"
+      data-testid={testId}
+      onClick={e => {
+        e.stopPropagation();
+        run();
+      }}
+      onKeyDown={e => e.stopPropagation()}
+    >
+      {label}
+    </button>
+  );
+  return (
+    <For each={shown()}>
+      {edit => {
+        const v = (x: string | null | undefined) => valueLabel(edit.field, x);
+        const tid = `feature-edit-${props.id}-${edit.field}`;
+        return (
+          <p
+            class="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 text-[11px]"
+            data-testid={tid}
+            data-state={edit.state}
+            role={edit.state === 'conflict' || edit.state === 'not_saved' ? 'status' : undefined}
+          >
+            <Switch>
+              <Match when={edit.state === 'saving'}>
+                <span class="text-muted">
+                  saving {edit.field} {v(edit.to)}…
+                </span>
+              </Match>
+              <Match when={edit.state === 'saved'}>
+                <span class="text-status-success-text">was {v(edit.from)} · saved</span>
+              </Match>
+              <Match when={edit.state === 'conflict'}>
+                <span class="text-status-warning-text" title={edit.message}>
+                  you set {v(edit.to)}; the file now has {v(edit.current)}
+                </span>
+                {action(`Re-apply ${v(edit.to)}`, `${tid}-reapply`, () =>
+                  props.onReapply(edit.field),
+                )}
+                {action(`Keep ${v(edit.current)}`, `${tid}-keep`, () =>
+                  props.onDismiss(edit.field),
+                )}
+              </Match>
+              <Match when={edit.state === 'not_saved'}>
+                <span class="text-status-error-text" title={edit.message}>
+                  {v(edit.to)} not saved: {edit.message}
+                </span>
+                {action('Retry', `${tid}-retry`, () => props.onRetry(edit.field))}
+                {action('Dismiss', `${tid}-dismiss`, () => props.onDismiss(edit.field))}
+              </Match>
+              <Match when={edit.state === 'refused'}>
+                <span class="text-status-error-text">
+                  {v(edit.to)} refused: {edit.message}
+                </span>
+                {action('Dismiss', `${tid}-dismiss`, () => props.onDismiss(edit.field))}
+              </Match>
+            </Switch>
+          </p>
+        );
+      }}
+    </For>
+  );
+}
+
+// =============================================================================
 // Row
 // =============================================================================
 
 function FeatureRow(props: {
   feature: FeatureEntry;
   change: FeatureChange | undefined;
-  staged: boolean;
-  written: FeaturePriority;
+  priorityEdit: FeatureFieldEdit | undefined;
+  statusEdit: FeatureFieldEdit | undefined;
+  onRetry: (field: FeatureEditField) => void;
+  onReapply: (field: FeatureEditField) => void;
+  onDismiss: (field: FeatureEditField) => void;
   selected: boolean;
   related: 'up' | 'down' | undefined;
   inversion: string[] | undefined;
@@ -877,7 +994,7 @@ function FeatureRow(props: {
   unblocks: number;
   precision: PriorityPrecision;
   editable: boolean;
-  onStage: (p: FeaturePriority) => void;
+  onSetPriority: (p: FeaturePriority) => void;
   onSelect: () => void;
   /** How many staged comments the feature has. */
   comments: number;
@@ -921,10 +1038,10 @@ function FeatureRow(props: {
         <PriorityBadge
           feature={f()}
           value={f().priority}
-          staged={props.staged}
+          marked={marked(props.priorityEdit)}
           precision={props.precision}
           editable={props.editable && !removed()}
-          onChange={props.onStage}
+          onChange={props.onSetPriority}
         />
         <div class="min-w-0 flex-1">
           <div class="flex min-w-0 items-center gap-1.5">
@@ -981,15 +1098,19 @@ function FeatureRow(props: {
             <Show when={props.unblocks > 0}>
               <span title="Depended on by">unblocks {props.unblocks}</span>
             </Show>
-            <Show when={props.staged}>
-              <span class="text-brand">was {props.written}</span>
-            </Show>
             <Show when={props.inversion}>
               <span class="text-status-warning-text" title="Depends on a lower-priority feature">
                 ⚠ priority below a dependency
               </span>
             </Show>
           </div>
+          <EditNotes
+            id={f().id}
+            edits={[props.priorityEdit, props.statusEdit]}
+            onRetry={props.onRetry}
+            onReapply={props.onReapply}
+            onDismiss={props.onDismiss}
+          />
           <Show when={props.extra}>{extra => extra()()}</Show>
         </div>
       </div>
@@ -1057,12 +1178,15 @@ function FeatureDetail(props: {
   feature: FeatureEntry;
   all: FeatureEntry[];
   change: FeatureChange | undefined;
-  staged: boolean;
-  written: FeaturePriority;
+  priorityEdit: FeatureFieldEdit | undefined;
+  statusEdit: FeatureFieldEdit | undefined;
+  onRetry: (field: FeatureEditField) => void;
+  onReapply: (field: FeatureEditField) => void;
+  onDismiss: (field: FeatureEditField) => void;
   inversion: string[] | undefined;
   precision: PriorityPrecision;
   editable: boolean;
-  onStage: (p: FeaturePriority) => void;
+  onSetField: (field: FeatureEditField, value: string) => void;
   onSelect: (id: string) => void;
   onClose: () => void;
   renderOrg?: (org: string) => JSX.Element;
@@ -1240,16 +1364,33 @@ function FeatureDetail(props: {
         <PriorityBadge
           feature={f()}
           value={f().priority}
-          staged={props.staged}
+          marked={marked(props.priorityEdit)}
           precision={props.precision}
           editable={props.editable}
-          onChange={props.onStage}
+          onChange={p => props.onSetField('priority', p)}
         />
-        <span
-          class={`chip ${f().status === 'completed' ? 'chip-success' : f().status === 'in_progress' ? 'chip-active' : f().status === 'approved' ? 'chip-queued' : 'chip-neutral'}`}
+        <Show
+          when={props.editable}
+          fallback={
+            <span
+              class={`chip ${f().status === 'completed' ? 'chip-success' : f().status === 'in_progress' ? 'chip-active' : f().status === 'approved' ? 'chip-queued' : 'chip-neutral'}`}
+            >
+              {STATUS_LABEL[f().status]}
+            </span>
+          }
         >
-          {STATUS_LABEL[f().status]}
-        </span>
+          <select
+            class={`h-6 min-w-0 rounded-md pl-1.5 pr-6 text-[11px] ${
+              marked(props.statusEdit) ? 'ring-2 ring-brand-primary/70' : ''
+            }`}
+            aria-label={`Status of ${f().name}`}
+            data-testid={`feature-status-${f().id}`}
+            value={f().status}
+            onChange={e => props.onSetField('status', e.currentTarget.value)}
+          >
+            <For each={FEATURE_STATUSES}>{s => <option value={s}>{STATUS_LABEL[s]}</option>}</For>
+          </select>
+        </Show>
         <Show when={f().origin}>
           <span
             class={`chip ${f().origin === 'developer' ? 'chip-brand' : 'chip-neutral'}`}
@@ -1270,11 +1411,13 @@ function FeatureDetail(props: {
           <span class="text-[11px] text-muted">{f().estimatedEffort}</span>
         </Show>
       </div>
-      <Show when={props.staged}>
-        <p class="text-[11px] text-brand">
-          Staged: {f().priority} (the file says {props.written}).
-        </p>
-      </Show>
+      <EditNotes
+        id={f().id}
+        edits={[props.priorityEdit, props.statusEdit]}
+        onRetry={props.onRetry}
+        onReapply={props.onReapply}
+        onDismiss={props.onDismiss}
+      />
       <Show when={props.inversion}>
         {deps => (
           <p class="text-[11px] text-status-warning-text">
