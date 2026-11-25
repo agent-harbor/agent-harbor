@@ -97,8 +97,11 @@
      recorder-only commands. Move the lease sweep to the daemon. Then the
      launch-time items.
    - =ra-hub-relay= (RA-M3): wrappers read account limits and usage from
-     the daemon. The hub endpoint's cursor and usage-only filter are agreed
-     with hub-perf-lead and land on the hub side under HHP.
+     the daemon. The hub side is HHP-M3's (hub-perf-roster). It provides
+     =/account-limits= from an in-memory view, and =/account-limits/events=
+     with a resumable =epoch:seq= cursor (=Last-Event-ID=) and a usage filter.
+     Build the daemon's client against that stream's shape; hub-perf-roster
+     sends it when it exists.
    - =ra-idle-floor= (RA-M4): each idle tick becomes event-driven, one commit
      each, each with its test. R3 is not yours.
    - =ra-proxy-quiet= (RA-M5, then RA-M6): the proxy's shutdown polls, its
@@ -199,14 +202,20 @@
 ** RA-M3: Wrappers read the hub's account limits and usage through the daemon
    :PROPERTIES:
    :status: planned
-   :depends_on: RA-M1a
+   :depends_on: RA-M1a; HHP-M3's =/account-limits/events= stream shape (hub-perf-roster)
    :complexity: medium
    :END:
+
+   Hub reading (hub-perf-lead, relayed 2026-11-25): =GET /api/v1/account-limits=
+   is the hub's busiest route, at 597 requests/min (about 10/s, 11:03–12:51
+   UTC). It rose with the pin 25 relaunch, ahead of
+   =account-limits/sync/windows= at 279/min. The hub's harness now models 300
+   polling wrappers and 70 stream holders.
 
 *** Deliverables
     - [ ] The account popup subscribes to the daemon's account-limits stream (=account_limits/relay.rs=, one upstream per query) instead of polling the hub every 30 s (=account_popup.rs:47=). Without a daemon, or when the daemon has no relay for the vouching hub, it polls every 5 minutes.
     - [ ] Usage records reach the wrapper from one daemon subscription per hub, carrying a cursor; no wrapper holds a stream to the hub (=usage_feed.rs:139-185=).
-    - [ ] The fallback stream to the hub carries a cursor and asks for usage events only, so a reconnect replays nothing (the hub side lands under HHP with hub-perf-lead).
+    - [ ] The fallback stream to the hub carries a cursor and asks for usage events only, so a reconnect replays nothing (the hub side is HHP-M3, hub-perf-roster).
     - [ ] The proxy's traffic report rides a kept-alive connection (=traffic_report.rs:353=, =relay.rs:1793=).
 
 *** Verification
