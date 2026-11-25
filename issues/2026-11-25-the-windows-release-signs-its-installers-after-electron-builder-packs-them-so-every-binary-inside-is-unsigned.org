@@ -2,11 +2,11 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed, awaiting dry run (resolved when a Windows release dry run that signs passes the inner-binary check; see Resolution)
   :recorded: 2026-11-25
   :observed_in: code reading on origin/agents a412bd7c02f (the cited files are unchanged since 634b5cefbba); nothing was built or run on Windows
   :area: =.github/workflows/release.yml= (=build-windows-x64=, =build-windows-arm64=, step "Sign Windows installers (Azure Artifact Signing)"), =scripts/sign-windows-local.sh= (=step_sign=), =Justfile= (=build-electron-windows-x64=, =build-electron-windows-arm64=), =electron-app/electron-builder.yml= (=win:=)
-  :related: [[file:../specs/Packaging.md][Packaging.md]] § "Code Signing" (Windows Packaging); [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP]]; the pending Windows installer decision MSI1 and MSI4 (voice-mgr, =bpp-msi-only-question.md=, 2026-11-25, audit row 19 and § 3.3)
+  :related: [[file:../specs/Packaging.md][Packaging.md]] § "Code Signing" (Windows Packaging); [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP]]; decisions MSI4 (a) and MSI1 (b) of =bpp-msi-only-question.md= (Zahary Karadjov, 2026-11-25, =bpp-answers-2026-11-25.md= Parts 4 and 6; audit row 19 and § 3.3); BPP-M2u row (c)
   :END:
 
 * Observed
@@ -125,3 +125,58 @@
     files, which is why their post-build signatures now reach no one.
   - =issues/2026-11-25-the-nsis-installer-force-kills-every-process-running-from-the-install-directory-on-upgrade-and-uninstall.org=,
     the other defect of the same audit.
+
+* Resolution
+
+  Approved by Zahary Karadjov, 2026-11-25: MSI4 (a), sign inside
+  electron-builder, with a check that the metadata hashes cover the signed
+  bytes, for whichever formats are built (=bpp-answers-2026-11-25.md=
+  Part 4). MSI1 was later decided as (b), MSI only (Part 6); the fix holds
+  for the MSI and for NSIS while it is still built. Fixed on the branch
+  =msi4-sign-inside= (BPP-M2u row (c)):
+
+  - =electron-app/electron-builder.yml= wires
+    =build-resources/customSign.cjs= as =win.signtoolOptions.sign=, with
+    =signingHashAlgorithms: [sha256]=, =publisherName: Schelling Point Labs
+    Inc= and =signExts: [.dll, .node]=. electron-builder 26.18.1 signs each
+    extra resource as it copies it (=WinPackager.createTransformerForExtraFiles=),
+    the app executable, =elevate.exe= and the uninstaller, then the
+    installers, all before it packs or hashes them (=MsiTarget= and
+    =NsisTarget= call =signIf= on the artifact, the latter before
+    =createBlockmap=). So =resources\cli\*.exe= and the DLLs are signed
+    inside the package; no separate pass is needed.
+  - The hook runs =scripts/sign-windows-local.sh --sign-file= (Azure
+    Artifact Signing in CI, the =just user-setup= certificate locally), and
+    fails the build when =AH_WINDOWS_SIGNING_REQUIRED=true= (a release tag
+    that must sign) and no credentials are set. The script's post-build
+    =step_sign= pass is gone, and so is release.yml's "Sign Windows
+    installers (Azure Artifact Signing)" step in both Windows jobs.
+  - =scripts/check-windows-update-metadata.py= runs after every Windows
+    build and fails on any =SHA256SUMS=, =latest.yml= or =.blockmap= that
+    does not describe the installer bytes on disk.
+  - =scripts/verify-windows-installer-signatures.ps1 -Contents= expands each
+    installer (=msiexec /a=; a silent NSIS install) and requires every PE
+    file it installs to be Valid and timestamped. It runs whenever the job
+    signed, dry runs included.
+  - The Code Signing text of [[file:../specs/Packaging.md][Packaging.md]]
+    now says that the inner binaries are signed before packing and that
+    nothing signs afterwards (the clarification this issue asked for).
+
+  Tested on Linux: =tests/windows_signing_contract_test.py=,
+  =tests/custom_sign_hook_test.cjs=,
+  =tests/check_windows_update_metadata_test.py= (including a blockmap built
+  by electron-builder's own =buildBlockMap=), the Pester cases of
+  =VerifyInstallerSignatures.Tests.ps1=, and the updated
+  =windows_packaging_contract_tests.rs=.
+
+  *Still needs a Windows runner*, so the issue stays open until then:
+  signing itself, the =msiexec /a= expansion, and the claim that no PE file
+  in the installed tree is left unsigned (Electron's and Piper's DLLs are
+  covered by =signExts=; anything else would show up in the check). The
+  proof is a release dry run with the signing secrets, which waits for the
+  certificate (§ "Code Signing", *Gap*). A local =just sign-windows-local=
+  with the development certificate exercises the same path, but
+  =verify-windows-installer-signatures.ps1 -Contents= accepts only Valid
+  signatures, so the certificate must be in the trusted roots
+  (=just user-setup= tries to add it). Record the run here and mark the
+  issue resolved.

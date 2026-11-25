@@ -201,8 +201,8 @@ O     = min(O_fit, demand × target_response / present_latency_p50)   when it is
 - **No upper bound.** A fleet whose questions are all answered by the manager
   has `a → 0` and a very large `O`. The snapshot reports `O` capped at
   `fleet.balance.operator.max-sessions` (default 1000) with
-  `operator.capped = true`, and the [balance square](Fleet-Summary.md#the-balance-square)
-  draws it at its outer edge.
+  `operator.capped = true`, and the fleet dialog's capacity rows draw it at
+  their scale's end ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog)).
 
 ## Binding resource and state
 

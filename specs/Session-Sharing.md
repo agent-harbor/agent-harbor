@@ -237,7 +237,7 @@ affordance:
   or `ah open` (the `os` origin of [Intents.md](Intents.md#origins)), the
   joiner asks first: after resolving the descriptor and before it registers
   on the roster or enables the composer, it shows a confirmation in Agent
-  Harbor's own UI naming the session (its description, owner and id), the
+  Harbor's own UI naming the session (its description and id), the
   `drive` grant, the server origin and where the link came from. It joins
   only when the user confirms; "Join read-only" joins with `view`; cancel or
   the 60-second timeout joins nothing and emits no join announcement
@@ -763,6 +763,14 @@ Network-agnostic, added under the session resource:
 | POST   | `/api/v1/sessions/{id}/suggestions/{sid}/approve`     | Approve, or edit-and-approve (`{edited_body?}`) → deliver attributed                                                    |
 | POST   | `/api/v1/sessions/{id}/suggestions/{sid}/dismiss`     | Dismiss a proposal (`{reason?}`)                                                                                        |
 | GET    | `/api/v1/shared/{session_id}`                         | Resolve a permalink; `st` token authorizes; returns the scoped view descriptor (view/suggest/drive, live/completed)     |
+
+The scoped view descriptor is `{sessionId, mode, scope, live, redacted,
+description?}`. `description` is the first non-empty line of the session's
+task prompt, at most 120 characters, so a joiner can name the session it is
+about to steer ([Intents.md § Joining a shared session to drive it](Intents.md#joining-a-shared-session-to-drive-it));
+it is absent for a redacted (external) grant. The descriptor does not name the
+share's owner: the token resolver returns only the live grant, not who
+minted it.
 
 The suggestion endpoints reuse the draft-approval delivery path
 ([Delegated-Agent-Layer](Delegated-Agent-Layer.md#outbound-policy-and-draft-approval-workflow))

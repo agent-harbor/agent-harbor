@@ -1148,10 +1148,6 @@ pub struct AgentHarborFsDaemon {
     /// run during `drop_branch_with_hook` can evict cached fds in a
     /// single linear pass.
     sessions: HashMap<Vec<u8>, SessionState>,
-    /// Which bound connection created each branch and snapshot: the scope
-    /// a connection from a bound process is confined to
-    /// (`crate::bound_scope`).
-    scope_records: crate::bound_scope::ScopeRecords,
     /// Where scoped endpoints (`branch.endpoint`) are created; `None` until
     /// the daemon's launcher sets it ([`Self::set_scoped_endpoint_dir`]),
     /// and then `branch.endpoint` is refused.
@@ -1349,7 +1345,6 @@ impl AgentHarborFsDaemon {
             process_owners: HashMap::new(),
             default_owner: None,
             sessions: HashMap::new(),
-            scope_records: crate::bound_scope::ScopeRecords::default(),
             scoped_endpoint_dir: None,
             scoped_endpoints: HashMap::new(),
             #[cfg(windows)]
@@ -1546,7 +1541,6 @@ impl AgentHarborFsDaemon {
             process_owners: HashMap::new(),
             default_owner: owner_override,
             sessions: HashMap::new(),
-            scope_records: crate::bound_scope::ScopeRecords::default(),
             scoped_endpoint_dir: None,
             scoped_endpoints: HashMap::new(),
             #[cfg(windows)]
@@ -3576,15 +3570,14 @@ impl AgentHarborFsDaemon {
         let name_bytes = name.as_ref().map(|s| s.as_bytes().to_vec());
         let target = requested.or(bound).unwrap_or(BranchId::DEFAULT);
 
+        // A snapshot taken on a bound connection records that scope with
+        // itself (persisted with it in a persistent store).
         let snapshot_id = self
             .core
             .lock()
             .unwrap()
-            .snapshot_create_for_branch(target, name.as_deref())
+            .snapshot_create_for_branch_within(target, name.as_deref(), bound)
             .map_err(|e| format!("snapshot_create failed: {:?}", e))?;
-        if let Some(root) = bound {
-            self.scope_records.record_snapshot(snapshot_id, root);
-        }
 
         debug!(
             component = COMPONENT,
@@ -3604,20 +3597,22 @@ impl AgentHarborFsDaemon {
 
     /// The snapshots the caller may see: all of them for an unbound caller,
     /// those in its scope for a bound one (`bound`, from
-    /// [`Self::bound_connection_gate`]).
+    /// [`Self::bound_connection_gate`]), each with its source branch and
+    /// whether it is an orphan (the version-2 `snapshot.list` reply;
+    /// [`genesis_snapshots_to_v1`] gives the version-1 one).
     pub fn handle_snapshot_list(
         &self,
         bound: Option<BranchId>,
-    ) -> Result<Vec<ProtoSnapshotInfo>, String> {
-        let snapshots = self.core.lock().unwrap().snapshot_list();
+    ) -> Result<Vec<SnapshotGenesisInfo>, String> {
+        let snapshots = self.core.lock().unwrap().snapshot_records();
         Ok(snapshots
             .into_iter()
-            .filter(|(id, _)| {
-                bound.is_none_or(|root| self.scope_records.snapshot_in_scope(root, *id))
-            })
-            .map(|(id, name)| ProtoSnapshotInfo {
-                id: snapshot_id_to_vec(id),
-                name: name.map(|s| s.into_bytes()),
+            .filter(|s| bound.is_none_or(|root| self.snapshot_in_scope(root, s.id)))
+            .map(|s| SnapshotGenesisInfo {
+                id: snapshot_id_to_vec(s.id),
+                name: s.name.map(String::into_bytes),
+                source_branch: s.source_branch.map(branch_id_to_vec).unwrap_or_default(),
+                orphaned: s.orphaned,
             })
             .collect())
     }
@@ -3668,7 +3663,6 @@ impl AgentHarborFsDaemon {
                 id: branch_id_to_vec(branch_id),
                 name: name_bytes,
                 parent: Vec::new(),
-                parent_branch: Vec::new(),
             },
         ))
     }
@@ -3700,17 +3694,40 @@ impl AgentHarborFsDaemon {
         path_policy: Option<agentharborfs_core::PathPolicyConfig>,
         session_id: &str,
     ) -> Result<BranchCreateOutcome, String> {
+        self.handle_branch_create_within(
+            snapshot_id,
+            name,
+            workspace_prefix,
+            path_policy,
+            None,
+            session_id,
+        )
+    }
+
+    /// Create a branch of `snapshot_id` on behalf of a channel bound to
+    /// `within` (`None`: unbound), which the branch records as the scope
+    /// that created it.
+    fn handle_branch_create_within(
+        &mut self,
+        snapshot_id: SnapshotId,
+        name: Option<String>,
+        workspace_prefix: Option<String>,
+        path_policy: Option<agentharborfs_core::PathPolicyConfig>,
+        within: Option<BranchId>,
+        session_id: &str,
+    ) -> Result<BranchCreateOutcome, String> {
         let name_bytes = name.as_ref().map(|s| s.as_bytes().to_vec());
 
         let branch_id = self
             .core
             .lock()
             .unwrap()
-            .branch_create_from_snapshot_with_policy(
+            .branch_create_from_snapshot_within(
                 snapshot_id,
                 name.as_deref(),
                 workspace_prefix,
                 path_policy,
+                within,
             )
             .map_err(|e| format!("branch_create failed: {:?}", e))?;
 
@@ -3723,20 +3740,12 @@ impl AgentHarborFsDaemon {
             "branch created"
         );
 
-        let parent_branch = self
-            .core
-            .lock()
-            .unwrap()
-            .branch_parent(branch_id)
-            .map(branch_id_to_vec)
-            .unwrap_or_default();
         Ok(self.branch_create_outcome(
             branch_id,
             ProtoBranchInfo {
                 id: branch_id_to_vec(branch_id),
                 name: name_bytes,
                 parent: snapshot_id_to_vec(snapshot_id),
-                parent_branch,
             },
         ))
     }
@@ -3757,12 +3766,15 @@ impl AgentHarborFsDaemon {
     /// The branches the caller may see: all of them for an unbound caller,
     /// those in its scope for a bound one (`bound`, from
     /// [`Self::bound_connection_gate`]).
-    pub fn handle_branch_list(&self, bound: Option<BranchId>) -> Vec<ProtoBranchInfo> {
+    ///
+    /// Each branch carries its genesis parent (the version-2 `branch.list`
+    /// reply; [`genesis_branches_to_v1`] gives the version-1 one).
+    pub fn handle_branch_list(&self, bound: Option<BranchId>) -> Vec<BranchGenesisInfo> {
         let branches = self.core.lock().unwrap().branch_list();
         branches
             .into_iter()
-            .filter(|b| bound.is_none_or(|root| self.scope_records.branch_in_scope(root, b.id)))
-            .map(|b| ProtoBranchInfo {
+            .filter(|b| bound.is_none_or(|root| self.branch_in_scope(root, b.id)))
+            .map(|b| BranchGenesisInfo {
                 id: branch_id_to_vec(b.id),
                 name: b.name.map(|s| s.into_bytes()),
                 parent: b.parent.map(snapshot_id_to_vec).unwrap_or_else(|| vec![0u8; 16]),
@@ -3792,16 +3804,27 @@ impl AgentHarborFsDaemon {
                 core.branch_path_policy(root),
             )
         };
-        let outcome = self.handle_branch_create_with_policy(
+        self.handle_branch_create_within(
             snapshot_id,
             name,
             workspace_prefix,
             path_policy,
+            Some(root),
             session_id,
-        )?;
-        let branch_id = parse_branch_id_bytes(&outcome.info.id)?;
-        self.scope_records.record_branch(branch_id, root);
-        Ok(outcome)
+        )
+    }
+
+    /// Whether `branch` is in the scope of a connection bound to `root`
+    /// (`crate::bound_scope`), by the core's `created_within` records.
+    pub fn branch_in_scope(&self, root: BranchId, branch: BranchId) -> bool {
+        let core = self.core.lock().unwrap();
+        crate::bound_scope::branch_in_scope(root, branch, |b| core.branch_created_within(b))
+    }
+
+    /// Whether `snapshot` is in the scope of a connection bound to `root`.
+    pub fn snapshot_in_scope(&self, root: BranchId, snapshot: SnapshotId) -> bool {
+        let core = self.core.lock().unwrap();
+        crate::bound_scope::snapshot_in_scope(root, snapshot, |s| core.snapshot_created_within(s))
     }
 
     /// The branch the process `pid` is bound to, which makes its
@@ -3853,7 +3876,7 @@ impl AgentHarborFsDaemon {
         match endpoint {
             None => bound,
             Some(endpoint) => match bound {
-                Some(b) if self.scope_records.branch_in_scope(endpoint, b) => Some(b),
+                Some(b) if self.branch_in_scope(endpoint, b) => Some(b),
                 _ => Some(endpoint),
             },
         }
@@ -3905,7 +3928,7 @@ impl AgentHarborFsDaemon {
         };
         let invalid = |err: String| Err(Box::new(Response::error(err, Some(22))));
         let snapshot_in_scope = |bytes: &[u8]| match parse_snapshot_id_bytes(bytes) {
-            Ok(id) => Ok(self.scope_records.snapshot_in_scope(root, id)),
+            Ok(id) => Ok(self.snapshot_in_scope(root, id)),
             Err(err) => Err(err),
         };
 
@@ -3913,7 +3936,7 @@ impl AgentHarborFsDaemon {
             Request::SnapshotCreate((_, req)) => {
                 if let Some(bytes) = &req.branch_id {
                     match parse_branch_id_bytes(bytes) {
-                        Ok(id) if !self.scope_records.branch_in_scope(root, id) => {
+                        Ok(id) if !self.branch_in_scope(root, id) => {
                             return refuse(BoundRefusal::OutsideScope);
                         }
                         Ok(_) => {}
@@ -3949,7 +3972,7 @@ impl AgentHarborFsDaemon {
             }
             Request::BranchDelete((_, req)) => match parse_branch_id_bytes(&req.branch) {
                 Ok(id) if id == root => return refuse(BoundRefusal::OwnBranchImmutable),
-                Ok(id) if !self.scope_records.branch_in_scope(root, id) => {
+                Ok(id) if !self.branch_in_scope(root, id) => {
                     return refuse(BoundRefusal::OutsideScope);
                 }
                 Ok(_) => {}
@@ -3960,12 +3983,12 @@ impl AgentHarborFsDaemon {
                 // answer as another session's token.
                 match self.sessions.get(&req.cleanup_token).map(|s| s.branch_id) {
                     Some(id) if id == root => return refuse(BoundRefusal::OwnBranchImmutable),
-                    Some(id) if self.scope_records.branch_in_scope(root, id) => {}
+                    Some(id) if self.branch_in_scope(root, id) => {}
                     _ => return refuse(BoundRefusal::OutsideScope),
                 }
             }
             Request::BranchEndpoint((_, req)) => match parse_branch_id_bytes(&req.branch) {
-                Ok(id) if !self.scope_records.branch_in_scope(root, id) => {
+                Ok(id) if !self.branch_in_scope(root, id) => {
                     return refuse(BoundRefusal::OutsideScope);
                 }
                 Ok(_) => {}
@@ -3991,7 +4014,7 @@ impl AgentHarborFsDaemon {
             }
             Request::BranchBind((_, req)) => {
                 match parse_branch_id_bytes(&req.branch) {
-                    Ok(id) if !self.scope_records.branch_in_scope(root, id) => {
+                    Ok(id) if !self.branch_in_scope(root, id) => {
                         return refuse(BoundRefusal::Rebind(
                             "a bound process may bind only to its own branch or below it",
                         ));
@@ -4046,7 +4069,7 @@ impl AgentHarborFsDaemon {
         let bound = self.bound_branch_of(pid);
         match endpoint {
             Some(endpoint) => {
-                let within = bound.is_some_and(|b| self.scope_records.branch_in_scope(endpoint, b));
+                let within = bound.is_some_and(|b| self.branch_in_scope(endpoint, b));
                 if !within {
                     self.handle_branch_bind(endpoint, pid)?;
                 }
@@ -7207,10 +7230,17 @@ pub fn handle_client_connection_with_options(
                                     send_response(&mut stream, &response);
                                 }
                             }
-                            Request::SnapshotList(_version) => {
+                            Request::SnapshotList(_) => {
+                                if let Err(err) = validate_request(&request) {
+                                    let response = Response::error(err.to_string(), Some(22));
+                                    send_response(&mut stream, &response);
+                                    break 'dispatch;
+                                }
+                                let with_genesis = request.wants_genesis();
                                 match daemon.lock().unwrap().handle_snapshot_list(request_bound) {
                                     Ok(snapshots) => {
-                                        let response = Response::snapshot_list(snapshots);
+                                        let response =
+                                            Response::snapshot_list_reply(with_genesis, snapshots);
                                         send_response(&mut stream, &response);
                                     }
                                     Err(err) => {
@@ -7324,10 +7354,18 @@ pub fn handle_client_connection_with_options(
                                     }
                                 }
                             }
-                            Request::BranchList(_version) => {
+                            Request::BranchList(_) => {
+                                if let Err(err) = validate_request(&request) {
+                                    let response = Response::error(err.to_string(), Some(22));
+                                    send_response(&mut stream, &response);
+                                    break 'dispatch;
+                                }
                                 let branch_infos =
                                     daemon.lock().unwrap().handle_branch_list(request_bound);
-                                let response = Response::branch_list(branch_infos);
+                                let response = Response::branch_list_reply(
+                                    request.wants_genesis(),
+                                    branch_infos,
+                                );
                                 send_response(&mut stream, &response);
                             }
                             Request::BranchBind((_version, branch_req)) => {

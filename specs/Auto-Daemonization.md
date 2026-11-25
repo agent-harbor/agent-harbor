@@ -2010,7 +2010,7 @@ are per-user registrations and configuration.
 | Mode                       | What it means                                                                                                                                                               | Default                                                        | Off behavior                                                                                       |
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | **On-demand**              | Any `ah` command spawns the daemon if it is not up                                                                                                                          | Always on; not a toggle                                        | n/a — this is the floor, and it is why a fresh install works with nothing enabled                  |
-| **Start at startup**       | `daemon.autostart` is on, so the startup services bring the daemon and the Tier-1 launcher / tray up without the user asking. One toggle covers both (operator, 2026-11-18) | **On** after onboarding                                        | On demand: appears when used; idles out unless enrolled                                            |
+| **Start at startup**       | `daemon.autostart` is on, so the startup services bring the daemon and the Tier-1 launcher / tray up without the user asking. One toggle covers both (operator, 2026-11-18) | **On** after onboarding                                        | No login registrations; on demand: appears when used; idles out unless enrolled                    |
 | **Accept remote tasks**    | The daemon keeps an automatic enrollment live with the server the user is signed in to, so work can be placed here                                                          | **On** after onboarding, when signed in                        | Signed in, fleet visible and reachable, but this machine contributes no capacity                   |
 | **Quick-launch shortcuts** | Global hotkeys for the coding-task and web-chat launchers                                                                                                                   | Per [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) | No global shortcuts are registered; launcher reachable from the tray and `ah server show-launcher` |
 | **Always-on voice**        | Leader-keyword listening                                                                                                                                                    | **Off** (explicit opt-in, with its own footprint gate)         | Hold-to-talk still available                                                                       |
@@ -2113,11 +2113,14 @@ CLI, and the change takes effect without reinstalling anything:
   AH registered), and starts the service now **unless a daemon is already
   running**, in which case that daemon keeps serving and the service starts
   at the next login.
-- `ah server autostart disable` sets `daemon.autostart = false`, registers the
-  service the same way if no registration exists yet, and leaves it
-  registered. It does not stop a running daemon, which idles out as any
-  on-demand daemon does; at the next login the service exits without starting
-  one.
+- `ah server autostart disable` sets `daemon.autostart = false` and removes the
+  login registrations, the daemon's and the Background Process's with it (the
+  one "Start at startup" toggle, operator, 2026-11-18, replacing the earlier
+  rule that the daemon's service stays registered and exits at login). It does
+  not stop a running daemon, which idles out as any on-demand daemon does, or
+  a running tray. `enable` writes both registrations again. The service still
+  reads the setting at start (`--at-startup`), which covers a registration an
+  installer owns and `disable` leaves in place.
 
 A registration whose environment names an installer
 (`AH_STARTUP_SERVICE_MANAGER`, [Packaging.md](Packaging.md)) belongs to that
@@ -2471,9 +2474,12 @@ choice is locked in:
    ([global-hotkey PR #162](https://github.com/tauri-apps/global-hotkey/pulls))
    that works today on KDE Plasma 6 and Hyprland. The **GNOME
    fallback plan** must be documented up front: ship the same
-   binary, but instruct GNOME-Wayland users to bind the daemon's
-   show-overlay command (`ah server show-launcher`) to a custom
-   GNOME keybinding via `gsettings` until GNOME ships the portal.
+   binary, but instruct GNOME-Wayland users to bind
+   `ah server show-launcher` (the Background Process's show-launcher
+   command, which asks the running process to show its window) to a
+   custom GNOME keybinding via `gsettings` until GNOME ships the portal.
+   The `gsettings` commands are in [CLI/server.md](CLI/server.md)
+   § `ah server show-launcher`.
    This is a worse experience than KDE/Hyprland but is the same
    compromise every other launcher (Espanso, Walker, Ulauncher)
    currently makes.

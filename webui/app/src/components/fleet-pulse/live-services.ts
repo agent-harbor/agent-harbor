@@ -38,6 +38,8 @@ import {
   type FleetGap,
   type RemedySummary,
   type SummaryRange,
+  type OperatorAttention,
+  type PoliciesCodified,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
@@ -238,6 +240,57 @@ export function acceptExecutorCpu(body: unknown): ExecutorCpu[] | null {
   });
 }
 
+/** Accepts G8's attention steps (Fleet-Summary.md § Data sources, the fixtures' shape). */
+export function acceptAttention(body: unknown): OperatorAttention | null {
+  if (!isObject(body) || !Array.isArray(body['steps'])) return null;
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const nOrNull = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    step_seconds: n(body['step_seconds']) || 3600,
+    steps: (body['steps'] as unknown[]).filter(isObject).map(step => ({
+      t: ms(step['at']),
+      surfaces: (Array.isArray(step['surfaces']) ? (step['surfaces'] as unknown[]) : [])
+        .filter(isObject)
+        .map(x => {
+          const chars = isObject(x['input_characters']) ? x['input_characters'] : {};
+          const read = isObject(x['read_words_estimated']) ? x['read_words_estimated'] : {};
+          const events = isObject(x['input_events']) ? x['input_events'] : {};
+          return {
+            surface: String(x['surface'] ?? 'other'),
+            front_end: String(x['front_end'] ?? ''),
+            active_seconds: n(x['active_seconds']),
+            input_characters: {
+              typed: n(chars['typed']),
+              dictated: n(chars['dictated']),
+              pasted: n(chars['pasted']),
+            },
+            words_spoken: n(x['words_spoken']),
+            input_events: Object.fromEntries(Object.entries(events).map(([k, v]) => [k, n(v)])),
+            read_words_estimated: {
+              viewport: nOrNull(read['viewport']),
+              gaze: nOrNull(read['gaze']),
+            },
+          };
+        }),
+    })),
+  };
+}
+
+/** Accepts G9's count of codified policies. */
+export function acceptPolicies(body: unknown): PoliciesCodified | null {
+  if (!isObject(body) || typeof body['count'] !== 'number') return null;
+  const by = isObject(body['by_destination']) ? body['by_destination'] : {};
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  return {
+    count: body['count'],
+    by_destination: {
+      behavior_file: n(by['behavior_file']),
+      spec: n(by['spec']),
+      knowledge_base: n(by['knowledge_base']),
+    },
+  };
+}
+
 /** Accepts the fleet's CPU over time (Fleet-Summary.md § Data sources, G4). */
 export function acceptCpuHistory(body: unknown): CpuStat[] | null {
   if (!isObject(body) || !Array.isArray(body['steps'])) return null;
@@ -374,7 +427,7 @@ export function createLiveFleetPulseServices(
     const params = new URLSearchParams({
       from: iso(to - RANGE_MS[range]),
       to: iso(to),
-      step: range === '1h' ? '60s' : range === '24h' ? '5m' : '1h',
+      step: range === '1h' ? '60s' : range === '24h' ? '5m' : range === '7d' ? '1h' : '6h',
       pool: 'any',
     });
     if (detail) params.set('detail', detail);
@@ -477,7 +530,7 @@ export function createLiveFleetPulseServices(
         `/api/v1/inbox/response-times/history?${new URLSearchParams({
           from: iso(to - RANGE_MS[range]),
           to: iso(to),
-          step: range === '1h' ? '5m' : range === '24h' ? '1h' : '6h',
+          step: range === '1h' ? '5m' : range === '24h' || range === '7d' ? '1h' : '6h',
         })}`,
         'operator-history',
         acceptOperatorHistory,
@@ -498,6 +551,20 @@ export function createLiveFleetPulseServices(
     },
     executorCpu: () =>
       readJson(fetchImpl, '/api/v1/fleet/executors/cpu', 'executor-cpu', acceptExecutorCpu),
+    operatorAttention: (from, to) =>
+      readJson(
+        fetchImpl,
+        `/api/v1/operator/attention?${new URLSearchParams({ from: iso(from), to: iso(to), step: '1h' })}`,
+        'attention',
+        acceptAttention,
+      ),
+    policiesCodified: (from, to) =>
+      readJson(
+        fetchImpl,
+        `/api/v1/operator/policies/codified?${new URLSearchParams({ from: iso(from), to: iso(to) })}`,
+        'policies',
+        acceptPolicies,
+      ),
     executorCpuHistory: (from, to) =>
       readJson(
         fetchImpl,

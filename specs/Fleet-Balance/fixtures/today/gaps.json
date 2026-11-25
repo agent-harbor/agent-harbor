@@ -8,5 +8,6 @@
   "GET /api/v1/fleet/remedies?status=offered": 404,
   "GET /api/v1/inbox/response-times": 404,
   "GET /api/v1/inbox/response-times/history": 404,
-  "GET /api/v1/operator/attention": 404
+  "GET /api/v1/operator/attention": 404,
+  "GET /api/v1/operator/policies/codified": 404
 }
