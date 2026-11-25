@@ -7860,7 +7860,7 @@ async fn run_browser_child(
     log.check(
         status.success(),
         format!(
-            "the browser child passed (its output: {}, {})",
+            "the browser child exits successfully ({status}; its output: {}, {})",
             result_file.with_extension("stdout").display(),
             result_file.with_extension("stderr").display()
         ),
