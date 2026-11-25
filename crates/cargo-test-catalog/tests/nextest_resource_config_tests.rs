@@ -1275,6 +1275,20 @@ const UNCONSTRAINED_PTY_SOURCES: &[UnconstrainedPtySource] = &[
         markers: &[("openpty(", 1)],
     },
     UnconstrainedPtySource {
+        path: "crates/ah-recorder/src/pty_wait.rs",
+        justification: "The `PtyWaiter` unit tests open one `libc::openpty` pair per test (the \
+         `pty()` helper) and wait on its master in process, writing to and closing the slave \
+         from the test itself. The children some tests spawn (`sleep`, `sh -c 'sleep 0.3'`, \
+         `true`) only give the waiter a pid to watch exit: they get no terminal (stdin is null, \
+         neither side of the pair is passed to them), and the tests kill or reap them before \
+         returning. The signal tests send SIGUSR1 to a thread of the test process with \
+         pthread_kill, under a no-op handler. No program is attached to a terminal, and no \
+         port, daemon or fixed path is used, so there is nothing another test could contend \
+         for; a serializing group would only record a false claim, as for \
+         crates/ah-secret-prompt/src/lib.rs below.",
+        markers: &[("openpty(", 1)],
+    },
+    UnconstrainedPtySource {
         path: "crates/ah-secret-prompt/src/lib.rs",
         justification: "The `terminal_tests` unit tests open one `nix::pty::openpty` pair each \
          and run the secret prompt in process on the slave side, on a thread of the test \
