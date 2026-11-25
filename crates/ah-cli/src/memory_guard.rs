@@ -65,7 +65,9 @@ pub fn guarded_component(command: Option<&Commands>) -> Option<&'static str> {
 
 // The ceilings live with the guard so the daemon's spawner, which places the
 // daemon in a unit of its own (PMB-AREQ4), resolves the same cap.
-pub use ah_memory_guard::{DAEMON_DEFAULT_CAP_CEILING, default_cap_ceiling};
+pub use ah_memory_guard::{
+    DAEMON_DEFAULT_CAP_CEILING, DAEMON_DEFAULT_CAP_FLOOR, default_cap_ceiling, default_cap_floor,
+};
 
 /// Start the memory guard `command` runs, if any, as `AH_MEMORY_CAP` (or the
 /// component's own variable) configures it. Over its cap the guard stops the
@@ -75,9 +77,7 @@ pub fn start_for(command: Option<&Commands>) {
     let Some(component) = guarded_component(command) else {
         return;
     };
-    let Some(guard) =
-        ah_memory_guard::MemoryGuard::from_env_up_to(component, default_cap_ceiling(component))
-    else {
+    let Some(guard) = ah_memory_guard::MemoryGuard::from_env_for(component) else {
         return;
     };
     if let Err(error) = guard.spawn() {
@@ -119,10 +119,13 @@ mod tests {
         assert_eq!(component(&["daemon", "serve"]), Some("daemon"));
     }
 
-    /// The daemon's default cap stops at 2 GiB, the wrappers' at 8 GiB.
+    /// The daemon's default cap lies between 4 GiB and 8 GiB; the wrappers'
+    /// stops at 8 GiB with no floor.
     #[test]
-    fn the_daemon_has_the_lower_default_ceiling() {
-        assert_eq!(default_cap_ceiling("daemon"), 2 * 1024 * 1024 * 1024);
+    fn the_daemon_default_lies_between_4_and_8_gib() {
+        assert_eq!(default_cap_floor("daemon"), 4 * 1024 * 1024 * 1024);
+        assert_eq!(default_cap_ceiling("daemon"), 8 * 1024 * 1024 * 1024);
+        assert_eq!(default_cap_floor("agent-recorder"), 0);
         assert_eq!(
             default_cap_ceiling("agent-recorder"),
             ah_memory_guard::DEFAULT_CAP_CEILING
