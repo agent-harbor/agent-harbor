@@ -101,6 +101,9 @@ pub struct UnifiedServerConfig {
     pub remote_server: Option<String>,
     /// Target tokens-per-second value forwarded to the M8 tray feed.
     pub target_tokens_per_sec: f64,
+    /// The `--manager-*` flags of the Manager's event-fork lifetime, which
+    /// outrank the configuration layers.
+    pub manager_forks: crate::manager_session_agent::ManagerForkFlags,
     /// Whether this process idles out, and the `--idle-timeout` override of
     /// `daemon.idle-timeout-secs` when one was given
     /// (Auto-Daemonization.md §_Activity and idle shutdown_).
@@ -1292,6 +1295,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recordings_dir,
         remote_server,
         target_tokens_per_sec,
+        manager_forks,
         idle_shutdown,
         upgrade_from,
         svid_issuer,
@@ -1945,7 +1949,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
-        let manager = configured_manager();
+        let manager = configured_manager(&manager_forks);
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
@@ -1975,6 +1979,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             manager_account: manager.account,
             manager_acp_command: manager.acp_command,
             manager_agent_ui_style: manager.agent_ui_style,
+            manager_event_forks: manager.event_forks,
             inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
@@ -5109,6 +5114,7 @@ mod tests {
             recordings_dir: None,
             remote_server: None,
             target_tokens_per_sec: 0.0,
+            manager_forks: Default::default(),
             idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
                 timeout_override_secs: Some(30),
             },

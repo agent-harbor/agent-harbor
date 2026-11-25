@@ -413,6 +413,7 @@ fn spawn_of(role: &str, entries: usize, event: &str) -> ManagerSpawn {
     ManagerSpawn {
         seed: build_seed(&source, JournalWindow::default()),
         event_part: event.to_string(),
+        entries: Default::default(),
     }
 }
 

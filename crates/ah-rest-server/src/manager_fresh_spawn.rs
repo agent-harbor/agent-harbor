@@ -350,6 +350,36 @@ impl ManagerSessionHost for FreshSpawnHost {
         }
     }
 
+    /// Deliver `prompt` to the session as the Manager, as any message is
+    /// delivered to a session that ended its turn: pushed to its live agent,
+    /// or resuming it when it went dormant.
+    async fn continue_turn(&self, session: &str, prompt: &str) -> anyhow::Result<()> {
+        let status = self
+            .state
+            .session_store
+            .get_session(session)
+            .await?
+            .map(|record| record.session.status)
+            .ok_or_else(|| anyhow::anyhow!("the Manager session {session} is gone"))?;
+        if status.is_terminal() {
+            anyhow::bail!("the Manager session {session} has ended ({status:?})");
+        }
+        crate::session_delivery::deliver_to_session(
+            self.state.session_store.clone(),
+            self.state.task_controller.clone(),
+            None,
+            session,
+            status,
+            prompt,
+            ah_rest_api_contract::SessionDeliverer::Manager,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            anyhow::anyhow!("could not give the Manager session {session} its next turn: {error}")
+        })
+    }
+
     async fn events(&self, session: &str) -> anyhow::Result<Vec<SessionEvent>> {
         self.state.session_store.get_session_events(session).await
     }
@@ -479,11 +509,12 @@ pub async fn install(state: &AppState) -> anyhow::Result<()> {
             )
         }
     };
-    let manager = SessionSpawnManagerLlm::for_agent(
+    let manager = SessionSpawnManagerLlm::for_agent_with(
         &mechanisms,
         agent,
         config.inbox_claims.clone(),
         spawn.seed.clone(),
+        config.manager_event_forks,
     )?;
     config
         .manager_evaluation

@@ -172,6 +172,185 @@ pub fn layered_manager_acp_command(provenance: &Provenance) -> Result<Option<Str
         .map(|(_, ManagerAcpCommand(command))| command))
 }
 
+/// The environment variable that sets `manager.event-forking-ttl`.
+pub const MANAGER_EVENT_FORKING_TTL_ENV_VAR: &str = "AH_MANAGER_EVENT_FORKING_TTL";
+/// The environment variable that sets `manager.max-tokens-in-fork`.
+pub const MANAGER_MAX_TOKENS_IN_FORK_ENV_VAR: &str = "AH_MANAGER_MAX_TOKENS_IN_FORK";
+/// The environment variable that sets `manager.busy-fork-policy`.
+pub const MANAGER_BUSY_FORK_POLICY_ENV_VAR: &str = "AH_MANAGER_BUSY_FORK_POLICY";
+
+const MANAGER_EVENT_FORKING_TTL_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_EVENT_FORKING_TTL_ENV_VAR,
+    env_key: "manager-event-forking-ttl",
+    env_label: "Manager event-forking TTL",
+    file_key: "manager.event-forking-ttl",
+    file_label: "[manager] event-forking-ttl",
+    expected: "a duration such as 0s or 10m",
+};
+
+const MANAGER_MAX_TOKENS_IN_FORK_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_MAX_TOKENS_IN_FORK_ENV_VAR,
+    env_key: "manager-max-tokens-in-fork",
+    env_label: "Manager max tokens in fork",
+    file_key: "manager.max-tokens-in-fork",
+    file_label: "[manager] max-tokens-in-fork",
+    expected: "a positive token count such as 60000",
+};
+
+const MANAGER_BUSY_FORK_POLICY_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_BUSY_FORK_POLICY_ENV_VAR,
+    env_key: "manager-busy-fork-policy",
+    env_label: "Manager busy-fork policy",
+    file_key: "manager.busy-fork-policy",
+    file_label: "[manager] busy-fork-policy",
+    expected: "new-fork or queue",
+};
+
+/// A `manager.event-forking-ttl` value: a duration in the configuration
+/// syntax; zero is one fresh fork per event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EventForkingTtl(std::time::Duration);
+
+impl std::str::FromStr for EventForkingTtl {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        ah_config_types::duration::parse_config_duration(raw)
+            .map(Self)
+            .map_err(|error| format!("{raw:?} is not a duration such as 10m: {error}"))
+    }
+}
+
+/// A `manager.max-tokens-in-fork` value: a token count above zero. A zero
+/// limit would let no fork take a second event, which is what a zero TTL is
+/// for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MaxTokensInFork(u64);
+
+impl std::str::FromStr for MaxTokensInFork {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().parse::<u64>() {
+            Ok(0) => Err("a token limit must be above zero".to_string()),
+            Ok(tokens) => Ok(Self(tokens)),
+            Err(error) => Err(format!("{raw:?} is not a token count: {error}")),
+        }
+    }
+}
+
+/// The flags of `manager.event-forking-ttl`, `manager.max-tokens-in-fork`
+/// and `manager.busy-fork-policy` (`specs/Configuration.md` → `[manager]`
+/// Section), on the commands that start the server. They outrank every
+/// layer. Kept as text so a malformed value is logged and its default
+/// applied, as the layers' are, rather than keeping the server from
+/// starting.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct ManagerForkFlags {
+    /// How long a Manager event fork may take further events, from its
+    /// creation (`0s`: one fresh fork per event).
+    #[arg(long = "manager-event-forking-ttl", value_name = "DURATION")]
+    pub event_forking_ttl: Option<String>,
+    /// The context size, in tokens, past which a Manager event fork takes no
+    /// further event.
+    #[arg(long = "manager-max-tokens-in-fork", value_name = "TOKENS")]
+    pub max_tokens_in_fork: Option<String>,
+    /// What an event does while the live event fork is busy: `new-fork` or
+    /// `queue`.
+    #[arg(long = "manager-busy-fork-policy", value_name = "POLICY")]
+    pub busy_fork_policy: Option<String>,
+}
+
+/// One lifetime setting from its flag, else the layers, else `default`. A
+/// malformed value is logged, naming its flag or layer, and the default
+/// applies (`specs/Configuration.md`: it never keeps the server from
+/// starting). A `count` may be written in a file as a TOML number.
+fn fork_setting<T>(
+    flag: Option<&str>,
+    flag_name: &str,
+    setting: &LayeredSetting,
+    provenance: &Provenance,
+    count: bool,
+    default: T,
+) -> T
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    if let Some(raw) = flag {
+        return match raw.parse::<T>() {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(flag = flag_name, %error, "invalid value; the default applies");
+                default
+            }
+        };
+    }
+    let layered = if count {
+        setting.effective_count::<T>(provenance)
+    } else {
+        setting.effective::<T>(provenance)
+    };
+    match layered {
+        Ok(Some((_, value))) => value,
+        Ok(None) => default,
+        Err(error) => {
+            tracing::warn!(key = setting.file_key, error = %format!("{error:#}"), "the default applies");
+            default
+        }
+    }
+}
+
+/// How long the Manager's sessions live, from `flags`, then the layers of
+/// `config` (`specs/Manager-Agent.md` FM-AREQ25, FM-AREQ27): the three
+/// event-fork keys, and the fleet manager's `conversation-stickiness-secs`.
+pub fn resolve_event_forks(
+    flags: &ManagerForkFlags,
+    config: &crate::config::ConfigResult,
+) -> ah_rest_server::manager_event_forks::EventForkSettings {
+    use ah_rest_server::manager_event_forks::{BusyForkPolicy, EventForkSettings};
+    let defaults = EventForkSettings::default();
+    let provenance = &config.provenance;
+    let EventForkingTtl(ttl) = fork_setting(
+        flags.event_forking_ttl.as_deref(),
+        "--manager-event-forking-ttl",
+        &MANAGER_EVENT_FORKING_TTL_SETTING,
+        provenance,
+        false,
+        EventForkingTtl(defaults.ttl),
+    );
+    let MaxTokensInFork(max_tokens_in_fork) = fork_setting(
+        flags.max_tokens_in_fork.as_deref(),
+        "--manager-max-tokens-in-fork",
+        &MANAGER_MAX_TOKENS_IN_FORK_SETTING,
+        provenance,
+        true,
+        MaxTokensInFork(defaults.max_tokens_in_fork),
+    );
+    let busy_fork_policy: BusyForkPolicy = fork_setting(
+        flags.busy_fork_policy.as_deref(),
+        "--manager-busy-fork-policy",
+        &MANAGER_BUSY_FORK_POLICY_SETTING,
+        provenance,
+        false,
+        defaults.busy_fork_policy,
+    );
+    let conversation_stickiness = config
+        .resolved_json
+        .pointer("/fleet_manager/conversation-stickiness-secs")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(
+            defaults.conversation_stickiness,
+            std::time::Duration::from_secs,
+        );
+    EventForkSettings {
+        ttl,
+        max_tokens_in_fork,
+        busy_fork_policy,
+        conversation_stickiness,
+    }
+}
+
 /// The agent UI style the Manager's sessions follow: `task.agent-ui-style`
 /// (alias `output-flavor`) as the layers resolved it, the key that picks ACP
 /// or the native TUI for every session (`specs/Configuration.md`;
