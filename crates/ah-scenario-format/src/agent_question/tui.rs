@@ -934,15 +934,20 @@ fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
 /// `› …` tips and the echoed prompt above it are not options. The prompt is the
 /// last text line above the first option (the header precedes it).
 fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
-    let top = lines
-        .iter()
-        .rposition(|l| l.trim_start().starts_with("╭─ Ask"))?;
+    let top = lines.iter().rposition(|l| l.trim_start().starts_with("╭─ Ask"))?;
     let mut options = Vec::new();
     let mut text_above = Vec::new();
     let mut multi_select = false;
     let mut saw_hint = false;
     for (row, line) in lines.iter().enumerate().skip(top + 1) {
-        let content = line.trim();
+        // The card is indented two columns, which the shared `strip_border`
+        // (a border in the first column) leaves on; drop the side borders here.
+        let trimmed = line.trim();
+        let content = trimmed
+            .strip_prefix('│')
+            .map(|inner| inner.strip_suffix('│').unwrap_or(inner))
+            .unwrap_or(trimmed)
+            .trim();
         if content.starts_with('╰') {
             break;
         }

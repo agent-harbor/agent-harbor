@@ -674,7 +674,10 @@ fn minimax_code_multi_choice() {
             let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
             assert_eq!(labels, ["Login", "Search", "Export", "Other…"]);
             assert_eq!(recognized.focused_index(), Some(0));
-            assert!(recognized.selected_indices().is_empty(), "nothing checked yet");
+            assert!(
+                recognized.selected_indices().is_empty(),
+                "nothing checked yet"
+            );
         }
         other => panic!("expected choice, got {other:?}"),
     }

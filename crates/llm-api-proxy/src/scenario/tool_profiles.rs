@@ -254,9 +254,11 @@ impl ToolProfiles {
             }
         }
         if agent == AgentSoftware::MinimaxCode {
-            if let Some(call) =
-                self.map_minimax_code_tool_call(scenario_event_type, scenario_args, scenario_call_id)
-            {
+            if let Some(call) = self.map_minimax_code_tool_call(
+                scenario_event_type,
+                scenario_args,
+                scenario_call_id,
+            ) {
                 return Some(call);
             }
         }
@@ -1524,8 +1526,7 @@ impl ToolProfiles {
             "runCmd" | "run_command" => {
                 let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
                 let mut args = HashMap::from([("command".to_string(), string(command))]);
-                if let Some(description) = Self::first_string_arg(scenario_args, &["description"])
-                {
+                if let Some(description) = Self::first_string_arg(scenario_args, &["description"]) {
                     args.insert("description".to_string(), string(description));
                 }
                 ("bash", args)

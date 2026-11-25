@@ -5761,7 +5761,9 @@ impl NativeTuiHarness {
                 self.working_dir.join(".ah-home/agents/agy/.gemini/antigravity-cli/brain")
             }
             AgentType::MinimaxCode => {
-                anyhow::bail!("MiniMax Code session discovery arrives with its watcher (campaign M8)");
+                anyhow::bail!(
+                    "MiniMax Code session discovery arrives with its watcher (campaign M8)"
+                );
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");

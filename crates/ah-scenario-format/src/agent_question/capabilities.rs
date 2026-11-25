@@ -131,7 +131,9 @@ impl QuestionAgent {
             QuestionAgent::Cursor => "cursor",
             QuestionAgent::Amp => "amp",
             QuestionAgent::AntiGravity => "agy",
-            QuestionAgent::MinimaxCode => "minimax-code",
+            // Letters only (the key rule); `minimaxcode` is an
+            // `AgentSoftware::from_str_flexible` alias of `minimax-code`.
+            QuestionAgent::MinimaxCode => "minimaxcode",
         }
     }
 

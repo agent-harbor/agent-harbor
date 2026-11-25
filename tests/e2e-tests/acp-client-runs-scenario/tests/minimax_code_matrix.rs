@@ -17,9 +17,7 @@ use anyhow::Result;
 use std::path::PathBuf;
 
 fn scenario(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scenarios/e2e")
-        .join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scenarios/e2e").join(name)
 }
 
 fn mcode_available() -> bool {
