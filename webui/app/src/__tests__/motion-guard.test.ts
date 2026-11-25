@@ -6,8 +6,10 @@
  * animations should be controlled by a configuraton value everywhere". Every
  * duration goes through the motion tokens or the motion helper, so the
  * `ui.motion` switch and the `ui.motionSpeed` factor reach it. This test fails
- * when webui/app/src or webui/shared/src (stories excluded: Storybook-only
- * effects) gains:
+ * when webui/app/src, webui/shared/src or the Desktop App's renderer windows
+ * drawn on the WebUI's tokens (electron-app/src/renderer: the onboarding
+ * wizard and the Health page; stories excluded: Storybook-only effects)
+ * gains:
  *  - a `'smooth'` scroll behaviour anywhere but lib/motion.ts: script scrolls
  *    pass `behavior: scrollBehavior()`;
  *  - a numeric or arbitrary Tailwind duration (`duration-200`,
@@ -24,7 +26,11 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const ROOTS = [resolve(process.cwd(), 'src'), resolve(process.cwd(), '../shared/src')];
+const ROOTS = [
+  resolve(process.cwd(), 'src'),
+  resolve(process.cwd(), '../shared/src'),
+  resolve(process.cwd(), '../../electron-app/src/renderer'),
+];
 const WEBUI = resolve(process.cwd(), '..');
 /** The one module that may name the smooth behaviour. */
 const HELPER = 'shared/src/lib/motion.ts';
@@ -105,6 +111,7 @@ describe('motion goes through the one switch (Design-System.md "Motion")', () =>
   it('the scan sees the sources', () => {
     expect(sources.length).toBeGreaterThan(100);
     expect(sources.some(path => path.endsWith('app.css'))).toBe(true);
+    expect(sources.some(path => path.endsWith('wizard.css'))).toBe(true);
   });
 
   it('no script scroll, Tailwind duration or inline style names its own motion', () => {

@@ -337,7 +337,8 @@ speed I guess".
   `cycle` (webui/app/src/\_\_tests\_\_/motion-tokens.test.ts).
 
 - **The guard** (webui/app/src/\_\_tests\_\_/motion-guard.test.ts) scans
-  webui/app/src and webui/shared/src (stories excluded) and fails on a
+  webui/app/src, webui/shared/src and the Desktop App's renderer windows
+  (electron-app/src/renderer; stories excluded) and fails on a
   `'smooth'` scroll outside `lib/motion.ts`, a numeric or arbitrary Tailwind
   duration (`duration-200`, `[animation-duration:3s]`), a raw `ms`/`s` in an
   inline `transition`/`animation` style, and a raw `ms`/`s` in CSS anywhere
@@ -361,6 +362,21 @@ speed I guess".
   effects. An inline `transition` style uses the tokens, never a number.
 - Idle pages still stop their loops after three cycles (PLB-AREQ9), and the
   Terminal view stops them at once.
+- **Other surfaces.** The Desktop App's onboarding wizard and Health page are
+  drawn on the WebUI's tokens and follow `ui.motion` and `ui.motionSpeed` the
+  same way: both start the same switch (`lib/motion.ts`; the wizard through
+  its `ThemeProvider`), so their root carries `data-motion` and
+  `--motion-scale`. They are `file://` pages, whose store is not the WebUI's,
+  so each asks the main process (`ui:motion`, electron-app/src/main/ui-motion.ts),
+  which reads `ah.ui.motion` and `ah.ui.motionSpeed` from the main window's
+  WebUI page; with no WebUI page yet (the first run) the answer is `system`
+  and `normal`. The wizard's buttons use the motion tokens; the Health page's
+  own stylesheet stops every transition and animation under
+  `[data-motion='off']`. Neither reads `prefers-reduced-motion` itself. The
+  TUI and the tray popup: ☐ planned, and whether the operator's "everywhere"
+  covers them is an open question to the operator (see
+  [Themes.md THM-8j](Themes.md#thm-8-the-theme-is-an-account-preference) for
+  the TUI's own settings).
 
 ## Responsive Breakpoints
 

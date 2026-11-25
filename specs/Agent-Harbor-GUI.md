@@ -826,7 +826,9 @@ list; every button's accessible name includes the issue summary; status changes
 go to one `aria-live="polite"` region; focus moves to the row's status text
 after a fix finishes and never jumps while one is running; everything is
 operable by keyboard; text and icons meet WCAG 2.2 AA contrast in light and
-dark themes; reduced motion is respected. Every element has a `data-testid`.
+dark themes; motion follows the WebUI's `ui.motion` setting (off means no
+transition or animation; Design-System.md § Motion, "Other surfaces"). Every
+element has a `data-testid`.
 
 **Tests (hermetic).** Renderer component tests with a fake bridge (justified: the
 real bridge needs a spawned `ah` and an Electron preload, which the main-process
