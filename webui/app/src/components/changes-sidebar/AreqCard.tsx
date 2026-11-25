@@ -303,7 +303,9 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             when={expanded()}
             fallback={
               <p
-                class="line-clamp-3 cursor-pointer text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary"
+                // A long excerpt in a group's one wide card flows into two
+                // columns (`.prose-columns`, RSB-15).
+                class={`line-clamp-3 cursor-pointer text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary ${long() ? 'prose-columns' : ''}`}
                 data-areq-field="text"
                 data-testid={`areq-excerpt-${key()}`}
                 title="Click to expand"
@@ -316,7 +318,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             }
           >
             <div
-              class={`space-y-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary outline-offset-2 ${editable()}`}
+              class={`prose-columns space-y-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary outline-offset-2 ${editable()}`}
               data-areq-field="text"
               data-testid={`areq-text-${key()}`}
               title={proposed() ? 'Click to edit' : undefined}

@@ -45,7 +45,7 @@ export const THEMES = [
   { id: 'dusk', name: 'Dusk', base: 'dark', inspiredBy: 'Dark Dimmed' },
   { id: 'solar-dark', name: 'Solar Dark', base: 'dark', inspiredBy: 'Solarized Dark' },
   { id: 'solar-light', name: 'Solar Light', base: 'light', inspiredBy: 'Solarized Light' },
-  { id: 'daylight', name: 'Daylight', base: 'light', inspiredBy: 'GitHub Light' },
+  { id: 'daylight', name: 'Daylight', base: 'light', inspiredBy: 'Primer' },
 ] as const satisfies readonly ThemeInfo[];
 
 export type ThemeId = (typeof THEMES)[number]['id'];
