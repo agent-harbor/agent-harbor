@@ -4733,6 +4733,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-logging",
+ "ah-memory-guard",
  "ah-notification-routing",
  "ah-passthrough-protocol",
  "ah-proc-contain",

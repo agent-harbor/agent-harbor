@@ -191,10 +191,13 @@ where
     written += write_batch(&registry, session_id, &mut batch).await?;
 
     if max_written_seq > hwm {
-        store
-            .bump_acknowledged_seq(session_id, max_written_seq as i64)
-            .await
-            .context("recordings_index bump_acknowledged_seq")?;
+        db.bump_acknowledged_seq_grouped(
+            session_id,
+            &events_path.to_string_lossy(),
+            max_written_seq as i64,
+        )
+        .await
+        .context("recordings_index bump_acknowledged_seq")?;
     }
 
     Ok(QuicIngestSummary {

@@ -2,20 +2,21 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * WUI-AREQ1 guard (specs/WebUI-PRD.md; milestone M12a of the status-row plan,
- * deliverable 8): outside the task details page's cost chips and popup, no
- * surface shows a dollar value. The one other exception is the compact cost chip
- * of a task card or list row (deliverable 6, approved with the watch streams on
- * 2026-11-17): the figure alone, in the `session-cost-chip` element, with no rate
- * and no popup. So a card shows at most that one figure, and only when the list
- * item or its card stream carries a cost.
+ * WUI-AREQ1 guard (specs/WebUI-PRD.md, amended 2026-11-25; milestone M12a of the
+ * status-row plan, deliverables 6 and 8): money appears only in the allowed forms
+ * (`src/test/money-forms.ts`). A task card has no popup, so its one money form is
+ * the compact cost chip in subscription-equivalent dollars (the real figure,
+ * `~` where approximate): no API-rate figure, no rate and no other amount.
  *
  * Two parts. (1) Render: the real `SessionCard`, running and finished. A card with
- * no cost shows no `$` amount and no `/h` rate; a card with a cost shows exactly
- * one `$` amount, the chip's, and no rate. (2) Source: the status-row chips
+ * no cost shows no money at all; a card with a cost shows its chip, which reads the
+ * subscription-equivalent figure (`~$0.41`) and not the API-rate one (`$0.61`), and
+ * nothing else. (2) Source: the status-row chips and their cost popup
  * (`StatusRowChips`, `status-chips-vm`) are imported by the task details page
- * only, so no card, row, inbox item or other surface can draw them by accident.
- * Negative control: the same text check run on a string that holds `$0.61` fails.
+ * only, so no card, row, inbox item or other surface draws the popup's API-rate
+ * figures by accident. Negative controls: the check reports an unlabelled amount,
+ * a rate and an API-rate figure outside a popup, and accepts a labelled saving
+ * and a popup's figures.
  *
  * Mocks, as in SessionCard.test.tsx and for the same reason: the context hooks,
  * router and SSE manager are replaced so the card renders alone and makes no
@@ -27,6 +28,7 @@ import { render, screen, cleanup } from '@solidjs/testing-library';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import type { Session } from '../../../lib/api';
+import { moneyForms } from '../../../test/money-forms';
 import { SessionCard } from './SessionCard';
 
 vi.mock('../../../lib/sse-manager', () => ({
@@ -64,9 +66,6 @@ vi.mock('../../../contexts/ToastContext', () => ({
   }),
 }));
 
-/** A dollar amount (`$0.61`, `~$1,234.56`) or a rate (`/h`). */
-const MONEY = /\$\s?\d|\d\s?\/h\b/;
-
 const session = (status: string, withCost = false): Session =>
   ({
     id: 'session-1',
@@ -77,41 +76,70 @@ const session = (status: string, withCost = false): Session =>
     agent: { type: 'claude-sonnet-4-5', version: '1.0.0' },
     recent_events: [],
     // The list item's compact cost (SessionListCost), absent unless the case gives one.
+    // A subscription-served session: the real (subscription-equivalent) figure,
+    // ~$0.41, differs from the API-rate equivalent, $0.61.
     ...(withCost
-      ? { cost: { apiEquivalentMicroUsd: 608_200, realMicroUsd: 608_200, realApproximate: false } }
+      ? { cost: { apiEquivalentMicroUsd: 608_200, realMicroUsd: 412_300, realApproximate: true } }
       : {}),
   }) as unknown as Session;
 
 afterEach(cleanup);
 
-describe('WUI-AREQ1: no dollar value on a task card except the compact chip', () => {
-  it.each(['running', 'completed'])(
-    'a %s card without a cost shows no dollar value and no rate',
-    status => {
-      render(() => <SessionCard session={session(status)} />);
-      const card = screen.getByRole('article');
-      expect(card.textContent!.length).toBeGreaterThan(0);
-      expect(card.textContent).not.toMatch(MONEY);
-      expect(screen.queryByTestId('session-cost-chip')).toBeNull();
-    },
-  );
+/** An element holding `html`, for the check's controls. */
+const dom = (html: string) => {
+  const element = document.createElement('div');
+  element.innerHTML = html;
+  return element;
+};
+
+describe('WUI-AREQ1: money on a task card only in the allowed forms', () => {
+  it.each(['running', 'completed'])('a %s card without a cost shows no money', status => {
+    render(() => <SessionCard session={session(status)} />);
+    const card = screen.getByRole('article');
+    expect(card.textContent!.length).toBeGreaterThan(0);
+    expect(moneyForms(card)).toEqual({ unlabelled: [], apiRateOutsidePopup: [], chips: [] });
+    expect(screen.queryByTestId('session-cost-chip')).toBeNull();
+  });
 
   it.each(['running', 'completed'])(
-    'a %s card with a cost shows the one compact chip, and no rate',
+    'a %s card with a cost shows the subscription-equivalent chip and no other money',
     status => {
       render(() => <SessionCard session={session(status, true)} />);
-      const chip = screen.getByTestId('session-cost-chip');
-      expect(chip.textContent).toBe('$0.61');
       const card = screen.getByRole('article');
-      // The chip is the card's only dollar figure, and no rate is drawn.
-      expect(card.textContent!.match(/\$\s?\d/g)).toHaveLength(1);
-      expect(card.textContent).not.toMatch(/\d\s?\/h\b/);
+      // The chip is the card's one figure, in subscription-equivalent dollars.
+      expect(moneyForms(card)).toEqual({
+        unlabelled: [],
+        apiRateOutsidePopup: [],
+        chips: ['~$0.41'],
+      });
+      // The API-rate equivalent has no place on a card (it has no detail popup).
+      expect(card.textContent).not.toContain('$0.61');
     },
   );
 
-  it('the check fails on a card that shows a figure (negative control)', () => {
-    expect('Test task prompt $0.61').toMatch(MONEY);
-    expect('Test task prompt ~$2.49/h').toMatch(MONEY);
+  it('the check reports money in no allowed form (negative controls)', () => {
+    expect(moneyForms(dom('<p>Test task prompt $0.61</p>')).unlabelled).toEqual([
+      '$0.61 in "Test task prompt $0.61"',
+    ]);
+    expect(moneyForms(dom('<p>Spending ~$2.49/h</p><p>€3</p>')).unlabelled).toHaveLength(2);
+    expect(moneyForms(dom('<p><span>API-equivalent cost</span><span>$0.61</span></p>'))).toEqual({
+      unlabelled: [],
+      apiRateOutsidePopup: ['$0.61 in "API-equivalent cost$0.61"'],
+      chips: [],
+    });
+  });
+
+  it('the check accepts the allowed forms (positive controls)', () => {
+    const allowed = dom(
+      '<span data-testid="session-cost-chip">~$0.41</span>' +
+        '<p><span>Saved vs API rates</span><span>~$0.20</span></p>' +
+        '<div role="dialog"><p><span>API-equivalent cost</span><span>$0.61</span></p></div>',
+    );
+    expect(moneyForms(allowed)).toEqual({
+      unlabelled: [],
+      apiRateOutsidePopup: [],
+      chips: ['~$0.41'],
+    });
   });
 });
 

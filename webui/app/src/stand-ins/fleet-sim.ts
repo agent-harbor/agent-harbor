@@ -39,21 +39,52 @@ import type {
 } from '../components/fleet-pulse/fleet-pulse-services';
 import {
   simAccounts,
-  simBalance,
   simHistory,
-  simRemedies,
   simSample,
   syntheticActivity,
   syntheticCpu,
 } from './fleet-sim-balance';
-import { attentionSteps, policiesCodified, responseSteps } from './fleet-sim-operator';
+import { attentionSteps, policiesCodified, responseSteps, simOffer } from './fleet-sim-operator';
+import {
+  gitActivity,
+  modelUsage,
+  responseHistogram,
+  sessionsBreakdown,
+  subscriptionCost,
+} from './fleet-detail-data';
+
+/** Commits a day the simulated operator and their fleet make. */
+const COMMITS_PER_DAY: Record<SimScenario, number> = {
+  calm: 6,
+  busy: 18,
+  overloaded: 22,
+  away: 8,
+  limit: 16,
+  'remedies-left': 16,
+  capped: 18,
+};
 
 /**
- * `limit`: near the practical limit (Remedies.md): the operator is the
- * bottleneck though the manager already resolves most blocked sessions and
- * the operator has put in long hours.
+ * The scenarios (Remedies.md § Near the practical limit, Inference-Remedies.md
+ * § Acquisition open or capped):
+ * - `remedies-left`: the operator is the bottleneck though the manager
+ *   already resolves most blocked sessions and the operator has put in long
+ *   hours, but reasonable remedies remain: the away hours go unused, the
+ *   interview and the delegation are open.
+ * - `limit`: the same fleet at its end state: the manager runs away-hours
+ *   work, the interview is taken and the delegation on, so nothing
+ *   reasonable is left (near the practical limit).
+ * - `capped`: the busy fleet, whose inference binds while the workspace's
+ *   policy caps acquisition: no subscription is offered.
  */
-export type SimScenario = 'calm' | 'busy' | 'overloaded' | 'away' | 'limit';
+export type SimScenario =
+  | 'calm'
+  | 'busy'
+  | 'overloaded'
+  | 'away'
+  | 'limit'
+  | 'remedies-left'
+  | 'capped';
 
 interface Params {
   arrivalsPerMin: number;
@@ -145,6 +176,32 @@ const PARAMS: Record<SimScenario, Params> = {
     away: false,
     readyBase: 14,
     accounts: 6,
+  },
+  'remedies-left': {
+    arrivalsPerMin: 1.1,
+    cap: 20,
+    workMinutes: 6,
+    finishMinutes: 25,
+    answerMedianMin: 12,
+    answerSigma: 0.7,
+    sessionCost: 0.12,
+    machines: MACHINES,
+    away: false,
+    readyBase: 14,
+    accounts: 6,
+  },
+  capped: {
+    arrivalsPerMin: 1.2,
+    cap: 22,
+    workMinutes: 6,
+    finishMinutes: 25,
+    answerMedianMin: 1.5,
+    answerSigma: 0.8,
+    sessionCost: 0.13,
+    machines: MACHINES,
+    away: false,
+    readyBase: 12,
+    accounts: 2,
   },
 };
 
@@ -524,14 +581,12 @@ export function createSimFleetPulseServices(
         past.push(syntheticActivity(scenario, t));
       return ready([...past, ...recorded.filter(s => s.t >= from && s.t <= to)]);
     },
-    balance: () => (today ? gap('balance') : ready(simBalance(sim.state()))),
-    remedies: () =>
-      today ? gap('remedies') : ready(simRemedies(simBalance(sim.state()), sim.state())),
+    balance: () => (today ? gap('balance') : ready(simOffer(sim, scenario).snapshot)),
+    remedies: () => (today ? gap('remedies') : ready(simOffer(sim, scenario).remedies)),
     balanceHistory: range =>
       today
         ? gap('balance-history')
         : ready(simHistory(scenario, range, sim.now(), sim.balanceSamples())),
-    executorHistory: () => gap('executor-history'),
     operatorHistory: range => {
       if (today) return gap('operator-history');
       const steps = responseSteps(
@@ -557,6 +612,54 @@ export function createSimFleetPulseServices(
         step_seconds: 3600,
         steps: attentionSteps(sim, scenario, Math.min(hours, 24 * 31)),
       });
+    },
+    // Accepting the away-hours remedy opens a Manager conversation (Away-Hours.md).
+    acceptRemedy: remedy =>
+      ready({ href: remedy.action === 'operator.away_work' ? '/c/conv-away-hours' : remedy.href }),
+    tokensByModel: (from, to) => {
+      if (today) return gap('by-model');
+      const h = sim.history();
+      const mean = h.length ? h.reduce((a, s) => a + s.tokensPerSec, 0) / h.length : 0;
+      return ready({
+        models: modelUsage(mean, sim.frame().tokensPerSec, (to - from) / 1000),
+        subscription_cost_usd: subscriptionCost((to - from) / 1000),
+      });
+    },
+    sessionsBreakdown: () => {
+      if (today) return gap('sessions-breakdown');
+      const st = sim.state();
+      return ready(sessionsBreakdown(st.working, st.waiting));
+    },
+    responseHistogram: range => {
+      if (today) return gap('response-histogram');
+      const hours = range === '1h' ? 1 : range === '24h' ? 24 : range === '7d' ? 168 : 720;
+      const steps = responseSteps(sim, scenario, hours);
+      const count = steps.reduce((a, s) => a + s.count, 0);
+      const median = sim.responseTimes().median_seconds ?? 300;
+      return ready(responseHistogram(count, median, hours * 3600));
+    },
+    gitActivity: (from, to) =>
+      today
+        ? gap('git-activity')
+        : ready(gitActivity(COMMITS_PER_DAY[scenario], (to - from) / 86_400_000)),
+    executorHistory: () => {
+      if (today) return gap('executor-history');
+      const samples = sim.executorSamples();
+      return ready(
+        sim.machines().map(m => ({
+          executor: m.name,
+          ownership: m.name.startsWith('rent-') ? ('managed' as const) : ('owned' as const),
+          cores: m.cores,
+          points: samples.map(s => {
+            const r = s.rows.find(x => x.executor === m.name)!;
+            return { t: s.t, v: r.busy_cores === null ? null : r.busy_cores / m.cores };
+          }),
+          sessions: samples.map(s => ({
+            t: s.t,
+            v: s.rows.find(x => x.executor === m.name)!.sessions,
+          })),
+        })),
+      );
     },
     policiesCodified: (from, to) =>
       today ? gap('policies') : ready(policiesCodified(scenario, from, to)),

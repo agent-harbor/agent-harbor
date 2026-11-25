@@ -1,6 +1,15 @@
 {
   "items": [
     {
+      "id": "rem_away",
+      "kind": "operator",
+      "action": "operator.away_work",
+      "pool": "any",
+      "summary": "Use the hours you're away by asking the manager to plan for them: 1285 session-hours unused last week",
+      "runs_inline": true,
+      "href": "/"
+    },
+    {
       "id": "rem_unblock",
       "kind": "backlog",
       "action": "backlog.unblock",
@@ -17,15 +26,6 @@
       "summary": "Make Agent Harbor more autonomous by letting the manager answer routine permission prompts",
       "runs_inline": false,
       "href": "/settings"
-    },
-    {
-      "id": "rem_interview",
-      "kind": "operator",
-      "action": "operator.interview",
-      "pool": "any",
-      "summary": "Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week",
-      "runs_inline": false,
-      "href": "/"
     }
   ]
 }

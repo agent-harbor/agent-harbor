@@ -2662,6 +2662,27 @@ impl Server {
                 "/workspaces/:id/template",
                 post(handlers::workspaces::apply_workspace_template),
             )
+            // The daemon's in-memory index of the hosted checkout's issues and AREQs
+            .route(
+                "/workspaces/:id/index",
+                get(handlers::workspace_index::get_workspace_index),
+            )
+            .route(
+                "/workspaces/:id/issues",
+                get(handlers::workspace_index::list_workspace_issues),
+            )
+            .route(
+                "/workspaces/:id/issues/:name",
+                get(handlers::workspace_index::get_workspace_issue),
+            )
+            .route(
+                "/workspaces/:id/areqs",
+                get(handlers::workspace_index::list_workspace_areqs),
+            )
+            .route(
+                "/workspaces/:id/areqs/:areq_id",
+                get(handlers::workspace_index::get_workspace_areq),
+            )
             .route(
                 "/workspaces/:id/enrollment",
                 put(handlers::workspaces::enroll_workspace)

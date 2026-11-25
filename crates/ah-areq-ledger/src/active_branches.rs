@@ -111,6 +111,10 @@ pub fn active_branches(
                 .map(|(_, m)| m)
                 .collect();
             let completed = milestones.iter().filter(|m| m.status == COMPLETED_STATUS).count();
+            let deliverables_total: u64 =
+                milestones.iter().map(|m| u64::from(m.deliverables_total)).sum();
+            let deliverables_done: u64 =
+                milestones.iter().map(|m| u64::from(m.deliverables_done)).sum();
             let current =
                 plan.doc.current_milestone.clone().or_else(|| {
                     milestones.iter().find(|m| !m.is_completed()).map(|m| m.id.clone())
@@ -139,6 +143,10 @@ pub fn active_branches(
                 state: campaign_state(plan.doc, &milestones),
                 milestones_completed: completed as u64,
                 milestones_total: milestones.len() as u64,
+                // Sent only for a plan with deliverables; without them the
+                // WebUI counts milestones.
+                deliverables_completed: (deliverables_total > 0).then_some(deliverables_done),
+                deliverables_total: (deliverables_total > 0).then_some(deliverables_total),
                 current_milestone: current,
                 manager: plan.doc.manager.clone(),
                 session_ids: sessions,
@@ -231,6 +239,8 @@ mod tests {
             status: status.into(),
             cites: BTreeSet::new(),
             review_passed: false,
+            deliverables_done: 0,
+            deliverables_total: 0,
         }
     }
 

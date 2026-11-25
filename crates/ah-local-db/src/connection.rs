@@ -36,7 +36,7 @@ use sqlx::{
 };
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::Duration;
 
 // Ensure sqlx drivers are installed exactly once
@@ -66,6 +66,14 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 /// unconditionally so the policy is one value everywhere and is readable as
 /// such, instead of being platform-conditional configuration.
 ///
+/// `wal_autocheckpoint = 4000` pages (about 16 MB of WAL at 4 KiB pages). The
+/// automatic checkpoint runs inside whichever commit crosses the threshold, so
+/// a low threshold put a checkpoint in a request every ~400 KB of WAL (Hub
+/// Hot-Path Performance, audit row X3). A process that serves requests also
+/// runs [`Database::spawn_wal_checkpointer`], which checkpoints passively off
+/// the request path, and the threshold only bounds the WAL when that falls
+/// behind. The migration keeper keeps 100 pages for its bulk rewrites.
+///
 /// `journal_mode` is deliberately absent: file databases inherit the persistent
 /// WAL mode established once under the migration lock, and in-memory databases
 /// must keep their native MEMORY journal.
@@ -80,7 +88,7 @@ pub const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 4] = [
     ("busy_timeout", "PRAGMA busy_timeout = 60000"),
     ("synchronous", "PRAGMA synchronous = FULL"),
     ("fullfsync", "PRAGMA fullfsync = ON"),
-    ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 100"),
+    ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 4000"),
 ];
 
 /// Install sqlx::any drivers if not already installed.
@@ -1944,6 +1952,10 @@ pub struct Database {
     /// Change notification for the account limits tables, shared by the
     /// clones of this handle (`crate::account_limit_changes`).
     account_limit_changes: Arc<crate::account_limit_changes::AccountLimitChanges>,
+    /// The group committer of recording high-water marks, started on first
+    /// use and shared by the clones of this handle
+    /// ([`Database::bump_acknowledged_seq_grouped`]).
+    hwm_committer: Arc<OnceLock<crate::group_commit::HwmCommitter>>,
 }
 
 impl Database {
@@ -2483,6 +2495,7 @@ impl Database {
                 single_owner_postgres: false,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
                 account_limit_changes: Default::default(),
+                hwm_committer: Default::default(),
             })
         })
     }
@@ -2563,6 +2576,7 @@ impl Database {
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
+            hwm_committer: Default::default(),
         })
     }
 
@@ -2621,6 +2635,99 @@ impl Database {
     /// in-memory SQLite database, it is [`Database::pool`].
     pub fn read_pool(&self) -> &AnyPool {
         self.sqlite_read_pool.as_ref().unwrap_or(&self.pool)
+    }
+
+    /// Raise `session_id`'s recording high-water mark to `seq` (never lower
+    /// it), creating its `recordings_index` row at `events_ahr_path` if it
+    /// has none, and return once that is durable, committed together with
+    /// the bumps of every other append that arrived meanwhile (HHP-M5,
+    /// `crate::group_commit`). Must be called within a Tokio runtime; the
+    /// committer starts on the first call. When the committer's task is gone
+    /// (the runtime it started on has ended) the bump is committed alone.
+    pub async fn bump_acknowledged_seq_grouped(
+        &self,
+        session_id: &str,
+        events_ahr_path: &str,
+        seq: i64,
+    ) -> crate::Result<()> {
+        let committer = self
+            .hwm_committer
+            .get_or_init(|| crate::group_commit::HwmCommitter::spawn(self.pool.clone()));
+        match committer.bump(session_id, events_ahr_path, seq).await {
+            Some(result) => result,
+            None => {
+                let store = crate::models::RecordingsIndexStore::new(&self.pool);
+                store.ensure_row(session_id, events_ahr_path).await?;
+                store.bump_acknowledged_seq(session_id, seq).await
+            }
+        }
+    }
+
+    /// The transactions the high-water-mark group committer has committed:
+    /// 0 before its first use.
+    pub fn hwm_group_commits(&self) -> u64 {
+        self.hwm_committer.get().map_or(0, crate::group_commit::HwmCommitter::commits)
+    }
+
+    /// Where the high-water-mark group commits so far spent their time
+    /// (acquiring a connection, waiting for SQLite's write lock in their
+    /// statements, committing): what separates waiting for another writer
+    /// from the fsync itself (HHP-M5).
+    pub fn hwm_commit_breakdown(&self) -> crate::group_commit::CommitBreakdown {
+        self.hwm_committer
+            .get()
+            .map(crate::group_commit::HwmCommitter::breakdown)
+            .unwrap_or_default()
+    }
+
+    /// Start a task that runs `PRAGMA wal_checkpoint(PASSIVE)` every
+    /// `interval` on a SQLite file database, so the WAL is copied back into
+    /// the database off the request path instead of inside whichever commit
+    /// crosses `wal_autocheckpoint` (HHP-M5, audit row X3). A passive
+    /// checkpoint never waits for readers or writers. `None` on PostgreSQL
+    /// and in-memory SQLite, which have no WAL file. The task ends when the
+    /// pool closes; checkpoints slower than a second are logged.
+    pub fn spawn_wal_checkpointer(
+        &self,
+        interval: Duration,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.backend != DatabaseBackend::Sqlite || self.sqlite_read_pool.is_none() {
+            return None;
+        }
+        let pool = self.pool.clone();
+        Some(tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticks.tick().await;
+            loop {
+                ticks.tick().await;
+                if pool.is_closed() {
+                    return;
+                }
+                let started = std::time::Instant::now();
+                let outcome = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)").execute(&pool).await;
+                let elapsed = started.elapsed();
+                // Recorded as `ah_hub_db_checkpoint_duration_seconds` by the
+                // subscriber's metrics layer (`crate::group_commit`).
+                tracing::trace!(
+                    target: crate::PERF_TARGET,
+                    event = crate::group_commit::DB_CHECKPOINT_EVENT,
+                    pool = crate::group_commit::MAIN_POOL,
+                    mode = "passive",
+                    elapsed_secs = elapsed.as_secs_f64(),
+                    ok = outcome.is_ok(),
+                    "SQLite WAL checkpoint"
+                );
+                match outcome {
+                    Ok(_) if elapsed >= Duration::from_secs(1) => tracing::info!(
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        "SQLite passive WAL checkpoint was slow"
+                    ),
+                    Ok(_) => {}
+                    Err(error) => tracing::debug!(%error, "SQLite passive WAL checkpoint failed"),
+                }
+            }
+        }))
     }
 
     /// The account limits tables' change notification of this database
@@ -3053,6 +3160,7 @@ impl Database {
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
+            hwm_committer: Default::default(),
         })
     }
 
@@ -3737,7 +3845,28 @@ mod tests {
         }
     }
 
+    /// The runtime pool's `wal_autocheckpoint` (`SQLITE_RUNTIME_CONNECTION_PRAGMAS`).
+    const RUNTIME_WAL_AUTOCHECKPOINT_PAGES: i64 = 4000;
+    /// The migration connections' `wal_autocheckpoint`
+    /// (`sqlite_migration_connect_options`).
+    const MIGRATION_WAL_AUTOCHECKPOINT_PAGES: i64 = 100;
+
     fn assert_runtime_sqlite_pragmas(actual: &RuntimeSqlitePragmas, expected_journal_mode: &str) {
+        assert_durable_sqlite_pragmas(
+            actual,
+            expected_journal_mode,
+            RUNTIME_WAL_AUTOCHECKPOINT_PAGES,
+        );
+    }
+
+    /// The durability policy every SQLite connection carries, with the
+    /// `wal_autocheckpoint` of its kind of connection: the runtime pool's is
+    /// raised for HHP-M5, while migrations keep a small WAL.
+    fn assert_durable_sqlite_pragmas(
+        actual: &RuntimeSqlitePragmas,
+        expected_journal_mode: &str,
+        expected_wal_autocheckpoint: i64,
+    ) {
         assert_eq!(
             actual.journal_mode.to_ascii_lowercase(),
             expected_journal_mode,
@@ -3753,8 +3882,8 @@ mod tests {
             "busy timeout must be 60 seconds"
         );
         assert_eq!(
-            actual.wal_autocheckpoint, 100,
-            "runtime WAL autocheckpoint must be 100 pages"
+            actual.wal_autocheckpoint, expected_wal_autocheckpoint,
+            "WAL autocheckpoint must be {expected_wal_autocheckpoint} pages"
         );
     }
 
@@ -3933,7 +4062,7 @@ mod tests {
                 ("busy_timeout", "PRAGMA busy_timeout = 60000"),
                 ("synchronous", "PRAGMA synchronous = FULL"),
                 ("fullfsync", "PRAGMA fullfsync = ON"),
-                ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 100"),
+                ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 4000"),
             ],
             "runtime SQLite configuration must stay ordered and must not reassert persistent WAL mode"
         );
@@ -4133,7 +4262,11 @@ mod tests {
                             .await?,
                     };
                     log.record(format!("{mode} {phase} real migrations: {pragmas:?}"));
-                    assert_runtime_sqlite_pragmas(&pragmas, mode);
+                    assert_durable_sqlite_pragmas(
+                        &pragmas,
+                        mode,
+                        MIGRATION_WAL_AUTOCHECKPOINT_PAGES,
+                    );
                     if phase == "after" {
                         let count: i64 = sqlx::query_scalar(&format!(
                             "SELECT COUNT(*) FROM {} WHERE success = TRUE",

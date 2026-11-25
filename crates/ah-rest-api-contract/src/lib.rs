@@ -59,6 +59,7 @@ pub mod validation;
 pub mod workflow;
 pub mod workflow_graph;
 pub mod workflow_run;
+pub mod workspace_index;
 
 pub use account_limits::*;
 pub use account_picker::*;
