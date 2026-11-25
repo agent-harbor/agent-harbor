@@ -340,6 +340,11 @@ pub struct NativeSessionWatchPlan {
     /// of watching its roots for changes (a test of the fallback taken when
     /// the roots cannot be watched).
     discovery_polling: Option<String>,
+    /// The daemon's task-manager socket, whose native-watch hub watches for
+    /// this discovery when it can (`specs/AHR-Event-Fusion.md` § "Discovery
+    /// wakeups through the daemon"). `None`: the discovery watches for
+    /// itself.
+    native_watch_socket: Option<PathBuf>,
     /// The attribution decisions discovery takes ([`Self::attribution_log`]).
     attribution: AttributionLog,
 }
@@ -354,6 +359,7 @@ pub struct DiscoveryStats {
     registry_entries_read: AtomicU64,
     polling: AtomicBool,
     watch_events: Arc<AtomicU64>,
+    daemon_watch: AtomicBool,
 }
 
 impl DiscoveryStats {
@@ -379,6 +385,13 @@ impl DiscoveryStats {
     #[must_use]
     pub fn polling(&self) -> bool {
         self.polling.load(Ordering::Relaxed)
+    }
+
+    /// Whether the daemon's native-watch hub watches for this discovery now,
+    /// in place of its own watcher.
+    #[must_use]
+    pub fn daemon_watch(&self) -> bool {
+        self.daemon_watch.load(Ordering::Relaxed)
     }
 
     /// File-system events the discovery's watches received, whether or not
@@ -431,6 +444,15 @@ impl NativeSessionWatchPlan {
     #[must_use]
     pub fn discovery_stats(&self) -> Arc<DiscoveryStats> {
         Arc::clone(&self.discovery_stats)
+    }
+
+    /// Let the daemon at the task-manager socket `socket` watch for this
+    /// discovery (`specs/AHR-Event-Fusion.md` § "Discovery wakeups through
+    /// the daemon"). Discovery watches for itself whenever the daemon cannot.
+    #[must_use]
+    pub fn with_native_watch_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.native_watch_socket = socket;
+        self
     }
 
     /// Run discovery on its timer, as when its roots cannot be watched for
@@ -2455,6 +2477,7 @@ pub fn prepare_recorder_session_watcher_resuming(
         agentless_grace: DEFAULT_AGENTLESS_LEASE_GRACE,
         discovery_stats: Arc::new(DiscoveryStats::default()),
         discovery_polling: None,
+        native_watch_socket: None,
         attribution: AttributionLog::default(),
     })
 }
@@ -5690,6 +5713,7 @@ async fn run_watch_loop(
     if let Some(resumed) = &plan.resumed {
         wake.include_source(&resumed.path);
     }
+    let mut daemon_watch_asked_at: Option<tokio::time::Instant> = None;
     let mut registry = ClaudeRegistryReader::new();
     let mut registration_lookup_deferred: bool;
     // Files a pass rejected for good: their complete ownership record names
@@ -5821,10 +5845,25 @@ async fn run_watch_loop(
         for source in watched_sources.keys() {
             wake.include_source(source);
         }
+        // The daemon watches for this discovery when it can; asked again
+        // at most once per safety rescan while it does not.
+        if let Some(socket) = plan.native_watch_socket.clone() {
+            if !wake.daemon_watching()
+                && daemon_watch_asked_at
+                    .is_none_or(|at| at.elapsed() >= DISCOVERY_SAFETY_RESCAN_INTERVAL)
+            {
+                daemon_watch_asked_at = Some(tokio::time::Instant::now());
+                let session = format!("recorder {}", std::process::id());
+                if let Err(reason) = wake.subscribe_to_daemon(&socket, &session).await {
+                    debug!(%reason, "recorder session watcher: watching native session roots itself");
+                }
+            }
+        }
         // Watches first, then reads: a change after a watch is added is
         // reported, and one before it is seen by this pass.
         wake.ensure_watches();
         stats.polling.store(wake.polling(), Ordering::Relaxed);
+        stats.daemon_watch.store(wake.daemon_watching(), Ordering::Relaxed);
         stats.passes.fetch_add(1, Ordering::Relaxed);
         let pass_started_at = tokio::time::Instant::now();
         if pass_started_at.duration_since(settled_since) >= DISCOVERY_SAFETY_RESCAN_INTERVAL {
@@ -15218,6 +15257,234 @@ mod tests {
             anyhow::ensure!(
                 sub.as_deref() == Some("SUBAGENT"),
                 "the sub-agent transcript was not found: {sub:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// A daemon's task-manager socket serving only native-watch
+        /// subscribers through one hub, as the daemon does
+        /// (`ah_server::recorder::RecordingAggregator`); the test stands in
+        /// for the daemon's other connections, which these tests do not
+        /// make. Dropping the returned task stops it.
+        struct TestDaemon {
+            socket: PathBuf,
+            hub: crate::session_watchers::native_watch_hub::NativeWatchHub,
+            accept: tokio::task::JoinHandle<()>,
+            served: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+        }
+
+        impl TestDaemon {
+            fn start(dir: &Path) -> Result<Self> {
+                use crate::session_watchers::native_watch_hub::{
+                    NativeWatchHub, serve_native_watch_subscriber,
+                };
+                let socket = dir.join("task-manager.sock");
+                let mut listener = ah_ipc::IpcListener::bind(&socket).context("bind the socket")?;
+                let hub = NativeWatchHub::spawn();
+                let served = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let accept = {
+                    let hub = hub.clone();
+                    let served = Arc::clone(&served);
+                    tokio::spawn(async move {
+                        while let Ok(mut stream) = listener.accept().await {
+                            let hub = hub.clone();
+                            let task = tokio::spawn(async move {
+                                if let Ok(ah_core::task_manager_wire::TaskManagerMessage::RegisterNativeWatchSubscriber(first)) =
+                                    ah_core::task_manager_wire::TaskManagerMessage::read_from(&mut stream).await
+                                {
+                                    let _ = serve_native_watch_subscriber(&hub, stream, &first).await;
+                                }
+                            });
+                            if let Ok(mut served) = served.lock() {
+                                served.push(task);
+                            }
+                        }
+                    })
+                };
+                Ok(Self {
+                    socket,
+                    hub,
+                    accept,
+                    served,
+                })
+            }
+
+            /// The daemon goes away: its listener and every subscriber
+            /// connection close.
+            fn stop(&self) {
+                self.accept.abort();
+                if let Ok(served) = self.served.lock() {
+                    for task in served.iter() {
+                        task.abort();
+                    }
+                }
+            }
+        }
+
+        fn start_with_daemon(config: &Path, workspace: &Path, socket: &Path) -> Result<Started> {
+            std::fs::create_dir_all(workspace).context("create the workspace")?;
+            let watcher_env = env(&[(
+                "CLAUDE_CONFIG_DIR",
+                config.to_str().context("UTF-8 config dir")?,
+            )]);
+            let plan =
+                prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, workspace)?
+                    .with_agent_pid(Some(std::process::id()))
+                    .with_native_watch_socket(Some(socket.to_path_buf()));
+            let stats = plan.discovery_stats();
+            let stop = Arc::new(AtomicBool::new(false));
+            let events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+                .context("Claude Code has a recorder watcher")?;
+            Ok(Started {
+                stats,
+                events,
+                stop,
+            })
+        }
+
+        /// The operator's decision (2026-11-25): the daemon watches once per
+        /// host. Three recordings of one home subscribe to the daemon: the
+        /// host holds the hub's one watcher and none of the recordings
+        /// watches for itself; another session's writes reach none of them
+        /// (not as a nudge, not as a pass); a recording's own new session
+        /// and a later write to it are still found, through the daemon.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn recordings_subscribed_to_the_daemon_share_its_one_watch() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-daemon-watch")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let base = std::fs::canonicalize(temp.path()).context("canonical fixture")?;
+            let config = claude_home(&base, 4, 2, 2)?;
+            let daemon = TestDaemon::start(&base)?;
+            let mut started = Vec::new();
+            for index in 0..3 {
+                started.push(start_with_daemon(
+                    &config,
+                    &base.join(format!("ws-{index}")),
+                    &daemon.socket,
+                )?);
+            }
+            for watcher in &started {
+                first_pass(&watcher.stats).await?;
+            }
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let subscribed = started.iter().filter(|watcher| watcher.stats.daemon_watch()).count();
+            log.append(format!(
+                "subscribed={subscribed} hub_watchers={}",
+                daemon.hub.stats().watchers()
+            ))?;
+            anyhow::ensure!(
+                subscribed == 3 && daemon.hub.stats().watchers() == 1,
+                "every recording subscribes and the host holds one watcher: {subscribed} \
+                 subscribed, {} watchers; {}",
+                daemon.hub.stats().watchers(),
+                log.failure_hint()
+            );
+            let before = started
+                .iter()
+                .map(|watcher| (watcher.stats.watch_events(), watcher.stats.passes()))
+                .collect::<Vec<_>>();
+            // Another workspace's session writes all the time.
+            let elsewhere = base.join("elsewhere");
+            let other = config.join("projects/project-0");
+            std::fs::write(
+                other.join("busy.jsonl"),
+                claude_user_message(&elsewhere, "OTHER"),
+            )
+            .context("start another session's transcript")?;
+            for index in 0..10 {
+                append(
+                    &other.join("busy.jsonl"),
+                    &claude_user_message(&elsewhere, &format!("OTHER_{index}")),
+                )?;
+            }
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            for (watcher, (events, passes)) in started.iter().zip(&before) {
+                let received = watcher.stats.watch_events() - events;
+                let woken = watcher.stats.passes() - passes;
+                anyhow::ensure!(
+                    received == 0 && woken == 0,
+                    "another session's writes reached a subscribed recording: {received} \
+                     nudges, {woken} passes; {}",
+                    log.failure_hint()
+                );
+            }
+            // Recording 0's own session, in its own project directory.
+            let workspace = base.join("ws-0");
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let transcript = own_file(&config, &workspace, &format!("{session_id}.jsonl"))?;
+            std::fs::write(
+                &transcript,
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "FIRST"),
+            )
+            .context("write our transcript")?;
+            let first = next_message(&mut started[0].events, Duration::from_secs(8)).await;
+            append(
+                &transcript,
+                &claude_user_message_with_lineage(&workspace, &session_id, false, None, "SECOND"),
+            )?;
+            let second = next_message(&mut started[0].events, Duration::from_secs(8)).await;
+            log.append(format!("first={first:?} second={second:?}"))?;
+            for watcher in &started {
+                watcher.stop.store(true, Ordering::Relaxed);
+            }
+            daemon.stop();
+            anyhow::ensure!(
+                first.as_deref() == Some("FIRST") && second.as_deref() == Some("SECOND"),
+                "the recording's own session was not followed through the daemon: \
+                 {first:?} {second:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// The daemon goes away while a recording idles: the recording
+        /// watches for itself again (one full pass), and a session written
+        /// afterwards is found by its own watch.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_recording_watches_for_itself_when_the_daemon_goes_away() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-daemon-gone")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let base = std::fs::canonicalize(temp.path()).context("canonical fixture")?;
+            let config = claude_home(&base, 2, 2, 2)?;
+            let daemon = TestDaemon::start(&base)?;
+            let workspace = base.join("ws");
+            let mut started = start_with_daemon(&config, &workspace, &daemon.socket)?;
+            first_pass(&started.stats).await?;
+            anyhow::ensure!(
+                started.stats.daemon_watch(),
+                "the daemon watches; {}",
+                log.failure_hint()
+            );
+            daemon.stop();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while started.stats.daemon_watch() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            anyhow::ensure!(
+                !started.stats.daemon_watch(),
+                "the recording did not notice the daemon go; {}",
+                log.failure_hint()
+            );
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::write(
+                own_file(&config, &workspace, &format!("{session_id}.jsonl"))?,
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "AFTER"),
+            )
+            .context("write our transcript")?;
+            let seen = next_message(&mut started.events, Duration::from_secs(8)).await;
+            started.stop.store(true, Ordering::Relaxed);
+            log.append(format!(
+                "seen={seen:?} watch_events={}",
+                started.stats.watch_events()
+            ))?;
+            anyhow::ensure!(
+                seen.as_deref() == Some("AFTER"),
+                "the session written after the daemon went was not found: {seen:?}; {}",
                 log.failure_hint()
             );
             log.append("result=ok")?;
