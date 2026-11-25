@@ -113,7 +113,9 @@ form, on `--surface-popup`; the whole row inside a 1 px `--border-popup`
 ring (a box shadow, so opening shifts nothing sideways) and no floating
 shadow. The rows after it stay in the strip, below the grown row. The strip
 grows over the feed: its slot in the column keeps the collapsed strip's
-height (`feedback-requests-slot`), so the feed does not move (FB-7).
+height (`feedback-requests-slot`), so the feed does not move (FB-7); while
+grown, the strip (not the row) carries the popup shadow under its bottom
+rule, so the feed line it covers reads as under it.
 
 - **FB-9** Header: the row is the form's header, with no second header in
   the form: the kind chip, the asker and the question on the row's first

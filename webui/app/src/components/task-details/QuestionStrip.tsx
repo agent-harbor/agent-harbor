@@ -452,6 +452,9 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
       <div
         ref={root}
         class="center-column relative border-b border-bdr-subtle bg-surface-section py-1.5 [--center-column-pad:0.75rem]"
+        // While a row is open the strip lies over the feed: the popup shadow
+        // under its bottom rule, so the feed line it covers reads as under it.
+        classList={{ 'shadow-[var(--shadow-popup)]': openRows() > 0 }}
         role="group"
         data-testid="feedback-requests"
         aria-label="Questions"
