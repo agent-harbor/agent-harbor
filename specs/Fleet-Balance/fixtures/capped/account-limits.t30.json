@@ -1,0 +1,79 @@
+{
+  "now_ms": 1795519800000,
+  "accounts": [
+    {
+      "account_id": "acct-1",
+      "agent": "claude",
+      "name": "team-pool-a",
+      "limit_provider": "anthropic",
+      "plan_tier": "max",
+      "signed_in": "yes",
+      "availability": {
+        "state": "at",
+        "available_at_ms": 1795524030718.507,
+        "reason": null,
+        "stale": false
+      },
+      "windows": [
+        {
+          "window_kind": "rolling_5h",
+          "scope": "account",
+          "label": null,
+          "used_percent": 100,
+          "used": null,
+          "limit_value": null,
+          "unit": null,
+          "status": "limited",
+          "reset_at_ms": 1795524030718.507,
+          "window_seconds": 18000,
+          "observed_at_ms": 1795519740000,
+          "freshness": "fresh",
+          "source": "simulated",
+          "source_detail": null,
+          "device_id": "sim-device"
+        }
+      ],
+      "credentials": [],
+      "collectors": [],
+      "no_limit_source": false,
+      "plan_tier_source": null
+    },
+    {
+      "account_id": "acct-2",
+      "agent": "claude",
+      "name": "team-pool-b",
+      "limit_provider": "anthropic",
+      "plan_tier": "max",
+      "signed_in": "yes",
+      "availability": {
+        "state": "now",
+        "available_at_ms": null,
+        "reason": null,
+        "stale": false
+      },
+      "windows": [
+        {
+          "window_kind": "rolling_5h",
+          "scope": "account",
+          "label": null,
+          "used_percent": 52,
+          "used": null,
+          "limit_value": null,
+          "unit": null,
+          "status": "ok",
+          "reset_at_ms": 1795530600000,
+          "window_seconds": 18000,
+          "observed_at_ms": 1795519740000,
+          "freshness": "fresh",
+          "source": "simulated",
+          "source_detail": null,
+          "device_id": "sim-device"
+        }
+      ],
+      "credentials": [],
+      "collectors": [],
+      "no_limit_source": false,
+      "plan_tier_source": null
+    }
+  ]
+}

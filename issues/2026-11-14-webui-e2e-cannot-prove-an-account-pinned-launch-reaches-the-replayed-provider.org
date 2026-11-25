@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-25
   :recorded: 2026-11-14
   :observed_in: agent-harbor @ 7286ebec06e
   :area: webui/e2e-tests/start-servers.sh, webui/e2e-tests/tests/status-row-parity-launch-account.spec.ts
@@ -102,3 +103,24 @@
   when the platform workspace's binary is not built, although the
   =status-row-parity-*= specs do not use the admin or portal API. M12c's run
   used a local launcher that starts only the mock server and the SSR WebUI.
+
+* Resolution
+
+  Resolved 2026-11-25 for the M12c account switch. A real-hub launcher,
+  =webui_account_switch_real_hub= in =crates/ah-cli/tests/remote_llm_proxy_e2e.rs=
+  (=just webui-account-switch-real-hub=), starts a hub, a real =llm-api-proxy
+  serve-remote= with two enrolled accounts and a replay provider that records
+  each request's credential, and the SSR WebUI. The Playwright child
+  =webui/e2e-tests/tests/status-row-parity-account-switch.real-hub.spec.ts=
+  drives the picker through three browser runs. The launcher asserts on the
+  replayed credentials: after the named switch the provider sees the other
+  account's credential; after the balanced switch it sees the scored account's;
+  after the refused switch (=409 no_alternate=) the next request still carries
+  the session's own credential. The run passed on 2026-11-25 (1 test, 61.1 s).
+
+  The launcher does not use the device-log line. The defect in the device log
+  that the account-resolved remote-proxy test finds is filed separately at
+  issues/2026-11-24-the-account-resolved-remote-proxy-test-finds-an-empty-device-log.org.
+
+  The same missing real hub is still open for M12b (context breakdown) and
+  M12d (launch account), which keep their =pending= entries.

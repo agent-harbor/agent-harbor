@@ -10,8 +10,8 @@
  * (`stand-ins/changes.ts`) that implements the same `ChangesApi`.
  */
 
-import { SESSION_CHANGES_PATH } from './changes-config';
-import { createHttpUiActionsApi, type UiActionsApi } from './ui-actions';
+import { SESSION_CHANGES_PATH } from './changes-config.js';
+import { createHttpUiActionsApi, type UiActionsApi } from './ui-actions.js';
 
 export type AreqStage =
   | 'proposed'

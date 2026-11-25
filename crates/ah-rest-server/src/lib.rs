@@ -26,6 +26,7 @@ pub mod acp_bridge_running_agent;
 pub mod acp_client;
 pub mod agentharborfs_snapshots;
 pub mod ahr_events;
+pub mod append_timing;
 pub mod approval_surface_hosts;
 pub mod areq_ledger;
 pub mod ask_service;
@@ -278,6 +279,7 @@ pub(crate) mod workspace_breaker;
 pub mod workspace_events;
 pub mod workspace_feed;
 pub mod workspace_feed_sweep;
+pub mod workspace_index;
 pub mod workspace_materializers;
 pub mod zulip_inbound;
 

@@ -170,6 +170,42 @@ describe('the activity feed renders the presentation rows in a GUI style', () =>
   });
 });
 
+describe('tdp_areq7 fork points in Executive', () => {
+  afterEach(() => cleanup());
+
+  it('an expanded turn has no fork points between its inner events: only between top-level rows', async () => {
+    const { container } = render(() => (
+      <div style={{ height: '600px' }}>
+        <ActivityFeed
+          sessionId="s-1"
+          sessionStatus="completed"
+          initialEvents={session()}
+          initialEventsOwnerSessionId="s-1"
+          subscribeToSessionEvents={() => () => {}}
+          verbosity={0}
+          onBranch={() => {}}
+        />
+      </div>
+    ));
+    const expand = await waitFor(() => {
+      const button = container.querySelector<HTMLButtonElement>('[data-executive-expand]');
+      expect(button).toBeTruthy();
+      return button!;
+    });
+    fireEvent.click(expand);
+    const entries = await waitFor(() => {
+      const list = container.querySelector<HTMLElement>('.af-exec-entries');
+      expect(list?.querySelectorAll('[data-feed-row]').length).toBeGreaterThan(1);
+      return list!;
+    });
+    expect(entries.querySelectorAll('[data-testid="branch-insertion-point"]')).toHaveLength(0);
+    // The top-level rows still offer theirs.
+    expect(
+      container.querySelectorAll('[data-testid="branch-insertion-point"]').length,
+    ).toBeGreaterThan(0);
+  });
+});
+
 describe('tdp_areq25 the virtualized feed', () => {
   // jsdom lays nothing out and keeps no scroll position: the scroll offset an
   // element is given is kept, as a browser keeps it.
