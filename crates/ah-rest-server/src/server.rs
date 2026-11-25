@@ -2623,6 +2623,13 @@ impl Server {
                 "/repositories/:id/autocomplete",
                 get(handlers::repositories::autocomplete),
             )
+            // The composers' completion and prompt history (API.md § Composer
+            // Autocomplete, § Prompt History).
+            .route(
+                "/autocomplete",
+                get(handlers::composer::composer_autocomplete),
+            )
+            .route("/prompt-history", get(handlers::composer::prompt_history))
             // Workspaces
             .route(
                 "/workspaces",
